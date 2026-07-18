@@ -3,6 +3,7 @@
 #include "lumen/math.hpp"
 #include "lumen/model.hpp"
 
+#include <array>
 #include <compare>
 #include <cstdint>
 #include <filesystem>
@@ -108,6 +109,10 @@ struct SpatialEntity {
     bool dynamic{true};
     bool active{true};
     bool locked{};
+    std::vector<Vec3> controlVertices;
+    std::vector<std::array<std::uint16_t, 2>> controlEdges;
+    std::vector<std::vector<std::uint16_t>> controlFaces;
+    std::string editorType;
 
     [[nodiscard]] Aabb currentBounds() const;
 };

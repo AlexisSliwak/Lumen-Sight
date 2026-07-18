@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(lumen_sight
-    VERSION 0.2.5
+    VERSION 0.3.0
     DESCRIPTION "Continuous spatial twin and deterministic visibility simulator"
     LANGUAGES CXX)
 
@@ -75,7 +75,7 @@ target_link_libraries(lumen_visibility INTERFACE lumen_core lumen_world)
 
 add_library(lumen_sim_support src/scenario.cpp)
 target_link_libraries(lumen_sim_support PUBLIC
-    lumen_visibility lumen_reconstruction lumen_adapters)
+    lumen_visibility lumen_reconstruction lumen_adapters lumen_editor_model)
 lumen_target(lumen_sim_support)
 
 add_executable(lumen_sim src/main.cpp)
@@ -125,7 +125,8 @@ if(BUILD_TESTING)
             03_multicamera_reflection
             04_posture_policy
             05_continuous_space
-            06_patch_policy)
+            06_patch_policy
+            07_editor_mesh_tools)
         add_test(
             NAME scenario_${scenario}
             COMMAND lumen_sim

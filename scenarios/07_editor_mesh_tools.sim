@@ -1,0 +1,76 @@
+# The editor model is exercised headlessly at its deterministic transaction
+# boundary. The UI turns pointer drags into these sized meshes and exact voxel
+# addresses; no window, mouse, GPU, camera, or physical hardware is required.
+world min=-10,-10,-10 max=10,10,10
+camera id=fixture pos=0,2,-5
+zone id=fixture_zone min=8,0,8 max=9,2,9 category=task on_ms=0 off_ms=2s
+
+# Add creates a sized editable mesh, not a single point particle.
+at 0 editor_entity id=build_box kind=furniture type="box primitive" \
+    min=1,0,1 max=3,1,4 dynamic=false
+at 0 expect editor_revision=1 editor_entities=1 \
+    editor_vertices=build_box:8 editor_edges=build_box:12 \
+    editor_faces=build_box:6 editor_extent=build_box:2,1,3
+
+# Zones begin as boxes with selectable vertices, edges, and faces.
+at 10ms editor_entity id=studio_zone kind=light_zone type=zone \
+    min=-1,0,-1 max=1,1.5,1 dynamic=false
+at 10ms expect editor_revision=2 editor_entities=2 \
+    editor_vertices=studio_zone:8 editor_edges=studio_zone:12 \
+    editor_faces=studio_zone:6 editor_extent=studio_zone:2,1.5,2
+
+# Extruding one four-vertex face adds four vertices, four perimeter edges,
+# four connector edges, and four side faces. The new bounds prove the selected
+# side was stretched out by a metric distance.
+at 20ms editor_extrude id=studio_zone face=1 distance=0.5
+at 20ms expect editor_revision=3 \
+    editor_vertices=studio_zone:12 editor_edges=studio_zone:20 \
+    editor_faces=studio_zone:10 editor_extent=studio_zone:2.5,1.5,2
+
+# Voxel paint and erase address the exact occupied cell selected by the ray.
+at 30ms editor_voxel op=add pos=0.12,0.12,0.12 semantic=structure
+at 30ms expect editor_revision=4 editor_voxels=1 \
+    editor_voxel=0.12,0.12,0.12:structure
+
+at 40ms editor_voxel op=paint pos=0.12,0.12,0.12 semantic=furniture
+at 40ms expect editor_revision=5 editor_voxels=1 \
+    editor_voxel=0.12,0.12,0.12:furniture
+
+at 50ms editor_voxel op=erase pos=0.12,0.12,0.12
+at 50ms expect editor_revision=6 editor_voxels=0 \
+    editor_voxel=0.12,0.12,0.12:absent
+
+# Exact erase is one undoable transaction; redo reapplies it.
+at 60ms editor_undo
+at 60ms expect editor_revision=5 editor_voxels=1 \
+    editor_voxel=0.12,0.12,0.12:furniture
+
+at 70ms editor_redo
+at 70ms expect editor_revision=6 editor_voxels=0 \
+    editor_voxel=0.12,0.12,0.12:absent
+
+# Delete acts on the selected object and undo restores both entities with their
+# authored control topology intact.
+at 80ms editor_select id=build_box
+at 80ms editor_delete
+at 80ms expect editor_revision=7 editor_entities=1 \
+    editor_entity=build_box:absent
+
+at 90ms editor_undo
+at 90ms expect editor_revision=6 editor_entities=2 \
+    editor_entity=build_box:present editor_vertices=build_box:8 \
+    editor_faces=build_box:6
+at 90ms expect editor_vertices=studio_zone:12 \
+    editor_edges=studio_zone:20 editor_faces=studio_zone:10
+
+# Locked authored entities remain selectable for inspection, but destructive
+# and topology-changing commands cannot mutate them.
+at 100ms editor_entity id=locked_reference kind=furniture type=reference \
+    min=-4,0,-4 max=-3,1,-3 dynamic=false locked=true
+at 100ms expect editor_revision=7 editor_entities=3 \
+    editor_entity=locked_reference:present
+
+at 110ms editor_select id=locked_reference
+at 110ms editor_delete
+at 110ms expect editor_revision=7 editor_entities=3 \
+    editor_entity=locked_reference:present

@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.3.0
+
+- Rebuilt native-editor picking around cursor camera rays, including reliable
+  locked-surface inspection, explicit select-through cycling, zone-outline
+  picking, and exact voxel targeting.
+- Replaced point-like Add behavior with drag-sized Box, Wall, and Slab
+  primitives backed by persistent editable mesh topology.
+- Added object, vertex, edge, and face selection; horizontal and vertical
+  handle movement; face extrusion; transactional delete; and undo/redo.
+- Added a clear component palette for hinged and sliding doors, windows,
+  mirrors, furniture, and cameras, with authored motion for both door types.
+- Added drag-created zone meshes that can be stretched by vertex, edge, or
+  face and extended with topology-producing face extrusion.
+- Made Erase operate only on exact ray-hit voxels, aligned the in-app key
+  legend with each active tool, made whole-object deletion explicit, protected
+  locked geometry, and made the inspector responsive on wide and high-DPI
+  displays.
+- Made history/tool commands cancel unfinished previews safely, reconciled stale
+  selection after undo/redo, and added whole-face picking and highlighting.
+- Expanded the static guide with complete editor workflows and added
+  persistence, topology validation, paint, erase, extrusion, and deletion
+  regression coverage.
+- Added a 49-assertion headless editor scenario covering sized meshes, zone
+  extrusion, exact voxel edits, locks, delete, undo, and redo.
+
 ## 0.2.5
 
 - Replaced depth-only grid clipping with deterministic clipping against all six

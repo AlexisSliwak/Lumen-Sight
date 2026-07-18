@@ -27,9 +27,17 @@ const scenarios = {
     time: "50 ms",
     assertions: "3 / 3",
   },
+  editor: {
+    title: "Mesh editing is executable without the editor window.",
+    description:
+      "Sized primitives, zone extrusion, exact voxel edits, delete, undo, and redo run at the same deterministic transaction boundary as the native UI.",
+    time: "110 ms",
+    assertions: "49 / 49",
+  },
 };
 
 document.querySelectorAll("[data-copy]").forEach((button) => {
+  button.setAttribute("aria-live", "polite");
   button.addEventListener("click", async () => {
     const value = button.dataset.copy;
     try {
@@ -46,23 +54,46 @@ document.querySelectorAll("[data-copy]").forEach((button) => {
   });
 });
 
-document.querySelectorAll("[data-scenario]").forEach((tab) => {
-  tab.addEventListener("click", () => {
-    const id = tab.dataset.scenario;
-    const scenario = scenarios[id];
-    document.querySelectorAll("[data-scenario]").forEach((candidate) => {
-      candidate.setAttribute("aria-selected", String(candidate === tab));
-    });
-    document.querySelector("#scenario-title").textContent = scenario.title;
-    document.querySelector("#scenario-description").textContent =
-      scenario.description;
-    document.querySelector("#scenario-time").textContent = scenario.time;
-    document.querySelector("#scenario-assertions").textContent =
-      scenario.assertions;
-    const template = document.querySelector(`#scenario-${id}`);
-    document.querySelector("#scenario-code").replaceChildren(
-      template.content.cloneNode(true),
-    );
+const scenarioTabs = [...document.querySelectorAll("[data-scenario]")];
+const activateScenario = (tab, moveFocus = false) => {
+  const id = tab.dataset.scenario;
+  const scenario = scenarios[id];
+  scenarioTabs.forEach((candidate) => {
+    candidate.setAttribute("aria-selected", String(candidate === tab));
+    candidate.tabIndex = candidate === tab ? 0 : -1;
+  });
+  const panel = document.querySelector("#scenario-panel");
+  panel.setAttribute("aria-labelledby", tab.id);
+  document.querySelector("#scenario-title").textContent = scenario.title;
+  document.querySelector("#scenario-description").textContent =
+    scenario.description;
+  document.querySelector("#scenario-time").textContent = scenario.time;
+  document.querySelector("#scenario-assertions").textContent =
+    scenario.assertions;
+  const template = document.querySelector(`#scenario-${id}`);
+  document.querySelector("#scenario-code").replaceChildren(
+    template.content.cloneNode(true),
+  );
+  if (moveFocus) tab.focus();
+};
+
+scenarioTabs.forEach((tab, index) => {
+  tab.addEventListener("click", () => activateScenario(tab));
+  tab.addEventListener("keydown", (event) => {
+    let next = index;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      next = (index + 1) % scenarioTabs.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      next = (index - 1 + scenarioTabs.length) % scenarioTabs.length;
+    } else if (event.key === "Home") {
+      next = 0;
+    } else if (event.key === "End") {
+      next = scenarioTabs.length - 1;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    activateScenario(scenarioTabs[next], true);
   });
 });
 

@@ -1,5 +1,6 @@
 # C++ build products and runtime traces
 /build/
+/build-*/
 /work/
 /.cache/
 *.trace.jsonl

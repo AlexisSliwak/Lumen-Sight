@@ -62,15 +62,24 @@ invalidates the redo branch. Undo and redo select existing immutable snapshots.
 
 `EditorSession` uses this API for:
 
-- add/erase;
-- component placement and parameter changes;
-- deletion;
+- exact voxel add, paint, and erase;
+- drag-sized box, wall, slab, and zone meshes;
+- object, vertex, edge, and face selection;
+- handle movement and topology-producing face extrusion;
+- typed component placement and door state changes;
+- locked-geometry protection and transactional deletion;
 - keyboard-driven undo and redo;
-- camera/FOV state;
+- camera/FOV view state;
 - voxel/smooth presentation mode.
 
 Automatic reconstruction patches use the same transaction mechanism, so they
 are not privileged or irreversible.
+
+The graphical editor keeps unfinished drag previews outside the authoritative
+snapshot. Tool changes, escape, history commands, and focus loss cancel those
+previews before modifying history. The portable editor executable remains a
+low-level deterministic voxel/transaction shell; topology tools live in the
+native editor and share their model behavior with headless scenario tests.
 
 ## Project persistence
 

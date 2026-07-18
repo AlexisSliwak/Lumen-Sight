@@ -78,6 +78,47 @@ Undo the last committed reconstruction transaction:
 at 2s undo_patch
 ```
 
+Editor scenarios use the same virtual timeline and world store as the native
+editor. Add a typed entity with explicit bounds:
+
+```text
+at 0 editor_entity id=workbench kind=furniture \
+     min=1,0,1 max=2.5,0.9,1.7 locked=false
+```
+
+`kind` accepts `hinged_door`, `sliding_panel`, `window`, `camera`,
+`light_zone`, `mirror`, `furniture`, or `articulated`. Setting `locked=true`
+makes deletion
+and topology edits deterministic no-ops.
+
+Select a whole entity for a later delete:
+
+```text
+at 10ms editor_select id=workbench
+```
+
+Extrude an explicitly numbered entity face by a signed distance in meters:
+
+```text
+at 20ms editor_extrude id=workbench face=3 distance=0.5
+```
+
+Exact voxel editing, object deletion, and history are also injectable:
+
+```text
+at 40ms editor_voxel op=add pos=0,0,0 semantic=structure
+at 50ms editor_voxel op=paint pos=0,0,0 semantic=furniture
+at 60ms editor_voxel op=erase pos=0,0,0
+at 70ms editor_delete
+at 80ms editor_undo
+at 90ms editor_redo
+```
+
+Voxel positions are world-space points addressed at base precision. `op`
+accepts `add`, `paint`, or `erase`; `semantic` is optional for add and required
+for paint. Supported semantics are `unknown`, `structure`, `door`, `window`,
+`fixture`, `furniture`, and `clutter`.
+
 ## Assertions
 
 Assertions run after every other event at the same timestamp:
@@ -101,6 +142,15 @@ Supported keys:
 | `command` | `zone:on` or `zone:off` emitted at this timestamp |
 | `patch` | `pending`, `committed`, `rejected`, `undone`, or `nothing_to_undo` |
 | `revision` | Current reconstruction-world revision |
+| `editor_revision` | Current editor world revision |
+| `editor_entities` | Exact entity count |
+| `editor_voxels` | Exact occupied voxel count |
+| `editor_entity` | Whether an entity exists: `id:present` or `id:absent` |
+| `editor_voxel` | Semantic at a point: `x,y,z:semantic` or `x,y,z:absent` |
+| `editor_vertices` | Exact mesh vertex count: `id:count` |
+| `editor_edges` | Exact mesh edge count: `id:count` |
+| `editor_faces` | Exact mesh face count: `id:count` |
+| `editor_extent` | Exact mesh bounds extent: `id:x,y,z` |
 
 Use separate `expect` lines to assert two lights at the same timestamp.
 
@@ -119,3 +169,7 @@ Use separate `expect` lines to assert two lights at the same timestamp.
   `lumen_world`.
 - Reconstruction evidence: submit weak and strong `patch` events, then
   `undo_patch`.
+- Editor topology: create an entity, select a face, extrude it, then assert the
+  vertex/edge/face counts and changed extent.
+- Editor lock policy: create a locked entity, select it, issue `editor_delete`,
+  and assert that it still exists.

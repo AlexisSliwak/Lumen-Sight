@@ -1,4 +1,5 @@
 #include "lumen/scenario.hpp"
+#include "lumen/editor.hpp"
 #include "lumen/reconstruction.hpp"
 
 #include <algorithm>
@@ -168,6 +169,63 @@ struct ParsedScenario {
         result.insert(trim(part));
     }
     return result;
+}
+
+struct NamedCount {
+    std::string id;
+    int count{};
+};
+
+[[nodiscard]] NamedCount parseNamedCount(const std::string& value) {
+    const std::size_t colon = value.rfind(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= value.size()) {
+        throw std::runtime_error(
+            "Expected entity:count, got '" + value + "'");
+    }
+    return {value.substr(0, colon), parseInt(value.substr(colon + 1))};
+}
+
+struct VoxelExpectation {
+    Vec3 point;
+    std::string semantic;
+};
+
+[[nodiscard]] VoxelExpectation parseVoxelExpectation(const std::string& value) {
+    const std::size_t colon = value.rfind(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= value.size()) {
+        throw std::runtime_error(
+            "Expected x,y,z:semantic|absent, got '" + value + "'");
+    }
+    return {parseVec3(value.substr(0, colon)), value.substr(colon + 1)};
+}
+
+[[nodiscard]] SpatialEntity parseEditorEntity(const Fields& fields) {
+    SpatialEntity entity;
+    entity.id = required(fields, "id");
+    entity.kind = parseEntityKind(optional(fields, "kind", "furniture"));
+    entity.closedBounds = {
+        parseVec3(required(fields, "min")),
+        parseVec3(required(fields, "max")),
+    };
+    if (!finite(entity.closedBounds.min)
+        || !finite(entity.closedBounds.max)
+        || entity.closedBounds.min.x >= entity.closedBounds.max.x
+        || entity.closedBounds.min.y >= entity.closedBounds.max.y
+        || entity.closedBounds.min.z >= entity.closedBounds.max.z) {
+        throw std::runtime_error("Editor entity bounds must have positive volume");
+    }
+    entity.dynamic = parseBool(optional(
+        fields, "dynamic",
+        entity.kind == EntityKind::LightZone ? "false" : "true"));
+    entity.locked = parseBool(optional(fields, "locked", "false"));
+    entity.editorType = optional(
+        fields, "type",
+        entity.kind == EntityKind::LightZone ? "zone" : "box");
+    const EditorMesh mesh = boxMesh(entity.closedBounds);
+    entity.controlVertices = mesh.vertices;
+    entity.controlEdges = mesh.edges;
+    entity.controlFaces = mesh.faces;
+    return entity;
 }
 
 void applyConfig(EngineConfig& config, const Fields& fields) {
@@ -417,6 +475,7 @@ ScenarioRunResult runScenario(
     SpatialEngine engine(scenario.world, scenario.config);
     InMemoryWorldStore patchStore;
     ReconstructionCoordinator reconstruction(patchStore);
+    EditorSession editor(patchStore);
     std::string lastPatchDecision{"-"};
 
     std::ofstream traceFile;
@@ -470,6 +529,42 @@ ScenarioRunResult runScenario(
                 } else if (event.action == "undo_patch") {
                     lastPatchDecision = reconstruction.undoAutomaticPatch()
                         ? "undone" : "nothing_to_undo";
+                } else if (event.action == "editor_entity") {
+                    editor.placeComponent(parseEditorEntity(event.fields));
+                } else if (event.action == "editor_extrude") {
+                    editor.extrudeEntityFace(
+                        required(event.fields, "id"),
+                        static_cast<std::size_t>(
+                            parseInt(required(event.fields, "face"))),
+                        parseDouble(required(event.fields, "distance")));
+                } else if (event.action == "editor_voxel") {
+                    const Vec3 point = parseVec3(required(event.fields, "pos"));
+                    const std::string operation = required(event.fields, "op");
+                    if (operation == "add") {
+                        editor.addVoxel(
+                            point,
+                            parseSemanticClass(optional(
+                                event.fields, "semantic", "structure")));
+                    } else if (operation == "paint") {
+                        editor.paintVoxel(
+                            addressFor(point).key,
+                            parseSemanticClass(required(event.fields, "semantic")));
+                    } else if (operation == "erase") {
+                        editor.eraseVoxel(addressFor(point).key);
+                    } else {
+                        throw std::runtime_error(
+                            "Unknown editor voxel operation '" + operation + "'");
+                    }
+                } else if (event.action == "editor_select") {
+                    const std::string id = required(event.fields, "id");
+                    editor.setSelection(id == "-" ? std::nullopt
+                                                   : std::optional<std::string>{id});
+                } else if (event.action == "editor_delete") {
+                    editor.deleteSelection();
+                } else if (event.action == "editor_undo") {
+                    editor.handleKey("Ctrl+Z");
+                } else if (event.action == "editor_redo") {
+                    editor.handleKey("Ctrl+Y");
                 } else if (event.action == "expect") {
                     expectations.push_back(&event);
                 } else if (event.action == "note") {
@@ -578,6 +673,97 @@ ScenarioRunResult runScenario(
                     const int wanted = parseInt(value);
                     passed = static_cast<int>(patchStore.snapshot().revision) == wanted;
                     actual = std::to_string(patchStore.snapshot().revision);
+                } else if (key == "editor_revision") {
+                    const int wanted = parseInt(value);
+                    passed = static_cast<int>(patchStore.snapshot().revision) == wanted;
+                    actual = std::to_string(patchStore.snapshot().revision);
+                } else if (key == "editor_entities") {
+                    const int wanted = parseInt(value);
+                    passed = static_cast<int>(
+                        patchStore.snapshot().world->entities.size()) == wanted;
+                    actual = std::to_string(
+                        patchStore.snapshot().world->entities.size());
+                } else if (key == "editor_voxels") {
+                    const int wanted = parseInt(value);
+                    passed = static_cast<int>(
+                        patchStore.snapshot().world->voxels.size()) == wanted;
+                    actual = std::to_string(
+                        patchStore.snapshot().world->voxels.size());
+                } else if (key == "editor_entity") {
+                    const std::size_t colon = value.rfind(':');
+                    if (colon == std::string::npos) {
+                        throw std::runtime_error(
+                            path.string() + ':' + std::to_string(expectation->line)
+                            + ": editor_entity expectation must be id:present|absent");
+                    }
+                    const std::string id = value.substr(0, colon);
+                    const bool exists =
+                        patchStore.snapshot().world->entities.contains(id);
+                    const std::string wantedText = value.substr(colon + 1);
+                    const bool wanted = wantedText == "present"
+                        ? true
+                        : wantedText == "absent"
+                            ? false
+                            : parseBool(wantedText);
+                    passed = exists == wanted;
+                    actual = id + ':' + (exists ? "present" : "absent");
+                } else if (key == "editor_vertices"
+                           || key == "editor_edges"
+                           || key == "editor_faces") {
+                    const NamedCount wanted = parseNamedCount(value);
+                    const auto snapshot = patchStore.snapshot();
+                    const auto found = snapshot.world->entities.find(wanted.id);
+                    std::size_t count{};
+                    if (found != snapshot.world->entities.end()) {
+                        if (key == "editor_vertices") {
+                            count = found->second.controlVertices.size();
+                        } else if (key == "editor_edges") {
+                            count = found->second.controlEdges.size();
+                        } else {
+                            count = found->second.controlFaces.size();
+                        }
+                    }
+                    passed = found != snapshot.world->entities.end()
+                        && static_cast<int>(count) == wanted.count;
+                    actual = wanted.id + ':' + std::to_string(count);
+                } else if (key == "editor_extent") {
+                    const std::size_t colon = value.find(':');
+                    if (colon == std::string::npos) {
+                        throw std::runtime_error(
+                            path.string() + ':' + std::to_string(expectation->line)
+                            + ": editor_extent expectation must be id:x,y,z");
+                    }
+                    const std::string id = value.substr(0, colon);
+                    const Vec3 wanted = parseVec3(value.substr(colon + 1));
+                    const auto snapshot = patchStore.snapshot();
+                    const auto found = snapshot.world->entities.find(id);
+                    Vec3 extent{};
+                    if (found != snapshot.world->entities.end()) {
+                        extent = found->second.closedBounds.max
+                            - found->second.closedBounds.min;
+                    }
+                    passed = found != snapshot.world->entities.end()
+                        && std::abs(extent.x - wanted.x) <= 1e-9
+                        && std::abs(extent.y - wanted.y) <= 1e-9
+                        && std::abs(extent.z - wanted.z) <= 1e-9;
+                    std::ostringstream formatted;
+                    formatted << id << ':' << extent.x << ','
+                              << extent.y << ',' << extent.z;
+                    actual = formatted.str();
+                } else if (key == "editor_voxel") {
+                    const VoxelExpectation wanted = parseVoxelExpectation(value);
+                    const auto snapshot = patchStore.snapshot();
+                    const auto found = snapshot.world->voxels.find(
+                        addressFor(wanted.point).key);
+                    if (wanted.semantic == "absent") {
+                        passed = found == snapshot.world->voxels.end();
+                    } else {
+                        passed = found != snapshot.world->voxels.end()
+                            && found->second.semantic
+                                == parseSemanticClass(wanted.semantic);
+                    }
+                    actual = found == snapshot.world->voxels.end()
+                        ? "absent" : toString(found->second.semantic);
                 } else {
                     throw std::runtime_error(
                         path.string() + ':' + std::to_string(expectation->line)

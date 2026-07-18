@@ -14,7 +14,7 @@
     <header class="topbar">
       <a class="brand" href="#top" aria-label="Light Engine guide home">
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span><strong>LIGHT ENGINE</strong><small>SPATIAL TWIN / v0.2.5</small></span>
+        <span><strong>LIGHT ENGINE</strong><small>SPATIAL TWIN / v0.3.0</small></span>
       </a>
       <nav class="desktop-nav" aria-label="Guide sections">
         <a href="#quickstart">Start</a>
@@ -295,16 +295,16 @@
         <div class="section-intro inverse">
           <h2>Advanced creative mode,<br>with engineering memory.</h2>
           <p>
-            Every brush stroke, component movement, camera edit, and ML patch is a
-            transaction. The view can be blocky when you build and smooth when you
-            inspect—without changing the authoritative world.
+            Mesh creation, voxel edits, component changes, and ML patches are
+            transactions. Camera flight and FOV remain responsive view state. Switch
+            between blocky and smooth presentation without rewriting the world.
           </p>
         </div>
         <div class="editor-window" role="img" aria-label="Mockup of the native Light Engine spatial editor">
           <div class="editor-titlebar">
             <span class="mini-brand">LE</span>
             <span>SPATIAL TWIN / CREATIVE EDITOR</span>
-            <div class="editor-tools"><b>1 SELECT</b><b>2 ADD</b><b>3 ERASE</b><b>4 PAINT</b><b>5 COMPONENT</b></div>
+            <div class="editor-tools"><b>1 SELECT</b><b>2 ADD</b><b>3 ERASE</b><b>4 PAINT</b><b>5 COMPONENT</b><b>6 ZONE</b></div>
           </div>
           <div class="editor-body">
             <div class="editor-scene">
@@ -320,31 +320,73 @@
             <aside class="editor-inspector">
               <p>WORLD INSPECTOR</p>
               <dl>
-                <div><dt>REVISION</dt><dd>43</dd></div>
-                <div><dt>VIEW</dt><dd class="accent">VOXELS</dd></div>
+                <div><dt>REV / VOX / OBJ</dt><dd>43 / 67 / 3</dd></div>
                 <div><dt>TOOL</dt><dd class="orange">COMPONENT</dd></div>
-                <div><dt>PRECISION</dt><dd>2.5 CM</dd></div>
+                <div><dt>MODE / VIEW</dt><dd class="accent">OBJECT / VOXELS</dd></div>
+                <div><dt>SELECT</dt><dd>—</dd></div>
               </dl>
               <hr>
-              <p>CAMERA / CAM 02</p>
-              <label>POSITION <span>2.4, 2.1, −3.8</span></label>
-              <label>HORIZONTAL FOV <span>72°</span></label>
-              <div class="fake-slider"><i></i></div>
-              <label>CALIBRATION <span class="good">STABLE</span></label>
+              <p>TOOL OPTIONS</p>
+              <div class="mock-palette" aria-hidden="true">
+                <b class="active">DOOR</b><b>SLIDE</b><b>WINDOW</b>
+                <b>MIRROR</b><b>FURN</b><b>CAMERA</b>
+              </div>
               <hr>
-              <p>HISTORY</p>
-              <div class="history"><span>43</span><p><b>Door open 64%</b>operator</p></div>
-              <div class="history"><span>42</span><p><b>Reconstruction patch</b>30 frames</p></div>
-              <div class="history"><span>41</span><p><b>Paint structure</b>84 cells</p></div>
+              <p>KEYS / COMPONENTS</p>
+              <div class="mock-keys">
+                <span>ALT+1..6</span><b>CHOOSE PRESET</b>
+                <span>LMB DRAG</span><b>PLACE COMPONENT</b>
+                <span>DOUBLE LMB</span><b>TOGGLE DOOR</b>
+                <span>ESC</span><b>CANCEL PREVIEW</b>
+              </div>
+              <p class="inspector-readout">HINGED DOOR PRESET</p>
             </aside>
           </div>
           <div class="editor-status"><span>WORLD SPACE · RIGHT-HANDED · Y-UP</span><span>60 FPS</span><span>SIMULATION PAUSED</span></div>
         </div>
         <div class="editor-features">
-          <article><span>BUILD</span><h3>Voxel precision, smooth result.</h3><p>Add, erase, fill, paint, and refine at 5, 2.5, or 1.25 cm. Toggle presentation without rewriting data.</p></article>
-          <article><span>BEHAVE</span><h3>Doors are components.</h3><p>Hinge, slide, animate, collide, occlude, and drive a normalized parameter from simulation.</p></article>
-          <article><span>OBSERVE</span><h3>Cameras are editable geometry.</h3><p>Move the pose, set focal length or FOV, inspect the frustum, and bind a synthetic or live source.</p></article>
-          <article><span>RECOVER</span><h3>Everything meaningful is undoable.</h3><p>Manual edits and high-confidence ML patches share the same revisioned transaction history.</p></article>
+          <article><span>BUILD</span><h3>Drag out useful geometry.</h3><p>Choose Box, Wall, or Slab, then drag its footprint in the viewport. Edit the resulting object's vertices, edges, or faces instead of placing point-like single voxels.</p></article>
+          <article><span>BEHAVE</span><h3>Components explain themselves.</h3><p>Each preset creates a named, typed mesh with its own color. Hinged and sliding doors have interactive motion; window, mirror, furniture, and camera meshes carry explicit spatial roles for later systems.</p></article>
+          <article><span>SHAPE</span><h3>Zones are real editable meshes.</h3><p>Drag a starter box, switch to Select, choose vertex, edge, or face mode, and stretch its topology. Extruding a face adds new vertices and extends the zone.</p></article>
+          <article><span>RECOVER</span><h3>Everything meaningful is undoable.</h3><p>Creation, erase, topology edits, component changes, and high-confidence ML patches share the same revisioned transaction history.</p></article>
+        </div>
+        <div class="tool-workflows" aria-label="Editor tool walkthrough">
+          <article>
+            <div><span>01</span><h3>Select and reshape</h3></div>
+            <ol>
+              <li>Press <kbd>1</kbd>, then click the object under the cursor. Picking follows the camera ray. Click a zone outline to select the zone; use <kbd>Alt+click</kbd> to cycle behind a front object.</li>
+              <li>Editable mesh entities expose <b>OBJECT</b>, <b>VERTEX</b>, <b>EDGE</b>, and <b>FACE</b> modes in the inspector, also available with <kbd>F1</kbd> through <kbd>F4</kbd>. Voxels and sheet surfaces do not expose mesh handles.</li>
+              <li>Drag a highlighted handle parallel to the ground. Hold <kbd>Shift</kbd> while dragging to move it vertically.</li>
+              <li>In face mode, click anywhere on a face, then press <kbd>X</kbd> or click <b>+ FACE</b> to extrude it by 0.5 m. <kbd>Delete</kbd> removes an unlocked selected object.</li>
+            </ol>
+          </article>
+          <article>
+            <div><span>02</span><h3>Add, erase, and paint</h3></div>
+            <ol>
+              <li>Press <kbd>2</kbd>; choose <b>BOX</b>, <b>WALL</b>, or <b>SLAB</b> in the inspector (or <kbd>Alt+1</kbd> to <kbd>Alt+3</kbd>), then drag its footprint.</li>
+              <li>Press <kbd>3</kbd> and click or drag across visible voxels to erase exact ray hits. Locked reference sheets remain intact, and Erase never deletes a whole component or surface; use Select and <kbd>Delete</kbd> for that.</li>
+              <li>Press <kbd>4</kbd> and click a visible voxel to mark it with the fixture semantic. The inspector reports every committed edit.</li>
+              <li>Use <kbd>Ctrl+Z</kbd> and <kbd>Ctrl+Y</kbd> to undo or redo transactions. A history command safely cancels any unfinished drag preview first.</li>
+            </ol>
+          </article>
+          <article>
+            <div><span>03</span><h3>Place a component</h3></div>
+            <ol>
+              <li>Press <kbd>5</kbd> and choose <b>DOOR</b>, <b>SLIDE</b>, <b>WINDOW</b>, <b>MIRROR</b>, <b>FURN</b>, or <b>CAMERA</b>.</li>
+              <li>Drag in the viewport to define its dominant X/Z axis and width. The preview is the geometry that will be committed.</li>
+              <li>Every preset creates a clearly named typed entity. Hinged and sliding doors include authored motion; the other presets are typed, editable spatial meshes rather than pretending to have controls they do not yet expose.</li>
+              <li>Return to Select to reshape it. Double-click a hinged or sliding door to test its authored motion.</li>
+            </ol>
+          </article>
+          <article>
+            <div><span>04</span><h3>Author an irregular zone</h3></div>
+            <ol>
+              <li>Press <kbd>6</kbd> and drag a starter box over the desired area.</li>
+              <li>The new zone stays selected. Click <b>EDIT SELECTED</b> or press <kbd>1</kbd>, then enter vertex, edge, or face mode.</li>
+              <li>Drag individual topology handles to fit an irregular boundary; use <kbd>Shift</kbd> for vertical stacking or sloped extents.</li>
+              <li>Select a face and extrude it repeatedly to add vertices. Zones can branch through space and never acquire a floor number.</li>
+            </ol>
+          </article>
         </div>
       </section>
 
@@ -364,11 +406,12 @@
             <span class="key d">D<small>RIGHT</small></span>
           </div>
           <div class="key-groups">
-            <article><p>VIEW</p><div><kbd>MMB drag</kbd><span>Rotate view</span><kbd>Wheel</kbd><span>Change FOV</span><kbd>Left click</kbd><span>Use active tool</span></div></article>
+            <article><p>VIEW</p><div><kbd>MMB drag</kbd><span>Rotate view</span><kbd>Wheel</kbd><span>Change FOV</span><kbd>Shift / Ctrl</kbd><span>Fast / slow flight</span></div></article>
             <article><p>TOOLS</p><div><kbd>1</kbd><span>Select</span><kbd>2</kbd><span>Add</span><kbd>3</kbd><span>Erase</span><kbd>4</kbd><span>Paint</span><kbd>5</kbd><span>Components</span><kbd>6</kbd><span>Zones</span></div></article>
-            <article><p>TRANSFORM</p><div><kbd>G</kbd><span>Translate</span><kbd>R</kbd><span>Rotate</span><kbd>S</kbd><span>Scale</span><kbd>F</kbd><span>Focus</span></div></article>
-            <article><p>WORLD</p><div><kbd>`</kbd><span>Voxel / smooth</span><kbd>[ ]</kbd><span>Brush size</span><kbd>C</kbd><span>Camera preview</span><kbd>P</kbd><span>Play / pause</span></div></article>
-            <article><p>HISTORY</p><div><kbd>Ctrl Z</kbd><span>Undo</span><kbd>Ctrl Y</kbd><span>Redo</span><kbd>Del</kbd><span>Delete selection</span></div></article>
+            <article><p>SELECT</p><div><kbd>LMB</kbd><span>Ray-pick / drag handle</span><kbd>Alt LMB</kbd><span>Select through</span><kbd>F1 / F2</kbd><span>Object / vertex</span><kbd>F3 / F4</kbd><span>Edge / face</span><kbd>Shift drag</kbd><span>Move vertically</span><kbd>X</kbd><span>Extrude face</span></div></article>
+            <article><p>PRESETS</p><div><kbd>Alt 1-3</kbd><span>Box / wall / slab</span><kbd>Alt 1-6</kbd><span>Component palette</span><kbd>LMB drag</kbd><span>Size new object</span><kbd>Double LMB</kbd><span>Toggle door</span><kbd>Esc</kbd><span>Cancel drag / preview</span></div></article>
+            <article><p>WORLD</p><div><kbd>`</kbd><span>Voxel / smooth</span><kbd>P</kbd><span>Play / pause</span></div></article>
+            <article><p>HISTORY</p><div><kbd>Ctrl Z</kbd><span>Cancel drag + undo</span><kbd>Ctrl Y</kbd><span>Cancel drag + redo</span><kbd>Del</kbd><span>Delete in Select</span></div></article>
           </div>
         </div>
       </section>
@@ -396,12 +439,13 @@
         </div>
         <div class="scenario-console">
           <div class="scenario-tabs" role="tablist" aria-label="Scenario examples">
-            <button role="tab" aria-selected="true" aria-controls="scenario-code" data-scenario="sheet">THIN SHEET</button>
-            <button role="tab" aria-selected="false" aria-controls="scenario-code" data-scenario="patch">LIVE PATCH</button>
-            <button role="tab" aria-selected="false" aria-controls="scenario-code" data-scenario="mirror">MIRROR GHOST</button>
-            <button role="tab" aria-selected="false" aria-controls="scenario-code" data-scenario="door">DYNAMIC DOOR</button>
+            <button id="scenario-tab-sheet" role="tab" aria-selected="true" aria-controls="scenario-panel" tabindex="0" data-scenario="sheet">THIN SHEET</button>
+            <button id="scenario-tab-editor" role="tab" aria-selected="false" aria-controls="scenario-panel" tabindex="-1" data-scenario="editor">EDITOR MESH</button>
+            <button id="scenario-tab-patch" role="tab" aria-selected="false" aria-controls="scenario-panel" tabindex="-1" data-scenario="patch">LIVE PATCH</button>
+            <button id="scenario-tab-mirror" role="tab" aria-selected="false" aria-controls="scenario-panel" tabindex="-1" data-scenario="mirror">MIRROR GHOST</button>
+            <button id="scenario-tab-door" role="tab" aria-selected="false" aria-controls="scenario-panel" tabindex="-1" data-scenario="door">DYNAMIC DOOR</button>
           </div>
-          <div class="scenario-content">
+          <div id="scenario-panel" class="scenario-content" role="tabpanel" aria-labelledby="scenario-tab-sheet">
             <div class="scenario-meta">
               <p class="kicker">EXECUTABLE REQUIREMENT</p>
               <h3 id="scenario-title">No level numbers. Just a sheet at Y=1.5m.</h3>
@@ -534,5 +578,18 @@ at 0 expect tracks=1 corridors=1
 
 at 50ms frame
 at 50ms expect corridors=0</code></template>
+    <template id="scenario-editor"><code>at 0 editor_entity id=build_box kind=furniture \
+    type="box primitive" min=1,0,1 max=3,1,4 dynamic=false
+at 0 expect editor_vertices=build_box:8 \
+    editor_edges=build_box:12 editor_faces=build_box:6
+
+at 10ms editor_entity id=studio_zone kind=light_zone \
+    type=zone min=-1,0,-1 max=1,1.5,1 dynamic=false
+at 20ms editor_extrude id=studio_zone face=1 distance=0.5
+at 20ms expect editor_vertices=studio_zone:12 \
+    editor_edges=studio_zone:20 editor_faces=studio_zone:10
+
+# The full fixture also verifies exact voxel paint/erase,
+# delete, locks, undo, redo, and metric extents in 49 assertions.</code></template>
   </body>
 </html>

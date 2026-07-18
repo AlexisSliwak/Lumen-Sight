@@ -39,6 +39,7 @@ lumen::SpatialWorld demoWorld() {
         true,
         true,
         false,
+        {}, {}, {}, "hinged door",
     });
     return world;
 }

@@ -576,6 +576,31 @@ void WorldProjectStore::save(
     std::ostringstream entities;
     entities << std::setprecision(17);
     for (const auto& [id, entity] : snapshot.world->entities) {
+        constexpr std::size_t maximumMeshElements = 65'535;
+        if (entity.controlVertices.size() > maximumMeshElements
+            || entity.controlEdges.size() > maximumMeshElements
+            || entity.controlFaces.size() > maximumMeshElements) {
+            throw std::invalid_argument("Entity mesh exceeds format limit: " + id);
+        }
+        for (const auto& edge : entity.controlEdges) {
+            if (edge[0] >= entity.controlVertices.size()
+                || edge[1] >= entity.controlVertices.size()) {
+                throw std::invalid_argument(
+                    "Entity mesh has an invalid edge: " + id);
+            }
+        }
+        for (const auto& face : entity.controlFaces) {
+            if (face.size() < 3 || face.size() > entity.controlVertices.size()) {
+                throw std::invalid_argument(
+                    "Entity mesh has an invalid face: " + id);
+            }
+            for (const std::uint16_t index : face) {
+                if (index >= entity.controlVertices.size()) {
+                    throw std::invalid_argument(
+                        "Entity mesh has an invalid face index: " + id);
+                }
+            }
+        }
         entities << std::quoted(id) << ' ' << toString(entity.kind) << ' '
                  << entity.closedBounds.min.x << ' ' << entity.closedBounds.min.y << ' '
                  << entity.closedBounds.min.z << ' ' << entity.closedBounds.max.x << ' '
@@ -584,7 +609,21 @@ void WorldProjectStore::save(
                  << entity.openOffset.z << ' ' << entity.openRotationDegrees.x << ' '
                  << entity.openRotationDegrees.y << ' ' << entity.openRotationDegrees.z
                  << ' ' << entity.parameter << ' ' << entity.confidence << ' '
-                 << entity.dynamic << ' ' << entity.active << ' ' << entity.locked << '\n';
+                 << entity.dynamic << ' ' << entity.active << ' ' << entity.locked
+                 << ' ' << entity.controlVertices.size();
+        for (const Vec3& vertex : entity.controlVertices) {
+            entities << ' ' << vertex.x << ' ' << vertex.y << ' ' << vertex.z;
+        }
+        entities << ' ' << entity.controlEdges.size();
+        for (const auto& edge : entity.controlEdges) {
+            entities << ' ' << edge[0] << ' ' << edge[1];
+        }
+        entities << ' ' << entity.controlFaces.size();
+        for (const auto& face : entity.controlFaces) {
+            entities << ' ' << face.size();
+            for (const std::uint16_t index : face) entities << ' ' << index;
+        }
+        entities << ' ' << std::quoted(entity.editorType) << '\n';
     }
 
     std::ostringstream labels;
@@ -710,6 +749,68 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
             break;
         }
         entity.kind = parseEntityKind(kind);
+        std::string meshRecord;
+        std::getline(entities, meshRecord);
+        std::istringstream mesh(meshRecord);
+        std::size_t vertexCount{};
+        if (mesh >> vertexCount) {
+            constexpr std::size_t maximumMeshElements = 65'535;
+            if (vertexCount > maximumMeshElements) {
+                throw std::runtime_error("Entity vertex count exceeds format limit");
+            }
+            entity.controlVertices.resize(vertexCount);
+            for (Vec3& vertex : entity.controlVertices) {
+                if (!(mesh >> vertex.x >> vertex.y >> vertex.z)) {
+                    throw std::runtime_error("Truncated entity vertex record");
+                }
+            }
+            std::size_t edgeCount{};
+            if (!(mesh >> edgeCount)) {
+                throw std::runtime_error("Truncated entity edge count");
+            }
+            if (edgeCount > maximumMeshElements) {
+                throw std::runtime_error("Entity edge count exceeds format limit");
+            }
+            entity.controlEdges.resize(edgeCount);
+            for (auto& edge : entity.controlEdges) {
+                if (!(mesh >> edge[0] >> edge[1])) {
+                    throw std::runtime_error("Truncated entity edge record");
+                }
+                if (edge[0] >= entity.controlVertices.size()
+                    || edge[1] >= entity.controlVertices.size()) {
+                    throw std::runtime_error("Entity edge index is out of range");
+                }
+            }
+            std::size_t faceCount{};
+            if (!(mesh >> faceCount)) {
+                throw std::runtime_error("Truncated entity face count");
+            }
+            if (faceCount > maximumMeshElements) {
+                throw std::runtime_error("Entity face count exceeds format limit");
+            }
+            entity.controlFaces.resize(faceCount);
+            for (auto& face : entity.controlFaces) {
+                std::size_t count{};
+                if (!(mesh >> count)) {
+                    throw std::runtime_error("Truncated entity face record");
+                }
+                if (count < 3 || count > entity.controlVertices.size()) {
+                    throw std::runtime_error("Entity face vertex count is invalid");
+                }
+                face.resize(count);
+                for (std::uint16_t& index : face) {
+                    if (!(mesh >> index)) {
+                        throw std::runtime_error("Truncated entity face index");
+                    }
+                    if (index >= entity.controlVertices.size()) {
+                        throw std::runtime_error("Entity face index is out of range");
+                    }
+                }
+            }
+            if (!(mesh >> std::quoted(entity.editorType))) {
+                throw std::runtime_error("Truncated entity editor type");
+            }
+        }
         world.entities[entity.id] = entity;
     }
 

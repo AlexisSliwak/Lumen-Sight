@@ -96,7 +96,13 @@ void testProjectRoundTrip() {
         {{0.0, 0.0, 0.0}, {0.9, 2.1, 0.05}},
         {0.9, 0.0, 0.0}, {0.0, 90.0, 0.0}, 0.5,
         1.0, true, true, false,
+        {}, {}, {}, "hinged door",
     });
+    const lumen::EditorMesh persistedMesh = lumen::boxMesh(
+        world.entities.at("door").closedBounds);
+    world.entities.at("door").controlVertices = persistedMesh.vertices;
+    world.entities.at("door").controlEdges = persistedMesh.edges;
+    world.entities.at("door").controlFaces = persistedMesh.faces;
     lumen::InMemoryWorldStore store(world);
     const std::filesystem::path path =
         std::filesystem::temp_directory_path() / "lumen_world_round_trip.lumenworld";
@@ -107,6 +113,12 @@ void testProjectRoundTrip() {
     require(loaded.id == "round-trip", "world ID should round-trip");
     require(loaded.surfaces.size() == 1, "surface should round-trip");
     require(loaded.entities.size() == 1, "entity should round-trip");
+    require(loaded.entities.at("door").controlVertices.size() == 8,
+            "editable entity vertices should round-trip");
+    require(loaded.entities.at("door").controlEdges.size() == 12,
+            "editable entity edges should round-trip");
+    require(loaded.entities.at("door").controlFaces.size() == 6,
+            "editable entity faces should round-trip");
     require(loaded.labels.at("place-name") == "Odd split studio",
             "human label should round-trip without affecting topology");
     std::filesystem::remove_all(path, error);
@@ -291,6 +303,7 @@ void testEditorAndDoor() {
         {{0.0, 0.0, 0.0}, {0.9, 2.1, 0.05}},
         {1.0, 0.0, 0.0}, {0.0, 90.0, 0.0}, 0.0,
         1.0, true, true, false,
+        {}, {}, {}, "hinged door",
     });
     editor.setComponentParameter("door", 1.0);
     require(editor.status().displayMode == lumen::DisplayMode::Smooth,
@@ -304,6 +317,102 @@ void testEditorAndDoor() {
     editor.handleKey("Ctrl+Z");
     require(store.snapshot().world->entities.at("door").parameter == 0.0,
             "door update should be undoable");
+
+    lumen::SpatialEntity zone;
+    zone.id = "zone";
+    zone.kind = lumen::EntityKind::LightZone;
+    zone.closedBounds = {{-1.0, 0.0, -1.0}, {1.0, 1.5, 1.0}};
+    zone.editorType = "zone";
+    const lumen::EditorMesh zoneMesh = lumen::boxMesh(zone.closedBounds);
+    zone.controlVertices = zoneMesh.vertices;
+    zone.controlEdges = zoneMesh.edges;
+    zone.controlFaces = zoneMesh.faces;
+    editor.placeComponent(zone);
+    editor.setSelectionMode(lumen::EditorSelectionMode::Vertex);
+    editor.setSelectedElement(7);
+    lumen::EditorMesh stretched = zoneMesh;
+    stretched.vertices[7].x += 1.0;
+    editor.updateEntityMesh("zone", stretched);
+    require(store.snapshot().world->entities.at("zone").closedBounds.max.x == 2.0,
+            "vertex editing should stretch entity bounds transactionally");
+    editor.setSelectionMode(lumen::EditorSelectionMode::Face);
+    editor.setSelectedElement(5);
+    editor.extrudeEntityFace("zone", 5, 0.5);
+    require(store.snapshot().world->entities.at("zone").controlVertices.size() == 12,
+            "face extrusion should add editable zone vertices");
+    require(store.snapshot().world->entities.at("zone").controlFaces.size() == 10,
+            "face extrusion should add side faces");
+    editor.setPrimitive(lumen::EditorPrimitive::Wall);
+    editor.setComponentPreset(lumen::ComponentPreset::Mirror);
+    require(editor.status().primitive == lumen::EditorPrimitive::Wall,
+            "add primitive palette should update editor state");
+    require(editor.status().componentPreset == lumen::ComponentPreset::Mirror,
+            "component palette should update editor state");
+    editor.handleKey("5");
+    require(editor.status().message.find("component preset")
+                != std::string::npos,
+            "tool selection should explain the next component action");
+
+    const lumen::VoxelKey eraseKey =
+        lumen::addressFor({3.0, 0.0, 3.0}).key;
+    editor.addVoxel({3.0, 0.0, 3.0});
+    require(store.snapshot().world->voxels.contains(eraseKey),
+            "erase fixture voxel should exist");
+    editor.eraseVoxel(eraseKey);
+    require(!store.snapshot().world->voxels.contains(eraseKey),
+            "ray-picked erase should remove the exact voxel key");
+
+    const lumen::VoxelKey paintKey =
+        lumen::addressFor({4.0, 0.0, 4.0}).key;
+    editor.addVoxel({4.0, 0.0, 4.0});
+    editor.paintVoxel(paintKey, lumen::SemanticClass::Fixture);
+    require(store.snapshot().world->voxels.at(paintKey).semantic
+                == lumen::SemanticClass::Fixture,
+            "paint should update the exact ray-picked voxel");
+
+    bool rejectedInvalidTopology = false;
+    try {
+        lumen::EditorMesh invalid = zoneMesh;
+        invalid.edges.push_back({0, 99});
+        editor.updateEntityMesh("zone", invalid);
+    } catch (const std::invalid_argument&) {
+        rejectedInvalidTopology = true;
+    }
+    require(rejectedInvalidTopology,
+            "mesh edits with dangling topology should be rejected");
+
+    lumen::SpatialEntity lockedEntity;
+    lockedEntity.id = "locked-reference";
+    lockedEntity.kind = lumen::EntityKind::Furniture;
+    lockedEntity.closedBounds = {{-2.0, 0.0, -2.0}, {-1.0, 1.0, -1.0}};
+    lockedEntity.locked = true;
+    const lumen::EditorMesh lockedMesh =
+        lumen::boxMesh(lockedEntity.closedBounds);
+    lockedEntity.controlVertices = lockedMesh.vertices;
+    lockedEntity.controlEdges = lockedMesh.edges;
+    lockedEntity.controlFaces = lockedMesh.faces;
+    editor.placeComponent(lockedEntity);
+    const std::uint64_t lockedRevision = store.snapshot().revision;
+    editor.deleteSelection();
+    require(store.snapshot().revision == lockedRevision
+                && store.snapshot().world->entities.contains("locked-reference"),
+            "delete should inspect but never mutate a locked component");
+    bool rejectedLockedMesh = false;
+    try {
+        editor.updateEntityMesh("locked-reference", lockedMesh);
+    } catch (const std::invalid_argument&) {
+        rejectedLockedMesh = true;
+    }
+    require(rejectedLockedMesh,
+            "locked components should reject topology changes");
+
+    editor.setSelection("door");
+    editor.deleteSelection();
+    require(!store.snapshot().world->entities.contains("door"),
+            "delete selection should remove the selected component");
+    editor.handleKey("Ctrl+Z");
+    require(store.snapshot().world->entities.contains("door"),
+            "deleting a component should be undoable");
 }
 
 void testMobileSpoolAndPreviewRecovery() {

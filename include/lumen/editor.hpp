@@ -19,6 +19,22 @@ enum class EditorTool {
 };
 
 enum class DisplayMode { Voxels, Smooth };
+enum class EditorSelectionMode { Object, Vertex, Edge, Face };
+enum class EditorPrimitive { Box, Wall, Slab };
+enum class ComponentPreset {
+    HingedDoor,
+    SlidingDoor,
+    Window,
+    Mirror,
+    Furniture,
+    Camera,
+};
+
+struct EditorMesh {
+    std::vector<Vec3> vertices;
+    std::vector<std::array<std::uint16_t, 2>> edges;
+    std::vector<std::vector<std::uint16_t>> faces;
+};
 
 struct EditorCamera {
     Vec3 position{4.0, 3.0, -6.0};
@@ -43,6 +59,10 @@ struct EditorStatus {
     double brushSizeM{0.25};
     bool simulationPlaying{};
     std::optional<std::string> selection;
+    std::optional<std::size_t> selectedElement;
+    EditorSelectionMode selectionMode{EditorSelectionMode::Object};
+    EditorPrimitive primitive{EditorPrimitive::Box};
+    ComponentPreset componentPreset{ComponentPreset::HingedDoor};
     std::string message;
 };
 
@@ -67,9 +87,21 @@ public:
         double degreesPerPixel = 0.25);
     void setCamera(EditorCamera camera);
     void setSelection(std::optional<std::string> id);
+    void setSelectedElement(std::optional<std::size_t> index);
+    void setSelectionMode(EditorSelectionMode mode);
+    void setPrimitive(EditorPrimitive primitive);
+    void setComponentPreset(ComponentPreset preset);
     void addVoxel(const Vec3& point, SemanticClass semantic = SemanticClass::Structure);
     void eraseVoxel(const Vec3& point);
+    void eraseVoxel(const VoxelKey& key);
+    void paintVoxel(const VoxelKey& key, SemanticClass semantic);
     void placeComponent(SpatialEntity component);
+    void updateEntityMesh(const std::string& id, const EditorMesh& mesh);
+    void extrudeEntityFace(
+        const std::string& id,
+        std::size_t faceIndex,
+        double distance);
+    void deleteSelection();
     void setComponentParameter(const std::string& id, double parameter);
     void setCameraFov(double horizontalFovDegrees);
     [[nodiscard]] std::string renderStatus() const;
@@ -87,6 +119,11 @@ private:
 
 [[nodiscard]] std::string toString(EditorTool value);
 [[nodiscard]] std::string toString(DisplayMode value);
+[[nodiscard]] std::string toString(EditorSelectionMode value);
+[[nodiscard]] std::string toString(EditorPrimitive value);
+[[nodiscard]] std::string toString(ComponentPreset value);
+[[nodiscard]] EditorMesh boxMesh(const Aabb& bounds);
+[[nodiscard]] Aabb boundsForVertices(const std::vector<Vec3>& vertices);
 [[nodiscard]] EditorCameraBasis cameraBasis(const EditorCamera& camera);
 [[nodiscard]] bool clipSegmentToCameraDepth(
     const EditorCamera& camera,

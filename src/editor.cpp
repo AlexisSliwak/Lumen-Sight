@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -26,6 +27,83 @@ std::string toString(DisplayMode value) {
     case DisplayMode::Smooth: return "smooth";
     }
     return "unknown";
+}
+
+std::string toString(EditorSelectionMode value) {
+    switch (value) {
+    case EditorSelectionMode::Object: return "object";
+    case EditorSelectionMode::Vertex: return "vertex";
+    case EditorSelectionMode::Edge: return "edge";
+    case EditorSelectionMode::Face: return "face";
+    }
+    return "unknown";
+}
+
+std::string toString(EditorPrimitive value) {
+    switch (value) {
+    case EditorPrimitive::Box: return "box";
+    case EditorPrimitive::Wall: return "wall";
+    case EditorPrimitive::Slab: return "slab";
+    }
+    return "unknown";
+}
+
+std::string toString(ComponentPreset value) {
+    switch (value) {
+    case ComponentPreset::HingedDoor: return "hinged door";
+    case ComponentPreset::SlidingDoor: return "sliding door";
+    case ComponentPreset::Window: return "window";
+    case ComponentPreset::Mirror: return "mirror";
+    case ComponentPreset::Furniture: return "furniture";
+    case ComponentPreset::Camera: return "camera";
+    }
+    return "unknown";
+}
+
+Aabb boundsForVertices(const std::vector<Vec3>& vertices) {
+    if (vertices.empty()) {
+        throw std::invalid_argument("Editable mesh requires vertices");
+    }
+    Vec3 minimum = vertices.front();
+    Vec3 maximum = vertices.front();
+    for (const Vec3& vertex : vertices) {
+        if (!finite(vertex)) {
+            throw std::invalid_argument("Editable mesh vertices must be finite");
+        }
+        minimum = {
+            std::min(minimum.x, vertex.x),
+            std::min(minimum.y, vertex.y),
+            std::min(minimum.z, vertex.z),
+        };
+        maximum = {
+            std::max(maximum.x, vertex.x),
+            std::max(maximum.y, vertex.y),
+            std::max(maximum.z, vertex.z),
+        };
+    }
+    return {minimum, maximum};
+}
+
+EditorMesh boxMesh(const Aabb& bounds) {
+    EditorMesh mesh;
+    mesh.vertices.reserve(8);
+    for (int corner = 0; corner < 8; ++corner) {
+        mesh.vertices.push_back({
+            (corner & 1) != 0 ? bounds.max.x : bounds.min.x,
+            (corner & 2) != 0 ? bounds.max.y : bounds.min.y,
+            (corner & 4) != 0 ? bounds.max.z : bounds.min.z,
+        });
+    }
+    mesh.edges = {
+        {0, 1}, {0, 2}, {0, 4}, {1, 3}, {1, 5}, {2, 3},
+        {2, 6}, {3, 7}, {4, 5}, {4, 6}, {5, 7}, {6, 7},
+    };
+    mesh.faces = {
+        {0, 2, 6, 4}, {1, 5, 7, 3},
+        {0, 4, 5, 1}, {2, 3, 7, 6},
+        {0, 1, 3, 2}, {4, 6, 7, 5},
+    };
+    return mesh;
 }
 
 EditorCameraBasis cameraBasis(const EditorCamera& camera) {
@@ -251,17 +329,15 @@ EditorSession::EditorSession(IWorldStore& store)
           {"W/A/S/D", "Move horizontally"},
           {"Q/E", "Move down/up"},
           {"Shift/Ctrl", "Fast/slow movement"},
-          {"F", "Focus selection"},
-          {"G/R/S", "Translate/rotate/scale"},
           {"1", "Select"},
           {"2", "Add"},
           {"3", "Erase"},
           {"4", "Paint"},
           {"5", "Components"},
           {"6", "Zones"},
-          {"[/]", "Brush size"},
+          {"F1/F2/F3/F4", "Object/vertex/edge/face selection"},
+          {"Alt+1..6", "Choose the active tool preset"},
           {"`", "Toggle voxel/smooth"},
-          {"C", "Camera preview"},
           {"P", "Play/pause simulation"},
           {"Ctrl+Z/Ctrl+Y", "Undo/redo"},
           {"Delete", "Delete selection"},
@@ -284,38 +360,60 @@ void EditorSession::handleKey(const std::string& key, double deltaSeconds) {
     else if (key == "D") moveCameraLocal({1.0, 0.0, 0.0}, deltaSeconds);
     else if (key == "Q") moveCameraLocal({0.0, -1.0, 0.0}, deltaSeconds);
     else if (key == "E") moveCameraLocal({0.0, 1.0, 0.0}, deltaSeconds);
-    else if (key == "1") status_.tool = EditorTool::Select;
-    else if (key == "2") status_.tool = EditorTool::Add;
-    else if (key == "3") status_.tool = EditorTool::Erase;
-    else if (key == "4") status_.tool = EditorTool::Paint;
-    else if (key == "5") status_.tool = EditorTool::Components;
-    else if (key == "6") status_.tool = EditorTool::Zones;
-    else if (key == "[") status_.brushSizeM = std::max(0.0125, status_.brushSizeM * 0.5);
-    else if (key == "]") status_.brushSizeM = std::min(10.0, status_.brushSizeM * 2.0);
-    else if (key == "`") {
+    else if (key == "1") {
+        status_.tool = EditorTool::Select;
+        status_.message = "Select tool ready";
+    } else if (key == "2") {
+        status_.tool = EditorTool::Add;
+        status_.message = "Drag to create the selected primitive";
+    } else if (key == "3") {
+        status_.tool = EditorTool::Erase;
+        status_.message = "Drag across visible geometry to erase";
+    } else if (key == "4") {
+        status_.tool = EditorTool::Paint;
+        status_.message = "Click a visible voxel to paint";
+    } else if (key == "5") {
+        status_.tool = EditorTool::Components;
+        status_.message = "Choose a component preset, then drag to place";
+    } else if (key == "6") {
+        status_.tool = EditorTool::Zones;
+        status_.message = "Drag to create an editable zone";
+    } else if (key == "`") {
         status_.displayMode = status_.displayMode == DisplayMode::Voxels
             ? DisplayMode::Smooth : DisplayMode::Voxels;
+        status_.message = toString(status_.displayMode) + " display";
     } else if (key == "P") {
         status_.simulationPlaying = !status_.simulationPlaying;
+        status_.message = status_.simulationPlaying
+            ? "Simulation playing" : "Simulation paused";
     } else if (key == "Ctrl+Z") {
-        if (store_.canUndo()) store_.undo();
-    } else if (key == "Ctrl+Y") {
-        if (store_.canRedo()) store_.redo();
-    } else if (key == "Delete" && status_.selection) {
-        const auto snapshot = store_.snapshot();
-        if (snapshot.world->entities.contains(*status_.selection)) {
-            store_.apply({transactionId(), "editor", 0,
-                {SetEntityEdit{*status_.selection, std::nullopt}}});
-        } else if (snapshot.world->surfaces.contains(*status_.selection)) {
-            store_.apply({transactionId(), "editor", 0,
-                {SetSurfaceEdit{*status_.selection, std::nullopt}}});
+        if (store_.canUndo()) {
+            store_.undo();
+            status_.message = "Undo";
+        } else {
+            status_.message = "Nothing to undo";
         }
-        status_.selection.reset();
+    } else if (key == "Ctrl+Y") {
+        if (store_.canRedo()) {
+            store_.redo();
+            status_.message = "Redo";
+        } else {
+            status_.message = "Nothing to redo";
+        }
+    } else if (key == "F1") {
+        setSelectionMode(EditorSelectionMode::Object);
+    } else if (key == "F2") {
+        setSelectionMode(EditorSelectionMode::Vertex);
+    } else if (key == "F3") {
+        setSelectionMode(EditorSelectionMode::Edge);
+    } else if (key == "F4") {
+        setSelectionMode(EditorSelectionMode::Face);
+    } else if (key == "Delete" && status_.selection) {
+        deleteSelection();
     } else {
         status_.message = "Unbound key: " + key;
         return;
     }
-    status_.message = key + " applied";
     refreshRevision();
 }
 
@@ -378,9 +476,34 @@ void EditorSession::setCamera(EditorCamera camera) {
 
 void EditorSession::setSelection(std::optional<std::string> id) {
     status_.selection = std::move(id);
+    status_.selectedElement.reset();
     status_.message = status_.selection
         ? "Selected " + *status_.selection
         : "Selection cleared";
+}
+
+void EditorSession::setSelectedElement(std::optional<std::size_t> index) {
+    status_.selectedElement = index;
+    status_.message = index
+        ? "Selected " + toString(status_.selectionMode)
+            + " " + std::to_string(*index)
+        : "Element selection cleared";
+}
+
+void EditorSession::setSelectionMode(EditorSelectionMode mode) {
+    status_.selectionMode = mode;
+    status_.selectedElement.reset();
+    status_.message = toString(mode) + " selection mode";
+}
+
+void EditorSession::setPrimitive(EditorPrimitive primitive) {
+    status_.primitive = primitive;
+    status_.message = toString(primitive) + " primitive";
+}
+
+void EditorSession::setComponentPreset(ComponentPreset preset) {
+    status_.componentPreset = preset;
+    status_.message = toString(preset) + " preset";
 }
 
 void EditorSession::addVoxel(const Vec3& point, SemanticClass semantic) {
@@ -400,11 +523,38 @@ void EditorSession::addVoxel(const Vec3& point, SemanticClass semantic) {
 }
 
 void EditorSession::eraseVoxel(const Vec3& point) {
+    eraseVoxel(addressFor(point, status_.precision).key);
+}
+
+void EditorSession::eraseVoxel(const VoxelKey& key) {
+    if (!store_.snapshot().world->voxels.contains(key)) {
+        status_.message = "No voxel to erase";
+        return;
+    }
     store_.apply({
         transactionId(), "editor", 0,
-        {SetVoxelEdit{addressFor(point, status_.precision).key, std::nullopt}},
+        {SetVoxelEdit{key, std::nullopt}},
     });
     status_.message = "Voxel erased";
+    refreshRevision();
+}
+
+void EditorSession::paintVoxel(const VoxelKey& key, SemanticClass semantic) {
+    const auto snapshot = store_.snapshot();
+    const auto found = snapshot.world->voxels.find(key);
+    if (found == snapshot.world->voxels.end()) {
+        status_.message = "No voxel to paint";
+        return;
+    }
+    VoxelCell changed = found->second;
+    changed.semantic = semantic;
+    changed.provenance = Provenance::Authored;
+    changed.locked = true;
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetVoxelEdit{key, changed}},
+    });
+    status_.message = "Voxel painted";
     refreshRevision();
 }
 
@@ -418,7 +568,152 @@ void EditorSession::placeComponent(SpatialEntity component) {
         {SetEntityEdit{id, std::move(component)}},
     });
     status_.selection = id;
-    status_.message = "Component placed";
+    status_.selectedElement.reset();
+    const auto placedSnapshot = store_.snapshot();
+    const auto placed = placedSnapshot.world->entities.find(id);
+    status_.message = placed != placedSnapshot.world->entities.end()
+        && !placed->second.editorType.empty()
+        ? placed->second.editorType
+            + (placed->second.kind == EntityKind::LightZone
+                ? " created" : " placed")
+        : "Component placed";
+    refreshRevision();
+}
+
+void EditorSession::updateEntityMesh(const std::string& id, const EditorMesh& mesh) {
+    const auto snapshot = store_.snapshot();
+    const auto found = snapshot.world->entities.find(id);
+    if (found == snapshot.world->entities.end()) {
+        throw std::out_of_range("Unknown component: " + id);
+    }
+    if (found->second.locked) {
+        throw std::invalid_argument("Locked components cannot be reshaped");
+    }
+    for (const auto& edge : mesh.edges) {
+        if (edge[0] >= mesh.vertices.size() || edge[1] >= mesh.vertices.size()) {
+            throw std::invalid_argument("Editable edge index is out of range");
+        }
+    }
+    for (const auto& face : mesh.faces) {
+        if (face.size() < 3) {
+            throw std::invalid_argument("Editable faces require at least three vertices");
+        }
+        for (const std::uint16_t index : face) {
+            if (index >= mesh.vertices.size()) {
+                throw std::invalid_argument("Editable face index is out of range");
+            }
+        }
+    }
+    SpatialEntity changed = found->second;
+    changed.controlVertices = mesh.vertices;
+    changed.controlEdges = mesh.edges;
+    changed.controlFaces = mesh.faces;
+    changed.closedBounds = boundsForVertices(mesh.vertices);
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetEntityEdit{id, changed}},
+    });
+    status_.message = "Mesh updated";
+    refreshRevision();
+}
+
+void EditorSession::extrudeEntityFace(
+    const std::string& id,
+    std::size_t faceIndex,
+    double distance) {
+    const auto snapshot = store_.snapshot();
+    const auto found = snapshot.world->entities.find(id);
+    if (found == snapshot.world->entities.end()) {
+        throw std::out_of_range("Unknown component: " + id);
+    }
+    const SpatialEntity& entity = found->second;
+    if (faceIndex >= entity.controlFaces.size()
+        || entity.controlFaces[faceIndex].size() < 3) {
+        throw std::out_of_range("Unknown editable face");
+    }
+    EditorMesh mesh{
+        entity.controlVertices,
+        entity.controlEdges,
+        entity.controlFaces,
+    };
+    const std::vector<std::uint16_t> sourceFace = mesh.faces[faceIndex];
+    const Vec3 a = mesh.vertices[sourceFace[0]];
+    const Vec3 b = mesh.vertices[sourceFace[1]];
+    const Vec3 c = mesh.vertices[sourceFace[2]];
+    Vec3 normal = normalized({
+        (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y),
+        (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z),
+        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x),
+    });
+    Vec3 faceCenter{};
+    for (const std::uint16_t index : sourceFace) {
+        faceCenter = faceCenter + mesh.vertices[index];
+    }
+    faceCenter = faceCenter / static_cast<double>(sourceFace.size());
+    if (dot(normal, faceCenter - entity.closedBounds.center()) < 0.0) {
+        normal = normal * -1.0;
+    }
+    std::vector<std::uint16_t> extruded;
+    extruded.reserve(sourceFace.size());
+    for (const std::uint16_t index : sourceFace) {
+        if (mesh.vertices.size() >=
+            static_cast<std::size_t>(std::numeric_limits<std::uint16_t>::max())) {
+            throw std::length_error("Editable mesh vertex limit reached");
+        }
+        extruded.push_back(static_cast<std::uint16_t>(mesh.vertices.size()));
+        mesh.vertices.push_back(mesh.vertices[index] + normal * distance);
+    }
+    mesh.faces[faceIndex] = extruded;
+    for (std::size_t index = 0; index < sourceFace.size(); ++index) {
+        const std::size_t next = (index + 1) % sourceFace.size();
+        mesh.edges.push_back({extruded[index], extruded[next]});
+        mesh.edges.push_back({sourceFace[index], extruded[index]});
+        mesh.faces.push_back({
+            sourceFace[index], sourceFace[next],
+            extruded[next], extruded[index],
+        });
+    }
+    updateEntityMesh(id, mesh);
+    status_.selectedElement = faceIndex;
+    status_.message = "Face extruded";
+}
+
+void EditorSession::deleteSelection() {
+    if (!status_.selection) return;
+    const auto snapshot = store_.snapshot();
+    const std::string id = *status_.selection;
+    if (snapshot.world->entities.contains(id)) {
+        if (snapshot.world->entities.at(id).locked) {
+            status_.message = "Selection is locked";
+            return;
+        }
+        store_.apply({transactionId(), "editor", 0,
+            {SetEntityEdit{id, std::nullopt}}});
+    } else if (snapshot.world->surfaces.contains(id)) {
+        if (snapshot.world->surfaces.at(id).locked) {
+            status_.message = "Selection is locked";
+            return;
+        }
+        store_.apply({transactionId(), "editor", 0,
+            {SetSurfaceEdit{id, std::nullopt}}});
+    } else if (id.starts_with("voxel:")) {
+        for (const auto& [key, cell] : snapshot.world->voxels) {
+            static_cast<void>(cell);
+            const std::string candidate =
+                "voxel:" + std::to_string(key.chunk.x) + ','
+                + std::to_string(key.chunk.y) + ','
+                + std::to_string(key.chunk.z) + ':'
+                + std::to_string(key.localIndex);
+            if (candidate == id) {
+                store_.apply({transactionId(), "editor", 0,
+                    {SetVoxelEdit{key, std::nullopt}}});
+                break;
+            }
+        }
+    }
+    status_.selection.reset();
+    status_.selectedElement.reset();
+    status_.message = "Selection deleted";
     refreshRevision();
 }
 

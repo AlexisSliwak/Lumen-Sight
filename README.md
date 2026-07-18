@@ -50,9 +50,11 @@ rotate the view, hold any combination of `WASD` plus `Q/E` for smooth diagonal
 movement, and scroll to change FOV. Vertical middle-mouse motion follows the
 drag direction. The camera-relative input loop uses fixed 1/120-second steps,
 normalizes combined directions, and presents through the Windows compositor.
-Choose tools with `1`–`6`, then
-left-click in the viewport to select, add, erase, paint, or place components
-and light zones. Clicking a selected door again toggles it open or closed.
+Choose tools with `1`–`6`. Add, Component, and Zone use drag-sized previews;
+Erase removes exact ray-hit voxels; Select exposes object, vertex, edge, and
+face handles. Use Select plus `Delete` for whole objects, and double-click a
+hinged or sliding door to toggle it open or closed. Locked sheets are selected
+normally, while `Alt+click` cycles to geometry behind them.
 Camera-following XY, XZ, and YZ grids keep all three world axes readable.
 Surfaces intersecting the camera are near-plane clipped and fade to a
 low-opacity contact overlay instead of abruptly disappearing.
@@ -62,7 +64,9 @@ screen projection. The visible grid window is anchored to 16 m world chunks,
 so ordinary camera movement never changes line identity or feeds enormous
 off-screen coordinates into the Windows rasterizer.
 
-The portable editor exposes the same transactions and controls:
+The portable editor is a deterministic, low-level voxel and transaction shell.
+It is useful in scripts and terminals, but the graphical primitive, component,
+and topology tools live in `lumen_editor_native`:
 
 ```powershell
 ./build/lumen_editor.exe
@@ -86,6 +90,7 @@ Run individual hardware-free services:
 ./build/lumen_reconstruct.exe 30
 ./build/lumen_mobile_sim.exe
 ./build/lumen_sim.exe scenarios/06_patch_policy.sim
+./build/lumen_sim.exe scenarios/07_editor_mesh_tools.sim
 node tools/mock-home-assistant.mjs
 ```
 
