@@ -29,10 +29,12 @@ CaptureGuidance assessCaptureQuality(
 
 void CaptureSpool::append(FramePacket frame) {
     entries_.push_back({std::move(frame), false});
+    ++pendingCount_;
 }
 
 std::vector<FramePacket> CaptureSpool::pending(std::size_t maximum) const {
     std::vector<FramePacket> result;
+    if (maximum == 0) return result;
     result.reserve(std::min(maximum, entries_.size()));
     for (const Entry& entry : entries_) {
         if (!entry.uploaded) {
@@ -46,7 +48,10 @@ std::vector<FramePacket> CaptureSpool::pending(std::size_t maximum) const {
 void CaptureSpool::acknowledge(const std::string& captureId) {
     for (Entry& entry : entries_) {
         if (entry.frame.captureId == captureId) {
-            entry.uploaded = true;
+            if (!entry.uploaded) {
+                entry.uploaded = true;
+                --pendingCount_;
+            }
             break;
         }
     }
@@ -56,9 +61,7 @@ void CaptureSpool::acknowledge(const std::string& captureId) {
 }
 
 std::size_t CaptureSpool::pendingCount() const {
-    return static_cast<std::size_t>(std::count_if(
-        entries_.begin(), entries_.end(),
-        [](const Entry& entry) { return !entry.uploaded; }));
+    return pendingCount_;
 }
 
 void CaptureSpool::acceptPreview(PreviewChunk chunk) {

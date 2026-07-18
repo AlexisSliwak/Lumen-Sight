@@ -150,6 +150,9 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /closed-solid back-face culling/);
   assert.match(html, /scanline depth updates/);
   assert.match(html, /without changing frontmost ownership/);
+  assert.match(html, /does not run a person model on camera pixels/);
+  assert.match(html, /no production person detector is installed/);
+  assert.match(html, /image-to-light bridge is complete/);
   assert.match(html, /File → Save/);
   assert.match(html, /Open Layout/);
   assert.match(html, /New Default Home/);

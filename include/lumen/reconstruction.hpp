@@ -82,7 +82,8 @@ public:
 
 private:
     std::uint64_t baseRevision_{};
-    std::vector<FramePacket> frames_;
+    std::size_t submittedFrames_{};
+    std::int64_t firstTimestampNs_{};
     std::deque<WorldPatchPacket> patches_;
     std::deque<PreviewChunk> previews_;
 };

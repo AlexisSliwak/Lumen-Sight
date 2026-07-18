@@ -288,7 +288,23 @@ public:
     [[nodiscard]] bool occupied(const Vec3& point) const override;
 
 private:
+    struct CompiledVoxel {
+        Aabb bounds;
+        std::string id;
+        Material material{Material::Solid};
+    };
+
+    struct CompiledEntity {
+        Aabb bounds;
+        std::string id;
+        Material material{Material::Solid};
+        bool dynamic{};
+    };
+
     WorldSnapshot snapshot_;
+    std::vector<CompiledVoxel> occupiedVoxels_;
+    std::vector<const SurfacePrimitive*> activeSurfaces_;
+    std::vector<CompiledEntity> activeEntities_;
 };
 
 [[nodiscard]] VoxelAddress addressFor(

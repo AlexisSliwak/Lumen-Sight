@@ -317,6 +317,12 @@ Aabb SpatialEntity::currentBounds() const {
     const double amount = std::clamp(parameter, 0.0, 1.0);
     const Vec3 offset = openOffset * amount;
     const Vec3 angles = openRotationDegrees * (amount * radians);
+    const double pitchCosine = std::cos(angles.x);
+    const double pitchSine = std::sin(angles.x);
+    const double yawCosine = std::cos(angles.y);
+    const double yawSine = std::sin(angles.y);
+    const double rollCosine = std::cos(angles.z);
+    const double rollSine = std::sin(angles.z);
     const Vec3 pivot = closedBounds.min;
     Vec3 minimum{
         std::numeric_limits<double>::infinity(),
@@ -337,17 +343,17 @@ Aabb SpatialEntity::currentBounds() const {
         point = point - pivot;
         point = {
             point.x,
-            point.y * std::cos(angles.x) - point.z * std::sin(angles.x),
-            point.y * std::sin(angles.x) + point.z * std::cos(angles.x),
+            point.y * pitchCosine - point.z * pitchSine,
+            point.y * pitchSine + point.z * pitchCosine,
         };
         point = {
-            point.x * std::cos(angles.y) + point.z * std::sin(angles.y),
+            point.x * yawCosine + point.z * yawSine,
             point.y,
-            -point.x * std::sin(angles.y) + point.z * std::cos(angles.y),
+            -point.x * yawSine + point.z * yawCosine,
         };
         point = {
-            point.x * std::cos(angles.z) - point.y * std::sin(angles.z),
-            point.x * std::sin(angles.z) + point.y * std::cos(angles.z),
+            point.x * rollCosine - point.y * rollSine,
+            point.x * rollSine + point.y * rollCosine,
             point.z,
         };
         point = point + pivot + offset;
@@ -458,7 +464,8 @@ EvaluatedPersonPose evaluatePersonPose(
 }
 
 Aabb personPathSweptBounds(const SpatialEntity& entity) {
-    Aabb swept = entity.currentBounds();
+    const Aabb current = entity.currentBounds();
+    Aabb swept = current;
     if (!entity.personPath) {
         return swept;
     }
@@ -467,8 +474,8 @@ Aabb personPathSweptBounds(const SpatialEntity& entity) {
         throw std::invalid_argument("Invalid person path: " + reason);
     }
     for (const PersonPathKeyframe& keyframe : entity.personPath->keyframes) {
-        const Vec3 minimum = entity.currentBounds().min + keyframe.positionOffset;
-        const Vec3 maximum = entity.currentBounds().max + keyframe.positionOffset;
+        const Vec3 minimum = current.min + keyframe.positionOffset;
+        const Vec3 maximum = current.max + keyframe.positionOffset;
         swept.min = {
             std::min(swept.min.x, minimum.x),
             std::min(swept.min.y, minimum.y),
@@ -788,6 +795,36 @@ SpatialQuery::SpatialQuery(WorldSnapshot snapshot)
     if (!snapshot_.world) {
         throw std::invalid_argument("SpatialQuery requires a world snapshot");
     }
+    occupiedVoxels_.reserve(snapshot_.world->voxels.size());
+    for (const auto& [key, cell] : snapshot_.world->voxels) {
+        if (cell.occupancy < 0.5F) continue;
+        occupiedVoxels_.push_back({
+            voxelBounds(key),
+            "voxel:" + std::to_string(key.chunk.x) + ','
+                + std::to_string(key.chunk.y) + ','
+                + std::to_string(key.chunk.z) + ':'
+                + std::to_string(key.localIndex),
+            cell.material,
+        });
+    }
+    activeSurfaces_.reserve(snapshot_.world->surfaces.size());
+    for (const auto& [id, surface] : snapshot_.world->surfaces) {
+        static_cast<void>(id);
+        if (surface.active && surface.vertices.size() >= 3) {
+            activeSurfaces_.push_back(&surface);
+        }
+    }
+    activeEntities_.reserve(snapshot_.world->entities.size());
+    for (const auto& [id, entity] : snapshot_.world->entities) {
+        if (!entity.active) continue;
+        activeEntities_.push_back({
+            entity.currentBounds(),
+            id,
+            entity.kind == EntityKind::Mirror
+                ? Material::Mirror : Material::Solid,
+            entity.dynamic,
+        });
+    }
 }
 
 std::optional<SpatialHit> SpatialQuery::firstHit(
@@ -797,38 +834,39 @@ std::optional<SpatialHit> SpatialQuery::firstHit(
         return std::nullopt;
     }
     std::optional<SpatialHit> closest;
+    const Vec3 span = end - start;
     const auto consider = [&](SpatialHit candidate) {
         if (!closest || candidate.segmentT < closest->segmentT) {
             closest = std::move(candidate);
         }
     };
 
-    for (const auto& [key, cell] : snapshot_.world->voxels) {
-        if (cell.occupancy < 0.5F) continue;
-        const std::string id =
-            "voxel:" + std::to_string(key.chunk.x) + ',' + std::to_string(key.chunk.y)
-            + ',' + std::to_string(key.chunk.z) + ':' + std::to_string(key.localIndex);
-        if (ignored(id, ignoredObjects)) continue;
-        const Aabb bounds = voxelBounds(key);
-        const std::optional<double> hit = segmentAabbHit(start, end, bounds);
+    for (const CompiledVoxel& voxel : occupiedVoxels_) {
+        if (ignored(voxel.id, ignoredObjects)) continue;
+        const std::optional<double> hit =
+            segmentAabbHit(start, end, voxel.bounds);
         if (hit) {
-            consider({*hit, start + (end - start) * *hit, {}, id, cell.material, false});
+            consider({
+                *hit, start + span * *hit, {}, voxel.id,
+                voxel.material, false,
+            });
         }
     }
-    for (const auto& [id, surface] : snapshot_.world->surfaces) {
-        if (ignored(id, ignoredObjects)) continue;
-        if (const auto hit = segmentSurfaceHit(start, end, surface)) {
+    for (const SurfacePrimitive* surface : activeSurfaces_) {
+        if (ignored(surface->id, ignoredObjects)) continue;
+        if (const auto hit = segmentSurfaceHit(start, end, *surface)) {
             consider(*hit);
         }
     }
-    for (const auto& [id, entity] : snapshot_.world->entities) {
-        if (!entity.active || ignored(id, ignoredObjects)) continue;
+    for (const CompiledEntity& entity : activeEntities_) {
+        if (ignored(entity.id, ignoredObjects)) continue;
         const std::optional<double> hit =
-            segmentAabbHit(start, end, entity.currentBounds());
+            segmentAabbHit(start, end, entity.bounds);
         if (hit) {
-            const Material material = entity.kind == EntityKind::Mirror
-                ? Material::Mirror : Material::Solid;
-            consider({*hit, start + (end - start) * *hit, {}, id, material, entity.dynamic});
+            consider({
+                *hit, start + span * *hit, {}, entity.id,
+                entity.material, entity.dynamic,
+            });
         }
     }
     return closest;

@@ -44,6 +44,23 @@ std::vector<std::array<std::uint16_t, 2>> firstEncounterEdges(
     return result;
 }
 
+class RecordingSpatialQuery final : public lumen::ISpatialQuery {
+public:
+    [[nodiscard]] std::optional<lumen::SpatialHit> firstHit(
+        const lumen::Vec3& start,
+        const lumen::Vec3& end,
+        const std::vector<std::string>&) const override {
+        rays.emplace_back(start, end);
+        return std::nullopt;
+    }
+
+    [[nodiscard]] bool occupied(const lumen::Vec3&) const override {
+        return false;
+    }
+
+    mutable std::vector<std::pair<lumen::Vec3, lumen::Vec3>> rays;
+};
+
 void testNegativeChunkCoordinates() {
     const lumen::VoxelAddress address =
         lumen::addressFor({-0.001, -1.601, 3.2}, lumen::PrecisionLevel::Base);
@@ -410,6 +427,100 @@ void testSyntheticRenderer() {
         query, {{0.0, 0.5, -2.0}, {-20.0, 0.0, 0.0}}, intrinsics, 32, 18);
     require(frame.rgb.size() == 32U * 18U * 3U, "synthetic RGB dimensions should match");
     require(frame.depthM.size() == 32U * 18U, "synthetic depth dimensions should match");
+
+    RecordingSpatialQuery recording;
+    intrinsics.width = 1;
+    intrinsics.height = 1;
+    intrinsics.focalX = 1.0;
+    intrinsics.focalY = 1.0;
+    intrinsics.farM = 7.0;
+    static_cast<void>(lumen::SyntheticRenderer::render(
+        recording, {{1.0, 2.0, 3.0}, {0.0, 90.0, 0.0}},
+        intrinsics, 1, 1));
+    require(recording.rays.size() == 1,
+            "one synthetic pixel should cast exactly one spatial ray");
+    require(
+        lumen::distance(recording.rays.front().first, {1.0, 2.0, 3.0})
+                < 1e-12
+            && lumen::distance(recording.rays.front().second, {8.0, 2.0, 3.0})
+                < 1e-12,
+        "camera rotation should be applied once to the calibrated center ray");
+}
+
+void testCompiledSpatialQueryHitSemantics() {
+    lumen::SpatialWorld world;
+    lumen::VoxelCell occupied;
+    occupied.occupancy = 0.5F;
+    occupied.material = lumen::Material::Mirror;
+    const lumen::VoxelKey voxel =
+        lumen::addressFor({1.01, 0.51, 0.51}).key;
+    world.voxels.emplace(voxel, occupied);
+
+    lumen::SurfacePrimitive surface;
+    surface.id = "sheet";
+    surface.vertices = {
+        {2.0, 0.0, 0.0},
+        {2.0, 1.0, 0.0},
+        {2.0, 1.0, 1.0},
+        {2.0, 0.0, 1.0},
+    };
+    surface.normal = {1.0, 0.0, 0.0};
+    surface.material = lumen::Material::Solid;
+    world.surfaces.emplace(surface.id, surface);
+
+    lumen::SpatialEntity entity;
+    entity.id = "dynamic";
+    entity.kind = lumen::EntityKind::Mirror;
+    entity.closedBounds = {{3.0, 0.0, 0.0}, {3.5, 1.0, 1.0}};
+    entity.dynamic = true;
+    world.entities.emplace(entity.id, entity);
+    lumen::InMemoryWorldStore store(std::move(world));
+    lumen::SpatialQuery query(store.snapshot());
+
+    const std::string voxelId =
+        "voxel:" + std::to_string(voxel.chunk.x) + ','
+        + std::to_string(voxel.chunk.y) + ','
+        + std::to_string(voxel.chunk.z) + ':'
+        + std::to_string(voxel.localIndex);
+    const lumen::Vec3 start{0.0, 0.5, 0.5};
+    const lumen::Vec3 end{4.0, 0.5, 0.5};
+    const auto first = query.firstHit(start, end);
+    require(first && first->objectId == voxelId
+                && first->material == lumen::Material::Mirror,
+            "compiled queries should retain occupied voxel order and material");
+    const auto second = query.firstHit(start, end, {voxelId});
+    require(second && second->objectId == "sheet",
+            "ignored compiled voxels should reveal the next surface");
+    const auto third = query.firstHit(start, end, {voxelId, "sheet"});
+    require(third && third->objectId == "dynamic"
+                && third->dynamic
+                && third->material == lumen::Material::Mirror,
+            "compiled entities should retain dynamic and mirror metadata");
+}
+
+void testSimulatedWorkerUsesBoundedFrameState() {
+    lumen::SimulatedReconstructionWorker worker(11);
+    for (int index = 0; index < 35; ++index) {
+        lumen::FramePacket frame;
+        frame.captureId = "capture-" + std::to_string(index);
+        frame.monotonicTimestampNs =
+            static_cast<std::int64_t>(index) * 125'000'000LL;
+        worker.submit(std::move(frame));
+    }
+
+    std::size_t previewCount{};
+    while (worker.pollPreview()) ++previewCount;
+    require(previewCount == 35,
+            "simulated reconstruction should retain one preview per frame");
+    const auto patch = worker.pollPatch();
+    require(patch
+                && patch->transactionId == "simulated-patch-capture-29"
+                && patch->baseRevision == 11
+                && patch->qualifiedFrames == 30
+                && patch->evidenceSpanNs == 29LL * 125'000'000LL,
+            "bounded worker state should preserve the exact 30-frame patch");
+    require(!worker.pollPatch(),
+            "the simulated worker should emit only the original patch");
 }
 
 void testEditorAndDoor() {
@@ -1283,8 +1394,13 @@ void testMobileSpoolAndPreviewRecovery() {
         spool.append(frame);
     }
     require(spool.pendingCount() == 4, "offline frames should remain pending");
+    require(spool.pending(0).empty(),
+            "a zero-sized upload batch should contain no frames");
     spool.acknowledge("frame-0");
     require(spool.pendingCount() == 3, "acknowledged frame should leave the spool");
+    spool.acknowledge("frame-0");
+    require(spool.pendingCount() == 3,
+            "repeated acknowledgment should not change the pending count");
     lumen::PreviewChunk revisionOne;
     revisionOne.worldRevision = 1;
     revisionOne.chunk = {0, 0, 0, lumen::PrecisionLevel::Base};
@@ -1329,6 +1445,10 @@ int main() {
         {"patch_policy_and_undo", testPatchPolicyAndUndo},
         {"clutter_policy", testClutterPolicy},
         {"synthetic_renderer", testSyntheticRenderer},
+        {"compiled_spatial_query_hit_semantics",
+         testCompiledSpatialQueryHitSemantics},
+        {"simulated_worker_uses_bounded_frame_state",
+         testSimulatedWorkerUsesBoundedFrameState},
         {"editor_and_door", testEditorAndDoor},
         {"modern_editor_scene_and_collections", testModernEditorSceneAndCollections},
         {"snap_axis_constraints_and_live_visibility_bridge",

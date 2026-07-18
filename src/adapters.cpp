@@ -2,13 +2,16 @@
 
 #include <functional>
 #include <iomanip>
+#include <iterator>
 #include <sstream>
 #include <utility>
 
 namespace lumen {
 
 VectorFrameSource::VectorFrameSource(std::vector<FramePacket> frames)
-    : frames_(frames.begin(), frames.end()) {}
+    : frames_(
+          std::make_move_iterator(frames.begin()),
+          std::make_move_iterator(frames.end())) {}
 
 std::optional<FramePacket> VectorFrameSource::nextFrame() {
     if (frames_.empty()) return std::nullopt;

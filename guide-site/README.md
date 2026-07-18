@@ -64,3 +64,8 @@ widescreen projection, partial zone-volume sampling, and constrained snap
 movement. The native viewport also reuses render targets and uses closed-solid
 face culling plus scanline depth updates so close-up objects remain responsive
 without changing depth ownership.
+
+The capture/reconstruction section distinguishes the implemented simulator from
+the production adapter contract. The built-in inference fixture does not read
+camera pixels, no person/pose model is installed, and no image-to-light bridge
+is presented as complete.

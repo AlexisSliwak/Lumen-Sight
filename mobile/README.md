@@ -5,6 +5,10 @@ shared C++ capture core. The app is intentionally useful before a camera or
 worker exists: its preview, network state, capture guidance, and resumable spool
 can all be driven by the simulator.
 
+The current Flutter screen does not acquire camera pixels or invoke an ML
+person detector. Those remain production platform-adapter work; simulated
+people in the editor do not imply that a mobile image-to-person path exists.
+
 The production platform shells should bind:
 
 - Android CameraX, ARCore depth/poses, and the native C++ library;

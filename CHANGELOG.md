@@ -2,6 +2,12 @@
 
 ## 0.7.0
 
+- Accelerated synthetic image and spatial processing. Camera Euler
+  coefficients are calculated once per rendered frame, immutable spatial
+  queries precompile occupied voxel IDs/bounds and active entity bounds, frame
+  sources move queued metadata, the simulated worker retains only its bounded
+  evidence summary, and the mobile spool reports pending counts in constant
+  time with correct zero-sized batches.
 - Reused native-editor GDI pens, brushes, and fonts by visual style instead of
   creating and deleting Windows kernel objects for every grid line, mesh edge,
   marker, button, and text label on every repaint.

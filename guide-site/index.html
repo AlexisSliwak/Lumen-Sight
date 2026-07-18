@@ -247,7 +247,9 @@
           <p>
             A quality-first walkthrough produces previews while it works, but only
             commits geometry after pose, time, confidence, and viewpoint evidence
-            agree. RGB-only scans need a real scale anchor.
+            agree. RGB-only scans need a real scale anchor. This is the production
+            adapter contract: today's built-in demo uses synthetic geometry and
+            metadata fixtures; it does not run a person model on camera pixels.
           </p>
         </div>
         <div class="capture-sources">
@@ -259,7 +261,7 @@
         <ol class="pipeline-list">
           <li><span>01</span><div><strong>Qualify frames</strong><p>Reject blur, darkness, duplicates, wild motion, and weak overlap.</p></div><b>LOCAL</b></li>
           <li><span>02</span><div><strong>Recover pose + scale</strong><p>Use calibration, multi-view geometry, optional AR hints, and metric anchors.</p></div><b>QUALITY FIRST</b></li>
-          <li><span>03</span><div><strong>Infer depth + semantics</strong><p>Sensor depth wins; model output stays confidence-weighted and replaceable.</p></div><b>MODEL REGISTRY</b></li>
+          <li><span>03</span><div><strong>Infer depth + semantics</strong><p>Sensor depth wins; future model output stays confidence-weighted and replaceable.</p></div><b>ADAPTER CONTRACT</b></li>
           <li><span>04</span><div><strong>Fuse sparse volume</strong><p>TSDF, occupancy, provenance, surfaces, and major dynamic entities.</p></div><b>C++</b></li>
           <li><span>05</span><div><strong>Publish a patch</strong><p>Preview immediately; commit only after evidence crosses the policy.</p></div><b>UNDOABLE</b></li>
         </ol>
@@ -571,7 +573,7 @@ at 175ms expect light=above:on command=above:on</code></pre>
           <article>
             <span>LICENSED</span>
             <h3>Models are replaceable packages.</h3>
-            <p>The runtime selects a declared inference provider. Restricted weights are not silently bundled, and synthetic inference keeps tests independent.</p>
+            <p>The manifest records reviewed candidates, but no production person detector is installed. The synthetic inference fixture never reads pixels, keeping tests independent without pretending the image-to-light bridge is complete.</p>
           </article>
           <article>
             <span>OBSERVABLE</span>

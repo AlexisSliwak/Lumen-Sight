@@ -330,6 +330,17 @@ same `FramePacket`, `PreviewChunk`, `WorldPatchPacket`, `IReconstructionWorker`,
 and `ReconstructionCoordinator` contracts intended for OpenCV, COLMAP,
 Open3D/OpenVDB, Embree, and ONNX Runtime adapters.
 
+This does not currently run a production ML person detector. The built-in
+inference fake checks frame metadata and emits a deterministic fixture without
+opening the RGB path, and its `PersonObservationPacket` output is not yet wired
+into an executable image-to-light pipeline. The native editor's people are
+authored simulation entities. A production adapter must decode and rectify an
+image, locate body/head keypoints, recover metric camera-space position, apply
+the calibrated camera-to-world transform to position and gaze, validate
+confidence and timestamps, and only then submit an `Observation` to the
+existing filter/fuse/visibility oracle. `models/README.md` tracks this boundary
+explicitly.
+
 A live patch commits only when it has:
 
 - confidence at least `0.95`;

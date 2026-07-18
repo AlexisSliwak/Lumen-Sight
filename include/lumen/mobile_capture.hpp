@@ -44,6 +44,7 @@ private:
         bool uploaded{};
     };
     std::deque<Entry> entries_;
+    std::size_t pendingCount_{};
     std::uint64_t previewRevision_{};
     std::map<ChunkKey, PreviewChunk> previewChunks_;
 };

@@ -8,22 +8,20 @@ commands. They do not acquire images, read wall time, perform network I/O, or
 contact devices.
 
 ```text
-IFrameSource -> IInferenceBackend -> IReconstructionWorker
-                                         |
-                                         v
-                           WorldPatchPacket / PreviewChunk
-                                         |
-                                         v
-                           IWorldStore -> WorldSnapshot
-                                         |
-                                         v
- observations -> filter -> fuse -> spatial query -> hysteresis
-                                         |
-                                         v
-                                  IOutputAdapter
+FramePacket -> IInferenceBackend mock -> InferenceResult (fixture only today)
+           \-> IReconstructionWorker -> WorldPatchPacket / PreviewChunk
+                                                |
+                                                v
+                                  IWorldStore -> WorldSnapshot
+                                                |
+                                                v
+observations -> filter -> fuse -> spatial query -> hysteresis -> IOutputAdapter
 ```
 
 Every arrow can be replaced by a deterministic fake.
+There is not yet an executable consumer that converts inference people into
+core observations; the first line describes a tested interface and mock, not a
+production pixel-to-light path.
 
 ## Coordinates and precision
 
@@ -54,6 +52,13 @@ world seams.
 Queries evaluate all three layers. A zero-thickness surface can occlude a ray
 without becoming a thick voxel slab. A door can move without rewriting the
 reconstructed static field.
+
+`SpatialQuery` compiles immutable per-snapshot ray data when it is constructed:
+occupied voxel bounds and stable IDs, active surfaces in map order, and active
+entity bounds/material flags. Each ray therefore avoids rebuilding IDs and
+transformed bounds. Candidate traversal remains voxel, then surface, then
+entity, with the original strict-nearer replacement rule, so ignored objects
+and equal-distance ownership retain deterministic semantics.
 
 ## Revisions and editing
 
@@ -201,8 +206,23 @@ The built-in path is a deterministic simulator:
    transaction.
 
 `SyntheticRenderer` casts pixels through `ISpatialQuery` and produces repeatable
-RGB/depth buffers. This lets future OpenCV/ONNX adapters compare their results
-against known geometry.
+RGB/depth buffers. Its camera Euler coefficients are computed once per frame
+rather than once per pixel. This lets future OpenCV/ONNX adapters compare their
+results against known geometry. The current ray mapping still models a centered
+camera from vertical FOV; using the full principal point or changing depth from
+Euclidean ray range would be a separate calibrated-rendering behavior change.
+
+`SyntheticInferenceBackend` is only a metadata-driven fixture. It does not open
+`rgbPath`, decode an image, execute an ML model, or feed its people into
+`SpatialEngine`. The current model manifest contains depth and semantic
+candidates but no installed person/pose detector. A real adapter must define
+image orientation and rectification, RGB/depth alignment, the camera pose
+convention, confidence mapping, and timestamp synchronization. For a rectified
+head pixel `(u,v)` with metric optical depth `z`, the expected localization is
+`p_camera=((u-cx)z/fx, (cy-v)z/fy, z)`, followed by the declared
+camera-to-world rotation and translation; gaze is rotated and normalized
+without translation. Only validated world position, gaze, posture, confidence,
+and camera identity enter the deterministic observation filter.
 
 Production stages belong outside the deterministic core:
 
@@ -261,7 +281,9 @@ targets and therefore never imply a mirror bounce or an unrelated union result.
 ## Mobile capture
 
 `CaptureSpool` retains full `FramePacket` values until each capture ID is
-acknowledged. It returns bounded pending batches for resumable upload.
+acknowledged. It returns bounded pending batches for resumable upload, returns
+an empty batch for a zero limit, and maintains its pending count as entries are
+appended and acknowledged instead of rescanning the queue.
 
 Preview chunks are revisioned. A newer world revision clears the old coarse
 cache; a stale revision is ignored. Capture is independent of preview

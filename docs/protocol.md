@@ -15,6 +15,14 @@ The local simulated worker and a future remote worker must produce equivalent
 message semantics. Transport does not get to change patch thresholds, spatial
 coordinates, confidence meaning, or revision rules.
 
+`PersonObservation` is currently a transport contract only. The built-in
+inference fake does not read pixels, and no executable adapter converts its
+result into a core `Observation`. Before that bridge is implemented, the
+protocol must also declare image orientation/rectification, RGB-depth
+alignment and scale, camera pose conventions, confidence mapping, and
+multi-camera timestamp policy; `metric_depth` alone is not enough to
+back-project a detected pixel safely.
+
 Programmable person paths and timeline transport are local world/editor
 features in project schema v2. They do not add or change protobuf messages,
 service methods, packet versions, reconstruction semantics, or physical-adapter
