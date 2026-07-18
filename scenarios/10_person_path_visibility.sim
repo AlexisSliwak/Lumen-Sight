@@ -1,0 +1,64 @@
+# Authored people enter the same filtering, camera fusion, dynamic carving, and
+# visibility hysteresis pipeline as detected people.
+world min=-1,0,0 max=12,4,10
+config dedup_m=0.4 carve_m=0.35 standing_fov=60
+camera id=cam_a pos=0,2,5
+camera id=cam_b pos=0,2.2,5.1
+zone id=desk min=6,0,4 max=7,2.5,6 \
+    category=task on_ms=0 off_ms=1s
+
+# The camera ray to Alex crosses this dynamic obstacle. It may produce only
+# the winning observation's frame-local carve corridor.
+obstacle id=stale_door min=0.9,0,4.7 max=1.2,2.8,5.3 \
+    material=solid dynamic=true active=true
+
+# Both cameras see this mirror before reaching the ghost, so the ghost is
+# rejected before it can participate in confidence election.
+obstacle id=mirror min=7.95,0,4 max=8.05,3,6 \
+    material=mirror dynamic=false active=true
+
+person_path id=alex anchor=2,0,5 confidence=0.95 \
+    posture=standing loop=true
+waypoint person=alex time=0 position=2,0,5 gaze=1,0,0
+waypoint person=alex time=1s position=3,0,5 gaze=1,0,0
+waypoint person=alex time=1001ms position=3,0,5 gaze=0,1,0
+waypoint person=alex time=2s position=4,0,5 gaze=0,1,0
+waypoint person=alex time=2001ms position=4,0,5 gaze=1,0,0
+waypoint person=alex time=3s position=4,0,7 gaze=1,0,0
+waypoint person=alex time=4s position=2,0,5 gaze=1,0,0
+
+person_path id=mirror_ghost anchor=9,0,5 confidence=1 \
+    posture=standing loop=true
+waypoint person=mirror_ghost time=0 position=9,0,5 gaze=-1,0,0
+waypoint person=mirror_ghost time=4s position=9,0,5 gaze=-1,0,0
+
+at 0 expect playback=paused playhead=0
+at 1ms playback action=play
+
+# A higher-confidence camera-B observation of Alex wins the same fusion
+# window. The two path-generated mirror observations are both rejected.
+at 1ms observe camera=cam_b actor=alex pos=2,1.68,5 \
+    gaze=1,0,0 confidence=0.99 posture=standing
+at 1ms expect playback=playing tracks=1 source=cam_b \
+    rejected=2 corridors=1 visible=desk light=desk:on \
+    command=desk:on
+
+# Looking away starts the off transition at virtual time 1001 ms.
+at 1002ms expect playhead=1001ms tracks=1 rejected=2 \
+    corridors=1 visible=- light=desk:pending_off \
+    person_position=alex:3,0,5 person_gaze=alex:0,1,0
+
+# Visibility returns at the exact off deadline. advanceBefore excludes the
+# deadline, so this frame cancels the transition before it can emit off.
+at 2002ms expect playhead=2001ms tracks=1 rejected=2 \
+    corridors=1 visible=desk light=desk:on \
+    person_position=alex:4,0,5 person_gaze=alex:1,0,0
+
+# When the camera ray no longer crosses the stale door, no old carve corridor
+# survives from a previous frame.
+at 3001ms expect playhead=3s tracks=1 rejected=2 \
+    corridors=0 person_position=alex:4,0,7
+
+# The global playhead remains monotonic while each looping path wraps itself.
+at 4501ms expect playback=playing playhead=4500ms \
+    person_position=alex:2.5,0,5 person_gaze=alex:1,0,0

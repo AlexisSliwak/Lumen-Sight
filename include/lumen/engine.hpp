@@ -57,6 +57,8 @@ public:
     [[nodiscard]] std::map<std::string, LightState> lightStates() const {
         return controller_.states();
     }
+    [[nodiscard]] std::map<std::string, Vec3> directVisibleZoneTargets(
+        const Track& track) const;
 
 private:
     World world_;

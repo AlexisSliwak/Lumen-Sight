@@ -485,6 +485,22 @@ bool SpatialEngine::zoneVisibleViaMirror(const Zone& zone, const Track& track) c
     return false;
 }
 
+std::map<std::string, Vec3>
+SpatialEngine::directVisibleZoneTargets(const Track& track) const {
+    std::map<std::string, Vec3> result;
+    for (const auto& [id, zone] : world_.zones) {
+        for (const Vec3& target :
+             zoneVisibilityTargets(zone.bounds, track.position)) {
+            if (withinGaze(track, target)
+                && !segmentBlocked(track.position, target)) {
+                result.emplace(id, target);
+                break;
+            }
+        }
+    }
+    return result;
+}
+
 bool SpatialEngine::zoneVisibleFrom(const Zone& zone, const Track& track) const {
     for (const Vec3& target :
          zoneVisibilityTargets(zone.bounds, track.position)) {

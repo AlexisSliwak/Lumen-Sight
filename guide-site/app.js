@@ -34,6 +34,13 @@ const scenarios = {
     time: "110 ms",
     assertions: "49 / 49",
   },
+  path: {
+    title: "A person's route is authored once and replayed exactly.",
+    description:
+      "Position and gaze keyframes share a deterministic transport; rates change how many fixed virtual steps run, never which visibility frames exist.",
+    time: "2.0 s",
+    assertions: "transport + pose",
+  },
 };
 
 document.querySelectorAll("[data-copy]").forEach((button) => {

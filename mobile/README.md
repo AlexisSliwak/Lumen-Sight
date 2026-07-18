@@ -20,6 +20,14 @@ flutter test
 flutter run
 ```
 
+For a guided project-wide check, run `build/lumen` (`build/lumen.exe` on
+Windows) with no arguments from the repository root and choose **Run
+Everything**. The dashboard runs the CTest suite, guide tests, and
+`flutter test`. If Flutter is missing, it marks the run incomplete, explains
+what Flutter enables, and offers to open the official installation guide after
+confirmation. It also asks before running `flutter pub get`, which may access
+the network and create generated package state.
+
 Full-quality frames remain in the on-device spool until acknowledged. Preview
 loss never stops capture, and a newer world revision replaces stale preview
 chunks atomically.

@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -96,19 +97,27 @@ struct App {
     std::uint64_t lightingRevision{
         std::numeric_limits<std::uint64_t>::max()};
     std::set<std::string> visibleZones;
+    std::map<std::string, std::map<std::string, lumen::Vec3>>
+        directSightLines;
     std::map<std::string, lumen::LightState> lightStates;
     std::size_t detectedTracks{};
     lumen::Millis simulationTimeMs{};
     double simulationTimeExactMs{};
+    double simulationStepBudget{};
+    POINT knifeStartScreen{};
+    POINT knifeCurrentScreen{};
 
     App()
         : store(lumen::defaultEditorHome()),
-          editor(store) {
-        editor.handleKey("P");
-    }
+          editor(store) {}
 };
 
 std::unique_ptr<App> gApp;
+
+lumen::EditorMesh meshForEntity(
+    const lumen::SpatialEntity& entity);
+lumen::Aabb boundsForEntityDisplay(
+    const lumen::SpatialEntity& entity);
 
 void refreshLighting(bool force = false) {
     const auto snapshot = gApp->store.snapshot();
@@ -123,14 +132,22 @@ void refreshLighting(bool force = false) {
     }
     const std::vector<lumen::Observation> observations =
         lumen::detectedPersonObservations(
-            *snapshot.world, gApp->lightingEngine->world());
+            *snapshot.world,
+            gApp->lightingEngine->world(),
+            gApp->editor.status().playbackTimeNs);
     const lumen::FrameResult result =
         gApp->lightingEngine->processFrame(
-            gApp->simulationTimeMs, observations);
+            gApp->editor.status().playbackTimeNs / 1'000'000,
+            observations);
     gApp->detectedTracks = result.tracks.size();
     gApp->visibleZones.clear();
     gApp->visibleZones.insert(
         result.visibleZones.begin(), result.visibleZones.end());
+    gApp->directSightLines.clear();
+    for (const lumen::Track& track : result.tracks) {
+        gApp->directSightLines[track.actorHint] =
+            gApp->lightingEngine->directVisibleZoneTargets(track);
+    }
     gApp->lightStates = gApp->lightingEngine->lightStates();
 }
 
@@ -141,6 +158,17 @@ const char* transformLabel(TransformMode mode) {
     case TransformMode::Scale: return "SCALE";
     }
     return "MOVE";
+}
+
+double timelineRateFactor(lumen::TimelineRate rate) {
+    switch (rate) {
+    case lumen::TimelineRate::Quarter: return 0.25;
+    case lumen::TimelineRate::Half: return 0.5;
+    case lumen::TimelineRate::Normal: return 1.0;
+    case lumen::TimelineRate::Double: return 2.0;
+    case lumen::TimelineRate::Quadruple: return 4.0;
+    }
+    return 1.0;
 }
 
 const char* axisLabel(GizmoAxis axis) {
@@ -254,6 +282,16 @@ void translucentPolygon(
     DeleteDC(overlay);
 }
 
+COLORREF shade(COLORREF color, double amount) {
+    return RGB(
+        static_cast<BYTE>(std::clamp(
+            GetRValue(color) * amount, 0.0, 255.0)),
+        static_cast<BYTE>(std::clamp(
+            GetGValue(color) * amount, 0.0, 255.0)),
+        static_cast<BYTE>(std::clamp(
+            GetBValue(color) * amount, 0.0, 255.0)));
+}
+
 bool pointInConvexSurface(
     const lumen::Vec3& point,
     const lumen::SurfacePrimitive& surface,
@@ -297,10 +335,10 @@ std::optional<ProjectedPoint> project(const lumen::Vec3& point, const RECT& view
     const double projectionDepth =
         std::clamp(depth, camera.nearM, camera.farM);
 
-    constexpr double radians = 3.14159265358979323846 / 180.0;
     const double width = static_cast<double>(viewport.right - viewport.left);
-    const double focal = width
-        / (2.0 * std::tan(camera.horizontalFovDegrees * radians * 0.5));
+    if (width <= 0.0) return std::nullopt;
+    const double focal =
+        lumen::cameraFocalLengthPixels(camera, width);
     const double centerX = (viewport.left + viewport.right) * 0.5;
     const double centerY = (viewport.top + viewport.bottom) * 0.5;
     const double projectedX =
@@ -354,9 +392,8 @@ std::optional<EditorRay> screenRay(const RECT& viewport, const POINT& mouse) {
     if (width <= 0.0 || height <= 0.0) return std::nullopt;
     const lumen::EditorCamera& camera = gApp->editor.camera();
     const lumen::EditorCameraBasis basis = lumen::cameraBasis(camera);
-    constexpr double radians = 3.14159265358979323846 / 180.0;
-    const double focal = width
-        / (2.0 * std::tan(camera.horizontalFovDegrees * radians * 0.5));
+    const double focal =
+        lumen::cameraFocalLengthPixels(camera, width);
     const double centerX = (viewport.left + viewport.right) * 0.5;
     const double centerY = (viewport.top + viewport.bottom) * 0.5;
     const double cameraX = (static_cast<double>(mouse.x) - centerX) / focal;
@@ -518,7 +555,7 @@ std::optional<PickResult> pickScene(
         if (entity.kind != lumen::EntityKind::LightZone) continue;
         ignored.push_back(id);
         const auto amount = lumen::segmentAabbHit(
-            ray->start, ray->end, entity.currentBounds());
+            ray->start, ray->end, boundsForEntityDisplay(entity));
         if (amount && (!zoneFallback
                        || *amount < lumen::distance(
                            ray->start, zoneFallback->point)
@@ -585,34 +622,17 @@ lumen::Vec3 rotateEntityPoint(
     };
 }
 
-lumen::Vec3 entityPointToCurrent(
-    const lumen::SpatialEntity& entity,
-    lumen::Vec3 point) {
-    constexpr double radians = 3.14159265358979323846 / 180.0;
-    const double amount = std::clamp(entity.parameter, 0.0, 1.0);
-    const lumen::Vec3 pivot = entity.closedBounds.min;
-    point = rotateEntityPoint(
-        point - pivot, entity.openRotationDegrees * (amount * radians));
-    return point + pivot + entity.openOffset * amount;
+lumen::EditorMesh meshForEntity(const lumen::SpatialEntity& entity) {
+    return lumen::evaluatedEntityMesh(
+        entity,
+        gApp ? gApp->editor.status().playbackTimeNs : 0);
 }
 
-lumen::EditorMesh meshForEntity(const lumen::SpatialEntity& entity) {
-    lumen::EditorMesh mesh;
-    if (!entity.controlVertices.empty()) {
-        mesh = {
-            entity.controlVertices,
-            entity.controlEdges,
-            entity.controlFaces,
-        };
-    } else {
-        mesh = lumen::boxMesh(entity.closedBounds);
-    }
-    if (entity.parameter > 0.0) {
-        for (lumen::Vec3& vertex : mesh.vertices) {
-            vertex = entityPointToCurrent(entity, vertex);
-        }
-    }
-    return mesh;
+lumen::Aabb boundsForEntityDisplay(
+    const lumen::SpatialEntity& entity) {
+    return lumen::evaluatedEntityBounds(
+        entity,
+        gApp ? gApp->editor.status().playbackTimeNs : 0);
 }
 
 double screenSegmentDistance(
@@ -634,17 +654,80 @@ double screenSegmentDistance(
     return std::sqrt(dx * dx + dy * dy);
 }
 
+std::optional<double> screenSegmentIntersectionAmount(
+    const POINT& edgeStart,
+    const POINT& edgeEnd,
+    const POINT& cutStart,
+    const POINT& cutEnd) {
+    const double rx = static_cast<double>(edgeEnd.x - edgeStart.x);
+    const double ry = static_cast<double>(edgeEnd.y - edgeStart.y);
+    const double sx = static_cast<double>(cutEnd.x - cutStart.x);
+    const double sy = static_cast<double>(cutEnd.y - cutStart.y);
+    const double denominator = rx * sy - ry * sx;
+    if (std::abs(denominator) <= 1e-9) return std::nullopt;
+    const double qx =
+        static_cast<double>(cutStart.x - edgeStart.x);
+    const double qy =
+        static_cast<double>(cutStart.y - edgeStart.y);
+    const double edgeAmount = (qx * sy - qy * sx) / denominator;
+    const double cutAmount = (qx * ry - qy * rx) / denominator;
+    constexpr double endpointMargin = 1e-4;
+    if (edgeAmount <= endpointMargin
+        || edgeAmount >= 1.0 - endpointMargin
+        || cutAmount < 0.0 || cutAmount > 1.0) {
+        return std::nullopt;
+    }
+    return edgeAmount;
+}
+
+std::vector<lumen::EditorEdgeSplit> knifeSplitsForSelection(
+    const RECT& viewport) {
+    std::vector<lumen::EditorEdgeSplit> result;
+    const auto& selection = gApp->editor.status().selection;
+    if (!selection
+        || screenSegmentDistance(
+            gApp->knifeCurrentScreen,
+            gApp->knifeStartScreen,
+            gApp->knifeStartScreen) < 2.0) {
+        return result;
+    }
+    const auto snapshot = gApp->store.snapshot();
+    const auto found =
+        snapshot.world->entities.find(*selection);
+    if (found == snapshot.world->entities.end()
+        || lumen::editorObjectHidden(
+            *snapshot.world, *selection)) {
+        return result;
+    }
+    const lumen::EditorMesh mesh = meshForEntity(found->second);
+    for (std::size_t index = 0; index < mesh.edges.size(); ++index) {
+        const auto& edge = mesh.edges[index];
+        if (edge[0] >= mesh.vertices.size()
+            || edge[1] >= mesh.vertices.size()) {
+            continue;
+        }
+        const auto start = project(mesh.vertices[edge[0]], viewport);
+        const auto end = project(mesh.vertices[edge[1]], viewport);
+        if (!start || !end) continue;
+        if (const auto amount = screenSegmentIntersectionAmount(
+                start->screen, end->screen,
+                gApp->knifeStartScreen,
+                gApp->knifeCurrentScreen)) {
+            result.push_back({index, *amount});
+        }
+    }
+    return result;
+}
+
 double gizmoWorldSize(
     const lumen::Vec3& pivot,
     const RECT& viewport) {
     const auto projected = project(pivot, viewport);
     if (!projected) return 0.8;
-    constexpr double radians = 3.14159265358979323846 / 180.0;
     const double viewportWidth =
         static_cast<double>(viewport.right - viewport.left);
-    const double focal = viewportWidth
-        / (2.0 * std::tan(
-            gApp->editor.camera().horizontalFovDegrees * radians * 0.5));
+    const double focal = lumen::cameraFocalLengthPixels(
+        gApp->editor.camera(), viewportWidth);
     return std::clamp(92.0 * projected->depth / focal, 0.18, 5.0);
 }
 
@@ -802,7 +885,7 @@ std::optional<PickResult> pickZoneOutline(
                 PickKind::Entity,
                 id,
                 std::nullopt,
-                entity.currentBounds().center(),
+                boundsForEntityDisplay(entity).center(),
             };
         }
     }
@@ -997,19 +1080,354 @@ std::optional<lumen::Vec3> selectedVertexPivot() {
             total / static_cast<double>(count)};
 }
 
+class DepthCanvas {
+public:
+    DepthCanvas(HDC target, const RECT& viewport)
+        : target_(target),
+          viewport_(viewport),
+          width_(viewport.right - viewport.left),
+          height_(viewport.bottom - viewport.top) {
+        if (width_ <= 0 || height_ <= 0) return;
+        BITMAPINFO information{};
+        information.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        information.bmiHeader.biWidth = width_;
+        information.bmiHeader.biHeight = -height_;
+        information.bmiHeader.biPlanes = 1;
+        information.bmiHeader.biBitCount = 32;
+        information.bmiHeader.biCompression = BI_RGB;
+        memory_ = CreateCompatibleDC(target_);
+        bitmap_ = CreateDIBSection(
+            target_, &information, DIB_RGB_COLORS,
+            reinterpret_cast<void**>(&pixels_), nullptr, 0);
+        if (!memory_ || !bitmap_ || !pixels_) {
+            cleanup();
+            return;
+        }
+        oldBitmap_ = SelectObject(memory_, bitmap_);
+        BitBlt(
+            memory_, 0, 0, width_, height_,
+            target_, viewport_.left, viewport_.top, SRCCOPY);
+        depth_.assign(
+            static_cast<std::size_t>(width_ * height_),
+            std::numeric_limits<double>::infinity());
+        owner_.assign(depth_.size(), 0);
+    }
+
+    ~DepthCanvas() {
+        cleanup();
+    }
+
+    DepthCanvas(const DepthCanvas&) = delete;
+    DepthCanvas& operator=(const DepthCanvas&) = delete;
+
+    [[nodiscard]] bool valid() const {
+        return memory_ && bitmap_ && pixels_ && !depth_.empty();
+    }
+
+    void fillWorldPolygon(
+        const std::vector<lumen::Vec3>& vertices,
+        COLORREF color,
+        std::size_t owner) {
+        if (!valid() || vertices.size() < 3) return;
+        const std::vector<lumen::Vec3> clipped =
+            lumen::clipPolygonToCameraFrustum(
+                gApp->editor.camera(),
+                static_cast<double>(width_)
+                    / static_cast<double>(height_),
+                vertices);
+        if (clipped.size() < 3) return;
+        std::vector<RasterVertex> projected;
+        projected.reserve(clipped.size());
+        for (const lumen::Vec3& vertex : clipped) {
+            const auto point = project(vertex, viewport_);
+            if (!point || point->depth <= 0.0) return;
+            projected.push_back({
+                static_cast<double>(
+                    point->screen.x - viewport_.left),
+                static_cast<double>(
+                    point->screen.y - viewport_.top),
+                1.0 / point->depth,
+            });
+        }
+        for (std::size_t index = 1;
+             index + 1 < projected.size(); ++index) {
+            fillTriangle(
+                projected[0], projected[index],
+                projected[index + 1], color, owner);
+        }
+    }
+
+    void drawWorldLine(
+        lumen::Vec3 start,
+        lumen::Vec3 end,
+        COLORREF color,
+        int thickness,
+        std::size_t owner) {
+        if (!valid()) return;
+        if (!lumen::clipSegmentToCameraFrustum(
+                gApp->editor.camera(),
+                static_cast<double>(width_)
+                    / static_cast<double>(height_),
+                start, end)) {
+            return;
+        }
+        const auto first = project(start, viewport_);
+        const auto second = project(end, viewport_);
+        if (!first || !second
+            || first->depth <= 0.0 || second->depth <= 0.0) {
+            return;
+        }
+        const double firstX =
+            static_cast<double>(first->screen.x - viewport_.left);
+        const double firstY =
+            static_cast<double>(first->screen.y - viewport_.top);
+        const double secondX =
+            static_cast<double>(second->screen.x - viewport_.left);
+        const double secondY =
+            static_cast<double>(second->screen.y - viewport_.top);
+        const int steps = std::max(
+            1, static_cast<int>(std::ceil(std::max(
+                std::abs(secondX - firstX),
+                std::abs(secondY - firstY)))));
+        const int radius = std::max(0, (thickness - 1) / 2);
+        const double firstInverseDepth = 1.0 / first->depth;
+        const double secondInverseDepth = 1.0 / second->depth;
+        for (int step = 0; step <= steps; ++step) {
+            const double amount =
+                static_cast<double>(step)
+                / static_cast<double>(steps);
+            const int x = static_cast<int>(std::lround(
+                firstX + (secondX - firstX) * amount));
+            const int y = static_cast<int>(std::lround(
+                firstY + (secondY - firstY) * amount));
+            const double inverseDepth =
+                firstInverseDepth
+                + (secondInverseDepth - firstInverseDepth) * amount;
+            if (inverseDepth <= 0.0) continue;
+            const double depth = 1.0 / inverseDepth;
+            for (int offsetY = -radius; offsetY <= radius; ++offsetY) {
+                for (int offsetX = -radius; offsetX <= radius; ++offsetX) {
+                    writePixel(
+                        x + offsetX, y + offsetY,
+                        depth, color, owner, true);
+                }
+            }
+        }
+    }
+
+    [[nodiscard]] bool owns(
+        const ProjectedPoint& point,
+        std::size_t owner) const {
+        if (!valid()) return true;
+        const int x =
+            static_cast<int>(point.screen.x - viewport_.left);
+        const int y =
+            static_cast<int>(point.screen.y - viewport_.top);
+        if (x < 0 || x >= width_ || y < 0 || y >= height_) {
+            return false;
+        }
+        const std::size_t index =
+            static_cast<std::size_t>(y * width_ + x);
+        return owner_[index] == owner;
+    }
+
+    void present() const {
+        if (!valid()) return;
+        BitBlt(
+            target_, viewport_.left, viewport_.top,
+            width_, height_, memory_, 0, 0, SRCCOPY);
+    }
+
+private:
+    struct RasterVertex {
+        double x{};
+        double y{};
+        double inverseDepth{};
+    };
+
+    HDC target_{};
+    RECT viewport_{};
+    int width_{};
+    int height_{};
+    HDC memory_{};
+    HBITMAP bitmap_{};
+    HGDIOBJ oldBitmap_{};
+    std::uint32_t* pixels_{};
+    std::vector<double> depth_;
+    std::vector<std::size_t> owner_;
+
+    static double edge(
+        const RasterVertex& first,
+        const RasterVertex& second,
+        double x,
+        double y) {
+        return (x - first.x) * (second.y - first.y)
+            - (y - first.y) * (second.x - first.x);
+    }
+
+    static std::uint32_t pixelColor(COLORREF color) {
+        return static_cast<std::uint32_t>(GetBValue(color))
+            | (static_cast<std::uint32_t>(GetGValue(color)) << 8U)
+            | (static_cast<std::uint32_t>(GetRValue(color)) << 16U);
+    }
+
+    void fillTriangle(
+        const RasterVertex& first,
+        const RasterVertex& second,
+        const RasterVertex& third,
+        COLORREF color,
+        std::size_t owner) {
+        const double area = edge(first, second, third.x, third.y);
+        if (std::abs(area) <= 1e-9) return;
+        const int minimumX = std::clamp(
+            static_cast<int>(std::floor(std::min({
+                first.x, second.x, third.x}))),
+            0, width_ - 1);
+        const int maximumX = std::clamp(
+            static_cast<int>(std::ceil(std::max({
+                first.x, second.x, third.x}))),
+            0, width_ - 1);
+        const int minimumY = std::clamp(
+            static_cast<int>(std::floor(std::min({
+                first.y, second.y, third.y}))),
+            0, height_ - 1);
+        const int maximumY = std::clamp(
+            static_cast<int>(std::ceil(std::max({
+                first.y, second.y, third.y}))),
+            0, height_ - 1);
+        const double sign = area < 0.0 ? -1.0 : 1.0;
+        const double absoluteArea = std::abs(area);
+        for (int y = minimumY; y <= maximumY; ++y) {
+            for (int x = minimumX; x <= maximumX; ++x) {
+                const double sampleX = static_cast<double>(x) + 0.5;
+                const double sampleY = static_cast<double>(y) + 0.5;
+                const double firstWeight =
+                    sign * edge(second, third, sampleX, sampleY);
+                const double secondWeight =
+                    sign * edge(third, first, sampleX, sampleY);
+                const double thirdWeight =
+                    sign * edge(first, second, sampleX, sampleY);
+                constexpr double insideTolerance = -1e-7;
+                if (firstWeight < insideTolerance
+                    || secondWeight < insideTolerance
+                    || thirdWeight < insideTolerance) {
+                    continue;
+                }
+                const double inverseDepth =
+                    (firstWeight * first.inverseDepth
+                     + secondWeight * second.inverseDepth
+                     + thirdWeight * third.inverseDepth)
+                    / absoluteArea;
+                if (inverseDepth <= 0.0) continue;
+                writePixel(
+                    x, y, 1.0 / inverseDepth,
+                    color, owner, false);
+            }
+        }
+    }
+
+    void writePixel(
+        int x,
+        int y,
+        double depth,
+        COLORREF color,
+        std::size_t owner,
+        bool allowEqualDepth) {
+        if (x < 0 || x >= width_ || y < 0 || y >= height_) return;
+        const std::size_t index =
+            static_cast<std::size_t>(y * width_ + x);
+        const double tolerance =
+            1e-4 * std::max(1.0, depth);
+        if (depth > depth_[index]
+                + (allowEqualDepth ? tolerance : 0.0)) {
+            return;
+        }
+        if (!allowEqualDepth
+            && std::abs(depth - depth_[index]) <= tolerance
+            && owner_[index] != 0
+            && owner_[index] < owner) {
+            return;
+        }
+        if (depth < depth_[index]) depth_[index] = depth;
+        owner_[index] = owner;
+        pixels_[index] = pixelColor(color);
+    }
+
+    void cleanup() {
+        if (memory_ && oldBitmap_) {
+            SelectObject(memory_, oldBitmap_);
+            oldBitmap_ = nullptr;
+        }
+        if (bitmap_) {
+            DeleteObject(bitmap_);
+            bitmap_ = nullptr;
+        }
+        if (memory_) {
+            DeleteDC(memory_);
+            memory_ = nullptr;
+        }
+        pixels_ = nullptr;
+    }
+};
+
+void drawTranslucentMeshFaces(
+    HDC dc,
+    const lumen::EditorMesh& mesh,
+    const RECT& viewport,
+    COLORREF color,
+    BYTE opacity = 48,
+    double shadeAmount = 0.72) {
+    const double viewportWidth =
+        static_cast<double>(viewport.right - viewport.left);
+    const double viewportHeight =
+        static_cast<double>(viewport.bottom - viewport.top);
+    if (viewportWidth <= 0.0 || viewportHeight <= 0.0) return;
+    for (const auto& face : mesh.faces) {
+        std::vector<lumen::Vec3> vertices;
+        vertices.reserve(face.size());
+        for (const std::uint16_t index : face) {
+            if (index >= mesh.vertices.size()) {
+                vertices.clear();
+                break;
+            }
+            vertices.push_back(mesh.vertices[index]);
+        }
+        const std::vector<lumen::Vec3> clipped =
+            lumen::clipPolygonToCameraFrustum(
+                gApp->editor.camera(),
+                viewportWidth / viewportHeight,
+                vertices);
+        std::vector<POINT> points;
+        points.reserve(clipped.size());
+        for (const lumen::Vec3& vertex : clipped) {
+            if (const auto projected = project(vertex, viewport)) {
+                points.push_back(projected->screen);
+            }
+        }
+        if (points.size() >= 3) {
+            translucentPolygon(
+                dc, points, shade(color, shadeAmount), opacity);
+        }
+    }
+}
+
 void drawEditableMesh(
     HDC dc,
     const lumen::EditorMesh& mesh,
     const RECT& viewport,
     COLORREF color,
     bool selected,
-    const std::string& entityId = {}) {
-    for (const auto& edge : mesh.edges) {
-        if (edge[0] >= mesh.vertices.size() || edge[1] >= mesh.vertices.size()) {
-            continue;
+    const std::string& entityId = {},
+    bool drawBaseEdges = true) {
+    if (drawBaseEdges) {
+        for (const auto& edge : mesh.edges) {
+            if (edge[0] >= mesh.vertices.size()
+                || edge[1] >= mesh.vertices.size()) {
+                continue;
+            }
+            line3d(dc, mesh.vertices[edge[0]], mesh.vertices[edge[1]],
+                   viewport, color, selected ? 3 : 2);
         }
-        line3d(dc, mesh.vertices[edge[0]], mesh.vertices[edge[1]],
-               viewport, color, selected ? 3 : 2);
     }
     if (!selected) return;
     const auto mode = gApp->editor.status().selectionMode;
@@ -1159,26 +1577,60 @@ void drawWorld(HDC dc, const RECT& viewport) {
         }
     }
 
+    // The working grid is background geometry. Opaque authored faces cover it
+    // just as they cover other objects.
+    drawGrid(dc, viewport);
+
+    struct SurfaceDraw {
+        std::string id;
+        std::vector<POINT> points;
+        bool hidden{};
+        bool cameraContact{};
+        bool selected{};
+        bool locked{};
+        std::size_t owner{};
+    };
+    struct EntityDraw {
+        std::string id;
+        lumen::EntityKind kind{lumen::EntityKind::Furniture};
+        std::string editorType;
+        lumen::EditorMesh mesh;
+        lumen::Aabb bounds;
+        std::optional<ProjectedPoint> center;
+        COLORREF color{};
+        bool hidden{};
+        bool selected{};
+        bool zoneOn{};
+        std::size_t owner{};
+    };
+
+    DepthCanvas depthCanvas(dc, viewport);
+    std::size_t nextOwner = 1;
+    std::vector<SurfaceDraw> surfaceDraws;
+    std::vector<EntityDraw> entityDraws;
+    const double viewportWidth =
+        static_cast<double>(viewport.right - viewport.left);
+    const double viewportHeight =
+        static_cast<double>(viewport.bottom - viewport.top);
+    const double viewportAspect =
+        viewportHeight > 0.0
+        ? viewportWidth / viewportHeight : 1.0;
+
     for (const auto& [id, surface] : snapshot.world->surfaces) {
-        static_cast<void>(id);
-        if (lumen::editorObjectHidden(*snapshot.world, id)) continue;
         if (!surface.active || surface.vertices.size() < 3) continue;
-        const double viewportWidth =
-            static_cast<double>(viewport.right - viewport.left);
-        const double viewportHeight =
-            static_cast<double>(viewport.bottom - viewport.top);
-        if (viewportWidth <= 0.0 || viewportHeight <= 0.0) continue;
+        const bool hidden =
+            lumen::editorObjectHidden(*snapshot.world, id);
         const std::vector<lumen::Vec3> clipped =
             lumen::clipPolygonToCameraFrustum(
                 gApp->editor.camera(),
-                viewportWidth / viewportHeight,
+                viewportAspect,
                 surface.vertices);
-        if (clipped.size() < 3) continue;
         std::vector<POINT> points;
         points.reserve(clipped.size());
         for (const lumen::Vec3& vertex : clipped) {
-            const auto projected = project(vertex, viewport);
-            if (projected) points.push_back(projected->screen);
+            if (const auto projected = project(vertex, viewport)) {
+                points.push_back(projected->screen);
+            }
         }
         if (points.size() < 3) continue;
 
@@ -1191,58 +1643,42 @@ void drawWorld(HDC dc, const RECT& viewport) {
         const bool cameraContact =
             std::abs(signedPlaneDistance) <= 0.3
             && pointInConvexSurface(contactPoint, surface, normal);
-        translucentPolygon(
-            dc, points,
-            cameraContact ? RGB(76, 151, 162) : RGB(27, 91, 111),
-            cameraContact ? static_cast<BYTE>(58) : static_cast<BYTE>(150));
-
-        const bool selected = entityHasSelectedVertices(id)
-            || (gApp->editor.status().selection
-                && *gApp->editor.status().selection == id);
-        HPEN pen = CreatePen(
-            PS_SOLID, selected ? 4 : cameraContact ? 3 : 2,
-            selected ? kOrange : cameraContact ? kGreen : kCyan);
-        HGDIOBJ oldPen = SelectObject(dc, pen);
-        Polyline(dc, points.data(), static_cast<int>(points.size()));
-        line(dc, points.back().x, points.back().y,
-             points.front().x, points.front().y,
-             selected ? kOrange : cameraContact ? kGreen : kCyan,
-             selected ? 4 : cameraContact ? 3 : 2);
-        SelectObject(dc, oldPen);
-        DeleteObject(pen);
-
-        if (cameraContact) {
-            LONG labelX = 0;
-            LONG labelY = 0;
-            for (const POINT& point : points) {
-                labelX += point.x;
-                labelY += point.y;
+        const bool selected = !hidden
+            && (entityHasSelectedVertices(id)
+                || (gApp->editor.status().selection
+                    && *gApp->editor.status().selection == id));
+        const std::size_t owner = nextOwner++;
+        surfaceDraws.push_back({
+            id, std::move(points), hidden, cameraContact,
+            selected, surface.locked, owner,
+        });
+        if (hidden || cameraContact) continue;
+        if (depthCanvas.valid()) {
+            depthCanvas.fillWorldPolygon(
+                surface.vertices, RGB(27, 91, 111), owner);
+            for (std::size_t index = 0;
+                 index < surface.vertices.size(); ++index) {
+                depthCanvas.drawWorldLine(
+                    surface.vertices[index],
+                    surface.vertices[
+                        (index + 1) % surface.vertices.size()],
+                    selected ? kOrange : kCyan,
+                    selected ? 4 : 2,
+                    owner);
             }
-            labelX /= static_cast<LONG>(points.size());
-            labelY /= static_cast<LONG>(points.size());
-            labelX = std::clamp(
-                labelX, viewport.left + 18L, viewport.right - 230L);
-            labelY = std::clamp(
-                labelY, viewport.top + 18L, viewport.bottom - 30L);
-            text(dc, labelX + 12, labelY + 12,
-                 "CAMERA CONTACT / TRANSPARENT", kGreen, 12, FW_SEMIBOLD);
-        } else if (selected && surface.locked) {
-            text(dc, points.front().x + 12, points.front().y + 12,
-                 "LOCKED SURFACE / ALT+LMB SELECT THROUGH",
-                 kOrange, 12, FW_SEMIBOLD);
+        } else {
+            translucentPolygon(
+                dc, surfaceDraws.back().points,
+                RGB(27, 91, 111), static_cast<BYTE>(255));
         }
     }
 
-    // The grid is an editor overlay. Drawing it after reconstructed sheets
-    // keeps working planes readable while editing dense geometry.
-    drawGrid(dc, viewport);
-
     for (const auto& [id, entity] : snapshot.world->entities) {
-        if (lumen::editorObjectHidden(*snapshot.world, id)) continue;
-        const lumen::Aabb bounds = entity.currentBounds();
-        const auto center = project(bounds.center(), viewport);
-        if (!center) continue;
-        const bool selected = gApp->editor.status().selection
+        const bool hidden =
+            lumen::editorObjectHidden(*snapshot.world, id);
+        const lumen::Aabb bounds = boundsForEntityDisplay(entity);
+        const bool selected = !hidden
+            && gApp->editor.status().selection
             && *gApp->editor.status().selection == id;
         const bool zoneOn =
             entity.kind == lumen::EntityKind::LightZone
@@ -1255,30 +1691,186 @@ void drawWorld(HDC dc, const RECT& viewport) {
             preview != gApp->transformPreviewMeshes.end()) {
             mesh = preview->second;
         }
-        if (zoneOn) {
-            drawEditableMesh(
-                dc, mesh, viewport, RGB(116, 86, 25), false, id);
+        const std::size_t owner = nextOwner++;
+        entityDraws.push_back({
+            id, entity.kind, entity.editorType, mesh, bounds,
+            project(bounds.center(), viewport), color,
+            hidden, selected, zoneOn, owner,
+        });
+        if (hidden) continue;
+        if (depthCanvas.valid()) {
+            for (const auto& face : mesh.faces) {
+                std::vector<lumen::Vec3> vertices;
+                vertices.reserve(face.size());
+                for (const std::uint16_t index : face) {
+                    if (index >= mesh.vertices.size()) {
+                        vertices.clear();
+                        break;
+                    }
+                    vertices.push_back(mesh.vertices[index]);
+                }
+                depthCanvas.fillWorldPolygon(
+                    vertices, shade(color, 0.42), owner);
+            }
+            for (const auto& edge : mesh.edges) {
+                if (edge[0] >= mesh.vertices.size()
+                    || edge[1] >= mesh.vertices.size()) {
+                    continue;
+                }
+                depthCanvas.drawWorldLine(
+                    mesh.vertices[edge[0]],
+                    mesh.vertices[edge[1]],
+                    color, selected ? 3 : 2, owner);
+            }
+        } else {
+            drawTranslucentMeshFaces(
+                dc, mesh, viewport, color,
+                static_cast<BYTE>(255), 0.42);
         }
-        drawEditableMesh(dc, mesh, viewport, color, selected, id);
-        drawDiamond(dc, center->screen, selected ? 7 : 4, color);
-        std::string label = entity.editorType.empty()
-            ? id : entity.editorType + " / " + id;
-        if (entity.kind == lumen::EntityKind::LightZone) {
-            label += zoneOn ? " / LIGHT ON" : " / OFF";
+    }
+
+    depthCanvas.present();
+
+    for (const SurfaceDraw& surface : surfaceDraws) {
+        if (surface.hidden || surface.cameraContact) {
+            translucentPolygon(
+                dc, surface.points,
+                surface.hidden ? RGB(76, 100, 111)
+                               : RGB(76, 151, 162),
+                surface.hidden ? static_cast<BYTE>(42)
+                               : static_cast<BYTE>(58));
+            HPEN pen = CreatePen(
+                PS_SOLID, surface.cameraContact ? 3 : 2,
+                surface.hidden ? kMuted : kGreen);
+            HGDIOBJ oldPen = SelectObject(dc, pen);
+            Polyline(
+                dc, surface.points.data(),
+                static_cast<int>(surface.points.size()));
+            line(
+                dc,
+                surface.points.back().x, surface.points.back().y,
+                surface.points.front().x, surface.points.front().y,
+                surface.hidden ? kMuted : kGreen,
+                surface.cameraContact ? 3 : 2);
+            SelectObject(dc, oldPen);
+            DeleteObject(pen);
         }
-        text(dc, center->screen.x + 10, center->screen.y - 17, label,
-             selected ? kText : kMuted, 13, selected ? FW_BOLD : FW_SEMIBOLD);
-        if (entity.kind == lumen::EntityKind::Person) {
-            const lumen::Vec3 head{
-                bounds.center().x,
-                bounds.max.y - 0.12,
-                bounds.center().z,
+        if (surface.cameraContact) {
+            LONG labelX = 0;
+            LONG labelY = 0;
+            for (const POINT& point : surface.points) {
+                labelX += point.x;
+                labelY += point.y;
+            }
+            labelX /= static_cast<LONG>(surface.points.size());
+            labelY /= static_cast<LONG>(surface.points.size());
+            labelX = std::clamp(
+                labelX, viewport.left + 18L, viewport.right - 230L);
+            labelY = std::clamp(
+                labelY, viewport.top + 18L, viewport.bottom - 30L);
+            text(
+                dc, labelX + 12, labelY + 12,
+                "CAMERA CONTACT / TRANSPARENT",
+                kGreen, 12, FW_SEMIBOLD);
+        } else if (surface.selected && surface.locked) {
+            text(
+                dc,
+                surface.points.front().x + 12,
+                surface.points.front().y + 12,
+                "LOCKED SURFACE / ALT+LMB SELECT THROUGH",
+                kOrange, 12, FW_SEMIBOLD);
+        }
+    }
+
+    if (gApp->editor.status().selection) {
+        const auto selected = snapshot.world->entities.find(
+            *gApp->editor.status().selection);
+        if (selected != snapshot.world->entities.end()
+            && selected->second.kind == lumen::EntityKind::Person
+            && selected->second.personPath) {
+            const lumen::SpatialEntity& person = selected->second;
+            const lumen::Aabb base = person.currentBounds();
+            const lumen::Vec3 anchor{
+                base.center().x, base.min.y, base.center().z,
             };
-            const lumen::Vec3 gaze =
-                lumen::normalized(entity.gazeDirection);
-            line3d(
-                dc, head, head + gaze * 2.5, viewport,
-                gApp->visibleZones.empty() ? kMuted : kZoneOn, 3);
+            const auto& keyframes = person.personPath->keyframes;
+            for (std::size_t index = 0; index < keyframes.size(); ++index) {
+                const lumen::Vec3 point =
+                    anchor + keyframes[index].positionOffset;
+                if (index > 0) {
+                    line3d(
+                        dc,
+                        anchor + keyframes[index - 1].positionOffset,
+                        point, viewport, kOrange, 2);
+                }
+                line3d(
+                    dc, point,
+                    point + keyframes[index].gazeDirection * 0.65,
+                    viewport, kCyan, 2);
+                if (const auto marker = project(point, viewport)) {
+                    drawDiamond(dc, marker->screen, 6, kOrange);
+                    text(
+                        dc, marker->screen.x + 8,
+                        marker->screen.y - 16,
+                        std::to_string(index + 1) + " / "
+                            + std::to_string(
+                                keyframes[index].atNs / 1'000'000)
+                            + " ms",
+                        kOrange, 10, FW_BOLD);
+                }
+            }
+        }
+    }
+
+    for (const EntityDraw& draw : entityDraws) {
+        if (draw.hidden) {
+            drawTranslucentMeshFaces(
+                dc, draw.mesh, viewport, draw.color);
+            drawEditableMesh(
+                dc, draw.mesh, viewport,
+                kMuted, false, draw.id);
+        } else {
+            // Base edges are already depth-tested in the software viewport.
+            // Selection handles remain an editor overlay.
+            drawEditableMesh(
+                dc, draw.mesh, viewport,
+                draw.color, draw.selected, draw.id, false);
+        }
+        if (draw.center
+            && (draw.hidden
+                || depthCanvas.owns(*draw.center, draw.owner))) {
+            drawDiamond(
+                dc, draw.center->screen,
+                draw.selected ? 7 : draw.hidden ? 3 : 4,
+                draw.hidden ? kMuted : draw.color);
+            std::string label = draw.editorType.empty()
+                ? draw.id : draw.editorType + " / " + draw.id;
+            if (draw.kind == lumen::EntityKind::LightZone) {
+                label += draw.zoneOn ? " / LIGHT ON" : " / OFF";
+            }
+            text(
+                dc,
+                draw.center->screen.x + 10,
+                draw.center->screen.y - 17,
+                label, draw.selected ? kText : kMuted, 13,
+                draw.selected ? FW_BOLD : FW_SEMIBOLD);
+        }
+        if (!draw.hidden && draw.kind == lumen::EntityKind::Person) {
+            const lumen::Vec3 head{
+                draw.bounds.center().x,
+                draw.bounds.max.y - 0.12,
+                draw.bounds.center().z,
+            };
+            if (const auto lines =
+                    gApp->directSightLines.find(draw.id);
+                lines != gApp->directSightLines.end()) {
+                for (const auto& [zoneId, target] : lines->second) {
+                    static_cast<void>(zoneId);
+                    line3d(
+                        dc, head, target, viewport,
+                        kZoneOn, 3);
+                }
+            }
         }
     }
 
@@ -1318,6 +1910,19 @@ void drawWorld(HDC dc, const RECT& viewport) {
         drawEditableMesh(dc, gApp->previewMesh, viewport, kGreen, true);
     }
 
+    if (gApp->leftDragging
+        && gApp->editor.status().tool == lumen::EditorTool::Knife) {
+        line(
+            dc,
+            gApp->knifeStartScreen.x, gApp->knifeStartScreen.y,
+            gApp->knifeCurrentScreen.x, gApp->knifeCurrentScreen.y,
+            kOrange, 2);
+        text(
+            dc, gApp->knifeCurrentScreen.x + 10,
+            gApp->knifeCurrentScreen.y + 8,
+            "KNIFE CUT", kOrange, 11, FW_BOLD);
+    }
+
     if (gApp->mouseInViewport
         && !gApp->rotatingView
         && !gApp->leftDragging
@@ -1343,6 +1948,12 @@ void drawWorld(HDC dc, const RECT& viewport) {
                     gApp->editor.status().componentPreset);
             } else if (tool == lumen::EditorTool::Zones) {
                 label = "DRAG ZONE BOX";
+            } else if (tool == lumen::EditorTool::Knife) {
+                color = kOrange;
+                label = "DRAG CUT LINE";
+            } else if (tool == lumen::EditorTool::Path) {
+                color = kOrange;
+                label = "APPEND TIMED WAYPOINT";
             } else {
                 label = "SELECT " + lumen::toString(
                     gApp->editor.status().selectionMode);
@@ -1366,10 +1977,14 @@ void drawToolbar(HDC dc) {
     fill(dc, top, RGB(13, 21, 34));
     text(dc, 22, 16, "LIGHT ENGINE", kText, 20, FW_BOLD);
     text(dc, 165, 18, "CREATIVE EDITOR", kMuted, 13, FW_SEMIBOLD);
-    const char* tools[] = {"1 SELECT", "2 ADD", "3 ERASE", "4 PAINT", "5 COMPONENT", "6 ZONE"};
-    const int buttonWidth = 104;
+    const char* tools[] = {
+        "1 SELECT", "2 ADD", "3 ERASE", "4 PAINT",
+        "5 COMP", "6 ZONE", "7 KNIFE", "8 PATH"};
+    const int available =
+        std::max(448, gApp->width - inspectorWidth() - 302);
+    const int buttonWidth = std::clamp(available / 8, 56, 104);
     int x = 310;
-    for (int index = 0; index < 6; ++index) {
+    for (int index = 0; index < 8; ++index) {
         const bool active = static_cast<int>(gApp->editor.status().tool) == index;
         if (active) {
             RECT button{x - 8, 8, x + buttonWidth - 8, 50};
@@ -1599,7 +2214,7 @@ std::vector<OutlinerRow> outlinerRows(int panelLeft) {
     std::sort(objectIds.begin(), objectIds.end());
 
     std::vector<OutlinerRow> rows;
-    int y = 194 - gApp->outlinerScroll;
+    int y = 224 - gApp->outlinerScroll;
     const auto append = [&](OutlinerRow row) {
         row.bounds = {
             panelLeft + 14, y, panelRight - 14, y + 23};
@@ -1619,8 +2234,14 @@ std::vector<OutlinerRow> outlinerRows(int panelLeft) {
         });
         for (const std::string& id : objectIds) {
             if (lumen::editorObjectHidden(*snapshot.world, id)) {
+                const std::string collection =
+                    lumen::editorObjectCollection(
+                        *snapshot.world, id);
                 append({
-                    OutlinerRowKind::Object, id, id,
+                    OutlinerRowKind::Object, id,
+                    (collection.empty() ? std::string{"Scene"}
+                                        : collection)
+                        + '/' + id,
                     0, true, false, {},
                 });
             }
@@ -1631,12 +2252,13 @@ std::vector<OutlinerRow> outlinerRows(int panelLeft) {
         0, false, true, {},
     });
     for (const std::string& id : objectIds) {
-        if (!lumen::editorObjectHidden(*snapshot.world, id)
-            && lumen::editorObjectCollection(
-                   *snapshot.world, id).empty()) {
+        if (lumen::editorObjectCollection(
+                *snapshot.world, id).empty()) {
             append({
                 OutlinerRowKind::Object, id, id,
-                0, false, false, {},
+                0,
+                lumen::editorObjectHidden(*snapshot.world, id),
+                false, {},
             });
         }
     }
@@ -1663,12 +2285,13 @@ std::vector<OutlinerRow> outlinerRows(int panelLeft) {
         });
         if (!expanded) return;
         for (const std::string& id : objectIds) {
-            if (!lumen::editorObjectHidden(*snapshot.world, id)
-                && lumen::editorObjectCollection(
-                       *snapshot.world, id) == path) {
+            if (lumen::editorObjectCollection(
+                    *snapshot.world, id) == path) {
                 append({
                     OutlinerRowKind::Object, id, id,
-                    depth + 1, false, false, {},
+                    depth + 1,
+                    lumen::editorObjectHidden(*snapshot.world, id),
+                    false, {},
                 });
             }
         }
@@ -1708,6 +2331,13 @@ enum class PaletteAction {
     SnapAxisY,
     SnapAxisZ,
     ExtrudeFace,
+    Knife,
+    PathLoop,
+    PathClear,
+    PathTime,
+    PathPosition,
+    PathGaze,
+    PathDeleteLast,
     ZoneCreate,
     ZoneEdit,
 };
@@ -1792,6 +2422,33 @@ std::vector<PaletteItem> paletteItems() {
             {PaletteAction::ZoneEdit, "EDIT SELECTED", false},
         };
     }
+    if (status.tool == lumen::EditorTool::Knife) {
+        return {
+            {PaletteAction::Knife, "KNIFE ACTIVE", true},
+            {PaletteAction::SelectObject, "BACK SELECT", false},
+        };
+    }
+    if (status.tool == lumen::EditorTool::Path) {
+        bool hasPath = false;
+        bool loops = false;
+        if (status.selection) {
+            const auto snapshot = gApp->store.snapshot();
+            const auto found =
+                snapshot.world->entities.find(*status.selection);
+            hasPath = found != snapshot.world->entities.end()
+                && found->second.personPath.has_value();
+            loops = hasPath && found->second.personPath->loop;
+        }
+        return {
+            {PaletteAction::PathLoop,
+             loops ? "LOOP ON" : "HOLD END", loops},
+            {PaletteAction::PathClear, "CLEAR PATH", false},
+            {PaletteAction::PathTime, "EDIT TIME", false},
+            {PaletteAction::PathPosition, "EDIT POS", false},
+            {PaletteAction::PathGaze, "EDIT GAZE", false},
+            {PaletteAction::PathDeleteLast, "DELETE LAST", false},
+        };
+    }
     if (status.tool != lumen::EditorTool::Select) {
         return {};
     }
@@ -1833,6 +2490,10 @@ std::vector<PaletteItem> paletteItems() {
             items.push_back({
                 PaletteAction::ExtrudeFace, "+ FACE", false});
         }
+        if (status.selection) {
+            items.push_back({
+                PaletteAction::Knife, "KNIFE", false});
+        }
     }
     return items;
 }
@@ -1858,7 +2519,7 @@ bool pointInRectangle(const POINT& point, const RECT& rectangle) {
 
 std::vector<std::string> contextualKeyLegend() {
     std::vector<std::string> keys{
-        "1-6 TOOLS          ` VIEW MODE",
+        "1-7 TOOLS          ` VIEW MODE",
         "WASD+QE FLY        SHIFT/CTRL SPEED",
         "MMB ORBIT          WHEEL FOV",
         "P PLAY/PAUSE",
@@ -1886,6 +2547,9 @@ std::vector<std::string> contextualKeyLegend() {
             "LMB                PICK / TOGGLE",
             "ALT+LMB            SELECT THROUGH",
             "F1-F4              OBJECT/VERTEX/EDGE/FACE",
+            "G / R              MOVE / ROTATE GIZMO",
+            "F                  FRAME SELECTION",
+            "K / 7              KNIFE TOOL",
             "RMB / SHIFT+F10    CONTEXT MENU",
         });
         if (hasEditableSelection()) {
@@ -1935,6 +2599,22 @@ std::vector<std::string> contextualKeyLegend() {
         });
         if (gApp->leftDragging) keys.push_back("ESC              CANCEL PREVIEW");
         break;
+    case lumen::EditorTool::Knife:
+        keys.insert(keys.end(), {
+            "LMB DRAG         CUT SELECTED EDGES",
+            "K / 7            KNIFE TOOL",
+            "1                RETURN TO SELECT",
+        });
+        if (gApp->leftDragging) keys.push_back("ESC              CANCEL CUT");
+        break;
+    case lumen::EditorTool::Path:
+        keys.insert(keys.end(), {
+            "LMB              APPEND WAYPOINT",
+            "P                PLAY / PAUSE",
+            "[ / ]            SLOWER / FASTER",
+            "8                PATH TOOL",
+        });
+        break;
     }
     return keys;
 }
@@ -1961,6 +2641,10 @@ RECT outlinerActionRect(int panelLeft, std::size_t index) {
     return {left, 146, left + width, 176};
 }
 
+RECT outlinerShowAllRect(int panelLeft) {
+    return {panelLeft + 18, 182, panelLeft + 282, 212};
+}
+
 void drawOutliner(HDC dc, const RECT& panel) {
     const auto snapshot = gApp->store.snapshot();
     text(dc, panel.left + 18, 108, "OBJECT EXPLORER",
@@ -1983,10 +2667,27 @@ void drawOutliner(HDC dc, const RECT& panel) {
             dc, outlinerActionRect(panel.left, index),
             actions[index], active);
     }
+    const bool hasHidden = std::any_of(
+        snapshot.world->entities.begin(),
+        snapshot.world->entities.end(),
+        [&](const auto& item) {
+            return lumen::editorObjectHidden(
+                *snapshot.world, item.first);
+        })
+        || std::any_of(
+            snapshot.world->surfaces.begin(),
+            snapshot.world->surfaces.end(),
+            [&](const auto& item) {
+                return lumen::editorObjectHidden(
+                    *snapshot.world, item.first);
+            });
+    drawChoiceButton(
+        dc, outlinerShowAllRect(panel.left),
+        "SHOW ALL HIDDEN", hasHidden);
     const std::vector<OutlinerRow> rows =
         outlinerRows(panel.left);
     for (const OutlinerRow& row : rows) {
-        if (row.bounds.bottom < 184
+        if (row.bounds.bottom < 216
             || row.bounds.top > panel.bottom - 32) {
             continue;
         }
@@ -2231,6 +2932,172 @@ void drawFramerate(HDC dc, const RECT& viewport) {
     text(dc, left + 11, top + 8, value, kText, 12, FW_BOLD);
 }
 
+RECT timelineRect() {
+    return {
+        0,
+        std::max(58, gApp->height - 62),
+        gApp->width - inspectorWidth(),
+        gApp->height,
+    };
+}
+
+RECT timelineCommandRect(std::size_t index) {
+    const RECT dock = timelineRect();
+    constexpr int width = 68;
+    constexpr int gap = 6;
+    const int left =
+        dock.left + 14 + static_cast<int>(index) * (width + gap);
+    return {left, dock.top + 9, left + width, dock.top + 39};
+}
+
+RECT timelineRateRect(std::size_t index) {
+    const RECT dock = timelineRect();
+    constexpr int width = 48;
+    constexpr int gap = 4;
+    const int left =
+        dock.right - 14
+        - static_cast<int>(5 - index) * (width + gap);
+    return {left, dock.top + 9, left + width, dock.top + 39};
+}
+
+RECT timelineScrubRect() {
+    const RECT dock = timelineRect();
+    return {
+        dock.left + 242, dock.top + 13,
+        std::max(dock.left + 262, dock.right - 300),
+        dock.top + 35,
+    };
+}
+
+void drawTimeline(HDC dc) {
+    const RECT dock = timelineRect();
+    fill(dc, dock, RGB(10, 17, 28));
+    line(dc, dock.left, dock.top, dock.right, dock.top, kLine);
+    const auto& status = gApp->editor.status();
+    drawChoiceButton(
+        dc, timelineCommandRect(0), "RESET", false);
+    drawChoiceButton(
+        dc, timelineCommandRect(1),
+        status.simulationPlaying ? "PAUSE" : "PLAY",
+        status.simulationPlaying);
+    drawChoiceButton(
+        dc, timelineCommandRect(2), "+1 STEP", false);
+
+    const RECT scrub = timelineScrubRect();
+    line(
+        dc, scrub.left, (scrub.top + scrub.bottom) / 2,
+        scrub.right, (scrub.top + scrub.bottom) / 2,
+        kMuted, 3);
+    double amount = 0.0;
+    if (status.playbackDurationNs > 0) {
+        amount = std::clamp(
+            static_cast<double>(status.playbackTimeNs)
+                / static_cast<double>(status.playbackDurationNs),
+            0.0, 1.0);
+    }
+    const int cursorX = scrub.left + static_cast<int>(
+        std::llround((scrub.right - scrub.left) * amount));
+    line(
+        dc, cursorX, scrub.top, cursorX, scrub.bottom,
+        kOrange, 3);
+    char timeText[96]{};
+    std::snprintf(
+        timeText, sizeof(timeText),
+        "%lld / %lld ms",
+        static_cast<long long>(
+            status.playbackTimeNs / 1'000'000),
+        static_cast<long long>(
+            status.playbackDurationNs / 1'000'000));
+    text(
+        dc, scrub.left, dock.top + 42,
+        timeText, kMuted, 10, FW_SEMIBOLD);
+
+    constexpr std::array<const char*, 5> labels{
+        ".25x", ".5x", "1x", "2x", "4x"};
+    constexpr std::array<lumen::TimelineRate, 5> rates{
+        lumen::TimelineRate::Quarter,
+        lumen::TimelineRate::Half,
+        lumen::TimelineRate::Normal,
+        lumen::TimelineRate::Double,
+        lumen::TimelineRate::Quadruple,
+    };
+    for (std::size_t index = 0; index < labels.size(); ++index) {
+        drawChoiceButton(
+            dc, timelineRateRect(index), labels[index],
+            status.playbackRate == rates[index]);
+    }
+}
+
+void rebuildLightingAt(
+    std::int64_t targetNs,
+    bool preservePlaying = true) {
+    const bool wasPlaying =
+        gApp->editor.status().simulationPlaying;
+    gApp->editor.resetSimulation();
+    gApp->lightingEngine.reset();
+    gApp->lightingRevision =
+        std::numeric_limits<std::uint64_t>::max();
+    refreshLighting(true);
+    constexpr std::int64_t stepNs = 1'000'000'000LL / 120LL;
+    while (gApp->editor.status().playbackTimeNs + stepNs < targetNs) {
+        gApp->editor.stepSimulation(stepNs);
+        refreshLighting();
+    }
+    gApp->editor.seekSimulation(targetNs);
+    refreshLighting();
+    if (preservePlaying && wasPlaying) {
+        gApp->editor.resumeSimulation();
+    }
+}
+
+bool handleTimelineClick(HWND window, const POINT& mouse) {
+    if (!pointInRectangle(mouse, timelineRect())) return false;
+    if (pointInRectangle(mouse, timelineCommandRect(0))) {
+        rebuildLightingAt(0, false);
+    } else if (pointInRectangle(mouse, timelineCommandRect(1))) {
+        if (gApp->editor.status().playbackState
+            == lumen::TimelinePlaybackState::Completed) {
+            rebuildLightingAt(0, false);
+            gApp->editor.playSimulation();
+        } else {
+            gApp->editor.handleKey("P");
+        }
+    } else if (pointInRectangle(mouse, timelineCommandRect(2))) {
+        gApp->editor.stepSimulation(1'000'000'000LL / 120LL);
+        refreshLighting();
+    } else {
+        constexpr std::array<lumen::TimelineRate, 5> rates{
+            lumen::TimelineRate::Quarter,
+            lumen::TimelineRate::Half,
+            lumen::TimelineRate::Normal,
+            lumen::TimelineRate::Double,
+            lumen::TimelineRate::Quadruple,
+        };
+        for (std::size_t index = 0; index < rates.size(); ++index) {
+            if (pointInRectangle(mouse, timelineRateRect(index))) {
+                gApp->editor.setSimulationRate(rates[index]);
+                InvalidateRect(window, nullptr, FALSE);
+                return true;
+            }
+        }
+        const RECT scrub = timelineScrubRect();
+        if (pointInRectangle(mouse, scrub)
+            && gApp->editor.status().playbackDurationNs > 0) {
+            const double amount = std::clamp(
+                static_cast<double>(mouse.x - scrub.left)
+                    / static_cast<double>(scrub.right - scrub.left),
+                0.0, 1.0);
+            rebuildLightingAt(static_cast<std::int64_t>(
+                std::llround(
+                    static_cast<double>(
+                        gApp->editor.status().playbackDurationNs)
+                    * amount)));
+        }
+    }
+    InvalidateRect(window, nullptr, FALSE);
+    return true;
+}
+
 void paint(HWND window) {
     PAINTSTRUCT paint{};
     HDC target = BeginPaint(window, &paint);
@@ -2244,6 +3111,7 @@ void paint(HWND window) {
     drawFramerate(buffer, viewport);
     drawToolbar(buffer);
     drawInspector(buffer);
+    drawTimeline(buffer);
     BitBlt(target, 0, 0, gApp->width, gApp->height, buffer, 0, 0, SRCCOPY);
     SelectObject(buffer, oldBitmap);
     DeleteObject(bitmap);
@@ -2260,6 +3128,7 @@ bool isMovementKey(WPARAM key) {
 void cancelViewportAction(HWND window, bool releaseCapture);
 void cancelSnapMode(HWND window);
 void beginSnapMode(HWND window);
+void focusSelection(HWND window);
 
 void reconcileEditorSelection() {
     const auto& status = gApp->editor.status();
@@ -2293,6 +3162,12 @@ void reconcileEditorSelection() {
 bool updateMovement(double elapsed) {
     if (gApp->leftDragging) {
         return false;
+    }
+    // Native menus can consume WM_KEYUP. Reconcile the cached movement state
+    // with the physical keys every fixed step so motion always stops.
+    for (const WPARAM key : {'W', 'A', 'S', 'D', 'Q', 'E'}) {
+        gApp->keys[static_cast<std::size_t>(key)] =
+            (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
     }
     lumen::Vec3 localDirection{
         (gApp->keys['D'] ? 1.0 : 0.0) - (gApp->keys['A'] ? 1.0 : 0.0),
@@ -2351,8 +3226,36 @@ void handleCommandKey(HWND window, WPARAM key) {
     }
     if (control && key == 'Z') binding = "Ctrl+Z";
     else if (control && key == 'Y') binding = "Ctrl+Y";
-    else if (key >= '1' && key <= '6') binding.assign(1, static_cast<char>(key));
+    else if (key >= '1' && key <= '8') {
+        binding.assign(1, static_cast<char>(key));
+    }
+    else if (key == 'K') binding = "K";
+    else if (key == 'G') {
+        gApp->transformMode = TransformMode::Translate;
+        InvalidateRect(window, nullptr, FALSE);
+        return;
+    } else if (key == 'R') {
+        gApp->transformMode = TransformMode::Rotate;
+        InvalidateRect(window, nullptr, FALSE);
+        return;
+    } else if (key == 'S'
+               && gApp->editor.status().tool
+                   == lumen::EditorTool::Select) {
+        gApp->transformMode = TransformMode::Scale;
+        InvalidateRect(window, nullptr, FALSE);
+        return;
+    } else if (key == 'F' && gApp->editor.status().selection) {
+        focusSelection(window);
+        return;
+    }
     else if (key == 'P') {
+        if (gApp->editor.status().playbackState
+            == lumen::TimelinePlaybackState::Completed) {
+            rebuildLightingAt(0, false);
+            gApp->editor.playSimulation();
+            InvalidateRect(window, nullptr, FALSE);
+            return;
+        }
         binding.assign(1, static_cast<char>(key));
     } else if (key == VK_OEM_3) binding = "`";
     else if (key >= VK_F1 && key <= VK_F4
@@ -2454,7 +3357,7 @@ lumen::EditorMesh creationMesh(
     if (tool == lumen::EditorTool::Components
         && gApp->editor.status().componentPreset
             == lumen::ComponentPreset::Person) {
-        return lumen::sphereMesh(bounds);
+        return lumen::personMesh(bounds);
     }
     return lumen::boxMesh(bounds);
 }
@@ -2560,6 +3463,9 @@ bool handlePaletteClick(HWND window, const POINT& mouse) {
     case PaletteAction::SelectVertex:
     case PaletteAction::SelectEdge:
     case PaletteAction::SelectFace:
+        if (gApp->editor.status().tool == lumen::EditorTool::Knife) {
+            gApp->editor.handleKey("1");
+        }
         gApp->editor.setSelectionMode(static_cast<lumen::EditorSelectionMode>(
             static_cast<int>(*clicked)
             - static_cast<int>(PaletteAction::SelectObject)));
@@ -2607,6 +3513,156 @@ bool handlePaletteClick(HWND window, const POINT& mouse) {
             if (snapshot.world->entities.contains(id)) {
                 gApp->editor.extrudeEntityFace(
                     id, *gApp->editor.status().selectedElement, 0.5);
+            }
+        }
+        break;
+    case PaletteAction::Knife:
+        gApp->editor.handleKey("K");
+        break;
+    case PaletteAction::PathLoop:
+        if (gApp->editor.status().selection) {
+            const auto snapshot = gApp->store.snapshot();
+            const auto found = snapshot.world->entities.find(
+                *gApp->editor.status().selection);
+            if (found != snapshot.world->entities.end()
+                && found->second.personPath) {
+                gApp->editor.setPersonPathLoop(
+                    found->first, !found->second.personPath->loop);
+            }
+        }
+        break;
+    case PaletteAction::PathClear:
+        if (gApp->editor.status().selection) {
+            const auto snapshot = gApp->store.snapshot();
+            const auto found = snapshot.world->entities.find(
+                *gApp->editor.status().selection);
+            if (found != snapshot.world->entities.end()
+                && found->second.personPath) {
+                gApp->editor.clearPersonPath(found->first);
+            }
+        }
+        break;
+    case PaletteAction::PathTime:
+        if (gApp->editor.status().selection) {
+            const auto snapshot = gApp->store.snapshot();
+            const auto found = snapshot.world->entities.find(
+                *gApp->editor.status().selection);
+            if (found != snapshot.world->entities.end()
+                && found->second.personPath) {
+                lumen::PersonPath path = *found->second.personPath;
+                const auto value = promptForName(
+                    window, "Edit Path Time",
+                    "Last keyframe time in milliseconds:",
+                    std::to_string(
+                        path.keyframes.back().atNs / 1'000'000));
+                if (value) {
+                    const std::int64_t atMs = std::stoll(*value);
+                    path.keyframes.back().atNs = atMs * 1'000'000;
+                    gApp->editor.setPersonPath(
+                        found->first, std::move(path));
+                }
+            }
+        }
+        break;
+    case PaletteAction::PathPosition:
+        if (gApp->editor.status().selection) {
+            const auto snapshot = gApp->store.snapshot();
+            const auto found = snapshot.world->entities.find(
+                *gApp->editor.status().selection);
+            if (found != snapshot.world->entities.end()
+                && found->second.personPath) {
+                lumen::PersonPath path = *found->second.personPath;
+                const lumen::Aabb bounds =
+                    found->second.currentBounds();
+                const lumen::Vec3 anchor{
+                    bounds.center().x,
+                    bounds.min.y,
+                    bounds.center().z,
+                };
+                const lumen::Vec3 current =
+                    anchor + path.keyframes.back().positionOffset;
+                char initial[128]{};
+                std::snprintf(
+                    initial, sizeof(initial), "%.6g,%.6g,%.6g",
+                    current.x, current.y, current.z);
+                const auto value = promptForName(
+                    window, "Edit Path Position",
+                    "Last keyframe world position x,y,z:",
+                    initial);
+                if (value) {
+                    std::string normalizedText = *value;
+                    std::replace(
+                        normalizedText.begin(), normalizedText.end(),
+                        ',', ' ');
+                    std::istringstream input(normalizedText);
+                    lumen::Vec3 changed;
+                    if (!(input >> changed.x >> changed.y >> changed.z)
+                        || !lumen::finite(changed)) {
+                        throw std::invalid_argument(
+                            "Path position must be finite x,y,z");
+                    }
+                    path.keyframes.back().positionOffset =
+                        changed - anchor;
+                    gApp->editor.setPersonPath(
+                        found->first, std::move(path));
+                }
+            }
+        }
+        break;
+    case PaletteAction::PathGaze:
+        if (gApp->editor.status().selection) {
+            const auto snapshot = gApp->store.snapshot();
+            const auto found = snapshot.world->entities.find(
+                *gApp->editor.status().selection);
+            if (found != snapshot.world->entities.end()
+                && found->second.personPath) {
+                lumen::PersonPath path = *found->second.personPath;
+                const lumen::Vec3 current =
+                    path.keyframes.back().gazeDirection;
+                char initial[128]{};
+                std::snprintf(
+                    initial, sizeof(initial), "%.6g,%.6g,%.6g",
+                    current.x, current.y, current.z);
+                const auto value = promptForName(
+                    window, "Edit Path Gaze",
+                    "Last keyframe gaze direction x,y,z:",
+                    initial);
+                if (value) {
+                    std::string normalizedText = *value;
+                    std::replace(
+                        normalizedText.begin(), normalizedText.end(),
+                        ',', ' ');
+                    std::istringstream input(normalizedText);
+                    lumen::Vec3 changed;
+                    if (!(input >> changed.x >> changed.y >> changed.z)
+                        || !lumen::finite(changed)
+                        || lumen::lengthSquared(changed) <= 1e-12) {
+                        throw std::invalid_argument(
+                            "Path gaze must be finite and non-zero");
+                    }
+                    path.keyframes.back().gazeDirection =
+                        lumen::normalized(changed);
+                    gApp->editor.setPersonPath(
+                        found->first, std::move(path));
+                }
+            }
+        }
+        break;
+    case PaletteAction::PathDeleteLast:
+        if (gApp->editor.status().selection) {
+            const auto snapshot = gApp->store.snapshot();
+            const auto found = snapshot.world->entities.find(
+                *gApp->editor.status().selection);
+            if (found != snapshot.world->entities.end()
+                && found->second.personPath) {
+                lumen::PersonPath path = *found->second.personPath;
+                if (path.keyframes.size() <= 2) {
+                    gApp->editor.clearPersonPath(found->first);
+                } else {
+                    path.keyframes.pop_back();
+                    gApp->editor.setPersonPath(
+                        found->first, std::move(path));
+                }
             }
         }
         break;
@@ -2661,6 +3717,27 @@ bool handleOptionsClick(HWND window, const POINT& mouse) {
 
 bool handleOutlinerClick(HWND window, const POINT& mouse) {
     const int panelLeft = gApp->width - inspectorWidth();
+    if (pointInRectangle(mouse, outlinerShowAllRect(panelLeft))) {
+        const auto snapshot = gApp->store.snapshot();
+        std::vector<std::string> hidden;
+        for (const auto& [id, entity] : snapshot.world->entities) {
+            static_cast<void>(entity);
+            if (lumen::editorObjectHidden(*snapshot.world, id)) {
+                hidden.push_back(id);
+            }
+        }
+        for (const auto& [id, surface] : snapshot.world->surfaces) {
+            static_cast<void>(surface);
+            if (lumen::editorObjectHidden(*snapshot.world, id)) {
+                hidden.push_back(id);
+            }
+        }
+        for (const std::string& id : hidden) {
+            gApp->editor.setObjectHidden(id, false);
+        }
+        InvalidateRect(window, nullptr, FALSE);
+        return true;
+    }
     for (std::size_t index = 0; index < 4; ++index) {
         if (!pointInRectangle(
                 mouse, outlinerActionRect(panelLeft, index))) {
@@ -2720,21 +3797,14 @@ bool handleOutlinerClick(HWND window, const POINT& mouse) {
             continue;
         }
         if (row.kind == OutlinerRowKind::Collection) {
-            const int arrowRight =
-                row.bounds.left + 22 + row.depth * 16;
-            if (mouse.x <= arrowRight) {
-                if (row.expanded) {
-                    gApp->collapsedCollections.insert(row.id);
-                } else {
-                    gApp->collapsedCollections.erase(row.id);
-                }
+            // Treat the complete row as the disclosure target. This matches
+            // the visual affordance and avoids tiny, easy-to-miss hit boxes.
+            if (row.expanded) {
+                gApp->collapsedCollections.insert(row.id);
             } else {
-                gApp->selectedCollection =
-                    gApp->selectedCollection
-                        && *gApp->selectedCollection == row.id
-                    ? std::nullopt
-                    : std::optional<std::string>{row.id};
+                gApp->collapsedCollections.erase(row.id);
             }
+            gApp->selectedCollection = row.id;
         } else {
             if (mouse.x >= row.bounds.right - 50) {
                 gApp->editor.setObjectHidden(
@@ -2766,27 +3836,82 @@ void eraseAt(HWND window, const POINT& mouse) {
 }
 
 void beginViewportAction(HWND window, const POINT& mouse) {
+    if (handleTimelineClick(window, mouse)) return;
     RECT viewport{0, 58, gApp->width - inspectorWidth(), gApp->height};
     if (mouse.y < viewport.top || mouse.x >= viewport.right) {
         if (mouse.y < 58 && mouse.x >= 302) {
-            const int index = (mouse.x - 302) / 104;
-            if (index >= 0 && index < 6) {
+            const int available =
+                std::max(
+                    448,
+                    static_cast<int>(viewport.right) - 302);
+            const int buttonWidth =
+                std::clamp(available / 8, 56, 104);
+            const int index = (mouse.x - 302) / buttonWidth;
+            if (index >= 0 && index < 8) {
                 gApp->editor.handleKey(std::to_string(index + 1));
                 InvalidateRect(window, nullptr, FALSE);
             }
         } else if (!handleInspectorTabClick(window, mouse)) {
-            if (gApp->inspectorTab == InspectorTab::Tools) {
-                handlePaletteClick(window, mouse);
-            } else if (gApp->inspectorTab == InspectorTab::Outliner) {
-                handleOutlinerClick(window, mouse);
-            } else {
-                handleOptionsClick(window, mouse);
+            try {
+                const std::uint64_t beforeRevision =
+                    gApp->store.snapshot().revision;
+                if (gApp->inspectorTab == InspectorTab::Tools) {
+                    handlePaletteClick(window, mouse);
+                } else if (gApp->inspectorTab == InspectorTab::Outliner) {
+                    handleOutlinerClick(window, mouse);
+                } else {
+                    handleOptionsClick(window, mouse);
+                }
+                if (gApp->editor.status().tool
+                        == lumen::EditorTool::Path
+                    && gApp->store.snapshot().revision
+                        != beforeRevision) {
+                    rebuildLightingAt(
+                        gApp->editor.status().playbackTimeNs,
+                        false);
+                }
+            } catch (const std::exception& error) {
+                MessageBoxA(
+                    window, error.what(), "Could not apply editor action",
+                    MB_OK | MB_ICONERROR);
             }
         }
         return;
     }
 
     const auto tool = gApp->editor.status().tool;
+    if (tool == lumen::EditorTool::Path) {
+        const auto selection = gApp->editor.status().selection;
+        const auto snapshot = gApp->store.snapshot();
+        if (!selection) {
+            MessageBeep(MB_ICONINFORMATION);
+            return;
+        }
+        const auto found = snapshot.world->entities.find(*selection);
+        const auto point = mouseGroundPoint(viewport, mouse);
+        if (found == snapshot.world->entities.end()
+            || found->second.kind != lumen::EntityKind::Person
+            || found->second.locked || !point) {
+            MessageBeep(MB_ICONINFORMATION);
+            return;
+        }
+        const std::int64_t atNs = found->second.personPath
+            ? lumen::personPathDuration(*found->second.personPath)
+                + 1'000'000'000LL
+            : 1'000'000'000LL;
+        const lumen::Vec3 gaze =
+            found->second.personPath
+            && !found->second.personPath->keyframes.empty()
+            ? found->second.personPath->keyframes.back().gazeDirection
+            : found->second.gazeDirection;
+        gApp->editor.appendPersonPathKeyframe(
+            *selection, atNs, *point, gaze);
+        rebuildLightingAt(
+            gApp->editor.status().playbackTimeNs,
+            false);
+        InvalidateRect(window, nullptr, FALSE);
+        return;
+    }
     if (tool == lumen::EditorTool::Erase) {
         gApp->leftDragging = true;
         gApp->lastEraseObject.reset();
@@ -2801,6 +3926,24 @@ void beginViewportAction(HWND window, const POINT& mouse) {
                 *picked->voxel, lumen::SemanticClass::Fixture);
             InvalidateRect(window, nullptr, FALSE);
         }
+        return;
+    }
+    if (tool == lumen::EditorTool::Knife) {
+        const auto selection = gApp->editor.status().selection;
+        const auto snapshot = gApp->store.snapshot();
+        if (!selection
+            || !snapshot.world->entities.contains(*selection)
+            || lumen::editorObjectHidden(
+                *snapshot.world, *selection)) {
+            MessageBeep(MB_ICONINFORMATION);
+            return;
+        }
+        gApp->leftDragging = true;
+        gApp->dragChanged = false;
+        gApp->knifeStartScreen = mouse;
+        gApp->knifeCurrentScreen = mouse;
+        SetCapture(window);
+        InvalidateRect(window, nullptr, FALSE);
         return;
     }
     if (tool == lumen::EditorTool::Select) {
@@ -3068,6 +4211,16 @@ void updateViewportAction(HWND window, const POINT& mouse) {
         eraseAt(window, mouse);
         return;
     }
+    if (gApp->editor.status().tool == lumen::EditorTool::Knife) {
+        gApp->knifeCurrentScreen = mouse;
+        gApp->dragChanged =
+            screenSegmentDistance(
+                mouse,
+                gApp->knifeStartScreen,
+                gApp->knifeStartScreen) > 2.0;
+        InvalidateRect(window, nullptr, FALSE);
+        return;
+    }
     if (gApp->gizmoDragging) {
         updateGizmoPreview(viewport, mouse);
         InvalidateRect(window, nullptr, FALSE);
@@ -3090,7 +4243,14 @@ void updateViewportAction(HWND window, const POINT& mouse) {
 void finishViewportAction(HWND window) {
     if (!gApp->leftDragging) return;
     const auto tool = gApp->editor.status().tool;
-    if (gApp->gizmoDragging && gApp->dragChanged) {
+    if (tool == lumen::EditorTool::Knife && gApp->dragChanged
+        && gApp->editor.status().selection) {
+        RECT viewport{
+            0, 58, gApp->width - inspectorWidth(), gApp->height};
+        gApp->editor.splitEntityEdges(
+            *gApp->editor.status().selection,
+            knifeSplitsForSelection(viewport));
+    } else if (gApp->gizmoDragging && gApp->dragChanged) {
         if (gApp->transformMode == TransformMode::Translate) {
             gApp->editor.transformSelectedVertices(
                 gApp->gizmoTranslation);
@@ -3144,6 +4304,8 @@ void finishViewportAction(HWND window) {
     gApp->gizmoRotationRadians = 0.0;
     gApp->gizmoScaleFactors = {1.0, 1.0, 1.0};
     gApp->lastEraseObject.reset();
+    gApp->knifeStartScreen = {};
+    gApp->knifeCurrentScreen = {};
     ReleaseCapture();
     InvalidateRect(window, nullptr, FALSE);
 }
@@ -3163,6 +4325,8 @@ void cancelViewportAction(HWND window, bool releaseCapture) {
     gApp->gizmoRotationRadians = 0.0;
     gApp->gizmoScaleFactors = {1.0, 1.0, 1.0};
     gApp->lastEraseObject.reset();
+    gApp->knifeStartScreen = {};
+    gApp->knifeCurrentScreen = {};
     if (releaseCapture) ReleaseCapture();
     InvalidateRect(window, nullptr, FALSE);
 }
@@ -3206,7 +4370,7 @@ void focusSelection(HWND window) {
         if (const auto entity =
                 snapshot.world->entities.find(*status.selection);
             entity != snapshot.world->entities.end()) {
-            focus = entity->second.currentBounds().center();
+            focus = boundsForEntityDisplay(entity->second).center();
         } else if (const auto surface =
                        snapshot.world->surfaces.find(*status.selection);
                    surface != snapshot.world->surfaces.end()
@@ -3421,6 +4585,7 @@ void resetTransientEditorState(HWND window) {
         std::numeric_limits<std::uint64_t>::max();
     gApp->simulationTimeMs = 0;
     gApp->simulationTimeExactMs = 0.0;
+    gApp->simulationStepBudget = 0.0;
     refreshLighting(true);
     updateWindowTitle(window);
     InvalidateRect(window, nullptr, FALSE);
@@ -3564,7 +4729,7 @@ void executeMenuCommand(HWND window, UINT command) {
     case MenuHelpAbout:
         MessageBoxA(
             window,
-            "Light Engine 0.5\n\nContinuous spatial twin editor\n"
+            "Light Engine 0.7\n\nContinuous spatial twin editor\n"
             "with deterministic gaze-driven lighting.",
             "About Light Engine",
             MB_OK | MB_ICONINFORMATION);
@@ -3931,7 +5096,7 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
                 outlinerRows(
                     gApp->width - inspectorWidth()).size();
             const int contentBottom =
-                194 + static_cast<int>(rowCount) * 24;
+                224 + static_cast<int>(rowCount) * 24;
             const int maximumScroll = std::max(
                 0, contentBottom - (gApp->height - 34));
             gApp->outlinerScroll = std::clamp(
@@ -3984,6 +5149,13 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         cancelViewportAction(window, true);
         cancelSnapMode(window);
         ReleaseCapture();
+        return 0;
+    case WM_ACTIVATEAPP:
+        if (wParam == FALSE) {
+            gApp->keys.fill(false);
+            gApp->pendingLookX = 0.0;
+            gApp->pendingLookY = 0.0;
+        }
         return 0;
     case WM_CANCELMODE:
         gApp->rotatingView = false;
@@ -4098,17 +5270,19 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int showCommand) {
             sceneChanged = lookChanged
                 || movementChanged || sceneChanged;
             if (gApp->editor.status().simulationPlaying) {
-                gApp->simulationTimeExactMs +=
-                    fixedStepSeconds * 1000.0;
-                gApp->simulationTimeMs =
-                    static_cast<lumen::Millis>(
-                        std::llround(
-                            gApp->simulationTimeExactMs));
-                const std::set<std::string> previousVisible =
-                    gApp->visibleZones;
-                refreshLighting();
-                sceneChanged = sceneChanged
-                    || previousVisible != gApp->visibleZones;
+                const double rate = timelineRateFactor(
+                    gApp->editor.status().playbackRate);
+                gApp->simulationStepBudget += rate;
+                while (gApp->simulationStepBudget >= 1.0) {
+                    const std::int64_t driverStepNs =
+                        static_cast<std::int64_t>(std::llround(
+                            fixedStepSeconds * 1'000'000'000.0
+                            / rate));
+                    gApp->editor.advanceSimulation(driverStepNs);
+                    refreshLighting();
+                    sceneChanged = true;
+                    gApp->simulationStepBudget -= 1.0;
+                }
             } else if (
                 gApp->lightingRevision
                 != gApp->store.snapshot().revision) {

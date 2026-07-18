@@ -19,6 +19,8 @@ enum class EditorTool {
     Paint,
     Components,
     Zones,
+    Knife,
+    Path,
 };
 
 enum class DisplayMode { Voxels, Smooth };
@@ -38,6 +40,11 @@ struct EditorMesh {
     std::vector<Vec3> vertices;
     std::vector<std::array<std::uint16_t, 2>> edges;
     std::vector<std::vector<std::uint16_t>> faces;
+};
+
+struct EditorEdgeSplit {
+    std::size_t edgeIndex{};
+    double amount{};
 };
 
 struct EditorCamera {
@@ -69,6 +76,10 @@ struct EditorStatus {
     PrecisionLevel precision{PrecisionLevel::Base};
     double brushSizeM{0.25};
     bool simulationPlaying{};
+    TimelinePlaybackState playbackState{TimelinePlaybackState::Paused};
+    TimelineRate playbackRate{TimelineRate::Normal};
+    std::int64_t playbackTimeNs{};
+    std::int64_t playbackDurationNs{};
     std::optional<std::string> selection;
     std::optional<std::size_t> selectedElement;
     std::set<EditorVertexRef> selectedVertexRefs;
@@ -137,11 +148,30 @@ public:
         const std::string& id,
         std::size_t faceIndex,
         double distance);
+    void splitEntityEdges(
+        const std::string& id,
+        const std::vector<EditorEdgeSplit>& splits);
     void deleteSelection();
     void setComponentParameter(const std::string& id, double parameter);
     void setCameraFov(double horizontalFovDegrees);
     void setObjectHidden(const std::string& id, bool hidden);
     void setObjectCollection(const std::string& id, const std::string& collection);
+    void setPersonPath(const std::string& id, PersonPath path);
+    void clearPersonPath(const std::string& id);
+    void appendPersonPathKeyframe(
+        const std::string& id,
+        std::int64_t atNs,
+        const Vec3& worldPosition,
+        const Vec3& gazeDirection);
+    void setPersonPathLoop(const std::string& id, bool loop);
+    void playSimulation();
+    void pauseSimulation();
+    void resumeSimulation();
+    void resetSimulation();
+    void seekSimulation(std::int64_t atNs);
+    void setSimulationRate(TimelineRate rate);
+    void advanceSimulation(std::int64_t elapsedNs);
+    void stepSimulation(std::int64_t durationNs);
     void createCollection(const std::string& collection);
     void renameCollection(
         const std::string& collection,
@@ -160,8 +190,12 @@ private:
         std::set<EditorVertexRef> vertices;
     };
     std::optional<StoredSnapSelection> storedSnapSelection_;
+    TimelineTransport transport_;
 
     void refreshRevision();
+    void refreshPlaybackStatus();
+    [[nodiscard]] std::int64_t playbackDurationNs() const;
+    [[nodiscard]] bool hasLoopingPersonPath() const;
     void reconcileSelection();
     void validateVertexSelection(
         const std::set<EditorVertexRef>& vertices) const;
@@ -185,6 +219,13 @@ private:
 [[nodiscard]] EditorMesh sphereMesh(const Aabb& bounds, std::size_t segments = 16);
 [[nodiscard]] EditorMesh cylinderMesh(const Aabb& bounds, std::size_t segments = 16);
 [[nodiscard]] EditorMesh coneMesh(const Aabb& bounds, std::size_t segments = 16);
+[[nodiscard]] EditorMesh personMesh(const Aabb& bounds);
+[[nodiscard]] EditorMesh evaluatedEntityMesh(
+    const SpatialEntity& entity,
+    std::int64_t playbackTimeNs);
+[[nodiscard]] Aabb evaluatedEntityBounds(
+    const SpatialEntity& entity,
+    std::int64_t playbackTimeNs);
 [[nodiscard]] EditorMesh primitiveMesh(EditorPrimitive primitive, const Aabb& bounds);
 [[nodiscard]] Aabb boundsForVertices(const std::vector<Vec3>& vertices);
 [[nodiscard]] SpatialWorld defaultEditorHome();
@@ -196,8 +237,15 @@ private:
 [[nodiscard]] World visibilityWorldForSpatial(const SpatialWorld& world);
 [[nodiscard]] std::vector<Observation> detectedPersonObservations(
     const SpatialWorld& spatial,
-    const World& visibilityWorld);
+    const World& visibilityWorld,
+    std::int64_t playbackTimeNs = 0);
 [[nodiscard]] EditorCameraBasis cameraBasis(const EditorCamera& camera);
+[[nodiscard]] double cameraVerticalFovDegrees(
+    const EditorCamera& camera,
+    double viewportAspectRatio);
+[[nodiscard]] double cameraFocalLengthPixels(
+    const EditorCamera& camera,
+    double viewportWidthPixels);
 [[nodiscard]] bool clipSegmentToCameraDepth(
     const EditorCamera& camera,
     Vec3& start,

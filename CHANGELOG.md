@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.7.0
+
+- Added the no-argument `lumen` console dashboard for non-technical operators.
+  It provides guided quick, scenario, selected, and complete test runs; clear
+  progress and result summaries; cancellation, rerun, and troubleshooting
+  reports; prerequisite guidance; and direct access to the best available
+  editor. A complete run covers all 18 CTest cases, the static guide, and the
+  Flutter app.
+- Added programmable, entity-owned paths for detected people. Timed waypoints
+  interpolate both world position and normalized gaze while keeping authored
+  routes relative to each person's base anchor.
+- Added deterministic global timeline transport with play, pause, resume, seek,
+  reset, fixed-step advance, looping, and 0.25x, 0.5x, 1x, 2x, and 4x rates.
+  Playback never reads wall time and does not create world revisions.
+- Added the native `8 / PATH` viewport workflow, waypoint and gaze handles, and
+  a bottom transport bar for scrubbing and exact keyframe navigation.
+- Upgraded project persistence to schema v2 with checksummed `paths.lvp`
+  storage while retaining read compatibility with schema-v1 projects.
+- Added portable editor commands and scenario DSL events/assertions for path
+  authoring, transport state, playhead, sampled person position, and gaze.
+- Routed animated poses through the existing camera filtering, fusion,
+  visibility, mirror rejection, dynamic carving, and light hysteresis pipeline.
+  No network protocol or physical-adapter wire contract changed.
+
+## 0.6.0
+
+- Added opaque, depth-ordered entity faces so solid objects no longer reveal
+  geometry behind them. Hidden objects remain translucent viewport references,
+  are excluded from picking, and appear both at their original hierarchy path
+  and in a path-labeled Hidden Objects section with a Show All action.
+- Added a Blender-style Knife tool (`K` or `7`). A dragged screen line inserts
+  vertices at every crossed edge and updates adjacent edges and faces in one
+  undoable transaction.
+- Replaced detected-person ellipsoids with editable multi-part mannequins and
+  limited gold sight lines to directly visible person-to-zone connections.
+- Removed center-point entity culling, keeping partially visible meshes stable
+  across camera positions and rotations.
+- Preserved horizontal camera FOV across aspect-ratio changes; widening the
+  viewport now reduces vertical coverage without stretching the scene.
+- Reconciled held movement keys against native key state so menu and toolbar
+  interactions cannot leave camera motion latched after release.
+- Expanded Object Explorer disclosure hit targets to the complete collection
+  row and added familiar `G`, `R`, `F`, `H`, `Alt+H`, and `K` workflows.
+
 ## 0.5.0
 
 - Replaced the abstract starter scene with a rectangular editable home:

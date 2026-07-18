@@ -12,6 +12,7 @@ The repository currently delivers a complete hardware-free vertical slice:
 - zero-thickness polygonal surfaces for large thin dividers;
 - immutable world snapshots, transactional edits, undo/redo, and project saves;
 - doors and other parameterized dynamic entities;
+- programmable person paths with deterministic timeline playback;
 - deterministic gaze, posture, camera fusion, mirror filtering, and hysteresis;
 - quality-gated reconstruction patches and small-clutter suppression;
 - synthetic RGB/depth rendering and a simulated reconstruction worker;
@@ -36,10 +37,37 @@ beside every executable.
 ```powershell
 ./scripts/bootstrap.ps1 -WithGuide
 ./scripts/verify.ps1
-./scripts/run-demo.ps1
+./build/lumen.exe
 ```
 
-On Windows, launch the graphical creative editor directly:
+Bootstrap checks the required build tools, and verification creates the
+executable. After that, run `lumen` with no arguments whenever you want to
+check or edit Light Engine. It opens a keyboard-friendly dashboard; use the
+arrow keys and Enter, or the visible number shortcuts:
+
+1. **Run Everything** checks all 18 CTest cases, the operator guide, and the
+   Flutter mobile app.
+2. **Quick Check** runs the fast C++ checks.
+3. **Scenario Tests** exercises the executable product requirements.
+4. **Choose Tests** lets you select categories or individual checks.
+5. **Open Editor** starts the best editor available on this computer.
+6. **Help** explains each choice in plain language.
+7. **Exit** closes the dashboard and restores the terminal.
+
+The dashboard shows progress and summarizes results as “Everything looks
+good,” “checks need attention,” or “incomplete,” with technical details hidden
+until requested. A run can be cancelled with `Ctrl+C`; failed checks
+can be rerun, and a troubleshooting report can be saved under `work/`.
+
+**Run Everything** uses CTest for the C++ and scenario checks, `npm test` for
+the guide, and `flutter test` for the mobile app. If Node.js/npm or Flutter is
+missing, the dashboard explains what it is used for and offers to open the
+official installation page only after confirmation. It likewise asks before
+running `flutter pub get`, because that setup step may use the network.
+
+On Windows, **Open Editor** launches the native graphical creative editor. If
+that is unavailable or fails to start, the dashboard offers the portable
+editor instead. Advanced users can still launch the native editor directly:
 
 ```powershell
 ./build/lumen_editor_native.exe
@@ -51,15 +79,34 @@ person, and live light zone. Hold the middle mouse button and drag to
 rotate the view, hold any combination of `WASD` plus `Q/E` for smooth diagonal
 movement, and scroll to change FOV. Vertical middle-mouse motion follows the
 drag direction. Look and movement are consumed together by the fixed
-1/120-second input step, eliminating mixed-input camera jitter.
+1/120-second input step, eliminating mixed-input camera jitter. Native key
+state is reconciled every step, so clicking a toolbar or menu while flying
+cannot leave movement latched after the key is released.
 The camera-relative input loop
 normalizes combined directions, and presents through the Windows compositor.
-Choose tools with `1`–`6`. Add, Component, and Zone use drag-sized previews;
+Choose tools with `1`–`8`. Add, Component, and Zone use drag-sized previews;
 Erase removes exact ray-hit voxels; Select exposes object, vertex, edge, and
 face modes. In Select, LMB toggles the element in the current mode. `Ctrl+LMB`
 adds or removes its implied vertices from the selection: one vertex, both edge
 ends, every face corner, or every object vertex. Locked sheets are selected
 normally, while `Alt+LMB` cycles to geometry behind them.
+Press `K` or `7` for the Knife tool, then drag a line across the selected
+object. Every crossed edge receives a new vertex, and adjacent edge/face
+topology is updated as one undoable edit. `G` and `R` select familiar move and
+rotate gizmos; `F` frames the current selection.
+
+Select a detected person and press `8` for PATH. The viewport seeds a waypoint
+at the person's current pose; each click appends another one-second waypoint
+and commits that path edit transactionally. The PATH options edit the last
+waypoint's exact time, world position, and gaze, remove it, clear the route, or
+switch between HOLD and LOOP. Authoring automatically pauses playback.
+
+The bottom timeline drives every authored person path together. It provides
+play, pause, resume, reset, previous/next keyframe, fixed-step advance, and
+scrubbing, plus 0.25x, 0.5x, 1x, 2x, and 4x rates. `P` toggles play/pause.
+Newly created and opened projects begin paused at time zero. Playback samples at
+fixed 120 Hz virtual steps, so changing speed never skips visibility frames and
+never adds a world revision or undo entry.
 
 The Select sidebar offers color- and label-coded X/Y/Z gizmos in MOVE, ROTATE,
 and SCALE modes. Drag an axis to preview the transform; hold `Shift` during that
@@ -73,11 +120,13 @@ context menu; `Shift+F10` provides the same action from the keyboard.
 
 The right inspector has Tools, Object Explorer, and Options tabs. The
 Blender-inspired Object Explorer lists the complete authored scene, pins hidden
-objects at the top, provides per-object viewport visibility, and supports
-collapsible nested collections, grouping, renaming, scrolling, and contextual
-right-click actions. Options can show measured framerate in any viewport
-corner and reports live people and visible zones. The Add palette includes Box,
-Wall, Slab, Sphere, Cylinder, and Cone.
+objects at the top with their full collection paths, keeps them in their
+original hierarchy, provides per-object viewport visibility and Show All, and
+supports reliably clickable nested collections, grouping, renaming, scrolling,
+and contextual right-click actions. Hidden objects stay visible as translucent
+references but are ignored by viewport picking. Options can show measured
+framerate in any viewport corner and reports live people and visible zones. The
+Add palette includes Box, Wall, Slab, Sphere, Cylinder, and Cone.
 
 The native File menu creates the default home, opens or atomically saves
 `*.lumenworld` layout folders, supports Save As, and protects dirty layouts on
@@ -90,14 +139,21 @@ Double-click a hinged or sliding door to toggle it open or closed.
 Camera-following XY, XZ, and YZ grids keep all three world axes readable.
 Surfaces intersecting the camera are near-plane clipped and fade to a
 low-opacity contact overlay instead of abruptly disappearing.
+All other entity faces are filled and opaque, with translucent treatment
+reserved for hidden references. Meshes are clipped from their actual faces
+rather than their centers, so partial objects remain stable at difficult camera
+angles. Horizontal FOV is aspect-ratio invariant: a wider viewport shows less
+vertically without stretching the world.
 
 Grid primitives are clipped against all six camera-frustum planes before
 screen projection. The visible grid window is anchored to 16 m world chunks,
 so ordinary camera movement never changes line identity or feeds enormous
 off-screen coordinates into the Windows rasterizer.
 
-Detected-person entities publish head positions and gaze vectors through every
-authored camera. The editor converts its current spatial snapshot into the same
+Detected-person entities use simple editable head, torso, arm, and leg geometry
+and publish head positions and gaze vectors through every authored camera. Gold
+lines connect each person only to zones with direct, unobstructed line of sight.
+The editor converts its current spatial snapshot into the same
 deterministic visibility engine used by scenarios: static structure occludes,
 doors remain dynamic, sensor-proven corridors carve only dynamic obstructions
 for one frame, mirror visibility terminates after one bounce, and observers are
@@ -120,9 +176,23 @@ key 2
 add 0 0 0
 door 1
 fov 82
+path begin person_1
+path keyframe 0 0 0 0 1 0 0
+path keyframe 1000 2 0 0 0 0 1
+path commit
+play
+rate 2
+seek 500
+pause
+step
+reset
 save work/studio.lumenworld
 quit
 ```
+
+`resume` continues from a paused playhead and `path clear <person-id>` removes
+an authored route. All transport commands are deterministic; `step` advances
+one fixed virtual frame rather than consulting a wall clock.
 
 Run individual hardware-free services:
 
@@ -145,6 +215,7 @@ node tools/mock-home-assistant.mjs
 | `lumen_adapters` | Frame sources, inference/output mocks, pairing, mobile spool |
 | `lumen_editor_model` | Tools, camera/FOV state, key map, transactional editing |
 | `lumen_sim_support` | Scenario parsing, virtual time, assertions, traces |
+| `lumen` | Friendly interactive dashboard for tests, reports, setup help, and editor launch |
 | `lumen_editor_native` | Native Windows creative-mode viewport |
 | `lumen_editor` | Portable interactive editor shell |
 | `lumen_reconstruct` | Hardware-free reconstruction worker demonstration |
@@ -174,6 +245,7 @@ manifest.json
 chunks/voxels.lvx
 surfaces.lvs
 entities.lve
+paths.lvp
 history/
 captures/
 scenarios/
@@ -181,7 +253,8 @@ cache/meshes/
 ```
 
 Saves use temporary files and atomic replacement. Captures and generated caches
-are ignored by Git.
+are ignored by Git. New saves use project schema v2 and checksum `paths.lvp`;
+schema-v1 projects still load and simply contain no person paths.
 
 ## Reconstruction policy
 
@@ -226,8 +299,9 @@ at 175ms expect light=above:on command=above:on
 ```
 
 The suite covers hysteresis, stale doors, multi-camera election, mirrors,
-posture policies, continuous vertical geometry, reconstruction evidence, and
-automatic-patch undo. A failed inline expectation makes CTest fail.
+posture policies, continuous vertical geometry, reconstruction evidence,
+automatic-patch undo, deterministic path transport, and animated-person
+visibility. A failed inline expectation makes CTest fail.
 
 See [scenario-reference.md](docs/scenario-reference.md) for the complete DSL.
 

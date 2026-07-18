@@ -48,6 +48,8 @@ world seams.
    material, revision, provenance, and locking.
 2. `SurfacePrimitive` polygons for large geometry thinner than a cell.
 3. `SpatialEntity` components with behavior parameters and current bounds.
+4. Entity-owned `PersonPath` values containing timed position and gaze
+   keyframes relative to a detected person's authored base anchor.
 
 Queries evaluate all three layers. A zero-thickness surface can occlude a ray
 without becoming a thick voxel slab. A door can move without rewriting the
@@ -68,6 +70,7 @@ invalidates the redo branch. Undo and redo select existing immutable snapshots.
 - toggle selection and additive/removal selection without duplicate vertices;
 - labeled X/Y/Z move, rotate, and scale gizmo transforms;
 - topology-producing face extrusion and vertex-to-vertex snapping;
+- line-driven edge splitting that inserts knife vertices into adjacent faces;
 - typed component placement and door state changes;
 - locked-geometry protection and transactional deletion;
 - keyboard-driven undo and redo;
@@ -75,6 +78,7 @@ invalidates the redo branch. Undo and redo select existing immutable snapshots.
 - voxel/smooth presentation mode.
 - viewport-only object visibility and nested scene collections;
 - detected-person head positions and gaze directions.
+- programmable person-path authoring and deterministic timeline transport.
 
 Automatic reconstruction patches use the same transaction mechanism, so they
 are not privileged or irreversible.
@@ -110,17 +114,53 @@ The portable editor executable remains a low-level deterministic
 voxel/transaction shell; topology tools live in the native editor and share
 their model behavior with headless scenario tests.
 
+Person paths are authored data, while playback is transient derived state. A
+path has at least two strictly time-ordered keyframes, begins at time zero, and
+stores anchor-relative positions plus normalized nonzero gaze vectors. Position
+sampling is linear. Gaze sampling follows the deterministic shortest spherical
+arc, including a stable antipodal fallback. Editing or replacing a path is one
+or more undoable `SetEntityEdit` transactions; advancing, seeking, pausing, or
+changing rate never changes the world revision or dirty state.
+
+`TimelineTransport` accepts explicit elapsed time and supports play, pause,
+resume, seek, reset, fixed-step advance, looping, and rational rate presets from
+0.25x through 4x. It never reads a wall clock. Evaluation occurs at 120 Hz
+virtual steps regardless of rate, so faster playback processes more steps
+instead of skipping visibility frames. Non-looping paths hold their final pose;
+looping paths wrap independently. A backward seek previews the sampled pose,
+then deterministically rebuilds derived lighting state by replaying from time
+zero when the seek is committed.
+
+The native `8 / PATH` tool displays numbered position waypoints, connecting
+segments, and gaze arrows for the selected detected person. Viewport clicks
+append one-second waypoints transactionally; its inspector edits the last
+waypoint's exact time, world position, gaze, and loop/hold settings.
+The bottom timeline controls the shared transport and automatically pauses
+while a path is being authored.
+
 The native editor presents a conventional File/Edit/View/Object/Help menu.
 File operations load and atomically save complete `*.lumenworld` projects.
 The Object Explorer derives a complete hierarchy from revisioned world labels:
 collections can be nested, renamed, collapsed, and assigned from either the
-sidebar or context menu. Hidden objects are pinned to the top and omitted from
-viewport drawing and picking without changing visibility physics or saved
-geometry.
+sidebar or context menu. A collection's complete row is its disclosure target.
+Hidden objects remain at their original hierarchy position and are duplicated
+in a pinned, path-labeled Hidden Objects section. They render as translucent
+references, are omitted from viewport picking, and can be restored together
+with Show All without changing visibility physics or saved geometry.
+
+The native renderer fills entity faces in back-to-front order. Ordinary
+objects are opaque; hidden references are composited translucently after solid
+geometry. Frustum clipping is applied to the actual edges and face polygons,
+never an entity-center proxy, so a mesh remains visible whenever any of its
+geometry intersects the view. Projection is defined by horizontal FOV. Pixel
+focal length scales with viewport width, and vertical FOV is derived from
+aspect ratio, preventing widescreen stretching.
 
 Middle-mouse look deltas and simultaneous keyboard movement are accumulated
 and consumed in one fixed 120 Hz camera step. One coherent camera state is then
 rendered, avoiding alternating position-only and orientation-only frames.
+The Windows adapter also reconciles its movement cache with physical key state
+each step because native menus may consume a key-up message.
 
 ## Project persistence
 
@@ -128,9 +168,10 @@ rendered, avoiding alternating position-only and orientation-only frames.
 are first written beside the destination and atomically renamed. The manifest
 records schema, coordinates, revision, base precision, and content checksums.
 
-The v1 loader rejects an unknown schema. Future migrations should read the old
-schema into current types and write a new revision; they must never rewrite the
-only copy in place.
+Schema v2 adds checksummed `paths.lvp` storage. The loader continues to accept
+schema-v1 projects as worlds without paths; every subsequent save writes v2.
+Unknown newer schemas remain rejected. Migrations read old data into current
+types and never rewrite the only copy in place.
 
 ## Reconstruction
 
@@ -182,6 +223,15 @@ positions and preserve each person's gaze vector and confidence. The current
 spatial snapshot supplies static surfaces, dynamic doors, mirrors, and zones.
 The resulting union drives the live gold/off zone presentation and the Options
 diagnostics.
+At each playback step, sampled path poses replace the detected person's display
+and observation pose before camera observations are built. They therefore pass
+through the same input rejection, mirror-ghost filtering, confidence election,
+frame-local dynamic carving, zone union, and hysteresis rules as a stationary
+person. A path's swept bounds are included when deriving the visibility world,
+but people never become obstacles.
+For presentation, the engine also exposes the first unobstructed direct target
+sample for each person/zone pair. Gold viewport lines use only these direct
+targets and therefore never imply a mirror bounce or an unrelated union result.
 
 ## Mobile capture
 
@@ -205,3 +255,16 @@ surface for manual adapter development.
 Physical Home Assistant, Matter, Zigbee, and proprietary control remain outside
 the core. A production adapter must preserve command idempotency and report
 delivery failure rather than mutating deterministic state.
+
+## Operator console
+
+`lumen` is an adapter-layer console application. It reads a CMake-generated
+catalog and runs each selected compiled check through CTest, while guide and
+mobile checks remain separate Node and Flutter processes. Terminal input,
+process control, browser setup links, report timestamps, and editor launching
+are deliberately isolated in `lumen_console_support`; none of them link into
+or change the deterministic core.
+
+The console prefers the native Windows editor and otherwise starts the portable
+editor. It restores the terminal before handing control to an editor and
+re-enters the dashboard only after that process closes.

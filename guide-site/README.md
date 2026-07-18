@@ -8,12 +8,22 @@ npm test
 npm run dev
 ```
 
+Operators can also run `build/lumen` (`build/lumen.exe` on Windows) with no
+arguments from the repository root. The interactive dashboard provides Quick
+Check, Scenario Tests, Choose Tests, Run Everything, Open Editor, Help, and
+Exit. **Run Everything** includes the guide's `npm test` alongside all 18 CTest
+cases and the Flutter tests. When Node.js/npm or Flutter is unavailable, the
+dashboard explains the missing prerequisite and asks before opening its
+official installation page.
+
 `npm run build` copies the reviewed static sources into `dist/`. The build uses
 only Node.js built-ins and makes no network requests. The `.openai` project
 identity is retained for provenance, but this guide is intentionally delivered
 and tested locally.
 
-The v0.5 walkthrough covers the traditional editor menu, Blender-inspired
-Object Explorer, hidden objects and nested collections, FPS placement, six
-primitive shapes, detected-person visibility, partial zone-volume sampling,
-and constrained snap movement.
+The v0.7 walkthrough covers the traditional editor menu, Blender-inspired
+Object Explorer, opaque filled geometry, eight editor tools including Knife and
+PATH, six primitive shapes, multi-part people with programmable position and
+gaze routes, the deterministic bottom timeline, direct zone sight lines, stable
+widescreen projection, partial zone-volume sampling, and constrained snap
+movement.

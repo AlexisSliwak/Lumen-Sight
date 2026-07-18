@@ -15,6 +15,12 @@ The local simulated worker and a future remote worker must produce equivalent
 message semantics. Transport does not get to change patch thresholds, spatial
 coordinates, confidence meaning, or revision rules.
 
+Programmable person paths and timeline transport are local world/editor
+features in project schema v2. They do not add or change protobuf messages,
+service methods, packet versions, reconstruction semantics, or physical-adapter
+wire behavior in protocol v1. Animated poses enter the existing deterministic
+observation pipeline after local path sampling.
+
 ## Production transport requirements
 
 - TLS for all non-loopback traffic.

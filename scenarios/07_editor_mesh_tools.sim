@@ -196,3 +196,30 @@ at 225ms editor_snap from_id=axis_snap_box from_vertex=0 \
     to_id=axis_snap_target to_vertex=0
 at 225ms expect editor_revision=23 editor_action=snapped \
     editor_vertex=axis_snap_box:0:2,0,4
+
+# The knife tool inserts a vertex at every line/edge intersection, splits the
+# crossed edge, and threads the new index into each adjacent face in one
+# undoable topology transaction.
+at 230ms editor_entity id=knife_box kind=furniture type="box primitive" \
+    min=10,0,10 max=12,2,12 dynamic=false
+at 231ms editor_knife id=knife_box edge=0 amount=0.25
+at 231ms expect editor_revision=25 editor_action=inserted \
+    editor_vertices=knife_box:9 editor_edges=knife_box:13 \
+    editor_faces=knife_box:6 editor_vertex=knife_box:8:10.5,0,10
+
+# Hiding is revisioned editor metadata. The native viewport keeps this object
+# as a translucent, non-pickable reference and lists it both at its hierarchy
+# path and in the dedicated Hidden Objects section.
+at 240ms editor_hide id=knife_box hidden=true
+at 240ms expect editor_revision=26 editor_hidden=knife_box
+
+# Viewport depth must agree with the spatial ray: the first solid owns every
+# overlapping pixel, independent of map order, object-center depth, or view
+# rotation.
+at 250ms editor_entity id=occlusion_rear kind=furniture type=rear \
+    min=20,0,6 max=22,2,7 dynamic=false
+at 251ms editor_entity id=occlusion_front kind=furniture type=front \
+    min=20,0,2 max=22,2,3 dynamic=false
+at 252ms editor_occlusion_probe start=21,1,0 end=21,1,10
+at 252ms expect editor_revision=28 \
+    editor_frontmost=occlusion_front

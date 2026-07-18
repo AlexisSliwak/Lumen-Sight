@@ -18,6 +18,8 @@ std::string toString(EditorTool value) {
     case EditorTool::Paint: return "paint";
     case EditorTool::Components: return "components";
     case EditorTool::Zones: return "zones";
+    case EditorTool::Knife: return "knife";
+    case EditorTool::Path: return "path";
     }
     return "unknown";
 }
@@ -290,6 +292,68 @@ EditorMesh coneMesh(const Aabb& bounds, std::size_t segments) {
     return mesh;
 }
 
+EditorMesh personMesh(const Aabb& bounds) {
+    const Vec3 size = bounds.max - bounds.min;
+    if (size.x <= 1e-9 || size.y <= 1e-9 || size.z <= 1e-9) {
+        throw std::invalid_argument(
+            "Person bounds must be positive and nondegenerate");
+    }
+    EditorMesh result;
+    const auto append = [&](const EditorMesh& part) {
+        if (result.vertices.size() + part.vertices.size() > 65'535) {
+            throw std::length_error("Person mesh exceeds editor index limit");
+        }
+        const std::uint16_t offset =
+            static_cast<std::uint16_t>(result.vertices.size());
+        result.vertices.insert(
+            result.vertices.end(),
+            part.vertices.begin(), part.vertices.end());
+        for (const auto& edge : part.edges) {
+            result.edges.push_back({
+                static_cast<std::uint16_t>(edge[0] + offset),
+                static_cast<std::uint16_t>(edge[1] + offset),
+            });
+        }
+        for (const auto& face : part.faces) {
+            std::vector<std::uint16_t> shifted;
+            shifted.reserve(face.size());
+            for (const std::uint16_t vertex : face) {
+                shifted.push_back(
+                    static_cast<std::uint16_t>(vertex + offset));
+            }
+            result.faces.push_back(std::move(shifted));
+        }
+    };
+    const auto partBounds = [&](double minX, double minY, double minZ,
+                                double maxX, double maxY, double maxZ) {
+        return Aabb{{
+            bounds.min.x + size.x * minX,
+            bounds.min.y + size.y * minY,
+            bounds.min.z + size.z * minZ,
+        }, {
+            bounds.min.x + size.x * maxX,
+            bounds.min.y + size.y * maxY,
+            bounds.min.z + size.z * maxZ,
+        }};
+    };
+
+    // A compact, neutral mannequin: rounded head, torso, two arms, and two
+    // separated legs. Each part remains ordinary editable topology.
+    append(sphereMesh(partBounds(
+        0.28, 0.78, 0.28, 0.72, 1.0, 0.72), 12));
+    append(boxMesh(partBounds(
+        0.25, 0.42, 0.0, 0.75, 0.79, 1.0)));
+    append(boxMesh(partBounds(
+        0.0, 0.45, 0.34, 0.25, 0.72, 0.66)));
+    append(boxMesh(partBounds(
+        0.75, 0.45, 0.34, 1.0, 0.72, 0.66)));
+    append(boxMesh(partBounds(
+        0.27, 0.0, 0.31, 0.48, 0.44, 0.69)));
+    append(boxMesh(partBounds(
+        0.52, 0.0, 0.31, 0.73, 0.44, 0.69)));
+    return result;
+}
+
 EditorMesh primitiveMesh(EditorPrimitive primitive, const Aabb& bounds) {
     switch (primitive) {
     case EditorPrimitive::Box:
@@ -449,8 +513,14 @@ SpatialWorld defaultEditorHome() {
     addEntity(
         "detected-person", EntityKind::Person,
         {{-0.28, 0.0, -0.28}, {0.28, 1.78, 0.28}},
-        "detected person", "Home/Sensors",
-        EditorPrimitive::Sphere);
+        "detected person", "Home/Sensors");
+    {
+        SpatialEntity& person = world.entities.at("detected-person");
+        const EditorMesh mesh = personMesh(person.closedBounds);
+        person.controlVertices = mesh.vertices;
+        person.controlEdges = mesh.edges;
+        person.controlFaces = mesh.faces;
+    }
     world.entities.at("detected-person").gazeDirection =
         {1.0, 0.0, 0.15};
     return world;
@@ -478,7 +548,9 @@ World visibilityWorldForSpatial(const SpatialWorld& spatial) {
     };
     for (const auto& [id, entity] : spatial.entities) {
         if (!entity.active) continue;
-        const Aabb bounds = entity.currentBounds();
+        const Aabb bounds = entity.kind == EntityKind::Person
+            ? personPathSweptBounds(entity)
+            : entity.currentBounds();
         includeBounds(bounds);
         if (entity.kind == EntityKind::Camera) {
             world.cameras.emplace(id, Camera{id, bounds.center()});
@@ -532,20 +604,31 @@ World visibilityWorldForSpatial(const SpatialWorld& spatial) {
 
 std::vector<Observation> detectedPersonObservations(
     const SpatialWorld& spatial,
-    const World& visibilityWorld) {
+    const World& visibilityWorld,
+    std::int64_t playbackTimeNs) {
     std::vector<Observation> observations;
     for (const auto& [id, entity] : spatial.entities) {
         if (!entity.active || entity.kind != EntityKind::Person) continue;
-        const Aabb bounds = entity.currentBounds();
+        const Aabb baseBounds = entity.currentBounds();
+        const EvaluatedPersonPose pose =
+            evaluatePersonPose(entity, playbackTimeNs);
+        const Vec3 baseAnchor{
+            baseBounds.center().x,
+            baseBounds.min.y,
+            baseBounds.center().z,
+        };
+        const Vec3 translation = pose.position - baseAnchor;
+        const Aabb bounds{
+            baseBounds.min + translation,
+            baseBounds.max + translation,
+        };
         const Vec3 head{
             bounds.center().x,
             bounds.max.y
                 - std::min(0.12, (bounds.max.y - bounds.min.y) * 0.1),
             bounds.center().z,
         };
-        const Vec3 gaze = lengthSquared(entity.gazeDirection) <= 1e-12
-            ? Vec3{0.0, 0.0, 1.0}
-            : normalized(entity.gazeDirection);
+        const Vec3 gaze = pose.gazeDirection;
         for (const auto& [cameraId, camera] : visibilityWorld.cameras) {
             static_cast<void>(camera);
             observations.push_back({
@@ -807,6 +890,48 @@ namespace {
 
 } // namespace
 
+EditorMesh evaluatedEntityMesh(
+    const SpatialEntity& entity,
+    std::int64_t playbackTimeNs) {
+    EditorMesh mesh = editableMesh(entity);
+    for (Vec3& vertex : mesh.vertices) {
+        vertex = entityPointToCurrent(entity, vertex);
+    }
+    if (entity.kind == EntityKind::Person) {
+        const Aabb current = entity.currentBounds();
+        const Vec3 baseAnchor{
+            current.center().x,
+            current.min.y,
+            current.center().z,
+        };
+        const Vec3 translation =
+            evaluatePersonPose(entity, playbackTimeNs).position
+            - baseAnchor;
+        for (Vec3& vertex : mesh.vertices) {
+            vertex = vertex + translation;
+        }
+    }
+    return mesh;
+}
+
+Aabb evaluatedEntityBounds(
+    const SpatialEntity& entity,
+    std::int64_t playbackTimeNs) {
+    if (entity.kind != EntityKind::Person) {
+        return entity.currentBounds();
+    }
+    const Aabb current = entity.currentBounds();
+    const Vec3 baseAnchor{
+        current.center().x,
+        current.min.y,
+        current.center().z,
+    };
+    const Vec3 translation =
+        evaluatePersonPose(entity, playbackTimeNs).position
+        - baseAnchor;
+    return {current.min + translation, current.max + translation};
+}
+
 EditorCameraBasis cameraBasis(const EditorCamera& camera) {
     constexpr double radians = 3.14159265358979323846 / 180.0;
     const double pitch = camera.rotationEulerDegrees.x * radians;
@@ -823,6 +948,36 @@ EditorCameraBasis cameraBasis(const EditorCamera& camera) {
         -std::cos(yaw) * std::sin(pitch),
     };
     return {right, up, forward};
+}
+
+double cameraVerticalFovDegrees(
+    const EditorCamera& camera,
+    double viewportAspectRatio) {
+    if (!std::isfinite(viewportAspectRatio)
+        || viewportAspectRatio <= 0.0) {
+        throw std::invalid_argument(
+            "Viewport aspect ratio must be positive");
+    }
+    constexpr double radians = 3.14159265358979323846 / 180.0;
+    constexpr double degrees = 180.0 / 3.14159265358979323846;
+    const double horizontalHalf =
+        camera.horizontalFovDegrees * radians * 0.5;
+    return 2.0 * std::atan(
+        std::tan(horizontalHalf) / viewportAspectRatio) * degrees;
+}
+
+double cameraFocalLengthPixels(
+    const EditorCamera& camera,
+    double viewportWidthPixels) {
+    if (!std::isfinite(viewportWidthPixels)
+        || viewportWidthPixels <= 0.0) {
+        throw std::invalid_argument(
+            "Viewport width must be positive");
+    }
+    constexpr double radians = 3.14159265358979323846 / 180.0;
+    return viewportWidthPixels
+        / (2.0 * std::tan(
+            camera.horizontalFovDegrees * radians * 0.5));
 }
 
 bool clipSegmentToCameraDepth(
@@ -858,10 +1013,12 @@ bool clipSegmentToCameraFrustum(
     if (!std::isfinite(viewportAspectRatio) || viewportAspectRatio <= 0.0) {
         throw std::invalid_argument("Viewport aspect ratio must be positive");
     }
-    constexpr double radians = 3.14159265358979323846 / 180.0;
     const double horizontalTangent =
-        std::tan(camera.horizontalFovDegrees * radians * 0.5);
-    const double verticalTangent = horizontalTangent / viewportAspectRatio;
+        std::tan(camera.horizontalFovDegrees
+            * 3.14159265358979323846 / 360.0);
+    const double verticalTangent = std::tan(
+        cameraVerticalFovDegrees(camera, viewportAspectRatio)
+            * 3.14159265358979323846 / 360.0);
     const EditorCameraBasis basis = cameraBasis(camera);
     const auto cameraPoint = [&](const Vec3& point) {
         const Vec3 relative = point - camera.position;
@@ -1036,6 +1193,8 @@ EditorSession::EditorSession(IWorldStore& store)
           {"4", "Paint"},
           {"5", "Components"},
           {"6", "Zones"},
+          {"7", "Knife"},
+          {"8", "Path"},
           {"F1/F2/F3/F4", "Object/vertex/edge/face selection"},
           {"Alt+1..6", "Choose the active tool preset"},
           {"`", "Toggle voxel/smooth"},
@@ -1049,6 +1208,39 @@ EditorSession::EditorSession(IWorldStore& store)
 void EditorSession::refreshRevision() {
     status_.worldRevision = store_.snapshot().revision;
     reconcileSelection();
+    refreshPlaybackStatus();
+}
+
+std::int64_t EditorSession::playbackDurationNs() const {
+    std::int64_t duration{};
+    for (const auto& [id, entity] : store_.snapshot().world->entities) {
+        static_cast<void>(id);
+        if (entity.kind == EntityKind::Person && entity.personPath) {
+            duration = std::max(
+                duration, personPathDuration(*entity.personPath));
+        }
+    }
+    return duration;
+}
+
+bool EditorSession::hasLoopingPersonPath() const {
+    for (const auto& [id, entity] : store_.snapshot().world->entities) {
+        static_cast<void>(id);
+        if (entity.kind == EntityKind::Person
+            && entity.personPath && entity.personPath->loop) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void EditorSession::refreshPlaybackStatus() {
+    status_.playbackState = transport_.state();
+    status_.playbackRate = transport_.rate();
+    status_.playbackTimeNs = transport_.playheadNs();
+    status_.playbackDurationNs = playbackDurationNs();
+    status_.simulationPlaying =
+        status_.playbackState == TimelinePlaybackState::Playing;
 }
 
 void EditorSession::reconcileSelection() {
@@ -1240,14 +1432,53 @@ void EditorSession::handleKey(const std::string& key, double deltaSeconds) {
     } else if (key == "6") {
         status_.tool = EditorTool::Zones;
         status_.message = "Drag to create an editable zone";
+    } else if (key == "7" || key == "K") {
+        status_.tool = EditorTool::Knife;
+        status_.message =
+            "Drag a cut line across the selected object's edges";
+    } else if (key == "8") {
+        status_.tool = EditorTool::Path;
+        status_.message =
+            "Select a person, then click to append a timed waypoint";
     } else if (key == "`") {
         status_.displayMode = status_.displayMode == DisplayMode::Voxels
             ? DisplayMode::Smooth : DisplayMode::Voxels;
         status_.message = toString(status_.displayMode) + " display";
     } else if (key == "P") {
-        status_.simulationPlaying = !status_.simulationPlaying;
-        status_.message = status_.simulationPlaying
-            ? "Simulation playing" : "Simulation paused";
+        if (status_.simulationPlaying) pauseSimulation();
+        else playSimulation();
+    } else if (key == "[") {
+        switch (transport_.rate()) {
+        case TimelineRate::Quarter: break;
+        case TimelineRate::Half:
+            setSimulationRate(TimelineRate::Quarter);
+            break;
+        case TimelineRate::Normal:
+            setSimulationRate(TimelineRate::Half);
+            break;
+        case TimelineRate::Double:
+            setSimulationRate(TimelineRate::Normal);
+            break;
+        case TimelineRate::Quadruple:
+            setSimulationRate(TimelineRate::Double);
+            break;
+        }
+    } else if (key == "]") {
+        switch (transport_.rate()) {
+        case TimelineRate::Quarter:
+            setSimulationRate(TimelineRate::Half);
+            break;
+        case TimelineRate::Half:
+            setSimulationRate(TimelineRate::Normal);
+            break;
+        case TimelineRate::Normal:
+            setSimulationRate(TimelineRate::Double);
+            break;
+        case TimelineRate::Double:
+            setSimulationRate(TimelineRate::Quadruple);
+            break;
+        case TimelineRate::Quadruple: break;
+        }
     } else if (key == "Ctrl+Z") {
         if (store_.canUndo()) {
             store_.undo();
@@ -1803,6 +2034,103 @@ void EditorSession::extrudeEntityFace(
     status_.message = "Face extruded";
 }
 
+void EditorSession::splitEntityEdges(
+    const std::string& id,
+    const std::vector<EditorEdgeSplit>& splits) {
+    if (splits.empty()) {
+        status_.message = "Knife line did not cross an edge";
+        return;
+    }
+    const auto snapshot = store_.snapshot();
+    const auto found = snapshot.world->entities.find(id);
+    if (found == snapshot.world->entities.end()) {
+        throw std::out_of_range("Unknown component: " + id);
+    }
+    if (found->second.locked) {
+        throw std::invalid_argument(
+            "Locked components cannot be cut");
+    }
+    EditorMesh mesh = editableMesh(found->second);
+    std::map<std::size_t, double> uniqueSplits;
+    for (const EditorEdgeSplit& split : splits) {
+        if (split.edgeIndex >= mesh.edges.size()) {
+            throw std::out_of_range("Unknown editable edge");
+        }
+        if (!std::isfinite(split.amount)
+            || split.amount <= 1e-6
+            || split.amount >= 1.0 - 1e-6) {
+            throw std::invalid_argument(
+                "Knife intersections must lie inside an edge");
+        }
+        uniqueSplits.emplace(split.edgeIndex, split.amount);
+    }
+    if (mesh.vertices.size() + uniqueSplits.size() > 65'535) {
+        throw std::length_error("Editable mesh vertex limit reached");
+    }
+
+    using EdgeKey = std::pair<std::uint16_t, std::uint16_t>;
+    const auto edgeKey = [](std::uint16_t first,
+                            std::uint16_t second) {
+        return first < second
+            ? EdgeKey{first, second}
+            : EdgeKey{second, first};
+    };
+    std::map<EdgeKey, std::uint16_t> insertedByEdge;
+    std::vector<std::array<std::uint16_t, 2>> changedEdges;
+    changedEdges.reserve(mesh.edges.size() + uniqueSplits.size());
+    for (std::size_t index = 0; index < mesh.edges.size(); ++index) {
+        const auto& edge = mesh.edges[index];
+        const auto split = uniqueSplits.find(index);
+        if (split == uniqueSplits.end()) {
+            changedEdges.push_back(edge);
+            continue;
+        }
+        const std::uint16_t inserted =
+            static_cast<std::uint16_t>(mesh.vertices.size());
+        mesh.vertices.push_back(
+            mesh.vertices[edge[0]]
+            + (mesh.vertices[edge[1]] - mesh.vertices[edge[0]])
+                * split->second);
+        insertedByEdge[edgeKey(edge[0], edge[1])] = inserted;
+        changedEdges.push_back({edge[0], inserted});
+        changedEdges.push_back({inserted, edge[1]});
+    }
+    mesh.edges = std::move(changedEdges);
+
+    for (std::vector<std::uint16_t>& face : mesh.faces) {
+        std::vector<std::uint16_t> changed;
+        changed.reserve(face.size() * 2);
+        for (std::size_t index = 0; index < face.size(); ++index) {
+            const std::uint16_t first = face[index];
+            const std::uint16_t second =
+                face[(index + 1) % face.size()];
+            changed.push_back(first);
+            const auto inserted =
+                insertedByEdge.find(edgeKey(first, second));
+            if (inserted != insertedByEdge.end()) {
+                changed.push_back(inserted->second);
+            }
+        }
+        face = std::move(changed);
+    }
+
+    updateEntityMesh(id, mesh);
+    status_.selection = id;
+    status_.selectedElement.reset();
+    status_.selectedVertexRefs.clear();
+    for (const auto& [edge, vertex] : insertedByEdge) {
+        static_cast<void>(edge);
+        status_.selectedVertexRefs.insert({id, vertex});
+    }
+    status_.selectionMode = EditorSelectionMode::Vertex;
+    reconcileSelection();
+    status_.message =
+        std::to_string(insertedByEdge.size())
+        + (insertedByEdge.size() == 1
+            ? " knife vertex inserted"
+            : " knife vertices inserted");
+}
+
 void EditorSession::deleteSelection() {
     if (!status_.selection) return;
     const auto snapshot = store_.snapshot();
@@ -1867,6 +2195,184 @@ void EditorSession::setCameraFov(double horizontalFovDegrees) {
     EditorCamera changed = camera_;
     changed.horizontalFovDegrees = horizontalFovDegrees;
     setCamera(changed);
+}
+
+void EditorSession::setPersonPath(
+    const std::string& id,
+    PersonPath path) {
+    const auto snapshot = store_.snapshot();
+    const auto found = snapshot.world->entities.find(id);
+    if (found == snapshot.world->entities.end()) {
+        throw std::out_of_range("Unknown component: " + id);
+    }
+    if (found->second.kind != EntityKind::Person) {
+        throw std::invalid_argument(
+            "Only person entities can own a programmed path");
+    }
+    if (found->second.locked) {
+        throw std::invalid_argument(
+            "Locked people cannot have their path edited");
+    }
+    std::string reason;
+    if (!validatePersonPath(path, reason)) {
+        throw std::invalid_argument("Invalid person path: " + reason);
+    }
+    SpatialEntity changed = found->second;
+    changed.personPath = std::move(path);
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetEntityEdit{id, std::move(changed)}},
+    });
+    transport_.pause();
+    status_.message = "Programmed path updated for " + id;
+    refreshRevision();
+}
+
+void EditorSession::clearPersonPath(const std::string& id) {
+    const auto snapshot = store_.snapshot();
+    const auto found = snapshot.world->entities.find(id);
+    if (found == snapshot.world->entities.end()) {
+        throw std::out_of_range("Unknown component: " + id);
+    }
+    if (found->second.kind != EntityKind::Person) {
+        throw std::invalid_argument(
+            "Only person entities can own a programmed path");
+    }
+    if (found->second.locked) {
+        throw std::invalid_argument(
+            "Locked people cannot have their path edited");
+    }
+    if (!found->second.personPath) {
+        status_.message = "Person has no programmed path";
+        return;
+    }
+    SpatialEntity changed = found->second;
+    changed.personPath.reset();
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetEntityEdit{id, std::move(changed)}},
+    });
+    transport_.reset();
+    status_.message = "Programmed path cleared for " + id;
+    refreshRevision();
+}
+
+void EditorSession::appendPersonPathKeyframe(
+    const std::string& id,
+    std::int64_t atNs,
+    const Vec3& worldPosition,
+    const Vec3& gazeDirection) {
+    const auto snapshot = store_.snapshot();
+    const auto found = snapshot.world->entities.find(id);
+    if (found == snapshot.world->entities.end()) {
+        throw std::out_of_range("Unknown component: " + id);
+    }
+    const SpatialEntity& entity = found->second;
+    if (entity.kind != EntityKind::Person) {
+        throw std::invalid_argument(
+            "Only person entities can own a programmed path");
+    }
+    if (!finite(worldPosition) || !finite(gazeDirection)
+        || lengthSquared(gazeDirection) <= 1e-12) {
+        throw std::invalid_argument(
+            "Path positions and gaze directions must be finite");
+    }
+    const Aabb bounds = entity.currentBounds();
+    const Vec3 baseAnchor{
+        bounds.center().x, bounds.min.y, bounds.center().z,
+    };
+    PersonPath path = entity.personPath.value_or(PersonPath{});
+    if (path.keyframes.empty()) {
+        path.keyframes.push_back({
+            0, {0.0, 0.0, 0.0},
+            lengthSquared(entity.gazeDirection) <= 1e-12
+                ? Vec3{0.0, 0.0, 1.0}
+                : normalized(entity.gazeDirection),
+        });
+    }
+    if (atNs <= path.keyframes.back().atNs) {
+        throw std::invalid_argument(
+            "A new path keyframe must be later than the previous keyframe");
+    }
+    path.keyframes.push_back({
+        atNs,
+        worldPosition - baseAnchor,
+        normalized(gazeDirection),
+    });
+    setPersonPath(id, std::move(path));
+}
+
+void EditorSession::setPersonPathLoop(
+    const std::string& id,
+    bool loop) {
+    const auto snapshot = store_.snapshot();
+    const auto found = snapshot.world->entities.find(id);
+    if (found == snapshot.world->entities.end()
+        || !found->second.personPath) {
+        throw std::invalid_argument(
+            "A programmed path is required before changing loop mode");
+    }
+    PersonPath path = *found->second.personPath;
+    path.loop = loop;
+    setPersonPath(id, std::move(path));
+}
+
+void EditorSession::playSimulation() {
+    if (transport_.state() == TimelinePlaybackState::Completed) {
+        transport_.reset();
+    }
+    transport_.play();
+    refreshPlaybackStatus();
+    status_.message = "Simulation playing";
+}
+
+void EditorSession::pauseSimulation() {
+    transport_.pause();
+    refreshPlaybackStatus();
+    status_.message = "Simulation paused";
+}
+
+void EditorSession::resumeSimulation() {
+    transport_.resume();
+    refreshPlaybackStatus();
+    status_.message = "Simulation resumed";
+}
+
+void EditorSession::resetSimulation() {
+    transport_.reset();
+    refreshPlaybackStatus();
+    status_.message = "Simulation reset";
+}
+
+void EditorSession::seekSimulation(std::int64_t atNs) {
+    transport_.seek(
+        atNs, playbackDurationNs(), hasLoopingPersonPath());
+    refreshPlaybackStatus();
+    status_.message = "Simulation seeked";
+}
+
+void EditorSession::setSimulationRate(TimelineRate rate) {
+    transport_.setRate(rate);
+    refreshPlaybackStatus();
+    status_.message = "Simulation rate changed";
+}
+
+void EditorSession::advanceSimulation(std::int64_t elapsedNs) {
+    transport_.advance(
+        elapsedNs, playbackDurationNs(), hasLoopingPersonPath());
+    refreshPlaybackStatus();
+}
+
+void EditorSession::stepSimulation(std::int64_t durationNs) {
+    if (durationNs < 0) {
+        seekSimulation(std::max<std::int64_t>(
+            0, transport_.playheadNs() + durationNs));
+        return;
+    }
+    transport_.step(
+        durationNs, playbackDurationNs(), hasLoopingPersonPath());
+    refreshPlaybackStatus();
+    status_.message = "Simulation stepped";
 }
 
 void EditorSession::setObjectHidden(
@@ -2005,6 +2511,7 @@ void EditorSession::renameCollection(
 
 void EditorSession::worldReloaded() {
     storedSnapSelection_.reset();
+    transport_.reset();
     status_.selection.reset();
     status_.selectedElement.reset();
     status_.selectedVertexRefs.clear();
@@ -2029,6 +2536,7 @@ std::string EditorSession::renderStatus() const {
            << "  surfaces " << snapshot.world->surfaces.size()
            << "  components " << snapshot.world->entities.size()
            << "  simulation " << (status_.simulationPlaying ? "playing" : "paused")
+           << "  time " << status_.playbackTimeNs / 1'000'000 << " ms"
            << "\nselection " << (status_.selection ? *status_.selection : "-")
            << "  " << status_.message << '\n';
     return output.str();

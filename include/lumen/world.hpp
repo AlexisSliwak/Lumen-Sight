@@ -42,6 +42,20 @@ enum class EntityKind : std::uint8_t {
     Person,
 };
 
+enum class TimelinePlaybackState : std::uint8_t {
+    Paused,
+    Playing,
+    Completed,
+};
+
+enum class TimelineRate : std::uint8_t {
+    Quarter,
+    Half,
+    Normal,
+    Double,
+    Quadruple,
+};
+
 [[nodiscard]] double voxelSize(PrecisionLevel precision);
 [[nodiscard]] std::string toString(PrecisionLevel value);
 [[nodiscard]] std::string toString(Provenance value);
@@ -99,6 +113,22 @@ struct SurfacePrimitive {
     bool locked{};
 };
 
+struct PersonPathKeyframe {
+    std::int64_t atNs{};
+    Vec3 positionOffset;
+    Vec3 gazeDirection{0.0, 0.0, 1.0};
+};
+
+struct PersonPath {
+    std::vector<PersonPathKeyframe> keyframes;
+    bool loop{};
+};
+
+struct EvaluatedPersonPose {
+    Vec3 position;
+    Vec3 gazeDirection{0.0, 0.0, 1.0};
+};
+
 struct SpatialEntity {
     std::string id;
     EntityKind kind{EntityKind::Furniture};
@@ -115,8 +145,46 @@ struct SpatialEntity {
     std::vector<std::vector<std::uint16_t>> controlFaces;
     std::string editorType;
     Vec3 gazeDirection{0.0, 0.0, 1.0};
+    std::optional<PersonPath> personPath{};
 
     [[nodiscard]] Aabb currentBounds() const;
+};
+
+[[nodiscard]] bool validatePersonPath(
+    const PersonPath& path, std::string& reason);
+[[nodiscard]] std::int64_t personPathDuration(const PersonPath& path);
+[[nodiscard]] EvaluatedPersonPose evaluatePersonPose(
+    const SpatialEntity& entity, std::int64_t atNs);
+[[nodiscard]] Aabb personPathSweptBounds(const SpatialEntity& entity);
+
+class TimelineTransport {
+public:
+    static constexpr std::int64_t kStepNs = 1'000'000'000LL / 120LL;
+
+    [[nodiscard]] TimelinePlaybackState state() const;
+    [[nodiscard]] std::int64_t playheadNs() const;
+    [[nodiscard]] TimelineRate rate() const;
+
+    void play();
+    void pause();
+    void resume();
+    void seek(
+        std::int64_t atNs, std::int64_t durationNs, bool hasLoopingPaths);
+    void reset();
+    void setRate(TimelineRate rate);
+    void advance(
+        std::int64_t elapsedNs, std::int64_t durationNs,
+        bool hasLoopingPaths);
+    void step(std::int64_t durationNs, bool hasLoopingPaths);
+    void step(
+        std::int64_t stepNs, std::int64_t durationNs,
+        bool hasLoopingPaths);
+
+private:
+    TimelinePlaybackState state_{TimelinePlaybackState::Paused};
+    TimelineRate rate_{TimelineRate::Normal};
+    std::int64_t playheadNs_{};
+    std::int64_t rateRemainder_{};
 };
 
 struct SpatialWorld {

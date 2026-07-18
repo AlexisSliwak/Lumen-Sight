@@ -49,6 +49,54 @@ template <typename Value>
     };
 }
 
+[[nodiscard]] Vec3 personAnchor(const SpatialEntity& entity) {
+    return {
+        (entity.closedBounds.min.x + entity.closedBounds.max.x) * 0.5,
+        entity.closedBounds.min.y,
+        (entity.closedBounds.min.z + entity.closedBounds.max.z) * 0.5,
+    };
+}
+
+[[nodiscard]] Vec3 interpolateDirection(
+    const Vec3& firstValue, const Vec3& secondValue, double amount) {
+    constexpr double pi = 3.14159265358979323846;
+    const Vec3 first = normalized(firstValue);
+    const Vec3 second = normalized(secondValue);
+    const double cosine = std::clamp(dot(first, second), -1.0, 1.0);
+    if (cosine > 1.0 - 1e-10) {
+        return normalized(first * (1.0 - amount) + second * amount);
+    }
+    if (cosine < -1.0 + 1e-10) {
+        Vec3 reference = std::abs(first.x) <= std::abs(first.y)
+            && std::abs(first.x) <= std::abs(first.z)
+            ? Vec3{1.0, 0.0, 0.0}
+            : (std::abs(first.y) <= std::abs(first.z)
+                ? Vec3{0.0, 1.0, 0.0}
+                : Vec3{0.0, 0.0, 1.0});
+        const Vec3 orthogonal = normalized(cross(first, reference));
+        return normalized(
+            first * std::cos(pi * amount)
+            + orthogonal * std::sin(pi * amount));
+    }
+    const double angle = std::acos(cosine);
+    const double sine = std::sin(angle);
+    return normalized(
+        first * (std::sin((1.0 - amount) * angle) / sine)
+        + second * (std::sin(amount * angle) / sine));
+}
+
+[[nodiscard]] std::pair<std::int64_t, std::int64_t> timelineRateRatio(
+    TimelineRate rate) {
+    switch (rate) {
+    case TimelineRate::Quarter: return {1, 4};
+    case TimelineRate::Half: return {1, 2};
+    case TimelineRate::Normal: return {1, 1};
+    case TimelineRate::Double: return {2, 1};
+    case TimelineRate::Quadruple: return {4, 1};
+    }
+    return {1, 1};
+}
+
 [[nodiscard]] bool ignored(
     const std::string& id, const std::vector<std::string>& ignoredObjects) {
     return std::find(ignoredObjects.begin(), ignoredObjects.end(), id)
@@ -317,6 +365,249 @@ Aabb SpatialEntity::currentBounds() const {
     return {minimum, maximum};
 }
 
+bool validatePersonPath(const PersonPath& path, std::string& reason) {
+    if (path.keyframes.size() < 2) {
+        reason = "a person path requires at least two keyframes";
+        return false;
+    }
+    if (path.keyframes.front().atNs != 0) {
+        reason = "the first person path keyframe must be at time zero";
+        return false;
+    }
+    std::int64_t previous = -1;
+    for (const PersonPathKeyframe& keyframe : path.keyframes) {
+        if (keyframe.atNs <= previous) {
+            reason = "person path keyframe times must be strictly increasing";
+            return false;
+        }
+        if (!finite(keyframe.positionOffset)) {
+            reason = "person path positions must be finite";
+            return false;
+        }
+        if (!finite(keyframe.gazeDirection)
+            || lengthSquared(keyframe.gazeDirection) <= 1e-12) {
+            reason = "person path gaze directions must be finite and non-zero";
+            return false;
+        }
+        if (std::abs(length(keyframe.gazeDirection) - 1.0) > 1e-9) {
+            reason = "person path gaze directions must be normalized";
+            return false;
+        }
+        previous = keyframe.atNs;
+    }
+    reason.clear();
+    return true;
+}
+
+std::int64_t personPathDuration(const PersonPath& path) {
+    return path.keyframes.empty() ? 0 : path.keyframes.back().atNs;
+}
+
+EvaluatedPersonPose evaluatePersonPose(
+    const SpatialEntity& entity, std::int64_t atNs) {
+    const Vec3 anchor = personAnchor(entity);
+    const Vec3 fallbackGaze =
+        finite(entity.gazeDirection) && lengthSquared(entity.gazeDirection) > 1e-12
+        ? normalized(entity.gazeDirection) : Vec3{0.0, 0.0, 1.0};
+    if (!entity.personPath) {
+        return {anchor, fallbackGaze};
+    }
+    std::string reason;
+    if (!validatePersonPath(*entity.personPath, reason)) {
+        throw std::invalid_argument("Invalid person path: " + reason);
+    }
+    const PersonPath& path = *entity.personPath;
+    const std::int64_t duration = personPathDuration(path);
+    std::int64_t sampleTime = std::max<std::int64_t>(0, atNs);
+    if (path.loop && duration > 0) {
+        sampleTime %= duration;
+    } else {
+        sampleTime = std::min(sampleTime, duration);
+    }
+
+    const auto upper = std::lower_bound(
+        path.keyframes.begin(), path.keyframes.end(), sampleTime,
+        [](const PersonPathKeyframe& keyframe, std::int64_t time) {
+            return keyframe.atNs < time;
+        });
+    if (upper == path.keyframes.begin()) {
+        return {
+            anchor + upper->positionOffset,
+            normalized(upper->gazeDirection),
+        };
+    }
+    if (upper == path.keyframes.end()) {
+        const PersonPathKeyframe& last = path.keyframes.back();
+        return {anchor + last.positionOffset, normalized(last.gazeDirection)};
+    }
+    if (upper->atNs == sampleTime) {
+        return {
+            anchor + upper->positionOffset,
+            normalized(upper->gazeDirection),
+        };
+    }
+    const PersonPathKeyframe& first = *(upper - 1);
+    const double amount = static_cast<double>(sampleTime - first.atNs)
+        / static_cast<double>(upper->atNs - first.atNs);
+    return {
+        anchor + first.positionOffset * (1.0 - amount)
+            + upper->positionOffset * amount,
+        interpolateDirection(
+            first.gazeDirection, upper->gazeDirection, amount),
+    };
+}
+
+Aabb personPathSweptBounds(const SpatialEntity& entity) {
+    Aabb swept = entity.currentBounds();
+    if (!entity.personPath) {
+        return swept;
+    }
+    std::string reason;
+    if (!validatePersonPath(*entity.personPath, reason)) {
+        throw std::invalid_argument("Invalid person path: " + reason);
+    }
+    for (const PersonPathKeyframe& keyframe : entity.personPath->keyframes) {
+        const Vec3 minimum = entity.currentBounds().min + keyframe.positionOffset;
+        const Vec3 maximum = entity.currentBounds().max + keyframe.positionOffset;
+        swept.min = {
+            std::min(swept.min.x, minimum.x),
+            std::min(swept.min.y, minimum.y),
+            std::min(swept.min.z, minimum.z),
+        };
+        swept.max = {
+            std::max(swept.max.x, maximum.x),
+            std::max(swept.max.y, maximum.y),
+            std::max(swept.max.z, maximum.z),
+        };
+    }
+    return swept;
+}
+
+TimelinePlaybackState TimelineTransport::state() const {
+    return state_;
+}
+
+std::int64_t TimelineTransport::playheadNs() const {
+    return playheadNs_;
+}
+
+TimelineRate TimelineTransport::rate() const {
+    return rate_;
+}
+
+void TimelineTransport::play() {
+    if (state_ != TimelinePlaybackState::Completed) {
+        state_ = TimelinePlaybackState::Playing;
+    }
+}
+
+void TimelineTransport::pause() {
+    if (state_ != TimelinePlaybackState::Completed) {
+        state_ = TimelinePlaybackState::Paused;
+    }
+}
+
+void TimelineTransport::resume() {
+    play();
+}
+
+void TimelineTransport::seek(
+    std::int64_t atNs, std::int64_t durationNs, bool hasLoopingPaths) {
+    if (atNs < 0 || durationNs < 0) {
+        throw std::invalid_argument("Timeline times cannot be negative");
+    }
+    rateRemainder_ = 0;
+    if (hasLoopingPaths) {
+        playheadNs_ = atNs;
+        if (state_ == TimelinePlaybackState::Completed) {
+            state_ = TimelinePlaybackState::Paused;
+        }
+        return;
+    }
+    playheadNs_ = std::min(atNs, durationNs);
+    if (playheadNs_ >= durationNs) {
+        state_ = TimelinePlaybackState::Completed;
+    } else if (state_ == TimelinePlaybackState::Completed) {
+        state_ = TimelinePlaybackState::Paused;
+    }
+}
+
+void TimelineTransport::reset() {
+    playheadNs_ = 0;
+    rateRemainder_ = 0;
+    state_ = TimelinePlaybackState::Paused;
+}
+
+void TimelineTransport::setRate(TimelineRate rate) {
+    rate_ = rate;
+    rateRemainder_ = 0;
+}
+
+void TimelineTransport::advance(
+    std::int64_t elapsedNs, std::int64_t durationNs,
+    bool hasLoopingPaths) {
+    if (elapsedNs < 0 || durationNs < 0) {
+        throw std::invalid_argument("Timeline times cannot be negative");
+    }
+    if (state_ != TimelinePlaybackState::Playing) {
+        return;
+    }
+    const auto [numerator, denominator] = timelineRateRatio(rate_);
+    const std::int64_t whole = elapsedNs / denominator;
+    const std::int64_t fractional = elapsedNs % denominator;
+    std::int64_t scaledElapsed{};
+    if (whole > (std::numeric_limits<std::int64_t>::max()
+            - playheadNs_) / numerator) {
+        scaledElapsed = std::numeric_limits<std::int64_t>::max() - playheadNs_;
+        rateRemainder_ = 0;
+    } else {
+        scaledElapsed = whole * numerator;
+        const std::int64_t fractionScaled =
+            fractional * numerator + rateRemainder_;
+        scaledElapsed += fractionScaled / denominator;
+        rateRemainder_ = fractionScaled % denominator;
+    }
+    if (hasLoopingPaths) {
+        playheadNs_ += scaledElapsed;
+        return;
+    }
+    if (durationNs == 0 || scaledElapsed >= durationNs - playheadNs_) {
+        playheadNs_ = durationNs;
+        rateRemainder_ = 0;
+        state_ = TimelinePlaybackState::Completed;
+        return;
+    }
+    playheadNs_ += scaledElapsed;
+}
+
+void TimelineTransport::step(
+    std::int64_t durationNs, bool hasLoopingPaths) {
+    step(kStepNs, durationNs, hasLoopingPaths);
+}
+
+void TimelineTransport::step(
+    std::int64_t stepNs, std::int64_t durationNs,
+    bool hasLoopingPaths) {
+    if (stepNs < 0 || durationNs < 0) {
+        throw std::invalid_argument("Timeline times cannot be negative");
+    }
+    rateRemainder_ = 0;
+    if (hasLoopingPaths) {
+        if (playheadNs_ <= std::numeric_limits<std::int64_t>::max() - stepNs) {
+            playheadNs_ += stepNs;
+        } else {
+            playheadNs_ = std::numeric_limits<std::int64_t>::max();
+        }
+        state_ = TimelinePlaybackState::Paused;
+    } else if (playheadNs_ >= durationNs - std::min(durationNs, stepNs)) {
+        playheadNs_ = durationNs;
+        state_ = TimelinePlaybackState::Completed;
+    } else {
+        playheadNs_ += stepNs;
+        state_ = TimelinePlaybackState::Paused;
+    }
+}
+
 VoxelAddress addressFor(const Vec3& point, PrecisionLevel precision) {
     if (!finite(point)) {
         throw std::invalid_argument("Cannot address a non-finite point");
@@ -426,8 +717,23 @@ WorldSnapshot InMemoryWorldStore::apply(const WorldTransaction& transaction) {
                     next->surfaces[typed.id] = *typed.value;
                 } else next->surfaces.erase(typed.id);
             } else if constexpr (std::is_same_v<Edit, SetEntityEdit>) {
-                if (typed.value) next->entities[typed.id] = *typed.value;
-                else next->entities.erase(typed.id);
+                if (typed.value) {
+                    if (typed.value->personPath) {
+                        if (typed.value->kind != EntityKind::Person) {
+                            throw std::invalid_argument(
+                                "Only person entities may own a person path: "
+                                + typed.id);
+                        }
+                        std::string reason;
+                        if (!validatePersonPath(
+                                *typed.value->personPath, reason)) {
+                            throw std::invalid_argument(
+                                "Invalid person path for " + typed.id
+                                + ": " + reason);
+                        }
+                    }
+                    next->entities[typed.id] = *typed.value;
+                } else next->entities.erase(typed.id);
             } else {
                 if (typed.value) next->labels[typed.key] = *typed.value;
                 else next->labels.erase(typed.key);
@@ -650,14 +956,46 @@ void WorldProjectStore::save(
         labels << std::quoted(key) << ' ' << std::quoted(value) << '\n';
     }
 
+    std::ostringstream paths;
+    paths << std::setprecision(17);
+    for (const auto& [id, entity] : snapshot.world->entities) {
+        if (!entity.personPath) {
+            continue;
+        }
+        if (entity.kind != EntityKind::Person) {
+            throw std::invalid_argument(
+                "Only person entities may own a person path: " + id);
+        }
+        std::string reason;
+        if (!validatePersonPath(*entity.personPath, reason)) {
+            throw std::invalid_argument(
+                "Invalid person path for " + id + ": " + reason);
+        }
+        paths << std::quoted(id) << ' ' << entity.personPath->loop << ' '
+              << entity.personPath->keyframes.size();
+        for (const PersonPathKeyframe& keyframe :
+             entity.personPath->keyframes) {
+            paths << ' ' << keyframe.atNs
+                  << ' ' << keyframe.positionOffset.x
+                  << ' ' << keyframe.positionOffset.y
+                  << ' ' << keyframe.positionOffset.z
+                  << ' ' << keyframe.gazeDirection.x
+                  << ' ' << keyframe.gazeDirection.y
+                  << ' ' << keyframe.gazeDirection.z;
+        }
+        paths << '\n';
+    }
+
     const std::string voxelText = voxels.str();
     const std::string surfaceText = surfaces.str();
     const std::string entityText = entities.str();
     const std::string labelText = labels.str();
+    const std::string pathText = paths.str();
     atomicWrite(projectDirectory / "chunks" / "voxels.lvx", voxelText);
     atomicWrite(projectDirectory / "surfaces.lvs", surfaceText);
     atomicWrite(projectDirectory / "entities.lve", entityText);
     atomicWrite(projectDirectory / "labels.lvl", labelText);
+    atomicWrite(projectDirectory / "paths.lvp", pathText);
     if (!std::filesystem::exists(projectDirectory / "captures" / "manifest.json")) {
         atomicWrite(projectDirectory / "captures" / "manifest.json",
                     "{\n  \"schema_version\": 1,\n  \"captures\": []\n}\n");
@@ -665,7 +1003,7 @@ void WorldProjectStore::save(
 
     std::ostringstream manifest;
     manifest << "{\n"
-             << "  \"schema_version\": 1,\n"
+             << "  \"schema_version\": 2,\n"
              << "  \"world_id\": " << std::quoted(snapshot.world->id) << ",\n"
              << "  \"coordinate_system\": \"right-handed-y-up-meters\",\n"
              << "  \"revision\": " << snapshot.revision << ",\n"
@@ -674,7 +1012,8 @@ void WorldProjectStore::save(
              << "    \"chunks/voxels.lvx\": \"" << std::hex << fnv1a(voxelText) << "\",\n"
              << "    \"surfaces.lvs\": \"" << fnv1a(surfaceText) << "\",\n"
              << "    \"entities.lve\": \"" << fnv1a(entityText) << "\",\n"
-             << "    \"labels.lvl\": \"" << fnv1a(labelText) << "\"\n"
+             << "    \"labels.lvl\": \"" << fnv1a(labelText) << "\",\n"
+             << "    \"paths.lvp\": \"" << fnv1a(pathText) << "\"\n"
              << "  }\n"
              << "}\n";
     atomicWrite(projectDirectory / "manifest.json", manifest.str());
@@ -685,7 +1024,11 @@ void WorldProjectStore::save(
 
 SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirectory) {
     const std::string manifest = readText(projectDirectory / "manifest.json");
-    if (manifest.find("\"schema_version\": 1") == std::string::npos) {
+    const bool schemaV1 =
+        manifest.find("\"schema_version\": 1") != std::string::npos;
+    const bool schemaV2 =
+        manifest.find("\"schema_version\": 2") != std::string::npos;
+    if (!schemaV1 && !schemaV2) {
         throw std::runtime_error("Unsupported or missing world schema version");
     }
     SpatialWorld world;
@@ -702,10 +1045,15 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
     const std::string surfaceText = readText(projectDirectory / "surfaces.lvs");
     const std::string entityText = readText(projectDirectory / "entities.lve");
     const std::string labelText = readText(projectDirectory / "labels.lvl");
+    const std::string pathText =
+        schemaV2 ? readText(projectDirectory / "paths.lvp") : std::string{};
     verifyChecksum(manifest, "chunks/voxels.lvx", voxelText);
     verifyChecksum(manifest, "surfaces.lvs", surfaceText);
     verifyChecksum(manifest, "entities.lve", entityText);
     verifyChecksum(manifest, "labels.lvl", labelText);
+    if (schemaV2) {
+        verifyChecksum(manifest, "paths.lvp", pathText);
+    }
 
     std::istringstream voxels(voxelText);
     while (voxels) {
@@ -839,6 +1187,55 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
             }
         }
         world.entities[entity.id] = entity;
+    }
+
+    if (schemaV2) {
+        std::istringstream paths(pathText);
+        while (paths) {
+            std::string entityId;
+            PersonPath path;
+            std::size_t count{};
+            if (!(paths >> std::quoted(entityId) >> path.loop >> count)) {
+                break;
+            }
+            constexpr std::size_t maximumKeyframes = 1'000'000;
+            if (count > maximumKeyframes) {
+                throw std::runtime_error(
+                    "Person path keyframe count exceeds format limit");
+            }
+            const auto entity = world.entities.find(entityId);
+            if (entity == world.entities.end()) {
+                throw std::runtime_error(
+                    "Person path references an unknown entity: " + entityId);
+            }
+            if (entity->second.kind != EntityKind::Person) {
+                throw std::runtime_error(
+                    "Person path references a non-person entity: " + entityId);
+            }
+            if (entity->second.personPath) {
+                throw std::runtime_error(
+                    "Duplicate person path record: " + entityId);
+            }
+            path.keyframes.resize(count);
+            for (PersonPathKeyframe& keyframe : path.keyframes) {
+                if (!(paths >> keyframe.atNs
+                      >> keyframe.positionOffset.x
+                      >> keyframe.positionOffset.y
+                      >> keyframe.positionOffset.z
+                      >> keyframe.gazeDirection.x
+                      >> keyframe.gazeDirection.y
+                      >> keyframe.gazeDirection.z)) {
+                    throw std::runtime_error(
+                        "Truncated person path record: " + entityId);
+                }
+            }
+            std::string reason;
+            if (!validatePersonPath(path, reason)) {
+                throw std::runtime_error(
+                    "Invalid person path for " + entityId + ": " + reason);
+            }
+            entity->second.personPath = std::move(path);
+        }
     }
 
     std::istringstream labels(labelText);

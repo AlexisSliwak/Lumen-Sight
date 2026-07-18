@@ -14,7 +14,7 @@
     <header class="topbar">
       <a class="brand" href="#top" aria-label="Light Engine guide home">
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span><strong>LIGHT ENGINE</strong><small>SPATIAL TWIN / v0.5.0</small></span>
+        <span><strong>LIGHT ENGINE</strong><small>SPATIAL TWIN / v0.7.0</small></span>
       </a>
       <nav class="desktop-nav" aria-label="Guide sections">
         <a href="#quickstart">Start</a>
@@ -66,7 +66,7 @@
         <div class="hero-metrics">
           <div><strong>3</strong><span>precision tiers</span></div>
           <div><strong>0</strong><span>floor assumptions</span></div>
-          <div><strong>11</strong><span>automated tests</span></div>
+          <div><strong>18</strong><span>automated tests</span></div>
           <div><strong>100%</strong><span>hardware optional</span></div>
         </div>
       </section>
@@ -84,38 +84,38 @@
         <div class="steps">
           <article class="step-card dark-card">
             <span class="step-index">01</span>
-            <p class="card-label">VERIFY EVERYTHING</p>
-            <h3>Build the complete deterministic stack.</h3>
+            <p class="card-label">OPEN THE DASHBOARD</p>
+            <h3>Start with one friendly command.</h3>
             <div class="code-block">
-              <button class="copy" data-copy="./scripts/verify.ps1" aria-label="Copy verification command">COPY</button>
-              <code>./scripts/verify.ps1</code>
+              <button class="copy" data-copy="./build/lumen.exe" aria-label="Copy dashboard command">COPY</button>
+              <code>./build/lumen.exe</code>
             </div>
-            <p>Configures CMake, builds every C++ target, runs all unit and scenario tests, then validates this guide.</p>
+            <p>Run <code>lumen</code> with no arguments. Use the arrow keys and Enter or a visible number shortcut; no test commands or technical knowledge are required.</p>
           </article>
           <article class="step-card cyan-card">
             <span class="step-index">02</span>
             <p class="card-label">OPEN CREATIVE MODE</p>
-            <h3>Launch the native spatial editor.</h3>
+            <h3>Choose Open Editor.</h3>
             <div class="code-block pale">
-              <button class="copy" data-copy="./build/lumen_editor_native.exe" aria-label="Copy editor command">COPY</button>
-              <code>./build/lumen_editor_native.exe</code>
+              <button class="copy" data-copy="./build/lumen.exe" aria-label="Copy dashboard command for opening the editor">COPY</button>
+              <code>Open Editor</code>
             </div>
-            <p>Windows gets an interactive graphical viewport: middle-drag follows your hand, hold multiple WASD + Q/E keys for fixed-step diagonal flight, then use Select's labeled gizmo, contextual actions, and right-click cancellation to edit.</p>
+            <p>The dashboard launches <code>lumen_editor_native</code> on Windows and offers the portable editor if it is unavailable. It safely restores the dashboard when the editor closes.</p>
           </article>
           <article class="step-card paper-card">
             <span class="step-index">03</span>
-            <p class="card-label">PROVE AN EDGE CASE</p>
-            <h3>Run the thin-sheet scenario.</h3>
+            <p class="card-label">CHECK THE PROJECT</p>
+            <h3>Choose the right-sized test.</h3>
             <div class="code-block">
-              <button class="copy" data-copy="./build/lumen_sim.exe scenarios/05_continuous_space.sim" aria-label="Copy scenario command">COPY</button>
-              <code>./build/lumen_sim.exe scenarios/05_continuous_space.sim</code>
+              <button class="copy" data-copy="./build/lumen.exe" aria-label="Copy dashboard command for running tests">COPY</button>
+              <code>Run Everything</code>
             </div>
-            <p>A zero-thickness divider blocks visibility, disappears transactionally, and never creates a numbered level.</p>
+            <p>Quick Check covers the fast C++ checks; Scenario Tests exercises product behavior; Choose Tests offers categories and individual checks. Run Everything covers CTest, this guide, and Flutter.</p>
           </article>
         </div>
         <div class="success-strip">
           <span class="pulse"></span>
-          <p><strong>Expected:</strong> 11 tests pass, the editor reports revisioned voxels/surfaces/components, and no device is contacted.</p>
+          <p><strong>Expected:</strong> 18 tests pass and the dashboard says “Everything looks good.” Missing Node.js/npm or Flutter is explained as incomplete, with installation pages opened only after you confirm.</p>
         </div>
       </section>
 
@@ -225,13 +225,14 @@
           <div>
             <p class="kicker">ON DISK</p>
             <h3>One inspectable <code>*.lumenworld</code> directory.</h3>
-            <p>Atomic saves, revision history, checksums, and disposable caches keep the important data obvious.</p>
+            <p>Schema v2 atomic saves, revision history, checksums, and disposable caches keep the important data obvious. Schema-v1 projects still open without paths.</p>
           </div>
           <pre><code>studio.lumenworld/
 ├── manifest.json          coordinate system + schema
 ├── chunks/voxels.lvx     sparse TSDF / occupancy cells
 ├── surfaces.lvs          thin polygonal surfaces
 ├── entities.lve          doors, cameras, zones, furniture
+├── paths.lvp             person position + gaze keyframes
 ├── history/              reversible transactions
 ├── captures/             referenced source manifests
 ├── scenarios/            executable behavior cases
@@ -301,11 +302,11 @@
             and FOV remain responsive view state.
           </p>
         </div>
-        <div class="editor-window" role="img" aria-label="Mockup of the native Light Engine spatial editor. Select is active with four implied vertices selected. The MOVE transform is active, and a transform gizmo labels its red X, green Y, and blue Z axes. The sidebar shows only selection-relevant actions and keys, including precision drag, snap, right-click cancel, and Shift plus F10 context menu.">
+        <div class="editor-window" role="img" aria-label="Mockup of the native Light Engine spatial editor with four implied vertices selected, the PATH tool, numbered person waypoints, gaze arrows, exact last-keyframe controls, and a deterministic bottom timeline.">
           <div class="editor-titlebar">
             <span class="mini-brand">LE</span>
             <span>SPATIAL TWIN / CREATIVE EDITOR</span>
-            <div class="editor-tools"><b>1 SELECT</b><b>2 ADD</b><b>3 ERASE</b><b>4 PAINT</b><b>5 COMPONENT</b><b>6 ZONE</b></div>
+            <div class="editor-tools"><b>1 SELECT</b><b>2 ADD</b><b>3 ERASE</b><b>4 PAINT</b><b>5 COMPONENT</b><b>6 ZONE</b><b>7 KNIFE</b><b class="active-tool">8 PATH</b></div>
           </div>
           <div class="editor-body">
             <div class="editor-scene">
@@ -315,6 +316,16 @@
               <div class="editor-wall b"></div>
               <div class="editor-door"><span>STUDIO DOOR</span></div>
               <div class="editor-camera"><i></i><span>CAM 02 · 72°</span></div>
+              <div class="person-path" aria-hidden="true">
+                <span class="path-segment segment-a"></span>
+                <span class="path-segment segment-b"></span>
+                <span class="path-waypoint waypoint-a">1</span>
+                <span class="path-waypoint waypoint-b">2</span>
+                <span class="path-waypoint waypoint-c">3</span>
+                <span class="gaze-arrow gaze-a">GAZE</span>
+                <span class="gaze-arrow gaze-b">GAZE</span>
+                <span class="gaze-arrow gaze-c">GAZE</span>
+              </div>
               <div class="selection-box"></div>
               <div class="selection-vertex one"></div>
               <div class="selection-vertex two"></div>
@@ -354,14 +365,32 @@
                 <span>+ FACE</span><b>EXTRUDE SELECTED FACE</b>
               </div>
               <p class="inspector-readout">MOVE · Z AXIS · Δ 0.4 M</p>
+              <hr>
+              <p>PATH / KEYFRAME 2</p>
+              <dl class="path-fields">
+                <div><dt>TIME</dt><dd>00:01.000</dd></div>
+                <div><dt>POSITION</dt><dd>2.0 / 0.0 / 1.5</dd></div>
+                <div><dt>GAZE</dt><dd>0.0 / 0.0 / 1.0</dd></div>
+                <div><dt>END</dt><dd>HOLD</dd></div>
+              </dl>
             </aside>
+          </div>
+          <div class="timeline" aria-label="Deterministic person path timeline">
+            <button aria-label="Reset timeline">|◀</button>
+            <button aria-label="Previous keyframe">◀|</button>
+            <button class="play-control" aria-label="Play or pause timeline">▶ / II</button>
+            <button aria-label="Step one virtual frame">+1 STEP</button>
+            <button aria-label="Next keyframe">|▶</button>
+            <div class="timeline-track" aria-label="Timeline scrubber"><i style="left: 42%"></i><b style="left: 0%"></b><b style="left: 50%"></b><b style="left: 100%"></b></div>
+            <span class="timeline-time">00:01.000 / 00:02.000</span>
+            <span class="timeline-rates">0.25x · 0.5x · <b>1x</b> · 2x · 4x</span>
           </div>
           <div class="editor-status"><span>WORLD SPACE · RIGHT-HANDED · Y-UP</span><span>60 FPS</span><span>SIMULATION PAUSED</span></div>
         </div>
         <div class="editor-features">
-          <article><span>BUILD</span><h3>Shape with labeled gizmos.</h3><p>Choose Box, Wall, Slab, Sphere, Cylinder, or Cone, then drag its footprint. Select implied vertices and use the color- and label-coded X/Y/Z gizmo to move, rotate, or scale the resulting mesh.</p></article>
-          <article><span>BEHAVE</span><h3>Components explain themselves.</h3><p>Each preset creates a named, typed mesh with its own color. Hinged and sliding doors have interactive motion; windows, mirrors, furniture, cameras, and detected PERSON entities carry explicit spatial roles for later systems.</p></article>
-          <article><span>SHAPE</span><h3>Zones are real editable meshes.</h3><p>Drag a starter box, switch to Select, combine implied vertex sets, and transform or snap them exactly. Extruding a selected face adds new vertices and extends the zone.</p></article>
+          <article><span>BUILD</span><h3>Solid geometry stays solid.</h3><p>Box, Wall, Slab, Sphere, Cylinder, and Cone faces are filled and opaque. Actual face polygons are clipped to the camera frustum, so partially visible objects remain stable at difficult positions and rotations.</p></article>
+          <article><span>BEHAVE</span><h3>People follow authored routes.</h3><p>Detected PERSON entities use a simple head, torso, arms, and legs. PATH keyframes program both position and gaze; the sampled pose drives the same visibility pipeline and gold lines to zones they can see directly.</p></article>
+          <article><span>SHAPE</span><h3>Cut, extrude, and snap.</h3><p>Use the color- and label-coded X/Y/Z gizmo, extrude a face, or press K / 7 and drag a Knife line to insert vertices at every crossed edge. Every topology change is undoable.</p></article>
           <article><span>RECOVER</span><h3>Everything meaningful is undoable.</h3><p>Creation, erase, topology edits, component changes, and high-confidence ML patches share the same revisioned transaction history.</p></article>
         </div>
         <div class="tool-workflows" aria-label="Editor tool walkthrough">
@@ -371,6 +400,7 @@
               <li>Press <kbd>1</kbd>, then use <kbd>LMB</kbd> to toggle the object or mesh element under the cursor. Picking follows the camera ray. Click a zone outline to target the zone; use <kbd>Alt+LMB</kbd> to cycle behind a front object.</li>
               <li>Choose <b>OBJECT</b>, <b>VERTEX</b>, <b>EDGE</b>, or <b>FACE</b>. Each target resolves to implied vertices: one for a vertex, two for an edge, every corner of a face, or the whole object. <kbd>Ctrl+LMB</kbd> adds or removes that implied set without discarding the rest.</li>
               <li>Choose <b>MOVE</b>, <b>ROTATE</b>, or <b>SCALE</b> in the sidebar, then drag the gizmo's labeled <b>X</b>, <b>Y</b>, or <b>Z</b> handle. Hold <kbd>Shift</kbd> during the gizmo drag for fine control at 0.1 sensitivity.</li>
+              <li>Press <kbd>K</kbd> or <kbd>7</kbd>, then drag a Knife line across the selected object. Every crossed edge receives a vertex and its adjacent faces are updated in one undoable transaction.</li>
               <li>The sidebar offers only valid actions. <b>DELETE</b> appears in Object mode with an unlocked deletable selection; <kbd>X</kbd> and <b>+ FACE</b> (Extrude) appear only when one Face is selected. <kbd>RMB</kbd> cancels an active transform before it can open the context menu; <kbd>Shift+F10</kbd> is the keyboard equivalent.</li>
             </ol>
           </article>
@@ -405,10 +435,20 @@
           <article>
             <div><span>05</span><h3>Organize, inspect, and save</h3></div>
             <ol>
-              <li>Open <b>View → Object Explorer</b> for the complete Blender-inspired scene tree. Hidden objects are filtered into a pinned <b>HIDDEN OBJECTS</b> section and are excluded from drawing and picking.</li>
-              <li>Create root folders or nested folders, collapse branches, move selected objects, and rename collections. <kbd>RMB</kbd> exposes the same focused organization actions directly on an object.</li>
+              <li>Open <b>View → Object Explorer</b> for the complete Blender-inspired scene tree. Hidden objects remain in their original hierarchy and also appear by full path in <b>HIDDEN OBJECTS</b>.</li>
+              <li>Hidden objects are translucent references ignored by viewport picking. Use each object's visibility action, <b>SHOW ALL HIDDEN</b>, or <kbd>Alt+H</kbd>. Click anywhere on nested folders to reliably expand or collapse them.</li>
               <li>Open <b>View → Options</b> to enable <b>DISPLAY FRAMERATE</b> and choose <b>TOP LEFT</b>, <b>TOP RIGHT</b>, <b>BOTTOM LEFT</b>, or <b>BOTTOM RIGHT</b>. The same panel reports detected people, visible zones, and live light state.</li>
               <li>Use <b>File → Save</b>, <b>Save As</b>, or <b>Open Layout</b> for checksummed <code>*.lumenworld</code> folders. <b>New Default Home</b> restores the floor, ceiling, four wall assemblies, teal door, camera, person, and light zone.</li>
+            </ol>
+          </article>
+          <article>
+            <div><span>06</span><h3>Program and play a person path</h3></div>
+            <ol>
+              <li>Select a <b>PERSON</b> and press <kbd>8</kbd> for <b>PATH</b>. The first waypoint starts at the person's current bottom-center pose at time zero.</li>
+              <li>Click the viewport to append one-second waypoints as undoable edits. The path panel edits the last waypoint's exact time, world position, and normalized gaze, or removes it. Choose <b>LOOP</b> or <b>HOLD</b>.</li>
+              <li>Path edits are committed transactionally and pause the timeline automatically; clear the complete route from the same panel.</li>
+              <li>Use the bottom deterministic timeline to play, pause, resume, seek, reset, step, jump between keyframes, and select 0.25x, 0.5x, 1x, 2x, or 4x. <kbd>P</kbd> toggles play/pause.</li>
+              <li>Playback samples fixed 120 Hz virtual steps and never changes the world revision. Animated positions and gaze still pass through camera filtering, fusion, mirror rejection, frame-local dynamic carving, and light hysteresis.</li>
             </ol>
           </article>
         </div>
@@ -418,7 +458,7 @@
         <div class="section-number">06 / COMMAND MAP</div>
         <div class="section-intro">
           <h2>Fast hands.<br>Clear intent.</h2>
-          <p>The default bindings favor familiar 3D-editor muscle memory. Movement uses stable fixed steps, combined directions are normalized, and camera-following XY, XZ, and YZ grids keep every axis readable. Grid lines are clipped against the complete camera frustum inside chunk-stable windows, eliminating rasterizer flicker. A surface touching the camera fades into a clipped translucent overlay instead of vanishing.</p>
+          <p>The default bindings favor familiar 3D-editor muscle memory. Movement keys are reconciled after menu and toolbar interactions, preventing latched camera velocity. Horizontal FOV remains constant as the window widens, reducing vertical coverage without stretching the world. Filled objects and camera-following XY, XZ, and YZ grids are clipped against the complete camera frustum; a surface touching the camera uses a clipped translucent overlay.</p>
         </div>
         <div class="key-map">
           <div class="movement-keys">
@@ -431,14 +471,15 @@
           </div>
           <div class="key-groups">
             <article><p>VIEW</p><div><kbd>MMB drag</kbd><span>Rotate view</span><kbd>Wheel</kbd><span>Change FOV</span><kbd>Shift / Ctrl</kbd><span>Fast / slow while flying</span></div></article>
-            <article><p>TOOLS</p><div><kbd>1</kbd><span>Select</span><kbd>2</kbd><span>Add</span><kbd>3</kbd><span>Erase</span><kbd>4</kbd><span>Paint</span><kbd>5</kbd><span>Components</span><kbd>6</kbd><span>Zones</span></div></article>
+            <article><p>TOOLS</p><div><kbd>1</kbd><span>Select</span><kbd>2</kbd><span>Add</span><kbd>3</kbd><span>Erase</span><kbd>4</kbd><span>Paint</span><kbd>5</kbd><span>Components</span><kbd>6</kbd><span>Zones</span><kbd>7 / K</kbd><span>Knife</span><kbd>8</kbd><span>Person path</span></div></article>
             <article><p>SELECT</p><div><kbd>LMB</kbd><span>Toggle current element</span><kbd>Ctrl LMB</kbd><span>Add / remove implied vertices</span><kbd>Alt LMB</kbd><span>Select through</span><kbd>F1–F4</kbd><span>Object / vertex / edge / face</span></div></article>
             <article><p>TRANSFORM</p><div><kbd>MOVE</kbd><span>Translate selection</span><kbd>ROTATE</kbd><span>Rotate about pivot</span><kbd>SCALE</kbd><span>Scale about pivot</span><kbd>Shift drag</kbd><span>0.1 precision</span></div></article>
             <article><p>SNAP</p><div><kbd>SNAP</kbd><span>Freeze selected vertices</span><kbd>X / Y / Z</kbd><span>Constrain movement axes</span><kbd>LMB</kbd><span>Choose FROM, then TO</span><kbd>WASD + Q/E</kbd><span>Move while snapping</span><kbd>RMB</kbd><span>Cancel active operation</span><kbd>Shift F10</kbd><span>RMB keyboard equivalent</span></div></article>
             <article><p>PRESETS</p><div><kbd>Alt 1-6</kbd><span>Box / wall / slab / sphere / cylinder / cone</span><kbd>Palette</kbd><span>Door / slide / window / mirror / furniture / camera / person</span><kbd>LMB drag</kbd><span>Size new object</span><kbd>Double LMB</kbd><span>Toggle door</span><kbd>Esc</kbd><span>Cancel drag / preview</span></div></article>
-            <article><p>WORLD</p><div><kbd>`</kbd><span>Voxel / smooth</span><kbd>P</kbd><span>Play / pause</span><kbd>H / Alt H</kbd><span>Hide selected / show all</span></div></article>
+            <article><p>TIMELINE</p><div><kbd>P</kbd><span>Play / pause / resume</span><kbd>STEP</kbd><span>Advance one virtual frame</span><kbd>RESET</kbd><span>Return to time zero</span><kbd>0.25x–4x</kbd><span>Set deterministic rate</span></div></article>
+            <article><p>WORLD</p><div><kbd>`</kbd><span>Voxel / smooth</span><kbd>H / Alt H</kbd><span>Hide selected / show all</span></div></article>
             <article><p>FILE</p><div><kbd>Ctrl N</kbd><span>New default home</span><kbd>Ctrl O</kbd><span>Open layout</span><kbd>Ctrl S</kbd><span>Save layout</span><kbd>Menu</kbd><span>Save As / Exit</span></div></article>
-            <article><p>ACTIONS</p><div><kbd>Delete</kbd><span>Object mode + deletable selection</span><kbd>X / + Face</kbd><span>Extrude one selected face</span><kbd>Ctrl Z</kbd><span>Cancel operation + undo</span><kbd>Ctrl Y</kbd><span>Cancel operation + redo</span></div></article>
+            <article><p>ACTIONS</p><div><kbd>G / R</kbd><span>Move / rotate gizmo</span><kbd>F</kbd><span>Frame selection</span><kbd>Delete</kbd><span>Object mode + deletable selection</span><kbd>X / + Face</kbd><span>Extrude one selected face</span><kbd>Ctrl Z</kbd><span>Cancel operation + undo</span><kbd>Ctrl Y</kbd><span>Cancel operation + redo</span></div></article>
           </div>
         </div>
         <p class="context-note"><strong>The editor legend is contextual.</strong> Navigation remains available, but selection, transform, snap, Delete, and Extrude entries appear only when the active tool, mode, and selection make them valid.</p>
@@ -450,8 +491,8 @@
           <h2>Inject the event<br>where it matters.</h2>
           <p>
             Test a raw frame, an inference result, a reconstruction proposal, a
-            camera move, a door state, a detected person's head-directed gaze, a
-            partially exposed zone, a mirror ghost, a visibility decision, or a
+            camera move, a door state, a programmable person's position and gaze,
+            timeline transport, a partially exposed zone, a mirror ghost, or a
             failing light adapter. The physical system is just one future source.
           </p>
         </div>
@@ -470,6 +511,7 @@
           <div class="scenario-tabs" role="tablist" aria-label="Scenario examples">
             <button id="scenario-tab-sheet" role="tab" aria-selected="true" aria-controls="scenario-panel" tabindex="0" data-scenario="sheet">THIN SHEET</button>
             <button id="scenario-tab-editor" role="tab" aria-selected="false" aria-controls="scenario-panel" tabindex="-1" data-scenario="editor">EDITOR MESH</button>
+            <button id="scenario-tab-path" role="tab" aria-selected="false" aria-controls="scenario-panel" tabindex="-1" data-scenario="path">PERSON PATH</button>
             <button id="scenario-tab-patch" role="tab" aria-selected="false" aria-controls="scenario-panel" tabindex="-1" data-scenario="patch">LIVE PATCH</button>
             <button id="scenario-tab-mirror" role="tab" aria-selected="false" aria-controls="scenario-panel" tabindex="-1" data-scenario="mirror">MIRROR GHOST</button>
             <button id="scenario-tab-door" role="tab" aria-selected="false" aria-controls="scenario-panel" tabindex="-1" data-scenario="door">DYNAMIC DOOR</button>
@@ -618,9 +660,28 @@ at 20ms editor_extrude id=studio_zone face=1 distance=0.5
 at 20ms expect editor_vertices=studio_zone:12 \
     editor_edges=studio_zone:20 editor_faces=studio_zone:10
 
+at 30ms editor_knife id=build_box edge=0 amount=0.5
+at 30ms expect editor_vertices=build_box:9 \
+    editor_edges=build_box:13
+
 # The full fixture also verifies exact voxel paint/erase,
 # constrained XZ snapping, delete, locks, undo, redo, and metric extents.
 # Multi-person volume visibility is executable in
 # scenarios/08_person_zone_visibility.sim.</code></template>
+    <template id="scenario-path"><code>person_path id=walker anchor=0,0,0 size=0.6,1.8,0.6 \
+    confidence=0.95 posture=standing loop=false
+waypoint person=walker time=0 position=0,0,0 gaze=1,0,0
+waypoint person=walker time=2s position=4,0,0 gaze=0,0,1
+
+at 0 playback action=play
+at 1s expect playback=playing playhead=1s \
+    playback_rate=1x person_position=walker:2,0,0
+
+at 1s playback action=rate rate=2x
+at 1500ms expect playhead=2s playback_rate=2x \
+    person_position=walker:4,0,0
+
+# See scenarios/09_person_path_transport.sim and
+# scenarios/10_person_path_visibility.sim.</code></template>
   </body>
 </html>

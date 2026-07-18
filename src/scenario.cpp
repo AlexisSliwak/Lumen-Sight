@@ -8,6 +8,7 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -29,6 +30,8 @@ struct Event {
 struct ParsedScenario {
     World world;
     EngineConfig config;
+    SpatialWorld pathWorld;
+    std::map<std::string, Posture> personPostures;
     std::vector<Event> events;
 };
 
@@ -275,6 +278,77 @@ struct VertexExpectation {
     Vec3 point;
 };
 
+struct NamedVector {
+    std::string id;
+    Vec3 value;
+};
+
+[[nodiscard]] NamedVector parseNamedVector(const std::string& value) {
+    const std::size_t colon = value.find(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= value.size()) {
+        throw std::runtime_error(
+            "Expected person:x,y,z, got '" + value + "'");
+    }
+    return {value.substr(0, colon), parseVec3(value.substr(colon + 1))};
+}
+
+[[nodiscard]] TimelineRate parseTimelineRate(const std::string& value) {
+    if (value == "0.25" || value == "0.25x" || value == "quarter") {
+        return TimelineRate::Quarter;
+    }
+    if (value == "0.5" || value == "0.5x" || value == "half") {
+        return TimelineRate::Half;
+    }
+    if (value == "1" || value == "1x" || value == "normal") {
+        return TimelineRate::Normal;
+    }
+    if (value == "2" || value == "2x" || value == "double") {
+        return TimelineRate::Double;
+    }
+    if (value == "4" || value == "4x" || value == "quadruple") {
+        return TimelineRate::Quadruple;
+    }
+    throw std::runtime_error("Unknown playback rate '" + value + "'");
+}
+
+[[nodiscard]] std::string timelineRateText(TimelineRate rate) {
+    switch (rate) {
+    case TimelineRate::Quarter: return "0.25x";
+    case TimelineRate::Half: return "0.5x";
+    case TimelineRate::Normal: return "1x";
+    case TimelineRate::Double: return "2x";
+    case TimelineRate::Quadruple: return "4x";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] std::string playbackStateText(TimelinePlaybackState state) {
+    switch (state) {
+    case TimelinePlaybackState::Paused: return "paused";
+    case TimelinePlaybackState::Playing: return "playing";
+    case TimelinePlaybackState::Completed: return "completed";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] std::int64_t durationNs(const std::string& value) {
+    constexpr std::int64_t nanosPerMilli = 1'000'000LL;
+    const Millis milliseconds = parseDuration(value);
+    if (milliseconds < 0
+        || milliseconds > std::numeric_limits<std::int64_t>::max()
+            / nanosPerMilli) {
+        throw std::runtime_error("Timeline duration is out of range");
+    }
+    return milliseconds * nanosPerMilli;
+}
+
+[[nodiscard]] bool nearVector(
+    const Vec3& lhs, const Vec3& rhs, double epsilon = 1e-6) {
+    return std::abs(lhs.x - rhs.x) <= epsilon
+        && std::abs(lhs.y - rhs.y) <= epsilon
+        && std::abs(lhs.z - rhs.z) <= epsilon;
+}
+
 [[nodiscard]] VertexExpectation parseVertexExpectation(
     const std::string& value) {
     const std::size_t firstColon = value.find(':');
@@ -403,6 +477,84 @@ void applyConfig(EngineConfig& config, const Fields& fields) {
                 obstacle.dynamic = parseBool(optional(fields, "dynamic", "false"));
                 obstacle.active = parseBool(optional(fields, "active", "true"));
                 scenario.world.obstacles[obstacle.id] = obstacle;
+            } else if (tokens[0] == "person_path") {
+                const std::string id = required(fields, "id");
+                if (scenario.pathWorld.entities.contains(id)) {
+                    throw std::runtime_error(
+                        "Duplicate person path id '" + id + "'");
+                }
+                const Vec3 anchor = parseVec3(required(fields, "anchor"));
+                const Vec3 size = parseVec3(optional(
+                    fields, "size", "0.6,1.8,0.6"));
+                if (!finite(anchor) || !finite(size)
+                    || size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0) {
+                    throw std::runtime_error(
+                        "Person path anchor must be finite and size must be positive");
+                }
+                SpatialEntity entity;
+                entity.id = id;
+                entity.kind = EntityKind::Person;
+                entity.closedBounds = {
+                    {
+                        anchor.x - size.x * 0.5,
+                        anchor.y,
+                        anchor.z - size.z * 0.5,
+                    },
+                    {
+                        anchor.x + size.x * 0.5,
+                        anchor.y + size.y,
+                        anchor.z + size.z * 0.5,
+                    },
+                };
+                entity.confidence = parseDouble(optional(
+                    fields, "confidence", "1"));
+                if (!std::isfinite(entity.confidence)
+                    || entity.confidence < 0.0
+                    || entity.confidence > 1.0) {
+                    throw std::runtime_error(
+                        "Person path confidence must be between zero and one");
+                }
+                entity.dynamic = true;
+                entity.editorType = "person";
+                entity.personPath = PersonPath{
+                    {},
+                    parseBool(optional(fields, "loop", "false")),
+                };
+                scenario.pathWorld.entities.emplace(id, std::move(entity));
+                scenario.personPostures.emplace(
+                    id,
+                    parsePosture(optional(fields, "posture", "standing")));
+            } else if (tokens[0] == "waypoint") {
+                const std::string person = optional(
+                    fields, "person", optional(fields, "path", ""));
+                if (person.empty()) {
+                    throw std::runtime_error(
+                        "Missing required field 'person'");
+                }
+                auto found = scenario.pathWorld.entities.find(person);
+                if (found == scenario.pathWorld.entities.end()
+                    || !found->second.personPath) {
+                    throw std::runtime_error(
+                        "Waypoint names unknown person path '" + person + "'");
+                }
+                Vec3 gaze = parseVec3(required(fields, "gaze"));
+                if (!finite(gaze) || lengthSquared(gaze) <= 1e-12) {
+                    throw std::runtime_error(
+                        "Waypoint gaze must be finite and non-zero");
+                }
+                gaze = normalized(gaze);
+                const Vec3 worldPosition =
+                    parseVec3(required(fields, "position"));
+                const Vec3 anchor{
+                    found->second.closedBounds.center().x,
+                    found->second.closedBounds.min.y,
+                    found->second.closedBounds.center().z,
+                };
+                found->second.personPath->keyframes.push_back({
+                    durationNs(required(fields, "time")),
+                    worldPosition - anchor,
+                    gaze,
+                });
             } else {
                 throw std::runtime_error("Unknown declaration '" + tokens[0] + "'");
             }
@@ -418,6 +570,14 @@ void applyConfig(EngineConfig& config, const Fields& fields) {
     }
     if (scenario.world.zones.empty()) {
         throw std::runtime_error(path.string() + ": scenario declares no light zones");
+    }
+    for (const auto& [id, entity] : scenario.pathWorld.entities) {
+        std::string reason;
+        if (!entity.personPath
+            || !validatePersonPath(*entity.personPath, reason)) {
+            throw std::runtime_error(
+                path.string() + ": invalid person path '" + id + "': " + reason);
+        }
     }
     return scenario;
 }
@@ -544,6 +704,86 @@ ScenarioRunResult runScenario(
     EditorSession editor(patchStore);
     std::string lastPatchDecision{"-"};
     std::string lastEditorDecision{"-"};
+    std::string lastEditorFrontmost{"-"};
+    TimelineTransport transport;
+    const bool hasPersonPaths = !scenario.pathWorld.entities.empty();
+    const bool hasLoopingPaths = std::any_of(
+        scenario.pathWorld.entities.begin(),
+        scenario.pathWorld.entities.end(),
+        [](const auto& entry) {
+            return entry.second.personPath
+                && entry.second.personPath->loop;
+        });
+    std::int64_t timelineDurationNs{};
+    for (const auto& [id, entity] : scenario.pathWorld.entities) {
+        static_cast<void>(id);
+        timelineDurationNs = std::max(
+            timelineDurationNs,
+            personPathDuration(*entity.personPath));
+    }
+    std::int64_t nextPathTickNs = TimelineTransport::kStepNs;
+    Millis previousScenarioTimeMs{};
+
+    const auto processPathFrame = [&](
+        std::int64_t sampleAtNs,
+        std::vector<LightCommand>& commands,
+        FrameResult& frame) {
+        std::vector<Observation> observations =
+            detectedPersonObservations(
+                scenario.pathWorld,
+                scenario.world,
+                sampleAtNs);
+        for (Observation& observation : observations) {
+            const auto found =
+                scenario.personPostures.find(observation.actorHint);
+            if (found != scenario.personPostures.end()) {
+                observation.posture = found->second;
+            }
+        }
+        const Millis engineTimeMs =
+            static_cast<Millis>(sampleAtNs / 1'000'000LL);
+        std::vector<LightCommand> advanced =
+            engine.advanceBefore(engineTimeMs);
+        commands.insert(
+            commands.end(), advanced.begin(), advanced.end());
+        frame = engine.processFrame(engineTimeMs, observations);
+        commands.insert(
+            commands.end(), frame.commands.begin(), frame.commands.end());
+    };
+
+    const auto processPathRange = [&](
+        std::int64_t fromNs,
+        std::int64_t toNs,
+        std::vector<LightCommand>& commands,
+        FrameResult& frame,
+        bool& hasFrame) {
+        while (nextPathTickNs <= toNs) {
+            if (nextPathTickNs > fromNs) {
+                processPathFrame(nextPathTickNs, commands, frame);
+                hasFrame = true;
+            }
+            nextPathTickNs += TimelineTransport::kStepNs;
+        }
+        if (toNs > fromNs
+            && (!hasFrame || frame.atMs
+                != static_cast<Millis>(toNs / 1'000'000LL))) {
+            processPathFrame(toNs, commands, frame);
+            hasFrame = true;
+        }
+    };
+
+    const auto rebuildPathState = [&](
+        std::int64_t toNs,
+        FrameResult& frame,
+        bool& hasFrame) {
+        engine = SpatialEngine(scenario.world, scenario.config);
+        nextPathTickNs = TimelineTransport::kStepNs;
+        std::vector<LightCommand> ignoredCommands;
+        processPathFrame(0, ignoredCommands, frame);
+        hasFrame = true;
+        processPathRange(
+            0, toNs, ignoredCommands, frame, hasFrame);
+    };
 
     std::ofstream traceFile;
     if (options.tracePath) {
@@ -564,7 +804,29 @@ ScenarioRunResult runScenario(
             ++groupEnd;
         }
 
-        std::vector<LightCommand> commands = engine.advanceBefore(timeMs);
+        std::vector<LightCommand> commands;
+        FrameResult frame;
+        frame.atMs = hasPersonPaths
+            ? static_cast<Millis>(
+                transport.playheadNs() / 1'000'000LL)
+            : timeMs;
+        bool hasPlaybackFrame = false;
+        if (hasPersonPaths) {
+            const std::int64_t oldPlayheadNs =
+                transport.playheadNs();
+            transport.advance(
+                (timeMs - previousScenarioTimeMs) * 1'000'000LL,
+                timelineDurationNs,
+                hasLoopingPaths);
+            processPathRange(
+                oldPlayheadNs,
+                transport.playheadNs(),
+                commands,
+                frame,
+                hasPlaybackFrame);
+        } else {
+            commands = engine.advanceBefore(timeMs);
+        }
         std::vector<Observation> observations;
         std::vector<const Event*> expectations;
         bool hasFrame = false;
@@ -572,7 +834,59 @@ ScenarioRunResult runScenario(
         for (std::size_t index = eventIndex; index < groupEnd; ++index) {
             const Event& event = scenario.events[index];
             try {
-                if (event.action == "observe") {
+                if (event.action == "playback") {
+                    if (!hasPersonPaths) {
+                        throw std::runtime_error(
+                            "Playback requires at least one person_path declaration");
+                    }
+                    const std::string action =
+                        required(event.fields, "action");
+                    if (action == "play") {
+                        transport.play();
+                    } else if (action == "pause") {
+                        transport.pause();
+                    } else if (action == "resume") {
+                        transport.resume();
+                    } else if (action == "seek") {
+                        transport.seek(
+                            durationNs(required(event.fields, "time")),
+                            timelineDurationNs,
+                            hasLoopingPaths);
+                        rebuildPathState(
+                            transport.playheadNs(),
+                            frame,
+                            hasPlaybackFrame);
+                    } else if (action == "rate") {
+                        transport.setRate(parseTimelineRate(
+                            required(event.fields, "rate")));
+                    } else if (action == "reset") {
+                        transport.reset();
+                        rebuildPathState(
+                            0, frame, hasPlaybackFrame);
+                    } else if (action == "step") {
+                        const std::int64_t oldPlayheadNs =
+                            transport.playheadNs();
+                        transport.step(
+                            timelineDurationNs,
+                            hasLoopingPaths);
+                        processPathRange(
+                            oldPlayheadNs,
+                            transport.playheadNs(),
+                            commands,
+                            frame,
+                            hasPlaybackFrame);
+                    } else {
+                        throw std::runtime_error(
+                            "Unknown playback action '" + action + "'");
+                    }
+                    if (!hasPlaybackFrame) {
+                        processPathFrame(
+                            transport.playheadNs(),
+                            commands,
+                            frame);
+                        hasPlaybackFrame = true;
+                    }
+                } else if (event.action == "observe") {
                     observations.push_back(parseObservation(event.fields));
                     hasFrame = true;
                 } else if (event.action == "frame") {
@@ -604,6 +918,24 @@ ScenarioRunResult runScenario(
                         static_cast<std::size_t>(
                             parseInt(required(event.fields, "face"))),
                         parseDouble(required(event.fields, "distance")));
+                } else if (event.action == "editor_knife") {
+                    editor.splitEntityEdges(
+                        required(event.fields, "id"),
+                        {{static_cast<std::size_t>(
+                              parseInt(required(event.fields, "edge"))),
+                          parseDouble(required(event.fields, "amount"))}});
+                    lastEditorDecision = "inserted";
+                } else if (event.action == "editor_hide") {
+                    editor.setObjectHidden(
+                        required(event.fields, "id"),
+                        parseBool(required(event.fields, "hidden")));
+                } else if (event.action == "editor_occlusion_probe") {
+                    const SpatialQuery query(patchStore.snapshot());
+                    const auto hit = query.firstHit(
+                        parseVec3(required(event.fields, "start")),
+                        parseVec3(required(event.fields, "end")));
+                    lastEditorFrontmost =
+                        hit ? hit->objectId : "-";
                 } else if (event.action == "editor_voxel") {
                     const Vec3 point = parseVec3(required(event.fields, "pos"));
                     const std::string operation = required(event.fields, "op");
@@ -748,18 +1080,48 @@ ScenarioRunResult runScenario(
             }
         }
 
-        FrameResult frame;
-        frame.atMs = timeMs;
+        const Millis engineTimeMs = hasPersonPaths
+            ? static_cast<Millis>(
+                transport.playheadNs() / 1'000'000LL)
+            : timeMs;
         if (hasFrame) {
-            frame = engine.processFrame(timeMs, observations);
+            if (hasPersonPaths) {
+                std::vector<Observation> pathObservations =
+                    detectedPersonObservations(
+                        scenario.pathWorld,
+                        scenario.world,
+                        transport.playheadNs());
+                for (Observation& observation : pathObservations) {
+                    const auto found = scenario.personPostures.find(
+                        observation.actorHint);
+                    if (found != scenario.personPostures.end()) {
+                        observation.posture = found->second;
+                    }
+                }
+                observations.insert(
+                    observations.end(),
+                    pathObservations.begin(),
+                    pathObservations.end());
+            }
+            frame = engine.processFrame(engineTimeMs, observations);
+            commands.insert(
+                commands.end(),
+                frame.commands.begin(),
+                frame.commands.end());
+            hasPlaybackFrame = hasPersonPaths;
         } else if (worldChanged) {
-            frame = engine.reevaluate(timeMs);
-        } else {
+            frame = engine.reevaluate(engineTimeMs);
+            commands.insert(
+                commands.end(),
+                frame.commands.begin(),
+                frame.commands.end());
+        } else if (!hasPlaybackFrame) {
+            frame.atMs = engineTimeMs;
             frame.tracks = engine.tracks();
             frame.visibleZones.assign(engine.visibleZones().begin(), engine.visibleZones().end());
         }
-        commands.insert(commands.end(), frame.commands.begin(), frame.commands.end());
-        std::vector<LightCommand> settled = engine.settleAt(timeMs);
+        std::vector<LightCommand> settled =
+            engine.settleAt(engineTimeMs);
         commands.insert(commands.end(), settled.begin(), settled.end());
 
         if (!options.quiet) {
@@ -786,7 +1148,40 @@ ScenarioRunResult runScenario(
                 ++summary.assertions;
                 bool passed = false;
                 std::string actual;
-                if (key == "light") {
+                if (key == "playback") {
+                    actual = playbackStateText(transport.state());
+                    passed = actual == value;
+                } else if (key == "playhead") {
+                    const std::int64_t wanted = durationNs(value);
+                    passed = transport.playheadNs() == wanted;
+                    actual = std::to_string(
+                        transport.playheadNs() / 1'000'000LL) + "ms";
+                } else if (key == "playback_rate") {
+                    const TimelineRate wanted =
+                        parseTimelineRate(value);
+                    passed = transport.rate() == wanted;
+                    actual = timelineRateText(transport.rate());
+                } else if (key == "person_position"
+                           || key == "person_gaze") {
+                    const NamedVector wanted =
+                        parseNamedVector(value);
+                    const auto found =
+                        scenario.pathWorld.entities.find(wanted.id);
+                    Vec3 foundValue{};
+                    if (found != scenario.pathWorld.entities.end()) {
+                        const EvaluatedPersonPose pose =
+                            evaluatePersonPose(
+                                found->second,
+                                transport.playheadNs());
+                        foundValue = key == "person_position"
+                            ? pose.position : pose.gazeDirection;
+                    }
+                    passed = found != scenario.pathWorld.entities.end()
+                        && nearVector(foundValue, wanted.value);
+                    std::ostringstream formatted;
+                    formatted << wanted.id << ':' << foundValue;
+                    actual = formatted.str();
+                } else if (key == "light") {
                     const std::size_t colon = value.find(':');
                     if (colon == std::string::npos) {
                         throw std::runtime_error(
@@ -875,6 +1270,14 @@ ScenarioRunResult runScenario(
                             : parseBool(wantedText);
                     passed = exists == wanted;
                     actual = id + ':' + (exists ? "present" : "absent");
+                } else if (key == "editor_hidden") {
+                    const bool hidden = editorObjectHidden(
+                        *patchStore.snapshot().world, value);
+                    passed = hidden;
+                    actual = hidden ? value : "-";
+                } else if (key == "editor_frontmost") {
+                    passed = lastEditorFrontmost == value;
+                    actual = lastEditorFrontmost;
                 } else if (key == "editor_vertices"
                            || key == "editor_edges"
                            || key == "editor_faces") {
@@ -1000,6 +1403,7 @@ ScenarioRunResult runScenario(
         if (traceFile) {
             writeTrace(traceFile, timeMs, engine, frame, commands);
         }
+        previousScenarioTimeMs = timeMs;
         eventIndex = groupEnd;
     }
 

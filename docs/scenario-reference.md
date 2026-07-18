@@ -19,10 +19,21 @@ zone id=kitchen min=5,0,3 max=7,2.5,6 \
 
 obstacle id=door min=4,0,3 max=4.2,2.5,4 \
          material=solid dynamic=true active=true
+
+person_path id=alex anchor=2,0,5 size=0.6,1.8,0.6 \
+            confidence=0.95 posture=standing loop=false
+waypoint person=alex time=0 position=2,0,5 gaze=1,0,0
+waypoint person=alex time=2s position=6,0,5 gaze=0,0,1
 ```
 
 Zone categories are `transit`, `task`, and `rest`. Materials are `solid` and
-`mirror`.
+`mirror`. A `person_path` owns one Person entity. `anchor` is its initial
+world-space bottom center, `size` defaults to `0.6,1.8,0.6`, and `confidence`
+defaults to `1`. Each path requires at least two `waypoint` declarations with
+strictly increasing times, beginning at zero. Waypoint positions are
+world-space bottom centers; gaze vectors are normalized by the parser.
+Non-looping paths hold their final pose, while `loop=true` paths wrap
+independently.
 
 ## Events
 
@@ -60,6 +71,26 @@ A note appears in non-quiet output:
 ```text
 at 1s note text="The user looks away"
 ```
+
+Control the deterministic global path timeline:
+
+```text
+at 0 playback action=play
+at 500ms playback action=pause
+at 1s playback action=resume
+at 1250ms playback action=rate rate=2x
+at 1500ms playback action=seek time=750ms
+at 2s playback action=step
+at 3s playback action=reset
+```
+
+Playback starts paused at zero. Rates are `0.25x`, `0.5x`, `1x`, `2x`, and
+`4x`; the word forms `quarter`, `half`, `normal`, `double`, and `quadruple`
+are also accepted. `step` advances one deterministic 120 Hz transport step.
+A seek rebuilds derived visibility state by replaying fixed steps from zero,
+so backward seeks cannot preserve future hysteresis state. While playing,
+path poses pass through normal observation filtering, camera fusion, carving,
+visibility, and light-state processing.
 
 A reconstruction proposal supplies virtual evidence:
 
@@ -118,12 +149,17 @@ Apply one transaction to every selected vertex reference:
 at 14ms editor_transform delta=0.25,0.5,-0.25
 at 15ms editor_rotate axis=0,1,0 radians=1.5707963267948966 pivot=1,1,1
 at 16ms editor_scale factors=2,0.5,1 pivot=1,1,1
+at 17ms editor_knife id=workbench edge=0 amount=0.5
+at 18ms editor_hide id=workbench hidden=true
 ```
 
 `delta`, `axis`, `pivot`, and `factors` are three-component vectors. `radians`
 is a finite scalar angle. Each transform accepts optional
 `expect_rejected=true`; use it when locked geometry, an empty selection, an
 invalid axis, or invalid scale factors must reject the event without mutation.
+`editor_knife` splits the named edge at a normalized interior amount, inserts a
+new vertex, and threads it into adjacent faces. `editor_hide` revisions the
+viewport visibility metadata used by the native editor.
 
 Freeze the current selection and snap it by an arbitrary vertex-to-vertex
 offset:
@@ -192,6 +228,11 @@ Supported keys:
 | `corridors` | frame-local carve corridor count |
 | `rejected` | rejected observation count in this frame |
 | `command` | `zone:on` or `zone:off` emitted at this timestamp |
+| `playback` | `paused`, `playing`, or `completed` |
+| `playhead` | Exact timeline position, such as `750ms` or `2s` |
+| `playback_rate` | `0.25x`, `0.5x`, `1x`, `2x`, or `4x` |
+| `person_position` | Exact sampled world-space bottom center: `person:x,y,z` |
+| `person_gaze` | Exact sampled normalized gaze: `person:x,y,z` |
 | `patch` | `pending`, `committed`, `rejected`, `undone`, or `nothing_to_undo` |
 | `revision` | Current reconstruction-world revision |
 | `editor_revision` | Current editor world revision |
@@ -243,3 +284,10 @@ Use separate `expect` lines to assert two lights at the same timestamp.
 - Partial zone visibility: sample the closest point, center, corners, and face
   centers so a narrow center obstruction cannot hide the exposed remainder.
   `scenarios/08_person_zone_visibility.sim` also verifies multi-person union.
+- Path transport: combine `person_path` and `waypoint` declarations with
+  playback controls and exact pose assertions.
+- Path visibility: `scenarios/10_person_path_visibility.sim` demonstrates
+  camera election, mirror rejection, frame-local carving, deadline
+  cancellation, and independently looping person paths.
+- Console selection: `scenarios/11_console_test_contract.sim` is the small,
+  fast behavior fixture exposed by the interactive console's scenario picker.

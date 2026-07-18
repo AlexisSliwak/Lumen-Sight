@@ -150,6 +150,183 @@ void testProjectChecksumRejectsCorruption() {
     std::filesystem::remove_all(path, error);
 }
 
+void testPersonPathSamplingAndValidation() {
+    lumen::SpatialEntity person;
+    person.id = "walker";
+    person.kind = lumen::EntityKind::Person;
+    person.closedBounds = {{2.0, 0.0, 4.0}, {3.0, 1.8, 5.0}};
+    person.gazeDirection = {0.0, 0.0, 1.0};
+    person.personPath = lumen::PersonPath{{
+        {0, {0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}},
+        {2'000'000'000LL, {4.0, 0.0, -2.0}, {-1.0, 0.0, 0.0}},
+    }, false};
+
+    std::string reason;
+    require(lumen::validatePersonPath(*person.personPath, reason),
+            "a normalized, ordered person path should validate");
+    require(lumen::personPathDuration(*person.personPath) == 2'000'000'000LL,
+            "path duration should equal the last keyframe time");
+    const lumen::EvaluatedPersonPose halfway =
+        lumen::evaluatePersonPose(person, 1'000'000'000LL);
+    require(lumen::distance(halfway.position, {4.5, 0.0, 3.5}) < 1e-12,
+            "path offsets should interpolate from the entity bottom-center anchor");
+    require(std::abs(lumen::length(halfway.gazeDirection) - 1.0) < 1e-12
+            && std::abs(lumen::dot(halfway.gazeDirection, {1.0, 0.0, 0.0}))
+                < 1e-9,
+            "antipodal gaze interpolation should choose a deterministic unit arc");
+    const lumen::EvaluatedPersonPose held =
+        lumen::evaluatePersonPose(person, 9'000'000'000LL);
+    require(lumen::distance(held.position, {6.5, 0.0, 2.5}) < 1e-12,
+            "a non-looping person path should hold its final pose");
+    person.personPath->loop = true;
+    const lumen::EvaluatedPersonPose looped =
+        lumen::evaluatePersonPose(person, 2'500'000'000LL);
+    require(lumen::distance(looped.position, {3.5, 0.0, 4.0}) < 1e-12,
+            "a looping path should wrap independently at its duration");
+
+    person.closedBounds.min.x += 10.0;
+    person.closedBounds.max.x += 10.0;
+    const lumen::EvaluatedPersonPose moved =
+        lumen::evaluatePersonPose(person, 500'000'000LL);
+    require(lumen::distance(moved.position, {13.5, 0.0, 4.0}) < 1e-12,
+            "stored path offsets should follow a moved person's base anchor");
+    const lumen::Aabb swept = lumen::personPathSweptBounds(person);
+    require(swept.contains({16.5, 1.8, 3.0}),
+            "swept bounds should include the translated path endpoint");
+
+    person.personPath->keyframes[1].atNs = 0;
+    require(!lumen::validatePersonPath(*person.personPath, reason),
+            "duplicate keyframe times should be rejected");
+
+    person.personPath->keyframes[1].atNs = 2'000'000'000LL;
+    lumen::InMemoryWorldStore store;
+    store.apply({
+        "author-path", "test", 0,
+        {lumen::SetEntityEdit{person.id, person}},
+    });
+    require(store.snapshot().world->entities.at(person.id).personPath.has_value(),
+            "person path authoring should be stored by an entity transaction");
+    store.undo();
+    require(!store.snapshot().world->entities.contains(person.id),
+            "undo should remove a newly authored person path and entity together");
+    store.redo();
+    require(store.snapshot().world->entities.at(person.id).personPath.has_value(),
+            "redo should restore an authored person path");
+}
+
+void testTimelineTransport() {
+    constexpr std::int64_t duration = 10'000'000'000LL;
+    for (const lumen::TimelineRate rate : {
+             lumen::TimelineRate::Quarter,
+             lumen::TimelineRate::Half,
+             lumen::TimelineRate::Normal,
+             lumen::TimelineRate::Double,
+             lumen::TimelineRate::Quadruple,
+         }) {
+        lumen::TimelineTransport chunked;
+        lumen::TimelineTransport whole;
+        chunked.setRate(rate);
+        whole.setRate(rate);
+        chunked.play();
+        whole.play();
+        for (int index = 0; index < 100; ++index) {
+            chunked.advance(1, duration, false);
+        }
+        whole.advance(100, duration, false);
+        require(chunked.playheadNs() == whole.playheadNs(),
+                "timeline advancement should be invariant to elapsed-time chunks");
+    }
+
+    lumen::TimelineTransport transport;
+    transport.play();
+    transport.advance(1'000'000'000LL, duration, false);
+    transport.pause();
+    transport.advance(1'000'000'000LL, duration, false);
+    require(transport.playheadNs() == 1'000'000'000LL,
+            "paused timelines must not advance");
+    transport.resume();
+    transport.setRate(lumen::TimelineRate::Double);
+    transport.advance(500'000'000LL, duration, false);
+    require(transport.playheadNs() == 2'000'000'000LL,
+            "timeline rate presets should scale explicit elapsed time");
+    transport.seek(duration, duration, false);
+    require(transport.state() == lumen::TimelinePlaybackState::Completed,
+            "a non-looping seek to the end should complete playback");
+    transport.reset();
+    transport.setRate(lumen::TimelineRate::Quadruple);
+    transport.step(duration, false);
+    require(transport.playheadNs() == lumen::TimelineTransport::kStepNs,
+            "single-step should advance one fixed 120 Hz virtual frame");
+    require(transport.state() == lumen::TimelinePlaybackState::Paused,
+            "single-step should leave transport paused");
+    transport.play();
+    transport.advance(duration, duration, true);
+    require(transport.state() == lumen::TimelinePlaybackState::Playing
+            && transport.playheadNs() > duration,
+            "a looping path should keep the global playhead running so "
+            "non-looping paths can hold independently");
+}
+
+void testPersonPathProjectRoundTripAndV1Compatibility() {
+    lumen::SpatialWorld world;
+    world.id = "path-round-trip";
+    lumen::SpatialEntity person;
+    person.id = "walker";
+    person.kind = lumen::EntityKind::Person;
+    person.closedBounds = {{0.0, 0.0, 0.0}, {0.5, 1.8, 0.5}};
+    person.personPath = lumen::PersonPath{{
+        {0, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}},
+        {3'000'000'000LL, {3.0, 0.0, 1.0}, {1.0, 0.0, 0.0}},
+    }, true};
+    world.entities.emplace(person.id, person);
+    lumen::InMemoryWorldStore store(world);
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path()
+        / "lumen_person_path_round_trip.lumenworld";
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+    lumen::WorldProjectStore::save(path, store.snapshot());
+    const lumen::SpatialWorld loaded = lumen::WorldProjectStore::load(path);
+    require(loaded.entities.at("walker").personPath.has_value()
+            && loaded.entities.at("walker").personPath->loop
+            && loaded.entities.at("walker").personPath->keyframes.size() == 2,
+            "schema-v2 projects should round-trip entity-owned paths");
+
+    {
+        const std::filesystem::path pathFile = path / "paths.lvp";
+        std::ofstream output(pathFile, std::ios::app);
+        output << "corrupt";
+    }
+    bool checksumRejected = false;
+    try {
+        static_cast<void>(lumen::WorldProjectStore::load(path));
+    } catch (const std::runtime_error&) {
+        checksumRejected = true;
+    }
+    require(checksumRejected,
+            "schema-v2 projects should checksum the person path payload");
+
+    lumen::WorldProjectStore::save(path, store.snapshot());
+    const std::filesystem::path manifestPath = path / "manifest.json";
+    std::ifstream manifestInput(manifestPath, std::ios::binary);
+    std::ostringstream manifestBuffer;
+    manifestBuffer << manifestInput.rdbuf();
+    std::string manifest = manifestBuffer.str();
+    const std::size_t schema = manifest.find("\"schema_version\": 2");
+    require(schema != std::string::npos, "new saves should use schema v2");
+    manifest.replace(schema, std::string("\"schema_version\": 2").size(),
+                     "\"schema_version\": 1");
+    {
+        std::ofstream manifestOutput(
+            manifestPath, std::ios::binary | std::ios::trunc);
+        manifestOutput << manifest;
+    }
+    const lumen::SpatialWorld v1Loaded = lumen::WorldProjectStore::load(path);
+    require(!v1Loaded.entities.at("walker").personPath,
+            "schema-v1 projects should load successfully without paths");
+    std::filesystem::remove_all(path, error);
+}
+
 void testPatchPolicyAndUndo() {
     lumen::InMemoryWorldStore store;
     lumen::ReconstructionCoordinator coordinator(store);
@@ -269,6 +446,20 @@ void testEditorAndDoor() {
     require(!lumen::clipSegmentToCameraFrustum(
                 clippingCamera, 16.0 / 9.0, sideStart, sideEnd),
             "a line fully outside a side plane should be rejected");
+    const double squareVerticalFov =
+        lumen::cameraVerticalFovDegrees(clippingCamera, 1.0);
+    const double wideVerticalFov =
+        lumen::cameraVerticalFovDegrees(
+            clippingCamera, 32.0 / 9.0);
+    require(
+        std::abs(
+            lumen::cameraFocalLengthPixels(clippingCamera, 1600.0)
+            / 1600.0
+            - lumen::cameraFocalLengthPixels(clippingCamera, 800.0)
+                / 800.0) < 1e-12
+            && wideVerticalFov < squareVerticalFov,
+        "wider viewports should preserve horizontal FOV without stretching "
+        "and deliberately show less vertical world");
     const std::vector<lumen::Vec3> clippedPolygon =
         lumen::clipPolygonToCameraDepth(clippingCamera, {
             {-1.0, -1.0, -1.0},
@@ -796,6 +987,12 @@ void testModernEditorSceneAndCollections() {
         lumen::editorCollections(home).contains(
             "Home/Structure/Front Wall"),
         "default home should ship with nested professional collections");
+    const lumen::SpatialEntity& person =
+        home.entities.at("detected-person");
+    require(
+        person.controlVertices.size() > 40
+            && person.controlFaces.size() > 20,
+        "detected people should use a recognizable multi-part mannequin");
 
     const lumen::Aabb bounds{
         {-1.0, 0.0, -2.0}, {1.0, 3.0, 2.0}};
@@ -827,6 +1024,15 @@ void testModernEditorSceneAndCollections() {
         lumen::editorObjectHidden(
             *store.snapshot().world, "front-door"),
         "outliner visibility should be deterministic world metadata");
+    const std::uint64_t beforeKnife = store.snapshot().revision;
+    editor.splitEntityEdges(
+        "detected-person", {{0, 0.5}});
+    require(
+        store.snapshot().revision == beforeKnife + 1
+            && store.snapshot().world->entities.at("detected-person")
+                   .controlVertices.size()
+                == person.controlVertices.size() + 1,
+        "knife edge splitting should add topology in one transaction");
     editor.createCollection("Renovation/Doors");
     editor.setObjectCollection("front-door", "Renovation/Doors");
     editor.renameCollection("Renovation", "Proposed");
@@ -928,6 +1134,63 @@ void testSnapAxisConstraintsAndLiveVisibilityBridge() {
             && engine.lightState("living-light-zone")
                 == lumen::LightState::On,
         "a detected person's gaze should illuminate every visible zone");
+    require(
+        !engine.tracks().empty()
+            && engine.directVisibleZoneTargets(engine.tracks().front())
+                .contains("living-light-zone"),
+        "editor sight lines should identify direct person-to-zone targets");
+}
+
+void testEditorPersonPathBridge() {
+    lumen::InMemoryWorldStore store(lumen::defaultEditorHome());
+    lumen::EditorSession editor(store);
+    const std::uint64_t beforePath = store.snapshot().revision;
+    editor.appendPersonPathKeyframe(
+        "detected-person",
+        2'000'000'000LL,
+        {2.0, 0.0, 0.0},
+        {0.0, 0.0, 1.0});
+    require(
+        store.snapshot().revision == beforePath + 1
+            && store.snapshot().world->entities.at("detected-person")
+                   .personPath.has_value(),
+        "authoring a person path should be one revisioned transaction");
+
+    const std::uint64_t authoredRevision = store.snapshot().revision;
+    editor.playSimulation();
+    editor.advanceSimulation(1'000'000'000LL);
+    require(
+        editor.status().playbackTimeNs == 1'000'000'000LL
+            && store.snapshot().revision == authoredRevision,
+        "path playback should advance without dirtying the world");
+
+    const lumen::SpatialWorld& world = *store.snapshot().world;
+    const lumen::SpatialEntity& person =
+        world.entities.at("detected-person");
+    const lumen::EvaluatedPersonPose pose =
+        lumen::evaluatePersonPose(
+            person, editor.status().playbackTimeNs);
+    require(
+        lumen::distance(pose.position, {1.0, 0.0, 0.0}) < 1e-9,
+        "editor transport should sample the programmed midpoint");
+    const lumen::World visibility =
+        lumen::visibilityWorldForSpatial(world);
+    const auto observations = lumen::detectedPersonObservations(
+        world, visibility, editor.status().playbackTimeNs);
+    require(
+        !observations.empty()
+            && std::abs(observations.front().position.x - 1.0) < 1e-9,
+        "render-time path poses should feed the normal observation bridge");
+    editor.advanceSimulation(1'000'000'000LL);
+    require(
+        editor.status().playbackState
+            == lumen::TimelinePlaybackState::Completed,
+        "a non-looping editor path should complete at its final pose");
+    editor.playSimulation();
+    require(
+        editor.status().simulationPlaying
+            && editor.status().playbackTimeNs == 0,
+        "playing a completed editor path should restart from time zero");
 }
 
 void testMobileSpoolAndPreviewRecovery() {
@@ -976,6 +1239,11 @@ int main() {
         {"world_history", testWorldHistory},
         {"project_round_trip", testProjectRoundTrip},
         {"project_checksum_rejects_corruption", testProjectChecksumRejectsCorruption},
+        {"person_path_sampling_and_validation",
+         testPersonPathSamplingAndValidation},
+        {"timeline_transport", testTimelineTransport},
+        {"person_path_project_round_trip_and_v1_compatibility",
+         testPersonPathProjectRoundTripAndV1Compatibility},
         {"patch_policy_and_undo", testPatchPolicyAndUndo},
         {"clutter_policy", testClutterPolicy},
         {"synthetic_renderer", testSyntheticRenderer},
@@ -983,6 +1251,7 @@ int main() {
         {"modern_editor_scene_and_collections", testModernEditorSceneAndCollections},
         {"snap_axis_constraints_and_live_visibility_bridge",
          testSnapAxisConstraintsAndLiveVisibilityBridge},
+        {"editor_person_path_bridge", testEditorPersonPathBridge},
         {"mobile_spool_and_preview_recovery", testMobileSpoolAndPreviewRecovery},
         {"pairing_and_idempotent_output", testPairingAndIdempotentOutput},
     };
