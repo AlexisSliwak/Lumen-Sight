@@ -64,8 +64,10 @@ invalidates the redo branch. Undo and redo select existing immutable snapshots.
 
 - exact voxel add, paint, and erase;
 - drag-sized box, wall, slab, and zone meshes;
-- object, vertex, edge, and face selection;
-- handle movement and topology-producing face extrusion;
+- object, vertex, edge, and face selection resolved to explicit vertex sets;
+- toggle selection and additive/removal selection without duplicate vertices;
+- labeled X/Y/Z move, rotate, and scale gizmo transforms;
+- topology-producing face extrusion and vertex-to-vertex snapping;
 - typed component placement and door state changes;
 - locked-geometry protection and transactional deletion;
 - keyboard-driven undo and redo;
@@ -75,11 +77,33 @@ invalidates the redo branch. Undo and redo select existing immutable snapshots.
 Automatic reconstruction patches use the same transaction mechanism, so they
 are not privileged or irreversible.
 
-The graphical editor keeps unfinished drag previews outside the authoritative
-snapshot. Tool changes, escape, history commands, and focus loss cancel those
-previews before modifying history. The portable editor executable remains a
-low-level deterministic voxel/transaction shell; topology tools live in the
-native editor and share their model behavior with headless scenario tests.
+Selection is mode-aware but transforms operate on vertices. A vertex implies
+one index, an edge its two endpoints, a face all of its corners, and an object
+all of its mesh vertices. LMB toggles the current element; `Ctrl+LMB` unions or
+subtracts its implied indices from the current set. The editor retains one
+deduplicated set and reports its vertex count, so overlapping edge and face
+selections cannot apply a transform twice.
+
+The graphical editor keeps unfinished transforms outside the authoritative
+snapshot. MOVE, ROTATE, and SCALE use color- and label-coded X/Y/Z gizmos.
+Holding Shift during a gizmo drag reduces transform sensitivity to 0.1 for fine
+control.
+SNAP copies, or "freezes," the selected indices before it asks for arbitrary
+FROM and TO vertices; the preview translates the frozen set by `TO - FROM`.
+Changing the live selection during the prompts therefore cannot change which
+vertices the pending snap will move.
+
+RMB cancels an active transform or snap without producing a revision. With no
+active operation it opens the contextual action menu; `Shift+F10` follows the
+same path for keyboard access. Tool changes, Escape, history commands, and focus
+loss also cancel previews before modifying history. Sidebar actions and the key
+legend are derived from editor state: Delete is available only in Object mode
+with an unlocked deletable selection, and Extrude only for a selected Face.
+Each completed multi-vertex transform or snap is submitted as one transaction.
+
+The portable editor executable remains a low-level deterministic
+voxel/transaction shell; topology tools live in the native editor and share
+their model behavior with headless scenario tests.
 
 ## Project persistence
 

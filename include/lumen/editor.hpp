@@ -2,8 +2,10 @@
 
 #include "lumen/world.hpp"
 
+#include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -51,6 +53,13 @@ struct EditorCameraBasis {
     Vec3 forward;
 };
 
+struct EditorVertexRef {
+    std::string entityId;
+    std::uint16_t vertexIndex{};
+
+    auto operator<=>(const EditorVertexRef&) const = default;
+};
+
 struct EditorStatus {
     std::uint64_t worldRevision{};
     EditorTool tool{EditorTool::Select};
@@ -60,6 +69,9 @@ struct EditorStatus {
     bool simulationPlaying{};
     std::optional<std::string> selection;
     std::optional<std::size_t> selectedElement;
+    std::set<EditorVertexRef> selectedVertexRefs;
+    std::vector<std::uint16_t> selectedVertices;
+    bool snapSelectionStored{};
     EditorSelectionMode selectionMode{EditorSelectionMode::Object};
     EditorPrimitive primitive{EditorPrimitive::Box};
     ComponentPreset componentPreset{ComponentPreset::HingedDoor};
@@ -89,6 +101,26 @@ public:
     void setSelection(std::optional<std::string> id);
     void setSelectedElement(std::optional<std::size_t> index);
     void setSelectionMode(EditorSelectionMode mode);
+    void selectEntityElement(
+        const std::string& id,
+        EditorSelectionMode mode,
+        std::size_t elementIndex = 0,
+        bool additive = false);
+    void transformSelectedVertices(const Vec3& translation);
+    void rotateSelectedVertices(
+        const Vec3& axis,
+        double radians,
+        const Vec3& pivot);
+    void scaleSelectedVertices(
+        const Vec3& factors,
+        const Vec3& pivot);
+    void storeSnapSelection();
+    void cancelStoredSnapSelection();
+    void snapStoredSelection(
+        const std::string& fromEntityId,
+        std::size_t fromVertexIndex,
+        const std::string& toEntityId,
+        std::size_t toVertexIndex);
     void setPrimitive(EditorPrimitive primitive);
     void setComponentPreset(ComponentPreset preset);
     void addVoxel(const Vec3& point, SemanticClass semantic = SemanticClass::Structure);
@@ -113,7 +145,23 @@ private:
     std::map<std::string, std::string> keyBindings_;
     std::uint64_t nextTransaction_{1};
 
+    struct StoredSnapSelection {
+        std::set<EditorVertexRef> vertices;
+    };
+    std::optional<StoredSnapSelection> storedSnapSelection_;
+
     void refreshRevision();
+    void reconcileSelection();
+    void validateVertexSelection(
+        const std::set<EditorVertexRef>& vertices) const;
+    void applyVertexTransform(
+        const std::set<EditorVertexRef>& vertices,
+        const std::string& message,
+        const std::function<Vec3(const EditorVertexRef&, const Vec3&)>& transform);
+    void applyCurrentSpaceTransform(
+        const std::set<EditorVertexRef>& vertices,
+        const std::string& message,
+        const std::function<Vec3(const Vec3&)>& transform);
     [[nodiscard]] std::string transactionId();
 };
 

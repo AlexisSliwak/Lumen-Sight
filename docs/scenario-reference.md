@@ -97,6 +97,54 @@ Select a whole entity for a later delete:
 at 10ms editor_select id=workbench
 ```
 
+Select an editable element and resolve it to canonical vertex references:
+
+```text
+at 12ms editor_select_element id=workbench mode=vertex index=0
+at 13ms editor_select_element id=workbench mode=edge index=2 additive=true
+```
+
+`mode` is `object`, `vertex`, `edge`, or `face`. `index` defaults to `0`;
+`additive` defaults to `false`. Vertex mode implies one vertex, edge mode its
+two endpoints, face mode every polygon vertex, and object mode every editable
+vertex. With `additive=false`, selecting the same sole logical item a second
+time clears the edit selection. With `additive=true`, the implied references
+are added when absent and removed when already selected; references may span
+multiple entities.
+
+Apply one transaction to every selected vertex reference:
+
+```text
+at 14ms editor_transform delta=0.25,0.5,-0.25
+at 15ms editor_rotate axis=0,1,0 radians=1.5707963267948966 pivot=1,1,1
+at 16ms editor_scale factors=2,0.5,1 pivot=1,1,1
+```
+
+`delta`, `axis`, `pivot`, and `factors` are three-component vectors. `radians`
+is a finite scalar angle. Each transform accepts optional
+`expect_rejected=true`; use it when locked geometry, an empty selection, an
+invalid axis, or invalid scale factors must reject the event without mutation.
+
+Freeze the current selection and snap it by an arbitrary vertex-to-vertex
+offset:
+
+```text
+at 17ms editor_snap_store
+at 18ms editor_snap from_id=workbench from_vertex=0 \
+    to_id=wall to_vertex=3
+```
+
+`editor_snap_store` copies the selected vertex references. `editor_snap`
+translates that frozen set by the TO vertex position minus the FROM vertex
+position, then consumes the stored set on success. FROM and TO may belong to
+any editable entities and do not have to be in the stored set. It also accepts
+optional `expect_rejected=true`; a rejected snap preserves the stored set.
+Cancel it explicitly with:
+
+```text
+at 19ms editor_snap_cancel
+```
+
 Extrude an explicitly numbered entity face by a signed distance in meters:
 
 ```text
@@ -151,6 +199,11 @@ Supported keys:
 | `editor_edges` | Exact mesh edge count: `id:count` |
 | `editor_faces` | Exact mesh face count: `id:count` |
 | `editor_extent` | Exact mesh bounds extent: `id:x,y,z` |
+| `editor_selected_vertices` | Sorted local indices for the current entity, such as `0,2,4,6`, or `-` |
+| `editor_selected_refs` | Sorted cross-entity references, such as `box:0,wall:3`, or `-` |
+| `editor_snap_stored` | Whether a frozen snap selection exists: `true` or `false` |
+| `editor_vertex` | Exact vertex position: `id:index:x,y,z` |
+| `editor_action` | Last transform decision: `transformed`, `rotated`, `scaled`, `snapped`, `cancelled`, or `rejected` |
 
 Use separate `expect` lines to assert two lights at the same timestamp.
 
@@ -171,5 +224,13 @@ Use separate `expect` lines to assert two lights at the same timestamp.
   `undo_patch`.
 - Editor topology: create an entity, select a face, extrude it, then assert the
   vertex/edge/face counts and changed extent.
+- Editor selection: combine vertex, edge, face, or object implied references,
+  then assert `editor_selected_vertices` or cross-entity
+  `editor_selected_refs`.
+- Editor gizmo transaction: select elements, inject `editor_transform`,
+  `editor_rotate`, or `editor_scale`, then assert revision and exact
+  `editor_vertex` positions.
+- Editor snap: store a selection, snap arbitrary FROM and TO vertices, then
+  assert the exact vertex position and `editor_snap_stored=false`.
 - Editor lock policy: create a locked entity, select it, issue `editor_delete`,
   and assert that it still exists.

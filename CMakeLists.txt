@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(lumen_sight
-    VERSION 0.3.0
+    VERSION 0.4.0
     DESCRIPTION "Continuous spatial twin and deterministic visibility simulator"
     LANGUAGES CXX)
 

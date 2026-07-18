@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0
+
+- Added Blender-inspired selection sets: LMB toggles the current mode target,
+  while Ctrl+LMB adds or removes its deduplicated implied vertices.
+- Added color- and label-coded X/Y/Z gizmos with MOVE, ROTATE, and SCALE
+  sidebar modes, plus fine Shift-drag control at 0.1 sensitivity.
+- Added deterministic vertex snapping that freezes the selected vertices,
+  accepts arbitrary FROM and TO vertices, and applies `TO - FROM` as one
+  undoable translation.
+- Added cancel-first RMB behavior, a `Shift+F10` keyboard equivalent, and a
+  contextual action menu and key legend. Delete now appears only for a
+  deletable Object selection and Extrude only for a selected Face.
+- Expanded the deterministic editor scenario to 94 assertions, including
+  cross-entity transforms, locked-selection rejection, current-space snapping
+  of articulated doors, cancellation, and legacy topology compatibility.
+
 ## 0.3.0
 
 - Rebuilt native-editor picking around cursor camera rays, including reliable

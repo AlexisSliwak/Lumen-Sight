@@ -218,14 +218,79 @@ struct VoxelExpectation {
         fields, "dynamic",
         entity.kind == EntityKind::LightZone ? "false" : "true"));
     entity.locked = parseBool(optional(fields, "locked", "false"));
+    entity.openOffset =
+        parseVec3(optional(fields, "open_offset", "0,0,0"));
+    entity.openRotationDegrees =
+        parseVec3(optional(fields, "open_rotation", "0,0,0"));
+    entity.parameter =
+        parseDouble(optional(fields, "parameter", "0"));
     entity.editorType = optional(
         fields, "type",
         entity.kind == EntityKind::LightZone ? "zone" : "box");
-    const EditorMesh mesh = boxMesh(entity.closedBounds);
-    entity.controlVertices = mesh.vertices;
-    entity.controlEdges = mesh.edges;
-    entity.controlFaces = mesh.faces;
+    if (parseBool(optional(fields, "topology", "true"))) {
+        const EditorMesh mesh = boxMesh(entity.closedBounds);
+        entity.controlVertices = mesh.vertices;
+        entity.controlEdges = mesh.edges;
+        entity.controlFaces = mesh.faces;
+    }
     return entity;
+}
+
+[[nodiscard]] EditorSelectionMode parseEditorSelectionMode(
+    const std::string& value) {
+    if (value == "object") return EditorSelectionMode::Object;
+    if (value == "vertex") return EditorSelectionMode::Vertex;
+    if (value == "edge") return EditorSelectionMode::Edge;
+    if (value == "face") return EditorSelectionMode::Face;
+    throw std::runtime_error("Unknown editor selection mode '" + value + "'");
+}
+
+[[nodiscard]] std::string joinVertexIndices(
+    const std::vector<std::uint16_t>& indices) {
+    if (indices.empty()) return "-";
+    std::ostringstream output;
+    for (std::size_t index = 0; index < indices.size(); ++index) {
+        if (index != 0) output << ',';
+        output << indices[index];
+    }
+    return output.str();
+}
+
+[[nodiscard]] std::string joinVertexReferences(
+    const std::set<EditorVertexRef>& references) {
+    if (references.empty()) return "-";
+    std::ostringstream output;
+    std::size_t index{};
+    for (const EditorVertexRef& reference : references) {
+        if (index++ != 0) output << ',';
+        output << reference.entityId << ':' << reference.vertexIndex;
+    }
+    return output.str();
+}
+
+struct VertexExpectation {
+    std::string entityId;
+    std::size_t vertexIndex{};
+    Vec3 point;
+};
+
+[[nodiscard]] VertexExpectation parseVertexExpectation(
+    const std::string& value) {
+    const std::size_t firstColon = value.find(':');
+    const std::size_t secondColon = value.find(':', firstColon + 1);
+    if (firstColon == std::string::npos
+        || secondColon == std::string::npos
+        || firstColon == 0
+        || secondColon + 1 >= value.size()) {
+        throw std::runtime_error(
+            "Expected entity:index:x,y,z, got '" + value + "'");
+    }
+    return {
+        value.substr(0, firstColon),
+        static_cast<std::size_t>(parseInt(
+            value.substr(firstColon + 1, secondColon - firstColon - 1))),
+        parseVec3(value.substr(secondColon + 1)),
+    };
 }
 
 void applyConfig(EngineConfig& config, const Fields& fields) {
@@ -477,6 +542,7 @@ ScenarioRunResult runScenario(
     ReconstructionCoordinator reconstruction(patchStore);
     EditorSession editor(patchStore);
     std::string lastPatchDecision{"-"};
+    std::string lastEditorDecision{"-"};
 
     std::ofstream traceFile;
     if (options.tracePath) {
@@ -559,6 +625,88 @@ ScenarioRunResult runScenario(
                     const std::string id = required(event.fields, "id");
                     editor.setSelection(id == "-" ? std::nullopt
                                                    : std::optional<std::string>{id});
+                } else if (event.action == "editor_select_element") {
+                    editor.selectEntityElement(
+                        required(event.fields, "id"),
+                        parseEditorSelectionMode(
+                            required(event.fields, "mode")),
+                        static_cast<std::size_t>(
+                            parseInt(optional(event.fields, "index", "0"))),
+                        parseBool(optional(
+                            event.fields, "additive", "false")));
+                } else if (event.action == "editor_transform") {
+                    const bool expectRejected = parseBool(optional(
+                        event.fields, "expect_rejected", "false"));
+                    try {
+                        editor.transformSelectedVertices(
+                            parseVec3(required(event.fields, "delta")));
+                        if (expectRejected) {
+                            throw std::runtime_error(
+                                "Editor transform unexpectedly succeeded");
+                        }
+                        lastEditorDecision = "transformed";
+                    } catch (const std::invalid_argument&) {
+                        if (!expectRejected) throw;
+                        lastEditorDecision = "rejected";
+                    }
+                } else if (event.action == "editor_rotate") {
+                    const bool expectRejected = parseBool(optional(
+                        event.fields, "expect_rejected", "false"));
+                    try {
+                        editor.rotateSelectedVertices(
+                            parseVec3(required(event.fields, "axis")),
+                            parseDouble(required(event.fields, "radians")),
+                            parseVec3(required(event.fields, "pivot")));
+                        if (expectRejected) {
+                            throw std::runtime_error(
+                                "Editor rotation unexpectedly succeeded");
+                        }
+                        lastEditorDecision = "rotated";
+                    } catch (const std::invalid_argument&) {
+                        if (!expectRejected) throw;
+                        lastEditorDecision = "rejected";
+                    }
+                } else if (event.action == "editor_scale") {
+                    const bool expectRejected = parseBool(optional(
+                        event.fields, "expect_rejected", "false"));
+                    try {
+                        editor.scaleSelectedVertices(
+                            parseVec3(required(event.fields, "factors")),
+                            parseVec3(required(event.fields, "pivot")));
+                        if (expectRejected) {
+                            throw std::runtime_error(
+                                "Editor scale unexpectedly succeeded");
+                        }
+                        lastEditorDecision = "scaled";
+                    } catch (const std::invalid_argument&) {
+                        if (!expectRejected) throw;
+                        lastEditorDecision = "rejected";
+                    }
+                } else if (event.action == "editor_snap_store") {
+                    editor.storeSnapSelection();
+                } else if (event.action == "editor_snap_cancel") {
+                    editor.cancelStoredSnapSelection();
+                    lastEditorDecision = "cancelled";
+                } else if (event.action == "editor_snap") {
+                    const bool expectRejected = parseBool(optional(
+                        event.fields, "expect_rejected", "false"));
+                    try {
+                        editor.snapStoredSelection(
+                            required(event.fields, "from_id"),
+                            static_cast<std::size_t>(parseInt(
+                                required(event.fields, "from_vertex"))),
+                            required(event.fields, "to_id"),
+                            static_cast<std::size_t>(parseInt(
+                                required(event.fields, "to_vertex"))));
+                        if (expectRejected) {
+                            throw std::runtime_error(
+                                "Editor snap unexpectedly succeeded");
+                        }
+                        lastEditorDecision = "snapped";
+                    } catch (const std::invalid_argument&) {
+                        if (!expectRejected) throw;
+                        lastEditorDecision = "rejected";
+                    }
                 } else if (event.action == "editor_delete") {
                     editor.deleteSelection();
                 } else if (event.action == "editor_undo") {
@@ -764,6 +912,46 @@ ScenarioRunResult runScenario(
                     }
                     actual = found == snapshot.world->voxels.end()
                         ? "absent" : toString(found->second.semantic);
+                } else if (key == "editor_selected_vertices") {
+                    actual = joinVertexIndices(
+                        editor.status().selectedVertices);
+                    passed = actual == value;
+                } else if (key == "editor_selected_refs") {
+                    actual = joinVertexReferences(
+                        editor.status().selectedVertexRefs);
+                    passed = actual == value;
+                } else if (key == "editor_snap_stored") {
+                    const bool wanted = parseBool(value);
+                    passed = editor.status().snapSelectionStored == wanted;
+                    actual = editor.status().snapSelectionStored
+                        ? "true" : "false";
+                } else if (key == "editor_vertex") {
+                    const VertexExpectation wanted =
+                        parseVertexExpectation(value);
+                    const auto snapshot = patchStore.snapshot();
+                    const auto found =
+                        snapshot.world->entities.find(wanted.entityId);
+                    Vec3 point{};
+                    if (found != snapshot.world->entities.end()
+                        && wanted.vertexIndex
+                            < found->second.controlVertices.size()) {
+                        point =
+                            found->second.controlVertices[wanted.vertexIndex];
+                    }
+                    passed = found != snapshot.world->entities.end()
+                        && wanted.vertexIndex
+                            < found->second.controlVertices.size()
+                        && std::abs(point.x - wanted.point.x) <= 1e-9
+                        && std::abs(point.y - wanted.point.y) <= 1e-9
+                        && std::abs(point.z - wanted.point.z) <= 1e-9;
+                    std::ostringstream formatted;
+                    formatted << wanted.entityId << ':'
+                              << wanted.vertexIndex << ':'
+                              << point.x << ',' << point.y << ',' << point.z;
+                    actual = formatted.str();
+                } else if (key == "editor_action") {
+                    passed = lastEditorDecision == value;
+                    actual = lastEditorDecision;
                 } else {
                     throw std::runtime_error(
                         path.string() + ':' + std::to_string(expectation->line)

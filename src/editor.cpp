@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -105,6 +106,252 @@ EditorMesh boxMesh(const Aabb& bounds) {
     };
     return mesh;
 }
+
+namespace {
+
+[[nodiscard]] EditorMesh editableMesh(const SpatialEntity& entity) {
+    if (entity.controlVertices.empty()) {
+        return boxMesh(entity.closedBounds);
+    }
+    return {
+        entity.controlVertices,
+        entity.controlEdges,
+        entity.controlFaces,
+    };
+}
+
+[[nodiscard]] std::vector<std::uint16_t> verticesForElement(
+    const SpatialEntity& entity,
+    EditorSelectionMode mode,
+    std::size_t elementIndex) {
+    const EditorMesh mesh = editableMesh(entity);
+    std::vector<std::uint16_t> vertices;
+    if (mode == EditorSelectionMode::Object) {
+        if (mesh.vertices.size()
+            > static_cast<std::size_t>(
+                std::numeric_limits<std::uint16_t>::max()) + 1U) {
+            throw std::length_error("Editable mesh vertex limit reached");
+        }
+        vertices.reserve(mesh.vertices.size());
+        for (std::size_t index = 0;
+             index < mesh.vertices.size(); ++index) {
+            vertices.push_back(static_cast<std::uint16_t>(index));
+        }
+    } else if (mode == EditorSelectionMode::Vertex) {
+        if (elementIndex >= mesh.vertices.size()) {
+            throw std::out_of_range("Unknown editable vertex");
+        }
+        vertices.push_back(static_cast<std::uint16_t>(elementIndex));
+    } else if (mode == EditorSelectionMode::Edge) {
+        if (elementIndex >= mesh.edges.size()) {
+            throw std::out_of_range("Unknown editable edge");
+        }
+        vertices.assign(
+            mesh.edges[elementIndex].begin(),
+            mesh.edges[elementIndex].end());
+    } else {
+        if (elementIndex >= mesh.faces.size()) {
+            throw std::out_of_range("Unknown editable face");
+        }
+        vertices = mesh.faces[elementIndex];
+    }
+    std::sort(vertices.begin(), vertices.end());
+    vertices.erase(std::unique(vertices.begin(), vertices.end()), vertices.end());
+    return vertices;
+}
+
+[[nodiscard]] Vec3 crossProduct(const Vec3& left, const Vec3& right) {
+    return {
+        left.y * right.z - left.z * right.y,
+        left.z * right.x - left.x * right.z,
+        left.x * right.y - left.y * right.x,
+    };
+}
+
+[[nodiscard]] Vec3 rotateEntityVector(Vec3 vector, const Vec3& angles) {
+    vector = {
+        vector.x,
+        vector.y * std::cos(angles.x) - vector.z * std::sin(angles.x),
+        vector.y * std::sin(angles.x) + vector.z * std::cos(angles.x),
+    };
+    vector = {
+        vector.x * std::cos(angles.y) + vector.z * std::sin(angles.y),
+        vector.y,
+        -vector.x * std::sin(angles.y) + vector.z * std::cos(angles.y),
+    };
+    return {
+        vector.x * std::cos(angles.z) - vector.y * std::sin(angles.z),
+        vector.x * std::sin(angles.z) + vector.y * std::cos(angles.z),
+        vector.z,
+    };
+}
+
+[[nodiscard]] Vec3 entityRotationRadians(const SpatialEntity& entity) {
+    constexpr double radians = 3.14159265358979323846 / 180.0;
+    return entity.openRotationDegrees
+        * (std::clamp(entity.parameter, 0.0, 1.0) * radians);
+}
+
+[[nodiscard]] Vec3 entityPointToCurrent(
+    const SpatialEntity& entity,
+    const Vec3& point) {
+    const double amount = std::clamp(entity.parameter, 0.0, 1.0);
+    const Vec3 pivot = entity.closedBounds.min;
+    return rotateEntityVector(
+               point - pivot, entityRotationRadians(entity))
+        + pivot + entity.openOffset * amount;
+}
+
+[[nodiscard]] Vec3 entityPointToClosed(
+    const SpatialEntity& entity,
+    Vec3 point) {
+    const double amount = std::clamp(entity.parameter, 0.0, 1.0);
+    const Vec3 pivot = entity.closedBounds.min;
+    const Vec3 angles = entityRotationRadians(entity);
+    point = point - pivot - entity.openOffset * amount;
+    point = rotateEntityVector(point, {0.0, 0.0, -angles.z});
+    point = rotateEntityVector(point, {0.0, -angles.y, 0.0});
+    point = rotateEntityVector(point, {-angles.x, 0.0, 0.0});
+    return point + pivot;
+}
+
+[[nodiscard]] Vec3 solveLinear3x3(
+    std::array<std::array<double, 3>, 3> matrix,
+    Vec3 rightHandSide) {
+    std::array<double, 3> result{
+        rightHandSide.x, rightHandSide.y, rightHandSide.z,
+    };
+    for (std::size_t column = 0; column < 3; ++column) {
+        std::size_t pivot = column;
+        for (std::size_t row = column + 1; row < 3; ++row) {
+            if (std::abs(matrix[row][column])
+                > std::abs(matrix[pivot][column])) {
+                pivot = row;
+            }
+        }
+        if (std::abs(matrix[pivot][column]) <= 1e-10) {
+            throw std::runtime_error(
+                "Snap transform is geometrically degenerate");
+        }
+        std::swap(matrix[column], matrix[pivot]);
+        std::swap(result[column], result[pivot]);
+        const double divisor = matrix[column][column];
+        for (std::size_t index = column; index < 3; ++index) {
+            matrix[column][index] /= divisor;
+        }
+        result[column] /= divisor;
+        for (std::size_t row = 0; row < 3; ++row) {
+            if (row == column) continue;
+            const double factor = matrix[row][column];
+            for (std::size_t index = column; index < 3; ++index) {
+                matrix[row][index] -= factor * matrix[column][index];
+            }
+            result[row] -= factor * result[column];
+        }
+    }
+    return {result[0], result[1], result[2]};
+}
+
+[[nodiscard]] std::map<std::uint16_t, Vec3> closedVerticesForCurrentTargets(
+    const SpatialEntity& entity,
+    const EditorMesh& mesh,
+    const std::map<std::uint16_t, Vec3>& currentTargets) {
+    if (currentTargets.empty()) {
+        throw std::invalid_argument("Snap entity has no selected vertices");
+    }
+    std::map<std::uint16_t, Vec3> baseClosedVertices;
+    for (const auto& [index, target] : currentTargets) {
+        baseClosedVertices[index] =
+            entityPointToClosed(entity, target);
+    }
+    const std::uint16_t referenceIndex =
+        currentTargets.begin()->first;
+    const auto residualFor = [&](const Vec3& correction) {
+        EditorMesh candidateMesh = mesh;
+        for (const auto& [index, point] : baseClosedVertices) {
+            candidateMesh.vertices[index] = point + correction;
+        }
+        SpatialEntity candidate = entity;
+        candidate.closedBounds =
+            boundsForVertices(candidateMesh.vertices);
+        return entityPointToCurrent(
+                   candidate, candidateMesh.vertices[referenceIndex])
+            - currentTargets.at(referenceIndex);
+    };
+
+    Vec3 correction{};
+    constexpr double derivativeStep = 1e-6;
+    for (int iteration = 0; iteration < 12; ++iteration) {
+        const Vec3 residual = residualFor(correction);
+        if (length(residual) <= 1e-10) break;
+        std::array<std::array<double, 3>, 3> jacobian{};
+        for (std::size_t column = 0; column < 3; ++column) {
+            Vec3 stepped = correction;
+            if (column == 0) stepped.x += derivativeStep;
+            else if (column == 1) stepped.y += derivativeStep;
+            else stepped.z += derivativeStep;
+            const Vec3 derivative =
+                (residualFor(stepped) - residual) / derivativeStep;
+            jacobian[0][column] = derivative.x;
+            jacobian[1][column] = derivative.y;
+            jacobian[2][column] = derivative.z;
+        }
+        std::array<std::array<double, 3>, 3> normal{};
+        Vec3 projectedResidual{};
+        const std::array<double, 3> residualValues{
+            residual.x, residual.y, residual.z,
+        };
+        for (std::size_t row = 0; row < 3; ++row) {
+            for (std::size_t column = 0; column < 3; ++column) {
+                for (std::size_t component = 0; component < 3; ++component) {
+                    normal[row][column] +=
+                        jacobian[component][row]
+                        * jacobian[component][column];
+                }
+            }
+            normal[row][row] += 1e-10;
+        }
+        projectedResidual = {
+            jacobian[0][0] * residualValues[0]
+                + jacobian[1][0] * residualValues[1]
+                + jacobian[2][0] * residualValues[2],
+            jacobian[0][1] * residualValues[0]
+                + jacobian[1][1] * residualValues[1]
+                + jacobian[2][1] * residualValues[2],
+            jacobian[0][2] * residualValues[0]
+                + jacobian[1][2] * residualValues[1]
+                + jacobian[2][2] * residualValues[2],
+        };
+        correction =
+            correction - solveLinear3x3(normal, projectedResidual);
+    }
+    if (length(residualFor(correction)) > 1e-8) {
+        throw std::runtime_error(
+            "Could not solve an exact current-space snap");
+    }
+    std::map<std::uint16_t, Vec3> result;
+    for (const auto& [index, point] : baseClosedVertices) {
+        result[index] = point + correction;
+    }
+    EditorMesh verifiedMesh = mesh;
+    for (const auto& [index, point] : result) {
+        verifiedMesh.vertices[index] = point;
+    }
+    SpatialEntity verified = entity;
+    verified.closedBounds =
+        boundsForVertices(verifiedMesh.vertices);
+    for (const auto& [index, wanted] : currentTargets) {
+        if (length(entityPointToCurrent(
+                       verified, verifiedMesh.vertices[index])
+                   - wanted) > 1e-8) {
+            throw std::runtime_error(
+                "Could not solve all current-space vertices exactly");
+        }
+    }
+    return result;
+}
+
+} // namespace
 
 EditorCameraBasis cameraBasis(const EditorCamera& camera) {
     constexpr double radians = 3.14159265358979323846 / 180.0;
@@ -347,6 +594,167 @@ EditorSession::EditorSession(IWorldStore& store)
 
 void EditorSession::refreshRevision() {
     status_.worldRevision = store_.snapshot().revision;
+    reconcileSelection();
+}
+
+void EditorSession::reconcileSelection() {
+    const auto snapshot = store_.snapshot();
+    const auto validReference = [&](const EditorVertexRef& reference) {
+        const auto found = snapshot.world->entities.find(reference.entityId);
+        return found != snapshot.world->entities.end()
+            && reference.vertexIndex
+                < editableMesh(found->second).vertices.size();
+    };
+    std::erase_if(
+        status_.selectedVertexRefs,
+        [&](const EditorVertexRef& reference) {
+            return !validReference(reference);
+        });
+
+    if (storedSnapSelection_) {
+        const bool valid = !storedSnapSelection_->vertices.empty()
+            && std::all_of(
+                storedSnapSelection_->vertices.begin(),
+                storedSnapSelection_->vertices.end(),
+                validReference);
+        if (!valid) storedSnapSelection_.reset();
+    }
+    status_.snapSelectionStored = storedSnapSelection_.has_value();
+
+    if ((!status_.selection
+         || !snapshot.world->entities.contains(*status_.selection))
+        && !status_.selectedVertexRefs.empty()) {
+        status_.selection =
+            status_.selectedVertexRefs.begin()->entityId;
+    }
+    status_.selectedVertices.clear();
+    if (status_.selection) {
+        for (const EditorVertexRef& reference : status_.selectedVertexRefs) {
+            if (reference.entityId == *status_.selection) {
+                status_.selectedVertices.push_back(reference.vertexIndex);
+            }
+        }
+    }
+    if (status_.selectedVertices.empty()) {
+        status_.selectedElement.reset();
+    }
+}
+
+void EditorSession::validateVertexSelection(
+    const std::set<EditorVertexRef>& vertices) const {
+    if (vertices.empty()) {
+        throw std::invalid_argument("No editable vertices are selected");
+    }
+    const auto snapshot = store_.snapshot();
+    for (const EditorVertexRef& reference : vertices) {
+        const auto found =
+            snapshot.world->entities.find(reference.entityId);
+        if (found == snapshot.world->entities.end()) {
+            throw std::out_of_range(
+                "Unknown component: " + reference.entityId);
+        }
+        if (found->second.locked) {
+            throw std::invalid_argument(
+                "Locked components cannot be transformed");
+        }
+        if (reference.vertexIndex
+            >= editableMesh(found->second).vertices.size()) {
+            throw std::out_of_range(
+                "Selected vertex is no longer editable");
+        }
+    }
+}
+
+void EditorSession::applyVertexTransform(
+    const std::set<EditorVertexRef>& vertices,
+    const std::string& message,
+    const std::function<Vec3(const EditorVertexRef&, const Vec3&)>& transform) {
+    validateVertexSelection(vertices);
+    const auto snapshot = store_.snapshot();
+    std::map<std::string, EditorMesh> changedMeshes;
+    for (const EditorVertexRef& reference : vertices) {
+        const auto found =
+            snapshot.world->entities.find(reference.entityId);
+        if (found == snapshot.world->entities.end()) {
+            throw std::out_of_range(
+                "Unknown component: " + reference.entityId);
+        }
+        if (found->second.locked) {
+            throw std::invalid_argument(
+                "Locked components cannot be transformed");
+        }
+        auto [mesh, inserted] = changedMeshes.try_emplace(
+            reference.entityId, editableMesh(found->second));
+        static_cast<void>(inserted);
+        if (reference.vertexIndex >= mesh->second.vertices.size()) {
+            throw std::out_of_range(
+                "Selected vertex is no longer editable");
+        }
+    }
+    for (const EditorVertexRef& reference : vertices) {
+        Vec3& vertex =
+            changedMeshes.at(reference.entityId)
+                .vertices[reference.vertexIndex];
+        vertex = transform(reference, vertex);
+        if (!finite(vertex)) {
+            throw std::invalid_argument(
+                "Selection transform produced a non-finite vertex");
+        }
+    }
+
+    WorldTransaction transaction{
+        transactionId(), "editor", 0, {},
+    };
+    transaction.edits.reserve(changedMeshes.size());
+    for (auto& [id, mesh] : changedMeshes) {
+        SpatialEntity changed =
+            snapshot.world->entities.at(id);
+        changed.controlVertices = std::move(mesh.vertices);
+        changed.controlEdges = std::move(mesh.edges);
+        changed.controlFaces = std::move(mesh.faces);
+        changed.closedBounds =
+            boundsForVertices(changed.controlVertices);
+        transaction.edits.emplace_back(
+            SetEntityEdit{id, std::move(changed)});
+    }
+    store_.apply(transaction);
+    status_.message =
+        std::to_string(vertices.size()) + " vertices " + message;
+    refreshRevision();
+}
+
+void EditorSession::applyCurrentSpaceTransform(
+    const std::set<EditorVertexRef>& vertices,
+    const std::string& message,
+    const std::function<Vec3(const Vec3&)>& transform) {
+    validateVertexSelection(vertices);
+    const auto snapshot = store_.snapshot();
+    std::map<std::string, std::map<std::uint16_t, Vec3>>
+        targetsByEntity;
+    for (const EditorVertexRef& reference : vertices) {
+        const SpatialEntity& entity =
+            snapshot.world->entities.at(reference.entityId);
+        const EditorMesh mesh = editableMesh(entity);
+        targetsByEntity[reference.entityId][reference.vertexIndex] =
+            transform(entityPointToCurrent(
+                entity, mesh.vertices[reference.vertexIndex]));
+    }
+    std::map<std::string, std::map<std::uint16_t, Vec3>>
+        closedVerticesByEntity;
+    for (const auto& [entityId, targets] : targetsByEntity) {
+        const SpatialEntity& entity =
+            snapshot.world->entities.at(entityId);
+        closedVerticesByEntity[entityId] =
+            closedVerticesForCurrentTargets(
+                entity, editableMesh(entity), targets);
+    }
+    applyVertexTransform(
+        vertices,
+        message,
+        [&](const EditorVertexRef& reference, const Vec3&) {
+            return closedVerticesByEntity.at(reference.entityId)
+                .at(reference.vertexIndex);
+        });
 }
 
 std::string EditorSession::transactionId() {
@@ -477,6 +885,8 @@ void EditorSession::setCamera(EditorCamera camera) {
 void EditorSession::setSelection(std::optional<std::string> id) {
     status_.selection = std::move(id);
     status_.selectedElement.reset();
+    status_.selectedVertexRefs.clear();
+    reconcileSelection();
     status_.message = status_.selection
         ? "Selected " + *status_.selection
         : "Selection cleared";
@@ -484,6 +894,19 @@ void EditorSession::setSelection(std::optional<std::string> id) {
 
 void EditorSession::setSelectedElement(std::optional<std::size_t> index) {
     status_.selectedElement = index;
+    status_.selectedVertexRefs.clear();
+    if (index && status_.selection) {
+        const auto snapshot = store_.snapshot();
+        const auto found = snapshot.world->entities.find(*status_.selection);
+        if (found != snapshot.world->entities.end()) {
+            for (const std::uint16_t vertex : verticesForElement(
+                     found->second, status_.selectionMode, *index)) {
+                status_.selectedVertexRefs.insert(
+                    {*status_.selection, vertex});
+            }
+        }
+    }
+    reconcileSelection();
     status_.message = index
         ? "Selected " + toString(status_.selectionMode)
             + " " + std::to_string(*index)
@@ -493,7 +916,223 @@ void EditorSession::setSelectedElement(std::optional<std::size_t> index) {
 void EditorSession::setSelectionMode(EditorSelectionMode mode) {
     status_.selectionMode = mode;
     status_.selectedElement.reset();
+    reconcileSelection();
     status_.message = toString(mode) + " selection mode";
+}
+
+void EditorSession::selectEntityElement(
+    const std::string& id,
+    EditorSelectionMode mode,
+    std::size_t elementIndex,
+    bool additive) {
+    const auto snapshot = store_.snapshot();
+    const auto found = snapshot.world->entities.find(id);
+    if (found == snapshot.world->entities.end()) {
+        throw std::out_of_range("Unknown component: " + id);
+    }
+    const std::vector<std::uint16_t> implied =
+        verticesForElement(found->second, mode, elementIndex);
+    std::set<EditorVertexRef> impliedReferences;
+    for (const std::uint16_t vertex : implied) {
+        impliedReferences.insert({id, vertex});
+    }
+    const bool sameLogicalSelection =
+        status_.selection && *status_.selection == id
+        && status_.selectionMode == mode
+        && status_.selectedElement == elementIndex
+        && status_.selectedVertexRefs == impliedReferences;
+
+    if (!additive) {
+        if (sameLogicalSelection) {
+            status_.selectedElement.reset();
+            status_.selectedVertexRefs.clear();
+            if (mode == EditorSelectionMode::Object) {
+                status_.selection.reset();
+            }
+            reconcileSelection();
+            status_.message = "Element selection cleared";
+            return;
+        }
+        status_.selectedVertexRefs = impliedReferences;
+    } else {
+        const bool allSelected = std::all_of(
+            impliedReferences.begin(), impliedReferences.end(),
+            [&](const EditorVertexRef& reference) {
+                return status_.selectedVertexRefs.contains(reference);
+            });
+        if (allSelected) {
+            for (const EditorVertexRef& reference : impliedReferences) {
+                status_.selectedVertexRefs.erase(reference);
+            }
+        } else {
+            status_.selectedVertexRefs.insert(
+                impliedReferences.begin(), impliedReferences.end());
+        }
+    }
+
+    status_.selection = id;
+    status_.selectionMode = mode;
+    status_.selectedElement = additive
+        ? std::nullopt
+        : std::optional<std::size_t>{elementIndex};
+    reconcileSelection();
+    status_.message = status_.selectedVertexRefs.empty()
+        ? "Element selection cleared"
+        : std::to_string(status_.selectedVertexRefs.size())
+            + " vertices selected";
+}
+
+void EditorSession::transformSelectedVertices(const Vec3& translation) {
+    if (!finite(translation)) {
+        throw std::invalid_argument("Selection translation must be finite");
+    }
+    validateVertexSelection(status_.selectedVertexRefs);
+    if (length(translation) <= 1e-12) {
+        status_.message = "Selection already at target";
+        return;
+    }
+    applyCurrentSpaceTransform(
+        status_.selectedVertexRefs,
+        "transformed",
+        [&](const Vec3& vertex) {
+            return vertex + translation;
+        });
+}
+
+void EditorSession::rotateSelectedVertices(
+    const Vec3& axis,
+    double radians,
+    const Vec3& pivot) {
+    if (!finite(axis) || !std::isfinite(radians) || !finite(pivot)) {
+        throw std::invalid_argument("Selection rotation must be finite");
+    }
+    if (length(axis) <= 1e-12) {
+        throw std::invalid_argument("Selection rotation axis must be nonzero");
+    }
+    validateVertexSelection(status_.selectedVertexRefs);
+    if (std::abs(radians) <= 1e-12) {
+        status_.message = "Selection already at target";
+        return;
+    }
+    const Vec3 unitAxis = normalized(axis);
+    const double cosine = std::cos(radians);
+    const double sine = std::sin(radians);
+    applyCurrentSpaceTransform(
+        status_.selectedVertexRefs,
+        "rotated",
+        [&](const Vec3& vertex) {
+            const Vec3 relative = vertex - pivot;
+            return pivot
+                + relative * cosine
+                + crossProduct(unitAxis, relative) * sine
+                + unitAxis * (dot(unitAxis, relative) * (1.0 - cosine));
+        });
+}
+
+void EditorSession::scaleSelectedVertices(
+    const Vec3& factors,
+    const Vec3& pivot) {
+    if (!finite(factors) || !finite(pivot)) {
+        throw std::invalid_argument("Selection scale must be finite");
+    }
+    if (factors.x <= 1e-9 || factors.y <= 1e-9 || factors.z <= 1e-9) {
+        throw std::invalid_argument(
+            "Selection scale factors must be positive and nondegenerate");
+    }
+    validateVertexSelection(status_.selectedVertexRefs);
+    if (std::abs(factors.x - 1.0) <= 1e-12
+        && std::abs(factors.y - 1.0) <= 1e-12
+        && std::abs(factors.z - 1.0) <= 1e-12) {
+        status_.message = "Selection already at target";
+        return;
+    }
+    applyCurrentSpaceTransform(
+        status_.selectedVertexRefs,
+        "scaled",
+        [&](const Vec3& vertex) {
+            const Vec3 relative = vertex - pivot;
+            return Vec3{
+                pivot.x + relative.x * factors.x,
+                pivot.y + relative.y * factors.y,
+                pivot.z + relative.z * factors.z,
+            };
+        });
+}
+
+void EditorSession::storeSnapSelection() {
+    if (status_.selectedVertexRefs.empty()) {
+        throw std::invalid_argument("No editable vertices are selected");
+    }
+    reconcileSelection();
+    if (status_.selectedVertexRefs.empty()) {
+        throw std::invalid_argument("No editable vertices are selected");
+    }
+    storedSnapSelection_ =
+        StoredSnapSelection{status_.selectedVertexRefs};
+    status_.snapSelectionStored =
+        storedSnapSelection_.has_value();
+    status_.message =
+        std::to_string(status_.selectedVertexRefs.size())
+        + " vertices stored for snap";
+}
+
+void EditorSession::cancelStoredSnapSelection() {
+    storedSnapSelection_.reset();
+    reconcileSelection();
+    status_.message = "Snap cancelled";
+}
+
+void EditorSession::snapStoredSelection(
+    const std::string& fromEntityId,
+    std::size_t fromVertexIndex,
+    const std::string& toEntityId,
+    std::size_t toVertexIndex) {
+    if (!storedSnapSelection_) {
+        throw std::invalid_argument("No snap selection has been stored");
+    }
+    const auto snapshot = store_.snapshot();
+    const auto from = snapshot.world->entities.find(fromEntityId);
+    const auto to = snapshot.world->entities.find(toEntityId);
+    if (from == snapshot.world->entities.end()) {
+        throw std::out_of_range("Unknown snap source vertex");
+    }
+    if (to == snapshot.world->entities.end()) {
+        throw std::out_of_range("Unknown snap target vertex");
+    }
+    const EditorMesh fromMesh = editableMesh(from->second);
+    const EditorMesh toMesh = editableMesh(to->second);
+    if (fromVertexIndex >= fromMesh.vertices.size()) {
+        throw std::out_of_range("Unknown snap source vertex");
+    }
+    if (toVertexIndex >= toMesh.vertices.size()) {
+        throw std::out_of_range("Unknown snap target vertex");
+    }
+    const Vec3 translation =
+        entityPointToCurrent(
+            to->second, toMesh.vertices[toVertexIndex])
+        - entityPointToCurrent(
+            from->second, fromMesh.vertices[fromVertexIndex]);
+    validateVertexSelection(storedSnapSelection_->vertices);
+    if (length(translation) > 1e-12) {
+        applyCurrentSpaceTransform(
+            storedSnapSelection_->vertices,
+            "snapped",
+            [&](const Vec3& vertex) {
+                return vertex + translation;
+            });
+    }
+    status_.selectedVertexRefs =
+        storedSnapSelection_->vertices;
+    if (!status_.selectedVertexRefs.empty()) {
+        status_.selection =
+            status_.selectedVertexRefs.begin()->entityId;
+    }
+    status_.selectedElement.reset();
+    storedSnapSelection_.reset();
+    reconcileSelection();
+    status_.message =
+        std::to_string(status_.selectedVertexRefs.size())
+        + " vertices snapped";
 }
 
 void EditorSession::setPrimitive(EditorPrimitive primitive) {
@@ -569,6 +1208,7 @@ void EditorSession::placeComponent(SpatialEntity component) {
     });
     status_.selection = id;
     status_.selectedElement.reset();
+    status_.selectedVertexRefs.clear();
     const auto placedSnapshot = store_.snapshot();
     const auto placed = placedSnapshot.world->entities.find(id);
     status_.message = placed != placedSnapshot.world->entities.end()
@@ -675,6 +1315,12 @@ void EditorSession::extrudeEntityFace(
     }
     updateEntityMesh(id, mesh);
     status_.selectedElement = faceIndex;
+    status_.selection = id;
+    status_.selectedVertexRefs.clear();
+    for (const std::uint16_t vertex : extruded) {
+        status_.selectedVertexRefs.insert({id, vertex});
+    }
+    reconcileSelection();
     status_.message = "Face extruded";
 }
 
@@ -713,6 +1359,11 @@ void EditorSession::deleteSelection() {
     }
     status_.selection.reset();
     status_.selectedElement.reset();
+    std::erase_if(
+        status_.selectedVertexRefs,
+        [&](const EditorVertexRef& reference) {
+            return reference.entityId == id;
+        });
     status_.message = "Selection deleted";
     refreshRevision();
 }

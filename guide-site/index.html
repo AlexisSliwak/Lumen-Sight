@@ -14,7 +14,7 @@
     <header class="topbar">
       <a class="brand" href="#top" aria-label="Light Engine guide home">
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span><strong>LIGHT ENGINE</strong><small>SPATIAL TWIN / v0.3.0</small></span>
+        <span><strong>LIGHT ENGINE</strong><small>SPATIAL TWIN / v0.4.0</small></span>
       </a>
       <nav class="desktop-nav" aria-label="Guide sections">
         <a href="#quickstart">Start</a>
@@ -100,7 +100,7 @@
               <button class="copy" data-copy="./build/lumen_editor_native.exe" aria-label="Copy editor command">COPY</button>
               <code>./build/lumen_editor_native.exe</code>
             </div>
-            <p>Windows gets an interactive graphical viewport: middle-drag follows your hand, hold multiple WASD + Q/E keys for fixed-step diagonal flight, then left-click to edit.</p>
+            <p>Windows gets an interactive graphical viewport: middle-drag follows your hand, hold multiple WASD + Q/E keys for fixed-step diagonal flight, then use Select's labeled gizmo, contextual actions, and right-click cancellation to edit.</p>
           </article>
           <article class="step-card paper-card">
             <span class="step-index">03</span>
@@ -300,7 +300,7 @@
             between blocky and smooth presentation without rewriting the world.
           </p>
         </div>
-        <div class="editor-window" role="img" aria-label="Mockup of the native Light Engine spatial editor">
+        <div class="editor-window" role="img" aria-label="Mockup of the native Light Engine spatial editor. Select is active with four implied vertices selected. The MOVE transform is active, and a transform gizmo labels its red X, green Y, and blue Z axes. The sidebar shows only selection-relevant actions and keys, including precision drag, snap, right-click cancel, and Shift plus F10 context menu.">
           <div class="editor-titlebar">
             <span class="mini-brand">LE</span>
             <span>SPATIAL TWIN / CREATIVE EDITOR</span>
@@ -315,49 +315,62 @@
               <div class="editor-door"><span>STUDIO DOOR</span></div>
               <div class="editor-camera"><i></i><span>CAM 02 · 72°</span></div>
               <div class="selection-box"></div>
+              <div class="selection-vertex one"></div>
+              <div class="selection-vertex two"></div>
+              <div class="selection-vertex three"></div>
+              <div class="selection-vertex four"></div>
+              <div class="transform-gizmo" aria-hidden="true">
+                <span class="gizmo-axis gizmo-x" data-axis="X"></span>
+                <span class="gizmo-axis gizmo-y" data-axis="Y"></span>
+                <span class="gizmo-axis gizmo-z" data-axis="Z"></span>
+                <i></i>
+              </div>
+              <div class="snap-readout">SNAP · FROM → TO</div>
               <div class="scene-label">ARBITRARY SLICE · Y 1.50 M</div>
             </div>
             <aside class="editor-inspector">
               <p>WORLD INSPECTOR</p>
               <dl>
                 <div><dt>REV / VOX / OBJ</dt><dd>43 / 67 / 3</dd></div>
-                <div><dt>TOOL</dt><dd class="orange">COMPONENT</dd></div>
-                <div><dt>MODE / VIEW</dt><dd class="accent">OBJECT / VOXELS</dd></div>
-                <div><dt>SELECT</dt><dd>—</dd></div>
+                <div><dt>TOOL</dt><dd class="orange">SELECT</dd></div>
+                <div><dt>MODE / VIEW</dt><dd class="accent">FACE / VOXELS</dd></div>
+                <div><dt>SELECT</dt><dd>4 VERTICES</dd></div>
               </dl>
               <hr>
-              <p>TOOL OPTIONS</p>
+              <p>TRANSFORM</p>
               <div class="mock-palette" aria-hidden="true">
-                <b class="active">DOOR</b><b>SLIDE</b><b>WINDOW</b>
-                <b>MIRROR</b><b>FURN</b><b>CAMERA</b>
+                <b class="active">MOVE</b><b>ROTATE</b><b>SCALE</b>
+                <b>OBJECT</b><b>VERTEX</b><b>EDGE</b><b>FACE</b>
               </div>
               <hr>
-              <p>KEYS / COMPONENTS</p>
+              <p>KEYS / SELECT · FACE</p>
               <div class="mock-keys">
-                <span>ALT+1..6</span><b>CHOOSE PRESET</b>
-                <span>LMB DRAG</span><b>PLACE COMPONENT</b>
-                <span>DOUBLE LMB</span><b>TOGGLE DOOR</b>
-                <span>ESC</span><b>CANCEL PREVIEW</b>
+                <span>LMB</span><b>TOGGLE FACE</b>
+                <span>CTRL+LMB</span><b>ADD / REMOVE VERTICES</b>
+                <span>SHIFT+DRAG</span><b>0.1 PRECISION</b>
+                <span>SNAP</span><b>FROM → TO</b>
+                <span>RMB / SHIFT+F10</span><b>CANCEL / CONTEXT</b>
+                <span>+ FACE</span><b>EXTRUDE SELECTED FACE</b>
               </div>
-              <p class="inspector-readout">HINGED DOOR PRESET</p>
+              <p class="inspector-readout">MOVE · Z AXIS · Δ 0.4 M</p>
             </aside>
           </div>
           <div class="editor-status"><span>WORLD SPACE · RIGHT-HANDED · Y-UP</span><span>60 FPS</span><span>SIMULATION PAUSED</span></div>
         </div>
         <div class="editor-features">
-          <article><span>BUILD</span><h3>Drag out useful geometry.</h3><p>Choose Box, Wall, or Slab, then drag its footprint in the viewport. Edit the resulting object's vertices, edges, or faces instead of placing point-like single voxels.</p></article>
+          <article><span>BUILD</span><h3>Shape with labeled gizmos.</h3><p>Choose Box, Wall, or Slab, then drag its footprint. Select implied vertices and use the color- and label-coded X/Y/Z gizmo to move, rotate, or scale the resulting mesh.</p></article>
           <article><span>BEHAVE</span><h3>Components explain themselves.</h3><p>Each preset creates a named, typed mesh with its own color. Hinged and sliding doors have interactive motion; window, mirror, furniture, and camera meshes carry explicit spatial roles for later systems.</p></article>
-          <article><span>SHAPE</span><h3>Zones are real editable meshes.</h3><p>Drag a starter box, switch to Select, choose vertex, edge, or face mode, and stretch its topology. Extruding a face adds new vertices and extends the zone.</p></article>
+          <article><span>SHAPE</span><h3>Zones are real editable meshes.</h3><p>Drag a starter box, switch to Select, combine implied vertex sets, and transform or snap them exactly. Extruding a selected face adds new vertices and extends the zone.</p></article>
           <article><span>RECOVER</span><h3>Everything meaningful is undoable.</h3><p>Creation, erase, topology edits, component changes, and high-confidence ML patches share the same revisioned transaction history.</p></article>
         </div>
         <div class="tool-workflows" aria-label="Editor tool walkthrough">
           <article>
             <div><span>01</span><h3>Select and reshape</h3></div>
             <ol>
-              <li>Press <kbd>1</kbd>, then click the object under the cursor. Picking follows the camera ray. Click a zone outline to select the zone; use <kbd>Alt+click</kbd> to cycle behind a front object.</li>
-              <li>Editable mesh entities expose <b>OBJECT</b>, <b>VERTEX</b>, <b>EDGE</b>, and <b>FACE</b> modes in the inspector, also available with <kbd>F1</kbd> through <kbd>F4</kbd>. Voxels and sheet surfaces do not expose mesh handles.</li>
-              <li>Drag a highlighted handle parallel to the ground. Hold <kbd>Shift</kbd> while dragging to move it vertically.</li>
-              <li>In face mode, click anywhere on a face, then press <kbd>X</kbd> or click <b>+ FACE</b> to extrude it by 0.5 m. <kbd>Delete</kbd> removes an unlocked selected object.</li>
+              <li>Press <kbd>1</kbd>, then use <kbd>LMB</kbd> to toggle the object or mesh element under the cursor. Picking follows the camera ray. Click a zone outline to target the zone; use <kbd>Alt+LMB</kbd> to cycle behind a front object.</li>
+              <li>Choose <b>OBJECT</b>, <b>VERTEX</b>, <b>EDGE</b>, or <b>FACE</b>. Each target resolves to implied vertices: one for a vertex, two for an edge, every corner of a face, or the whole object. <kbd>Ctrl+LMB</kbd> adds or removes that implied set without discarding the rest.</li>
+              <li>Choose <b>MOVE</b>, <b>ROTATE</b>, or <b>SCALE</b> in the sidebar, then drag the gizmo's labeled <b>X</b>, <b>Y</b>, or <b>Z</b> handle. Hold <kbd>Shift</kbd> during the gizmo drag for fine control at 0.1 sensitivity.</li>
+              <li>The sidebar offers only valid actions. <b>DELETE</b> appears in Object mode with an unlocked deletable selection; <kbd>X</kbd> and <b>+ FACE</b> (Extrude) appear only when one Face is selected. <kbd>RMB</kbd> cancels an active transform before it can open the context menu; <kbd>Shift+F10</kbd> is the keyboard equivalent.</li>
             </ol>
           </article>
           <article>
@@ -382,9 +395,9 @@
             <div><span>04</span><h3>Author an irregular zone</h3></div>
             <ol>
               <li>Press <kbd>6</kbd> and drag a starter box over the desired area.</li>
-              <li>The new zone stays selected. Click <b>EDIT SELECTED</b> or press <kbd>1</kbd>, then enter vertex, edge, or face mode.</li>
-              <li>Drag individual topology handles to fit an irregular boundary; use <kbd>Shift</kbd> for vertical stacking or sloped extents.</li>
-              <li>Select a face and extrude it repeatedly to add vertices. Zones can branch through space and never acquire a floor number.</li>
+              <li>The new zone stays selected. Click <b>EDIT SELECTED</b> or press <kbd>1</kbd>, then enter vertex, edge, or face mode and build the desired implied-vertex selection.</li>
+              <li>Choose <b>SNAP</b>. The editor freezes the selected vertices, asks for any source <b>FROM</b> vertex, then any destination <b>TO</b> vertex. It translates the frozen set by exactly <code>TO − FROM</code>; the source and destination do not have to belong to the frozen set.</li>
+              <li>Use <kbd>RMB</kbd> or <kbd>Shift+F10</kbd> at either prompt to cancel without changing the world. Otherwise commit the snap as one transaction, then select and extrude a face to add topology. Zones never acquire a floor number.</li>
             </ol>
           </article>
         </div>
@@ -406,14 +419,17 @@
             <span class="key d">D<small>RIGHT</small></span>
           </div>
           <div class="key-groups">
-            <article><p>VIEW</p><div><kbd>MMB drag</kbd><span>Rotate view</span><kbd>Wheel</kbd><span>Change FOV</span><kbd>Shift / Ctrl</kbd><span>Fast / slow flight</span></div></article>
+            <article><p>VIEW</p><div><kbd>MMB drag</kbd><span>Rotate view</span><kbd>Wheel</kbd><span>Change FOV</span><kbd>Shift / Ctrl</kbd><span>Fast / slow while flying</span></div></article>
             <article><p>TOOLS</p><div><kbd>1</kbd><span>Select</span><kbd>2</kbd><span>Add</span><kbd>3</kbd><span>Erase</span><kbd>4</kbd><span>Paint</span><kbd>5</kbd><span>Components</span><kbd>6</kbd><span>Zones</span></div></article>
-            <article><p>SELECT</p><div><kbd>LMB</kbd><span>Ray-pick / drag handle</span><kbd>Alt LMB</kbd><span>Select through</span><kbd>F1 / F2</kbd><span>Object / vertex</span><kbd>F3 / F4</kbd><span>Edge / face</span><kbd>Shift drag</kbd><span>Move vertically</span><kbd>X</kbd><span>Extrude face</span></div></article>
+            <article><p>SELECT</p><div><kbd>LMB</kbd><span>Toggle current element</span><kbd>Ctrl LMB</kbd><span>Add / remove implied vertices</span><kbd>Alt LMB</kbd><span>Select through</span><kbd>F1–F4</kbd><span>Object / vertex / edge / face</span></div></article>
+            <article><p>TRANSFORM</p><div><kbd>MOVE</kbd><span>Translate selection</span><kbd>ROTATE</kbd><span>Rotate about pivot</span><kbd>SCALE</kbd><span>Scale about pivot</span><kbd>Shift drag</kbd><span>0.1 precision</span></div></article>
+            <article><p>SNAP</p><div><kbd>SNAP</kbd><span>Freeze selected vertices</span><kbd>LMB</kbd><span>Choose FROM, then TO</span><kbd>RMB</kbd><span>Cancel active operation</span><kbd>Shift F10</kbd><span>RMB keyboard equivalent</span></div></article>
             <article><p>PRESETS</p><div><kbd>Alt 1-3</kbd><span>Box / wall / slab</span><kbd>Alt 1-6</kbd><span>Component palette</span><kbd>LMB drag</kbd><span>Size new object</span><kbd>Double LMB</kbd><span>Toggle door</span><kbd>Esc</kbd><span>Cancel drag / preview</span></div></article>
             <article><p>WORLD</p><div><kbd>`</kbd><span>Voxel / smooth</span><kbd>P</kbd><span>Play / pause</span></div></article>
-            <article><p>HISTORY</p><div><kbd>Ctrl Z</kbd><span>Cancel drag + undo</span><kbd>Ctrl Y</kbd><span>Cancel drag + redo</span><kbd>Del</kbd><span>Delete in Select</span></div></article>
+            <article><p>ACTIONS</p><div><kbd>Delete</kbd><span>Object mode + deletable selection</span><kbd>X / + Face</kbd><span>Extrude one selected face</span><kbd>Ctrl Z</kbd><span>Cancel operation + undo</span><kbd>Ctrl Y</kbd><span>Cancel operation + redo</span></div></article>
           </div>
         </div>
+        <p class="context-note"><strong>The editor legend is contextual.</strong> Navigation remains available, but selection, transform, snap, Delete, and Extrude entries appear only when the active tool, mode, and selection make them valid.</p>
       </section>
 
       <section class="section light" id="simulation">

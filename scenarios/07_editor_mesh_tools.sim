@@ -74,3 +74,110 @@ at 110ms editor_select id=locked_reference
 at 110ms editor_delete
 at 110ms expect editor_revision=7 editor_entities=3 \
     editor_entity=locked_reference:present
+
+# Ctrl-style additive selection toggles canonical vertex sets. An edge implies
+# its two endpoints, a face implies its polygon, and object mode implies all
+# editable vertices.
+at 120ms editor_select_element id=build_box mode=vertex index=0
+at 121ms editor_select_element id=build_box mode=vertex index=7 additive=true
+at 121ms expect editor_selected_vertices=0,7 editor_revision=7
+at 122ms editor_transform delta=0.25,0.5,-0.25
+at 122ms expect editor_revision=8 \
+    editor_vertex=build_box:0:1.25,0.5,0.75
+
+at 130ms editor_select_element id=build_box mode=edge index=0
+at 130ms expect editor_selected_vertices=0,1
+at 140ms editor_select_element id=build_box mode=face index=0
+at 140ms expect editor_selected_vertices=0,2,4,6
+at 150ms editor_select_element id=build_box mode=object index=0
+at 150ms expect editor_selected_vertices=0,1,2,3,4,5,6,7
+
+# Rotation and scale each apply once to the complete selected set.
+at 160ms editor_entity id=gizmo_box kind=furniture type="box primitive" \
+    min=0,0,0 max=2,2,2 dynamic=false
+at 161ms editor_select_element id=gizmo_box mode=object index=0
+at 162ms editor_rotate axis=0,1,0 radians=1.5707963267948966 pivot=1,1,1
+at 162ms expect editor_revision=10 \
+    editor_vertex=gizmo_box:0:0,0,2
+at 163ms editor_scale factors=2,0.5,1 pivot=1,1,1
+at 163ms expect editor_revision=11 \
+    editor_vertex=gizmo_box:0:-1,0.5,2
+
+# Additive selection crosses entity boundaries, and one transaction updates
+# every affected entity.
+at 164ms editor_select_element id=build_box mode=vertex index=0
+at 165ms editor_select_element id=gizmo_box mode=vertex index=0 additive=true
+at 165ms expect editor_selected_refs=build_box:0,gizmo_box:0
+at 166ms editor_transform delta=0,0.25,0
+at 166ms expect editor_revision=12 editor_action=transformed \
+    editor_vertex=gizmo_box:0:-1,0.75,2
+at 167ms editor_rotate axis=0,1,0 radians=1.5707963267948966 pivot=0,0,0
+at 167ms expect editor_revision=13 editor_action=rotated \
+    editor_vertex=gizmo_box:0:2,0.75,1
+at 168ms editor_scale factors=1,2,1 pivot=0,0,0
+at 168ms expect editor_revision=14 editor_action=scaled \
+    editor_vertex=gizmo_box:0:2,1.5,1
+
+# Selecting the same sole logical item twice clears the edit selection.
+at 170ms editor_select_element id=build_box mode=vertex index=2
+at 171ms editor_select_element id=build_box mode=vertex index=2
+at 171ms expect editor_selected_vertices=-
+
+# Snap stores the selected vertices, then translates all of them by target
+# minus source. Source and target are arbitrary editable vertices.
+at 180ms editor_select_element id=build_box mode=vertex index=0
+at 181ms editor_select_element id=build_box mode=vertex index=1 additive=true
+at 182ms editor_snap_store
+at 182ms expect editor_selected_vertices=0,1 editor_snap_stored=true
+at 183ms editor_snap from_id=build_box from_vertex=0 \
+    to_id=studio_zone to_vertex=0
+at 183ms expect editor_revision=15 editor_action=snapped \
+    editor_snap_stored=false editor_vertex=build_box:0:-1,0,-1
+
+# A locked stored selection may be inspected but never transformed by snap.
+at 190ms editor_select_element id=studio_zone mode=vertex index=0
+at 190ms editor_select_element id=locked_reference mode=object index=0 \
+    additive=true
+at 191ms editor_snap_store
+at 192ms editor_snap from_id=locked_reference from_vertex=0 \
+    to_id=studio_zone to_vertex=0 expect_rejected=true
+at 192ms expect editor_revision=15 editor_action=rejected \
+    editor_snap_stored=true
+
+# Cancelling the frozen snap set is editor state only. Locked transform
+# rejection is also atomic for rotation and scale.
+at 193ms editor_snap_cancel
+at 193ms expect editor_revision=15 editor_action=cancelled \
+    editor_snap_stored=false
+at 194ms editor_rotate axis=0,1,0 radians=0.5 pivot=0,0,0 \
+    expect_rejected=true
+at 194ms expect editor_revision=15 editor_action=rejected
+at 195ms editor_scale factors=2,1,1 pivot=0,0,0 \
+    expect_rejected=true
+at 195ms expect editor_revision=15 editor_action=rejected
+
+# Legacy entities without explicit topology use the same deterministic box
+# fallback for object, vertex, edge, face, transform, and snap operations.
+at 200ms editor_entity id=legacy_box kind=furniture type=legacy \
+    min=-6,0,-6 max=-5,1,-5 dynamic=false topology=false
+at 201ms editor_select_element id=legacy_box mode=object index=0
+at 201ms expect editor_selected_vertices=0,1,2,3,4,5,6,7 \
+    editor_revision=16
+at 202ms editor_transform delta=0.5,0,0
+at 202ms expect editor_revision=17 \
+    editor_vertex=legacy_box:0:-5.5,0,-6
+
+# Snap measures FROM and TO in displayed current space. The authored
+# closed-space delta is inverse-rotated so an opened door lands exactly on the
+# visible target vertex.
+at 210ms editor_entity id=opened_door kind=hinged_door type="hinged door" \
+    min=0,0,0 max=0.9,2.1,0.05 topology=false \
+    open_offset=1,0,0 open_rotation=0,90,0 parameter=1
+at 211ms editor_entity id=door_snap_target kind=furniture type=target \
+    min=4,0,0 max=5,1,1 dynamic=false
+at 212ms editor_select_element id=opened_door mode=vertex index=1
+at 213ms editor_snap_store
+at 214ms editor_snap from_id=opened_door from_vertex=1 \
+    to_id=door_snap_target to_vertex=0
+at 214ms expect editor_revision=20 editor_action=snapped \
+    editor_vertex=opened_door:1:0,0,3

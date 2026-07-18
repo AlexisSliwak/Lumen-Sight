@@ -317,6 +317,67 @@ void testEditorAndDoor() {
     editor.handleKey("Ctrl+Z");
     require(store.snapshot().world->entities.at("door").parameter == 0.0,
             "door update should be undoable");
+    editor.selectEntityElement(
+        "door", lumen::EditorSelectionMode::Object, 0, false);
+    require(editor.status().selectedVertices.size() == 8,
+            "legacy entities without control topology should expose box vertices");
+    const std::uint64_t beforeLegacyTransformRevision =
+        store.snapshot().revision;
+    editor.transformSelectedVertices({0.1, 0.0, 0.0});
+    require(store.snapshot().revision == beforeLegacyTransformRevision + 1
+                && store.snapshot().world->entities.at("door")
+                    .controlVertices.size() == 8,
+            "editing a legacy entity should transactionally materialize its box mesh");
+    editor.handleKey("Ctrl+Z");
+    require(store.snapshot().world->entities.at("door")
+                .controlVertices.empty()
+                && editor.status().selectedVertexRefs.size() == 8,
+            "undo should reconcile selection against the restored fallback mesh");
+
+    lumen::SpatialEntity snapTarget;
+    snapTarget.id = "snap-target";
+    snapTarget.kind = lumen::EntityKind::Furniture;
+    snapTarget.closedBounds = {{4.0, 0.0, 0.0}, {5.0, 1.0, 1.0}};
+    const lumen::EditorMesh snapTargetMesh =
+        lumen::boxMesh(snapTarget.closedBounds);
+    snapTarget.controlVertices = snapTargetMesh.vertices;
+    snapTarget.controlEdges = snapTargetMesh.edges;
+    snapTarget.controlFaces = snapTargetMesh.faces;
+    editor.placeComponent(snapTarget);
+    editor.setComponentParameter("door", 1.0);
+    editor.selectEntityElement(
+        "door", lumen::EditorSelectionMode::Vertex, 1, false);
+    editor.storeSnapSelection();
+    editor.snapStoredSelection("door", 1, "snap-target", 0);
+    const lumen::Vec3 snappedDoorClosed =
+        store.snapshot().world->entities.at("door").controlVertices[1];
+    const lumen::Vec3 snappedDoorCurrent{
+        snappedDoorClosed.z + 1.0,
+        snappedDoorClosed.y,
+        -snappedDoorClosed.x,
+    };
+    require(lumen::length(
+                snappedDoorCurrent - lumen::Vec3{4.0, 0.0, 0.0}) < 1e-9,
+            "snap should align visible current-space vertices on an opened door");
+    editor.selectEntityElement(
+        "door", lumen::EditorSelectionMode::Vertex, 1, false);
+    editor.transformSelectedVertices({0.0, 0.0, -1.0});
+    const lumen::SpatialEntity& translatedOpenDoor =
+        store.snapshot().world->entities.at("door");
+    const lumen::Vec3 translatedClosedVertex =
+        translatedOpenDoor.controlVertices[1];
+    const lumen::Vec3 translatedPivot =
+        translatedOpenDoor.closedBounds.min;
+    const lumen::Vec3 translatedCurrentVertex{
+        translatedClosedVertex.z - translatedPivot.z
+            + translatedPivot.x + 1.0,
+        translatedClosedVertex.y,
+        -(translatedClosedVertex.x - translatedPivot.x)
+            + translatedPivot.z,
+    };
+    require(lumen::length(
+                translatedCurrentVertex - lumen::Vec3{4.0, 0.0, -1.0}) < 1e-8,
+            "gizmo translation should commit in displayed space for opened entities");
 
     lumen::SpatialEntity zone;
     zone.id = "zone";
@@ -342,6 +403,255 @@ void testEditorAndDoor() {
             "face extrusion should add editable zone vertices");
     require(store.snapshot().world->entities.at("zone").controlFaces.size() == 10,
             "face extrusion should add side faces");
+
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Vertex, 0, false);
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Vertex, 7, true);
+    require(editor.status().selectedVertices
+                == std::vector<std::uint16_t>({0, 7}),
+            "Ctrl-style vertex selection should add in stable index order");
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Vertex, 7, true);
+    require(editor.status().selectedVertices
+                == std::vector<std::uint16_t>({0}),
+            "Ctrl-style selection should toggle an already selected vertex");
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Vertex, 7, true);
+    const auto verticesBeforeTranslation =
+        store.snapshot().world->entities.at("zone").controlVertices;
+    const std::uint64_t beforeTranslationRevision = store.snapshot().revision;
+    const lumen::Vec3 selectionTranslation{0.25, 0.5, -0.25};
+    editor.transformSelectedVertices(selectionTranslation);
+    const auto& verticesAfterTranslation =
+        store.snapshot().world->entities.at("zone").controlVertices;
+    require(store.snapshot().revision == beforeTranslationRevision + 1,
+            "a multi-vertex translation should be one transaction");
+    require(lumen::length(
+                verticesAfterTranslation[0]
+                - verticesBeforeTranslation[0]
+                - selectionTranslation) < 1e-9
+                && lumen::length(
+                    verticesAfterTranslation[7]
+                    - verticesBeforeTranslation[7]
+                    - selectionTranslation) < 1e-9,
+            "translation should move every selected vertex by the same delta");
+    require(lumen::length(
+                verticesAfterTranslation[1]
+                - verticesBeforeTranslation[1]) < 1e-9,
+            "translation should leave unselected vertices unchanged");
+
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Vertex, 2, false);
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Vertex, 2, false);
+    require(editor.status().selectedVertices.empty(),
+            "selecting the same sole element twice should clear it");
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Edge, 0, false);
+    require(editor.status().selectedVertices
+                == std::vector<std::uint16_t>({0, 1}),
+            "an edge selection should imply both endpoint vertices");
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Face, 0, false);
+    require(editor.status().selectedVertices
+                == std::vector<std::uint16_t>({0, 2, 4, 6}),
+            "a face selection should imply every face vertex");
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Object, 0, false);
+    require(editor.status().selectedVertices.size() == 12,
+            "object selection should imply every editable object vertex");
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Object, 0, false);
+    require(!editor.status().selection
+                && editor.status().selectedVertexRefs.empty(),
+            "selecting the same object twice should fully deselect it");
+
+    lumen::SpatialEntity transformEntity;
+    transformEntity.id = "transform-box";
+    transformEntity.kind = lumen::EntityKind::Furniture;
+    transformEntity.closedBounds = {{0.0, 0.0, 0.0}, {2.0, 2.0, 2.0}};
+    const lumen::EditorMesh transformMesh =
+        lumen::boxMesh(transformEntity.closedBounds);
+    transformEntity.controlVertices = transformMesh.vertices;
+    transformEntity.controlEdges = transformMesh.edges;
+    transformEntity.controlFaces = transformMesh.faces;
+    editor.placeComponent(transformEntity);
+    editor.selectEntityElement(
+        "transform-box", lumen::EditorSelectionMode::Object, 0, false);
+    const std::uint64_t beforeRotationRevision = store.snapshot().revision;
+    constexpr double halfTurnQuarter = 1.57079632679489661923;
+    editor.rotateSelectedVertices(
+        {0.0, 1.0, 0.0}, halfTurnQuarter, {1.0, 1.0, 1.0});
+    require(store.snapshot().revision == beforeRotationRevision + 1,
+            "multi-vertex rotation should commit atomically");
+    require(lumen::length(
+                store.snapshot().world->entities.at("transform-box")
+                    .controlVertices[0]
+                - lumen::Vec3{0.0, 0.0, 2.0}) < 1e-9,
+            "rotation should apply around the supplied pivot and axis");
+    const std::uint64_t beforeScaleRevision = store.snapshot().revision;
+    editor.scaleSelectedVertices({2.0, 0.5, 1.0}, {1.0, 1.0, 1.0});
+    require(store.snapshot().revision == beforeScaleRevision + 1,
+            "multi-vertex scale should commit atomically");
+    require(lumen::length(
+                store.snapshot().world->entities.at("transform-box")
+                    .controlVertices[0]
+                - lumen::Vec3{-1.0, 0.5, 2.0}) < 1e-9,
+            "scale should apply each positive factor around the pivot");
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Vertex, 3, false);
+    editor.selectEntityElement(
+        "transform-box", lumen::EditorSelectionMode::Vertex, 0, true);
+    require(editor.status().selectedVertexRefs.size() == 2,
+            "Ctrl-style selection should retain vertices across entities");
+    const lumen::Vec3 zoneThreeBefore =
+        store.snapshot().world->entities.at("zone").controlVertices[3];
+    const lumen::Vec3 transformZeroBefore =
+        store.snapshot().world->entities.at("transform-box").controlVertices[0];
+    const std::uint64_t beforeCrossEntityRevision =
+        store.snapshot().revision;
+    editor.transformSelectedVertices({0.0, 0.25, 0.0});
+    require(store.snapshot().revision == beforeCrossEntityRevision + 1,
+            "cross-entity transform should use one world transaction");
+    require(lumen::length(
+                store.snapshot().world->entities.at("zone")
+                    .controlVertices[3]
+                - zoneThreeBefore - lumen::Vec3{0.0, 0.25, 0.0}) < 1e-9
+                && lumen::length(
+                    store.snapshot().world->entities.at("transform-box")
+                        .controlVertices[0]
+                    - transformZeroBefore
+                    - lumen::Vec3{0.0, 0.25, 0.0}) < 1e-9,
+            "one transform should move selected vertices on every entity");
+    const lumen::Vec3 zoneBeforeCrossRotation =
+        store.snapshot().world->entities.at("zone").controlVertices[3];
+    const lumen::Vec3 transformBeforeCrossRotation =
+        store.snapshot().world->entities.at("transform-box").controlVertices[0];
+    const std::uint64_t beforeCrossRotationRevision =
+        store.snapshot().revision;
+    editor.rotateSelectedVertices(
+        {0.0, 1.0, 0.0}, halfTurnQuarter, {});
+    const auto quarterTurnAroundY = [](const lumen::Vec3& point) {
+        return lumen::Vec3{point.z, point.y, -point.x};
+    };
+    require(store.snapshot().revision == beforeCrossRotationRevision + 1
+                && lumen::length(
+                    store.snapshot().world->entities.at("zone")
+                        .controlVertices[3]
+                    - quarterTurnAroundY(zoneBeforeCrossRotation)) < 1e-9
+                && lumen::length(
+                    store.snapshot().world->entities.at("transform-box")
+                        .controlVertices[0]
+                    - quarterTurnAroundY(transformBeforeCrossRotation)) < 1e-9,
+            "one rotation should update every selected entity atomically");
+    const lumen::Vec3 zoneBeforeCrossScale =
+        store.snapshot().world->entities.at("zone").controlVertices[3];
+    const lumen::Vec3 transformBeforeCrossScale =
+        store.snapshot().world->entities.at("transform-box").controlVertices[0];
+    const std::uint64_t beforeCrossScaleRevision =
+        store.snapshot().revision;
+    editor.scaleSelectedVertices({1.0, 2.0, 1.0}, {});
+    require(store.snapshot().revision == beforeCrossScaleRevision + 1
+                && lumen::length(
+                    store.snapshot().world->entities.at("zone")
+                        .controlVertices[3]
+                    - lumen::Vec3{
+                        zoneBeforeCrossScale.x,
+                        zoneBeforeCrossScale.y * 2.0,
+                        zoneBeforeCrossScale.z}) < 1e-9
+                && lumen::length(
+                    store.snapshot().world->entities.at("transform-box")
+                        .controlVertices[0]
+                    - lumen::Vec3{
+                        transformBeforeCrossScale.x,
+                        transformBeforeCrossScale.y * 2.0,
+                        transformBeforeCrossScale.z}) < 1e-9,
+            "one scale should update every selected entity atomically");
+    const std::uint64_t beforeInvalidTransformRevision =
+        store.snapshot().revision;
+    bool rejectedDegenerateScale = false;
+    try {
+        editor.scaleSelectedVertices({1.0, 0.0, 1.0}, {});
+    } catch (const std::invalid_argument&) {
+        rejectedDegenerateScale = true;
+    }
+    require(rejectedDegenerateScale
+                && store.snapshot().revision
+                    == beforeInvalidTransformRevision,
+            "degenerate scale must be rejected before a transaction");
+    bool rejectedZeroAxis = false;
+    try {
+        editor.rotateSelectedVertices({}, 1.0, {});
+    } catch (const std::invalid_argument&) {
+        rejectedZeroAxis = true;
+    }
+    require(rejectedZeroAxis
+                && store.snapshot().revision
+                    == beforeInvalidTransformRevision,
+            "a zero rotation axis must be rejected before a transaction");
+
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Vertex, 0, false);
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Vertex, 1, true);
+    editor.storeSnapSelection();
+    require(editor.status().snapSelectionStored,
+            "snap workflow should retain the selected vertex set");
+    const auto verticesBeforeSnap =
+        store.snapshot().world->entities.at("zone").controlVertices;
+    const lumen::Vec3 snapTranslation =
+        verticesBeforeSnap[2] - verticesBeforeSnap[0];
+    const std::uint64_t beforeSnapRevision = store.snapshot().revision;
+    editor.snapStoredSelection("zone", 0, "zone", 2);
+    const auto& verticesAfterSnap =
+        store.snapshot().world->entities.at("zone").controlVertices;
+    require(store.snapshot().revision == beforeSnapRevision + 1
+                && !editor.status().snapSelectionStored,
+            "snap should consume its stored selection in one transaction");
+    require(lumen::length(
+                verticesAfterSnap[0] - verticesBeforeSnap[2]) < 1e-9
+                && lumen::length(
+                    verticesAfterSnap[1]
+                    - verticesBeforeSnap[1]
+                    - snapTranslation) < 1e-9,
+            "snap should move the complete stored set by target minus source");
+    editor.storeSnapSelection();
+    const std::uint64_t beforeSnapCancelRevision = store.snapshot().revision;
+    const auto geometryBeforeSnapCancel =
+        store.snapshot().world->entities.at("zone").controlVertices;
+    editor.cancelStoredSnapSelection();
+    const auto& geometryAfterSnapCancel =
+        store.snapshot().world->entities.at("zone").controlVertices;
+    const bool snapCancelGeometryUnchanged =
+        geometryAfterSnapCancel.size() == geometryBeforeSnapCancel.size()
+        && std::equal(
+            geometryAfterSnapCancel.begin(),
+            geometryAfterSnapCancel.end(),
+            geometryBeforeSnapCancel.begin(),
+            [](const lumen::Vec3& left, const lumen::Vec3& right) {
+                return lumen::length(left - right) < 1e-12;
+            });
+    require(!editor.status().snapSelectionStored
+                && store.snapshot().revision == beforeSnapCancelRevision
+                && snapCancelGeometryUnchanged,
+            "cancelling snap should clear only frozen editor state");
+    editor.selectEntityElement(
+        "snap-target", lumen::EditorSelectionMode::Vertex, 0, false);
+    editor.storeSnapSelection();
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Vertex, 0, false);
+    require(editor.status().snapSelectionStored,
+            "changing the active pick should not drift the frozen snap set");
+    editor.setSelection("snap-target");
+    editor.deleteSelection();
+    require(!editor.status().snapSelectionStored,
+            "deleting a referenced entity should invalidate stored snap state");
+    editor.handleKey("Ctrl+Z");
+    require(!editor.status().snapSelectionStored
+                && store.snapshot().world->entities.contains("snap-target"),
+            "undo should restore geometry without resurrecting stale snap state");
+
     editor.setPrimitive(lumen::EditorPrimitive::Wall);
     editor.setComponentPreset(lumen::ComponentPreset::Mirror);
     require(editor.status().primitive == lumen::EditorPrimitive::Wall,
@@ -405,6 +715,57 @@ void testEditorAndDoor() {
     }
     require(rejectedLockedMesh,
             "locked components should reject topology changes");
+    editor.selectEntityElement(
+        "zone", lumen::EditorSelectionMode::Vertex, 0, false);
+    editor.selectEntityElement(
+        "locked-reference", lumen::EditorSelectionMode::Object, 0, true);
+    const lumen::Vec3 unlockedBeforeRejectedTransform =
+        store.snapshot().world->entities.at("zone").controlVertices[0];
+    const std::uint64_t beforeLockedTransformRevision =
+        store.snapshot().revision;
+    bool rejectedLockedTransform = false;
+    try {
+        editor.transformSelectedVertices({1.0, 0.0, 0.0});
+    } catch (const std::invalid_argument&) {
+        rejectedLockedTransform = true;
+    }
+    require(rejectedLockedTransform
+                && store.snapshot().revision
+                    == beforeLockedTransformRevision
+                && lumen::length(
+                    store.snapshot().world->entities.at("zone")
+                        .controlVertices[0]
+                    - unlockedBeforeRejectedTransform) < 1e-12,
+            "one locked entity must reject a mixed transform atomically");
+    bool rejectedLockedRotation = false;
+    try {
+        editor.rotateSelectedVertices(
+            {0.0, 1.0, 0.0}, 0.5, {});
+    } catch (const std::invalid_argument&) {
+        rejectedLockedRotation = true;
+    }
+    bool rejectedLockedScale = false;
+    try {
+        editor.scaleSelectedVertices({2.0, 1.0, 1.0}, {});
+    } catch (const std::invalid_argument&) {
+        rejectedLockedScale = true;
+    }
+    require(rejectedLockedRotation && rejectedLockedScale
+                && store.snapshot().revision
+                    == beforeLockedTransformRevision,
+            "locked selections must reject rotation and scale atomically");
+    editor.storeSnapSelection();
+    bool rejectedLockedSnap = false;
+    try {
+        editor.snapStoredSelection(
+            "locked-reference", 0, "zone", 2);
+    } catch (const std::invalid_argument&) {
+        rejectedLockedSnap = true;
+    }
+    require(rejectedLockedSnap
+                && store.snapshot().revision
+                    == beforeLockedTransformRevision,
+            "locked stored selections must reject snap without mutation");
 
     editor.setSelection("door");
     editor.deleteSelection();

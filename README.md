@@ -52,9 +52,22 @@ drag direction. The camera-relative input loop uses fixed 1/120-second steps,
 normalizes combined directions, and presents through the Windows compositor.
 Choose tools with `1`–`6`. Add, Component, and Zone use drag-sized previews;
 Erase removes exact ray-hit voxels; Select exposes object, vertex, edge, and
-face handles. Use Select plus `Delete` for whole objects, and double-click a
-hinged or sliding door to toggle it open or closed. Locked sheets are selected
-normally, while `Alt+click` cycles to geometry behind them.
+face modes. In Select, LMB toggles the element in the current mode. `Ctrl+LMB`
+adds or removes its implied vertices from the selection: one vertex, both edge
+ends, every face corner, or every object vertex. Locked sheets are selected
+normally, while `Alt+LMB` cycles to geometry behind them.
+
+The Select sidebar offers color- and label-coded X/Y/Z gizmos in MOVE, ROTATE,
+and SCALE modes. Drag an axis to preview the transform; hold `Shift` during that
+drag for fine control at 0.1 sensitivity. `SNAP` freezes the selected
+vertices, then asks for arbitrary FROM and TO vertices and translates the frozen
+set by `TO - FROM`. RMB cancels an active transform or snap before opening the
+context menu; `Shift+F10` provides the same action from the keyboard.
+
+The inspector and key legend stay contextual. `Delete` is offered only in
+Object mode with an unlocked deletable selection, while Extrude appears only
+for a selected Face. A committed transform or snap is one undoable transaction.
+Double-click a hinged or sliding door to toggle it open or closed.
 Camera-following XY, XZ, and YZ grids keep all three world axes readable.
 Surfaces intersecting the camera are near-plane clipped and fade to a
 low-opacity contact overlay instead of abruptly disappearing.

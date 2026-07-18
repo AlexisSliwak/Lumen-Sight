@@ -5,13 +5,19 @@ import test from "node:test";
 const root = new URL("../", import.meta.url);
 
 test("builds a complete static Light Engine walkthrough", async () => {
-  const [html, css, script] = await Promise.all([
+  const [html, css, script, packageText] = await Promise.all([
     readFile(new URL("dist/index.html", root), "utf8"),
     readFile(new URL("dist/styles.css", root), "utf8"),
     readFile(new URL("dist/app.js", root), "utf8"),
+    readFile(new URL("package.json", root), "utf8"),
   ]);
+  const packageVersion = JSON.parse(packageText).version;
 
   assert.match(html, /<title>Light Engine — Spatial Twin Guide<\/title>/);
+  assert.match(
+    html,
+    new RegExp(`SPATIAL TWIN / v${packageVersion.replaceAll(".", "\\.")}`),
+  );
   assert.match(html, /A world without floors/);
   assert.match(html, /Build it\. Scan it\.<br><em>Simulate everything\.<\/em>/);
   assert.match(html, /id="quickstart"/);
@@ -34,14 +40,35 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /WINDOW/);
   assert.match(html, /MIRROR/);
   assert.match(html, /6 ZONE/);
-  assert.match(html, /Alt\+click/);
+  assert.match(html, /Alt\+LMB/);
   assert.match(html, /EDIT SELECTED/);
   assert.match(html, /never deletes a whole component or surface/);
   assert.match(html, /typed, editable spatial meshes/);
   assert.match(html, /Double LMB/);
-  assert.match(html, /Cancel drag \+ undo/);
+  assert.match(html, /Cancel operation \+ undo/);
   assert.match(html, /scenario-editor/);
-  assert.doesNotMatch(html, /<kbd>G<\/kbd><span>Translate/);
+  assert.match(html, /Toggle current element/);
+  assert.match(html, /Ctrl LMB/);
+  assert.match(html, /Add \/ remove implied vertices/);
+  assert.match(html, /one for a vertex, two for an edge, every corner of a face, or the whole object/);
+  assert.match(html, /<b>MOVE<\/b>.*<b>ROTATE<\/b>.*<b>SCALE<\/b>/s);
+  assert.match(html, /color- and label-coded X\/Y\/Z gizmo/);
+  assert.match(html, /Shift drag<\/kbd><span>0\.1 precision/);
+  assert.match(html, /fine control at 0\.1 sensitivity/);
+  assert.doesNotMatch(html, /quantiz(?:e|ed|ation)|0\.1 increments/i);
+  assert.match(html, /freezes the selected vertices/);
+  assert.match(html, /FROM → TO/);
+  assert.match(html, /<code>TO − FROM<\/code>/);
+  assert.match(html, /<kbd>RMB<\/kbd><span>Cancel active operation/);
+  assert.match(html, /<kbd>Shift F10<\/kbd><span>RMB keyboard equivalent/);
+  assert.match(html, /Object mode \+ deletable selection/);
+  assert.match(html, /Extrude one selected face/);
+  assert.match(html, /editor legend is contextual/i);
+  assert.match(html, /data-axis="X"/);
+  assert.match(html, /data-axis="Y"/);
+  assert.match(html, /data-axis="Z"/);
+  assert.match(html, /four implied vertices selected/);
+  assert.doesNotMatch(html, /Shift<\/kbd> while dragging to move it vertically/);
   assert.doesNotMatch(html, /Door open 64%|CALIBRATION|fake-slider/);
   assert.doesNotMatch(html, /camera edit, and ML patch is a\s+transaction/);
   assert.match(html, /XY, XZ, and YZ grids/);
@@ -56,6 +83,9 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(css, /@media \(max-width: 760px\)/);
   assert.match(css, /prefers-reduced-motion:\s*reduce/);
   assert.match(css, /@media print/);
+  assert.match(css, /\.transform-gizmo/);
+  assert.match(css, /\.selection-vertex/);
+  assert.match(css, /\.snap-readout/);
   assert.match(script, /navigator\.clipboard/);
   assert.match(script, /aria-live/);
   assert.match(script, /ArrowRight/);
