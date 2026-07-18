@@ -21,6 +21,28 @@
   card, persistent non-color focus marker, visible shortcuts, contextual
   explanations, and consistent controls. Added monochrome and line-oriented
   accessibility modes through standard environment settings.
+- Improved dependency installs with conditional Windows UAC elevation, visible
+  download progress, truthful elevated-process cancellation, accepted reboot
+  success codes, and immediate failure explanations sourced from the current
+  installer attempt and Chocolatey log. Elevated execution accepts only a
+  protected machine-scoped Chocolatey executable; WinGet owns its installer
+  UAC instead of being pre-elevated from `PATH`.
+- Added same-process environment refresh after dependency and package-manager
+  installs. The console reloads Windows machine and user `PATH` values while
+  preserving paths inherited by the current process, rescans known manager
+  locations, and continues the pending check without restarting the console.
+- Reworked the interactive console around explicit `RUNNING`,
+  `WAITING FOR YOU`, `DONE`, `NEEDS ATTENTION`, and `CANCELLED` states. Every
+  captured check now shows an animated heartbeat, elapsed time, overall step,
+  latest safe output line, and cancellation guidance. Mobile package
+  preparation, guide tests, Flutter tests, installers, browser handoffs,
+  editor sessions, invalid selections, reports, and error paths all use the
+  same persistent state vocabulary and clear next actions.
+- Added **Open Guide** to the no-argument dashboard. It prepares the latest
+  static walkthrough, starts a loopback-only managed preview, opens the default
+  browser, keeps a copyable address and simple reopen/close controls visible,
+  automatically avoids occupied ports, and leaves no server running after the
+  operator returns.
 - Added programmable, entity-owned paths for detected people. Timed waypoints
   interpolate both world position and normalized gaze while keeping authored
   routes relative to each person's base anchor.

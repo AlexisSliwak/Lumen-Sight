@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,6 +24,26 @@ enum class HostPlatform {
 enum class DependencyId {
     NodeJs,
     Flutter,
+};
+
+enum class ActivityState {
+    Running,
+    Waiting,
+    Done,
+    NeedsAttention,
+    Cancelled,
+};
+
+struct ActivityView {
+    ActivityState state{ActivityState::Running};
+    std::string title;
+    std::string command;
+    std::string detail;
+    std::string latestOutput;
+    long long elapsedMs{};
+    std::size_t completedSteps{};
+    std::size_t totalSteps{};
+    bool cancellable{true};
 };
 
 struct PackageManagerInfo {
@@ -77,6 +99,32 @@ struct CheckResult {
     bool useAnsi,
     const std::string& controls =
         "Up/Down navigate   Enter select   Esc back");
+
+[[nodiscard]] std::string renderActivityView(
+    const ActivityView& activity,
+    std::size_t animationFrame,
+    bool useAnsi);
+
+[[nodiscard]] std::string latestActivityLine(
+    const std::string& processOutput,
+    std::size_t maximumLength = 100);
+
+[[nodiscard]] std::optional<std::string> guideSiteUrlFromOutput(
+    const std::string& processOutput);
+
+[[nodiscard]] std::string summarizeInstallFailure(
+    const std::string& installerOutput,
+    const std::string& launchError,
+    int exitCode);
+
+[[nodiscard]] bool shouldRequestAdministrator(
+    bool needsAdministrator,
+    bool alreadyElevated);
+
+[[nodiscard]] std::string mergeSearchPathValues(
+    const std::vector<std::string>& values,
+    char separator,
+    bool caseInsensitive);
 
 int runInteractiveConsole();
 

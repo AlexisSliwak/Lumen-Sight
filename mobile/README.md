@@ -32,6 +32,29 @@ exact fixed command and source are shown before either action. The dashboard
 also asks before running `flutter pub get`, which may access the network and
 create generated package state.
 
+On Windows, Chocolatey runs through the standard administrator-permission
+prompt when the current console is not elevated, and its download progress is
+left visible. Lumen accepts only a protected, machine-scoped Chocolatey
+executable for elevation rather than trusting the first same-named program on
+`PATH`. A failure returns to the dashboard with the access, lock, package, or
+network reason, exit code, and Chocolatey log location rather than only a
+generic failed status.
+
+After installing Flutter or its package manager on Windows, Lumen reloads the
+machine and user `PATH`, preserves the paths already available to its process,
+and rescans known manager locations. It then continues the pending mobile check
+in the same console session. An external parent terminal keeps its old process
+environment until that shell refreshes it, but there is no need to restart
+Codex.
+
+After confirming **Prepare mobile packages**, the dashboard immediately
+switches to a live `flutter pub get` activity card. It shows an animated
+heartbeat, elapsed time, overall check position, the latest useful Flutter
+output, and `Ctrl+C` cancellation guidance. A successful preparation flows
+directly into a separately labeled Flutter test state. Launch failures,
+nonzero exits, cancellations, and missing output each produce a distinct
+plain-language result with a suggested next action.
+
 Full-quality frames remain in the on-device spool until acknowledged. Preview
 loss never stops capture, and a newer world revision replaces stale preview
 chunks atomically.

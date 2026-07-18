@@ -284,8 +284,38 @@ installation are separate, explicit decisions with fixed argument vectors;
 user input never becomes shell text. Install processes temporarily leave the
 alternate screen and inherit the real terminal so UAC, password, license, and
 progress prompts remain visible. The console rescans both `PATH` and known
-manager shim locations afterward, and reports that a restart is required when
-the new executable is not yet visible.
+manager shim locations afterward. On Windows it rebuilds the effective search
+path from the latest machine and user environment values plus paths inherited
+by the current process. This lets the same console locate the new executable
+and continue the pending check. An external parent terminal needs its own
+environment refresh because a child cannot rewrite its parent's process
+environment, but the Codex process does not need to restart.
+
+On Windows, manager descriptors that require elevation are gated by
+`TokenElevation`. A non-elevated console launches only the fixed, selected
+installer command through `ShellExecuteExW` with the `runas` verb and waits on
+the returned process handle; Windows owns the UAC consent dialog. Installer
+resolution is not delegated to inherited `PATH`: Chocolatey must resolve from
+its machine-scoped registry installation and its executable must be
+non-writable to the current standard-integrity token. WinGet runs without
+pre-elevation and lets its selected package installer own any UAC request.
+Elevated batch execution, if introduced, is restricted to the system
+`cmd.exe`. Output and download progress stay visible in the elevated window. For
+Chocolatey, the console checkpoints the package-manager log before launch and
+reads only the newly appended section after a non-success exit. A pure
+summarizer prioritizes permission/access errors, then lock contention,
+package-source errors, and network failures, while preserving the exit code and
+full log path. It never removes a package lock automatically.
+
+Captured child processes publish progress from the platform wait loop at a
+bounded cadence. The adapter reads only a small tail of the active output file,
+removes terminal control sequences, and renders the latest useful line together
+with monotonic elapsed time. `ActivityView` is the pure presentation contract
+for `RUNNING`, `WAITING FOR YOU`, `DONE`, `NEEDS ATTENTION`, and `CANCELLED`
+states; rich terminals redraw an animated card, while line-oriented terminals
+emit a start line, five-second heartbeats, and one terminal status. Process
+launch failures map to incomplete setup, cancellations remain distinct, and a
+launched nonzero process maps to failure with its exit code and a next action.
 
 Menu rendering is a pure console-support operation shared by the dashboard,
 confirmation prompts, result actions, package-manager choices, and the
@@ -297,5 +327,17 @@ numbered line interface. Selection state remains readable without ANSI or
 color.
 
 The console prefers the native Windows editor and otherwise starts the portable
-editor. It restores the terminal before handing control to an editor and
-re-enters the dashboard only after that process closes.
+editor. It restores the terminal before handing control to an editor, labels
+the handoff as waiting for the operator, reports periodic open-state
+heartbeats, checks the editor exit code, and offers or reports the portable
+fallback explicitly before returning to the dashboard.
+
+The guide launcher is another console adapter. It verifies or offers guided
+setup for Node.js/npm, rebuilds the reviewed static sources, then starts the
+server directly with Node so package-manager script wrappers are not kept
+alive. The server binds only to `127.0.0.1` and publishes a machine-readable
+`LUMEN_GUIDE_READY` address. If the preferred port is occupied it retries once
+with an operating-system-selected port. The console opens that exact address,
+keeps it visible if browser launch fails, supports `O` to reopen and `Q` or
+`Esc` to stop, and owns the child process until it exits. Returning to the
+dashboard therefore cannot orphan a guide server.

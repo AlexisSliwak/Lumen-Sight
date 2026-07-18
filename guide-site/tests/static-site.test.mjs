@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { access, readFile, stat } from "node:fs/promises";
+import { createServer } from "node:net";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 const root = new URL("../", import.meta.url);
 
@@ -32,12 +35,39 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /high-contrast selection card/);
   assert.match(html, /focus marker/);
   assert.match(html, /Run Everything/);
+  assert.match(html, /Choose Open Guide/);
+  assert.match(html, /press <code>O<\/code> to reopen it/);
+  assert.match(html, /nothing is left running afterward/);
   assert.match(html, /Open Editor/);
   assert.match(html, /Everything looks good/);
   assert.match(html, /Node\.js\/npm or Flutter/);
   assert.match(html, /package managers/);
   assert.match(html, /installed or not installed/);
   assert.match(html, /exact command and source/);
+  assert.match(html, /administrator permission/);
+  assert.match(html, /protected machine-scoped Chocolatey/);
+  assert.match(html, /WinGet lets its package installer own any UAC prompt/);
+  assert.match(html, /download progress stays visible/i);
+  assert.match(html, /failed installs show their reason/);
+  assert.match(html, /reloads the machine and user PATH/);
+  assert.match(html, /preserves the current process paths/);
+  assert.match(html, /rescans known manager locations/);
+  assert.match(html, /continues the pending check in the same console/);
+  assert.match(
+    html,
+    /external parent terminal keeps its own environment until that shell refreshes it/i,
+  );
+  assert.match(html, /Codex never needs a full restart/);
+  assert.match(html, /RUNNING, WAITING FOR YOU, DONE, NEEDS ATTENTION, or CANCELLED/);
+  assert.match(html, /live heartbeat/);
+  assert.match(html, /elapsed time/);
+  assert.match(html, /overall step/);
+  assert.match(html, /latest useful output/);
+  assert.match(html, /cancellation guidance/);
+  assert.match(html, /mobile package preparation/);
+  assert.match(html, /Browser, installer, and editor handoffs/);
+  assert.match(html, /next action/);
+  assert.doesNotMatch(html, /restart (?:Codex|the console)/i);
   assert.match(html, /lumen_editor_native/);
   assert.match(html, /MMB drag/);
   assert.match(html, /Select and reshape/);
@@ -167,4 +197,89 @@ test("contains only local static assets and no server runtime", async () => {
   await assert.rejects(access(new URL("app/chatgpt-auth.ts", root)));
   await assert.rejects(access(new URL("db/schema.ts", root)));
   await assert.rejects(access(new URL("worker/index.ts", root)));
+});
+
+test("serves the guide privately and reports its actual address", async () => {
+  const occupied = createServer();
+  await new Promise((resolve, reject) => {
+    occupied.once("error", reject);
+    occupied.listen(0, "127.0.0.1", resolve);
+  });
+  const occupiedAddress = occupied.address();
+  assert.equal(typeof occupiedAddress, "object");
+
+  const child = spawn(
+    process.execPath,
+    [fileURLToPath(new URL("scripts/serve.mjs", root)), "dist"],
+    {
+      cwd: fileURLToPath(root),
+      env: {...process.env, PORT: String(occupiedAddress.port)},
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  let output = "";
+  let errors = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    output += chunk;
+  });
+  child.stderr.on("data", (chunk) => {
+    errors += chunk;
+  });
+
+  try {
+    const url = await new Promise((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error(`guide server did not become ready: ${output}${errors}`)),
+        5_000,
+      );
+      const inspect = () => {
+        const match = output.match(
+          /LUMEN_GUIDE_READY (http:\/\/127\.0\.0\.1:\d+)/,
+        );
+        if (!match) return;
+        clearTimeout(timeout);
+        resolve(match[1]);
+      };
+      child.stdout.on("data", inspect);
+      child.once("error", (error) => {
+        clearTimeout(timeout);
+        reject(error);
+      });
+      child.once("exit", (code) => {
+        if (output.includes("LUMEN_GUIDE_READY ")) return;
+        clearTimeout(timeout);
+        reject(new Error(`guide server exited early (${code}): ${output}${errors}`));
+      });
+      inspect();
+    });
+
+    assert.match(
+      output,
+      new RegExp(`LUMEN_GUIDE_PORT_BUSY ${occupiedAddress.port}`),
+    );
+    assert.notEqual(
+      new URL(url).port,
+      String(occupiedAddress.port),
+      "an occupied preferred port should fall back automatically",
+    );
+    const response = await fetch(url);
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /Light Engine/);
+  } finally {
+    await new Promise((resolve) => occupied.close(resolve));
+    if (child.exitCode === null) child.kill("SIGTERM");
+    await new Promise((resolve) => {
+      if (child.exitCode !== null) {
+        resolve();
+        return;
+      }
+      const timeout = setTimeout(resolve, 2_000);
+      child.once("exit", () => {
+        clearTimeout(timeout);
+        resolve();
+      });
+    });
+  }
 });

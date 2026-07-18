@@ -94,13 +94,13 @@
           </article>
           <article class="step-card cyan-card">
             <span class="step-index">02</span>
-            <p class="card-label">OPEN CREATIVE MODE</p>
-            <h3>Choose Open Editor.</h3>
+            <p class="card-label">VIEW THE WALKTHROUGH</p>
+            <h3>Choose Open Guide.</h3>
             <div class="code-block pale">
-              <button class="copy" data-copy="./build/lumen.exe" aria-label="Copy dashboard command for opening the editor">COPY</button>
-              <code>Open Editor</code>
+              <button class="copy" data-copy="./build/lumen.exe" aria-label="Copy dashboard command for opening the guide">COPY</button>
+              <code>Open Guide</code>
             </div>
-            <p>The dashboard launches <code>lumen_editor_native</code> on Windows and offers the portable editor if it is unavailable. It safely restores the dashboard when the editor closes.</p>
+            <p>The dashboard prepares this illustrated guide and opens it privately in your browser. Its address and simple controls stay visible: press <code>O</code> to reopen it, or <code>Q</code> / <code>Esc</code> to close the preview and return. If the usual port is busy, Lumen quietly selects another one, and nothing is left running afterward. Choose <code>Open Editor</code> anytime you are ready to work in <code>lumen_editor_native</code> or its portable fallback.</p>
           </article>
           <article class="step-card paper-card">
             <span class="step-index">03</span>
@@ -115,7 +115,7 @@
         </div>
         <div class="success-strip">
           <span class="pulse"></span>
-          <p><strong>Expected:</strong> 18 tests pass and the dashboard says “Everything looks good.” If Node.js/npm or Flutter is missing, the dashboard lists relevant package managers, marks each installed or not installed, and shows the exact command and source before separately confirming manager setup or dependency installation. An official manual setup option remains available.</p>
+          <p><strong>Expected:</strong> 18 tests pass and the dashboard says “Everything looks good.” Every long operation uses explicit RUNNING, WAITING FOR YOU, DONE, NEEDS ATTENTION, or CANCELLED states. Compiled checks, guide tests, mobile package preparation, and Flutter tests show a live heartbeat, elapsed time, overall step, latest useful output, and cancellation guidance. Browser, installer, and editor handoffs remain visibly waiting until the next action is clear. If Node.js/npm or Flutter is missing, the dashboard lists relevant package managers, marks each installed or not installed, and shows the exact command and source before separately confirming manager setup or dependency installation. Windows requests administrator permission through its standard security prompt when required and elevates only protected machine-scoped Chocolatey. Download progress stays visible, and failed installs show their reason, exit code, available log path, and next action. WinGet lets its package installer own any UAC prompt. After an install, Lumen reloads the machine and user PATH, preserves the current process paths, rescans known manager locations, and continues the pending check in the same console. An external parent terminal keeps its own environment until that shell refreshes it, but Codex never needs a full restart. An official manual setup option remains available.</p>
         </div>
       </section>
 

@@ -10,13 +10,41 @@ npm run dev
 
 Operators can also run `build/lumen` (`build/lumen.exe` on Windows) with no
 arguments from the repository root. The interactive dashboard provides Quick
-Check, Scenario Tests, Choose Tests, Run Everything, Open Editor, Help, and
-Exit. **Run Everything** includes the guide's `npm test` alongside all 18 CTest
-cases and the Flutter tests. When Node.js/npm or Flutter is unavailable, the
+Check, Scenario Tests, Choose Tests, Run Everything, Open Editor, Open Guide,
+Help, and Exit. **Open Guide** is the recommended way to view this walkthrough:
+it builds the current copy, starts a private local preview, and opens the
+default browser. The local address remains visible; `O` reopens the browser,
+and `Q` or `Esc` closes the preview and returns to the dashboard. An occupied
+default port is replaced automatically, browser failures retain a copyable
+address, and the managed preview leaves no background process behind.
+**Run Everything** includes the guide's `npm test` alongside all 18 CTest cases
+and the Flutter tests. When Node.js/npm or Flutter is unavailable, the
 dashboard lists relevant package managers and marks which are installed. It
 asks separately before setting up a missing manager and before installing the
 dependency, shows the exact fixed commands and sources, and retains the
 official manual-installation option.
+
+Windows installs request administrator permission through the standard UAC
+dialog only when it is needed and not already active. Download progress remains
+visible. Failed Chocolatey installs return to the dashboard with a
+plain-language reason, useful error lines, the exit code, and full log path.
+Lumen elevates only Chocolatey resolved from its protected machine
+installation; WinGet remains at normal integrity and lets its package installer
+own any UAC prompt.
+
+After a Windows install, Lumen reloads the machine and user `PATH`, preserves
+the paths inherited by its current process, rescans known manager locations,
+and continues the pending check in the same console. An external parent
+terminal keeps its own process environment until that shell refreshes it; this
+does not interrupt Lumen, and Codex does not need to restart.
+
+Every operation that can take noticeable time now has a live state card.
+Compiled checks, guide tests, `flutter pub get`, and Flutter tests show a
+heartbeat, elapsed time, overall step, latest useful output, and cancellation
+guidance. Installers, browser handoffs, and editor sessions clearly say when
+Lumen is waiting for the operator. All success, failure, incomplete,
+cancellation, invalid-input, and report branches use persistent text labels and
+provide a next action without requiring technical knowledge.
 
 Interactive selections use a high-contrast focused card, warm accent, visible
 number, and persistent `>` marker. The focused explanation appears directly

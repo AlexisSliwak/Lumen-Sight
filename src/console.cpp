@@ -1,12 +1,15 @@
 #include "lumen/console.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cctype>
 #include <csignal>
+#include <cwctype>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -23,7 +26,9 @@
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
+#include <aclapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #else
 #include <cerrno>
 #include <fcntl.h>
@@ -152,14 +157,229 @@ void handleInterrupt(int) {
     return executable.parent_path();
 }
 
+#ifdef _WIN32
+[[nodiscard]] std::wstring widen(const std::string& value) {
+    if (value.empty()) return {};
+    const int length = MultiByteToWideChar(
+        CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+        nullptr, 0);
+    if (length <= 0) {
+        return std::filesystem::path(value).wstring();
+    }
+    std::wstring result(static_cast<std::size_t>(length), L'\0');
+    MultiByteToWideChar(
+        CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+        result.data(), length);
+    return result;
+}
+
+[[nodiscard]] std::string narrow(const std::wstring& value) {
+    if (value.empty()) return {};
+    const int length = WideCharToMultiByte(
+        CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+        nullptr, 0, nullptr, nullptr);
+    if (length <= 0) return {};
+    std::string result(static_cast<std::size_t>(length), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+        result.data(), length, nullptr, nullptr);
+    return result;
+}
+
+[[nodiscard]] std::optional<std::wstring> windowsEnvironmentValue(
+    const wchar_t* name) {
+    const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
+    if (required == 0) return std::nullopt;
+    std::wstring value(required, L'\0');
+    const DWORD written =
+        GetEnvironmentVariableW(name, value.data(), required);
+    if (written == 0 || written >= required) return std::nullopt;
+    value.resize(written);
+    return value;
+}
+
+[[nodiscard]] std::wstring cleanWindowsPathEntry(std::wstring entry) {
+    const auto notSpace = [](wchar_t character) {
+        return !std::iswspace(character);
+    };
+    entry.erase(
+        entry.begin(), std::find_if(entry.begin(), entry.end(), notSpace));
+    entry.erase(
+        std::find_if(entry.rbegin(), entry.rend(), notSpace).base(),
+        entry.end());
+    if (entry.size() >= 2 && entry.front() == L'"'
+        && entry.back() == L'"') {
+        entry = entry.substr(1, entry.size() - 2);
+    }
+    return entry;
+}
+
+void appendWindowsPathEntries(
+    std::vector<std::wstring>& entries,
+    const std::wstring& value) {
+    std::wistringstream paths(value);
+    std::wstring entry;
+    while (std::getline(paths, entry, L';')) {
+        entry = cleanWindowsPathEntry(std::move(entry));
+        if (entry.empty()) continue;
+        std::wstring normalized = entry;
+        std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
+        while (normalized.size() > 3
+               && (normalized.back() == L'\\'
+                   || normalized.back() == L'/')) {
+            normalized.pop_back();
+        }
+        const bool present = std::any_of(
+            entries.begin(), entries.end(),
+            [&normalized](const std::wstring& existing) {
+                std::wstring comparison = existing;
+                std::replace(
+                    comparison.begin(), comparison.end(), L'/', L'\\');
+                while (comparison.size() > 3
+                       && comparison.back() == L'\\') {
+                    comparison.pop_back();
+                }
+                return CompareStringOrdinal(
+                           comparison.c_str(),
+                           static_cast<int>(comparison.size()),
+                           normalized.c_str(),
+                           static_cast<int>(normalized.size()), TRUE)
+                    == CSTR_EQUAL;
+            });
+        if (!present) entries.push_back(std::move(entry));
+    }
+}
+
+[[nodiscard]] std::wstring joinWindowsPathEntries(
+    const std::vector<std::wstring>& values) {
+    std::vector<std::wstring> entries;
+    for (const auto& value : values) {
+        appendWindowsPathEntries(entries, value);
+    }
+    std::wostringstream joined;
+    for (std::size_t index = 0; index < entries.size(); ++index) {
+        if (index != 0) joined << L';';
+        joined << entries[index];
+    }
+    return joined.str();
+}
+
+[[nodiscard]] std::optional<std::wstring> registryEnvironmentValue(
+    HKEY root,
+    const wchar_t* subkey,
+    const wchar_t* name) {
+    DWORD type{};
+    DWORD bytes{};
+    const DWORD flags =
+        RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    LSTATUS status = RegGetValueW(
+        root, subkey, name, flags, &type, nullptr, &bytes);
+    if (status != ERROR_SUCCESS || bytes < sizeof(wchar_t)) {
+        return std::nullopt;
+    }
+    std::vector<wchar_t> buffer(
+        static_cast<std::size_t>(bytes / sizeof(wchar_t)) + 1, L'\0');
+    status = RegGetValueW(
+        root, subkey, name, flags, &type, buffer.data(), &bytes);
+    if (status != ERROR_SUCCESS) return std::nullopt;
+    std::wstring value(buffer.data());
+    if (type != REG_EXPAND_SZ) return value;
+
+    const DWORD required =
+        ExpandEnvironmentStringsW(value.c_str(), nullptr, 0);
+    if (required == 0) return value;
+    std::wstring expanded(required, L'\0');
+    const DWORD written = ExpandEnvironmentStringsW(
+        value.c_str(), expanded.data(), required);
+    if (written == 0 || written > required) return value;
+    expanded.resize(written - 1);
+    return expanded;
+}
+
+[[nodiscard]] bool refreshProcessEnvironment() {
+    constexpr const wchar_t* machineEnvironment =
+        L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
+    constexpr const wchar_t* userEnvironment = L"Environment";
+    bool refreshed = true;
+
+    const auto refreshVariable = [&](const wchar_t* name) {
+        const auto machine = registryEnvironmentValue(
+            HKEY_LOCAL_MACHINE, machineEnvironment, name);
+        const auto user = registryEnvironmentValue(
+            HKEY_CURRENT_USER, userEnvironment, name);
+        const auto& value = user ? user : machine;
+        if (value && !SetEnvironmentVariableW(name, value->c_str())) {
+            refreshed = false;
+        }
+    };
+
+    // Refresh variables commonly introduced by dependency installers before
+    // expanding persisted PATH values which may refer to them.
+    for (const wchar_t* name : {
+             L"ChocolateyInstall",
+             L"ChocolateyToolsLocation",
+             L"FLUTTER_ROOT",
+             L"PUB_CACHE",
+         }) {
+        refreshVariable(name);
+    }
+
+    std::vector<std::wstring> pathValues;
+    if (const auto current = windowsEnvironmentValue(L"PATH")) {
+        pathValues.push_back(*current);
+    }
+    if (const auto machine = registryEnvironmentValue(
+            HKEY_LOCAL_MACHINE, machineEnvironment, L"Path")) {
+        pathValues.push_back(*machine);
+    }
+    if (const auto user = registryEnvironmentValue(
+            HKEY_CURRENT_USER, userEnvironment, L"Path")) {
+        pathValues.push_back(*user);
+    }
+    const std::wstring merged = joinWindowsPathEntries(pathValues);
+    if (!merged.empty()
+        && !SetEnvironmentVariableW(L"PATH", merged.c_str())) {
+        refreshed = false;
+    }
+    DWORD_PTR notificationResult{};
+    SendMessageTimeoutW(
+        HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+        reinterpret_cast<LPARAM>(L"Environment"),
+        SMTO_ABORTIFHUNG, 250, &notificationResult);
+    return refreshed;
+}
+
+void activateExecutableDirectory(
+    const std::filesystem::path& executable) {
+    const std::filesystem::path directory = executable.parent_path();
+    if (directory.empty()) return;
+    std::vector<std::wstring> values;
+    if (const auto current = windowsEnvironmentValue(L"PATH")) {
+        values.push_back(*current);
+    }
+    values.push_back(directory.wstring());
+    const std::wstring merged = joinWindowsPathEntries(values);
+    if (!merged.empty()) {
+        SetEnvironmentVariableW(L"PATH", merged.c_str());
+    }
+}
+#else
+[[nodiscard]] bool refreshProcessEnvironment() {
+    return true;
+}
+#endif
+
 [[nodiscard]] std::optional<std::filesystem::path> findExecutable(
     const std::string& name) {
+#ifdef _WIN32
+    const std::filesystem::path requested(widen(name));
+#else
     const std::filesystem::path requested(name);
+#endif
     if (requested.has_parent_path() && std::filesystem::exists(requested)) {
         return std::filesystem::absolute(requested);
     }
 #ifdef _WIN32
-    constexpr char separator = ';';
     const std::vector<std::string> extensions = requested.has_extension()
         ? std::vector<std::string>{""}
         : std::vector<std::string>{".exe", ".com", ".cmd", ".bat"};
@@ -168,6 +388,13 @@ void handleInterrupt(int) {
     const std::vector<std::string> extensions{""};
 #endif
     std::vector<std::filesystem::path> directories;
+#ifdef _WIN32
+    if (const auto rawPath = windowsEnvironmentValue(L"PATH")) {
+        std::vector<std::wstring> entries;
+        appendWindowsPathEntries(entries, *rawPath);
+        for (const auto& entry : entries) directories.emplace_back(entry);
+    }
+#else
     const char* rawPath = std::getenv("PATH");
     if (rawPath != nullptr) {
         std::istringstream paths(rawPath);
@@ -176,23 +403,31 @@ void handleInterrupt(int) {
             if (!directory.empty()) directories.emplace_back(directory);
         }
     }
+#endif
 #ifdef _WIN32
     const auto addEnvironmentDirectory =
-        [&directories](const char* variable, const std::string& suffix) {
-            const char* value = std::getenv(variable);
-            if (value != nullptr && *value != '\0') {
+        [&directories](
+            const wchar_t* variable, const std::filesystem::path& suffix) {
+            if (const auto value = windowsEnvironmentValue(variable)) {
                 directories.push_back(
-                    std::filesystem::path(value) / suffix);
+                    std::filesystem::path(*value) / suffix);
             }
         };
-    addEnvironmentDirectory("LOCALAPPDATA", "Microsoft/WindowsApps");
-    addEnvironmentDirectory("USERPROFILE", "scoop/shims");
-    addEnvironmentDirectory("ProgramFiles", "nodejs");
-    const char* chocolatey = std::getenv("ChocolateyInstall");
+    addEnvironmentDirectory(L"LOCALAPPDATA", "Microsoft/WindowsApps");
+    addEnvironmentDirectory(L"USERPROFILE", "scoop/shims");
+    addEnvironmentDirectory(L"USERPROFILE", "scoop/apps/flutter/current/bin");
+    addEnvironmentDirectory(L"ProgramFiles", "nodejs");
+    addEnvironmentDirectory(L"FLUTTER_ROOT", "bin");
+    addEnvironmentDirectory(
+        L"ChocolateyToolsLocation", "flutter/bin");
+    const auto chocolatey = windowsEnvironmentValue(L"ChocolateyInstall");
+    const std::filesystem::path chocolateyRoot = chocolatey
+        ? std::filesystem::path(*chocolatey)
+        : std::filesystem::path("C:/ProgramData/chocolatey");
+    directories.push_back(chocolateyRoot / "bin");
     directories.push_back(
-        chocolatey != nullptr && *chocolatey != '\0'
-            ? std::filesystem::path(chocolatey) / "bin"
-            : std::filesystem::path("C:/ProgramData/chocolatey/bin"));
+        chocolateyRoot / "lib/flutter/tools/flutter/bin");
+    directories.emplace_back("C:/tools/flutter/bin");
 #else
     directories.emplace_back("/opt/homebrew/bin");
     directories.emplace_back("/usr/local/bin");
@@ -212,6 +447,25 @@ void handleInterrupt(int) {
         }
     }
     return std::nullopt;
+}
+
+[[nodiscard]] std::string pathArgument(
+    const std::filesystem::path& path) {
+#ifdef _WIN32
+    return narrow(path.wstring());
+#else
+    return path.string();
+#endif
+}
+
+[[nodiscard]] std::optional<std::filesystem::path>
+refreshAndFindExecutable(const std::string& name) {
+    static_cast<void>(refreshProcessEnvironment());
+    auto executable = findExecutable(name);
+#ifdef _WIN32
+    if (executable) activateExecutableDirectory(*executable);
+#endif
+    return executable;
 }
 
 [[nodiscard]] std::filesystem::path temporaryFilePath() {
@@ -241,28 +495,83 @@ void handleInterrupt(int) {
     return result;
 }
 
+[[nodiscard]] std::string readFileFromOffset(
+    const std::filesystem::path& path,
+    std::uintmax_t offset,
+    std::size_t maximum = 256U * 1024U) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return {};
+    std::error_code error;
+    const std::uintmax_t size = std::filesystem::file_size(path, error);
+    if (error) return {};
+    if (offset > size) offset = 0;
+    if (size - offset > maximum) offset = size - maximum;
+    input.seekg(static_cast<std::streamoff>(offset));
+    std::string result(static_cast<std::size_t>(size - offset), '\0');
+    input.read(result.data(), static_cast<std::streamsize>(result.size()));
+    result.resize(static_cast<std::size_t>(input.gcount()));
+    return result;
+}
+
+[[nodiscard]] std::string readFileTail(
+    const std::filesystem::path& path,
+    std::size_t maximum = 8192U) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return {};
+    std::error_code error;
+    const std::uintmax_t size = std::filesystem::file_size(path, error);
+    if (error) return {};
+    const std::uintmax_t offset = size > maximum ? size - maximum : 0;
+    input.seekg(static_cast<std::streamoff>(offset));
+    std::string result(
+        static_cast<std::size_t>(size - offset), '\0');
+    input.read(result.data(), static_cast<std::streamsize>(result.size()));
+    result.resize(static_cast<std::size_t>(input.gcount()));
+    return result;
+}
+
 struct ProcessResult {
     bool launched{};
     bool cancelled{};
     int exitCode{2};
     std::string output;
     std::string error;
+    std::filesystem::path diagnosticLog;
 };
 
+struct ProcessProgress {
+    long long elapsedMs{};
+    std::string outputTail;
+    bool cancelling{};
+};
+
+using ProcessProgressCallback =
+    std::function<void(const ProcessProgress&)>;
+
+[[nodiscard]] bool successfulInstallExitCode(int exitCode) {
+    return exitCode == 0 || exitCode == 1641 || exitCode == 3010;
+}
+
 #ifdef _WIN32
-[[nodiscard]] std::wstring widen(const std::string& value) {
-    if (value.empty()) return {};
-    const int length = MultiByteToWideChar(
-        CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
-        nullptr, 0);
-    if (length <= 0) {
-        return std::filesystem::path(value).wstring();
+[[nodiscard]] std::string windowsErrorMessage(DWORD errorCode) {
+    wchar_t* raw = nullptr;
+    const DWORD length = FormatMessageW(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM
+            | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, errorCode, 0,
+        reinterpret_cast<wchar_t*>(&raw), 0, nullptr);
+    if (length == 0 || raw == nullptr) {
+        return "Windows error " + std::to_string(errorCode);
     }
-    std::wstring result(static_cast<std::size_t>(length), L'\0');
-    MultiByteToWideChar(
-        CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
-        result.data(), length);
-    return result;
+    std::wstring message(raw, length);
+    LocalFree(raw);
+    while (!message.empty()
+           && (message.back() == L'\r' || message.back() == L'\n'
+               || message.back() == L' ')) {
+        message.pop_back();
+    }
+    return narrow(message) + " (Windows error "
+        + std::to_string(errorCode) + ")";
 }
 
 [[nodiscard]] std::wstring quoteWindows(const std::wstring& argument) {
@@ -289,6 +598,152 @@ struct ProcessResult {
     result.push_back(L'"');
     return result;
 }
+
+[[nodiscard]] bool processIsElevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    TOKEN_ELEVATION elevation{};
+    DWORD returned{};
+    const BOOL read = GetTokenInformation(
+        token, TokenElevation, &elevation, sizeof(elevation), &returned);
+    CloseHandle(token);
+    return read && elevation.TokenIsElevated != 0;
+}
+
+[[nodiscard]] std::optional<std::filesystem::path> knownFolderPath(
+    REFKNOWNFOLDERID folder) {
+    wchar_t* raw = nullptr;
+    const HRESULT status =
+        SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, nullptr, &raw);
+    if (FAILED(status) || raw == nullptr) return std::nullopt;
+    const std::filesystem::path result(raw);
+    CoTaskMemFree(raw);
+    return result;
+}
+
+[[nodiscard]] bool currentTokenCanWrite(
+    const std::filesystem::path& path) {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    PACL discretionaryAcl = nullptr;
+    const DWORD securityStatus = GetNamedSecurityInfoW(
+        const_cast<wchar_t*>(path.c_str()), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION, nullptr, nullptr, &discretionaryAcl,
+        nullptr, &descriptor);
+    if (securityStatus != ERROR_SUCCESS || descriptor == nullptr) {
+        return true;
+    }
+
+    HANDLE primaryToken = nullptr;
+    HANDLE impersonationToken = nullptr;
+    bool writable = true;
+    if (OpenProcessToken(
+            GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE,
+            &primaryToken)
+        && DuplicateToken(
+            primaryToken, SecurityImpersonation, &impersonationToken)) {
+        GENERIC_MAPPING mapping{
+            FILE_GENERIC_READ,
+            FILE_GENERIC_WRITE,
+            FILE_GENERIC_EXECUTE,
+            FILE_ALL_ACCESS,
+        };
+        DWORD desiredAccess = FILE_GENERIC_WRITE;
+        MapGenericMask(&desiredAccess, &mapping);
+        PRIVILEGE_SET privileges{};
+        DWORD privilegesSize = sizeof(privileges);
+        DWORD grantedAccess{};
+        BOOL accessGranted{};
+        const BOOL checked = AccessCheck(
+            descriptor, impersonationToken, desiredAccess, &mapping,
+            &privileges, &privilegesSize, &grantedAccess, &accessGranted);
+        writable = !checked || accessGranted != FALSE;
+    }
+    if (impersonationToken != nullptr) CloseHandle(impersonationToken);
+    if (primaryToken != nullptr) CloseHandle(primaryToken);
+    LocalFree(descriptor);
+    return writable;
+}
+
+[[nodiscard]] std::optional<std::filesystem::path>
+trustedChocolateyExecutable() {
+    constexpr const wchar_t* machineEnvironment =
+        L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
+    auto root = registryEnvironmentValue(
+        HKEY_LOCAL_MACHINE, machineEnvironment, L"ChocolateyInstall");
+    std::filesystem::path installRoot;
+    if (root) {
+        installRoot = *root;
+    } else if (const auto programData =
+                   knownFolderPath(FOLDERID_ProgramData)) {
+        installRoot = *programData / "chocolatey";
+    } else {
+        return std::nullopt;
+    }
+
+    const std::filesystem::path executable =
+        installRoot / "bin/choco.exe";
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(executable, error)) {
+        return std::nullopt;
+    }
+    if (!processIsElevated()
+        && (currentTokenCanWrite(executable)
+            || currentTokenCanWrite(executable.parent_path()))) {
+        return std::nullopt;
+    }
+    return executable;
+}
+
+[[nodiscard]] std::optional<std::filesystem::path>
+standardWingetExecutable() {
+    const auto localAppData = knownFolderPath(FOLDERID_LocalAppData);
+    if (!localAppData) return std::nullopt;
+    const std::filesystem::path executable =
+        *localAppData / "Microsoft/WindowsApps/winget.exe";
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(executable, error)) {
+        return std::nullopt;
+    }
+    return executable;
+}
+
+[[nodiscard]] std::optional<std::filesystem::path>
+systemCommandInterpreter() {
+    std::wstring buffer(32768, L'\0');
+    const UINT length = GetSystemDirectoryW(
+        buffer.data(), static_cast<UINT>(buffer.size()));
+    if (length == 0 || length >= buffer.size()) return std::nullopt;
+    buffer.resize(length);
+    const std::filesystem::path executable =
+        std::filesystem::path(buffer) / "cmd.exe";
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(executable, error)) {
+        return std::nullopt;
+    }
+    return executable;
+}
+
+[[nodiscard]] std::optional<std::filesystem::path>
+resolveInstallerExecutable(
+    const std::string& name,
+    bool needsElevation) {
+    const std::string executableName = lower(
+        std::filesystem::path(widen(name)).stem().string());
+    if (executableName == "choco") {
+        return trustedChocolateyExecutable();
+    }
+    if (executableName == "winget") {
+        return standardWingetExecutable();
+    }
+    if (needsElevation) return std::nullopt;
+    return findExecutable(name);
+}
+#else
+[[nodiscard]] bool processIsElevated() {
+    return geteuid() == 0;
+}
 #endif
 
 class ProcessRunner {
@@ -296,44 +751,152 @@ public:
     [[nodiscard]] ProcessResult run(
         std::vector<std::string> arguments,
         const std::filesystem::path& workingDirectory,
-        bool capture = true) const {
+        bool capture = true,
+        bool requestElevation = false,
+        ProcessProgressCallback progress = {}) const {
         ProcessResult result;
         if (arguments.empty()) {
             result.error = "No program was supplied.";
             return result;
         }
         const auto outputPath = temporaryFilePath();
+        const auto progressStarted = Clock::now();
+        auto lastProgress = progressStarted - std::chrono::seconds(1);
+        const auto publishProgress = [&](bool force) {
+            if (!progress) return;
+            const auto now = Clock::now();
+            if (!force
+                && now - lastProgress < std::chrono::milliseconds(120)) {
+                return;
+            }
+            lastProgress = now;
+            progress({
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - progressStarted).count(),
+                capture ? readFileTail(outputPath) : std::string{},
+                cancelRequested.load(),
+            });
+        };
 #ifdef _WIN32
-        const auto executable = findExecutable(arguments.front());
+        const auto executable = requestElevation
+            ? resolveInstallerExecutable(arguments.front(), true)
+            : findExecutable(arguments.front());
         if (!executable) {
-            result.error = "Could not find " + arguments.front() + ".";
+            result.error = requestElevation
+                ? "Lumen refused to elevate an executable that was not "
+                  "verified as a protected machine-level package manager."
+                : "Could not find " + arguments.front() + ".";
             return result;
         }
-        arguments.front() = executable->string();
         const std::string extension = lower(executable->extension().string());
         const bool batch = extension == ".cmd" || extension == ".bat";
 
         std::wstring applicationName;
         std::wstring commandLine;
+        std::wstring shellParameters;
         if (batch) {
-            const auto commandInterpreter = findExecutable("cmd.exe");
+            const auto commandInterpreter = systemCommandInterpreter();
             if (!commandInterpreter) {
                 result.error = "The Windows command interpreter is unavailable.";
                 return result;
             }
             applicationName = commandInterpreter->wstring();
             commandLine = quoteWindows(applicationName) + L" /d /s /c \"";
+            shellParameters = L"/d /s /c \"";
             for (std::size_t index = 0; index < arguments.size(); ++index) {
-                if (index != 0) commandLine.push_back(L' ');
-                commandLine += quoteWindows(widen(arguments[index]));
+                if (index != 0) {
+                    commandLine.push_back(L' ');
+                    shellParameters.push_back(L' ');
+                }
+                const std::wstring quoted = quoteWindows(
+                    index == 0
+                        ? executable->wstring()
+                        : widen(arguments[index]));
+                commandLine += quoted;
+                shellParameters += quoted;
             }
             commandLine.push_back(L'"');
+            shellParameters.push_back(L'"');
         } else {
             applicationName = executable->wstring();
-            for (const auto& argument : arguments) {
+            for (std::size_t index = 0; index < arguments.size(); ++index) {
                 if (!commandLine.empty()) commandLine.push_back(L' ');
-                commandLine += quoteWindows(widen(argument));
+                commandLine += quoteWindows(
+                    index == 0
+                        ? applicationName
+                        : widen(arguments[index]));
+                if (index != 0) {
+                    if (!shellParameters.empty()) shellParameters.push_back(L' ');
+                    shellParameters +=
+                        quoteWindows(widen(arguments[index]));
+                }
             }
+        }
+
+        const std::wstring working = workingDirectory.wstring();
+        if (requestElevation && !processIsElevated()) {
+            if (capture) {
+                result.error =
+                    "Elevated programs cannot use captured console output.";
+                return result;
+            }
+            SHELLEXECUTEINFOW launch{};
+            launch.cbSize = sizeof(launch);
+            launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+            launch.lpVerb = L"runas";
+            launch.lpFile = applicationName.c_str();
+            launch.lpParameters = shellParameters.empty()
+                ? nullptr : shellParameters.c_str();
+            launch.lpDirectory =
+                working.empty() ? nullptr : working.c_str();
+            launch.nShow = SW_SHOWNORMAL;
+            if (!ShellExecuteExW(&launch)) {
+                const DWORD failure = GetLastError();
+                if (failure == ERROR_CANCELLED) {
+                    result.cancelled = true;
+                    result.error =
+                        "Administrator permission was declined in the "
+                        "Windows security prompt.";
+                } else {
+                    result.error =
+                        "Windows could not start the installer with "
+                        "administrator permission: "
+                            + windowsErrorMessage(failure) + ".";
+                }
+                return result;
+            }
+            if (launch.hProcess == nullptr) {
+                result.error =
+                    "Windows started the elevated action but did not provide "
+                    "a process to monitor.";
+                return result;
+            }
+            result.launched = true;
+            publishProgress(true);
+            bool cancellationAttempted{};
+            while (WaitForSingleObject(
+                       launch.hProcess, 50) == WAIT_TIMEOUT) {
+                publishProgress(false);
+                if (cancelRequested.load() && !cancellationAttempted) {
+                    cancellationAttempted = true;
+                    if (TerminateProcess(launch.hProcess, 130)) {
+                        result.cancelled = true;
+                        break;
+                    } else {
+                        result.error =
+                            "Windows could not stop the elevated installer. "
+                            "Close its window to finish cancelling.";
+                        std::cout << "\n" << result.error << "\n" << std::flush;
+                    }
+                }
+            }
+            WaitForSingleObject(launch.hProcess, INFINITE);
+            DWORD exitCode{};
+            GetExitCodeProcess(launch.hProcess, &exitCode);
+            result.exitCode = static_cast<int>(exitCode);
+            CloseHandle(launch.hProcess);
+            publishProgress(true);
+            return result;
         }
 
         HANDLE output = INVALID_HANDLE_VALUE;
@@ -360,7 +923,6 @@ public:
         }
         PROCESS_INFORMATION process{};
         std::wstring mutableCommand = commandLine;
-        const std::wstring working = workingDirectory.wstring();
         const BOOL created = CreateProcessW(
             applicationName.c_str(), mutableCommand.data(), nullptr, nullptr,
             capture ? TRUE : FALSE, CREATE_NEW_PROCESS_GROUP,
@@ -372,7 +934,9 @@ public:
                 + std::to_string(GetLastError()) + ").";
         } else {
             result.launched = true;
+            publishProgress(true);
             while (WaitForSingleObject(process.hProcess, 50) == WAIT_TIMEOUT) {
+                publishProgress(false);
                 if (cancelRequested.load()) {
                     TerminateProcess(process.hProcess, 130);
                     result.cancelled = true;
@@ -387,6 +951,7 @@ public:
             CloseHandle(process.hProcess);
         }
 #else
+        static_cast<void>(requestElevation);
         const auto executable = findExecutable(arguments.front());
         if (!executable) {
             result.error = "Could not find " + arguments.front() + ".";
@@ -426,6 +991,7 @@ public:
             result.error = "The program could not be started.";
         } else {
             result.launched = true;
+            publishProgress(true);
             int status{};
             while (true) {
                 const pid_t waited = waitpid(child, &status, WNOHANG);
@@ -439,12 +1005,14 @@ public:
                     waitpid(child, &status, 0);
                     break;
                 }
+                publishProgress(false);
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
             if (WIFEXITED(status)) result.exitCode = WEXITSTATUS(status);
             else if (WIFSIGNALED(status)) result.exitCode = 128 + WTERMSIG(status);
         }
 #endif
+        publishProgress(true);
         if (capture) {
             result.output = readFileLimited(outputPath);
             std::error_code ignored;
@@ -467,6 +1035,12 @@ enum class KeyKind {
 struct Key {
     KeyKind kind{KeyKind::EndOfInput};
     char character{};
+};
+
+enum class GuideKeyAction {
+    None,
+    OpenBrowser,
+    Stop,
 };
 
 class Terminal {
@@ -518,6 +1092,56 @@ public:
 
     [[nodiscard]] bool fancy() const { return fancy_; }
     [[nodiscard]] bool styled() const { return styled_; }
+    [[nodiscard]] std::string continuePrompt() const {
+        return fancy_
+            ? "Press any key to return."
+            : "Press Enter to return.";
+    }
+    [[nodiscard]] GuideKeyAction guideAction() const {
+        if (!interactive_) return GuideKeyAction::None;
+#ifdef _WIN32
+        if (_kbhit() == 0) return GuideKeyAction::None;
+        if (!fancy_) {
+            int value = _getch();
+            if (value == 0 || value == 224) {
+                static_cast<void>(_getch());
+                return GuideKeyAction::None;
+            }
+            if (value == 27
+                || std::tolower(static_cast<unsigned char>(value)) == 'q') {
+                return GuideKeyAction::Stop;
+            }
+            if (std::tolower(static_cast<unsigned char>(value)) == 'o') {
+                return GuideKeyAction::OpenBrowser;
+            }
+            return GuideKeyAction::None;
+        }
+#else
+        if (!fancy_) return GuideKeyAction::None;
+        fd_set descriptors;
+        FD_ZERO(&descriptors);
+        FD_SET(STDIN_FILENO, &descriptors);
+        timeval timeout{0, 0};
+        if (select(
+                STDIN_FILENO + 1, &descriptors, nullptr, nullptr,
+                &timeout) <= 0) {
+            return GuideKeyAction::None;
+        }
+#endif
+        const Key key = readKey();
+        if (key.kind == KeyKind::Escape
+            || (key.kind == KeyKind::Character
+                && std::tolower(static_cast<unsigned char>(key.character))
+                    == 'q')) {
+            return GuideKeyAction::Stop;
+        }
+        if (key.kind == KeyKind::Character
+            && std::tolower(static_cast<unsigned char>(key.character))
+                == 'o') {
+            return GuideKeyAction::OpenBrowser;
+        }
+        return GuideKeyAction::None;
+    }
 
     void clear() const {
         if (fancy_) {
@@ -645,7 +1269,8 @@ void printHeader(bool styled = false) {
     Terminal& terminal,
     const std::string& title,
     const std::vector<MenuOption>& options,
-    int initial = 0) {
+    int initial = 0,
+    const std::string& escapeControl = "Esc back") {
     if (options.empty()) return -1;
     std::vector<SelectionItem> items;
     items.reserve(options.size());
@@ -653,22 +1278,26 @@ void printHeader(bool styled = false) {
         items.push_back({option.label, option.description});
     }
     if (!terminal.fancy()) {
-        printHeader(false);
-        std::cout << renderSelectionMenu(
-                         title, items, -1, false,
-                         "Type a number and press Enter.")
-                  << "\nSelection [1-" << options.size() << "]: "
-                  << std::flush;
-        std::string value;
-        if (!std::getline(std::cin, value)) return -1;
-        try {
-            const int selected = std::stoi(trim(value));
-            return selected >= 1
-                    && selected <= static_cast<int>(options.size())
-                ? selected - 1
-                : -1;
-        } catch (const std::exception&) {
-            return -1;
+        while (true) {
+            printHeader(false);
+            std::cout << renderSelectionMenu(
+                             title, items, -1, false,
+                             "Type a number and press Enter.")
+                      << "\nSelection [1-" << options.size() << "]: "
+                      << std::flush;
+            std::string value;
+            if (!std::getline(std::cin, value)) return -1;
+            try {
+                const int selected = std::stoi(trim(value));
+                if (selected >= 1
+                    && selected <= static_cast<int>(options.size())) {
+                    return selected - 1;
+                }
+            } catch (const std::exception&) {
+            }
+            std::cout
+                << "\nThat selection is not available. Enter a number from "
+                << 1 << " to " << options.size() << ".\n\n";
         }
     }
 
@@ -681,7 +1310,7 @@ void printHeader(bool styled = false) {
                          title, items, selected, terminal.styled(),
                          "Up/Down navigate   Enter select   "
                          "1-" + std::to_string(options.size())
-                             + " shortcut   Esc back")
+                             + " shortcut   " + escapeControl)
                   << std::flush;
         const Key key = terminal.readKey();
         if (key.kind == KeyKind::Up) {
@@ -732,12 +1361,32 @@ void printHeader(bool styled = false) {
 #else
     const char* program = "xdg-open";
 #endif
+    int errorPipe[2]{-1, -1};
+    if (pipe(errorPipe) != 0) return false;
+    fcntl(errorPipe[1], F_SETFD, FD_CLOEXEC);
     const pid_t child = fork();
     if (child == 0) {
+        close(errorPipe[0]);
         execlp(program, program, url.c_str(), static_cast<char*>(nullptr));
+        const int failure = errno;
+        static_cast<void>(write(
+            errorPipe[1], &failure, sizeof(failure)));
         _exit(127);
     }
-    return child > 0;
+    close(errorPipe[1]);
+    if (child < 0) {
+        close(errorPipe[0]);
+        return false;
+    }
+    int failure{};
+    const ssize_t bytes =
+        read(errorPipe[0], &failure, sizeof(failure));
+    close(errorPipe[0]);
+    if (bytes > 0) {
+        waitpid(child, nullptr, 0);
+        return false;
+    }
+    return true;
 #endif
 }
 
@@ -794,6 +1443,37 @@ struct CheckSpec {
     return output.str();
 }
 
+[[nodiscard]] std::optional<std::filesystem::path>
+findPackageManagerExecutable(
+    const PackageManagerInfo& manager) {
+#ifdef _WIN32
+    if (manager.id == "chocolatey") {
+        return trustedChocolateyExecutable();
+    }
+    if (manager.id == "winget") {
+        return standardWingetExecutable();
+    }
+#endif
+    return findExecutable(manager.executable);
+}
+
+[[nodiscard]] std::string displayInstallCommand(
+    const std::vector<std::string>& command,
+    bool needsElevation) {
+    if (command.empty()) return {};
+#ifdef _WIN32
+    if (const auto executable =
+            resolveInstallerExecutable(command.front(), needsElevation)) {
+        auto resolved = command;
+        resolved.front() = pathArgument(*executable);
+        return displayCommand(resolved);
+    }
+#else
+    static_cast<void>(needsElevation);
+#endif
+    return displayCommand(command);
+}
+
 struct ManagerSetup {
     std::vector<std::vector<std::string>> commands;
     std::string setupUrl;
@@ -809,13 +1489,15 @@ struct ManagerSetup {
                 "Microsoft App Installer", false, false};
     }
     if (manager.id == "chocolatey") {
-        if (findExecutable("winget")) {
+        const PackageManagerInfo winget{
+            "winget", "WinGet", "winget", {}, {}, false, {}};
+        if (findPackageManagerExecutable(winget)) {
             return {{
                         {"winget", "install", "--exact", "--id",
                          "Chocolatey.Chocolatey", "--source", "winget",
                          "--accept-source-agreements",
                          "--accept-package-agreements"},
-                    }, {}, "WinGet community catalog", true, false};
+                    }, {}, "WinGet community catalog", false, false};
         }
         return {{}, std::string(chocolateySetupUrl),
                 "Chocolatey's official setup guide", true, false};
@@ -856,13 +1538,41 @@ enum class GuidedInstallStatus {
     Declined,
     Failed,
     Cancelled,
-    RestartRequired,
+    AwaitingSetup,
 };
 
 struct GuidedInstallResult {
     GuidedInstallStatus status{GuidedInstallStatus::Declined};
     std::string details;
 };
+
+struct InstallLogCheckpoint {
+    std::filesystem::path path;
+    std::uintmax_t offset{};
+};
+
+[[nodiscard]] std::optional<InstallLogCheckpoint> installLogCheckpoint(
+    const std::vector<std::string>& command) {
+#ifdef _WIN32
+    if (command.empty()) return std::nullopt;
+    const std::string executable = lower(
+        std::filesystem::path(command.front()).stem().string());
+    if (executable != "choco") return std::nullopt;
+    const auto configured =
+        windowsEnvironmentValue(L"ChocolateyInstall");
+    const std::filesystem::path root =
+        configured
+        ? std::filesystem::path(*configured)
+        : std::filesystem::path("C:/ProgramData/chocolatey");
+    const std::filesystem::path log = root / "logs/chocolatey.log";
+    std::error_code error;
+    const std::uintmax_t size = std::filesystem::file_size(log, error);
+    return InstallLogCheckpoint{log, error ? 0 : size};
+#else
+    static_cast<void>(command);
+    return std::nullopt;
+#endif
+}
 
 class Application {
 public:
@@ -895,19 +1605,24 @@ public:
                     {"Open Editor",
                      "Open the best editor available on this computer.",
                      'e'},
+                    {"Open Guide",
+                     "Open the illustrated step-by-step guide in your web "
+                     "browser.",
+                     'g'},
                     {"Help",
                      "Learn what each check means and what to do if one fails.",
                      'h'},
                     {"Exit", "Close LumenSight Console.", 'x'},
-                });
+                }, 0, "Esc exit");
             switch (choice) {
             case 0: runChecks(allChecks()); break;
             case 1: runChecks(checksForSuite("quick")); break;
             case 2: runChecks(checksForSuite("scenario")); break;
             case 3: chooseTests(); break;
             case 4: openEditor(); break;
-            case 5: showHelp(); break;
-            case 6:
+            case 5: openGuide(); break;
+            case 6: showHelp(); break;
+            case 7:
             case -1:
                 terminal_.clear();
                 std::cout << "Goodbye.\n";
@@ -918,22 +1633,304 @@ public:
     }
 
 private:
+    void showStateMessage(
+        ActivityState state,
+        const std::string& title,
+        const std::string& message,
+        const std::string& nextStep = {}) {
+        terminal_.clear();
+        printHeader(terminal_.styled());
+        ActivityView view;
+        view.state = state;
+        view.title = title;
+        view.detail = message;
+        view.cancellable = false;
+        std::cout << renderActivityView(view, 0, terminal_.styled());
+        if (!nextStep.empty()) {
+            std::cout << "\n  Next: " << nextStep << "\n";
+        }
+        std::cout << "\n" << terminal_.continuePrompt() << "\n"
+                  << std::flush;
+        terminal_.waitForKey();
+    }
+
+    void renderActivityFrame(
+        const ActivityView& activity,
+        std::size_t animationFrame) {
+        terminal_.clear();
+        printHeader(terminal_.styled());
+        std::cout
+            << renderActivityView(
+                   activity, animationFrame, terminal_.styled())
+            << std::flush;
+    }
+
+    [[nodiscard]] ProcessResult runCapturedActivity(
+        std::vector<std::string> arguments,
+        const std::filesystem::path& workingDirectory,
+        std::string title,
+        std::string command,
+        std::string detail) {
+        ActivityView activity;
+        activity.state = ActivityState::Running;
+        activity.title = std::move(title);
+        activity.command = std::move(command);
+        activity.detail = std::move(detail);
+        activity.completedSteps = activeStep_;
+        activity.totalSteps = totalSteps_;
+        activity.cancellable = true;
+
+        std::size_t animationFrame{};
+        long long lastPlainBucket{-1};
+        long long lastElapsed{};
+        if (terminal_.fancy()) {
+            renderActivityFrame(activity, animationFrame);
+        } else {
+            std::cout << "\n"
+                      << renderActivityView(activity, 0, false)
+                      << std::flush;
+            lastPlainBucket = 0;
+        }
+
+        const auto progress = [&](const ProcessProgress& update) {
+            lastElapsed = update.elapsedMs;
+            activity.elapsedMs = update.elapsedMs;
+            activity.latestOutput =
+                latestActivityLine(update.outputTail);
+            if (update.cancelling) {
+                activity.state = ActivityState::Waiting;
+                activity.detail =
+                    "Stopping safely. Waiting for the active process to exit.";
+            }
+            if (terminal_.fancy()) {
+                renderActivityFrame(activity, ++animationFrame);
+                return;
+            }
+            const long long bucket = update.elapsedMs / 5000;
+            if (bucket > lastPlainBucket) {
+                lastPlainBucket = bucket;
+                std::cout << "  [STILL WORKING] " << activity.title
+                          << " — " << update.elapsedMs / 1000
+                          << "s elapsed";
+                if (!activity.latestOutput.empty()) {
+                    std::cout << " — " << activity.latestOutput;
+                }
+                std::cout << "\n" << std::flush;
+            }
+        };
+
+        const ProcessResult result = runner_.run(
+            std::move(arguments), workingDirectory, true, false, progress);
+        activity.elapsedMs = lastElapsed;
+        activity.latestOutput.clear();
+        activity.cancellable = false;
+        if (result.cancelled) {
+            activity.state = ActivityState::Cancelled;
+            activity.detail = "The step was cancelled safely.";
+        } else if (!result.launched || result.exitCode != 0) {
+            activity.state = ActivityState::NeedsAttention;
+            activity.detail =
+                "The step did not finish successfully. Clear next actions "
+                "are available on the results screen.";
+        } else {
+            activity.state = ActivityState::Done;
+            activity.detail = "Finished successfully.";
+        }
+        if (terminal_.fancy()) {
+            renderActivityFrame(activity, animationFrame);
+        } else {
+            std::cout
+                << "  [" << (activity.state == ActivityState::Done
+                        ? "DONE"
+                        : activity.state == ActivityState::Cancelled
+                        ? "CANCELLED" : "NEEDS ATTENTION")
+                << "] " << activity.title << "\n" << std::flush;
+        }
+        return result;
+    }
+
+    [[nodiscard]] std::string processResultDetails(
+        const std::string& phase,
+        const ProcessResult& process) const {
+        std::ostringstream details;
+        if (!process.launched) {
+            details << phase << " could not start.";
+            if (!process.error.empty()) {
+                details << "\nReason: " << process.error;
+            }
+            details
+                << "\nNext: verify that the required tool is installed, "
+                   "then choose Rerun Checks Needing Attention.";
+            return details.str();
+        }
+        if (process.cancelled) {
+            details << phase << " was cancelled.";
+            if (!process.error.empty()) {
+                details << "\n" << process.error;
+            }
+            details << "\nNext: rerun the check when you are ready.";
+            return details.str();
+        }
+        if (process.exitCode != 0) {
+            details << phase << " exited with code "
+                    << process.exitCode << '.';
+            if (!process.output.empty()) {
+                details << "\n\n" << process.output;
+            }
+            if (!process.error.empty()) {
+                details << "\n" << process.error;
+            }
+            details
+                << "\nNext: review the last error above, then rerun the "
+                   "check.";
+            return details.str();
+        }
+        return process.output;
+    }
+
     [[nodiscard]] ProcessResult runVisibleCommands(
         const std::vector<std::vector<std::string>>& commands,
-        const std::string& heading) {
+        const std::string& heading,
+        bool needsElevation = false) {
         terminal_.suspend();
-        std::cout << "\n" << heading << "\n\n" << std::flush;
+        std::cout
+            << "\n[WAITING FOR YOU] " << heading << "\n"
+            << "Installer output and prompts appear below. This console "
+               "continues automatically when the installer finishes.\n"
+            << "Press Ctrl+C to cancel the active installer safely.\n\n"
+            << std::flush;
         ProcessResult latest;
         for (const auto& command : commands) {
-            std::cout << "> " << displayCommand(command) << "\n" << std::flush;
-            latest = runner_.run(command, sourceRoot_, false);
+            auto executableCommand = command;
+#ifdef _WIN32
+            const auto executable = command.empty()
+                ? std::optional<std::filesystem::path>{}
+                : resolveInstallerExecutable(
+                      command.front(), needsElevation);
+            if (!executable) {
+                latest.error = needsElevation
+                    ? "Lumen could not verify a protected machine-level "
+                      "package manager, so administrator permission was not "
+                      "requested. Repair the manager or use its official "
+                      "setup guide."
+                    : "Lumen could not locate the selected installer.";
+                break;
+            }
+            executableCommand.front() = pathArgument(*executable);
+#endif
+            const auto log = installLogCheckpoint(executableCommand);
+            std::cout << "> " << displayCommand(executableCommand) << "\n"
+                      << std::flush;
+#ifdef _WIN32
+            const bool requestElevation = shouldRequestAdministrator(
+                needsElevation, processIsElevated());
+            if (requestElevation) {
+                std::cout
+                    << "Windows will now ask for administrator permission. "
+                       "Download progress will appear in the administrator "
+                       "window; this console will return when it finishes.\n"
+                    << std::flush;
+            }
+#else
+            const bool requestElevation = false;
+#endif
+            long long heartbeatBucket{-1};
+            const auto progress = [&](const ProcessProgress& update) {
+                const long long bucket = update.elapsedMs / 5000;
+                if (bucket <= heartbeatBucket) return;
+                heartbeatBucket = bucket;
+                if (bucket == 0) return;
+                std::cout
+                    << "\n[STILL WORKING] Installer active — "
+                    << update.elapsedMs / 1000 << "s elapsed";
+                if (update.cancelling) {
+                    std::cout << " — stopping safely";
+                }
+                std::cout << "\n" << std::flush;
+            };
+            latest = runner_.run(
+                executableCommand, sourceRoot_, false, requestElevation,
+                progress);
+            if (log
+                && (!latest.launched
+                    || !successfulInstallExitCode(latest.exitCode))) {
+                latest.output = readFileFromOffset(log->path, log->offset);
+                latest.diagnosticLog = log->path;
+            }
             if (!latest.launched || latest.cancelled
-                || latest.exitCode != 0) {
+                || !successfulInstallExitCode(latest.exitCode)) {
                 break;
             }
         }
+#ifdef _WIN32
+        if (latest.launched && !latest.cancelled
+            && successfulInstallExitCode(latest.exitCode)) {
+            std::cout << "\nInstaller finished. Refreshing this console's "
+                         "environment...\n";
+            const bool refreshed = refreshProcessEnvironment();
+            std::cout
+                << (refreshed
+                        ? "Environment refreshed. Continuing in this "
+                          "console.\n"
+                        : "Some environment values could not be reloaded. "
+                          "Lumen will also check standard install "
+                          "locations.\n")
+                << std::flush;
+        }
+#endif
         terminal_.resume();
         return latest;
+    }
+
+    [[nodiscard]] std::string showInstallFailure(
+        const std::string& title,
+        const ProcessResult& process) {
+        const std::string details = summarizeInstallFailure(
+            process.output, process.error, process.exitCode);
+        const std::string logDetails = process.diagnosticLog.empty()
+            ? std::string{}
+            : "\n\nFull installer log:\n"
+                + pathArgument(process.diagnosticLog);
+        showStateMessage(
+            ActivityState::NeedsAttention,
+            title,
+            details + logDetails,
+            "Choose another installation method or try again after fixing "
+            "the reason above.");
+        return details + logDetails;
+    }
+
+    [[nodiscard]] std::string showExecutableNotFound(
+        const std::string& displayName,
+        const std::string& executableName) {
+#ifdef _WIN32
+        const std::string details =
+            displayName
+            + " setup finished, but Lumen could not locate '"
+            + executableName
+            + "' after reloading the machine and user PATH and checking "
+              "standard package-manager locations.";
+        const std::string guidance =
+            "You do not need to restart Codex. Lumen will check again when "
+            "you rerun this test. If you want to use the tool from a "
+            "separate, already-running terminal too, refresh that shell's "
+            "environment.";
+#else
+        const std::string details =
+            displayName
+            + " setup finished, but Lumen could not locate '"
+            + executableName
+            + "' on PATH or in standard package-manager locations.";
+        const std::string guidance =
+            "Finish any remaining installer prompts, then start a new "
+            "console session and rerun this test.";
+#endif
+        showStateMessage(
+            ActivityState::NeedsAttention,
+            "One setup step still needs attention",
+            details,
+            guidance);
+        return details + "\n" + guidance;
     }
 
     [[nodiscard]] GuidedInstallResult installMissingDependency(
@@ -942,13 +1939,15 @@ private:
         std::string_view manualSetupUrl) {
         const auto managers =
             packageManagerCatalog(dependency, currentPlatform());
+        std::string setupNotice;
         while (true) {
+            static_cast<void>(refreshProcessEnvironment());
             std::vector<std::string> installedIds;
             std::vector<MenuOption> options;
             options.reserve(managers.size() + 2);
             for (const auto& manager : managers) {
                 const bool installed =
-                    findExecutable(manager.executable).has_value();
+                    findPackageManagerExecutable(manager).has_value();
                 if (installed) installedIds.push_back(manager.id);
                 std::string label = manager.displayName
                     + (installed ? " [installed]" : " [not installed]");
@@ -985,6 +1984,9 @@ private:
             const int selected = chooseMenu(
                 terminal_, dependencyName + " is needed\n\n"
                     + inventory
+                    + (setupNotice.empty()
+                           ? std::string{}
+                           : "\n+ DONE  " + setupNotice + "\n")
                     + "\nChoose how you would like to continue:",
                 options);
             if (selected < 0
@@ -1002,56 +2004,92 @@ private:
                     continue;
                 }
                 if (!openUrl(std::string(manualSetupUrl))) {
+                    showStateMessage(
+                        ActivityState::NeedsAttention,
+                        "The setup guide could not be opened",
+                        "Lumen asked the operating system to open the "
+                        "official setup page, but no browser accepted it.",
+                        "Open the official URL manually, then rerun this "
+                        "check.");
                     return {
                         GuidedInstallStatus::Failed,
                         "The official setup guide could not be opened."};
                 }
+                showStateMessage(
+                    ActivityState::Waiting,
+                    "Finish setup in your browser",
+                    "The official " + dependencyName
+                        + " setup guide is open. Complete its steps, then "
+                          "return here.",
+                    "Rerun this check. Lumen will detect the new tool "
+                    "automatically.");
                 return {
-                    GuidedInstallStatus::RestartRequired,
-                    "Complete the official setup, then restart LumenSight "
-                    "Console and run the check again."};
+                    GuidedInstallStatus::AwaitingSetup,
+                    "Complete the official setup, then return to this "
+                    "console and run the check again."
+#ifdef _WIN32
+                    " Lumen will refresh its environment automatically."
+#else
+                    " Start a new console session if the installer changes "
+                    "your shell environment."
+#endif
+                };
             }
 
             const auto& manager =
                 managers[static_cast<std::size_t>(selected)];
             const bool installed =
-                findExecutable(manager.executable).has_value();
+                findPackageManagerExecutable(manager).has_value();
             if (manager.installCommands.empty()) {
-                terminal_.clear();
-                printHeader(terminal_.styled());
-                std::cout << manager.displayName << " cannot install "
-                          << dependencyName << " directly.\n";
+                std::string explanation = manager.displayName
+                    + " cannot install " + dependencyName + " directly.";
                 if (manager.id == "winget"
                     && dependency == DependencyId::Flutter) {
-                    std::cout
-                        << "Flutter currently has no WinGet SDK package. "
-                           "Choose Chocolatey or Scoop instead.\n";
+                    explanation +=
+                        "\nFlutter currently has no WinGet SDK package.";
                 }
-                std::cout << "\nPress any key to return.\n" << std::flush;
-                terminal_.waitForKey();
+                showStateMessage(
+                    ActivityState::NeedsAttention,
+                    "That route is not available",
+                    explanation,
+                    "Choose Chocolatey, Scoop, or the official setup guide.");
                 continue;
             }
 
             if (!installed) {
                 const ManagerSetup setup = managerSetup(manager);
                 if (setup.commands.empty() && setup.setupUrl.empty()) {
-                    terminal_.clear();
-                    printHeader(terminal_.styled());
-                    std::cout
-                        << manager.displayName
-                        << " is part of the operating system and cannot be "
-                           "installed safely by this console.\n\n"
-                        << "Press any key to return.\n" << std::flush;
-                    terminal_.waitForKey();
+                    showStateMessage(
+                        ActivityState::NeedsAttention,
+                        manager.displayName + " is unavailable",
+                        "This operating-system package manager cannot be "
+                        "installed safely by Lumen.",
+                        "Choose another manager or the official setup guide.");
                     continue;
                 }
 
                 std::ostringstream explanation;
                 explanation << "Source: " << setup.sourceDescription << ". ";
                 if (setup.needsElevation) {
+#ifdef _WIN32
+                    explanation << (processIsElevated()
+                        ? "Administrator permission is already active. "
+                        : "Windows will ask for administrator permission. ");
+#else
                     explanation
                         << "The installer may request administrator access. ";
+#endif
                 }
+#ifdef _WIN32
+                if (!setup.commands.empty()
+                    && !setup.commands.front().empty()
+                    && lower(setup.commands.front().front()) == "winget") {
+                    explanation
+                        << "WinGet stays at normal permission and lets the "
+                           "selected installer ask Windows for administrator "
+                           "permission if it is actually needed. ";
+                }
+#endif
                 if (setup.executesRemoteScript) {
                     explanation
                         << "This downloads and runs the manager's official "
@@ -1062,7 +2100,8 @@ private:
                     for (std::size_t index = 0;
                          index < setup.commands.size(); ++index) {
                         if (index != 0) explanation << " then ";
-                        explanation << displayCommand(setup.commands[index]);
+                        explanation << displayInstallCommand(
+                            setup.commands[index], setup.needsElevation);
                     }
                 } else {
                     explanation
@@ -1075,38 +2114,78 @@ private:
                 }
                 if (!setup.setupUrl.empty()) {
                     if (!openUrl(setup.setupUrl)) {
+                        showStateMessage(
+                            ActivityState::NeedsAttention,
+                            manager.displayName
+                                + " setup page could not be opened",
+                            "No browser accepted the official setup page.",
+                            "Open the manager's official site manually or "
+                            "choose another route.");
                         return {
                             GuidedInstallStatus::Failed,
                             "The " + manager.displayName
                                 + " setup page could not be opened."};
                     }
+                    showStateMessage(
+                        ActivityState::Waiting,
+                        "Finish " + manager.displayName
+                            + " setup in your browser",
+                        "The official setup page is open. Complete its "
+                        "instructions, then return here.",
+                        "Rerun this check; Lumen will refresh and detect the "
+                        "manager automatically.");
                     return {
-                        GuidedInstallStatus::RestartRequired,
+                        GuidedInstallStatus::AwaitingSetup,
                         "Finish installing " + manager.displayName
-                            + ", then restart LumenSight Console."};
+                            + ", then rerun the check."
+#ifdef _WIN32
+                            + " No Codex restart is needed."
+#else
+                            + " Start a new console session if the installer "
+                              "changes your shell environment."
+#endif
+                    };
                 }
                 const ProcessResult setupResult = runVisibleCommands(
                     setup.commands, "Installing " + manager.displayName
-                        + ". Follow any prompts shown below.");
-                if (setupResult.cancelled || cancelRequested.load()) {
+                        + ". Follow any prompts shown below.",
+                    setup.needsElevation);
+                if (setupResult.cancelled) {
+                    showStateMessage(
+                        ActivityState::Cancelled,
+                        manager.displayName + " setup was cancelled",
+                        setupResult.error.empty()
+                            ? "No dependency was installed."
+                            : setupResult.error,
+                        "Try again whenever you are ready.");
                     return {
                         GuidedInstallStatus::Cancelled,
-                        manager.displayName + " setup was cancelled."};
+                        setupResult.error.empty()
+                            ? manager.displayName + " setup was cancelled."
+                            : setupResult.error};
                 }
-                if (!setupResult.launched || setupResult.exitCode != 0) {
+                if (!setupResult.launched
+                    || !successfulInstallExitCode(setupResult.exitCode)) {
+                    const std::string failure = showInstallFailure(
+                        manager.displayName + " setup failed.",
+                        setupResult);
                     return {
                         GuidedInstallStatus::Failed,
                         manager.displayName
                             + " setup did not finish successfully. "
-                              "No dependency installation was attempted."};
+                              "No dependency installation was attempted.\n"
+                            + failure};
                 }
-                if (!findExecutable(manager.executable)) {
+                if (!refreshAndFindExecutable(manager.executable)) {
+                    const std::string details = showExecutableNotFound(
+                        manager.displayName, manager.executable);
                     return {
-                        GuidedInstallStatus::RestartRequired,
-                        manager.displayName
-                            + " was set up, but this running console cannot "
-                              "see it yet. Restart the console and try again."};
+                        GuidedInstallStatus::AwaitingSetup,
+                        details};
                 }
+                setupNotice = manager.displayName
+                    + " is ready. Select it below to review and confirm the "
+                      "dependency installation.";
                 continue;
             }
 
@@ -1114,15 +2193,31 @@ private:
             explanation
                 << "Source: " << manager.sourceDescription << ". ";
             if (manager.needsElevation) {
+#ifdef _WIN32
+                explanation << (processIsElevated()
+                    ? "Administrator permission is already active. "
+                    : "Windows will ask for administrator permission. ");
+#else
                 explanation
                     << "The manager may request administrator access. ";
+#endif
             }
+#ifdef _WIN32
+            if (manager.id == "winget") {
+                explanation
+                    << "WinGet stays at normal permission and lets the "
+                       "selected installer ask Windows for administrator "
+                       "permission if it is actually needed. ";
+            }
+#endif
             explanation << "This downloads software and runs: ";
             for (std::size_t index = 0;
                  index < manager.installCommands.size(); ++index) {
                 if (index != 0) explanation << " then ";
                 explanation
-                    << displayCommand(manager.installCommands[index]);
+                    << displayInstallCommand(
+                        manager.installCommands[index],
+                        manager.needsElevation);
             }
             if (!askYesNo(
                     terminal_, "Install " + dependencyName + " with "
@@ -1135,30 +2230,51 @@ private:
                 manager.installCommands,
                 "Installing " + dependencyName + " with "
                     + manager.displayName
-                    + ". Follow any prompts shown below.");
-            if (installResult.cancelled || cancelRequested.load()) {
+                    + ". Follow any prompts shown below.",
+                manager.needsElevation);
+            if (installResult.cancelled) {
+                showStateMessage(
+                    ActivityState::Cancelled,
+                    dependencyName + " installation was cancelled",
+                    installResult.error.empty()
+                        ? "The dependency setup did not finish."
+                        : installResult.error,
+                    "Choose Rerun Checks Needing Attention when you are "
+                    "ready.");
                 return {
                     GuidedInstallStatus::Cancelled,
-                    dependencyName + " installation was cancelled."};
+                    installResult.error.empty()
+                        ? dependencyName + " installation was cancelled."
+                        : installResult.error};
             }
-            if (!installResult.launched || installResult.exitCode != 0) {
+            if (!installResult.launched
+                || !successfulInstallExitCode(installResult.exitCode)) {
+                const std::string failure = showInstallFailure(
+                    dependencyName + " installation failed.",
+                    installResult);
                 return {
                     GuidedInstallStatus::Failed,
                     dependencyName + " was not installed successfully by "
-                        + manager.displayName + "."};
+                        + manager.displayName + ".\n" + failure};
             }
-            if (!findExecutable(expectedExecutable)) {
+            if (!refreshAndFindExecutable(expectedExecutable)) {
+                const std::string details = showExecutableNotFound(
+                    dependencyName, expectedExecutable);
                 return {
-                    GuidedInstallStatus::RestartRequired,
-                    dependencyName
-                        + " appears to be installed, but this running "
-                          "console cannot see it yet. Restart the console "
-                          "and run the check again."};
+                    GuidedInstallStatus::AwaitingSetup,
+                    details};
             }
             return {
                 GuidedInstallStatus::Installed,
                 dependencyName + " was installed with "
-                    + manager.displayName + "."};
+                    + manager.displayName
+#ifdef _WIN32
+                    + ". This console's environment was refreshed and the "
+                      "pending check can continue."
+#else
+                    + ". The pending check can continue."
+#endif
+            };
         }
     }
 
@@ -1199,6 +2315,13 @@ private:
         const std::vector<CheckSpec>& checks,
         const std::vector<CheckResult>& results,
         std::size_t active) {
+        if (!terminal_.fancy()) {
+            std::cout
+                << "\n[STARTING " << active + 1 << '/' << checks.size()
+                << "] " << checks[active].entry.displayName << "\n"
+                << std::flush;
+            return;
+        }
         terminal_.clear();
         printHeader(terminal_.styled());
         std::cout << "Running checks\n\n";
@@ -1231,7 +2354,7 @@ private:
             return result;
         }
         std::vector<std::string> arguments{
-            ctest->string(), "--test-dir", buildRoot_.string(),
+            pathArgument(*ctest), "--test-dir", pathArgument(buildRoot_),
             "-R", "^" + escapeRegex(check.entry.name) + "$",
             "--output-on-failure"};
         if (!configuration_.empty()) {
@@ -1239,11 +2362,15 @@ private:
             arguments.push_back(configuration_);
         }
         const auto started = Clock::now();
-        const ProcessResult process =
-            runner_.run(std::move(arguments), buildRoot_);
+        const ProcessResult process = runCapturedActivity(
+            std::move(arguments), buildRoot_,
+            check.entry.displayName,
+            "ctest -R " + check.entry.name,
+            "Running the selected compiled project check.");
         result.durationMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             Clock::now() - started).count();
-        result.details = process.output;
+        result.details = processResultDetails(
+            check.entry.displayName, process);
         if (!process.launched) {
             result.status = CheckStatus::Incomplete;
             result.details = process.error;
@@ -1259,7 +2386,7 @@ private:
     [[nodiscard]] CheckResult runGuide(const CheckSpec& check) {
         CheckResult result;
         result.check = check.entry;
-        auto npm = findExecutable("npm");
+        auto npm = refreshAndFindExecutable("npm");
         if (!npm) {
             const GuidedInstallResult installation =
                 installMissingDependency(
@@ -1270,7 +2397,7 @@ private:
                 result.status = CheckStatus::Cancelled;
                 return result;
             }
-            npm = findExecutable("npm");
+            npm = refreshAndFindExecutable("npm");
             if (!npm) {
                 result.status = CheckStatus::Incomplete;
                 return result;
@@ -1278,14 +2405,17 @@ private:
         }
         const auto started = Clock::now();
         const auto guideRoot = sourceRoot_ / "guide-site";
-        const ProcessResult tests =
-            runner_.run({npm->string(), "test"}, guideRoot);
-        result.details = tests.output;
-        result.status = tests.cancelled
-            ? CheckStatus::Cancelled
-            : tests.launched && tests.exitCode == 0
-            ? CheckStatus::Passed : CheckStatus::Failed;
-        if (!tests.error.empty()) result.details += tests.error;
+        const ProcessResult tests = runCapturedActivity(
+            {pathArgument(*npm), "test"}, guideRoot,
+            "Operator guide tests", "npm test",
+            "Building and validating the operator guide.");
+        result.details =
+            processResultDetails("Operator guide tests", tests);
+        result.status = !tests.launched
+            ? CheckStatus::Incomplete
+            : tests.cancelled ? CheckStatus::Cancelled
+            : tests.exitCode == 0 ? CheckStatus::Passed
+            : CheckStatus::Failed;
         result.durationMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             Clock::now() - started).count();
         return result;
@@ -1294,7 +2424,7 @@ private:
     [[nodiscard]] CheckResult runMobile(const CheckSpec& check) {
         CheckResult result;
         result.check = check.entry;
-        auto flutter = findExecutable("flutter");
+        auto flutter = refreshAndFindExecutable("flutter");
         if (!flutter) {
             const GuidedInstallResult installation =
                 installMissingDependency(
@@ -1305,7 +2435,7 @@ private:
                 result.status = CheckStatus::Cancelled;
                 return result;
             }
-            flutter = findExecutable("flutter");
+            flutter = refreshAndFindExecutable("flutter");
             if (!flutter) {
                 result.status = CheckStatus::Incomplete;
                 return result;
@@ -1323,27 +2453,39 @@ private:
                     "Mobile package preparation was declined.";
                 return result;
             }
-            const ProcessResult packages = runner_.run(
-                {flutter->string(), "pub", "get"}, mobileRoot);
-            result.details = packages.output;
+            const ProcessResult packages = runCapturedActivity(
+                {pathArgument(*flutter), "pub", "get"}, mobileRoot,
+                "Preparing mobile packages", "flutter pub get",
+                "Resolving and downloading the packages required by the "
+                "mobile app. The first run can take several minutes.");
+            result.details = processResultDetails(
+                "Mobile package preparation", packages);
             if (!packages.launched || packages.exitCode != 0) {
-                result.status = packages.cancelled
+                result.status = !packages.launched
+                    ? CheckStatus::Incomplete
+                    : packages.cancelled
                     ? CheckStatus::Cancelled : CheckStatus::Failed;
-                if (!packages.error.empty()) result.details += packages.error;
                 return result;
             }
         }
         const auto started = Clock::now();
-        const ProcessResult tests =
-            runner_.run({flutter->string(), "test", "--no-pub"}, mobileRoot);
+        const ProcessResult tests = runCapturedActivity(
+            {pathArgument(*flutter), "test", "--no-pub"}, mobileRoot,
+            "Mobile capture app tests", "flutter test --no-pub",
+            "Running the Flutter test suite with the prepared packages.");
         result.durationMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             Clock::now() - started).count();
-        result.details += tests.output;
-        if (!tests.error.empty()) result.details += tests.error;
-        result.status = tests.cancelled
-            ? CheckStatus::Cancelled
-            : tests.launched && tests.exitCode == 0
-            ? CheckStatus::Passed : CheckStatus::Failed;
+        const std::string testDetails =
+            processResultDetails("Mobile capture app tests", tests);
+        if (!result.details.empty() && !testDetails.empty()) {
+            result.details += "\n\n";
+        }
+        result.details += testDetails;
+        result.status = !tests.launched
+            ? CheckStatus::Incomplete
+            : tests.cancelled ? CheckStatus::Cancelled
+            : tests.exitCode == 0 ? CheckStatus::Passed
+            : CheckStatus::Failed;
         return result;
     }
 
@@ -1353,22 +2495,68 @@ private:
         return runCTest(check);
     }
 
+    [[nodiscard]] std::string resultMenuTitle(
+        const std::vector<CheckResult>& results) const {
+        std::size_t passed{};
+        std::size_t failed{};
+        std::size_t incomplete{};
+        std::size_t cancelled{};
+        for (const auto& result : results) {
+            switch (result.status) {
+            case CheckStatus::Passed: ++passed; break;
+            case CheckStatus::Failed: ++failed; break;
+            case CheckStatus::Incomplete: ++incomplete; break;
+            case CheckStatus::Cancelled: ++cancelled; break;
+            }
+        }
+        std::ostringstream title;
+        if (failed > 0) {
+            title << "Some checks need attention.";
+        } else if (incomplete > 0) {
+            title << "Some checks still need a setup step.";
+        } else if (cancelled > 0) {
+            title << "The run was cancelled safely.";
+        } else {
+            title << "Everything looks good.";
+        }
+        title << "\n\n  " << passed << " passed";
+        if (failed > 0) title << "  |  " << failed << " failed";
+        if (incomplete > 0) {
+            title << "  |  " << incomplete << " incomplete";
+        }
+        if (cancelled > 0) {
+            title << "  |  " << cancelled << " cancelled";
+        }
+        std::size_t shown{};
+        for (const auto& result : results) {
+            if (result.status == CheckStatus::Passed) continue;
+            if (shown++ == 0) title << '\n';
+            if (shown > 4) {
+                title << "\n  ...and more. Open Technical Details.";
+                break;
+            }
+            title << "\n  " << statusText(result.status) << "  "
+                  << result.check.displayName;
+        }
+        return title.str();
+    }
+
     void runChecks(std::vector<CheckSpec> checks) {
         if (checks.empty()) {
-            terminal_.clear();
-            printHeader(terminal_.styled());
-            std::cout
-                << "No tests are available in this build.\n"
-                << "Configure the project with BUILD_TESTING=ON and rebuild it.\n\n"
-                << "Press Enter to return.\n";
-            terminal_.waitForKey();
+            showStateMessage(
+                ActivityState::NeedsAttention,
+                "No checks were selected",
+                "Choose one or more checks before starting a run.",
+                "Return to Choose Tests and select at least one item.");
             return;
         }
 
         while (!checks.empty()) {
             cancelRequested.store(false);
             std::vector<CheckResult> results;
+            totalSteps_ = checks.size();
             for (std::size_t index = 0; index < checks.size(); ++index) {
+                activeStep_ = index;
                 renderProgress(checks, results, index);
                 results.push_back(runOne(checks[index]));
                 if (results.back().status == CheckStatus::Cancelled
@@ -1387,14 +2575,6 @@ private:
                 results.begin(), results.end(), [](const CheckResult& result) {
                     return result.status == CheckStatus::Passed;
                 });
-            const bool hasIncomplete = std::any_of(
-                results.begin(), results.end(), [](const CheckResult& result) {
-                    return result.status == CheckStatus::Incomplete;
-                });
-            const bool hasFailure = std::any_of(
-                results.begin(), results.end(), [](const CheckResult& result) {
-                    return result.status == CheckStatus::Failed;
-                });
 
             std::vector<MenuOption> actions{
                 {"Back to Dashboard", "Return to the main menu.", 'b'},
@@ -1410,16 +2590,7 @@ private:
                 "Save Report",
                 "Write a text report into the project's work folder.", 's'});
 
-            std::string title;
-            if (allPassed) {
-                title = "Everything looks good.";
-            } else if (hasFailure) {
-                title = "Some checks need attention.";
-            } else if (hasIncomplete) {
-                title = "The requested check is incomplete.";
-            } else {
-                title = "The check was cancelled.";
-            }
+            const std::string title = resultMenuTitle(results);
             bool rerun{};
             while (true) {
                 const int action = chooseMenu(terminal_, title, actions);
@@ -1451,9 +2622,12 @@ private:
     }
 
     void showDetails(const std::vector<CheckResult>& results) {
-        terminal_.clear();
+        terminal_.suspend();
+        std::cout << "\n";
         printHeader(terminal_.styled());
-        std::cout << "Technical details\n\n";
+        std::cout
+            << "TECHNICAL DETAILS\n"
+            << "Scroll to review the complete captured output.\n\n";
         bool printed{};
         for (const auto& result : results) {
             if (result.status == CheckStatus::Passed) continue;
@@ -1468,8 +2642,9 @@ private:
         if (!printed) {
             std::cout << "All checks passed; there are no errors to show.\n";
         }
-        std::cout << "Press any key to return.\n" << std::flush;
+        std::cout << terminal_.continuePrompt() << "\n" << std::flush;
         terminal_.waitForKey();
+        terminal_.resume();
     }
 
     void saveReport(const std::vector<CheckResult>& results) {
@@ -1490,15 +2665,25 @@ private:
         const auto path = work / filename.str();
         std::ofstream output(path);
         if (output) output << renderTextReport(results);
-        terminal_.clear();
-        printHeader(terminal_.styled());
-        if (output) {
-            std::cout << "Report saved to:\n" << path.string() << "\n";
+        const bool saved = output.good();
+        output.close();
+        if (saved) {
+            showStateMessage(
+                ActivityState::Done,
+                "Report saved",
+                pathArgument(path),
+                "Share this file with anyone helping investigate a check.");
         } else {
-            std::cout << "The report could not be saved.\n";
+            std::string reason = error
+                ? error.message()
+                : "The destination could not be written.";
+            showStateMessage(
+                ActivityState::NeedsAttention,
+                "Report could not be saved",
+                "Reason: " + reason,
+                "Check that the project work folder is writable, then try "
+                "again.");
         }
-        std::cout << "\nPress any key to return.\n" << std::flush;
-        terminal_.waitForKey();
     }
 
     void chooseTests() {
@@ -1540,12 +2725,22 @@ private:
                     }
                 }
             }
+            if (selected.empty()) {
+                showStateMessage(
+                    ActivityState::NeedsAttention,
+                    "No checks were selected",
+                    "No valid check numbers were found in that selection.",
+                    "Return to Choose Tests and enter numbers such as 1,3,5, "
+                    "or type all.");
+                return;
+            }
             runChecks(std::move(selected));
             return;
         }
 
         std::vector<bool> selected(available.size(), false);
         std::size_t active{};
+        std::string selectionNotice;
         while (true) {
             terminal_.clear();
             printHeader(terminal_.styled());
@@ -1562,7 +2757,10 @@ private:
             }
             std::cout << renderSelectionMenu(
                              "Choose Tests\nThe > marker is keyboard focus; "
-                             "[x] means selected to run.",
+                             "[x] means selected to run."
+                                 + (selectionNotice.empty()
+                                        ? std::string{}
+                                        : "\n\n! " + selectionNotice),
                              items, static_cast<int>(active),
                              terminal_.styled(),
                              "Up/Down navigate   Space toggle   "
@@ -1575,6 +2773,7 @@ private:
                 active = (active + 1) % available.size();
             } else if (key.kind == KeyKind::Space) {
                 selected[active] = !selected[active];
+                selectionNotice.clear();
             } else if (key.kind == KeyKind::Character
                        && std::tolower(static_cast<unsigned char>(
                               key.character)) == 'a') {
@@ -1582,10 +2781,16 @@ private:
                     std::all_of(selected.begin(), selected.end(),
                                 [](bool value) { return value; });
                 std::fill(selected.begin(), selected.end(), !allSelected);
+                selectionNotice.clear();
             } else if (key.kind == KeyKind::Enter) {
                 std::vector<CheckSpec> checks;
                 for (std::size_t index = 0; index < available.size(); ++index) {
                     if (selected[index]) checks.push_back(available[index]);
+                }
+                if (checks.empty()) {
+                    selectionNotice =
+                        "Select at least one check before starting.";
+                    continue;
                 }
                 runChecks(std::move(checks));
                 return;
@@ -1594,6 +2799,212 @@ private:
                 return;
             }
         }
+    }
+
+    void openGuide() {
+        totalSteps_ = 2;
+        activeStep_ = 0;
+        auto npm = refreshAndFindExecutable("npm");
+        if (!npm) {
+            const GuidedInstallResult installation =
+                installMissingDependency(
+                    DependencyId::NodeJs, "Node.js and npm", "npm",
+                    nodeSetupUrl);
+            if (installation.status == GuidedInstallStatus::Declined) {
+                showStateMessage(
+                    ActivityState::Cancelled,
+                    "The guide was not opened",
+                    "Node.js setup was skipped. No changes were made.",
+                    "Choose Open Guide whenever you are ready.");
+                return;
+            }
+            if (installation.status != GuidedInstallStatus::Installed) {
+                return;
+            }
+            npm = refreshAndFindExecutable("npm");
+        }
+        const auto node = refreshAndFindExecutable("node");
+        if (!npm || !node) {
+            showStateMessage(
+                ActivityState::NeedsAttention,
+                "Node.js is still needed",
+                "Lumen could not locate both Node.js and npm after "
+                "refreshing this console.",
+                "Finish Node.js setup, then choose Open Guide again.");
+            return;
+        }
+
+        const std::filesystem::path guideRoot =
+            sourceRoot_ / "guide-site";
+        const std::filesystem::path serverScript =
+            guideRoot / "scripts/serve.mjs";
+        if (!std::filesystem::is_regular_file(
+                guideRoot / "package.json")
+            || !std::filesystem::is_regular_file(serverScript)) {
+            showStateMessage(
+                ActivityState::NeedsAttention,
+                "The guide files are incomplete",
+                "Lumen could not find the guide build or preview files.",
+                "Restore the guide-site folder, then choose Open Guide "
+                "again.");
+            return;
+        }
+
+        const ProcessResult build = runCapturedActivity(
+            {pathArgument(*npm), "run", "build"}, guideRoot,
+            "Preparing the visual guide", "npm run build",
+            "Creating the latest local copy. Nothing is uploaded.");
+        if (!build.launched || build.cancelled || build.exitCode != 0) {
+            showStateMessage(
+                build.cancelled
+                    ? ActivityState::Cancelled
+                    : ActivityState::NeedsAttention,
+                build.cancelled
+                    ? "Guide preparation was stopped"
+                    : "The guide could not be prepared",
+                processResultDetails("Guide preparation", build),
+                build.cancelled
+                    ? "Choose Open Guide to try again."
+                    : "Review the reason above, then try again.");
+            return;
+        }
+
+        activeStep_ = 1;
+        ActivityView activity;
+        activity.state = ActivityState::Running;
+        activity.title = "Starting the visual guide";
+        activity.command = "Private local preview";
+        activity.detail =
+            "Making the guide available only on this computer.";
+        activity.completedSteps = activeStep_;
+        activity.totalSteps = totalSteps_;
+        activity.cancellable = true;
+
+        std::optional<std::string> guideUrl;
+        bool browserOpened{};
+        bool stopRequested{};
+        bool readyPrinted{};
+        std::size_t animationFrame{};
+        long long lastPlainBucket{-1};
+        if (terminal_.fancy()) {
+            renderActivityFrame(activity, animationFrame);
+        } else {
+            std::cout << "\n"
+                      << renderActivityView(activity, 0, false)
+                      << std::flush;
+            lastPlainBucket = 0;
+        }
+
+        const auto progress = [&](const ProcessProgress& update) {
+            activity.elapsedMs = update.elapsedMs;
+            activity.latestOutput =
+                latestActivityLine(update.outputTail);
+            if (!guideUrl) {
+                guideUrl = guideSiteUrlFromOutput(update.outputTail);
+                if (guideUrl) {
+                    browserOpened = openUrl(*guideUrl);
+                    activity.state = ActivityState::Waiting;
+                    activity.title = browserOpened
+                        ? "The guide is open in your browser"
+                        : "The guide is ready";
+                    activity.command = *guideUrl;
+                    activity.detail = browserOpened
+                        ? "Explore the guide at your own pace. Press O to "
+                          "open it again, or Q / Esc to close the local "
+                          "preview and return."
+                        : "The browser did not open automatically. Press O "
+                          "to try again, or copy the address above. Press "
+                          "Q / Esc to close the preview.";
+                    activity.cancellable = false;
+                }
+            }
+
+            const GuideKeyAction action = terminal_.guideAction();
+            if (action == GuideKeyAction::OpenBrowser && guideUrl) {
+                browserOpened = openUrl(*guideUrl);
+                activity.title = browserOpened
+                    ? "The guide is open in your browser"
+                    : "The guide is ready";
+                activity.detail = browserOpened
+                    ? "The guide was opened again. Press O to reopen it, "
+                      "or Q / Esc to close the local preview and return."
+                    : "The browser still could not open automatically. "
+                      "Copy the address above into any browser, or press "
+                      "Q / Esc to return.";
+            } else if (action == GuideKeyAction::Stop) {
+                stopRequested = true;
+                cancelRequested.store(true);
+                activity.state = ActivityState::Running;
+                activity.title = "Closing the visual guide";
+                activity.command.clear();
+                activity.detail =
+                    "Stopping the private local preview safely.";
+                activity.cancellable = false;
+            }
+
+            if (terminal_.fancy()) {
+                renderActivityFrame(activity, ++animationFrame);
+                return;
+            }
+            if (guideUrl && !readyPrinted) {
+                readyPrinted = true;
+                std::cout
+                    << "\n[WAITING FOR YOU] The guide is ready at "
+                    << *guideUrl << "\n"
+                    << (browserOpened
+                            ? "The browser was opened automatically. "
+                            : "Copy this address into a browser. ")
+                    << "Press Ctrl+C to close the guide and return.\n"
+                    << std::flush;
+            }
+            const long long bucket = update.elapsedMs / 5000;
+            if (bucket > lastPlainBucket) {
+                lastPlainBucket = bucket;
+                std::cout
+                    << "[STILL RUNNING] Local guide preview — "
+                    << update.elapsedMs / 1000 << "s elapsed\n"
+                    << std::flush;
+            }
+        };
+
+        const ProcessResult server = runner_.run(
+            {
+                pathArgument(*node),
+                pathArgument(serverScript),
+                "dist",
+            },
+            guideRoot, true, false, progress);
+        const bool stoppedNormally =
+            (stopRequested || (guideUrl && server.cancelled));
+        cancelRequested.store(false);
+
+        if (stoppedNormally) {
+            showStateMessage(
+                ActivityState::Done,
+                "Guide closed",
+                "The private local preview was stopped. Nothing remains "
+                "running in the background.",
+                "Return to the dashboard or open the guide again later.");
+            return;
+        }
+        if (!guideUrl || !server.launched || server.exitCode != 0) {
+            showStateMessage(
+                server.cancelled
+                    ? ActivityState::Cancelled
+                    : ActivityState::NeedsAttention,
+                server.cancelled
+                    ? "Guide startup was stopped"
+                    : "The guide could not start",
+                processResultDetails("Local guide preview", server),
+                "Choose Open Guide to try again. Lumen will select another "
+                "private port automatically if the usual one is busy.");
+            return;
+        }
+        showStateMessage(
+            ActivityState::Done,
+            "Guide preview finished",
+            "The local guide server closed normally.",
+            "Choose Open Guide to launch it again.");
     }
 
     [[nodiscard]] std::optional<std::filesystem::path> editorPath(
@@ -1620,49 +3031,102 @@ private:
 #endif
         if (!editor) editor = editorPath("lumen_editor");
         if (!editor) {
-            terminal_.clear();
-            printHeader(terminal_.styled());
-            std::cout
-                << "The editor is not available in this build.\n"
-                << "Build the lumen_editor target, then try again.\n\n"
-                << "Press any key to return.\n";
-            terminal_.waitForKey();
+            showStateMessage(
+                ActivityState::NeedsAttention,
+                "The editor is not available",
+                "This build does not contain the native or portable editor.",
+                "Build the lumen_editor target, then choose Open Editor "
+                "again.");
             return;
         }
-        terminal_.suspend();
-        std::cout << "Opening the Light Engine editor...\n" << std::flush;
-        const ProcessResult launched =
-            runner_.run({editor->string()}, sourceRoot_, false);
-        if (launched.launched) {
-            std::cout
-                << "The editor has closed. Returning to LumenSight Console.\n";
-        } else {
-            std::cout << "The editor could not be opened: "
-                      << launched.error << "\n";
-#ifdef _WIN32
-            const auto portable = selectedNative
-                ? editorPath("lumen_editor") : std::nullopt;
-            if (portable) {
+
+        const auto launchEditor =
+            [&](const std::filesystem::path& executable,
+                const std::string& displayName) {
+                terminal_.suspend();
+                std::cout
+                    << "\n[WAITING FOR YOU] Opening " << displayName << "\n"
+                    << "The editor will appear in its own window. Close it "
+                       "to return to LumenSight Console.\n"
+                    << "Press Ctrl+C here to stop the editor process.\n"
+                    << std::flush;
+                long long heartbeatBucket{-1};
+                const auto progress =
+                    [&](const ProcessProgress& update) {
+                        const long long bucket = update.elapsedMs / 15000;
+                        if (bucket <= heartbeatBucket) return;
+                        heartbeatBucket = bucket;
+                        if (bucket == 0) return;
+                        std::cout
+                            << "[STILL OPEN] " << displayName << " — "
+                            << update.elapsedMs / 1000 << "s elapsed";
+                        if (update.cancelling) {
+                            std::cout << " — stopping safely";
+                        }
+                        std::cout << "\n" << std::flush;
+                    };
+                ProcessResult result = runner_.run(
+                    {pathArgument(executable)}, sourceRoot_, false, false,
+                    progress);
                 terminal_.resume();
-                if (askYesNo(
-                        terminal_, "Open the portable editor?",
-                        "The graphical editor did not start. Try the "
-                        "portable editor instead?")) {
-                    terminal_.suspend();
-                    static_cast<void>(
-                        runner_.run({portable->string()}, sourceRoot_, false));
-                } else {
-                    terminal_.suspend();
-                }
+                return result;
+            };
+
+        ProcessResult launched = launchEditor(
+            *editor,
+            selectedNative
+                ? "the Light Engine editor"
+                : "the portable Light Engine editor");
+        if (launched.cancelled) {
+            showStateMessage(
+                ActivityState::Cancelled,
+                "The editor was closed",
+                "The editor process was stopped safely.",
+                "Choose Open Editor whenever you want to return.");
+            return;
+        }
+        if (launched.launched && launched.exitCode == 0) {
+            return;
+        }
+
+        std::string failure = launched.launched
+            ? "The editor closed with exit code "
+                + std::to_string(launched.exitCode) + "."
+            : "The editor could not be started. "
+                + (launched.error.empty()
+                       ? std::string{"No additional reason was provided."}
+                       : launched.error);
+#ifdef _WIN32
+        const auto portable = selectedNative
+            ? editorPath("lumen_editor") : std::nullopt;
+        if (portable
+            && askYesNo(
+                terminal_, "Open the portable editor instead?",
+                failure
+                    + " The portable editor is available as a fallback.")) {
+            launched = launchEditor(
+                *portable, "the portable Light Engine editor");
+            if (launched.launched && launched.exitCode == 0) return;
+            if (launched.cancelled) {
+                showStateMessage(
+                    ActivityState::Cancelled,
+                    "The portable editor was closed",
+                    "The editor process was stopped safely.");
+                return;
             }
+            failure = launched.launched
+                ? "The portable editor closed with exit code "
+                    + std::to_string(launched.exitCode) + "."
+                : "The portable editor could not be started. "
+                    + launched.error;
+        }
 #endif
-        }
-        if (!terminal_.fancy()) {
-            std::cout << "Press Enter to continue.\n";
-            std::string ignored;
-            std::getline(std::cin, ignored);
-        }
-        terminal_.resume();
+        showStateMessage(
+            ActivityState::NeedsAttention,
+            "The editor could not stay open",
+            failure,
+            "Rebuild the editor target or open Technical Details from the "
+            "build system.");
     }
 
     void showHelp() {
@@ -1681,13 +3145,31 @@ private:
             << "  Lumen shows which package managers are installed and can "
                "install the tool\n"
             << "  after showing the exact command and asking permission.\n\n"
+            << "  Required Windows administrator access is requested through "
+               "the normal security\n"
+            << "  prompt. Download progress remains visible, and a failed "
+               "install shows its reason.\n\n"
+            << "Activity states\n"
+            << "  RUNNING shows an animated heartbeat, elapsed time, the "
+               "current step, and recent\n"
+            << "  output. WAITING FOR YOU means a browser, installer, or "
+               "editor may need you.\n"
+            << "  DONE, NEEDS ATTENTION, and CANCELLED always explain what "
+               "happened and what\n"
+            << "  to do next. Ctrl+C safely cancels an active command.\n\n"
             << "Open Editor\n"
             << "  Opens the graphical Windows editor when available, otherwise "
                "the portable editor.\n\n"
+            << "Open Guide\n"
+            << "  Builds the latest illustrated guide, opens it privately in "
+               "your browser, and\n"
+            << "  keeps its address visible. Press O to reopen the browser or "
+               "Q / Esc to close\n"
+            << "  the preview and return; nothing is left running afterward.\n\n"
             << "A failed check does not change your project. Open Technical "
                "Details or save a\n"
             << "report if someone helping you needs more information.\n\n"
-            << "Press any key to return.\n" << std::flush;
+            << terminal_.continuePrompt() << "\n" << std::flush;
         terminal_.waitForKey();
     }
 
@@ -1698,6 +3180,8 @@ private:
     std::filesystem::path sourceRoot_;
     std::string configuration_;
     std::vector<CatalogEntry> catalog_;
+    std::size_t activeStep_{};
+    std::size_t totalSteps_{};
 };
 
 } // namespace
@@ -1800,7 +3284,7 @@ std::vector<PackageManagerInfo> packageManagerCatalog(
                 {"winget", "WinGet", "winget", "", {}, false,
                  "WinGet community catalog"},
                 {"chocolatey", "Chocolatey", "choco", "Flutter SDK",
-                 {{"choco", "install", "flutter", "-y", "--no-progress"}},
+                 {{"choco", "install", "flutter", "-y"}},
                  true, "Chocolatey Community Repository"},
                 {"scoop", "Scoop", "scoop", "Flutter SDK",
                  {{"scoop", "bucket", "add", "extras"},
@@ -1814,9 +3298,9 @@ std::vector<PackageManagerInfo> packageManagerCatalog(
                "OpenJS.NodeJS.LTS", "--source", "winget",
                "--accept-source-agreements",
                "--accept-package-agreements"}},
-             true, "WinGet community catalog"},
+             false, "WinGet community catalog"},
             {"chocolatey", "Chocolatey", "choco", "Node.js LTS",
-             {{"choco", "install", "nodejs-lts", "-y", "--no-progress"}},
+             {{"choco", "install", "nodejs-lts", "-y"}},
              true, "Chocolatey Community Repository"},
             {"scoop", "Scoop", "scoop", "Node.js LTS",
              {{"scoop", "install", "nodejs-lts"}},
@@ -1961,6 +3445,347 @@ std::string renderSelectionMenu(
         }
     }
     return output.str();
+}
+
+std::string latestActivityLine(
+    const std::string& processOutput,
+    std::size_t maximumLength) {
+    std::string cleaned;
+    cleaned.reserve(processOutput.size());
+    int escapeState{};
+    for (std::size_t index = 0; index < processOutput.size(); ++index) {
+        const unsigned char character =
+            static_cast<unsigned char>(processOutput[index]);
+        if (escapeState == 1) {
+            escapeState = character == '[' ? 2 : 0;
+            continue;
+        }
+        if (escapeState == 2) {
+            if (character >= 0x40 && character <= 0x7e) {
+                escapeState = 0;
+            }
+            continue;
+        }
+        if (character == 0x1b) {
+            escapeState = 1;
+            continue;
+        }
+        if (character == '\r') {
+            cleaned.push_back('\n');
+        } else if (character == '\n' || character == '\t'
+                   || character >= 0x20) {
+            cleaned.push_back(static_cast<char>(character));
+        }
+    }
+
+    std::istringstream lines(cleaned);
+    std::string line;
+    std::string latest;
+    while (std::getline(lines, line)) {
+        line = trim(std::move(line));
+        if (!line.empty()) latest = std::move(line);
+    }
+    if (maximumLength == 0) return {};
+    if (latest.size() > maximumLength) {
+        if (maximumLength <= 3) return latest.substr(0, maximumLength);
+        latest.resize(maximumLength - 3);
+        latest += "...";
+    }
+    return latest;
+}
+
+std::optional<std::string> guideSiteUrlFromOutput(
+    const std::string& processOutput) {
+    constexpr std::string_view marker = "LUMEN_GUIDE_READY ";
+    const std::size_t markerPosition = processOutput.rfind(marker);
+    if (markerPosition == std::string::npos) return std::nullopt;
+    const std::size_t urlStart = markerPosition + marker.size();
+    const std::size_t urlEnd =
+        processOutput.find_first_of(" \t\r\n", urlStart);
+    const std::string url = processOutput.substr(
+        urlStart,
+        urlEnd == std::string::npos
+            ? std::string::npos : urlEnd - urlStart);
+    constexpr std::string_view localPrefix = "http://127.0.0.1:";
+    if (url.rfind(localPrefix, 0) != 0) return std::nullopt;
+    const std::string port = url.substr(localPrefix.size());
+    if (port.empty() || port.size() > 5
+        || !std::all_of(
+            port.begin(), port.end(),
+            [](unsigned char character) {
+                return std::isdigit(character) != 0;
+            })) {
+        return std::nullopt;
+    }
+    const int numericPort = std::stoi(port);
+    if (numericPort < 1 || numericPort > 65535) return std::nullopt;
+    return url;
+}
+
+std::string renderActivityView(
+    const ActivityView& activity,
+    std::size_t animationFrame,
+    bool useAnsi) {
+    constexpr std::array<char, 4> spinner{'|', '/', '-', '\\'};
+    const char* label = "RUNNING";
+    switch (activity.state) {
+    case ActivityState::Running: label = "RUNNING"; break;
+    case ActivityState::Waiting: label = "WAITING FOR YOU"; break;
+    case ActivityState::Done: label = "DONE"; break;
+    case ActivityState::NeedsAttention: label = "NEEDS ATTENTION"; break;
+    case ActivityState::Cancelled: label = "CANCELLED"; break;
+    }
+
+    const long long totalSeconds =
+        std::max<long long>(0, activity.elapsedMs) / 1000;
+    std::ostringstream elapsed;
+    elapsed << std::setfill('0') << std::setw(2) << totalSeconds / 60
+            << ':' << std::setw(2) << totalSeconds % 60;
+
+    constexpr std::string_view reset = "\x1b[0m";
+    constexpr std::string_view accent = "\x1b[38;5;173m";
+    constexpr std::string_view bold = "\x1b[1m";
+    constexpr std::string_view dim = "\x1b[2m";
+    std::ostringstream output;
+    if (useAnsi) output << accent;
+    char marker = spinner[animationFrame % spinner.size()];
+    if (activity.state == ActivityState::Waiting
+        && !activity.cancellable) {
+        marker = '>';
+    }
+    if (activity.state == ActivityState::Done) marker = '+';
+    if (activity.state == ActivityState::NeedsAttention) marker = '!';
+    if (activity.state == ActivityState::Cancelled) marker = 'x';
+    output << marker << ' ' << label;
+    if (useAnsi) output << reset;
+    output << "  ";
+    if (useAnsi) output << bold;
+    output << activity.title;
+    if (useAnsi) output << reset;
+    output << '\n';
+
+    if (!activity.command.empty()) {
+        output << "  ";
+        if (useAnsi) output << dim;
+        output << activity.command;
+        if (useAnsi) output << reset;
+        output << '\n';
+    }
+    if (!activity.detail.empty()) {
+        output << "\n  " << activity.detail << '\n';
+    }
+    const bool showTiming =
+        activity.state == ActivityState::Running
+        || (activity.state == ActivityState::Waiting
+            && activity.cancellable)
+        || activity.elapsedMs > 0 || activity.totalSteps > 0;
+    if (showTiming) {
+        output << "\n  " << elapsed.str() << " elapsed";
+        if (activity.totalSteps > 0) {
+            output << "  |  Step "
+                   << std::min(
+                          activity.completedSteps + 1,
+                          activity.totalSteps)
+                   << " of " << activity.totalSteps;
+        }
+        output << '\n';
+    }
+    if (!activity.latestOutput.empty()) {
+        output << "  Latest: " << activity.latestOutput << '\n';
+    } else if (activity.state == ActivityState::Running) {
+        output << "  The process is active; output is being captured.\n";
+    }
+    if (activity.cancellable
+        && (activity.state == ActivityState::Running
+            || activity.state == ActivityState::Waiting)) {
+        output << "\n  Ctrl+C cancels this step safely.\n";
+    }
+    return output.str();
+}
+
+std::string summarizeInstallFailure(
+    const std::string& installerOutput,
+    const std::string& launchError,
+    int exitCode) {
+    std::ostringstream summary;
+    if (!launchError.empty()) {
+        summary << "Reason: " << launchError;
+        if (exitCode != 2) {
+            summary << "\nInstaller exit code: " << exitCode << '.';
+        }
+        return summary.str();
+    }
+
+    struct Candidate {
+        int priority{};
+        std::size_t order{};
+        std::string text;
+    };
+    std::vector<Candidate> candidates;
+    bool permissionIssue{};
+    bool lockIssue{};
+    bool networkIssue{};
+    bool packageMissing{};
+    std::istringstream lines(installerOutput);
+    std::string line;
+    std::size_t order{};
+    while (std::getline(lines, line)) {
+        ++order;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        line = trim(std::move(line));
+        if (line.empty()) continue;
+        const std::string normalized = lower(line);
+        permissionIssue = permissionIssue
+            || normalized.find("access to the path") != std::string::npos
+            || normalized.find("unauthorizedaccess") != std::string::npos
+            || normalized.find("access is denied") != std::string::npos
+            || normalized.find("not running from an elevated")
+                != std::string::npos;
+        lockIssue = lockIssue
+            || normalized.find("unable to obtain lock") != std::string::npos
+            || normalized.find("lock file") != std::string::npos;
+        networkIssue = networkIssue
+            || normalized.find("unable to connect") != std::string::npos
+            || normalized.find("timed out") != std::string::npos
+            || normalized.find("tls") != std::string::npos
+            || normalized.find("download failed") != std::string::npos;
+        packageMissing = packageMissing
+            || normalized.find("package was not found") != std::string::npos
+            || normalized.find("could not find a version")
+                != std::string::npos;
+        if (normalized.rfind("at ", 0) == 0
+            || normalized.find("[debug]") != std::string::npos
+            || normalized.find("retrying after") != std::string::npos) {
+            continue;
+        }
+        const std::size_t logPrefix = line.find("] - ");
+        if (logPrefix != std::string::npos) {
+            line = trim(line.substr(logPrefix + 4));
+        }
+        if (line.size() > 280) {
+            line.resize(277);
+            line += "...";
+        }
+
+        const std::string searchable = lower(line);
+        int priority{};
+        if (searchable.find("unable to obtain lock") != std::string::npos
+            || searchable.find("access to the path") != std::string::npos
+            || searchable.find("unauthorizedaccess") != std::string::npos
+            || searchable.find("permission") != std::string::npos
+            || searchable.find("administrator") != std::string::npos) {
+            priority = 4;
+        } else if (searchable.find("not successful") != std::string::npos
+                   || searchable.find("not installed") != std::string::npos
+                   || searchable.find("cannot create") != std::string::npos) {
+            priority = 3;
+        } else if (searchable.find("error") != std::string::npos
+                   || searchable.find("failed") != std::string::npos
+                   || searchable.find("unable") != std::string::npos) {
+            priority = 2;
+        } else if (searchable.find("timeout") != std::string::npos
+                   || searchable.find("invalid") != std::string::npos) {
+            priority = 1;
+        }
+        if (priority == 0) continue;
+        const bool duplicate = std::any_of(
+            candidates.begin(), candidates.end(),
+            [&line](const Candidate& candidate) {
+                return candidate.text == line;
+            });
+        if (!duplicate) {
+            candidates.push_back({priority, order, std::move(line)});
+        }
+    }
+    std::stable_sort(
+        candidates.begin(), candidates.end(),
+        [](const Candidate& left, const Candidate& right) {
+            if (left.priority != right.priority) {
+                return left.priority > right.priority;
+            }
+            return left.order > right.order;
+        });
+
+    if (permissionIssue) {
+        summary
+            << "Reason: the installer could not write to a protected system "
+               "location. Administrator permission or folder access was "
+               "unavailable.";
+    } else if (lockIssue) {
+        summary
+            << "Reason: the package manager could not obtain its install "
+               "lock. Another package operation may still be running, or an "
+               "earlier attempt may have left a stale lock.";
+    } else if (networkIssue) {
+        summary
+            << "Reason: the package download could not complete because of a "
+               "network, TLS, or timeout error.";
+    } else if (packageMissing) {
+        summary
+            << "Reason: the requested package or version was not available "
+               "from the configured source.";
+    } else {
+        summary
+            << "Reason: the installer exited before reporting a specific "
+               "cause.";
+    }
+    if (!candidates.empty()) {
+        summary << "\nDetails:";
+        const std::size_t count =
+            std::min<std::size_t>(3, candidates.size());
+        for (std::size_t index = 0; index < count; ++index) {
+            summary << "\n  - " << candidates[index].text;
+        }
+    }
+    summary << "\nInstaller exit code: " << exitCode << '.';
+    return summary.str();
+}
+
+bool shouldRequestAdministrator(
+    bool needsAdministrator,
+    bool alreadyElevated) {
+    return needsAdministrator && !alreadyElevated;
+}
+
+std::string mergeSearchPathValues(
+    const std::vector<std::string>& values,
+    char separator,
+    bool caseInsensitive) {
+    std::vector<std::string> entries;
+    std::vector<std::string> comparisons;
+    for (const auto& value : values) {
+        std::istringstream paths(value);
+        std::string entry;
+        while (std::getline(paths, entry, separator)) {
+            entry = trim(std::move(entry));
+            if (entry.size() >= 2 && entry.front() == '"'
+                && entry.back() == '"') {
+                entry = entry.substr(1, entry.size() - 2);
+            }
+            if (entry.empty()) continue;
+            std::string comparison = entry;
+            std::replace(
+                comparison.begin(), comparison.end(), '\\', '/');
+            while (comparison.size() > 1 && comparison.back() == '/') {
+                comparison.pop_back();
+            }
+            if (caseInsensitive) comparison = lower(std::move(comparison));
+            if (std::find(
+                    comparisons.begin(), comparisons.end(), comparison)
+                != comparisons.end()) {
+                continue;
+            }
+            comparisons.push_back(std::move(comparison));
+            entries.push_back(std::move(entry));
+        }
+    }
+
+    std::ostringstream merged;
+    for (std::size_t index = 0; index < entries.size(); ++index) {
+        if (index != 0) merged << separator;
+        merged << entries[index];
+    }
+    return merged.str();
 }
 
 int runInteractiveConsole() {

@@ -29,7 +29,8 @@ if(NOT lumen_output MATCHES "LumenSight  TEST CONSOLE")
 endif()
 
 if(NOT lumen_output MATCHES "\\[1\\] Run Everything"
-        OR NOT lumen_output MATCHES "Selection \\[1-7\\]:")
+        OR NOT lumen_output MATCHES "\\[6\\] Open Guide"
+        OR NOT lumen_output MATCHES "Selection \\[1-8\\]:")
     message(FATAL_ERROR
         "lumen did not render the numbered plain-terminal selector\n"
         "stdout:\n${lumen_output}\n"
@@ -39,6 +40,13 @@ endif()
 if(NOT lumen_output MATCHES "Goodbye\\.")
     message(FATAL_ERROR
         "lumen did not acknowledge a clean exit\n"
+        "stdout:\n${lumen_output}\n"
+        "stderr:\n${lumen_error}")
+endif()
+
+if(NOT lumen_output MATCHES "That selection is not available")
+    message(FATAL_ERROR
+        "lumen did not explain and recover from invalid plain input\n"
         "stdout:\n${lumen_output}\n"
         "stderr:\n${lumen_error}")
 endif()

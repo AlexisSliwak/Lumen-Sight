@@ -51,8 +51,10 @@ arrow keys and Enter, or the visible number shortcuts:
 3. **Scenario Tests** exercises the executable product requirements.
 4. **Choose Tests** lets you select categories or individual checks.
 5. **Open Editor** starts the best editor available on this computer.
-6. **Help** explains each choice in plain language.
-7. **Exit** closes the dashboard and restores the terminal.
+6. **Open Guide** prepares the illustrated walkthrough and opens it in your
+   browser.
+7. **Help** explains each choice in plain language.
+8. **Exit** closes the dashboard and restores the terminal.
 
 In an interactive terminal, the focused choice is rendered as a compact
 high-contrast selection card with a warm accent, a persistent `>` marker, and
@@ -79,14 +81,38 @@ and possible administrator requirement before changing the computer. Manual
 official setup remains available. The dashboard likewise asks before running
 `flutter pub get`, because that setup step may use the network.
 
+On Windows, an install that needs administrator access checks the current
+process first. If permission is not already active, the console opens the
+standard User Account Control prompt and waits for the elevated installer.
+Only Chocolatey from its protected machine installation is elevated; an
+arbitrary same-named program earlier on `PATH` is never trusted. WinGet stays at
+normal integrity and lets the selected package installer request UAC itself.
+Download progress remains visible in that administrator window. Chocolatey
+progress is not suppressed. If an install fails, the dashboard immediately
+shows a plain-language cause, relevant error lines, the exit code, and the full
+Chocolatey log path when available.
+
 The supported routes are WinGet, Chocolatey, and Scoop on Windows; Homebrew on
 macOS; and the installed native manager, Snap, or Homebrew where applicable on
 Linux. The inventory remains honest about gaps—for example, WinGet is shown on
 Windows but is not offered as a direct Flutter SDK source. Package-manager
 installers run visibly so native password, license, and progress prompts are
-not hidden. If a successful installer updates `PATH` beyond what the running
-console can refresh, the dashboard asks you to restart it instead of reporting
-a false success.
+not hidden. After an install, Lumen reloads the Windows machine and user `PATH`,
+preserves paths already inherited by the current process, and rescans known
+package-manager locations. It then finds the new tool and continues the pending
+check in the same console session. Commands launched later from an external
+parent terminal retain that terminal's old process environment until the shell
+refreshes it; this no longer interrupts Lumen, and a full Codex restart is not
+required.
+
+Long operations never leave the dashboard on a static confirmation screen.
+Compiled checks, `npm test`, `flutter pub get`, and `flutter test` transition to
+a live activity card showing the current phase, animated heartbeat, elapsed
+time, overall step number, latest useful output line, and how to cancel.
+Installers, browser setup, and the editor use an explicit **Waiting for you**
+state when attention may be required. Successes, cancellations, invalid input,
+launch failures, nonzero exits, and report errors use the same plain-language
+status vocabulary and always include a next action.
 
 On Windows, **Open Editor** launches the native graphical creative editor. If
 that is unavailable or fails to start, the dashboard offers the portable
@@ -95,6 +121,16 @@ editor instead. Advanced users can still launch the native editor directly:
 ```powershell
 ./build/lumen_editor_native.exe
 ```
+
+**Open Guide** builds the latest static walkthrough, starts a private local
+preview, and opens it in the default browser. The dashboard keeps the local
+address and controls visible while the guide is open: press `O` to reopen the
+browser, or `Q`/`Esc` to close the preview and return. If the usual port is
+busy, Lumen selects a free one automatically. If a browser cannot be opened,
+the address remains available to copy. The preview listens only on
+`127.0.0.1`, stays attached to the dashboard, and leaves no background server
+behind. Missing Node.js/npm uses the same guided package-manager setup as a
+complete test run.
 
 The native viewport opens on an editable rectangular home with a floor,
 ceiling, four wall assemblies, a teal hinged door, tracking camera, detected

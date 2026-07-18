@@ -112,7 +112,8 @@ target_compile_definitions(lumen_console_support PRIVATE
     LUMEN_CTEST_COMMAND="${LUMEN_CTEST_COMMAND_NORMALIZED}"
     LUMEN_BUILD_CONFIGURATION="$<CONFIG>")
 if(WIN32)
-    target_link_libraries(lumen_console_support PRIVATE shell32)
+    target_link_libraries(
+        lumen_console_support PRIVATE advapi32 ole32 shell32)
 endif()
 
 add_executable(lumen src/console_main.cpp)
