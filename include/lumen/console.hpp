@@ -13,6 +13,27 @@ enum class CheckStatus {
     Cancelled,
 };
 
+enum class HostPlatform {
+    Windows,
+    MacOS,
+    Linux,
+};
+
+enum class DependencyId {
+    NodeJs,
+    Flutter,
+};
+
+struct PackageManagerInfo {
+    std::string id;
+    std::string displayName;
+    std::string executable;
+    std::string packageName;
+    std::vector<std::vector<std::string>> installCommands;
+    bool needsElevation{};
+    std::string sourceDescription;
+};
+
 struct CatalogEntry {
     std::string name;
     std::string suite;
@@ -36,6 +57,13 @@ struct CheckResult {
 
 [[nodiscard]] std::string renderTextReport(
     const std::vector<CheckResult>& results);
+
+[[nodiscard]] std::vector<PackageManagerInfo> packageManagerCatalog(
+    DependencyId dependency, HostPlatform platform);
+
+[[nodiscard]] std::string renderPackageManagerInventory(
+    const std::vector<PackageManagerInfo>& managers,
+    const std::vector<std::string>& installedManagerIds);
 
 int runInteractiveConsole();
 

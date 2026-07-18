@@ -1,5 +1,7 @@
 # Small deterministic scenario exposed by the interactive console's scenario
-# picker. Keeping it fast makes filtered test runs useful as a first check.
+# picker. The guided dependency installer must still leave this hardware-free
+# check selectable and unchanged; package setup belongs only to console
+# adapters. Keeping it fast makes filtered test runs useful as a first check.
 world min=0,0,0 max=10,3,10
 camera id=desk_camera pos=1,2,5
 zone id=desk min=6,0,4 max=7,2.5,6 \

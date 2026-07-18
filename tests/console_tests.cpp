@@ -5,6 +5,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -70,6 +71,78 @@ void testReportRendering() {
         "cancelled status should be explicit");
 }
 
+const lumen::console::PackageManagerInfo& managerById(
+    const std::vector<lumen::console::PackageManagerInfo>& managers,
+    std::string_view id) {
+    for (const auto& manager : managers) {
+        if (manager.id == id) return manager;
+    }
+    throw std::runtime_error(
+        "missing package manager: " + std::string(id));
+}
+
+void testWindowsFlutterPackageManagers() {
+    const auto managers = lumen::console::packageManagerCatalog(
+        lumen::console::DependencyId::Flutter,
+        lumen::console::HostPlatform::Windows);
+    require(managers.size() == 3, "Windows should list all three managers");
+    require(
+        managerById(managers, "winget").installCommands.empty(),
+        "WinGet must not claim to provide a Flutter SDK package");
+    const auto& chocolatey = managerById(managers, "chocolatey");
+    require(
+        chocolatey.installCommands.front()
+            == std::vector<std::string>(
+                {"choco", "install", "flutter", "-y", "--no-progress"}),
+        "Chocolatey should use its fixed Flutter package command");
+    const auto& scoop = managerById(managers, "scoop");
+    require(
+        scoop.installCommands.size() == 2
+            && scoop.installCommands.back().back() == "extras/flutter",
+        "Scoop should add Extras before installing Flutter");
+}
+
+void testDependencyCatalogsStayPlatformSpecific() {
+    const auto windowsNode = lumen::console::packageManagerCatalog(
+        lumen::console::DependencyId::NodeJs,
+        lumen::console::HostPlatform::Windows);
+    require(
+        managerById(windowsNode, "winget").installCommands.front()[4]
+            == "OpenJS.NodeJS.LTS",
+        "WinGet should install the exact Node.js LTS package");
+
+    const auto macFlutter = lumen::console::packageManagerCatalog(
+        lumen::console::DependencyId::Flutter,
+        lumen::console::HostPlatform::MacOS);
+    require(
+        macFlutter.size() == 1 && macFlutter.front().id == "homebrew",
+        "macOS Flutter should use Homebrew Cask");
+
+    const auto linuxFlutter = lumen::console::packageManagerCatalog(
+        lumen::console::DependencyId::Flutter,
+        lumen::console::HostPlatform::Linux);
+    require(
+        linuxFlutter.size() == 1 && linuxFlutter.front().id == "snap",
+        "Linux Flutter should list the verified Snap route only");
+}
+
+void testPackageManagerInventoryIsPlainAndExplicit() {
+    const auto managers = lumen::console::packageManagerCatalog(
+        lumen::console::DependencyId::Flutter,
+        lumen::console::HostPlatform::Windows);
+    const std::string inventory =
+        lumen::console::renderPackageManagerInventory(
+            managers, {"winget", "chocolatey"});
+    require(
+        inventory.find("WinGet: installed") != std::string::npos
+            && inventory.find("Chocolatey: installed") != std::string::npos
+            && inventory.find("Scoop: not installed") != std::string::npos,
+        "inventory should make installed and missing managers obvious");
+    require(
+        inventory.find("no package for this dependency") != std::string::npos,
+        "inventory should not imply every manager carries every dependency");
+}
+
 } // namespace
 
 int main() {
@@ -77,6 +150,12 @@ int main() {
         {"wildcard_matching", testWildcardMatching},
         {"catalog_parsing", testCatalogParsing},
         {"report_rendering", testReportRendering},
+        {"windows_flutter_package_managers",
+         testWindowsFlutterPackageManagers},
+        {"platform_specific_dependency_catalogs",
+         testDependencyCatalogsStayPlatformSpecific},
+        {"package_manager_inventory",
+         testPackageManagerInventoryIsPlainAndExplicit},
     };
     int failures{};
     for (const auto& [name, test] : tests) {

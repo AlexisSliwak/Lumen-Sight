@@ -13,8 +13,10 @@ arguments from the repository root. The interactive dashboard provides Quick
 Check, Scenario Tests, Choose Tests, Run Everything, Open Editor, Help, and
 Exit. **Run Everything** includes the guide's `npm test` alongside all 18 CTest
 cases and the Flutter tests. When Node.js/npm or Flutter is unavailable, the
-dashboard explains the missing prerequisite and asks before opening its
-official installation page.
+dashboard lists relevant package managers and marks which are installed. It
+asks separately before setting up a missing manager and before installing the
+dependency, shows the exact fixed commands and sources, and retains the
+official manual-installation option.
 
 `npm run build` copies the reviewed static sources into `dist/`. The build uses
 only Node.js built-ins and makes no network requests. The `.openai` project

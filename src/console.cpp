@@ -60,6 +60,15 @@ using Clock = std::chrono::steady_clock;
 constexpr std::string_view nodeSetupUrl = "https://nodejs.org/en/download/";
 constexpr std::string_view flutterSetupUrl =
     "https://docs.flutter.dev/install/manual";
+constexpr std::string_view wingetSetupUrl =
+    "https://learn.microsoft.com/en-us/windows/package-manager/winget/";
+constexpr std::string_view chocolateySetupUrl =
+    "https://chocolatey.org/install";
+constexpr std::string_view scoopSetupUrl =
+    "https://github.com/ScoopInstaller/Scoop";
+constexpr std::string_view homebrewSetupUrl = "https://brew.sh/";
+constexpr std::string_view snapSetupUrl =
+    "https://snapcraft.io/docs/installing-snapd";
 
 std::atomic_bool cancelRequested{};
 std::atomic_uint temporaryCounter{};
@@ -149,8 +158,6 @@ void handleInterrupt(int) {
     if (requested.has_parent_path() && std::filesystem::exists(requested)) {
         return std::filesystem::absolute(requested);
     }
-    const char* rawPath = std::getenv("PATH");
-    if (rawPath == nullptr) return std::nullopt;
 #ifdef _WIN32
     constexpr char separator = ';';
     const std::vector<std::string> extensions = requested.has_extension()
@@ -160,10 +167,39 @@ void handleInterrupt(int) {
     constexpr char separator = ':';
     const std::vector<std::string> extensions{""};
 #endif
-    std::istringstream paths(rawPath);
-    std::string directory;
-    while (std::getline(paths, directory, separator)) {
-        if (directory.empty()) continue;
+    std::vector<std::filesystem::path> directories;
+    const char* rawPath = std::getenv("PATH");
+    if (rawPath != nullptr) {
+        std::istringstream paths(rawPath);
+        std::string directory;
+        while (std::getline(paths, directory, separator)) {
+            if (!directory.empty()) directories.emplace_back(directory);
+        }
+    }
+#ifdef _WIN32
+    const auto addEnvironmentDirectory =
+        [&directories](const char* variable, const std::string& suffix) {
+            const char* value = std::getenv(variable);
+            if (value != nullptr && *value != '\0') {
+                directories.push_back(
+                    std::filesystem::path(value) / suffix);
+            }
+        };
+    addEnvironmentDirectory("LOCALAPPDATA", "Microsoft/WindowsApps");
+    addEnvironmentDirectory("USERPROFILE", "scoop/shims");
+    addEnvironmentDirectory("ProgramFiles", "nodejs");
+    const char* chocolatey = std::getenv("ChocolateyInstall");
+    directories.push_back(
+        chocolatey != nullptr && *chocolatey != '\0'
+            ? std::filesystem::path(chocolatey) / "bin"
+            : std::filesystem::path("C:/ProgramData/chocolatey/bin"));
+#else
+    directories.emplace_back("/opt/homebrew/bin");
+    directories.emplace_back("/usr/local/bin");
+    directories.emplace_back("/home/linuxbrew/.linuxbrew/bin");
+    directories.emplace_back("/snap/bin");
+#endif
+    for (const auto& directory : directories) {
         for (const auto& extension : extensions) {
             const auto candidate =
                 std::filesystem::path(directory) / (name + extension);
@@ -718,6 +754,106 @@ struct CheckSpec {
     CheckKind kind{CheckKind::CTest};
 };
 
+[[nodiscard]] HostPlatform currentPlatform() {
+#ifdef _WIN32
+    return HostPlatform::Windows;
+#elif defined(__APPLE__)
+    return HostPlatform::MacOS;
+#else
+    return HostPlatform::Linux;
+#endif
+}
+
+[[nodiscard]] std::string displayCommand(
+    const std::vector<std::string>& arguments) {
+    std::ostringstream output;
+    for (const auto& argument : arguments) {
+        if (output.tellp() > 0) output << ' ';
+        if (argument.empty()
+            || argument.find_first_of(" \t\"';&|$()") != std::string::npos) {
+            output << '"';
+            for (const char character : argument) {
+                if (character == '"') output << '\\';
+                output << character;
+            }
+            output << '"';
+        } else {
+            output << argument;
+        }
+    }
+    return output.str();
+}
+
+struct ManagerSetup {
+    std::vector<std::vector<std::string>> commands;
+    std::string setupUrl;
+    std::string sourceDescription;
+    bool needsElevation{};
+    bool executesRemoteScript{};
+};
+
+[[nodiscard]] ManagerSetup managerSetup(
+    const PackageManagerInfo& manager) {
+    if (manager.id == "winget") {
+        return {{}, std::string(wingetSetupUrl),
+                "Microsoft App Installer", false, false};
+    }
+    if (manager.id == "chocolatey") {
+        if (findExecutable("winget")) {
+            return {{
+                        {"winget", "install", "--exact", "--id",
+                         "Chocolatey.Chocolatey", "--source", "winget",
+                         "--accept-source-agreements",
+                         "--accept-package-agreements"},
+                    }, {}, "WinGet community catalog", true, false};
+        }
+        return {{}, std::string(chocolateySetupUrl),
+                "Chocolatey's official setup guide", true, false};
+    }
+    if (manager.id == "scoop") {
+        return {{
+                    {"powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                     "-Command",
+                     "Invoke-RestMethod -Uri https://get.scoop.sh | "
+                     "Invoke-Expression"},
+                }, {}, "Scoop's official get.scoop.sh installer",
+                false, true};
+    }
+    if (manager.id == "homebrew") {
+        return {{
+                    {"/bin/bash", "-c",
+                     "$(curl -fsSL "
+                     "https://raw.githubusercontent.com/Homebrew/install/"
+                     "HEAD/install.sh)"},
+                }, {}, "Homebrew's official installer", true, true};
+    }
+    if (manager.id == "snap") {
+        if (findExecutable("apt-get")) {
+            return {{
+                        {"sudo", "apt-get", "update"},
+                        {"sudo", "apt-get", "install", "-y", "snapd"},
+                    }, {}, "your operating system's APT repository",
+                    true, false};
+        }
+        return {{}, std::string(snapSetupUrl),
+                "Snap's operating-system setup guide", true, false};
+    }
+    return {};
+}
+
+enum class GuidedInstallStatus {
+    Installed,
+    Declined,
+    Failed,
+    Cancelled,
+    RestartRequired,
+};
+
+struct GuidedInstallResult {
+    GuidedInstallStatus status{GuidedInstallStatus::Declined};
+    std::string details;
+};
+
 class Application {
 public:
     Application()
@@ -772,6 +908,250 @@ public:
     }
 
 private:
+    [[nodiscard]] ProcessResult runVisibleCommands(
+        const std::vector<std::vector<std::string>>& commands,
+        const std::string& heading) {
+        terminal_.suspend();
+        std::cout << "\n" << heading << "\n\n" << std::flush;
+        ProcessResult latest;
+        for (const auto& command : commands) {
+            std::cout << "> " << displayCommand(command) << "\n" << std::flush;
+            latest = runner_.run(command, sourceRoot_, false);
+            if (!latest.launched || latest.cancelled
+                || latest.exitCode != 0) {
+                break;
+            }
+        }
+        terminal_.resume();
+        return latest;
+    }
+
+    [[nodiscard]] GuidedInstallResult installMissingDependency(
+        DependencyId dependency, const std::string& dependencyName,
+        const std::string& expectedExecutable,
+        std::string_view manualSetupUrl) {
+        const auto managers =
+            packageManagerCatalog(dependency, currentPlatform());
+        while (true) {
+            std::vector<std::string> installedIds;
+            std::vector<MenuOption> options;
+            options.reserve(managers.size() + 2);
+            for (const auto& manager : managers) {
+                const bool installed =
+                    findExecutable(manager.executable).has_value();
+                if (installed) installedIds.push_back(manager.id);
+                std::string label = manager.displayName
+                    + (installed ? " [installed]" : " [not installed]");
+                std::string description;
+                if (manager.installCommands.empty()) {
+                    description = "No " + dependencyName
+                        + " package is available from this manager.";
+                } else if (installed) {
+                    description = "Install " + manager.packageName
+                        + " from " + manager.sourceDescription + ".";
+                } else {
+                    const ManagerSetup setup = managerSetup(manager);
+                    description = setup.commands.empty()
+                            && setup.setupUrl.empty()
+                        ? "This operating-system manager is unavailable."
+                        : "Set up this manager first, with your permission.";
+                }
+                options.push_back({
+                    std::move(label), std::move(description),
+                    static_cast<char>('1' + options.size())});
+            }
+            options.push_back({
+                "Official manual setup",
+                "Open the official " + dependencyName
+                    + " installation guide in your browser.",
+                'g'});
+            options.push_back({
+                "Not now",
+                "Leave this check incomplete without changing your computer.",
+                'n'});
+
+            const std::string inventory =
+                renderPackageManagerInventory(managers, installedIds);
+            const int selected = chooseMenu(
+                terminal_, dependencyName + " is needed\n\n"
+                    + inventory
+                    + "\nChoose how you would like to continue:",
+                options);
+            if (selected < 0
+                || selected == static_cast<int>(managers.size()) + 1) {
+                return {
+                    GuidedInstallStatus::Declined,
+                    dependencyName + " installation was declined."};
+            }
+            if (selected == static_cast<int>(managers.size())) {
+                if (!askYesNo(
+                        terminal_, "Open the official setup guide?",
+                        "This opens the " + dependencyName
+                            + " website. It does not install anything "
+                              "automatically.")) {
+                    continue;
+                }
+                if (!openUrl(std::string(manualSetupUrl))) {
+                    return {
+                        GuidedInstallStatus::Failed,
+                        "The official setup guide could not be opened."};
+                }
+                return {
+                    GuidedInstallStatus::RestartRequired,
+                    "Complete the official setup, then restart LumenSight "
+                    "Console and run the check again."};
+            }
+
+            const auto& manager =
+                managers[static_cast<std::size_t>(selected)];
+            const bool installed =
+                findExecutable(manager.executable).has_value();
+            if (manager.installCommands.empty()) {
+                terminal_.clear();
+                printHeader();
+                std::cout << manager.displayName << " cannot install "
+                          << dependencyName << " directly.\n";
+                if (manager.id == "winget"
+                    && dependency == DependencyId::Flutter) {
+                    std::cout
+                        << "Flutter currently has no WinGet SDK package. "
+                           "Choose Chocolatey or Scoop instead.\n";
+                }
+                std::cout << "\nPress any key to return.\n" << std::flush;
+                terminal_.waitForKey();
+                continue;
+            }
+
+            if (!installed) {
+                const ManagerSetup setup = managerSetup(manager);
+                if (setup.commands.empty() && setup.setupUrl.empty()) {
+                    terminal_.clear();
+                    printHeader();
+                    std::cout
+                        << manager.displayName
+                        << " is part of the operating system and cannot be "
+                           "installed safely by this console.\n\n"
+                        << "Press any key to return.\n" << std::flush;
+                    terminal_.waitForKey();
+                    continue;
+                }
+
+                std::ostringstream explanation;
+                explanation << "Source: " << setup.sourceDescription << ". ";
+                if (setup.needsElevation) {
+                    explanation
+                        << "The installer may request administrator access. ";
+                }
+                if (setup.executesRemoteScript) {
+                    explanation
+                        << "This downloads and runs the manager's official "
+                           "installation script. ";
+                }
+                if (!setup.commands.empty()) {
+                    explanation << "Command: ";
+                    for (std::size_t index = 0;
+                         index < setup.commands.size(); ++index) {
+                        if (index != 0) explanation << " then ";
+                        explanation << displayCommand(setup.commands[index]);
+                    }
+                } else {
+                    explanation
+                        << "The official setup page will open in your browser.";
+                }
+                if (!askYesNo(
+                        terminal_, "Install " + manager.displayName + "?",
+                        explanation.str())) {
+                    continue;
+                }
+                if (!setup.setupUrl.empty()) {
+                    if (!openUrl(setup.setupUrl)) {
+                        return {
+                            GuidedInstallStatus::Failed,
+                            "The " + manager.displayName
+                                + " setup page could not be opened."};
+                    }
+                    return {
+                        GuidedInstallStatus::RestartRequired,
+                        "Finish installing " + manager.displayName
+                            + ", then restart LumenSight Console."};
+                }
+                const ProcessResult setupResult = runVisibleCommands(
+                    setup.commands, "Installing " + manager.displayName
+                        + ". Follow any prompts shown below.");
+                if (setupResult.cancelled || cancelRequested.load()) {
+                    return {
+                        GuidedInstallStatus::Cancelled,
+                        manager.displayName + " setup was cancelled."};
+                }
+                if (!setupResult.launched || setupResult.exitCode != 0) {
+                    return {
+                        GuidedInstallStatus::Failed,
+                        manager.displayName
+                            + " setup did not finish successfully. "
+                              "No dependency installation was attempted."};
+                }
+                if (!findExecutable(manager.executable)) {
+                    return {
+                        GuidedInstallStatus::RestartRequired,
+                        manager.displayName
+                            + " was set up, but this running console cannot "
+                              "see it yet. Restart the console and try again."};
+                }
+                continue;
+            }
+
+            std::ostringstream explanation;
+            explanation
+                << "Source: " << manager.sourceDescription << ". ";
+            if (manager.needsElevation) {
+                explanation
+                    << "The manager may request administrator access. ";
+            }
+            explanation << "This downloads software and runs: ";
+            for (std::size_t index = 0;
+                 index < manager.installCommands.size(); ++index) {
+                if (index != 0) explanation << " then ";
+                explanation
+                    << displayCommand(manager.installCommands[index]);
+            }
+            if (!askYesNo(
+                    terminal_, "Install " + dependencyName + " with "
+                        + manager.displayName + "?",
+                    explanation.str())) {
+                continue;
+            }
+
+            const ProcessResult installResult = runVisibleCommands(
+                manager.installCommands,
+                "Installing " + dependencyName + " with "
+                    + manager.displayName
+                    + ". Follow any prompts shown below.");
+            if (installResult.cancelled || cancelRequested.load()) {
+                return {
+                    GuidedInstallStatus::Cancelled,
+                    dependencyName + " installation was cancelled."};
+            }
+            if (!installResult.launched || installResult.exitCode != 0) {
+                return {
+                    GuidedInstallStatus::Failed,
+                    dependencyName + " was not installed successfully by "
+                        + manager.displayName + "."};
+            }
+            if (!findExecutable(expectedExecutable)) {
+                return {
+                    GuidedInstallStatus::RestartRequired,
+                    dependencyName
+                        + " appears to be installed, but this running "
+                          "console cannot see it yet. Restart the console "
+                          "and run the check again."};
+            }
+            return {
+                GuidedInstallStatus::Installed,
+                dependencyName + " was installed with "
+                    + manager.displayName + "."};
+        }
+    }
+
     [[nodiscard]] std::vector<CheckSpec> ctestChecks() const {
         std::vector<CheckSpec> result;
         for (const auto& entry : catalog_) {
@@ -869,20 +1249,22 @@ private:
     [[nodiscard]] CheckResult runGuide(const CheckSpec& check) {
         CheckResult result;
         result.check = check.entry;
-        const auto npm = findExecutable("npm");
+        auto npm = findExecutable("npm");
         if (!npm) {
-            result.status = CheckStatus::Incomplete;
-            result.details =
-                "Node.js and npm are not installed, so the operator guide "
-                "was not checked.";
-            if (askYesNo(
-                    terminal_, "Node.js is needed",
-                    "Open the official Node.js setup page in your browser?")) {
-                if (!openUrl(std::string(nodeSetupUrl))) {
-                    result.details += "\nThe setup page could not be opened.";
-                }
+            const GuidedInstallResult installation =
+                installMissingDependency(
+                    DependencyId::NodeJs, "Node.js and npm", "npm",
+                    nodeSetupUrl);
+            result.details = installation.details;
+            if (installation.status == GuidedInstallStatus::Cancelled) {
+                result.status = CheckStatus::Cancelled;
+                return result;
             }
-            return result;
+            npm = findExecutable("npm");
+            if (!npm) {
+                result.status = CheckStatus::Incomplete;
+                return result;
+            }
         }
         const auto started = Clock::now();
         const auto guideRoot = sourceRoot_ / "guide-site";
@@ -902,19 +1284,22 @@ private:
     [[nodiscard]] CheckResult runMobile(const CheckSpec& check) {
         CheckResult result;
         result.check = check.entry;
-        const auto flutter = findExecutable("flutter");
+        auto flutter = findExecutable("flutter");
         if (!flutter) {
-            result.status = CheckStatus::Incomplete;
-            result.details =
-                "Flutter is not installed, so the mobile app was not checked.";
-            if (askYesNo(
-                    terminal_, "Flutter is needed",
-                    "Open the official Flutter setup page in your browser?")) {
-                if (!openUrl(std::string(flutterSetupUrl))) {
-                    result.details += "\nThe setup page could not be opened.";
-                }
+            const GuidedInstallResult installation =
+                installMissingDependency(
+                    DependencyId::Flutter, "Flutter", "flutter",
+                    flutterSetupUrl);
+            result.details = installation.details;
+            if (installation.status == GuidedInstallStatus::Cancelled) {
+                result.status = CheckStatus::Cancelled;
+                return result;
             }
-            return result;
+            flutter = findExecutable("flutter");
+            if (!flutter) {
+                result.status = CheckStatus::Incomplete;
+                return result;
+            }
         }
         const auto mobileRoot = sourceRoot_ / "mobile";
         if (!std::filesystem::exists(
@@ -1270,8 +1655,9 @@ private:
             << "Run Everything\n"
             << "  Adds the operator guide and Flutter mobile app checks. If a "
                "tool is missing,\n"
-            << "  Lumen explains what is needed and can open its official "
-               "setup page.\n\n"
+            << "  Lumen shows which package managers are installed and can "
+               "install the tool\n"
+            << "  after showing the exact command and asking permission.\n\n"
             << "Open Editor\n"
             << "  Opens the graphical Windows editor when available, otherwise "
                "the portable editor.\n\n"
@@ -1380,6 +1766,104 @@ std::string renderTextReport(const std::vector<CheckResult>& results) {
     }
     output << "Summary: " << passed << " passed, " << failed << " failed, "
            << incomplete << " incomplete, " << cancelled << " cancelled.\n";
+    return output.str();
+}
+
+std::vector<PackageManagerInfo> packageManagerCatalog(
+    DependencyId dependency, HostPlatform platform) {
+    if (platform == HostPlatform::Windows) {
+        if (dependency == DependencyId::Flutter) {
+            return {
+                {"winget", "WinGet", "winget", "", {}, false,
+                 "WinGet community catalog"},
+                {"chocolatey", "Chocolatey", "choco", "Flutter SDK",
+                 {{"choco", "install", "flutter", "-y", "--no-progress"}},
+                 true, "Chocolatey Community Repository"},
+                {"scoop", "Scoop", "scoop", "Flutter SDK",
+                 {{"scoop", "bucket", "add", "extras"},
+                  {"scoop", "install", "extras/flutter"}},
+                 false, "Scoop Extras community bucket"},
+            };
+        }
+        return {
+            {"winget", "WinGet", "winget", "Node.js LTS",
+             {{"winget", "install", "--exact", "--id",
+               "OpenJS.NodeJS.LTS", "--source", "winget",
+               "--accept-source-agreements",
+               "--accept-package-agreements"}},
+             true, "WinGet community catalog"},
+            {"chocolatey", "Chocolatey", "choco", "Node.js LTS",
+             {{"choco", "install", "nodejs-lts", "-y", "--no-progress"}},
+             true, "Chocolatey Community Repository"},
+            {"scoop", "Scoop", "scoop", "Node.js LTS",
+             {{"scoop", "install", "nodejs-lts"}},
+             false, "Scoop Main community bucket"},
+        };
+    }
+
+    if (platform == HostPlatform::MacOS) {
+        if (dependency == DependencyId::Flutter) {
+            return {
+                {"homebrew", "Homebrew", "brew", "Flutter SDK",
+                 {{"brew", "install", "--cask", "flutter"}},
+                 false, "Homebrew Cask repository"},
+            };
+        }
+        return {
+            {"homebrew", "Homebrew", "brew", "Node.js and npm",
+             {{"brew", "install", "node"}},
+             false, "Homebrew formula repository"},
+        };
+    }
+
+    if (dependency == DependencyId::Flutter) {
+        return {
+            {"snap", "Snap", "snap", "Flutter SDK",
+             {{"sudo", "snap", "install", "flutter", "--classic"}},
+             true, "Flutter Team's verified Snap package"},
+        };
+    }
+    return {
+        {"apt", "APT", "apt-get", "Node.js and npm",
+         {{"sudo", "apt-get", "update"},
+          {"sudo", "apt-get", "install", "-y", "nodejs", "npm"}},
+         true, "your operating system's APT repository"},
+        {"dnf", "DNF", "dnf", "Node.js and npm",
+         {{"sudo", "dnf", "install", "-y", "nodejs", "npm"}},
+         true, "your operating system's DNF repository"},
+        {"pacman", "Pacman", "pacman", "Node.js LTS and npm",
+         {{"sudo", "pacman", "-S", "--needed", "nodejs-lts-krypton", "npm"}},
+         true, "the Arch Linux package repository"},
+        {"zypper", "Zypper", "zypper", "Node.js 24 and npm",
+         {{"sudo", "zypper", "install", "-y", "nodejs24", "npm24"}},
+         true, "the openSUSE package repository"},
+        {"snap", "Snap", "snap", "Node.js and npm",
+         {{"sudo", "snap", "install", "node", "--classic"}},
+         true, "OpenJS Foundation's verified Snap package"},
+        {"homebrew", "Homebrew", "brew", "Node.js and npm",
+         {{"brew", "install", "node"}},
+         false, "Homebrew formula repository"},
+    };
+}
+
+std::string renderPackageManagerInventory(
+    const std::vector<PackageManagerInfo>& managers,
+    const std::vector<std::string>& installedManagerIds) {
+    std::ostringstream output;
+    output << "Package managers on this computer:\n";
+    for (const auto& manager : managers) {
+        const bool installed =
+            std::find(
+                installedManagerIds.begin(), installedManagerIds.end(),
+                manager.id)
+            != installedManagerIds.end();
+        output << "  - " << manager.displayName << ": "
+               << (installed ? "installed" : "not installed");
+        if (manager.installCommands.empty()) {
+            output << " (no package for this dependency)";
+        }
+        output << '\n';
+    }
     return output.str();
 }
 

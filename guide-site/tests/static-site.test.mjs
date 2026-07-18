@@ -33,6 +33,9 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /Open Editor/);
   assert.match(html, /Everything looks good/);
   assert.match(html, /Node\.js\/npm or Flutter/);
+  assert.match(html, /package managers/);
+  assert.match(html, /installed or not installed/);
+  assert.match(html, /exact command and source/);
   assert.match(html, /lumen_editor_native/);
   assert.match(html, /MMB drag/);
   assert.match(html, /Select and reshape/);

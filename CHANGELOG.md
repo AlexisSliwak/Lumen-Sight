@@ -8,6 +8,10 @@
   reports; prerequisite guidance; and direct access to the best available
   editor. A complete run covers all 18 CTest cases, the static guide, and the
   Flutter app.
+- Added guided prerequisite installation to the console. Missing Node.js/npm
+  and Flutter screens now list relevant package managers with installed status,
+  can set up supported missing managers, show exact commands and sources, and
+  require separate confirmation before installing a dependency.
 - Added programmable, entity-owned paths for detected people. Timed waypoints
   interpolate both world position and normalized gaze while keeping authored
   routes relative to each person's base anchor.

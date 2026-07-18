@@ -61,9 +61,23 @@ can be rerun, and a troubleshooting report can be saved under `work/`.
 
 **Run Everything** uses CTest for the C++ and scenario checks, `npm test` for
 the guide, and `flutter test` for the mobile app. If Node.js/npm or Flutter is
-missing, the dashboard explains what it is used for and offers to open the
-official installation page only after confirmation. It likewise asks before
-running `flutter pub get`, because that setup step may use the network.
+missing, the dashboard lists the package managers relevant to that dependency
+and clearly marks each one as installed or not installed. It can install the
+dependency with a manager you choose. If that manager is missing, it first asks
+whether to set up the manager; installing the dependency always requires a
+second confirmation. Every prompt shows the fixed command, software source,
+and possible administrator requirement before changing the computer. Manual
+official setup remains available. The dashboard likewise asks before running
+`flutter pub get`, because that setup step may use the network.
+
+The supported routes are WinGet, Chocolatey, and Scoop on Windows; Homebrew on
+macOS; and the installed native manager, Snap, or Homebrew where applicable on
+Linux. The inventory remains honest about gaps—for example, WinGet is shown on
+Windows but is not offered as a direct Flutter SDK source. Package-manager
+installers run visibly so native password, license, and progress prompts are
+not hidden. If a successful installer updates `PATH` beyond what the running
+console can refresh, the dashboard asks you to restart it instead of reporting
+a false success.
 
 On Windows, **Open Editor** launches the native graphical creative editor. If
 that is unavailable or fails to start, the dashboard offers the portable

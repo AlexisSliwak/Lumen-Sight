@@ -265,6 +265,16 @@ process control, browser setup links, report timestamps, and editor launching
 are deliberately isolated in `lumen_console_support`; none of them link into
 or change the deterministic core.
 
+Missing Node.js/npm and Flutter prerequisites use a declarative,
+platform-specific package-manager catalog. The console renders an installed
+inventory before offering any action. Package-manager bootstrap and dependency
+installation are separate, explicit decisions with fixed argument vectors;
+user input never becomes shell text. Install processes temporarily leave the
+alternate screen and inherit the real terminal so UAC, password, license, and
+progress prompts remain visible. The console rescans both `PATH` and known
+manager shim locations afterward, and reports that a restart is required when
+the new executable is not yet visible.
+
 The console prefers the native Windows editor and otherwise starts the portable
 editor. It restores the terminal before handing control to an editor and
 re-enters the dashboard only after that process closes.
