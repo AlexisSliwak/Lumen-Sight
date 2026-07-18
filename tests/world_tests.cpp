@@ -1,10 +1,13 @@
 #include "lumen/adapters.hpp"
 #include "lumen/editor.hpp"
+#include "lumen/engine.hpp"
 #include "lumen/mobile_capture.hpp"
 #include "lumen/reconstruction.hpp"
 #include "lumen/world.hpp"
 
 #include <cmath>
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -776,6 +779,157 @@ void testEditorAndDoor() {
             "deleting a component should be undoable");
 }
 
+void testModernEditorSceneAndCollections() {
+    lumen::SpatialWorld home = lumen::defaultEditorHome();
+    require(home.entities.contains("floor")
+                && home.entities.contains("ceiling")
+                && home.entities.contains("left-wall")
+                && home.entities.contains("right-wall")
+                && home.entities.contains("back-wall")
+                && home.entities.contains("front-door"),
+            "default editor scene should be a complete rectangular home");
+    require(
+        home.entities.at("front-door").kind
+            == lumen::EntityKind::HingedDoor,
+        "default home opening should be an authored hinged door");
+    require(
+        lumen::editorCollections(home).contains(
+            "Home/Structure/Front Wall"),
+        "default home should ship with nested professional collections");
+
+    const lumen::Aabb bounds{
+        {-1.0, 0.0, -2.0}, {1.0, 3.0, 2.0}};
+    for (const lumen::EditorPrimitive primitive : {
+             lumen::EditorPrimitive::Box,
+             lumen::EditorPrimitive::Wall,
+             lumen::EditorPrimitive::Slab,
+             lumen::EditorPrimitive::Sphere,
+             lumen::EditorPrimitive::Cylinder,
+             lumen::EditorPrimitive::Cone}) {
+        const lumen::EditorMesh mesh =
+            lumen::primitiveMesh(primitive, bounds);
+        require(
+            !mesh.vertices.empty() && !mesh.edges.empty()
+                && !mesh.faces.empty(),
+            "every default primitive should have editable topology");
+        const lumen::Aabb meshBounds =
+            lumen::boundsForVertices(mesh.vertices);
+        require(
+            std::abs(meshBounds.min.x - bounds.min.x) < 1e-9
+                && std::abs(meshBounds.max.y - bounds.max.y) < 1e-9,
+            "primitive topology should preserve requested dimensions");
+    }
+
+    lumen::InMemoryWorldStore store(std::move(home));
+    lumen::EditorSession editor(store);
+    editor.setObjectHidden("front-door", true);
+    require(
+        lumen::editorObjectHidden(
+            *store.snapshot().world, "front-door"),
+        "outliner visibility should be deterministic world metadata");
+    editor.createCollection("Renovation/Doors");
+    editor.setObjectCollection("front-door", "Renovation/Doors");
+    editor.renameCollection("Renovation", "Proposed");
+    require(
+        lumen::editorObjectCollection(
+            *store.snapshot().world, "front-door")
+            == "Proposed/Doors",
+        "renaming a collection should atomically remap nested objects");
+    require(
+        lumen::editorCollections(*store.snapshot().world)
+            .contains("Proposed/Doors"),
+        "nested collection should remain explicit after rename");
+
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path()
+        / "lumen-editor-collections.lumenworld";
+    std::filesystem::remove_all(path);
+    lumen::WorldProjectStore::save(path, store.snapshot());
+    const lumen::SpatialWorld loaded =
+        lumen::WorldProjectStore::load(path);
+    require(
+        lumen::editorObjectHidden(loaded, "front-door")
+            && lumen::editorObjectCollection(
+                loaded, "front-door") == "Proposed/Doors",
+        "hide and collection metadata should round-trip with layouts");
+    require(
+        lumen::distance(
+            loaded.entities.at("detected-person").gazeDirection,
+            lumen::normalized(lumen::Vec3{1.0, 0.0, 0.15}))
+            < 1e-9,
+        "detected-person head direction should round-trip");
+    std::filesystem::remove_all(path);
+
+    store.reset(lumen::defaultEditorHome());
+    editor.worldReloaded();
+    require(
+        store.snapshot().revision == 0
+            && store.snapshot().world->id
+                == "default-rectangular-home"
+            && !editor.status().selection,
+        "opening a layout should reset history and transient selection");
+}
+
+void testSnapAxisConstraintsAndLiveVisibilityBridge() {
+    lumen::SpatialWorld world;
+    lumen::SpatialEntity moving;
+    moving.id = "moving";
+    moving.closedBounds = {{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}};
+    const lumen::EditorMesh movingMesh =
+        lumen::boxMesh(moving.closedBounds);
+    moving.controlVertices = movingMesh.vertices;
+    moving.controlEdges = movingMesh.edges;
+    moving.controlFaces = movingMesh.faces;
+    world.entities.emplace(moving.id, moving);
+    lumen::SpatialEntity target = moving;
+    target.id = "target";
+    target.closedBounds = {{2.0, 3.0, 4.0}, {3.0, 4.0, 5.0}};
+    const lumen::EditorMesh targetMesh =
+        lumen::boxMesh(target.closedBounds);
+    target.controlVertices = targetMesh.vertices;
+    target.controlEdges = targetMesh.edges;
+    target.controlFaces = targetMesh.faces;
+    world.entities.emplace(target.id, target);
+    lumen::InMemoryWorldStore store(world);
+    lumen::EditorSession editor(store);
+    editor.selectEntityElement(
+        "moving", lumen::EditorSelectionMode::Vertex, 0, false);
+    editor.storeSnapSelection();
+    editor.setSnapAxisEnabled(1, false);
+    editor.snapStoredSelection("moving", 0, "target", 0);
+    const lumen::Vec3 constrained =
+        store.snapshot().world->entities.at("moving")
+            .controlVertices[0];
+    require(
+        lumen::distance(constrained, {2.0, 0.0, 4.0}) < 1e-9,
+        "XZ snap should preserve the source Y coordinate");
+    require(
+        editor.status().snapAxes
+            == std::array<bool, 3>{true, false, true},
+        "snap axis selection should remain available after commit");
+
+    const lumen::SpatialWorld home = lumen::defaultEditorHome();
+    const lumen::World visibility =
+        lumen::visibilityWorldForSpatial(home);
+    const std::vector<lumen::Observation> observations =
+        lumen::detectedPersonObservations(home, visibility);
+    require(
+        !observations.empty()
+            && observations.front().actorHint == "detected-person",
+        "editor people should produce head-position observations");
+    lumen::SpatialEngine engine(visibility);
+    const lumen::FrameResult result =
+        engine.processFrame(0, observations);
+    require(
+        std::find(
+            result.visibleZones.begin(),
+            result.visibleZones.end(),
+            "living-light-zone") != result.visibleZones.end()
+            && engine.lightState("living-light-zone")
+                == lumen::LightState::On,
+        "a detected person's gaze should illuminate every visible zone");
+}
+
 void testMobileSpoolAndPreviewRecovery() {
     lumen::CaptureSpool spool;
     for (int index = 0; index < 4; ++index) {
@@ -826,6 +980,9 @@ int main() {
         {"clutter_policy", testClutterPolicy},
         {"synthetic_renderer", testSyntheticRenderer},
         {"editor_and_door", testEditorAndDoor},
+        {"modern_editor_scene_and_collections", testModernEditorSceneAndCollections},
+        {"snap_axis_constraints_and_live_visibility_bridge",
+         testSnapAxisConstraintsAndLiveVisibilityBridge},
         {"mobile_spool_and_preview_recovery", testMobileSpoolAndPreviewRecovery},
         {"pairing_and_idempotent_output", testPairingAndIdempotentOutput},
     };

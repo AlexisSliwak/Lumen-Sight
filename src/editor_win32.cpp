@@ -2,14 +2,17 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <shobjidl.h>
 
 #include "lumen/editor.hpp"
+#include "lumen/engine.hpp"
 #include "lumen/world.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <memory>
@@ -27,6 +30,9 @@ constexpr COLORREF kText = RGB(225, 236, 244);
 constexpr COLORREF kMuted = RGB(132, 151, 171);
 constexpr COLORREF kCyan = RGB(99, 216, 255);
 constexpr COLORREF kOrange = RGB(255, 174, 94);
+constexpr COLORREF kDoor = RGB(64, 190, 184);
+constexpr COLORREF kZoneOn = RGB(255, 222, 104);
+constexpr COLORREF kZoneOff = RGB(57, 113, 137);
 constexpr COLORREF kGreen = RGB(103, 232, 174);
 constexpr COLORREF kAxisX = RGB(244, 104, 116);
 constexpr COLORREF kAxisY = RGB(103, 232, 174);
@@ -35,6 +41,8 @@ constexpr COLORREF kAxisZ = RGB(90, 150, 255);
 enum class TransformMode { Translate, Rotate, Scale };
 enum class GizmoAxis { X, Y, Z };
 enum class SnapStage { Inactive, PickFrom, PickTo };
+enum class InspectorTab { Tools, Outliner, Options };
+enum class FpsCorner { TopLeft, TopRight, BottomLeft, BottomRight };
 
 struct App {
     lumen::InMemoryWorldStore store;
@@ -69,44 +77,62 @@ struct App {
     std::map<std::string, lumen::EditorMesh> transformPreviewMeshes;
     SnapStage snapStage{SnapStage::Inactive};
     std::optional<std::pair<std::string, std::size_t>> snapFrom;
+    InspectorTab inspectorTab{InspectorTab::Tools};
+    bool showFramerate{};
+    FpsCorner fpsCorner{FpsCorner::TopRight};
+    double displayedFps{};
+    std::uint64_t renderedFrames{};
+    double fpsWindowSeconds{};
+    double pendingLookX{};
+    double pendingLookY{};
+    std::set<std::string> collapsedCollections;
+    std::optional<std::string> selectedCollection;
+    int outlinerScroll{};
+    std::filesystem::path projectPath;
+    std::uint64_t savedRevision{};
+    std::uint64_t titleRevision{
+        std::numeric_limits<std::uint64_t>::max()};
+    std::unique_ptr<lumen::SpatialEngine> lightingEngine;
+    std::uint64_t lightingRevision{
+        std::numeric_limits<std::uint64_t>::max()};
+    std::set<std::string> visibleZones;
+    std::map<std::string, lumen::LightState> lightStates;
+    std::size_t detectedTracks{};
+    lumen::Millis simulationTimeMs{};
+    double simulationTimeExactMs{};
 
     App()
-        : store([] {
-            lumen::SpatialWorld world;
-            world.id = "native-editor";
-            world.surfaces.emplace("thin-divider", lumen::SurfacePrimitive{
-                "thin-divider",
-                {{-3.0, 1.5, -3.0}, {3.0, 1.5, -3.0},
-                 {3.0, 1.5, 3.0}, {-3.0, 1.5, 3.0}},
-                {0.0, 1.0, 0.0},
-                lumen::Material::Solid,
-                lumen::SemanticClass::Structure,
-                1.0,
-                lumen::Provenance::Authored,
-                false, true, true,
-            });
-            world.entities.emplace("studio-door", lumen::SpatialEntity{
-                "studio-door", lumen::EntityKind::HingedDoor,
-                {{-0.45, 0.0, 2.8}, {0.45, 2.1, 2.9}},
-                {0.9, 0.0, 0.0}, {0.0, 90.0, 0.0},
-                0.0, 1.0, true, true, false,
-                {}, {}, {}, "hinged door",
-            });
-            return world;
-        }()),
+        : store(lumen::defaultEditorHome()),
           editor(store) {
-        for (int x = -6; x <= 6; ++x) {
-            for (int z = -6; z <= 6; ++z) {
-                if (std::abs(x) == 6 || std::abs(z) == 6 || ((x + z) % 7 == 0)) {
-                    editor.addVoxel({x * 0.25, 0.0, z * 0.25},
-                                    lumen::SemanticClass::Structure);
-                }
-            }
-        }
+        editor.handleKey("P");
     }
 };
 
 std::unique_ptr<App> gApp;
+
+void refreshLighting(bool force = false) {
+    const auto snapshot = gApp->store.snapshot();
+    if (force || !gApp->lightingEngine
+        || gApp->lightingRevision != snapshot.revision) {
+        lumen::World visibility =
+            lumen::visibilityWorldForSpatial(*snapshot.world);
+        gApp->lightingEngine =
+            std::make_unique<lumen::SpatialEngine>(
+                std::move(visibility));
+        gApp->lightingRevision = snapshot.revision;
+    }
+    const std::vector<lumen::Observation> observations =
+        lumen::detectedPersonObservations(
+            *snapshot.world, gApp->lightingEngine->world());
+    const lumen::FrameResult result =
+        gApp->lightingEngine->processFrame(
+            gApp->simulationTimeMs, observations);
+    gApp->detectedTracks = result.tracks.size();
+    gApp->visibleZones.clear();
+    gApp->visibleZones.insert(
+        result.visibleZones.begin(), result.visibleZones.end());
+    gApp->lightStates = gApp->lightingEngine->lightStates();
+}
 
 const char* transformLabel(TransformMode mode) {
     switch (mode) {
@@ -485,6 +511,10 @@ std::optional<PickResult> pickScene(
     std::vector<std::string> ignored;
     std::optional<PickResult> zoneFallback;
     for (const auto& [id, entity] : snapshot.world->entities) {
+        if (lumen::editorObjectHidden(*snapshot.world, id)) {
+            ignored.push_back(id);
+            continue;
+        }
         if (entity.kind != lumen::EntityKind::LightZone) continue;
         ignored.push_back(id);
         const auto amount = lumen::segmentAabbHit(
@@ -504,6 +534,14 @@ std::optional<PickResult> pickScene(
     if (ignoreLockedSurfaces) {
         for (const auto& [id, surface] : snapshot.world->surfaces) {
             if (surface.locked) ignored.push_back(id);
+        }
+    }
+    for (const auto& [id, surface] : snapshot.world->surfaces) {
+        static_cast<void>(surface);
+        if (lumen::editorObjectHidden(*snapshot.world, id)
+            && std::find(ignored.begin(), ignored.end(), id)
+                == ignored.end()) {
+            ignored.push_back(id);
         }
     }
     std::optional<lumen::SpatialHit> hit;
@@ -746,6 +784,7 @@ std::optional<PickResult> pickZoneOutline(
     double closestPixels = 11.0;
     for (const auto& [id, entity] : snapshot.world->entities) {
         if (entity.kind != lumen::EntityKind::LightZone) continue;
+        if (lumen::editorObjectHidden(*snapshot.world, id)) continue;
         const lumen::EditorMesh mesh = meshForEntity(entity);
         for (const auto& edge : mesh.edges) {
             if (edge[0] >= mesh.vertices.size()
@@ -886,6 +925,7 @@ std::optional<VertexPick> pickAnyVertex(
     const auto snapshot = gApp->store.snapshot();
     std::optional<VertexPick> closest;
     for (const auto& [id, entity] : snapshot.world->entities) {
+        if (lumen::editorObjectHidden(*snapshot.world, id)) continue;
         const lumen::EditorMesh mesh = meshForEntity(entity);
         for (std::size_t index = 0; index < mesh.vertices.size(); ++index) {
             const auto projected = project(mesh.vertices[index], viewport);
@@ -1080,14 +1120,15 @@ void drawEditableMesh(
 
 COLORREF entityColor(lumen::EntityKind kind) {
     switch (kind) {
-    case lumen::EntityKind::HingedDoor: return kOrange;
-    case lumen::EntityKind::SlidingPanel: return RGB(255, 198, 94);
+    case lumen::EntityKind::HingedDoor: return kDoor;
+    case lumen::EntityKind::SlidingPanel: return RGB(83, 173, 204);
     case lumen::EntityKind::Window: return RGB(107, 183, 255);
     case lumen::EntityKind::Camera: return kGreen;
     case lumen::EntityKind::LightZone: return kCyan;
     case lumen::EntityKind::Mirror: return RGB(190, 151, 255);
     case lumen::EntityKind::Furniture: return RGB(139, 224, 160);
     case lumen::EntityKind::Articulated: return RGB(255, 137, 184);
+    case lumen::EntityKind::Person: return RGB(238, 119, 210);
     }
     return kGreen;
 }
@@ -1120,6 +1161,7 @@ void drawWorld(HDC dc, const RECT& viewport) {
 
     for (const auto& [id, surface] : snapshot.world->surfaces) {
         static_cast<void>(id);
+        if (lumen::editorObjectHidden(*snapshot.world, id)) continue;
         if (!surface.active || surface.vertices.size() < 3) continue;
         const double viewportWidth =
             static_cast<double>(viewport.right - viewport.left);
@@ -1196,27 +1238,53 @@ void drawWorld(HDC dc, const RECT& viewport) {
     drawGrid(dc, viewport);
 
     for (const auto& [id, entity] : snapshot.world->entities) {
+        if (lumen::editorObjectHidden(*snapshot.world, id)) continue;
         const lumen::Aabb bounds = entity.currentBounds();
         const auto center = project(bounds.center(), viewport);
         if (!center) continue;
         const bool selected = gApp->editor.status().selection
             && *gApp->editor.status().selection == id;
-        const COLORREF color = entityColor(entity.kind);
+        const bool zoneOn =
+            entity.kind == lumen::EntityKind::LightZone
+            && gApp->visibleZones.contains(id);
+        const COLORREF color = entity.kind == lumen::EntityKind::LightZone
+            ? (zoneOn ? kZoneOn : kZoneOff)
+            : entityColor(entity.kind);
         lumen::EditorMesh mesh = meshForEntity(entity);
         if (const auto preview = gApp->transformPreviewMeshes.find(id);
             preview != gApp->transformPreviewMeshes.end()) {
             mesh = preview->second;
         }
+        if (zoneOn) {
+            drawEditableMesh(
+                dc, mesh, viewport, RGB(116, 86, 25), false, id);
+        }
         drawEditableMesh(dc, mesh, viewport, color, selected, id);
         drawDiamond(dc, center->screen, selected ? 7 : 4, color);
-        const std::string label = entity.editorType.empty()
+        std::string label = entity.editorType.empty()
             ? id : entity.editorType + " / " + id;
+        if (entity.kind == lumen::EntityKind::LightZone) {
+            label += zoneOn ? " / LIGHT ON" : " / OFF";
+        }
         text(dc, center->screen.x + 10, center->screen.y - 17, label,
              selected ? kText : kMuted, 13, selected ? FW_BOLD : FW_SEMIBOLD);
+        if (entity.kind == lumen::EntityKind::Person) {
+            const lumen::Vec3 head{
+                bounds.center().x,
+                bounds.max.y - 0.12,
+                bounds.center().z,
+            };
+            const lumen::Vec3 gaze =
+                lumen::normalized(entity.gazeDirection);
+            line3d(
+                dc, head, head + gaze * 2.5, viewport,
+                gApp->visibleZones.empty() ? kMuted : kZoneOn, 3);
+        }
     }
 
     if (gApp->snapStage != SnapStage::Inactive) {
         for (const auto& [id, entity] : snapshot.world->entities) {
+            if (lumen::editorObjectHidden(*snapshot.world, id)) continue;
             const lumen::EditorMesh mesh = meshForEntity(entity);
             for (std::size_t index = 0;
                  index < mesh.vertices.size(); ++index) {
@@ -1332,16 +1400,302 @@ void drawChoiceButton(
          active ? kText : kMuted, 11, active ? FW_BOLD : FW_SEMIBOLD);
 }
 
+RECT inspectorTabRect(int panelLeft, std::size_t index) {
+    constexpr int gap = 5;
+    constexpr int width = 82;
+    const int left =
+        panelLeft + 18 + static_cast<int>(index) * (width + gap);
+    return {left, 65, left + width, 91};
+}
+
+const char* inspectorTabLabel(InspectorTab tab) {
+    switch (tab) {
+    case InspectorTab::Tools: return "TOOLS";
+    case InspectorTab::Outliner: return "OUTLINER";
+    case InspectorTab::Options: return "OPTIONS";
+    }
+    return "TOOLS";
+}
+
+struct PromptState {
+    HWND edit{};
+    bool done{};
+    bool accepted{};
+    std::string value;
+};
+
+LRESULT CALLBACK promptProcedure(
+    HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    PromptState* state = reinterpret_cast<PromptState*>(
+        GetWindowLongPtr(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        const auto* create =
+            reinterpret_cast<CREATESTRUCT*>(lParam);
+        state = static_cast<PromptState*>(create->lpCreateParams);
+        SetWindowLongPtr(
+            window, GWLP_USERDATA,
+            reinterpret_cast<LONG_PTR>(state));
+    }
+    if (!state) {
+        return DefWindowProc(window, message, wParam, lParam);
+    }
+    switch (message) {
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDOK) {
+            const int length = GetWindowTextLengthA(state->edit);
+            std::string value(
+                static_cast<std::size_t>(std::max(0, length)), '\0');
+            GetWindowTextA(
+                state->edit, value.data(), length + 1);
+            const auto first = value.find_first_not_of(" \t\r\n");
+            const auto last = value.find_last_not_of(" \t\r\n");
+            state->value = first == std::string::npos
+                ? std::string{}
+                : value.substr(first, last - first + 1);
+            state->accepted = !state->value.empty()
+                && state->value.find('/') == std::string::npos;
+            if (state->accepted) DestroyWindow(window);
+            else MessageBeep(MB_ICONWARNING);
+            return 0;
+        }
+        if (LOWORD(wParam) == IDCANCEL) {
+            DestroyWindow(window);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(window);
+        return 0;
+    case WM_NCDESTROY:
+        state->done = true;
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProc(window, message, wParam, lParam);
+}
+
+std::optional<std::string> promptForName(
+    HWND owner,
+    const char* title,
+    const char* label,
+    const std::string& initial = {}) {
+    static bool registered{};
+    if (!registered) {
+        WNDCLASSA windowClass{};
+        windowClass.lpfnWndProc = promptProcedure;
+        windowClass.hInstance =
+            reinterpret_cast<HINSTANCE>(
+                GetWindowLongPtr(owner, GWLP_HINSTANCE));
+        windowClass.lpszClassName = "LightEngineNamePrompt";
+        windowClass.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        windowClass.hbrBackground =
+            reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        if (!RegisterClassA(&windowClass)
+            && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            return std::nullopt;
+        }
+        registered = true;
+    }
+    PromptState state;
+    RECT ownerRect{};
+    GetWindowRect(owner, &ownerRect);
+    constexpr int promptWidth = 430;
+    constexpr int promptHeight = 170;
+    const int x = ownerRect.left
+        + ((ownerRect.right - ownerRect.left) - promptWidth) / 2;
+    const int y = ownerRect.top
+        + ((ownerRect.bottom - ownerRect.top) - promptHeight) / 2;
+    HWND prompt = CreateWindowExA(
+        WS_EX_DLGMODALFRAME,
+        "LightEngineNamePrompt", title,
+        WS_CAPTION | WS_SYSMENU | WS_POPUP,
+        x, y, promptWidth, promptHeight,
+        owner, nullptr,
+        reinterpret_cast<HINSTANCE>(
+            GetWindowLongPtr(owner, GWLP_HINSTANCE)),
+        &state);
+    if (!prompt) return std::nullopt;
+    CreateWindowExA(
+        0, "STATIC", label,
+        WS_CHILD | WS_VISIBLE,
+        18, 18, 390, 22,
+        prompt, nullptr, nullptr, nullptr);
+    state.edit = CreateWindowExA(
+        WS_EX_CLIENTEDGE, "EDIT", initial.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        18, 45, 390, 28,
+        prompt, reinterpret_cast<HMENU>(1001), nullptr, nullptr);
+    CreateWindowExA(
+        0, "BUTTON", "OK",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        235, 92, 80, 28,
+        prompt, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+    CreateWindowExA(
+        0, "BUTTON", "Cancel",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        328, 92, 80, 28,
+        prompt, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+    SendMessage(
+        state.edit, EM_SETSEL, 0,
+        static_cast<LPARAM>(-1));
+    EnableWindow(owner, FALSE);
+    ShowWindow(prompt, SW_SHOW);
+    SetForegroundWindow(prompt);
+    SetFocus(state.edit);
+    MSG message{};
+    while (!state.done && GetMessage(&message, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessage(prompt, &message)) {
+            TranslateMessage(&message);
+            DispatchMessage(&message);
+        }
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    return state.accepted
+        ? std::optional<std::string>{state.value}
+        : std::nullopt;
+}
+
+enum class OutlinerRowKind { Section, Collection, Object };
+
+struct OutlinerRow {
+    OutlinerRowKind kind{OutlinerRowKind::Object};
+    std::string id;
+    std::string label;
+    int depth{};
+    bool hidden{};
+    bool expanded{};
+    RECT bounds{};
+};
+
+std::string collectionParent(const std::string& path) {
+    const std::size_t separator = path.rfind('/');
+    return separator == std::string::npos
+        ? std::string{} : path.substr(0, separator);
+}
+
+std::string collectionLeaf(const std::string& path) {
+    const std::size_t separator = path.rfind('/');
+    return separator == std::string::npos
+        ? path : path.substr(separator + 1);
+}
+
+std::vector<OutlinerRow> outlinerRows(int panelLeft) {
+    const auto snapshot = gApp->store.snapshot();
+    const int panelRight = gApp->width;
+    std::vector<std::string> objectIds;
+    objectIds.reserve(
+        snapshot.world->entities.size()
+        + snapshot.world->surfaces.size());
+    for (const auto& [id, entity] : snapshot.world->entities) {
+        static_cast<void>(entity);
+        objectIds.push_back(id);
+    }
+    for (const auto& [id, surface] : snapshot.world->surfaces) {
+        static_cast<void>(surface);
+        objectIds.push_back(id);
+    }
+    std::sort(objectIds.begin(), objectIds.end());
+
+    std::vector<OutlinerRow> rows;
+    int y = 194 - gApp->outlinerScroll;
+    const auto append = [&](OutlinerRow row) {
+        row.bounds = {
+            panelLeft + 14, y, panelRight - 14, y + 23};
+        y += 24;
+        rows.push_back(std::move(row));
+    };
+    const bool hasHidden = std::any_of(
+        objectIds.begin(), objectIds.end(),
+        [&](const std::string& id) {
+            return lumen::editorObjectHidden(
+                *snapshot.world, id);
+        });
+    if (hasHidden) {
+        append({
+            OutlinerRowKind::Section, {}, "HIDDEN OBJECTS",
+            0, false, true, {},
+        });
+        for (const std::string& id : objectIds) {
+            if (lumen::editorObjectHidden(*snapshot.world, id)) {
+                append({
+                    OutlinerRowKind::Object, id, id,
+                    0, true, false, {},
+                });
+            }
+        }
+    }
+    append({
+        OutlinerRowKind::Section, {}, "SCENE COLLECTION",
+        0, false, true, {},
+    });
+    for (const std::string& id : objectIds) {
+        if (!lumen::editorObjectHidden(*snapshot.world, id)
+            && lumen::editorObjectCollection(
+                   *snapshot.world, id).empty()) {
+            append({
+                OutlinerRowKind::Object, id, id,
+                0, false, false, {},
+            });
+        }
+    }
+
+    const std::set<std::string> collections =
+        lumen::editorCollections(*snapshot.world);
+    std::map<std::string, std::vector<std::string>> children;
+    for (const std::string& path : collections) {
+        children[collectionParent(path)].push_back(path);
+    }
+    const auto appendCollection = [&](const std::string& path,
+                                      int depth,
+                                      const auto& self) -> void {
+        const bool expanded =
+            !gApp->collapsedCollections.contains(path);
+        append({
+            OutlinerRowKind::Collection,
+            path,
+            collectionLeaf(path),
+            depth,
+            false,
+            expanded,
+            {},
+        });
+        if (!expanded) return;
+        for (const std::string& id : objectIds) {
+            if (!lumen::editorObjectHidden(*snapshot.world, id)
+                && lumen::editorObjectCollection(
+                       *snapshot.world, id) == path) {
+                append({
+                    OutlinerRowKind::Object, id, id,
+                    depth + 1, false, false, {},
+                });
+            }
+        }
+        for (const std::string& child : children[path]) {
+            self(child, depth + 1, self);
+        }
+    };
+    for (const std::string& root : children[std::string{}]) {
+        appendCollection(root, 0, appendCollection);
+    }
+    return rows;
+}
+
 enum class PaletteAction {
     PrimitiveBox,
     PrimitiveWall,
     PrimitiveSlab,
+    PrimitiveSphere,
+    PrimitiveCylinder,
+    PrimitiveCone,
     ComponentDoor,
     ComponentSlide,
     ComponentWindow,
     ComponentMirror,
     ComponentFurniture,
     ComponentCamera,
+    ComponentPerson,
     SelectObject,
     SelectVertex,
     SelectEdge,
@@ -1350,6 +1704,9 @@ enum class PaletteAction {
     TransformRotate,
     TransformScale,
     Snap,
+    SnapAxisX,
+    SnapAxisY,
+    SnapAxisZ,
     ExtrudeFace,
     ZoneCreate,
     ZoneEdit,
@@ -1403,6 +1760,12 @@ std::vector<PaletteItem> paletteItems() {
              status.primitive == lumen::EditorPrimitive::Wall},
             {PaletteAction::PrimitiveSlab, "SLAB",
              status.primitive == lumen::EditorPrimitive::Slab},
+            {PaletteAction::PrimitiveSphere, "SPHERE",
+             status.primitive == lumen::EditorPrimitive::Sphere},
+            {PaletteAction::PrimitiveCylinder, "CYLINDER",
+             status.primitive == lumen::EditorPrimitive::Cylinder},
+            {PaletteAction::PrimitiveCone, "CONE",
+             status.primitive == lumen::EditorPrimitive::Cone},
         };
     }
     if (status.tool == lumen::EditorTool::Components) {
@@ -1419,6 +1782,8 @@ std::vector<PaletteItem> paletteItems() {
              status.componentPreset == lumen::ComponentPreset::Furniture},
             {PaletteAction::ComponentCamera, "CAMERA",
              status.componentPreset == lumen::ComponentPreset::Camera},
+            {PaletteAction::ComponentPerson, "PERSON",
+             status.componentPreset == lumen::ComponentPreset::Person},
         };
     }
     if (status.tool == lumen::EditorTool::Zones) {
@@ -1432,6 +1797,12 @@ std::vector<PaletteItem> paletteItems() {
     }
     if (gApp->snapStage != SnapStage::Inactive) {
         return {
+            {PaletteAction::SnapAxisX, "X AXIS",
+             status.snapAxes[0]},
+            {PaletteAction::SnapAxisY, "Y AXIS",
+             status.snapAxes[1]},
+            {PaletteAction::SnapAxisZ, "Z AXIS",
+             status.snapAxes[2]},
             {PaletteAction::Snap, "CANCEL", true},
         };
     }
@@ -1499,11 +1870,15 @@ std::vector<std::string> contextualKeyLegend() {
     case lumen::EditorTool::Select:
         if (gApp->snapStage == SnapStage::PickFrom) {
             keys.push_back("LMB VERTEX         CHOOSE SNAP FROM");
+            keys.push_back("WASD+QE            MOVE WHILE SNAPPING");
+            keys.push_back("X/Y/Z OPTIONS      CONSTRAIN AXES");
             keys.push_back("RMB / ESC          CANCEL SNAP");
             break;
         }
         if (gApp->snapStage == SnapStage::PickTo) {
             keys.push_back("LMB VERTEX         CHOOSE SNAP TO");
+            keys.push_back("WASD+QE            MOVE WHILE SNAPPING");
+            keys.push_back("X/Y/Z OPTIONS      CONSTRAIN AXES");
             keys.push_back("RMB / ESC          CANCEL SNAP");
             break;
         }
@@ -1533,6 +1908,7 @@ std::vector<std::string> contextualKeyLegend() {
     case lumen::EditorTool::Add:
         keys.insert(keys.end(), {
             "ALT+1/2/3        BOX / WALL / SLAB",
+            "OPTIONS          SPHERE / CYLINDER / CONE",
             "LMB DRAG         DRAW FOOTPRINT",
         });
         if (gApp->leftDragging) keys.push_back("ESC              CANCEL PREVIEW");
@@ -1546,7 +1922,7 @@ std::vector<std::string> contextualKeyLegend() {
         break;
     case lumen::EditorTool::Components:
         keys.insert(keys.end(), {
-            "ALT+1..6         CHOOSE PRESET",
+            "OPTIONS          CHOOSE PRESET",
             "LMB DRAG         PLACE COMPONENT",
             "DOUBLE LMB       TOGGLE DOOR",
         });
@@ -1563,30 +1939,223 @@ std::vector<std::string> contextualKeyLegend() {
     return keys;
 }
 
+void drawInspectorTabs(HDC dc, const RECT& panel) {
+    constexpr std::array<InspectorTab, 3> tabs{
+        InspectorTab::Tools,
+        InspectorTab::Outliner,
+        InspectorTab::Options,
+    };
+    for (std::size_t index = 0; index < tabs.size(); ++index) {
+        drawChoiceButton(
+            dc, inspectorTabRect(panel.left, index),
+            inspectorTabLabel(tabs[index]),
+            gApp->inspectorTab == tabs[index]);
+    }
+}
+
+RECT outlinerActionRect(int panelLeft, std::size_t index) {
+    constexpr int width = 62;
+    constexpr int gap = 4;
+    const int left = panelLeft + 18
+        + static_cast<int>(index) * (width + gap);
+    return {left, 146, left + width, 176};
+}
+
+void drawOutliner(HDC dc, const RECT& panel) {
+    const auto snapshot = gApp->store.snapshot();
+    text(dc, panel.left + 18, 108, "OBJECT EXPLORER",
+         kText, 15, FW_BOLD);
+    text(
+        dc, panel.left + 18, 127,
+        std::to_string(snapshot.world->entities.size()
+            + snapshot.world->surfaces.size())
+            + " OBJECTS  /  NESTED COLLECTIONS",
+        kMuted, 10, FW_SEMIBOLD);
+    const std::array<std::string, 4> actions{
+        "+ ROOT", "+ CHILD", "MOVE", "RENAME"};
+    for (std::size_t index = 0; index < actions.size(); ++index) {
+        const bool active =
+            (index == 1 || index == 3)
+                ? gApp->selectedCollection.has_value()
+                : index != 2
+                    || gApp->editor.status().selection.has_value();
+        drawChoiceButton(
+            dc, outlinerActionRect(panel.left, index),
+            actions[index], active);
+    }
+    const std::vector<OutlinerRow> rows =
+        outlinerRows(panel.left);
+    for (const OutlinerRow& row : rows) {
+        if (row.bounds.bottom < 184
+            || row.bounds.top > panel.bottom - 32) {
+            continue;
+        }
+        if (row.kind == OutlinerRowKind::Section) {
+            fill(dc, row.bounds, RGB(13, 22, 36));
+            text(
+                dc, row.bounds.left + 8, row.bounds.top + 6,
+                row.label, row.label == "HIDDEN OBJECTS"
+                    ? kOrange : kCyan,
+                10, FW_BOLD);
+            continue;
+        }
+        const bool selectedObject =
+            row.kind == OutlinerRowKind::Object
+            && gApp->editor.status().selection
+            && *gApp->editor.status().selection == row.id;
+        const bool selectedCollection =
+            row.kind == OutlinerRowKind::Collection
+            && gApp->selectedCollection
+            && *gApp->selectedCollection == row.id;
+        if (selectedObject || selectedCollection) {
+            fill(dc, row.bounds, RGB(27, 57, 72));
+        }
+        const int indent = row.depth * 16;
+        if (row.kind == OutlinerRowKind::Collection) {
+            text(
+                dc, row.bounds.left + 7 + indent,
+                row.bounds.top + 5,
+                row.expanded ? "v" : ">",
+                kCyan, 11, FW_BOLD);
+            text(
+                dc, row.bounds.left + 23 + indent,
+                row.bounds.top + 5,
+                row.label, kText, 11,
+                selectedCollection ? FW_BOLD : FW_SEMIBOLD);
+        } else {
+            const auto entity =
+                snapshot.world->entities.find(row.id);
+            std::string kind = "SURFACE";
+            if (entity != snapshot.world->entities.end()) {
+                kind = lumen::toString(entity->second.kind);
+            }
+            text(
+                dc, row.bounds.left + 23 + indent,
+                row.bounds.top + 4,
+                row.label,
+                row.hidden ? kMuted
+                           : selectedObject ? kText : kMuted,
+                11, selectedObject ? FW_BOLD : FW_NORMAL);
+            text(
+                dc, row.bounds.right - 92,
+                row.bounds.top + 6,
+                kind, kMuted, 9);
+            text(
+                dc, row.bounds.right - 41,
+                row.bounds.top + 5,
+                row.hidden ? "SHOW" : "HIDE",
+                row.hidden ? kOrange : kCyan, 9, FW_BOLD);
+        }
+        line(
+            dc, row.bounds.left, row.bounds.bottom - 1,
+            row.bounds.right, row.bounds.bottom - 1,
+            RGB(30, 43, 59));
+    }
+    text(
+        dc, panel.left + 18, panel.bottom - 27,
+        "WHEEL SCROLL  /  CLICK HIDE  /  RMB ACTIONS",
+        kMuted, 9, FW_SEMIBOLD);
+}
+
+RECT optionToggleRect(int panelLeft) {
+    return {panelLeft + 18, 145, panelLeft + 248, 177};
+}
+
+RECT fpsCornerRect(int panelLeft, std::size_t index) {
+    constexpr int width = 112;
+    constexpr int height = 31;
+    const int column = static_cast<int>(index % 2);
+    const int row = static_cast<int>(index / 2);
+    return {
+        panelLeft + 18 + column * 120,
+        215 + row * 39,
+        panelLeft + 18 + column * 120 + width,
+        215 + row * 39 + height,
+    };
+}
+
+void drawOptions(HDC dc, const RECT& panel) {
+    text(dc, panel.left + 18, 108, "EDITOR OPTIONS",
+         kText, 15, FW_BOLD);
+    text(dc, panel.left + 18, 126,
+         "VIEWPORT TELEMETRY AND PRESENTATION",
+         kMuted, 10, FW_SEMIBOLD);
+    drawChoiceButton(
+        dc, optionToggleRect(panel.left),
+        gApp->showFramerate
+            ? "FRAMERATE  ON" : "FRAMERATE  OFF",
+        gApp->showFramerate);
+    text(dc, panel.left + 18, 192,
+         "FRAMERATE POSITION", kText, 11, FW_BOLD);
+    constexpr std::array<const char*, 4> labels{
+        "TOP LEFT", "TOP RIGHT", "BOTTOM LEFT", "BOTTOM RIGHT"};
+    for (std::size_t index = 0; index < labels.size(); ++index) {
+        drawChoiceButton(
+            dc, fpsCornerRect(panel.left, index),
+            labels[index],
+            static_cast<std::size_t>(gApp->fpsCorner) == index);
+    }
+    line(dc, panel.left + 18, 312,
+         panel.right - 18, 312, kLine);
+    text(dc, panel.left + 18, 332,
+         "LIVE VISIBILITY", kText, 11, FW_BOLD);
+    text(
+        dc, panel.left + 18, 355,
+        "DETECTED PEOPLE  " + std::to_string(gApp->detectedTracks),
+        gApp->detectedTracks > 0 ? kGreen : kMuted,
+        11, FW_SEMIBOLD);
+    text(
+        dc, panel.left + 18, 377,
+        "VISIBLE ZONES    " + std::to_string(gApp->visibleZones.size()),
+        gApp->visibleZones.empty() ? kMuted : kZoneOn,
+        11, FW_SEMIBOLD);
+    int y = 405;
+    for (const auto& [id, state] : gApp->lightStates) {
+        if (y > panel.bottom - 45) break;
+        const bool on = state == lumen::LightState::On
+            || state == lumen::LightState::PendingOff;
+        text(
+            dc, panel.left + 18, y,
+            id + "  " + lumen::toString(state),
+            on ? kZoneOn : kMuted, 10,
+            on ? FW_BOLD : FW_NORMAL);
+        y += 19;
+    }
+}
+
 void drawInspector(HDC dc) {
     RECT panel{
         gApp->width - inspectorWidth(), 58, gApp->width, gApp->height};
     fill(dc, panel, kPanel);
     line(dc, panel.left, panel.top, panel.left, panel.bottom, kLine);
-    text(dc, panel.left + 22, 84, "WORLD INSPECTOR", kText, 15, FW_BOLD);
+    drawInspectorTabs(dc, panel);
+    if (gApp->inspectorTab == InspectorTab::Outliner) {
+        drawOutliner(dc, panel);
+        return;
+    }
+    if (gApp->inspectorTab == InspectorTab::Options) {
+        drawOptions(dc, panel);
+        return;
+    }
+    text(dc, panel.left + 22, 100, "WORLD INSPECTOR", kText, 15, FW_BOLD);
     const lumen::EditorStatus& status = gApp->editor.status();
     const auto snapshot = gApp->store.snapshot();
-    text(dc, panel.left + 22, 116,
+    text(dc, panel.left + 22, 124,
          "REV " + std::to_string(status.worldRevision)
          + "   VOX " + std::to_string(snapshot.world->voxels.size())
          + "   OBJ " + std::to_string(snapshot.world->entities.size()),
          kMuted, 12);
-    text(dc, panel.left + 22, 141,
+    text(dc, panel.left + 22, 149,
          "TOOL  " + lumen::toString(status.tool), kOrange, 14, FW_BOLD);
-    text(dc, panel.left + 22, 166,
+    text(dc, panel.left + 22, 174,
          "MODE  " + lumen::toString(status.selectionMode)
          + "   VIEW  " + lumen::toString(status.displayMode),
          kCyan, 12, FW_SEMIBOLD);
-    text(dc, panel.left + 22, 191,
+    text(dc, panel.left + 22, 199,
          "SELECT  " + (status.selection ? *status.selection : "-"),
          status.selection ? kText : kMuted, 12);
     if (!status.selectedVertexRefs.empty()) {
-        text(dc, panel.left + 22, 211,
+        text(dc, panel.left + 22, 217,
              std::to_string(status.selectedVertexRefs.size())
                  + " VERTICES   "
                  + transformLabel(gApp->transformMode),
@@ -1597,13 +2166,13 @@ void drawInspector(HDC dc) {
     std::snprintf(position, sizeof(position), "X %.2f   Y %.2f   Z %.2f",
                   camera.position.x, camera.position.y, camera.position.z);
     text(dc, panel.left + 22,
-         status.selectedVertexRefs.empty() ? 216 : 229,
+         status.selectedVertexRefs.empty() ? 224 : 237,
          position, kMuted, 12);
     char fov[64]{};
     std::snprintf(fov, sizeof(fov), "CAMERA FOV %.0f deg",
                   camera.horizontalFovDegrees);
     text(dc, panel.left + 22,
-         status.selectedVertexRefs.empty() ? 239 : 250,
+         status.selectedVertexRefs.empty() ? 247 : 258,
          fov, kCyan, 12, FW_SEMIBOLD);
 
     line(dc, panel.left + 18, 272, panel.right - 18, 272, kLine);
@@ -1636,6 +2205,32 @@ void drawInspector(HDC dc) {
          status.message, kGreen, 11, FW_SEMIBOLD);
 }
 
+void drawFramerate(HDC dc, const RECT& viewport) {
+    if (!gApp->showFramerate) return;
+    char value[48]{};
+    std::snprintf(
+        value, sizeof(value), "%.1f FPS", gApp->displayedFps);
+    constexpr int width = 94;
+    constexpr int height = 30;
+    constexpr int margin = 14;
+    int left = viewport.left + margin;
+    int top = viewport.top + margin;
+    if (gApp->fpsCorner == FpsCorner::TopRight
+        || gApp->fpsCorner == FpsCorner::BottomRight) {
+        left = viewport.right - width - margin;
+    }
+    if (gApp->fpsCorner == FpsCorner::BottomLeft
+        || gApp->fpsCorner == FpsCorner::BottomRight) {
+        top = viewport.bottom - height - margin;
+    }
+    RECT background{left, top, left + width, top + height};
+    fill(dc, background, RGB(12, 22, 34));
+    line(
+        dc, background.left, background.bottom - 1,
+        background.right, background.bottom - 1, kCyan, 2);
+    text(dc, left + 11, top + 8, value, kText, 12, FW_BOLD);
+}
+
 void paint(HWND window) {
     PAINTSTRUCT paint{};
     HDC target = BeginPaint(window, &paint);
@@ -1646,6 +2241,7 @@ void paint(HWND window) {
     fill(buffer, whole, kBackground);
     RECT viewport{0, 58, gApp->width - inspectorWidth(), gApp->height};
     drawWorld(buffer, viewport);
+    drawFramerate(buffer, viewport);
     drawToolbar(buffer);
     drawInspector(buffer);
     BitBlt(target, 0, 0, gApp->width, gApp->height, buffer, 0, 0, SRCCOPY);
@@ -1653,6 +2249,7 @@ void paint(HWND window) {
     DeleteObject(bitmap);
     DeleteDC(buffer);
     EndPaint(window, &paint);
+    ++gApp->renderedFrames;
 }
 
 bool isMovementKey(WPARAM key) {
@@ -1694,7 +2291,7 @@ void reconcileEditorSelection() {
 }
 
 bool updateMovement(double elapsed) {
-    if (gApp->leftDragging || gApp->snapStage != SnapStage::Inactive) {
+    if (gApp->leftDragging) {
         return false;
     }
     lumen::Vec3 localDirection{
@@ -1709,6 +2306,21 @@ bool updateMovement(double elapsed) {
     else if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) speedMultiplier = 0.25;
     gApp->editor.moveCameraLocal(
         localDirection, elapsed, speedMultiplier);
+    return true;
+}
+
+bool updateLookInput() {
+    if (std::abs(gApp->pendingLookX) <= 1e-9
+        && std::abs(gApp->pendingLookY) <= 1e-9) {
+        return false;
+    }
+    const double horizontal =
+        std::clamp(gApp->pendingLookX, -240.0, 240.0);
+    const double vertical =
+        std::clamp(gApp->pendingLookY, -240.0, 240.0);
+    gApp->pendingLookX = 0.0;
+    gApp->pendingLookY = 0.0;
+    gApp->editor.rotateCameraView(horizontal, vertical);
     return true;
 }
 
@@ -1817,6 +2429,11 @@ lumen::Aabb creationBounds(
     if (preset == lumen::ComponentPreset::Furniture) {
         return {{minimumX, 0.0, minimumZ}, {maximumX, 1.0, maximumZ}};
     }
+    if (preset == lumen::ComponentPreset::Person) {
+        const lumen::Vec3 center = current;
+        return {{center.x - 0.28, 0.0, center.z - 0.28},
+                {center.x + 0.28, 1.78, center.z + 0.28}};
+    }
     const double centerX = (start.x + current.x) * 0.5;
     const double centerZ = (start.z + current.z) * 0.5;
     if (std::abs(current.x - start.x) >= std::abs(current.z - start.z)) {
@@ -1825,6 +2442,21 @@ lumen::Aabb creationBounds(
     }
     return {{centerX - 0.06, 0.0, minimumZ},
             {centerX + 0.06, 2.1, maximumZ}};
+}
+
+lumen::EditorMesh creationMesh(
+    const lumen::Aabb& bounds,
+    lumen::EditorTool tool) {
+    if (tool == lumen::EditorTool::Add) {
+        return lumen::primitiveMesh(
+            gApp->editor.status().primitive, bounds);
+    }
+    if (tool == lumen::EditorTool::Components
+        && gApp->editor.status().componentPreset
+            == lumen::ComponentPreset::Person) {
+        return lumen::sphereMesh(bounds);
+    }
+    return lumen::boxMesh(bounds);
 }
 
 lumen::SpatialEntity entityForCreation(
@@ -1875,11 +2507,15 @@ lumen::SpatialEntity entityForCreation(
         case lumen::ComponentPreset::Camera:
             entity.kind = lumen::EntityKind::Camera;
             break;
+        case lumen::ComponentPreset::Person:
+            entity.kind = lumen::EntityKind::Person;
+            entity.gazeDirection = {0.0, 0.0, 1.0};
+            break;
         }
         entity.dynamic = entity.kind == lumen::EntityKind::HingedDoor
             || entity.kind == lumen::EntityKind::SlidingPanel;
     }
-    const lumen::EditorMesh mesh = lumen::boxMesh(bounds);
+    const lumen::EditorMesh mesh = creationMesh(bounds, tool);
     entity.controlVertices = mesh.vertices;
     entity.controlEdges = mesh.edges;
     entity.controlFaces = mesh.faces;
@@ -1902,6 +2538,9 @@ bool handlePaletteClick(HWND window, const POINT& mouse) {
     case PaletteAction::PrimitiveBox:
     case PaletteAction::PrimitiveWall:
     case PaletteAction::PrimitiveSlab:
+    case PaletteAction::PrimitiveSphere:
+    case PaletteAction::PrimitiveCylinder:
+    case PaletteAction::PrimitiveCone:
         gApp->editor.setPrimitive(static_cast<lumen::EditorPrimitive>(
             static_cast<int>(*clicked)
             - static_cast<int>(PaletteAction::PrimitiveBox)));
@@ -1912,6 +2551,7 @@ bool handlePaletteClick(HWND window, const POINT& mouse) {
     case PaletteAction::ComponentMirror:
     case PaletteAction::ComponentFurniture:
     case PaletteAction::ComponentCamera:
+    case PaletteAction::ComponentPerson:
         gApp->editor.setComponentPreset(static_cast<lumen::ComponentPreset>(
             static_cast<int>(*clicked)
             - static_cast<int>(PaletteAction::ComponentDoor)));
@@ -1941,6 +2581,25 @@ bool handlePaletteClick(HWND window, const POINT& mouse) {
             cancelSnapMode(window);
             return true;
         }
+    case PaletteAction::SnapAxisX:
+    case PaletteAction::SnapAxisY:
+    case PaletteAction::SnapAxisZ: {
+        const std::size_t axis = static_cast<std::size_t>(
+            static_cast<int>(*clicked)
+            - static_cast<int>(PaletteAction::SnapAxisX));
+        const bool enabled =
+            gApp->editor.status().snapAxes[axis];
+        const std::size_t activeCount = static_cast<std::size_t>(
+            std::count(
+                gApp->editor.status().snapAxes.begin(),
+                gApp->editor.status().snapAxes.end(), true));
+        if (!enabled || activeCount > 1) {
+            gApp->editor.setSnapAxisEnabled(axis, !enabled);
+        } else {
+            MessageBeep(MB_ICONINFORMATION);
+        }
+        break;
+    }
     case PaletteAction::ExtrudeFace:
         if (canExtrudeSelection()) {
             const std::string id = *gApp->editor.status().selection;
@@ -1959,6 +2618,140 @@ bool handlePaletteClick(HWND window, const POINT& mouse) {
     }
     InvalidateRect(window, nullptr, FALSE);
     return true;
+}
+
+bool handleInspectorTabClick(HWND window, const POINT& mouse) {
+    const int panelLeft = gApp->width - inspectorWidth();
+    constexpr std::array<InspectorTab, 3> tabs{
+        InspectorTab::Tools,
+        InspectorTab::Outliner,
+        InspectorTab::Options,
+    };
+    for (std::size_t index = 0; index < tabs.size(); ++index) {
+        if (!pointInRectangle(
+                mouse, inspectorTabRect(panelLeft, index))) {
+            continue;
+        }
+        gApp->inspectorTab = tabs[index];
+        InvalidateRect(window, nullptr, FALSE);
+        return true;
+    }
+    return false;
+}
+
+bool handleOptionsClick(HWND window, const POINT& mouse) {
+    const int panelLeft = gApp->width - inspectorWidth();
+    if (pointInRectangle(mouse, optionToggleRect(panelLeft))) {
+        gApp->showFramerate = !gApp->showFramerate;
+        InvalidateRect(window, nullptr, FALSE);
+        return true;
+    }
+    for (std::size_t index = 0; index < 4; ++index) {
+        if (!pointInRectangle(
+                mouse, fpsCornerRect(panelLeft, index))) {
+            continue;
+        }
+        gApp->fpsCorner = static_cast<FpsCorner>(index);
+        gApp->showFramerate = true;
+        InvalidateRect(window, nullptr, FALSE);
+        return true;
+    }
+    return false;
+}
+
+bool handleOutlinerClick(HWND window, const POINT& mouse) {
+    const int panelLeft = gApp->width - inspectorWidth();
+    for (std::size_t index = 0; index < 4; ++index) {
+        if (!pointInRectangle(
+                mouse, outlinerActionRect(panelLeft, index))) {
+            continue;
+        }
+        if (index == 0 || index == 1) {
+            if (index == 1 && !gApp->selectedCollection) {
+                MessageBeep(MB_ICONINFORMATION);
+                return true;
+            }
+            const auto name = promptForName(
+                window,
+                index == 0 ? "New Collection" : "New Nested Collection",
+                "Collection name:");
+            if (!name) return true;
+            const std::string path =
+                index == 1 && gApp->selectedCollection
+                ? *gApp->selectedCollection + '/' + *name
+                : *name;
+            gApp->editor.createCollection(path);
+            gApp->selectedCollection = path;
+        } else if (index == 2) {
+            if (!gApp->editor.status().selection) {
+                MessageBeep(MB_ICONINFORMATION);
+                return true;
+            }
+            gApp->editor.setObjectCollection(
+                *gApp->editor.status().selection,
+                gApp->selectedCollection.value_or(""));
+        } else {
+            if (!gApp->selectedCollection) {
+                MessageBeep(MB_ICONINFORMATION);
+                return true;
+            }
+            const std::string oldPath =
+                *gApp->selectedCollection;
+            const auto name = promptForName(
+                window, "Rename Collection",
+                "New collection name:",
+                collectionLeaf(oldPath));
+            if (!name) return true;
+            const std::string parent =
+                collectionParent(oldPath);
+            const std::string replacement = parent.empty()
+                ? *name : parent + '/' + *name;
+            gApp->editor.renameCollection(
+                oldPath, replacement);
+            gApp->selectedCollection = replacement;
+        }
+        InvalidateRect(window, nullptr, FALSE);
+        return true;
+    }
+
+    for (const OutlinerRow& row : outlinerRows(panelLeft)) {
+        if (!pointInRectangle(mouse, row.bounds)
+            || row.kind == OutlinerRowKind::Section) {
+            continue;
+        }
+        if (row.kind == OutlinerRowKind::Collection) {
+            const int arrowRight =
+                row.bounds.left + 22 + row.depth * 16;
+            if (mouse.x <= arrowRight) {
+                if (row.expanded) {
+                    gApp->collapsedCollections.insert(row.id);
+                } else {
+                    gApp->collapsedCollections.erase(row.id);
+                }
+            } else {
+                gApp->selectedCollection =
+                    gApp->selectedCollection
+                        && *gApp->selectedCollection == row.id
+                    ? std::nullopt
+                    : std::optional<std::string>{row.id};
+            }
+        } else {
+            if (mouse.x >= row.bounds.right - 50) {
+                gApp->editor.setObjectHidden(
+                    row.id, !row.hidden);
+            } else {
+                const bool same =
+                    gApp->editor.status().selection
+                    && *gApp->editor.status().selection == row.id;
+                gApp->editor.setSelection(
+                    same ? std::nullopt
+                         : std::optional<std::string>{row.id});
+            }
+        }
+        InvalidateRect(window, nullptr, FALSE);
+        return true;
+    }
+    return false;
 }
 
 void eraseAt(HWND window, const POINT& mouse) {
@@ -1981,8 +2774,14 @@ void beginViewportAction(HWND window, const POINT& mouse) {
                 gApp->editor.handleKey(std::to_string(index + 1));
                 InvalidateRect(window, nullptr, FALSE);
             }
-        } else {
-            handlePaletteClick(window, mouse);
+        } else if (!handleInspectorTabClick(window, mouse)) {
+            if (gApp->inspectorTab == InspectorTab::Tools) {
+                handlePaletteClick(window, mouse);
+            } else if (gApp->inspectorTab == InspectorTab::Outliner) {
+                handleOutlinerClick(window, mouse);
+            } else {
+                handleOptionsClick(window, mouse);
+            }
         }
         return;
     }
@@ -2149,7 +2948,9 @@ void beginViewportAction(HWND window, const POINT& mouse) {
         gApp->dragChanged = false;
         gApp->dragStartWorld = point;
         gApp->dragCurrentWorld = point;
-        gApp->previewMesh = lumen::boxMesh(creationBounds(*point, *point, tool));
+        const lumen::Aabb bounds =
+            creationBounds(*point, *point, tool);
+        gApp->previewMesh = creationMesh(bounds, tool);
         SetCapture(window);
     }
     InvalidateRect(window, nullptr, FALSE);
@@ -2277,10 +3078,12 @@ void updateViewportAction(HWND window, const POINT& mouse) {
     gApp->dragCurrentWorld = current;
     gApp->dragChanged = lumen::distance(
         *gApp->dragStartWorld, *gApp->dragCurrentWorld) > 0.01;
-    gApp->previewMesh = lumen::boxMesh(creationBounds(
+    const lumen::Aabb bounds = creationBounds(
         *gApp->dragStartWorld,
         *gApp->dragCurrentWorld,
-        gApp->editor.status().tool));
+        gApp->editor.status().tool);
+    gApp->previewMesh =
+        creationMesh(bounds, gApp->editor.status().tool);
     InvalidateRect(window, nullptr, FALSE);
 }
 
@@ -2318,6 +3121,7 @@ void finishViewportAction(HWND window) {
             case lumen::ComponentPreset::Mirror: id = "mirror-"; break;
             case lumen::ComponentPreset::Furniture: id = "furniture-"; break;
             case lumen::ComponentPreset::Camera: id = "camera-"; break;
+            case lumen::ComponentPreset::Person: id = "person-"; break;
             }
             id += std::to_string(gApp->nextComponent++);
         } else {
@@ -2438,6 +3242,337 @@ enum ContextCommand : UINT {
     ContextEdgeMode,
     ContextFaceMode,
 };
+
+enum MenuCommand : UINT {
+    MenuFileNew = 5101,
+    MenuFileOpen,
+    MenuFileSave,
+    MenuFileSaveAs,
+    MenuFileExit,
+    MenuEditUndo,
+    MenuEditRedo,
+    MenuViewTools,
+    MenuViewOutliner,
+    MenuViewOptions,
+    MenuViewFramerate,
+    MenuObjectHide,
+    MenuObjectShowAll,
+    MenuHelpAbout,
+};
+
+HMENU createEditorMenu() {
+    HMENU menuBar = CreateMenu();
+    HMENU file = CreatePopupMenu();
+    AppendMenuA(file, MF_STRING, MenuFileNew, "&New Default Home\tCtrl+N");
+    AppendMenuA(file, MF_STRING, MenuFileOpen, "&Open Layout...\tCtrl+O");
+    AppendMenuA(file, MF_SEPARATOR, 0, nullptr);
+    AppendMenuA(file, MF_STRING, MenuFileSave, "&Save\tCtrl+S");
+    AppendMenuA(file, MF_STRING, MenuFileSaveAs, "Save &As...");
+    AppendMenuA(file, MF_SEPARATOR, 0, nullptr);
+    AppendMenuA(file, MF_STRING, MenuFileExit, "E&xit");
+    AppendMenuA(
+        menuBar, MF_POPUP,
+        reinterpret_cast<UINT_PTR>(file), "&File");
+
+    HMENU edit = CreatePopupMenu();
+    AppendMenuA(edit, MF_STRING, MenuEditUndo, "&Undo\tCtrl+Z");
+    AppendMenuA(edit, MF_STRING, MenuEditRedo, "&Redo\tCtrl+Y");
+    AppendMenuA(
+        menuBar, MF_POPUP,
+        reinterpret_cast<UINT_PTR>(edit), "&Edit");
+
+    HMENU view = CreatePopupMenu();
+    AppendMenuA(view, MF_STRING, MenuViewTools, "&Tools");
+    AppendMenuA(view, MF_STRING, MenuViewOutliner, "&Object Explorer");
+    AppendMenuA(view, MF_STRING, MenuViewOptions, "&Options");
+    AppendMenuA(view, MF_SEPARATOR, 0, nullptr);
+    AppendMenuA(
+        view, MF_STRING, MenuViewFramerate,
+        "Show &Framerate");
+    AppendMenuA(
+        menuBar, MF_POPUP,
+        reinterpret_cast<UINT_PTR>(view), "&View");
+
+    HMENU object = CreatePopupMenu();
+    AppendMenuA(
+        object, MF_STRING, MenuObjectHide,
+        "&Hide Selected\tH");
+    AppendMenuA(
+        object, MF_STRING, MenuObjectShowAll,
+        "Show &All Hidden\tAlt+H");
+    AppendMenuA(
+        menuBar, MF_POPUP,
+        reinterpret_cast<UINT_PTR>(object), "&Object");
+
+    HMENU help = CreatePopupMenu();
+    AppendMenuA(
+        help, MF_STRING, MenuHelpAbout,
+        "&About Light Engine");
+    AppendMenuA(
+        menuBar, MF_POPUP,
+        reinterpret_cast<UINT_PTR>(help), "&Help");
+    return menuBar;
+}
+
+std::optional<std::filesystem::path> chooseProjectFolder(
+    HWND owner,
+    const wchar_t* title) {
+    IFileOpenDialog* dialog{};
+    const HRESULT created = CoCreateInstance(
+        CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&dialog));
+    if (FAILED(created)) return std::nullopt;
+    DWORD options{};
+    dialog->GetOptions(&options);
+    dialog->SetOptions(
+        options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM
+        | FOS_PATHMUSTEXIST);
+    dialog->SetTitle(title);
+    const HRESULT shown = dialog->Show(owner);
+    if (FAILED(shown)) {
+        dialog->Release();
+        return std::nullopt;
+    }
+    IShellItem* item{};
+    const HRESULT result = dialog->GetResult(&item);
+    if (FAILED(result)) {
+        dialog->Release();
+        return std::nullopt;
+    }
+    PWSTR pathText{};
+    const HRESULT named =
+        item->GetDisplayName(SIGDN_FILESYSPATH, &pathText);
+    std::optional<std::filesystem::path> path;
+    if (SUCCEEDED(named) && pathText) {
+        path = std::filesystem::path(pathText);
+    }
+    CoTaskMemFree(pathText);
+    item->Release();
+    dialog->Release();
+    return path;
+}
+
+std::optional<std::filesystem::path> chooseSaveProjectFolder(
+    HWND owner) {
+    IFileSaveDialog* dialog{};
+    const HRESULT created = CoCreateInstance(
+        CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&dialog));
+    if (FAILED(created)) return std::nullopt;
+    const COMDLG_FILTERSPEC fileTypes[] = {
+        {L"Light Engine layout (*.lumenworld)", L"*.lumenworld"},
+    };
+    dialog->SetFileTypes(1, fileTypes);
+    dialog->SetFileTypeIndex(1);
+    dialog->SetDefaultExtension(L"lumenworld");
+    dialog->SetFileName(L"home.lumenworld");
+    dialog->SetTitle(L"Save Light Engine layout");
+    const HRESULT shown = dialog->Show(owner);
+    if (FAILED(shown)) {
+        dialog->Release();
+        return std::nullopt;
+    }
+    IShellItem* item{};
+    const HRESULT result = dialog->GetResult(&item);
+    if (FAILED(result)) {
+        dialog->Release();
+        return std::nullopt;
+    }
+    PWSTR pathText{};
+    const HRESULT named =
+        item->GetDisplayName(SIGDN_FILESYSPATH, &pathText);
+    std::optional<std::filesystem::path> path;
+    if (SUCCEEDED(named) && pathText) {
+        std::filesystem::path selected(pathText);
+        if (selected.extension() != L".lumenworld") {
+            selected.replace_extension(L".lumenworld");
+        }
+        path = std::move(selected);
+    }
+    CoTaskMemFree(pathText);
+    item->Release();
+    dialog->Release();
+    return path;
+}
+
+void updateWindowTitle(HWND window) {
+    std::string title = "Light Engine - Spatial Twin Editor";
+    if (!gApp->projectPath.empty()) {
+        title += " - "
+            + gApp->projectPath.filename().string();
+    } else {
+        title += " - Default Home";
+    }
+    if (gApp->store.snapshot().revision != gApp->savedRevision) {
+        title += " *";
+    }
+    SetWindowTextA(window, title.c_str());
+    gApp->titleRevision = gApp->store.snapshot().revision;
+}
+
+void resetTransientEditorState(HWND window) {
+    cancelViewportAction(window, true);
+    cancelSnapMode(window);
+    gApp->collapsedCollections.clear();
+    gApp->selectedCollection.reset();
+    gApp->outlinerScroll = 0;
+    gApp->lightingEngine.reset();
+    gApp->lightingRevision =
+        std::numeric_limits<std::uint64_t>::max();
+    gApp->simulationTimeMs = 0;
+    gApp->simulationTimeExactMs = 0.0;
+    refreshLighting(true);
+    updateWindowTitle(window);
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+bool saveLayout(HWND window, bool chooseFolder) {
+    try {
+        if (chooseFolder || gApp->projectPath.empty()) {
+            const auto selected = chooseSaveProjectFolder(window);
+            if (!selected) return false;
+            gApp->projectPath = *selected;
+        }
+        lumen::WorldProjectStore::save(
+            gApp->projectPath, gApp->store.snapshot());
+        gApp->savedRevision = gApp->store.snapshot().revision;
+        updateWindowTitle(window);
+        MessageBoxA(
+            window,
+            "The complete layout was saved atomically.",
+            "Light Engine", MB_OK | MB_ICONINFORMATION);
+        return true;
+    } catch (const std::exception& error) {
+        MessageBoxA(
+            window, error.what(), "Could not save layout",
+            MB_OK | MB_ICONERROR);
+        return false;
+    }
+}
+
+bool confirmSaveBeforeReplacing(HWND window) {
+    if (gApp->store.snapshot().revision == gApp->savedRevision) {
+        return true;
+    }
+    const int decision = MessageBoxA(
+        window,
+        "Save changes to the current layout before continuing?",
+        "Unsaved Light Engine layout",
+        MB_YESNOCANCEL | MB_ICONWARNING);
+    if (decision == IDCANCEL) return false;
+    if (decision == IDYES) return saveLayout(window, false);
+    return decision == IDNO;
+}
+
+void openLayout(HWND window) {
+    const auto selected = chooseProjectFolder(
+        window, L"Open a .lumenworld layout folder");
+    if (!selected) return;
+    if (!confirmSaveBeforeReplacing(window)) return;
+    try {
+        lumen::SpatialWorld world =
+            lumen::WorldProjectStore::load(*selected);
+        gApp->store.reset(std::move(world));
+        gApp->editor.worldReloaded();
+        gApp->projectPath = *selected;
+        gApp->savedRevision = 0;
+        resetTransientEditorState(window);
+    } catch (const std::exception& error) {
+        MessageBoxA(
+            window, error.what(), "Could not open layout",
+            MB_OK | MB_ICONERROR);
+    }
+}
+
+void executeMenuCommand(HWND window, UINT command) {
+    switch (command) {
+    case MenuFileNew:
+        if (!confirmSaveBeforeReplacing(window)) break;
+        gApp->store.reset(lumen::defaultEditorHome());
+        gApp->editor.worldReloaded();
+        gApp->projectPath.clear();
+        gApp->savedRevision = 0;
+        resetTransientEditorState(window);
+        break;
+    case MenuFileOpen:
+        openLayout(window);
+        break;
+    case MenuFileSave:
+        saveLayout(window, false);
+        break;
+    case MenuFileSaveAs:
+        saveLayout(window, true);
+        break;
+    case MenuFileExit:
+        PostMessage(window, WM_CLOSE, 0, 0);
+        break;
+    case MenuEditUndo:
+        gApp->editor.handleKey("Ctrl+Z");
+        refreshLighting(true);
+        InvalidateRect(window, nullptr, FALSE);
+        break;
+    case MenuEditRedo:
+        gApp->editor.handleKey("Ctrl+Y");
+        refreshLighting(true);
+        InvalidateRect(window, nullptr, FALSE);
+        break;
+    case MenuViewTools:
+        gApp->inspectorTab = InspectorTab::Tools;
+        InvalidateRect(window, nullptr, FALSE);
+        break;
+    case MenuViewOutliner:
+        gApp->inspectorTab = InspectorTab::Outliner;
+        InvalidateRect(window, nullptr, FALSE);
+        break;
+    case MenuViewOptions:
+        gApp->inspectorTab = InspectorTab::Options;
+        InvalidateRect(window, nullptr, FALSE);
+        break;
+    case MenuViewFramerate:
+        gApp->showFramerate = !gApp->showFramerate;
+        InvalidateRect(window, nullptr, FALSE);
+        break;
+    case MenuObjectHide:
+        if (gApp->editor.status().selection) {
+            gApp->editor.setObjectHidden(
+                *gApp->editor.status().selection, true);
+            gApp->inspectorTab = InspectorTab::Outliner;
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        break;
+    case MenuObjectShowAll: {
+        const auto snapshot = gApp->store.snapshot();
+        std::vector<std::string> hidden;
+        for (const auto& [id, entity] : snapshot.world->entities) {
+            static_cast<void>(entity);
+            if (lumen::editorObjectHidden(*snapshot.world, id)) {
+                hidden.push_back(id);
+            }
+        }
+        for (const auto& [id, surface] : snapshot.world->surfaces) {
+            static_cast<void>(surface);
+            if (lumen::editorObjectHidden(*snapshot.world, id)) {
+                hidden.push_back(id);
+            }
+        }
+        for (const std::string& id : hidden) {
+            gApp->editor.setObjectHidden(id, false);
+        }
+        InvalidateRect(window, nullptr, FALSE);
+        break;
+    }
+    case MenuHelpAbout:
+        MessageBoxA(
+            window,
+            "Light Engine 0.5\n\nContinuous spatial twin editor\n"
+            "with deterministic gaze-driven lighting.",
+            "About Light Engine",
+            MB_OK | MB_ICONINFORMATION);
+        break;
+    default:
+        break;
+    }
+}
 
 void executeContextCommand(
     HWND window,
@@ -2574,6 +3709,114 @@ void showViewportContextMenu(
     if (command != 0) executeContextCommand(window, command);
 }
 
+enum OutlinerContextCommand : UINT {
+    OutlinerShowHide = 5301,
+    OutlinerFrame,
+    OutlinerMove,
+    OutlinerNewRoot,
+    OutlinerNewChild,
+    OutlinerRename,
+};
+
+void showOutlinerContextMenu(
+    HWND window,
+    POINT clientPoint) {
+    const int panelLeft = gApp->width - inspectorWidth();
+    std::optional<OutlinerRow> hit;
+    for (const OutlinerRow& row : outlinerRows(panelLeft)) {
+        if (row.kind != OutlinerRowKind::Section
+            && pointInRectangle(clientPoint, row.bounds)) {
+            hit = row;
+            break;
+        }
+    }
+    if (hit && hit->kind == OutlinerRowKind::Object) {
+        gApp->editor.setSelection(hit->id);
+    } else if (hit
+               && hit->kind == OutlinerRowKind::Collection) {
+        gApp->selectedCollection = hit->id;
+    }
+
+    HMENU menu = CreatePopupMenu();
+    if (hit && hit->kind == OutlinerRowKind::Object) {
+        AppendMenuA(
+            menu, MF_STRING, OutlinerShowHide,
+            hit->hidden ? "Show in viewport" : "Hide in viewport");
+        if (!hit->hidden) {
+            AppendMenuA(
+                menu, MF_STRING, OutlinerFrame,
+                "Frame object");
+        }
+        if (gApp->selectedCollection) {
+            AppendMenuA(
+                menu, MF_STRING, OutlinerMove,
+                ("Move to " + *gApp->selectedCollection).c_str());
+        }
+        AppendMenuA(menu, MF_SEPARATOR, 0, nullptr);
+    }
+    AppendMenuA(
+        menu, MF_STRING, OutlinerNewRoot,
+        "New root collection...");
+    if (gApp->selectedCollection) {
+        AppendMenuA(
+            menu, MF_STRING, OutlinerNewChild,
+            "New nested collection...");
+        AppendMenuA(
+            menu, MF_STRING, OutlinerRename,
+            "Rename collection...");
+    }
+    POINT screenPoint = clientPoint;
+    ClientToScreen(window, &screenPoint);
+    const UINT command = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+        screenPoint.x, screenPoint.y, 0, window, nullptr);
+    DestroyMenu(menu);
+    if (command == 0) return;
+    if (command == OutlinerShowHide && hit) {
+        gApp->editor.setObjectHidden(hit->id, !hit->hidden);
+    } else if (command == OutlinerFrame) {
+        focusSelection(window);
+    } else if (command == OutlinerMove
+               && hit && gApp->selectedCollection) {
+        gApp->editor.setObjectCollection(
+            hit->id, *gApp->selectedCollection);
+    } else if (command == OutlinerNewRoot
+               || command == OutlinerNewChild) {
+        const auto name = promptForName(
+            window,
+            command == OutlinerNewRoot
+                ? "New Collection" : "New Nested Collection",
+            "Collection name:");
+        if (name) {
+            const std::string path =
+                command == OutlinerNewChild
+                    && gApp->selectedCollection
+                ? *gApp->selectedCollection + '/' + *name
+                : *name;
+            gApp->editor.createCollection(path);
+            gApp->selectedCollection = path;
+        }
+    } else if (
+        command == OutlinerRename
+        && gApp->selectedCollection) {
+        const std::string oldPath = *gApp->selectedCollection;
+        const auto name = promptForName(
+            window, "Rename Collection",
+            "New collection name:", collectionLeaf(oldPath));
+        if (name) {
+            const std::string parent =
+                collectionParent(oldPath);
+            const std::string replacement =
+                parent.empty() ? *name : parent + '/' + *name;
+            gApp->editor.renameCollection(
+                oldPath, replacement);
+            gApp->selectedCollection = replacement;
+        }
+    }
+    InvalidateRect(window, nullptr, FALSE);
+}
+
 LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_GETMINMAXINFO: {
@@ -2588,6 +3831,9 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     case WM_PAINT:
         paint(window);
         return 0;
+    case WM_COMMAND:
+        executeMenuCommand(window, LOWORD(wParam));
+        return 0;
     case WM_ERASEBKGND:
         return 1;
     case WM_SYSKEYDOWN:
@@ -2598,7 +3844,22 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         }
         return DefWindowProc(window, message, wParam, lParam);
     case WM_KEYDOWN:
-        if (wParam == VK_ESCAPE && gApp->leftDragging) {
+        if ((GetKeyState(VK_CONTROL) & 0x8000) != 0
+            && wParam == 'S') {
+            executeMenuCommand(window, MenuFileSave);
+        } else if ((GetKeyState(VK_CONTROL) & 0x8000) != 0
+                   && wParam == 'O') {
+            executeMenuCommand(window, MenuFileOpen);
+        } else if ((GetKeyState(VK_CONTROL) & 0x8000) != 0
+                   && wParam == 'N') {
+            executeMenuCommand(window, MenuFileNew);
+        } else if ((GetKeyState(VK_MENU) & 0x8000) != 0
+                   && wParam == 'H') {
+            executeMenuCommand(window, MenuObjectShowAll);
+        } else if (wParam == 'H'
+                   && gApp->editor.status().selection) {
+            executeMenuCommand(window, MenuObjectHide);
+        } else if (wParam == VK_ESCAPE && gApp->leftDragging) {
             cancelViewportAction(window, true);
         } else if (wParam == VK_ESCAPE
                    && gApp->snapStage != SnapStage::Inactive) {
@@ -2640,6 +3901,13 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             cancelViewportAction(window, true);
         } else if (gApp->snapStage != SnapStage::Inactive) {
             cancelSnapMode(window);
+        } else if (
+            GET_X_LPARAM(lParam)
+                >= gApp->width - inspectorWidth()
+            && gApp->inspectorTab == InspectorTab::Outliner) {
+            showOutlinerContextMenu(
+                window,
+                {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
         } else {
             showViewportContextMenu(
                 window,
@@ -2650,6 +3918,28 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     case WM_CONTEXTMENU:
         return 0;
     case WM_MOUSEWHEEL: {
+        POINT client{
+            GET_X_LPARAM(lParam),
+            GET_Y_LPARAM(lParam),
+        };
+        ScreenToClient(window, &client);
+        if (client.x >= gApp->width - inspectorWidth()
+            && gApp->inspectorTab == InspectorTab::Outliner) {
+            const int direction =
+                GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -72 : 72;
+            const std::size_t rowCount =
+                outlinerRows(
+                    gApp->width - inspectorWidth()).size();
+            const int contentBottom =
+                194 + static_cast<int>(rowCount) * 24;
+            const int maximumScroll = std::max(
+                0, contentBottom - (gApp->height - 34));
+            gApp->outlinerScroll = std::clamp(
+                gApp->outlinerScroll + direction,
+                0, maximumScroll);
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+        }
         const double delta = GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -3.0 : 3.0;
         const double current = gApp->editor.camera().horizontalFovDegrees;
         gApp->editor.setCameraFov(std::clamp(current + delta, 20.0, 140.0));
@@ -2674,10 +3964,12 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             && current.x < gApp->width - inspectorWidth()
             && current.y >= 58 && current.y < gApp->height;
         if (gApp->rotatingView) {
-            gApp->editor.rotateCameraView(
-                static_cast<double>(current.x - gApp->lastMouse.x),
-                static_cast<double>(current.y - gApp->lastMouse.y));
+            gApp->pendingLookX +=
+                static_cast<double>(current.x - gApp->lastMouse.x);
+            gApp->pendingLookY +=
+                static_cast<double>(current.y - gApp->lastMouse.y);
             gApp->lastMouse = current;
+            return 0;
         } else if (gApp->leftDragging) {
             updateViewportAction(window, current);
         }
@@ -2687,20 +3979,42 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     case WM_KILLFOCUS:
         gApp->keys.fill(false);
         gApp->rotatingView = false;
+        gApp->pendingLookX = 0.0;
+        gApp->pendingLookY = 0.0;
         cancelViewportAction(window, true);
         cancelSnapMode(window);
         ReleaseCapture();
         return 0;
     case WM_CANCELMODE:
         gApp->rotatingView = false;
+        gApp->pendingLookX = 0.0;
+        gApp->pendingLookY = 0.0;
         SetCursor(LoadCursor(nullptr, IDC_ARROW));
         cancelViewportAction(window, true);
         cancelSnapMode(window);
         return 0;
     case WM_CAPTURECHANGED:
         gApp->rotatingView = false;
+        gApp->pendingLookX = 0.0;
+        gApp->pendingLookY = 0.0;
         SetCursor(LoadCursor(nullptr, IDC_ARROW));
         cancelViewportAction(window, false);
+        return 0;
+    case WM_CLOSE:
+        if (gApp->store.snapshot().revision
+            != gApp->savedRevision) {
+            const int choice = MessageBoxA(
+                window,
+                "Save changes to the current layout before closing?",
+                "Light Engine",
+                MB_YESNOCANCEL | MB_ICONQUESTION);
+            if (choice == IDCANCEL) return 0;
+            if (choice == IDYES
+                && !saveLayout(window, false)) {
+                return 0;
+            }
+        }
+        DestroyWindow(window);
         return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -2714,6 +4028,8 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
 
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int showCommand) {
     SetProcessDPIAware();
+    const HRESULT comResult =
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     gApp = std::make_unique<App>();
     const char* className = "LightEngineSpatialEditor";
     WNDCLASSA windowClass{};
@@ -2730,6 +4046,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int showCommand) {
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
         gApp->width, gApp->height, nullptr, nullptr, instance, nullptr);
     if (!window) return 2;
+    SetMenu(window, createEditorMenu());
+    updateWindowTitle(window);
+    refreshLighting(true);
     ShowWindow(window, showCommand);
     UpdateWindow(window);
 
@@ -2762,13 +4081,49 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int showCommand) {
             0.0, 0.1);
         previous = now;
         accumulator += elapsed;
+        gApp->fpsWindowSeconds += elapsed;
+        if (gApp->fpsWindowSeconds >= 0.5) {
+            gApp->displayedFps =
+                static_cast<double>(gApp->renderedFrames)
+                / gApp->fpsWindowSeconds;
+            gApp->renderedFrames = 0;
+            gApp->fpsWindowSeconds = 0.0;
+        }
 
-        bool cameraMoved = false;
+        bool sceneChanged = false;
         while (accumulator >= fixedStepSeconds) {
-            cameraMoved = updateMovement(fixedStepSeconds) || cameraMoved;
+            const bool lookChanged = updateLookInput();
+            const bool movementChanged =
+                updateMovement(fixedStepSeconds);
+            sceneChanged = lookChanged
+                || movementChanged || sceneChanged;
+            if (gApp->editor.status().simulationPlaying) {
+                gApp->simulationTimeExactMs +=
+                    fixedStepSeconds * 1000.0;
+                gApp->simulationTimeMs =
+                    static_cast<lumen::Millis>(
+                        std::llround(
+                            gApp->simulationTimeExactMs));
+                const std::set<std::string> previousVisible =
+                    gApp->visibleZones;
+                refreshLighting();
+                sceneChanged = sceneChanged
+                    || previousVisible != gApp->visibleZones;
+            } else if (
+                gApp->lightingRevision
+                != gApp->store.snapshot().revision) {
+                refreshLighting(true);
+                sceneChanged = true;
+            }
             accumulator -= fixedStepSeconds;
         }
-        if (cameraMoved) InvalidateRect(window, nullptr, FALSE);
+        if (sceneChanged || gApp->showFramerate) {
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        if (gApp->titleRevision
+            != gApp->store.snapshot().revision) {
+            updateWindowTitle(window);
+        }
 
         if (GetUpdateRect(window, nullptr, FALSE)) {
             UpdateWindow(window);
@@ -2778,5 +4133,6 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int showCommand) {
         }
     }
     gApp.reset();
+    if (SUCCEEDED(comResult)) CoUninitialize();
     return exitCode;
 }

@@ -63,7 +63,7 @@ invalidates the redo branch. Undo and redo select existing immutable snapshots.
 `EditorSession` uses this API for:
 
 - exact voxel add, paint, and erase;
-- drag-sized box, wall, slab, and zone meshes;
+- drag-sized box, wall, slab, sphere, cylinder, cone, and zone meshes;
 - object, vertex, edge, and face selection resolved to explicit vertex sets;
 - toggle selection and additive/removal selection without duplicate vertices;
 - labeled X/Y/Z move, rotate, and scale gizmo transforms;
@@ -73,6 +73,8 @@ invalidates the redo branch. Undo and redo select existing immutable snapshots.
 - keyboard-driven undo and redo;
 - camera/FOV view state;
 - voxel/smooth presentation mode.
+- viewport-only object visibility and nested scene collections;
+- detected-person head positions and gaze directions.
 
 Automatic reconstruction patches use the same transaction mechanism, so they
 are not privileged or irreversible.
@@ -92,6 +94,9 @@ SNAP copies, or "freezes," the selected indices before it asks for arbitrary
 FROM and TO vertices; the preview translates the frozen set by `TO - FROM`.
 Changing the live selection during the prompts therefore cannot change which
 vertices the pending snap will move.
+An independent X/Y/Z mask constrains this translation to any non-empty one-,
+two-, or three-axis set. XYZ is the default. Camera flight remains enabled
+while the FROM and TO vertices are chosen.
 
 RMB cancels an active transform or snap without producing a revision. With no
 active operation it opens the contextual action menu; `Shift+F10` follows the
@@ -104,6 +109,18 @@ Each completed multi-vertex transform or snap is submitted as one transaction.
 The portable editor executable remains a low-level deterministic
 voxel/transaction shell; topology tools live in the native editor and share
 their model behavior with headless scenario tests.
+
+The native editor presents a conventional File/Edit/View/Object/Help menu.
+File operations load and atomically save complete `*.lumenworld` projects.
+The Object Explorer derives a complete hierarchy from revisioned world labels:
+collections can be nested, renamed, collapsed, and assigned from either the
+sidebar or context menu. Hidden objects are pinned to the top and omitted from
+viewport drawing and picking without changing visibility physics or saved
+geometry.
+
+Middle-mouse look deltas and simultaneous keyboard movement are accumulated
+and consumed in one fixed 120 Hz camera step. One coherent camera state is then
+rendered, avoiding alternating position-only and orientation-only frames.
 
 ## Project persistence
 
@@ -151,11 +168,20 @@ The legacy `SpatialEngine` remains the behavioral oracle.
    average incompatible gaze vectors.
 4. Create a frame-local visibility corridor only when a sensor sees through an
    obstacle explicitly marked dynamic.
-5. Test direct gaze visibility and at most one mirror bounce.
+5. Test direct gaze visibility and at most one mirror bounce. A zone is sampled
+   at its nearest point, center, corners, and face centers so partial exposure
+   of a volume counts even when its center is blocked.
 6. OR observers together for each zone.
 7. Apply the per-zone asymmetric state machine.
 
 Visibility at the exact pending-off deadline cancels the off transition.
+
+The editor uses this same pipeline rather than a display-only approximation.
+Authored camera entities observe detected-person entities at their head
+positions and preserve each person's gaze vector and confidence. The current
+spatial snapshot supplies static surfaces, dynamic doors, mirrors, and zones.
+The resulting union drives the live gold/off zone presentation and the Options
+diagnostics.
 
 ## Mobile capture
 

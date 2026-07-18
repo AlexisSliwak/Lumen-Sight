@@ -45,6 +45,9 @@ std::string toString(EditorPrimitive value) {
     case EditorPrimitive::Box: return "box";
     case EditorPrimitive::Wall: return "wall";
     case EditorPrimitive::Slab: return "slab";
+    case EditorPrimitive::Sphere: return "sphere";
+    case EditorPrimitive::Cylinder: return "cylinder";
+    case EditorPrimitive::Cone: return "cone";
     }
     return "unknown";
 }
@@ -57,6 +60,7 @@ std::string toString(ComponentPreset value) {
     case ComponentPreset::Mirror: return "mirror";
     case ComponentPreset::Furniture: return "furniture";
     case ComponentPreset::Camera: return "camera";
+    case ComponentPreset::Person: return "detected person";
     }
     return "unknown";
 }
@@ -105,6 +109,456 @@ EditorMesh boxMesh(const Aabb& bounds) {
         {0, 1, 3, 2}, {4, 6, 7, 5},
     };
     return mesh;
+}
+
+namespace {
+
+void appendUniqueEdge(
+    EditorMesh& mesh,
+    std::uint16_t first,
+    std::uint16_t second) {
+    if (first > second) std::swap(first, second);
+    const std::array<std::uint16_t, 2> edge{first, second};
+    if (std::find(mesh.edges.begin(), mesh.edges.end(), edge)
+        == mesh.edges.end()) {
+        mesh.edges.push_back(edge);
+    }
+}
+
+void appendFace(EditorMesh& mesh, std::vector<std::uint16_t> face) {
+    for (std::size_t index = 0; index < face.size(); ++index) {
+        appendUniqueEdge(
+            mesh, face[index], face[(index + 1) % face.size()]);
+    }
+    mesh.faces.push_back(std::move(face));
+}
+
+std::size_t checkedSegments(std::size_t segments) {
+    if (segments < 3 || segments > 128) {
+        throw std::invalid_argument(
+            "Primitive segments must be in [3, 128]");
+    }
+    return segments;
+}
+
+Vec3 ellipsoidPoint(
+    const Aabb& bounds,
+    double longitude,
+    double latitude) {
+    const Vec3 center = bounds.center();
+    const Vec3 radius = (bounds.max - bounds.min) * 0.5;
+    const double latitudeCosine = std::cos(latitude);
+    return {
+        center.x + radius.x * latitudeCosine * std::cos(longitude),
+        center.y + radius.y * std::sin(latitude),
+        center.z + radius.z * latitudeCosine * std::sin(longitude),
+    };
+}
+
+} // namespace
+
+EditorMesh sphereMesh(const Aabb& bounds, std::size_t segments) {
+    segments = checkedSegments(segments);
+    const std::size_t rings = std::max<std::size_t>(3, segments / 2);
+    if (segments * (rings - 1) + 2 > 65'535) {
+        throw std::length_error("Sphere mesh exceeds editor index limit");
+    }
+    EditorMesh mesh;
+    constexpr double pi = 3.14159265358979323846;
+    const Vec3 center = bounds.center();
+    mesh.vertices.push_back({center.x, bounds.min.y, center.z});
+    for (std::size_t ring = 1; ring < rings; ++ring) {
+        const double latitude =
+            -pi * 0.5 + pi * static_cast<double>(ring)
+                / static_cast<double>(rings);
+        for (std::size_t segment = 0; segment < segments; ++segment) {
+            const double longitude =
+                2.0 * pi * static_cast<double>(segment)
+                / static_cast<double>(segments);
+            mesh.vertices.push_back(
+                ellipsoidPoint(bounds, longitude, latitude));
+        }
+    }
+    const std::uint16_t top =
+        static_cast<std::uint16_t>(mesh.vertices.size());
+    mesh.vertices.push_back({center.x, bounds.max.y, center.z});
+    for (std::size_t segment = 0; segment < segments; ++segment) {
+        const std::uint16_t current =
+            static_cast<std::uint16_t>(1 + segment);
+        const std::uint16_t next = static_cast<std::uint16_t>(
+            1 + (segment + 1) % segments);
+        appendFace(mesh, {0, next, current});
+    }
+    for (std::size_t ring = 0; ring + 2 < rings; ++ring) {
+        const std::size_t firstRing = 1 + ring * segments;
+        const std::size_t nextRing = firstRing + segments;
+        for (std::size_t segment = 0; segment < segments; ++segment) {
+            const std::size_t next = (segment + 1) % segments;
+            appendFace(mesh, {
+                static_cast<std::uint16_t>(firstRing + segment),
+                static_cast<std::uint16_t>(firstRing + next),
+                static_cast<std::uint16_t>(nextRing + next),
+                static_cast<std::uint16_t>(nextRing + segment),
+            });
+        }
+    }
+    const std::size_t lastRing = 1 + (rings - 2) * segments;
+    for (std::size_t segment = 0; segment < segments; ++segment) {
+        const std::size_t next = (segment + 1) % segments;
+        appendFace(mesh, {
+            static_cast<std::uint16_t>(lastRing + segment),
+            static_cast<std::uint16_t>(lastRing + next),
+            top,
+        });
+    }
+    return mesh;
+}
+
+EditorMesh cylinderMesh(const Aabb& bounds, std::size_t segments) {
+    segments = checkedSegments(segments);
+    EditorMesh mesh;
+    mesh.vertices.reserve(segments * 2);
+    constexpr double pi = 3.14159265358979323846;
+    const Vec3 center = bounds.center();
+    const double radiusX = (bounds.max.x - bounds.min.x) * 0.5;
+    const double radiusZ = (bounds.max.z - bounds.min.z) * 0.5;
+    for (double y : {bounds.min.y, bounds.max.y}) {
+        for (std::size_t segment = 0; segment < segments; ++segment) {
+            const double angle =
+                2.0 * pi * static_cast<double>(segment)
+                / static_cast<double>(segments);
+            mesh.vertices.push_back({
+                center.x + radiusX * std::cos(angle),
+                y,
+                center.z + radiusZ * std::sin(angle),
+            });
+        }
+    }
+    std::vector<std::uint16_t> bottom;
+    std::vector<std::uint16_t> top;
+    for (std::size_t segment = 0; segment < segments; ++segment) {
+        const std::size_t next = (segment + 1) % segments;
+        bottom.push_back(static_cast<std::uint16_t>(
+            segments - 1 - segment));
+        top.push_back(static_cast<std::uint16_t>(
+            segments + segment));
+        appendFace(mesh, {
+            static_cast<std::uint16_t>(segment),
+            static_cast<std::uint16_t>(next),
+            static_cast<std::uint16_t>(segments + next),
+            static_cast<std::uint16_t>(segments + segment),
+        });
+    }
+    appendFace(mesh, std::move(bottom));
+    appendFace(mesh, std::move(top));
+    return mesh;
+}
+
+EditorMesh coneMesh(const Aabb& bounds, std::size_t segments) {
+    segments = checkedSegments(segments);
+    EditorMesh mesh;
+    mesh.vertices.reserve(segments + 1);
+    constexpr double pi = 3.14159265358979323846;
+    const Vec3 center = bounds.center();
+    const double radiusX = (bounds.max.x - bounds.min.x) * 0.5;
+    const double radiusZ = (bounds.max.z - bounds.min.z) * 0.5;
+    for (std::size_t segment = 0; segment < segments; ++segment) {
+        const double angle =
+            2.0 * pi * static_cast<double>(segment)
+            / static_cast<double>(segments);
+        mesh.vertices.push_back({
+            center.x + radiusX * std::cos(angle),
+            bounds.min.y,
+            center.z + radiusZ * std::sin(angle),
+        });
+    }
+    const std::uint16_t apex =
+        static_cast<std::uint16_t>(mesh.vertices.size());
+    mesh.vertices.push_back({center.x, bounds.max.y, center.z});
+    std::vector<std::uint16_t> base;
+    for (std::size_t segment = 0; segment < segments; ++segment) {
+        const std::size_t next = (segment + 1) % segments;
+        base.push_back(static_cast<std::uint16_t>(
+            segments - 1 - segment));
+        appendFace(mesh, {
+            static_cast<std::uint16_t>(segment),
+            static_cast<std::uint16_t>(next),
+            apex,
+        });
+    }
+    appendFace(mesh, std::move(base));
+    return mesh;
+}
+
+EditorMesh primitiveMesh(EditorPrimitive primitive, const Aabb& bounds) {
+    switch (primitive) {
+    case EditorPrimitive::Box:
+    case EditorPrimitive::Wall:
+    case EditorPrimitive::Slab:
+        return boxMesh(bounds);
+    case EditorPrimitive::Sphere:
+        return sphereMesh(bounds);
+    case EditorPrimitive::Cylinder:
+        return cylinderMesh(bounds);
+    case EditorPrimitive::Cone:
+        return coneMesh(bounds);
+    }
+    return boxMesh(bounds);
+}
+
+bool editorObjectHidden(
+    const SpatialWorld& world,
+    const std::string& id) {
+    const auto found = world.labels.find("editor.hidden." + id);
+    return found != world.labels.end() && found->second == "true";
+}
+
+std::string editorObjectCollection(
+    const SpatialWorld& world,
+    const std::string& id) {
+    const auto found =
+        world.labels.find("editor.collection_of." + id);
+    return found == world.labels.end() ? std::string{} : found->second;
+}
+
+std::set<std::string> editorCollections(const SpatialWorld& world) {
+    constexpr std::string_view prefix = "editor.collection.";
+    std::set<std::string> result;
+    for (const auto& [key, value] : world.labels) {
+        static_cast<void>(value);
+        if (key.starts_with(prefix)) {
+            result.insert(key.substr(prefix.size()));
+        }
+    }
+    for (const auto& [id, entity] : world.entities) {
+        static_cast<void>(entity);
+        const std::string collection =
+            editorObjectCollection(world, id);
+        std::string current;
+        std::istringstream parts(collection);
+        std::string part;
+        while (std::getline(parts, part, '/')) {
+            if (part.empty()) continue;
+            if (!current.empty()) current += '/';
+            current += part;
+            result.insert(current);
+        }
+    }
+    for (const auto& [id, surface] : world.surfaces) {
+        static_cast<void>(surface);
+        const std::string collection =
+            editorObjectCollection(world, id);
+        std::string current;
+        std::istringstream parts(collection);
+        std::string part;
+        while (std::getline(parts, part, '/')) {
+            if (part.empty()) continue;
+            if (!current.empty()) current += '/';
+            current += part;
+            result.insert(current);
+        }
+    }
+    return result;
+}
+
+SpatialWorld defaultEditorHome() {
+    SpatialWorld world;
+    world.id = "default-rectangular-home";
+    const auto addEntity = [&](
+        std::string id,
+        EntityKind kind,
+        const Aabb& bounds,
+        std::string editorType,
+        std::string collection,
+        EditorPrimitive primitive = EditorPrimitive::Box) {
+        SpatialEntity entity;
+        entity.id = std::move(id);
+        entity.kind = kind;
+        entity.closedBounds = bounds;
+        entity.dynamic =
+            kind == EntityKind::HingedDoor
+            || kind == EntityKind::SlidingPanel;
+        entity.editorType = std::move(editorType);
+        EditorMesh mesh = primitiveMesh(primitive, bounds);
+        entity.controlVertices = std::move(mesh.vertices);
+        entity.controlEdges = std::move(mesh.edges);
+        entity.controlFaces = std::move(mesh.faces);
+        const std::string objectId = entity.id;
+        world.entities.emplace(objectId, std::move(entity));
+        world.labels["editor.collection_of." + objectId] =
+            std::move(collection);
+    };
+
+    world.labels["editor.collection.Home"] = "true";
+    world.labels["editor.collection.Home/Structure"] = "true";
+    world.labels["editor.collection.Home/Structure/Front Wall"] = "true";
+    world.labels["editor.collection.Home/Openings"] = "true";
+    world.labels["editor.collection.Home/Lighting"] = "true";
+    world.labels["editor.collection.Home/Sensors"] = "true";
+
+    addEntity(
+        "floor", EntityKind::Furniture,
+        {{-4.0, -0.16, -3.0}, {4.0, 0.0, 3.0}},
+        "floor", "Home/Structure", EditorPrimitive::Slab);
+    addEntity(
+        "ceiling", EntityKind::Furniture,
+        {{-4.0, 3.0, -3.0}, {4.0, 3.16, 3.0}},
+        "ceiling", "Home/Structure", EditorPrimitive::Slab);
+    addEntity(
+        "left-wall", EntityKind::Furniture,
+        {{-4.0, 0.0, -3.0}, {-3.84, 3.0, 3.0}},
+        "wall", "Home/Structure", EditorPrimitive::Wall);
+    addEntity(
+        "right-wall", EntityKind::Furniture,
+        {{3.84, 0.0, -3.0}, {4.0, 3.0, 3.0}},
+        "wall", "Home/Structure", EditorPrimitive::Wall);
+    addEntity(
+        "back-wall", EntityKind::Furniture,
+        {{-4.0, 0.0, 2.84}, {4.0, 3.0, 3.0}},
+        "wall", "Home/Structure", EditorPrimitive::Wall);
+    addEntity(
+        "front-wall-left", EntityKind::Furniture,
+        {{-4.0, 0.0, -3.0}, {-0.55, 3.0, -2.84}},
+        "front wall", "Home/Structure/Front Wall",
+        EditorPrimitive::Wall);
+    addEntity(
+        "front-wall-right", EntityKind::Furniture,
+        {{0.55, 0.0, -3.0}, {4.0, 3.0, -2.84}},
+        "front wall", "Home/Structure/Front Wall",
+        EditorPrimitive::Wall);
+    addEntity(
+        "front-wall-header", EntityKind::Furniture,
+        {{-0.55, 2.2, -3.0}, {0.55, 3.0, -2.84}},
+        "front wall", "Home/Structure/Front Wall",
+        EditorPrimitive::Wall);
+    addEntity(
+        "front-door", EntityKind::HingedDoor,
+        {{-0.5, 0.0, -2.98}, {0.5, 2.18, -2.88}},
+        "hinged door", "Home/Openings");
+    world.entities.at("front-door").openRotationDegrees =
+        {0.0, 90.0, 0.0};
+
+    addEntity(
+        "living-light-zone", EntityKind::LightZone,
+        {{0.5, 0.05, -1.5}, {3.5, 2.65, 2.2}},
+        "task light zone", "Home/Lighting");
+    addEntity(
+        "tracking-camera", EntityKind::Camera,
+        {{-3.3, 2.35, -2.3}, {-3.0, 2.65, -2.0}},
+        "tracking camera", "Home/Sensors");
+    addEntity(
+        "detected-person", EntityKind::Person,
+        {{-0.28, 0.0, -0.28}, {0.28, 1.78, 0.28}},
+        "detected person", "Home/Sensors",
+        EditorPrimitive::Sphere);
+    world.entities.at("detected-person").gazeDirection =
+        {1.0, 0.0, 0.15};
+    return world;
+}
+
+World visibilityWorldForSpatial(const SpatialWorld& spatial) {
+    World world;
+    bool hasBounds = false;
+    const auto includeBounds = [&](const Aabb& bounds) {
+        if (!hasBounds) {
+            world.bounds = bounds;
+            hasBounds = true;
+            return;
+        }
+        world.bounds.min = {
+            std::min(world.bounds.min.x, bounds.min.x),
+            std::min(world.bounds.min.y, bounds.min.y),
+            std::min(world.bounds.min.z, bounds.min.z),
+        };
+        world.bounds.max = {
+            std::max(world.bounds.max.x, bounds.max.x),
+            std::max(world.bounds.max.y, bounds.max.y),
+            std::max(world.bounds.max.z, bounds.max.z),
+        };
+    };
+    for (const auto& [id, entity] : spatial.entities) {
+        if (!entity.active) continue;
+        const Aabb bounds = entity.currentBounds();
+        includeBounds(bounds);
+        if (entity.kind == EntityKind::Camera) {
+            world.cameras.emplace(id, Camera{id, bounds.center()});
+        } else if (entity.kind == EntityKind::LightZone) {
+            world.zones.emplace(id, Zone{
+                id, bounds, ZoneCategory::Task, 0, 8000,
+            });
+        } else if (entity.kind != EntityKind::Person
+                   && entity.kind != EntityKind::Window) {
+            world.obstacles.emplace(id, Obstacle{
+                id,
+                bounds,
+                entity.kind == EntityKind::Mirror
+                    ? Material::Mirror : Material::Solid,
+                entity.dynamic,
+                true,
+            });
+        }
+    }
+    for (const auto& [id, surface] : spatial.surfaces) {
+        if (!surface.active || surface.vertices.empty()) continue;
+        Aabb bounds = boundsForVertices(surface.vertices);
+        constexpr double sheetThickness = 0.005;
+        bounds.min = bounds.min
+            - Vec3{sheetThickness, sheetThickness, sheetThickness};
+        bounds.max = bounds.max
+            + Vec3{sheetThickness, sheetThickness, sheetThickness};
+        includeBounds(bounds);
+        world.obstacles.emplace(id, Obstacle{
+            id, bounds, surface.material,
+            surface.dynamic, true,
+        });
+    }
+    if (!hasBounds) {
+        world.bounds = {{-10.0, -2.0, -10.0}, {10.0, 6.0, 10.0}};
+    } else {
+        world.bounds.min = world.bounds.min - Vec3{1.0, 1.0, 1.0};
+        world.bounds.max = world.bounds.max + Vec3{1.0, 1.0, 1.0};
+    }
+    if (world.cameras.empty()) {
+        world.cameras.emplace(
+            "virtual-editor-camera",
+            Camera{"virtual-editor-camera", {
+                world.bounds.min.x + 0.5,
+                world.bounds.max.y - 0.5,
+                world.bounds.min.z + 0.5,
+            }});
+    }
+    return world;
+}
+
+std::vector<Observation> detectedPersonObservations(
+    const SpatialWorld& spatial,
+    const World& visibilityWorld) {
+    std::vector<Observation> observations;
+    for (const auto& [id, entity] : spatial.entities) {
+        if (!entity.active || entity.kind != EntityKind::Person) continue;
+        const Aabb bounds = entity.currentBounds();
+        const Vec3 head{
+            bounds.center().x,
+            bounds.max.y
+                - std::min(0.12, (bounds.max.y - bounds.min.y) * 0.1),
+            bounds.center().z,
+        };
+        const Vec3 gaze = lengthSquared(entity.gazeDirection) <= 1e-12
+            ? Vec3{0.0, 0.0, 1.0}
+            : normalized(entity.gazeDirection);
+        for (const auto& [cameraId, camera] : visibilityWorld.cameras) {
+            static_cast<void>(camera);
+            observations.push_back({
+                cameraId,
+                id,
+                head,
+                gaze,
+                std::clamp(entity.confidence, 0.0, 1.0),
+                Posture::Standing,
+            });
+        }
+    }
+    return observations;
 }
 
 namespace {
@@ -1107,11 +1561,14 @@ void EditorSession::snapStoredSelection(
     if (toVertexIndex >= toMesh.vertices.size()) {
         throw std::out_of_range("Unknown snap target vertex");
     }
-    const Vec3 translation =
+    Vec3 translation =
         entityPointToCurrent(
             to->second, toMesh.vertices[toVertexIndex])
         - entityPointToCurrent(
             from->second, fromMesh.vertices[fromVertexIndex]);
+    if (!status_.snapAxes[0]) translation.x = 0.0;
+    if (!status_.snapAxes[1]) translation.y = 0.0;
+    if (!status_.snapAxes[2]) translation.z = 0.0;
     validateVertexSelection(storedSnapSelection_->vertices);
     if (length(translation) > 1e-12) {
         applyCurrentSpaceTransform(
@@ -1133,6 +1590,28 @@ void EditorSession::snapStoredSelection(
     status_.message =
         std::to_string(status_.selectedVertexRefs.size())
         + " vertices snapped";
+}
+
+void EditorSession::setSnapAxisEnabled(
+    std::size_t axisIndex,
+    bool enabled) {
+    if (axisIndex >= status_.snapAxes.size()) {
+        throw std::out_of_range("Unknown snap axis");
+    }
+    std::array<bool, 3> changed = status_.snapAxes;
+    changed[axisIndex] = enabled;
+    if (std::none_of(changed.begin(), changed.end(),
+                     [](bool value) { return value; })) {
+        throw std::invalid_argument(
+            "Snap requires at least one enabled axis");
+    }
+    status_.snapAxes = changed;
+    const char axes[] = {'X', 'Y', 'Z'};
+    std::string active;
+    for (std::size_t index = 0; index < changed.size(); ++index) {
+        if (changed[index]) active += axes[index];
+    }
+    status_.message = "Snap axes " + active;
 }
 
 void EditorSession::setPrimitive(EditorPrimitive primitive) {
@@ -1388,6 +1867,151 @@ void EditorSession::setCameraFov(double horizontalFovDegrees) {
     EditorCamera changed = camera_;
     changed.horizontalFovDegrees = horizontalFovDegrees;
     setCamera(changed);
+}
+
+void EditorSession::setObjectHidden(
+    const std::string& id,
+    bool hidden) {
+    const auto snapshot = store_.snapshot();
+    if (!snapshot.world->entities.contains(id)
+        && !snapshot.world->surfaces.contains(id)) {
+        throw std::out_of_range("Unknown editor object: " + id);
+    }
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetLabelEdit{
+            "editor.hidden." + id,
+            hidden
+                ? std::optional<std::string>{"true"}
+                : std::nullopt}},
+    });
+    if (hidden && status_.selection && *status_.selection == id) {
+        setSelection(std::nullopt);
+    }
+    status_.message = hidden
+        ? "Hidden " + id : "Shown " + id;
+    refreshRevision();
+}
+
+void EditorSession::setObjectCollection(
+    const std::string& id,
+    const std::string& collection) {
+    const auto snapshot = store_.snapshot();
+    if (!snapshot.world->entities.contains(id)
+        && !snapshot.world->surfaces.contains(id)) {
+        throw std::out_of_range("Unknown editor object: " + id);
+    }
+    std::vector<WorldEdit> edits;
+    if (!collection.empty()) {
+        edits.emplace_back(SetLabelEdit{
+            "editor.collection." + collection,
+            std::string{"true"}});
+    }
+    edits.emplace_back(SetLabelEdit{
+        "editor.collection_of." + id,
+        collection.empty()
+            ? std::nullopt
+            : std::optional<std::string>{collection}});
+    store_.apply({
+        transactionId(), "editor", 0, std::move(edits),
+    });
+    status_.message = collection.empty()
+        ? "Moved " + id + " to scene root"
+        : "Moved " + id + " to " + collection;
+    refreshRevision();
+}
+
+void EditorSession::createCollection(
+    const std::string& collection) {
+    if (collection.empty()
+        || collection.front() == '/'
+        || collection.back() == '/'
+        || collection.find("//") != std::string::npos) {
+        throw std::invalid_argument(
+            "Collection path must contain non-empty names");
+    }
+    std::vector<WorldEdit> edits;
+    std::string current;
+    std::istringstream parts(collection);
+    std::string part;
+    while (std::getline(parts, part, '/')) {
+        if (part.empty()) {
+            throw std::invalid_argument(
+                "Collection path contains an empty name");
+        }
+        if (!current.empty()) current += '/';
+        current += part;
+        edits.emplace_back(SetLabelEdit{
+            "editor.collection." + current,
+            std::string{"true"}});
+    }
+    store_.apply({
+        transactionId(), "editor", 0, std::move(edits),
+    });
+    status_.message = "Created collection " + collection;
+    refreshRevision();
+}
+
+void EditorSession::renameCollection(
+    const std::string& collection,
+    const std::string& replacement) {
+    if (collection.empty() || replacement.empty()
+        || replacement.front() == '/'
+        || replacement.back() == '/'
+        || replacement.find("//") != std::string::npos) {
+        throw std::invalid_argument("Collection names must be non-empty");
+    }
+    const auto snapshot = store_.snapshot();
+    const std::set<std::string> collections =
+        editorCollections(*snapshot.world);
+    if (!collections.contains(collection)) {
+        throw std::out_of_range(
+            "Unknown collection: " + collection);
+    }
+    const auto remap = [&](const std::string& path) {
+        if (path == collection) return replacement;
+        if (path.starts_with(collection + '/')) {
+            return replacement + path.substr(collection.size());
+        }
+        return path;
+    };
+    std::vector<WorldEdit> edits;
+    for (const std::string& path : collections) {
+        const std::string changed = remap(path);
+        if (changed == path) continue;
+        edits.emplace_back(SetLabelEdit{
+            "editor.collection." + path, std::nullopt});
+        edits.emplace_back(SetLabelEdit{
+            "editor.collection." + changed,
+            std::string{"true"}});
+    }
+    for (const auto& [key, value] : snapshot.world->labels) {
+        constexpr std::string_view prefix =
+            "editor.collection_of.";
+        if (!key.starts_with(prefix)) continue;
+        const std::string changed = remap(value);
+        if (changed != value) {
+            edits.emplace_back(SetLabelEdit{key, changed});
+        }
+    }
+    if (edits.empty()) return;
+    store_.apply({
+        transactionId(), "editor", 0, std::move(edits),
+    });
+    status_.message =
+        "Renamed collection to " + replacement;
+    refreshRevision();
+}
+
+void EditorSession::worldReloaded() {
+    storedSnapSelection_.reset();
+    status_.selection.reset();
+    status_.selectedElement.reset();
+    status_.selectedVertexRefs.clear();
+    status_.selectedVertices.clear();
+    status_.snapSelectionStored = false;
+    status_.message = "Layout loaded";
+    refreshRevision();
 }
 
 std::string EditorSession::renderStatus() const {

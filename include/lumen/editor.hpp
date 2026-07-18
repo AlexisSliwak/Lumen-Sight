@@ -3,6 +3,7 @@
 #include "lumen/world.hpp"
 
 #include <functional>
+#include <array>
 #include <map>
 #include <optional>
 #include <set>
@@ -22,7 +23,7 @@ enum class EditorTool {
 
 enum class DisplayMode { Voxels, Smooth };
 enum class EditorSelectionMode { Object, Vertex, Edge, Face };
-enum class EditorPrimitive { Box, Wall, Slab };
+enum class EditorPrimitive { Box, Wall, Slab, Sphere, Cylinder, Cone };
 enum class ComponentPreset {
     HingedDoor,
     SlidingDoor,
@@ -30,6 +31,7 @@ enum class ComponentPreset {
     Mirror,
     Furniture,
     Camera,
+    Person,
 };
 
 struct EditorMesh {
@@ -72,6 +74,7 @@ struct EditorStatus {
     std::set<EditorVertexRef> selectedVertexRefs;
     std::vector<std::uint16_t> selectedVertices;
     bool snapSelectionStored{};
+    std::array<bool, 3> snapAxes{true, true, true};
     EditorSelectionMode selectionMode{EditorSelectionMode::Object};
     EditorPrimitive primitive{EditorPrimitive::Box};
     ComponentPreset componentPreset{ComponentPreset::HingedDoor};
@@ -121,6 +124,7 @@ public:
         std::size_t fromVertexIndex,
         const std::string& toEntityId,
         std::size_t toVertexIndex);
+    void setSnapAxisEnabled(std::size_t axisIndex, bool enabled);
     void setPrimitive(EditorPrimitive primitive);
     void setComponentPreset(ComponentPreset preset);
     void addVoxel(const Vec3& point, SemanticClass semantic = SemanticClass::Structure);
@@ -136,6 +140,13 @@ public:
     void deleteSelection();
     void setComponentParameter(const std::string& id, double parameter);
     void setCameraFov(double horizontalFovDegrees);
+    void setObjectHidden(const std::string& id, bool hidden);
+    void setObjectCollection(const std::string& id, const std::string& collection);
+    void createCollection(const std::string& collection);
+    void renameCollection(
+        const std::string& collection,
+        const std::string& replacement);
+    void worldReloaded();
     [[nodiscard]] std::string renderStatus() const;
 
 private:
@@ -171,7 +182,21 @@ private:
 [[nodiscard]] std::string toString(EditorPrimitive value);
 [[nodiscard]] std::string toString(ComponentPreset value);
 [[nodiscard]] EditorMesh boxMesh(const Aabb& bounds);
+[[nodiscard]] EditorMesh sphereMesh(const Aabb& bounds, std::size_t segments = 16);
+[[nodiscard]] EditorMesh cylinderMesh(const Aabb& bounds, std::size_t segments = 16);
+[[nodiscard]] EditorMesh coneMesh(const Aabb& bounds, std::size_t segments = 16);
+[[nodiscard]] EditorMesh primitiveMesh(EditorPrimitive primitive, const Aabb& bounds);
 [[nodiscard]] Aabb boundsForVertices(const std::vector<Vec3>& vertices);
+[[nodiscard]] SpatialWorld defaultEditorHome();
+[[nodiscard]] bool editorObjectHidden(
+    const SpatialWorld& world, const std::string& id);
+[[nodiscard]] std::string editorObjectCollection(
+    const SpatialWorld& world, const std::string& id);
+[[nodiscard]] std::set<std::string> editorCollections(const SpatialWorld& world);
+[[nodiscard]] World visibilityWorldForSpatial(const SpatialWorld& world);
+[[nodiscard]] std::vector<Observation> detectedPersonObservations(
+    const SpatialWorld& spatial,
+    const World& visibilityWorld);
 [[nodiscard]] EditorCameraBasis cameraBasis(const EditorCamera& camera);
 [[nodiscard]] bool clipSegmentToCameraDepth(
     const EditorCamera& camera,

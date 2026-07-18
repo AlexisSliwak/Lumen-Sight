@@ -3,6 +3,7 @@
 #include "lumen/reconstruction.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <fstream>
@@ -684,6 +685,25 @@ ScenarioRunResult runScenario(
                     }
                 } else if (event.action == "editor_snap_store") {
                     editor.storeSnapSelection();
+                } else if (event.action == "editor_snap_axes") {
+                    const std::string axes =
+                        required(event.fields, "axes");
+                    if (axes.empty()
+                        || axes.find_first_not_of("xyz")
+                            != std::string::npos) {
+                        throw std::invalid_argument(
+                            "Snap axes must contain x, y, or z");
+                    }
+                    constexpr std::array<char, 3> names{'x', 'y', 'z'};
+                    for (std::size_t axisIndex = 0;
+                         axisIndex < names.size(); ++axisIndex) {
+                        const bool enabled =
+                            axes.find(names[axisIndex])
+                            != std::string::npos;
+                        if (editor.status().snapAxes[axisIndex] != enabled) {
+                            editor.setSnapAxisEnabled(axisIndex, enabled);
+                        }
+                    }
                 } else if (event.action == "editor_snap_cancel") {
                     editor.cancelStoredSnapSelection();
                     lastEditorDecision = "cancelled";
@@ -925,6 +945,16 @@ ScenarioRunResult runScenario(
                     passed = editor.status().snapSelectionStored == wanted;
                     actual = editor.status().snapSelectionStored
                         ? "true" : "false";
+                } else if (key == "editor_snap_axes") {
+                    actual.clear();
+                    constexpr std::array<char, 3> names{'x', 'y', 'z'};
+                    for (std::size_t axisIndex = 0;
+                         axisIndex < names.size(); ++axisIndex) {
+                        if (editor.status().snapAxes[axisIndex]) {
+                            actual += names[axisIndex];
+                        }
+                    }
+                    passed = actual == value;
                 } else if (key == "editor_vertex") {
                     const VertexExpectation wanted =
                         parseVertexExpectation(value);

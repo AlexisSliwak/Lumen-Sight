@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(lumen_sight
-    VERSION 0.4.0
+    VERSION 0.5.0
     DESCRIPTION "Continuous spatial twin and deterministic visibility simulator"
     LANGUAGES CXX)
 
@@ -90,7 +90,8 @@ if(WIN32)
     add_executable(lumen_editor_native WIN32 src/editor_win32.cpp)
     target_link_libraries(
         lumen_editor_native PRIVATE
-            lumen_editor_model user32 gdi32 msimg32 dwmapi)
+            lumen_editor_model lumen_visibility
+            user32 gdi32 msimg32 dwmapi ole32 shell32)
     lumen_target(lumen_editor_native)
 endif()
 
@@ -126,7 +127,8 @@ if(BUILD_TESTING)
             04_posture_policy
             05_continuous_space
             06_patch_policy
-            07_editor_mesh_tools)
+            07_editor_mesh_tools
+            08_person_zone_visibility)
         add_test(
             NAME scenario_${scenario}
             COMMAND lumen_sim

@@ -1,6 +1,7 @@
 #include "lumen/engine.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <iomanip>
@@ -38,6 +39,43 @@ template <typename Enum>
         return {0.0, 1.0, 0.0};
     }
     return {0.0, 0.0, 1.0};
+}
+
+[[nodiscard]] std::vector<Vec3> zoneVisibilityTargets(
+    const Aabb& bounds,
+    const Vec3& observer) {
+    const Vec3 center = bounds.center();
+    std::vector<Vec3> targets;
+    targets.reserve(16);
+    targets.push_back(bounds.closestPoint(observer));
+    targets.push_back(center);
+    for (int corner = 0; corner < 8; ++corner) {
+        targets.push_back({
+            (corner & 1) != 0 ? bounds.max.x : bounds.min.x,
+            (corner & 2) != 0 ? bounds.max.y : bounds.min.y,
+            (corner & 4) != 0 ? bounds.max.z : bounds.min.z,
+        });
+    }
+    targets.insert(targets.end(), {
+        {bounds.min.x, center.y, center.z},
+        {bounds.max.x, center.y, center.z},
+        {center.x, bounds.min.y, center.z},
+        {center.x, bounds.max.y, center.z},
+        {center.x, center.y, bounds.min.z},
+        {center.x, center.y, bounds.max.z},
+    });
+    std::vector<Vec3> unique;
+    unique.reserve(targets.size());
+    for (const Vec3& target : targets) {
+        if (std::none_of(
+                unique.begin(), unique.end(),
+                [&](const Vec3& existing) {
+                    return distance(existing, target) <= 1e-9;
+                })) {
+            unique.push_back(target);
+        }
+    }
+    return unique;
 }
 
 } // namespace
@@ -406,44 +444,54 @@ bool SpatialEngine::segmentBlocked(
 }
 
 bool SpatialEngine::zoneVisibleViaMirror(const Zone& zone, const Track& track) const {
-    const Vec3 zoneCenter = zone.bounds.center();
-    for (const auto& [id, obstacle] : world_.obstacles) {
-        if (!obstacle.active || obstacle.material != Material::Mirror) {
-            continue;
-        }
-        const Vec3 normal = mirrorNormal(obstacle.bounds);
-        const Vec3 planePoint = obstacle.bounds.center();
-        const Vec3 virtualTarget = zoneCenter
-            - normal * (2.0 * dot(zoneCenter - planePoint, normal));
-        if (!withinGaze(track, virtualTarget)) {
-            continue;
-        }
+    for (const Vec3& zoneTarget :
+         zoneVisibilityTargets(zone.bounds, track.position)) {
+        for (const auto& [id, obstacle] : world_.obstacles) {
+            if (!obstacle.active
+                || obstacle.material != Material::Mirror) {
+                continue;
+            }
+            const Vec3 normal = mirrorNormal(obstacle.bounds);
+            const Vec3 planePoint = obstacle.bounds.center();
+            const Vec3 virtualTarget = zoneTarget
+                - normal
+                    * (2.0 * dot(zoneTarget - planePoint, normal));
+            if (!withinGaze(track, virtualTarget)) {
+                continue;
+            }
 
-        const Vec3 span = virtualTarget - track.position;
-        const double denominator = dot(span, normal);
-        if (std::abs(denominator) <= 1e-12) {
-            continue;
-        }
-        const double t = dot(planePoint - track.position, normal) / denominator;
-        if (t <= 1e-6 || t >= 1.0 - 1e-6) {
-            continue;
-        }
-        const Vec3 hitPoint = track.position + span * t;
-        if (!obstacle.bounds.contains(hitPoint, 0.02)) {
-            continue;
-        }
-        if (!segmentBlocked(track.position, hitPoint, id)
-            && !segmentBlocked(hitPoint, zoneCenter, id)) {
-            return true;
+            const Vec3 span = virtualTarget - track.position;
+            const double denominator = dot(span, normal);
+            if (std::abs(denominator) <= 1e-12) {
+                continue;
+            }
+            const double amount =
+                dot(planePoint - track.position, normal)
+                / denominator;
+            if (amount <= 1e-6 || amount >= 1.0 - 1e-6) {
+                continue;
+            }
+            const Vec3 hitPoint =
+                track.position + span * amount;
+            if (!obstacle.bounds.contains(hitPoint, 0.02)) {
+                continue;
+            }
+            if (!segmentBlocked(track.position, hitPoint, id)
+                && !segmentBlocked(hitPoint, zoneTarget, id)) {
+                return true;
+            }
         }
     }
     return false;
 }
 
 bool SpatialEngine::zoneVisibleFrom(const Zone& zone, const Track& track) const {
-    const Vec3 target = zone.bounds.closestPoint(track.position);
-    if (withinGaze(track, target) && !segmentBlocked(track.position, target)) {
-        return true;
+    for (const Vec3& target :
+         zoneVisibilityTargets(zone.bounds, track.position)) {
+        if (withinGaze(track, target)
+            && !segmentBlocked(track.position, target)) {
+            return true;
+        }
     }
     return zoneVisibleViaMirror(zone, track);
 }

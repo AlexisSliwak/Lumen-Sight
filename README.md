@@ -45,10 +45,14 @@ On Windows, launch the graphical creative editor directly:
 ./build/lumen_editor_native.exe
 ```
 
-The native viewport is interactive: hold the middle mouse button and drag to
+The native viewport opens on an editable rectangular home with a floor,
+ceiling, four wall assemblies, a teal hinged door, tracking camera, detected
+person, and live light zone. Hold the middle mouse button and drag to
 rotate the view, hold any combination of `WASD` plus `Q/E` for smooth diagonal
 movement, and scroll to change FOV. Vertical middle-mouse motion follows the
-drag direction. The camera-relative input loop uses fixed 1/120-second steps,
+drag direction. Look and movement are consumed together by the fixed
+1/120-second input step, eliminating mixed-input camera jitter.
+The camera-relative input loop
 normalizes combined directions, and presents through the Windows compositor.
 Choose tools with `1`–`6`. Add, Component, and Zone use drag-sized previews;
 Erase removes exact ray-hit voxels; Select exposes object, vertex, edge, and
@@ -61,8 +65,23 @@ The Select sidebar offers color- and label-coded X/Y/Z gizmos in MOVE, ROTATE,
 and SCALE modes. Drag an axis to preview the transform; hold `Shift` during that
 drag for fine control at 0.1 sensitivity. `SNAP` freezes the selected
 vertices, then asks for arbitrary FROM and TO vertices and translates the frozen
-set by `TO - FROM`. RMB cancels an active transform or snap before opening the
+set by `TO - FROM`. While snapping, toggle X, Y, and Z independently to constrain
+the translation to one, two, or all three axes; XYZ is the default, and camera
+flight remains available throughout FROM/TO selection. RMB cancels an active
+transform or snap before opening the
 context menu; `Shift+F10` provides the same action from the keyboard.
+
+The right inspector has Tools, Object Explorer, and Options tabs. The
+Blender-inspired Object Explorer lists the complete authored scene, pins hidden
+objects at the top, provides per-object viewport visibility, and supports
+collapsible nested collections, grouping, renaming, scrolling, and contextual
+right-click actions. Options can show measured framerate in any viewport
+corner and reports live people and visible zones. The Add palette includes Box,
+Wall, Slab, Sphere, Cylinder, and Cone.
+
+The native File menu creates the default home, opens or atomically saves
+`*.lumenworld` layout folders, supports Save As, and protects dirty layouts on
+close. Edit, View, Object, and Help menus expose familiar editor actions.
 
 The inspector and key legend stay contextual. `Delete` is offered only in
 Object mode with an unlocked deletable selection, while Extrude appears only
@@ -76,6 +95,14 @@ Grid primitives are clipped against all six camera-frustum planes before
 screen projection. The visible grid window is anchored to 16 m world chunks,
 so ordinary camera movement never changes line identity or feeds enormous
 off-screen coordinates into the Windows rasterizer.
+
+Detected-person entities publish head positions and gaze vectors through every
+authored camera. The editor converts its current spatial snapshot into the same
+deterministic visibility engine used by scenarios: static structure occludes,
+doors remain dynamic, sensor-proven corridors carve only dynamic obstructions
+for one frame, mirror visibility terminates after one bounce, and observers are
+combined by logical union. A zone glows gold whenever any sampled part of its
+volume is inside a person's field of view with an unobstructed line of sight.
 
 The portable editor is a deterministic, low-level voxel and transaction shell.
 It is useful in scripts and terminals, but the graphical primitive, component,

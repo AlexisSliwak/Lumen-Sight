@@ -1,0 +1,28 @@
+# A light zone is visible when any meaningful part of its volume lies inside
+# the person's head-directed view and has an unobstructed line of sight.
+world min=-1,0,0 max=10,3,10
+config dedup_m=0.4 standing_fov=60
+camera id=ceiling_cam pos=2,2,0
+zone id=right_zone min=6,0,4 max=8,2,6 category=task on_ms=0 off_ms=1000
+zone id=left_zone min=0,0,4 max=1,2,6 category=task on_ms=0 off_ms=1000
+
+# This narrow obstruction blocks the closest point and center of right_zone,
+# while its corners and side remain visible.
+obstacle id=narrow_column min=4,0,4.8 max=5,2.5,5.2 \
+    material=solid dynamic=false active=true
+
+at 0 observe camera=ceiling_cam actor=alex pos=2,1.6,5 \
+    gaze=1,0,0 confidence=0.95 posture=standing
+at 0 expect tracks=1 visible=right_zone \
+    light=right_zone:on
+at 0 expect light=left_zone:off
+
+# Visibility is a union across people: Alex needs the right zone while Blair
+# looks left, so neither observer can turn off light needed by the other.
+at 100 observe camera=ceiling_cam actor=alex pos=2,1.6,5 \
+    gaze=1,0,0 confidence=0.95 posture=standing
+at 100 observe camera=ceiling_cam actor=blair pos=2,1.6,5.8 \
+    gaze=-1,0,0 confidence=0.93 posture=standing
+at 100 expect tracks=2 visible=left_zone,right_zone \
+    light=right_zone:on
+at 100 expect light=left_zone:on

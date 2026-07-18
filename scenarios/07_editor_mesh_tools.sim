@@ -181,3 +181,18 @@ at 214ms editor_snap from_id=opened_door from_vertex=1 \
     to_id=door_snap_target to_vertex=0
 at 214ms expect editor_revision=20 editor_action=snapped \
     editor_vertex=opened_door:1:0,0,3
+
+# Snap constraints may use one, two, or three axes. The default is XYZ; this
+# XZ-only operation deliberately leaves Y unchanged.
+at 220ms editor_entity id=axis_snap_box kind=furniture type=box \
+    min=0,0,0 max=1,1,1 dynamic=false
+at 221ms editor_entity id=axis_snap_target kind=furniture type=target \
+    min=2,3,4 max=3,4,5 dynamic=false
+at 222ms editor_select_element id=axis_snap_box mode=vertex index=0
+at 223ms editor_snap_axes axes=xz
+at 223ms expect editor_snap_axes=xz
+at 224ms editor_snap_store
+at 225ms editor_snap from_id=axis_snap_box from_vertex=0 \
+    to_id=axis_snap_target to_vertex=0
+at 225ms expect editor_revision=23 editor_action=snapped \
+    editor_vertex=axis_snap_box:0:2,0,4

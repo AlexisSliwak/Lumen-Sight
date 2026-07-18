@@ -39,6 +39,7 @@ enum class EntityKind : std::uint8_t {
     Mirror,
     Furniture,
     Articulated,
+    Person,
 };
 
 [[nodiscard]] double voxelSize(PrecisionLevel precision);
@@ -113,6 +114,7 @@ struct SpatialEntity {
     std::vector<std::array<std::uint16_t, 2>> controlEdges;
     std::vector<std::vector<std::uint16_t>> controlFaces;
     std::string editorType;
+    Vec3 gazeDirection{0.0, 0.0, 1.0};
 
     [[nodiscard]] Aabb currentBounds() const;
 };
@@ -143,7 +145,12 @@ struct SetEntityEdit {
     std::string id;
     std::optional<SpatialEntity> value;
 };
-using WorldEdit = std::variant<SetVoxelEdit, SetSurfaceEdit, SetEntityEdit>;
+struct SetLabelEdit {
+    std::string key;
+    std::optional<std::string> value;
+};
+using WorldEdit = std::variant<
+    SetVoxelEdit, SetSurfaceEdit, SetEntityEdit, SetLabelEdit>;
 
 struct WorldTransaction {
     std::string id;
@@ -173,6 +180,7 @@ public:
     [[nodiscard]] bool canRedo() const override;
     WorldSnapshot undo() override;
     WorldSnapshot redo() override;
+    void reset(SpatialWorld world);
 
 private:
     struct Entry {

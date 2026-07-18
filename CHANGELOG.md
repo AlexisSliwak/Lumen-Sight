@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.0
+
+- Replaced the abstract starter scene with a rectangular editable home:
+  floor, ceiling, four wall assemblies, a teal hinged door, camera, detected
+  person, and live task-light zone.
+- Added a native File/Edit/View/Object/Help menu with atomic layout save/open,
+  default-home reset, dirty-close protection, undo/redo, and viewport actions.
+- Added a Blender-inspired Object Explorer with hidden objects pinned first,
+  per-object viewport visibility, nested collections, collapse state, grouping,
+  rename, scrolling, and contextual right-click actions.
+- Added an Options tab with optional framerate telemetry and four selectable
+  display corners, plus live detected-person and visible-zone diagnostics.
+- Added sphere, cylinder, and cone primitives and a detected-person component.
+- Added X/Y/Z snap constraints with one-, two-, or three-axis operation and
+  camera flight throughout the FROM/TO workflow.
+- Unified middle-mouse look and simultaneous movement in the 120 Hz input step
+  to remove mixed-input camera jitter.
+- Connected editor people, cameras, dynamic doors, mirrors, structure, and
+  light zones to the deterministic visibility engine. Visible zones glow gold;
+  hidden zones remain dark.
+- Replaced center-only zone tests with bounded volume sampling so any genuinely
+  visible part of a zone can activate it without weakening occlusion rules.
+
 ## 0.4.0
 
 - Added Blender-inspired selection sets: LMB toggles the current mode target,

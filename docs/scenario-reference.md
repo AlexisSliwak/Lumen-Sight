@@ -87,7 +87,7 @@ at 0 editor_entity id=workbench kind=furniture \
 ```
 
 `kind` accepts `hinged_door`, `sliding_panel`, `window`, `camera`,
-`light_zone`, `mirror`, `furniture`, or `articulated`. Setting `locked=true`
+`light_zone`, `mirror`, `furniture`, `articulated`, or `person`. Setting `locked=true`
 makes deletion
 and topology edits deterministic no-ops.
 
@@ -130,6 +130,7 @@ offset:
 
 ```text
 at 17ms editor_snap_store
+at 17ms editor_snap_axes axes=xz
 at 18ms editor_snap from_id=workbench from_vertex=0 \
     to_id=wall to_vertex=3
 ```
@@ -139,6 +140,9 @@ translates that frozen set by the TO vertex position minus the FROM vertex
 position, then consumes the stored set on success. FROM and TO may belong to
 any editable entities and do not have to be in the stored set. It also accepts
 optional `expect_rejected=true`; a rejected snap preserves the stored set.
+`editor_snap_axes` accepts any non-empty subset of `x`, `y`, and `z`; omitted
+axes preserve their original coordinates. The default is `xyz`, and at least
+one axis must remain enabled.
 Cancel it explicitly with:
 
 ```text
@@ -202,6 +206,7 @@ Supported keys:
 | `editor_selected_vertices` | Sorted local indices for the current entity, such as `0,2,4,6`, or `-` |
 | `editor_selected_refs` | Sorted cross-entity references, such as `box:0,wall:3`, or `-` |
 | `editor_snap_stored` | Whether a frozen snap selection exists: `true` or `false` |
+| `editor_snap_axes` | Enabled snap axes in canonical order, such as `xz` or `xyz` |
 | `editor_vertex` | Exact vertex position: `id:index:x,y,z` |
 | `editor_action` | Last transform decision: `transformed`, `rotated`, `scaled`, `snapped`, `cancelled`, or `rejected` |
 
@@ -231,6 +236,10 @@ Use separate `expect` lines to assert two lights at the same timestamp.
   `editor_rotate`, or `editor_scale`, then assert revision and exact
   `editor_vertex` positions.
 - Editor snap: store a selection, snap arbitrary FROM and TO vertices, then
-  assert the exact vertex position and `editor_snap_stored=false`.
+  assert the exact vertex position and `editor_snap_stored=false`. Use
+  `editor_snap_axes` to verify one-, two-, or three-axis constraints.
 - Editor lock policy: create a locked entity, select it, issue `editor_delete`,
   and assert that it still exists.
+- Partial zone visibility: sample the closest point, center, corners, and face
+  centers so a narrow center obstruction cannot hide the exposed remainder.
+  `scenarios/08_person_zone_visibility.sim` also verifies multi-person union.

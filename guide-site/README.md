@@ -12,3 +12,8 @@ npm run dev
 only Node.js built-ins and makes no network requests. The `.openai` project
 identity is retained for provenance, but this guide is intentionally delivered
 and tested locally.
+
+The v0.5 walkthrough covers the traditional editor menu, Blender-inspired
+Object Explorer, hidden objects and nested collections, FPS placement, six
+primitive shapes, detected-person visibility, partial zone-volume sampling,
+and constrained snap movement.

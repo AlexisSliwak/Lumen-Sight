@@ -217,6 +217,7 @@ std::string toString(EntityKind value) {
     case EntityKind::Mirror: return "mirror";
     case EntityKind::Furniture: return "furniture";
     case EntityKind::Articulated: return "articulated";
+    case EntityKind::Person: return "person";
     }
     return "unknown";
 }
@@ -259,6 +260,7 @@ EntityKind parseEntityKind(const std::string& value) {
     if (normalized == "mirror") return EntityKind::Mirror;
     if (normalized == "furniture") return EntityKind::Furniture;
     if (normalized == "articulated") return EntityKind::Articulated;
+    if (normalized == "person") return EntityKind::Person;
     return invalid<EntityKind>("entity kind", value);
 }
 
@@ -423,9 +425,12 @@ WorldSnapshot InMemoryWorldStore::apply(const WorldTransaction& transaction) {
                     }
                     next->surfaces[typed.id] = *typed.value;
                 } else next->surfaces.erase(typed.id);
-            } else {
+            } else if constexpr (std::is_same_v<Edit, SetEntityEdit>) {
                 if (typed.value) next->entities[typed.id] = *typed.value;
                 else next->entities.erase(typed.id);
+            } else {
+                if (typed.value) next->labels[typed.key] = *typed.value;
+                else next->labels.erase(typed.key);
             }
         }, edit);
     }
@@ -459,6 +464,17 @@ WorldSnapshot InMemoryWorldStore::redo() {
     }
     ++cursor_;
     return snapshot();
+}
+
+void InMemoryWorldStore::reset(SpatialWorld world) {
+    history_.clear();
+    cursor_ = 0;
+    auto snapshotWorld =
+        std::make_shared<SpatialWorld>(std::move(world));
+    history_.push_back({
+        {0, std::move(snapshotWorld)},
+        {"loaded", "system", 0, {}},
+    });
 }
 
 SpatialQuery::SpatialQuery(WorldSnapshot snapshot)
@@ -623,7 +639,10 @@ void WorldProjectStore::save(
             entities << ' ' << face.size();
             for (const std::uint16_t index : face) entities << ' ' << index;
         }
-        entities << ' ' << std::quoted(entity.editorType) << '\n';
+        entities << ' ' << std::quoted(entity.editorType)
+                 << ' ' << entity.gazeDirection.x
+                 << ' ' << entity.gazeDirection.y
+                 << ' ' << entity.gazeDirection.z << '\n';
     }
 
     std::ostringstream labels;
@@ -809,6 +828,14 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
             }
             if (!(mesh >> std::quoted(entity.editorType))) {
                 throw std::runtime_error("Truncated entity editor type");
+            }
+            Vec3 gaze;
+            if (mesh >> gaze.x >> gaze.y >> gaze.z) {
+                if (!finite(gaze) || lengthSquared(gaze) <= 1e-12) {
+                    throw std::runtime_error(
+                        "Entity gaze direction must be finite and non-zero");
+                }
+                entity.gazeDirection = normalized(gaze);
             }
         }
         world.entities[entity.id] = entity;

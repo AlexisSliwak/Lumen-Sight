@@ -88,6 +88,31 @@ void testMirrorGhostRejected() {
             "mirror rejection should be explained");
 }
 
+void testPartiallyVisibleZoneUsesVolumeSamples() {
+    lumen::World world;
+    world.bounds = {{-1.0, 0.0, 0.0}, {10.0, 3.0, 10.0}};
+    world.cameras.emplace(
+        "camera", lumen::Camera{"camera", {2.0, 2.0, 0.0}});
+    world.zones.emplace("zone", lumen::Zone{
+        "zone", {{6.0, 0.0, 4.0}, {8.0, 2.0, 6.0}},
+        lumen::ZoneCategory::Task, 0, 1000,
+    });
+    world.obstacles.emplace("column", lumen::Obstacle{
+        "column", {{4.0, 0.0, 4.8}, {5.0, 2.5, 5.2}},
+        lumen::Material::Solid, false, true,
+    });
+    lumen::SpatialEngine engine(world);
+    const auto result = engine.processFrame(0, {
+        {"camera", "person", {2.0, 1.6, 5.0},
+         {1.0, 0.0, 0.0}, 0.95,
+         lumen::Posture::Standing},
+    });
+    require(
+        result.visibleZones
+            == std::vector<std::string>{"zone"},
+        "visible zone corners should prevent center-only false negatives");
+}
+
 } // namespace
 
 int main() {
@@ -96,6 +121,8 @@ int main() {
         {"hysteresis_deadline_cancellation", testHysteresisDeadlineCancellation},
         {"highest_confidence_camera_wins", testHighestConfidenceCameraWins},
         {"mirror_ghost_rejected", testMirrorGhostRejected},
+        {"partially_visible_zone_uses_volume_samples",
+         testPartiallyVisibleZoneUsesVolumeSamples},
     };
 
     int failures{};
@@ -112,4 +139,3 @@ int main() {
               << '/' << tests.size() << " tests passed\n";
     return failures == 0 ? 0 : 1;
 }
-

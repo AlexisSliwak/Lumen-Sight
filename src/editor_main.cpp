@@ -9,39 +9,7 @@
 namespace {
 
 lumen::SpatialWorld demoWorld() {
-    lumen::SpatialWorld world;
-    world.id = "creative-mode-demo";
-    world.surfaces.emplace("thin-divider", lumen::SurfacePrimitive{
-        "thin-divider",
-        {
-            {-3.0, 1.5, -3.0},
-            {3.0, 1.5, -3.0},
-            {3.0, 1.5, 3.0},
-            {-3.0, 1.5, 3.0},
-        },
-        {0.0, 1.0, 0.0},
-        lumen::Material::Solid,
-        lumen::SemanticClass::Structure,
-        1.0,
-        lumen::Provenance::Authored,
-        false,
-        true,
-        true,
-    });
-    world.entities.emplace("studio-door", lumen::SpatialEntity{
-        "studio-door",
-        lumen::EntityKind::HingedDoor,
-        {{-0.45, 0.0, 2.8}, {0.45, 2.1, 2.9}},
-        {0.9, 0.0, 0.0},
-        {0.0, 90.0, 0.0},
-        0.0,
-        1.0,
-        true,
-        true,
-        false,
-        {}, {}, {}, "hinged door",
-    });
-    return world;
+    return lumen::defaultEditorHome();
 }
 
 void printHelp() {
@@ -88,7 +56,7 @@ int main(int argc, char** argv) {
             } else if (command == "door") {
                 double parameter{};
                 std::cin >> parameter;
-                editor.setComponentParameter("studio-door", parameter);
+                editor.setComponentParameter("front-door", parameter);
                 std::cout << editor.renderStatus();
             } else if (command == "fov") {
                 double value{};

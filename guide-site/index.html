@@ -14,7 +14,7 @@
     <header class="topbar">
       <a class="brand" href="#top" aria-label="Light Engine guide home">
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span><strong>LIGHT ENGINE</strong><small>SPATIAL TWIN / v0.4.0</small></span>
+        <span><strong>LIGHT ENGINE</strong><small>SPATIAL TWIN / v0.5.0</small></span>
       </a>
       <nav class="desktop-nav" aria-label="Guide sections">
         <a href="#quickstart">Start</a>
@@ -295,9 +295,10 @@
         <div class="section-intro inverse">
           <h2>Advanced creative mode,<br>with engineering memory.</h2>
           <p>
-            Mesh creation, voxel edits, component changes, and ML patches are
-            transactions. Camera flight and FOV remain responsive view state. Switch
-            between blocky and smooth presentation without rewriting the world.
+            Open the complete rectangular starter home from the traditional File
+            menu, then shape, organize, simulate, and save it. Mesh creation, voxel
+            edits, component changes, and ML patches are transactions. Camera flight
+            and FOV remain responsive view state.
           </p>
         </div>
         <div class="editor-window" role="img" aria-label="Mockup of the native Light Engine spatial editor. Select is active with four implied vertices selected. The MOVE transform is active, and a transform gizmo labels its red X, green Y, and blue Z axes. The sidebar shows only selection-relevant actions and keys, including precision drag, snap, right-click cancel, and Shift plus F10 context menu.">
@@ -358,8 +359,8 @@
           <div class="editor-status"><span>WORLD SPACE · RIGHT-HANDED · Y-UP</span><span>60 FPS</span><span>SIMULATION PAUSED</span></div>
         </div>
         <div class="editor-features">
-          <article><span>BUILD</span><h3>Shape with labeled gizmos.</h3><p>Choose Box, Wall, or Slab, then drag its footprint. Select implied vertices and use the color- and label-coded X/Y/Z gizmo to move, rotate, or scale the resulting mesh.</p></article>
-          <article><span>BEHAVE</span><h3>Components explain themselves.</h3><p>Each preset creates a named, typed mesh with its own color. Hinged and sliding doors have interactive motion; window, mirror, furniture, and camera meshes carry explicit spatial roles for later systems.</p></article>
+          <article><span>BUILD</span><h3>Shape with labeled gizmos.</h3><p>Choose Box, Wall, Slab, Sphere, Cylinder, or Cone, then drag its footprint. Select implied vertices and use the color- and label-coded X/Y/Z gizmo to move, rotate, or scale the resulting mesh.</p></article>
+          <article><span>BEHAVE</span><h3>Components explain themselves.</h3><p>Each preset creates a named, typed mesh with its own color. Hinged and sliding doors have interactive motion; windows, mirrors, furniture, cameras, and detected PERSON entities carry explicit spatial roles for later systems.</p></article>
           <article><span>SHAPE</span><h3>Zones are real editable meshes.</h3><p>Drag a starter box, switch to Select, combine implied vertex sets, and transform or snap them exactly. Extruding a selected face adds new vertices and extends the zone.</p></article>
           <article><span>RECOVER</span><h3>Everything meaningful is undoable.</h3><p>Creation, erase, topology edits, component changes, and high-confidence ML patches share the same revisioned transaction history.</p></article>
         </div>
@@ -376,7 +377,7 @@
           <article>
             <div><span>02</span><h3>Add, erase, and paint</h3></div>
             <ol>
-              <li>Press <kbd>2</kbd>; choose <b>BOX</b>, <b>WALL</b>, or <b>SLAB</b> in the inspector (or <kbd>Alt+1</kbd> to <kbd>Alt+3</kbd>), then drag its footprint.</li>
+              <li>Press <kbd>2</kbd>; choose <b>BOX</b>, <b>WALL</b>, <b>SLAB</b>, <b>SPHERE</b>, <b>CYLINDER</b>, or <b>CONE</b> in the inspector (or <kbd>Alt+1</kbd> to <kbd>Alt+6</kbd>), then drag its footprint.</li>
               <li>Press <kbd>3</kbd> and click or drag across visible voxels to erase exact ray hits. Locked reference sheets remain intact, and Erase never deletes a whole component or surface; use Select and <kbd>Delete</kbd> for that.</li>
               <li>Press <kbd>4</kbd> and click a visible voxel to mark it with the fixture semantic. The inspector reports every committed edit.</li>
               <li>Use <kbd>Ctrl+Z</kbd> and <kbd>Ctrl+Y</kbd> to undo or redo transactions. A history command safely cancels any unfinished drag preview first.</li>
@@ -385,7 +386,7 @@
           <article>
             <div><span>03</span><h3>Place a component</h3></div>
             <ol>
-              <li>Press <kbd>5</kbd> and choose <b>DOOR</b>, <b>SLIDE</b>, <b>WINDOW</b>, <b>MIRROR</b>, <b>FURN</b>, or <b>CAMERA</b>.</li>
+              <li>Press <kbd>5</kbd> and choose <b>DOOR</b>, <b>SLIDE</b>, <b>WINDOW</b>, <b>MIRROR</b>, <b>FURN</b>, <b>CAMERA</b>, or <b>PERSON</b>.</li>
               <li>Drag in the viewport to define its dominant X/Z axis and width. The preview is the geometry that will be committed.</li>
               <li>Every preset creates a clearly named typed entity. Hinged and sliding doors include authored motion; the other presets are typed, editable spatial meshes rather than pretending to have controls they do not yet expose.</li>
               <li>Return to Select to reshape it. Double-click a hinged or sliding door to test its authored motion.</li>
@@ -397,7 +398,17 @@
               <li>Press <kbd>6</kbd> and drag a starter box over the desired area.</li>
               <li>The new zone stays selected. Click <b>EDIT SELECTED</b> or press <kbd>1</kbd>, then enter vertex, edge, or face mode and build the desired implied-vertex selection.</li>
               <li>Choose <b>SNAP</b>. The editor freezes the selected vertices, asks for any source <b>FROM</b> vertex, then any destination <b>TO</b> vertex. It translates the frozen set by exactly <code>TO − FROM</code>; the source and destination do not have to belong to the frozen set.</li>
+              <li>Toggle <b>X AXIS</b>, <b>Y AXIS</b>, and <b>Z AXIS</b> to constrain that vector to one, two, or all three axes. XYZ is the default and one axis always remains enabled. <kbd>WASD</kbd> and <kbd>Q/E</kbd> keep flying the camera while snap is selected.</li>
               <li>Use <kbd>RMB</kbd> or <kbd>Shift+F10</kbd> at either prompt to cancel without changing the world. Otherwise commit the snap as one transaction, then select and extrude a face to add topology. Zones never acquire a floor number.</li>
+            </ol>
+          </article>
+          <article>
+            <div><span>05</span><h3>Organize, inspect, and save</h3></div>
+            <ol>
+              <li>Open <b>View → Object Explorer</b> for the complete Blender-inspired scene tree. Hidden objects are filtered into a pinned <b>HIDDEN OBJECTS</b> section and are excluded from drawing and picking.</li>
+              <li>Create root folders or nested folders, collapse branches, move selected objects, and rename collections. <kbd>RMB</kbd> exposes the same focused organization actions directly on an object.</li>
+              <li>Open <b>View → Options</b> to enable <b>DISPLAY FRAMERATE</b> and choose <b>TOP LEFT</b>, <b>TOP RIGHT</b>, <b>BOTTOM LEFT</b>, or <b>BOTTOM RIGHT</b>. The same panel reports detected people, visible zones, and live light state.</li>
+              <li>Use <b>File → Save</b>, <b>Save As</b>, or <b>Open Layout</b> for checksummed <code>*.lumenworld</code> folders. <b>New Default Home</b> restores the floor, ceiling, four wall assemblies, teal door, camera, person, and light zone.</li>
             </ol>
           </article>
         </div>
@@ -423,9 +434,10 @@
             <article><p>TOOLS</p><div><kbd>1</kbd><span>Select</span><kbd>2</kbd><span>Add</span><kbd>3</kbd><span>Erase</span><kbd>4</kbd><span>Paint</span><kbd>5</kbd><span>Components</span><kbd>6</kbd><span>Zones</span></div></article>
             <article><p>SELECT</p><div><kbd>LMB</kbd><span>Toggle current element</span><kbd>Ctrl LMB</kbd><span>Add / remove implied vertices</span><kbd>Alt LMB</kbd><span>Select through</span><kbd>F1–F4</kbd><span>Object / vertex / edge / face</span></div></article>
             <article><p>TRANSFORM</p><div><kbd>MOVE</kbd><span>Translate selection</span><kbd>ROTATE</kbd><span>Rotate about pivot</span><kbd>SCALE</kbd><span>Scale about pivot</span><kbd>Shift drag</kbd><span>0.1 precision</span></div></article>
-            <article><p>SNAP</p><div><kbd>SNAP</kbd><span>Freeze selected vertices</span><kbd>LMB</kbd><span>Choose FROM, then TO</span><kbd>RMB</kbd><span>Cancel active operation</span><kbd>Shift F10</kbd><span>RMB keyboard equivalent</span></div></article>
-            <article><p>PRESETS</p><div><kbd>Alt 1-3</kbd><span>Box / wall / slab</span><kbd>Alt 1-6</kbd><span>Component palette</span><kbd>LMB drag</kbd><span>Size new object</span><kbd>Double LMB</kbd><span>Toggle door</span><kbd>Esc</kbd><span>Cancel drag / preview</span></div></article>
-            <article><p>WORLD</p><div><kbd>`</kbd><span>Voxel / smooth</span><kbd>P</kbd><span>Play / pause</span></div></article>
+            <article><p>SNAP</p><div><kbd>SNAP</kbd><span>Freeze selected vertices</span><kbd>X / Y / Z</kbd><span>Constrain movement axes</span><kbd>LMB</kbd><span>Choose FROM, then TO</span><kbd>WASD + Q/E</kbd><span>Move while snapping</span><kbd>RMB</kbd><span>Cancel active operation</span><kbd>Shift F10</kbd><span>RMB keyboard equivalent</span></div></article>
+            <article><p>PRESETS</p><div><kbd>Alt 1-6</kbd><span>Box / wall / slab / sphere / cylinder / cone</span><kbd>Palette</kbd><span>Door / slide / window / mirror / furniture / camera / person</span><kbd>LMB drag</kbd><span>Size new object</span><kbd>Double LMB</kbd><span>Toggle door</span><kbd>Esc</kbd><span>Cancel drag / preview</span></div></article>
+            <article><p>WORLD</p><div><kbd>`</kbd><span>Voxel / smooth</span><kbd>P</kbd><span>Play / pause</span><kbd>H / Alt H</kbd><span>Hide selected / show all</span></div></article>
+            <article><p>FILE</p><div><kbd>Ctrl N</kbd><span>New default home</span><kbd>Ctrl O</kbd><span>Open layout</span><kbd>Ctrl S</kbd><span>Save layout</span><kbd>Menu</kbd><span>Save As / Exit</span></div></article>
             <article><p>ACTIONS</p><div><kbd>Delete</kbd><span>Object mode + deletable selection</span><kbd>X / + Face</kbd><span>Extrude one selected face</span><kbd>Ctrl Z</kbd><span>Cancel operation + undo</span><kbd>Ctrl Y</kbd><span>Cancel operation + redo</span></div></article>
           </div>
         </div>
@@ -438,8 +450,9 @@
           <h2>Inject the event<br>where it matters.</h2>
           <p>
             Test a raw frame, an inference result, a reconstruction proposal, a
-            camera move, a door state, a mirror ghost, a visibility decision, or
-            a failing light adapter. The physical system is just one future source.
+            camera move, a door state, a detected person's head-directed gaze, a
+            partially exposed zone, a mirror ghost, a visibility decision, or a
+            failing light adapter. The physical system is just one future source.
           </p>
         </div>
         <div class="simulation-layers">
@@ -606,6 +619,8 @@ at 20ms expect editor_vertices=studio_zone:12 \
     editor_edges=studio_zone:20 editor_faces=studio_zone:10
 
 # The full fixture also verifies exact voxel paint/erase,
-# delete, locks, undo, redo, and metric extents in 49 assertions.</code></template>
+# constrained XZ snapping, delete, locks, undo, redo, and metric extents.
+# Multi-person volume visibility is executable in
+# scenarios/08_person_zone_visibility.sim.</code></template>
   </body>
 </html>
