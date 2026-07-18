@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.5
+
+- Replaced depth-only grid clipping with deterministic clipping against all six
+  camera-frustum planes before integer screen projection.
+- Anchored camera-following grid windows to overlapping 16 m world chunks so
+  movement no longer recreates line segments every meter.
+- Added boundary tolerances and full-frustum line/polygon regression tests.
+
 ## 0.2.4
 
 - Corrected vertical middle-mouse camera rotation to follow the drag direction.

@@ -1,6 +1,7 @@
 #include "lumen/editor.hpp"
 
 #include <algorithm>
+#include <array>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -70,6 +71,67 @@ bool clipSegmentToCameraDepth(
     return true;
 }
 
+bool clipSegmentToCameraFrustum(
+    const EditorCamera& camera,
+    double viewportAspectRatio,
+    Vec3& start,
+    Vec3& end) {
+    if (!std::isfinite(viewportAspectRatio) || viewportAspectRatio <= 0.0) {
+        throw std::invalid_argument("Viewport aspect ratio must be positive");
+    }
+    constexpr double radians = 3.14159265358979323846 / 180.0;
+    const double horizontalTangent =
+        std::tan(camera.horizontalFovDegrees * radians * 0.5);
+    const double verticalTangent = horizontalTangent / viewportAspectRatio;
+    const EditorCameraBasis basis = cameraBasis(camera);
+    const auto cameraPoint = [&](const Vec3& point) {
+        const Vec3 relative = point - camera.position;
+        return Vec3{
+            dot(relative, basis.right),
+            dot(relative, basis.up),
+            dot(relative, basis.forward),
+        };
+    };
+    const Vec3 first = cameraPoint(start);
+    const Vec3 second = cameraPoint(end);
+    const std::array<std::pair<double, double>, 6> planes{{
+        {first.z - camera.nearM, second.z - camera.nearM},
+        {camera.farM - first.z, camera.farM - second.z},
+        {first.x + first.z * horizontalTangent,
+         second.x + second.z * horizontalTangent},
+        {-first.x + first.z * horizontalTangent,
+         -second.x + second.z * horizontalTangent},
+        {first.y + first.z * verticalTangent,
+         second.y + second.z * verticalTangent},
+        {-first.y + first.z * verticalTangent,
+         -second.y + second.z * verticalTangent},
+    }};
+
+    double enter = 0.0;
+    double exit = 1.0;
+    for (const auto& [atStart, atEnd] : planes) {
+        constexpr double boundaryEpsilon = 1e-9;
+        const double startValue = std::abs(atStart) <= boundaryEpsilon
+            ? 0.0 : atStart;
+        const double endValue = std::abs(atEnd) <= boundaryEpsilon
+            ? 0.0 : atEnd;
+        const bool startOutside = startValue < 0.0;
+        const bool endOutside = endValue < 0.0;
+        if (startOutside && endOutside) return false;
+        if (startOutside == endOutside) continue;
+        const double amount = startValue / (startValue - endValue);
+        if (startOutside) enter = std::max(enter, amount);
+        else exit = std::min(exit, amount);
+        if (enter > exit) return false;
+    }
+
+    const Vec3 originalStart = start;
+    const Vec3 span = end - start;
+    start = originalStart + span * enter;
+    end = originalStart + span * exit;
+    return true;
+}
+
 std::vector<Vec3> clipPolygonToCameraDepth(
     const EditorCamera& camera,
     const std::vector<Vec3>& vertices) {
@@ -112,6 +174,75 @@ std::vector<Vec3> clipPolygonToCameraDepth(
     const std::vector<Vec3> nearClipped =
         clipPlane(vertices, camera.nearM, true);
     return clipPlane(nearClipped, camera.farM, false);
+}
+
+std::vector<Vec3> clipPolygonToCameraFrustum(
+    const EditorCamera& camera,
+    double viewportAspectRatio,
+    const std::vector<Vec3>& vertices) {
+    if (!std::isfinite(viewportAspectRatio) || viewportAspectRatio <= 0.0) {
+        throw std::invalid_argument("Viewport aspect ratio must be positive");
+    }
+    constexpr double radians = 3.14159265358979323846 / 180.0;
+    const double horizontalTangent =
+        std::tan(camera.horizontalFovDegrees * radians * 0.5);
+    const double verticalTangent = horizontalTangent / viewportAspectRatio;
+    const EditorCameraBasis basis = cameraBasis(camera);
+    const auto cameraPoint = [&](const Vec3& point) {
+        const Vec3 relative = point - camera.position;
+        return Vec3{
+            dot(relative, basis.right),
+            dot(relative, basis.up),
+            dot(relative, basis.forward),
+        };
+    };
+    const auto clipPlane = [&](const std::vector<Vec3>& input,
+                               const auto& planeValue) {
+        std::vector<Vec3> output;
+        if (input.empty()) return output;
+        output.reserve(input.size() + 2);
+        Vec3 previous = input.back();
+        double previousValue = planeValue(cameraPoint(previous));
+        if (std::abs(previousValue) <= 1e-9) previousValue = 0.0;
+        bool previousInside = previousValue >= 0.0;
+        for (const Vec3& current : input) {
+            double currentValue = planeValue(cameraPoint(current));
+            if (std::abs(currentValue) <= 1e-9) currentValue = 0.0;
+            const bool currentInside = currentValue >= 0.0;
+            if (currentInside != previousInside) {
+                const double denominator = previousValue - currentValue;
+                if (std::abs(denominator) > 1e-12) {
+                    const double amount = previousValue / denominator;
+                    output.push_back(previous + (current - previous) * amount);
+                }
+            }
+            if (currentInside) output.push_back(current);
+            previous = current;
+            previousValue = currentValue;
+            previousInside = currentInside;
+        }
+        return output;
+    };
+
+    std::vector<Vec3> clipped = vertices;
+    clipped = clipPlane(clipped, [&](const Vec3& point) {
+        return point.z - camera.nearM;
+    });
+    clipped = clipPlane(clipped, [&](const Vec3& point) {
+        return camera.farM - point.z;
+    });
+    clipped = clipPlane(clipped, [&](const Vec3& point) {
+        return point.x + point.z * horizontalTangent;
+    });
+    clipped = clipPlane(clipped, [&](const Vec3& point) {
+        return -point.x + point.z * horizontalTangent;
+    });
+    clipped = clipPlane(clipped, [&](const Vec3& point) {
+        return point.y + point.z * verticalTangent;
+    });
+    return clipPlane(clipped, [&](const Vec3& point) {
+        return -point.y + point.z * verticalTangent;
+    });
 }
 
 EditorSession::EditorSession(IWorldStore& store)

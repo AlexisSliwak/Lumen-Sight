@@ -57,6 +57,11 @@ Camera-following XY, XZ, and YZ grids keep all three world axes readable.
 Surfaces intersecting the camera are near-plane clipped and fade to a
 low-opacity contact overlay instead of abruptly disappearing.
 
+Grid primitives are clipped against all six camera-frustum planes before
+screen projection. The visible grid window is anchored to 16 m world chunks,
+so ordinary camera movement never changes line identity or feeds enormous
+off-screen coordinates into the Windows rasterizer.
+
 The portable editor exposes the same transactions and controls:
 
 ```powershell

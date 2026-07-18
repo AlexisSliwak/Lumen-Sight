@@ -195,7 +195,13 @@ std::optional<ProjectedPoint> project(const lumen::Vec3& point, const RECT& view
     const lumen::EditorCameraBasis basis = lumen::cameraBasis(camera);
     const lumen::Vec3 relative = point - camera.position;
     const double depth = lumen::dot(relative, basis.forward);
-    if (depth < camera.nearM || depth > camera.farM) return std::nullopt;
+    constexpr double clippingEpsilon = 1e-8;
+    if (depth < camera.nearM - clippingEpsilon
+        || depth > camera.farM + clippingEpsilon) {
+        return std::nullopt;
+    }
+    const double projectionDepth =
+        std::clamp(depth, camera.nearM, camera.farM);
 
     constexpr double radians = 3.14159265358979323846 / 180.0;
     const double width = static_cast<double>(viewport.right - viewport.left);
@@ -204,28 +210,43 @@ std::optional<ProjectedPoint> project(const lumen::Vec3& point, const RECT& view
     const double centerX = (viewport.left + viewport.right) * 0.5;
     const double centerY = (viewport.top + viewport.bottom) * 0.5;
     const double projectedX =
-        centerX + lumen::dot(relative, basis.right) * focal / depth;
+        centerX + lumen::dot(relative, basis.right) * focal / projectionDepth;
     const double projectedY =
-        centerY - lumen::dot(relative, basis.up) * focal / depth;
+        centerY - lumen::dot(relative, basis.up) * focal / projectionDepth;
     return ProjectedPoint{{
         static_cast<LONG>(std::clamp(projectedX, -1000000.0, 1000000.0)),
         static_cast<LONG>(std::clamp(projectedY, -1000000.0, 1000000.0)),
-    }, depth};
+    }, projectionDepth};
 }
 
 void line3d(HDC dc, const lumen::Vec3& start, const lumen::Vec3& end,
             const RECT& viewport, COLORREF color, int width = 1) {
     lumen::Vec3 clippedStart = start;
     lumen::Vec3 clippedEnd = end;
-    if (!lumen::clipSegmentToCameraDepth(
-            gApp->editor.camera(), clippedStart, clippedEnd)) {
+    const double viewportWidth =
+        static_cast<double>(viewport.right - viewport.left);
+    const double viewportHeight =
+        static_cast<double>(viewport.bottom - viewport.top);
+    if (viewportWidth <= 0.0 || viewportHeight <= 0.0
+        || !lumen::clipSegmentToCameraFrustum(
+            gApp->editor.camera(),
+            viewportWidth / viewportHeight,
+            clippedStart,
+            clippedEnd)) {
         return;
     }
     const auto projectedStart = project(clippedStart, viewport);
     const auto projectedEnd = project(clippedEnd, viewport);
     if (!projectedStart || !projectedEnd) return;
-    line(dc, projectedStart->screen.x, projectedStart->screen.y,
-         projectedEnd->screen.x, projectedEnd->screen.y, color, width);
+    const LONG firstX = std::clamp(
+        projectedStart->screen.x, viewport.left, viewport.right);
+    const LONG firstY = std::clamp(
+        projectedStart->screen.y, viewport.top, viewport.bottom);
+    const LONG secondX = std::clamp(
+        projectedEnd->screen.x, viewport.left, viewport.right);
+    const LONG secondY = std::clamp(
+        projectedEnd->screen.y, viewport.top, viewport.bottom);
+    line(dc, firstX, firstY, secondX, secondY, color, width);
 }
 
 void drawAabb(HDC dc, const lumen::Aabb& bounds, const RECT& viewport,
@@ -286,20 +307,29 @@ void drawDiamond(HDC dc, const POINT& center, int radius, COLORREF color) {
 
 void drawGrid(HDC dc, const RECT& viewport) {
     constexpr double spacing = 1.0;
-    constexpr double radius = 20.0;
+    constexpr double radius = 32.0;
+    constexpr double windowStep = 16.0;
     const lumen::Vec3 camera = gApp->editor.camera().position;
-    const auto first = [=](double center) {
-        return static_cast<int>(std::floor((center - radius) / spacing));
+    const auto stableCenter = [=](double coordinate) {
+        return std::floor(coordinate / windowStep) * windowStep;
     };
-    const auto last = [=](double center) {
-        return static_cast<int>(std::ceil((center + radius) / spacing));
+    const lumen::Vec3 center{
+        stableCenter(camera.x),
+        stableCenter(camera.y),
+        stableCenter(camera.z),
     };
-    const int firstX = first(camera.x);
-    const int lastX = last(camera.x);
-    const int firstY = first(camera.y);
-    const int lastY = last(camera.y);
-    const int firstZ = first(camera.z);
-    const int lastZ = last(camera.z);
+    const auto first = [=](double coordinate) {
+        return static_cast<int>(std::floor((coordinate - radius) / spacing));
+    };
+    const auto last = [=](double coordinate) {
+        return static_cast<int>(std::ceil((coordinate + radius) / spacing));
+    };
+    const int firstX = first(center.x);
+    const int lastX = last(center.x);
+    const int firstY = first(center.y);
+    const int lastY = last(center.y);
+    const int firstZ = first(center.z);
+    const int lastZ = last(center.z);
     const double minimumX = firstX * spacing;
     const double maximumX = lastX * spacing;
     const double minimumY = firstY * spacing;
@@ -344,7 +374,7 @@ void drawGrid(HDC dc, const RECT& viewport) {
     }
 
     const double axisExtent = std::max({
-        std::abs(camera.x), std::abs(camera.y), std::abs(camera.z)}) + radius;
+        std::abs(center.x), std::abs(center.y), std::abs(center.z)}) + radius;
     line3d(dc, {-axisExtent, 0.0, 0.0}, {axisExtent, 0.0, 0.0},
            viewport, kAxisX, 3);
     line3d(dc, {0.0, -axisExtent, 0.0}, {0.0, axisExtent, 0.0},
@@ -386,9 +416,16 @@ void drawWorld(HDC dc, const RECT& viewport) {
     for (const auto& [id, surface] : snapshot.world->surfaces) {
         static_cast<void>(id);
         if (!surface.active || surface.vertices.size() < 3) continue;
+        const double viewportWidth =
+            static_cast<double>(viewport.right - viewport.left);
+        const double viewportHeight =
+            static_cast<double>(viewport.bottom - viewport.top);
+        if (viewportWidth <= 0.0 || viewportHeight <= 0.0) continue;
         const std::vector<lumen::Vec3> clipped =
-            lumen::clipPolygonToCameraDepth(
-                gApp->editor.camera(), surface.vertices);
+            lumen::clipPolygonToCameraFrustum(
+                gApp->editor.camera(),
+                viewportWidth / viewportHeight,
+                surface.vertices);
         if (clipped.size() < 3) continue;
         std::vector<POINT> points;
         points.reserve(clipped.size());

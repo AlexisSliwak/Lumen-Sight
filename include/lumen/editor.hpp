@@ -92,8 +92,17 @@ private:
     const EditorCamera& camera,
     Vec3& start,
     Vec3& end);
+[[nodiscard]] bool clipSegmentToCameraFrustum(
+    const EditorCamera& camera,
+    double viewportAspectRatio,
+    Vec3& start,
+    Vec3& end);
 [[nodiscard]] std::vector<Vec3> clipPolygonToCameraDepth(
     const EditorCamera& camera,
+    const std::vector<Vec3>& vertices);
+[[nodiscard]] std::vector<Vec3> clipPolygonToCameraFrustum(
+    const EditorCamera& camera,
+    double viewportAspectRatio,
     const std::vector<Vec3>& vertices);
 
 } // namespace lumen

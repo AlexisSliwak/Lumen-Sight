@@ -238,6 +238,22 @@ void testEditorAndDoor() {
     require(!lumen::clipSegmentToCameraDepth(
                 clippingCamera, hiddenStart, hiddenEnd),
             "a grid segment fully behind the camera should be rejected");
+    lumen::Vec3 wideStart{-10.0, 0.0, 2.0};
+    lumen::Vec3 wideEnd{10.0, 0.0, 2.0};
+    require(lumen::clipSegmentToCameraFrustum(
+                clippingCamera, 16.0 / 9.0, wideStart, wideEnd),
+            "a line crossing the horizontal view should be frustum clipped");
+    constexpr double radians = 3.14159265358979323846 / 180.0;
+    const double horizontalLimit = wideStart.z * std::tan(
+        clippingCamera.horizontalFovDegrees * radians * 0.5);
+    require(std::abs(wideStart.x) <= horizontalLimit + 1e-9
+                && std::abs(wideEnd.x) <= horizontalLimit + 1e-9,
+            "frustum-clipped line endpoints should remain inside the viewport");
+    lumen::Vec3 sideStart{-20.0, 0.0, 1.0};
+    lumen::Vec3 sideEnd{-20.0, 1.0, 2.0};
+    require(!lumen::clipSegmentToCameraFrustum(
+                clippingCamera, 16.0 / 9.0, sideStart, sideEnd),
+            "a line fully outside a side plane should be rejected");
     const std::vector<lumen::Vec3> clippedPolygon =
         lumen::clipPolygonToCameraDepth(clippingCamera, {
             {-1.0, -1.0, -1.0},
@@ -250,6 +266,23 @@ void testEditorAndDoor() {
     for (const lumen::Vec3& vertex : clippedPolygon) {
         require(vertex.z >= clippingCamera.nearM - 1e-9,
                 "clipped surface vertices should remain beyond the near plane");
+    }
+    const std::vector<lumen::Vec3> frustumPolygon =
+        lumen::clipPolygonToCameraFrustum(clippingCamera, 16.0 / 9.0, {
+            {-20.0, -20.0, 2.0},
+            {20.0, -20.0, 2.0},
+            {20.0, 20.0, 2.0},
+            {-20.0, 20.0, 2.0},
+        });
+    require(frustumPolygon.size() >= 3,
+            "a large visible surface should be clipped to the full viewport");
+    for (const lumen::Vec3& vertex : frustumPolygon) {
+        const double limit = vertex.z * std::tan(
+            clippingCamera.horizontalFovDegrees * radians * 0.5);
+        require(std::abs(vertex.x) <= limit + 1e-9,
+                "surface clipping should constrain horizontal coordinates");
+        require(std::abs(vertex.y) <= limit / (16.0 / 9.0) + 1e-9,
+                "surface clipping should constrain vertical coordinates");
     }
     editor.addVoxel({0.0, 0.0, 0.0});
     editor.handleKey("`");
