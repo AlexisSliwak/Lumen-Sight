@@ -168,6 +168,13 @@ rather than their centers, so partial objects remain stable at difficult camera
 angles. Horizontal FOV is aspect-ratio invariant: a wider viewport shows less
 vertically without stretching the world.
 
+The Windows viewport reuses its color, inverse-depth, and ownership buffers
+across frames. It rejects fully off-frustum meshes, skips hidden back faces on
+closed solids, and advances triangle coverage and depth by scanline. Large
+objects can therefore fill the view without recreating render targets or
+repeating full bounding-box depth calculations, while frontmost ownership and
+selection overlays remain depth-correct.
+
 Grid primitives are clipped against all six camera-frustum planes before
 screen projection. The visible grid window is anchored to 16 m world chunks,
 so ordinary camera movement never changes line identity or feeds enormous

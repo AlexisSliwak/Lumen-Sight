@@ -116,6 +116,10 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /DISPLAY FRAMERATE/);
   assert.match(html, /TOP LEFT/);
   assert.match(html, /BOTTOM RIGHT/);
+  assert.match(html, /Reused render targets/);
+  assert.match(html, /closed-solid back-face culling/);
+  assert.match(html, /scanline depth updates/);
+  assert.match(html, /without changing frontmost ownership/);
   assert.match(html, /File → Save/);
   assert.match(html, /Open Layout/);
   assert.match(html, /New Default Home/);

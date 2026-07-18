@@ -2,6 +2,11 @@
 
 ## 0.7.0
 
+- Fixed severe native-editor frame drops when objects fill the viewport. The
+  software renderer now reuses its render targets, stores compact inverse depth
+  and ownership, caches camera projection, culls off-frustum and closed
+  back-facing geometry, and rasterizes only covered scanline spans with
+  incremental edge and depth values.
 - Added the no-argument `lumen` console dashboard for non-technical operators.
   It provides guided quick, scenario, selected, and complete test runs; clear
   progress and result summaries; cancellation, rerun, and troubleshooting

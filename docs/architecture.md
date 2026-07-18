@@ -148,13 +148,25 @@ in a pinned, path-labeled Hidden Objects section. They render as translucent
 references, are omitted from viewport picking, and can be restored together
 with Show All without changing visibility physics or saved geometry.
 
-The native renderer fills entity faces in back-to-front order. Ordinary
-objects are opaque; hidden references are composited translucently after solid
-geometry. Frustum clipping is applied to the actual edges and face polygons,
-never an entity-center proxy, so a mesh remains visible whenever any of its
-geometry intersects the view. Projection is defined by horizontal FOV. Pixel
-focal length scales with viewport width, and vertical FOV is derived from
-aspect ratio, preventing widescreen stretching.
+The native renderer uses a software inverse-depth and ownership buffer.
+Ordinary objects are opaque; hidden references are composited translucently
+after solid geometry. Equal-depth ownership is deterministic, so labels and
+selection overlays agree with the frontmost solid rather than map order.
+Frustum clipping is applied to the actual edges and face polygons, never an
+entity-center proxy, so a mesh remains visible whenever any of its geometry
+intersects the view.
+
+Projection constants are cached for one camera and viewport state. Fully
+off-frustum meshes are rejected before face submission, and consistently wound
+closed meshes omit camera-hidden faces unless the camera is inside their
+bounds. Triangle rasterization walks only covered scanline spans and
+incrementally advances edge equations and inverse depth. The color target,
+depth/owner arrays, and outer paint buffer persist until resize instead of
+being allocated for every paint. These are Windows-adapter presentation caches;
+they never enter `lumen_core` or affect deterministic simulation state.
+Projection remains defined by horizontal FOV. Pixel focal length scales with
+viewport width, and vertical FOV is derived from aspect ratio, preventing
+widescreen stretching.
 
 Middle-mouse look deltas and simultaneous keyboard movement are accumulated
 and consumed in one fixed 120 Hz camera step. One coherent camera state is then

@@ -322,29 +322,324 @@ struct ProjectedPoint {
     double depth{};
 };
 
-std::optional<ProjectedPoint> project(const lumen::Vec3& point, const RECT& viewport) {
+struct ProjectionCache {
+    RECT viewport{};
+    lumen::EditorCamera camera{};
+    lumen::EditorCameraBasis basis{};
+    double focal{};
+    double centerX{};
+    double centerY{};
+    double horizontalTangent{};
+    double verticalTangent{};
+    bool valid{};
+};
+
+ProjectionCache gProjection;
+
+bool sameVector(const lumen::Vec3& first, const lumen::Vec3& second) {
+    return first.x == second.x
+        && first.y == second.y
+        && first.z == second.z;
+}
+
+const ProjectionCache& projectionFor(const RECT& viewport) {
     const lumen::EditorCamera& camera = gApp->editor.camera();
-    const lumen::EditorCameraBasis basis = lumen::cameraBasis(camera);
-    const lumen::Vec3 relative = point - camera.position;
-    const double depth = lumen::dot(relative, basis.forward);
+    const bool sameViewport = gProjection.valid
+        && EqualRect(&gProjection.viewport, &viewport);
+    const bool sameCamera = gProjection.valid
+        && sameVector(gProjection.camera.position, camera.position)
+        && sameVector(
+            gProjection.camera.rotationEulerDegrees,
+            camera.rotationEulerDegrees)
+        && gProjection.camera.horizontalFovDegrees
+            == camera.horizontalFovDegrees
+        && gProjection.camera.nearM == camera.nearM
+        && gProjection.camera.farM == camera.farM;
+    if (sameViewport && sameCamera) return gProjection;
+
+    const double width =
+        static_cast<double>(viewport.right - viewport.left);
+    const double height =
+        static_cast<double>(viewport.bottom - viewport.top);
+    gProjection.viewport = viewport;
+    gProjection.camera = camera;
+    gProjection.basis = lumen::cameraBasis(camera);
+    gProjection.focal = width > 0.0
+        ? lumen::cameraFocalLengthPixels(camera, width)
+        : 1.0;
+    gProjection.centerX = (viewport.left + viewport.right) * 0.5;
+    gProjection.centerY = (viewport.top + viewport.bottom) * 0.5;
+    gProjection.horizontalTangent =
+        width > 0.0 ? width * 0.5 / gProjection.focal : 1.0;
+    gProjection.verticalTangent =
+        height > 0.0
+        ? height * 0.5 / gProjection.focal : 1.0;
+    gProjection.valid = width > 0.0 && height > 0.0;
+    return gProjection;
+}
+
+bool clipSegmentToProjectionFrustum(
+    const RECT& viewport,
+    lumen::Vec3& start,
+    lumen::Vec3& end) {
+    const ProjectionCache& projection = projectionFor(viewport);
+    if (!projection.valid) return false;
+    const auto cameraPoint = [&](const lumen::Vec3& point) {
+        const lumen::Vec3 relative =
+            point - projection.camera.position;
+        return lumen::Vec3{
+            lumen::dot(relative, projection.basis.right),
+            lumen::dot(relative, projection.basis.up),
+            lumen::dot(relative, projection.basis.forward),
+        };
+    };
+    const lumen::Vec3 first = cameraPoint(start);
+    const lumen::Vec3 second = cameraPoint(end);
+    const std::array<std::pair<double, double>, 6> planes{{
+        {first.z - projection.camera.nearM,
+         second.z - projection.camera.nearM},
+        {projection.camera.farM - first.z,
+         projection.camera.farM - second.z},
+        {first.x + first.z * projection.horizontalTangent,
+         second.x + second.z * projection.horizontalTangent},
+        {-first.x + first.z * projection.horizontalTangent,
+         -second.x + second.z * projection.horizontalTangent},
+        {first.y + first.z * projection.verticalTangent,
+         second.y + second.z * projection.verticalTangent},
+        {-first.y + first.z * projection.verticalTangent,
+         -second.y + second.z * projection.verticalTangent},
+    }};
+
+    double enter = 0.0;
+    double exit = 1.0;
+    for (const auto& [atStart, atEnd] : planes) {
+        constexpr double boundaryEpsilon = 1e-9;
+        const double startValue = std::abs(atStart) <= boundaryEpsilon
+            ? 0.0 : atStart;
+        const double endValue = std::abs(atEnd) <= boundaryEpsilon
+            ? 0.0 : atEnd;
+        const bool startOutside = startValue < 0.0;
+        const bool endOutside = endValue < 0.0;
+        if (startOutside && endOutside) return false;
+        if (startOutside == endOutside) continue;
+        const double amount =
+            startValue / (startValue - endValue);
+        if (startOutside) enter = std::max(enter, amount);
+        else exit = std::min(exit, amount);
+        if (enter > exit) return false;
+    }
+
+    const lumen::Vec3 originalStart = start;
+    const lumen::Vec3 span = end - start;
+    start = originalStart + span * enter;
+    end = originalStart + span * exit;
+    return true;
+}
+
+std::vector<lumen::Vec3> clipPolygonToProjectionFrustum(
+    const RECT& viewport,
+    const std::vector<lumen::Vec3>& vertices) {
+    const ProjectionCache& projection = projectionFor(viewport);
+    if (!projection.valid) return {};
+    const auto cameraPoint = [&](const lumen::Vec3& point) {
+        const lumen::Vec3 relative =
+            point - projection.camera.position;
+        return lumen::Vec3{
+            lumen::dot(relative, projection.basis.right),
+            lumen::dot(relative, projection.basis.up),
+            lumen::dot(relative, projection.basis.forward),
+        };
+    };
+    const auto clipPlane = [&](const std::vector<lumen::Vec3>& input,
+                               const auto& planeValue) {
+        std::vector<lumen::Vec3> output;
+        if (input.empty()) return output;
+        output.reserve(input.size() + 2);
+        lumen::Vec3 previous = input.back();
+        double previousValue = planeValue(cameraPoint(previous));
+        if (std::abs(previousValue) <= 1e-9) previousValue = 0.0;
+        bool previousInside = previousValue >= 0.0;
+        for (const lumen::Vec3& current : input) {
+            double currentValue = planeValue(cameraPoint(current));
+            if (std::abs(currentValue) <= 1e-9) currentValue = 0.0;
+            const bool currentInside = currentValue >= 0.0;
+            if (currentInside != previousInside) {
+                const double denominator =
+                    previousValue - currentValue;
+                if (std::abs(denominator) > 1e-12) {
+                    const double amount =
+                        previousValue / denominator;
+                    output.push_back(
+                        previous + (current - previous) * amount);
+                }
+            }
+            if (currentInside) output.push_back(current);
+            previous = current;
+            previousValue = currentValue;
+            previousInside = currentInside;
+        }
+        return output;
+    };
+
+    std::vector<lumen::Vec3> clipped = vertices;
+    clipped = clipPlane(clipped, [&](const lumen::Vec3& point) {
+        return point.z - projection.camera.nearM;
+    });
+    clipped = clipPlane(clipped, [&](const lumen::Vec3& point) {
+        return projection.camera.farM - point.z;
+    });
+    clipped = clipPlane(clipped, [&](const lumen::Vec3& point) {
+        return point.x + point.z * projection.horizontalTangent;
+    });
+    clipped = clipPlane(clipped, [&](const lumen::Vec3& point) {
+        return -point.x + point.z * projection.horizontalTangent;
+    });
+    clipped = clipPlane(clipped, [&](const lumen::Vec3& point) {
+        return point.y + point.z * projection.verticalTangent;
+    });
+    return clipPlane(clipped, [&](const lumen::Vec3& point) {
+        return -point.y + point.z * projection.verticalTangent;
+    });
+}
+
+bool meshIntersectsProjectionFrustum(
+    const RECT& viewport,
+    const lumen::EditorMesh& mesh) {
+    if (mesh.vertices.empty()) return false;
+    const ProjectionCache& projection = projectionFor(viewport);
+    if (!projection.valid) return false;
+    std::array<bool, 6> hasInside{};
+    for (const lumen::Vec3& vertex : mesh.vertices) {
+        const lumen::Vec3 relative =
+            vertex - projection.camera.position;
+        const lumen::Vec3 point{
+            lumen::dot(relative, projection.basis.right),
+            lumen::dot(relative, projection.basis.up),
+            lumen::dot(relative, projection.basis.forward),
+        };
+        hasInside[0] = hasInside[0]
+            || point.z >= projection.camera.nearM;
+        hasInside[1] = hasInside[1]
+            || point.z <= projection.camera.farM;
+        hasInside[2] = hasInside[2]
+            || point.x + point.z * projection.horizontalTangent >= 0.0;
+        hasInside[3] = hasInside[3]
+            || -point.x + point.z * projection.horizontalTangent >= 0.0;
+        hasInside[4] = hasInside[4]
+            || point.y + point.z * projection.verticalTangent >= 0.0;
+        hasInside[5] = hasInside[5]
+            || -point.y + point.z * projection.verticalTangent >= 0.0;
+    }
+    return std::all_of(
+        hasInside.begin(), hasInside.end(),
+        [](bool inside) { return inside; });
+}
+
+lumen::Vec3 crossProduct(
+    const lumen::Vec3& first,
+    const lumen::Vec3& second) {
+    return {
+        first.y * second.z - first.z * second.y,
+        first.z * second.x - first.x * second.z,
+        first.x * second.y - first.y * second.x,
+    };
+}
+
+int closedMeshWinding(
+    const lumen::EditorMesh& mesh,
+    const lumen::Vec3& cameraPosition) {
+    if (mesh.vertices.size() < 4 || mesh.faces.size() < 4) return 0;
+    lumen::Vec3 minimum = mesh.vertices.front();
+    lumen::Vec3 maximum = minimum;
+    std::map<std::array<std::uint16_t, 2>, std::size_t> uses;
+    double signedVolumeTimesSix = 0.0;
+    for (const lumen::Vec3& vertex : mesh.vertices) {
+        minimum = {
+            std::min(minimum.x, vertex.x),
+            std::min(minimum.y, vertex.y),
+            std::min(minimum.z, vertex.z),
+        };
+        maximum = {
+            std::max(maximum.x, vertex.x),
+            std::max(maximum.y, vertex.y),
+            std::max(maximum.z, vertex.z),
+        };
+    }
+    if (lumen::Aabb{minimum, maximum}.contains(cameraPosition)) {
+        return 0;
+    }
+    for (const auto& face : mesh.faces) {
+        if (face.size() < 3) return 0;
+        for (std::size_t index = 0; index < face.size(); ++index) {
+            const std::uint16_t first = face[index];
+            const std::uint16_t second =
+                face[(index + 1) % face.size()];
+            if (first >= mesh.vertices.size()
+                || second >= mesh.vertices.size()) {
+                return 0;
+            }
+            uses[{
+                std::min(first, second),
+                std::max(first, second),
+            }] += 1;
+        }
+        const lumen::Vec3& first = mesh.vertices[face[0]];
+        for (std::size_t index = 1;
+             index + 1 < face.size(); ++index) {
+            signedVolumeTimesSix += lumen::dot(
+                first,
+                crossProduct(
+                    mesh.vertices[face[index]],
+                    mesh.vertices[face[index + 1]]));
+        }
+    }
+    if (std::any_of(
+            uses.begin(), uses.end(),
+            [](const auto& edge) { return edge.second != 2; })) {
+        return 0;
+    }
+    constexpr double minimumVolume = 1e-10;
+    if (std::abs(signedVolumeTimesSix) <= minimumVolume) return 0;
+    return signedVolumeTimesSix > 0.0 ? 1 : -1;
+}
+
+bool faceFrontFacing(
+    const lumen::EditorMesh& mesh,
+    const std::vector<std::uint16_t>& face,
+    const lumen::Vec3& cameraPosition,
+    int winding) {
+    if (winding == 0 || face.size() < 3) return true;
+    const lumen::Vec3& first = mesh.vertices[face[0]];
+    const lumen::Vec3 normal = crossProduct(
+        mesh.vertices[face[1]] - first,
+        mesh.vertices[face[2]] - first);
+    return lumen::dot(normal, cameraPosition - first)
+        * static_cast<double>(winding) >= 0.0;
+}
+
+std::optional<ProjectedPoint> project(const lumen::Vec3& point, const RECT& viewport) {
+    const ProjectionCache& projection = projectionFor(viewport);
+    if (!projection.valid) return std::nullopt;
+    const lumen::Vec3 relative = point - projection.camera.position;
+    const double depth =
+        lumen::dot(relative, projection.basis.forward);
     constexpr double clippingEpsilon = 1e-8;
-    if (depth < camera.nearM - clippingEpsilon
-        || depth > camera.farM + clippingEpsilon) {
+    if (depth < projection.camera.nearM - clippingEpsilon
+        || depth > projection.camera.farM + clippingEpsilon) {
         return std::nullopt;
     }
     const double projectionDepth =
-        std::clamp(depth, camera.nearM, camera.farM);
-
-    const double width = static_cast<double>(viewport.right - viewport.left);
-    if (width <= 0.0) return std::nullopt;
-    const double focal =
-        lumen::cameraFocalLengthPixels(camera, width);
-    const double centerX = (viewport.left + viewport.right) * 0.5;
-    const double centerY = (viewport.top + viewport.bottom) * 0.5;
+        std::clamp(
+            depth, projection.camera.nearM,
+            projection.camera.farM);
     const double projectedX =
-        centerX + lumen::dot(relative, basis.right) * focal / projectionDepth;
+        projection.centerX
+        + lumen::dot(relative, projection.basis.right)
+            * projection.focal / projectionDepth;
     const double projectedY =
-        centerY - lumen::dot(relative, basis.up) * focal / projectionDepth;
+        projection.centerY
+        - lumen::dot(relative, projection.basis.up)
+            * projection.focal / projectionDepth;
     return ProjectedPoint{{
         static_cast<LONG>(std::clamp(projectedX, -1000000.0, 1000000.0)),
         static_cast<LONG>(std::clamp(projectedY, -1000000.0, 1000000.0)),
@@ -355,16 +650,8 @@ void line3d(HDC dc, const lumen::Vec3& start, const lumen::Vec3& end,
             const RECT& viewport, COLORREF color, int width = 1) {
     lumen::Vec3 clippedStart = start;
     lumen::Vec3 clippedEnd = end;
-    const double viewportWidth =
-        static_cast<double>(viewport.right - viewport.left);
-    const double viewportHeight =
-        static_cast<double>(viewport.bottom - viewport.top);
-    if (viewportWidth <= 0.0 || viewportHeight <= 0.0
-        || !lumen::clipSegmentToCameraFrustum(
-            gApp->editor.camera(),
-            viewportWidth / viewportHeight,
-            clippedStart,
-            clippedEnd)) {
+    if (!clipSegmentToProjectionFrustum(
+            viewport, clippedStart, clippedEnd)) {
         return;
     }
     const auto projectedStart = project(clippedStart, viewport);
@@ -1060,18 +1347,32 @@ std::optional<lumen::Vec3> selectedVertexPivot() {
     const auto snapshot = gApp->store.snapshot();
     lumen::Vec3 total{};
     std::size_t count{};
+    std::string cachedEntityId;
+    lumen::EditorMesh evaluatedMesh;
+    const lumen::EditorMesh* cachedMesh = nullptr;
     for (const lumen::EditorVertexRef& reference : selected) {
-        const auto found =
-            snapshot.world->entities.find(reference.entityId);
-        if (found == snapshot.world->entities.end()) continue;
-        lumen::EditorMesh mesh = meshForEntity(found->second);
-        if (const auto preview =
-                gApp->transformPreviewMeshes.find(reference.entityId);
-            preview != gApp->transformPreviewMeshes.end()) {
-            mesh = preview->second;
+        if (!cachedMesh || cachedEntityId != reference.entityId) {
+            cachedEntityId = reference.entityId;
+            if (const auto preview =
+                    gApp->transformPreviewMeshes.find(reference.entityId);
+                preview != gApp->transformPreviewMeshes.end()) {
+                cachedMesh = &preview->second;
+            } else {
+                const auto found =
+                    snapshot.world->entities.find(reference.entityId);
+                if (found == snapshot.world->entities.end()) {
+                    cachedMesh = nullptr;
+                    continue;
+                }
+                evaluatedMesh = meshForEntity(found->second);
+                cachedMesh = &evaluatedMesh;
+            }
         }
-        if (reference.vertexIndex >= mesh.vertices.size()) continue;
-        total = total + mesh.vertices[reference.vertexIndex];
+        if (!cachedMesh
+            || reference.vertexIndex >= cachedMesh->vertices.size()) {
+            continue;
+        }
+        total = total + cachedMesh->vertices[reference.vertexIndex];
         ++count;
     }
     return count == 0
@@ -1082,46 +1383,42 @@ std::optional<lumen::Vec3> selectedVertexPivot() {
 
 class DepthCanvas {
 public:
-    DepthCanvas(HDC target, const RECT& viewport)
-        : target_(target),
-          viewport_(viewport),
-          width_(viewport.right - viewport.left),
-          height_(viewport.bottom - viewport.top) {
-        if (width_ <= 0 || height_ <= 0) return;
-        BITMAPINFO information{};
-        information.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        information.bmiHeader.biWidth = width_;
-        information.bmiHeader.biHeight = -height_;
-        information.bmiHeader.biPlanes = 1;
-        information.bmiHeader.biBitCount = 32;
-        information.bmiHeader.biCompression = BI_RGB;
-        memory_ = CreateCompatibleDC(target_);
-        bitmap_ = CreateDIBSection(
-            target_, &information, DIB_RGB_COLORS,
-            reinterpret_cast<void**>(&pixels_), nullptr, 0);
-        if (!memory_ || !bitmap_ || !pixels_) {
-            cleanup();
-            return;
-        }
-        oldBitmap_ = SelectObject(memory_, bitmap_);
-        BitBlt(
-            memory_, 0, 0, width_, height_,
-            target_, viewport_.left, viewport_.top, SRCCOPY);
-        depth_.assign(
-            static_cast<std::size_t>(width_ * height_),
-            std::numeric_limits<double>::infinity());
-        owner_.assign(depth_.size(), 0);
-    }
+    DepthCanvas() = default;
 
     ~DepthCanvas() {
         cleanup();
+    }
+
+    void begin(HDC target, const RECT& viewport) {
+        target_ = target;
+        viewport_ = viewport;
+        const int wantedWidth = viewport.right - viewport.left;
+        const int wantedHeight = viewport.bottom - viewport.top;
+        if (wantedWidth <= 0 || wantedHeight <= 0) {
+            cleanup();
+            return;
+        }
+        if (!memory_ || !bitmap_ || !pixels_
+            || width_ != wantedWidth || height_ != wantedHeight) {
+            cleanup();
+            width_ = wantedWidth;
+            height_ = wantedHeight;
+            createStorage();
+        }
+        if (!valid()) return;
+        std::fill(inverseDepth_.begin(), inverseDepth_.end(), 0.0F);
+        std::fill(owner_.begin(), owner_.end(), 0U);
+        BitBlt(
+            memory_, 0, 0, width_, height_,
+            target_, viewport_.left, viewport_.top, SRCCOPY);
     }
 
     DepthCanvas(const DepthCanvas&) = delete;
     DepthCanvas& operator=(const DepthCanvas&) = delete;
 
     [[nodiscard]] bool valid() const {
-        return memory_ && bitmap_ && pixels_ && !depth_.empty();
+        return memory_ && bitmap_ && pixels_
+            && !inverseDepth_.empty();
     }
 
     void fillWorldPolygon(
@@ -1130,11 +1427,7 @@ public:
         std::size_t owner) {
         if (!valid() || vertices.size() < 3) return;
         const std::vector<lumen::Vec3> clipped =
-            lumen::clipPolygonToCameraFrustum(
-                gApp->editor.camera(),
-                static_cast<double>(width_)
-                    / static_cast<double>(height_),
-                vertices);
+            clipPolygonToProjectionFrustum(viewport_, vertices);
         if (clipped.size() < 3) return;
         std::vector<RasterVertex> projected;
         projected.reserve(clipped.size());
@@ -1149,11 +1442,15 @@ public:
                 1.0 / point->depth,
             });
         }
+        const std::uint32_t packedColor = pixelColor(color);
+        const std::uint32_t packedOwner =
+            static_cast<std::uint32_t>(owner);
         for (std::size_t index = 1;
              index + 1 < projected.size(); ++index) {
             fillTriangle(
                 projected[0], projected[index],
-                projected[index + 1], color, owner);
+                projected[index + 1],
+                packedColor, packedOwner);
         }
     }
 
@@ -1164,11 +1461,8 @@ public:
         int thickness,
         std::size_t owner) {
         if (!valid()) return;
-        if (!lumen::clipSegmentToCameraFrustum(
-                gApp->editor.camera(),
-                static_cast<double>(width_)
-                    / static_cast<double>(height_),
-                start, end)) {
+        if (!clipSegmentToProjectionFrustum(
+                viewport_, start, end)) {
             return;
         }
         const auto first = project(start, viewport_);
@@ -1192,6 +1486,9 @@ public:
         const int radius = std::max(0, (thickness - 1) / 2);
         const double firstInverseDepth = 1.0 / first->depth;
         const double secondInverseDepth = 1.0 / second->depth;
+        const std::uint32_t packedColor = pixelColor(color);
+        const std::uint32_t packedOwner =
+            static_cast<std::uint32_t>(owner);
         for (int step = 0; step <= steps; ++step) {
             const double amount =
                 static_cast<double>(step)
@@ -1200,16 +1497,16 @@ public:
                 firstX + (secondX - firstX) * amount));
             const int y = static_cast<int>(std::lround(
                 firstY + (secondY - firstY) * amount));
-            const double inverseDepth =
+            const float inverseDepth = static_cast<float>(
                 firstInverseDepth
-                + (secondInverseDepth - firstInverseDepth) * amount;
-            if (inverseDepth <= 0.0) continue;
-            const double depth = 1.0 / inverseDepth;
+                + (secondInverseDepth - firstInverseDepth) * amount);
+            if (inverseDepth <= 0.0F) continue;
             for (int offsetY = -radius; offsetY <= radius; ++offsetY) {
                 for (int offsetX = -radius; offsetX <= radius; ++offsetX) {
                     writePixel(
                         x + offsetX, y + offsetY,
-                        depth, color, owner, true);
+                        inverseDepth, packedColor,
+                        packedOwner, true);
                 }
             }
         }
@@ -1228,7 +1525,7 @@ public:
         }
         const std::size_t index =
             static_cast<std::size_t>(y * width_ + x);
-        return owner_[index] == owner;
+        return owner_[index] == static_cast<std::uint32_t>(owner);
     }
 
     void present() const {
@@ -1253,8 +1550,32 @@ private:
     HBITMAP bitmap_{};
     HGDIOBJ oldBitmap_{};
     std::uint32_t* pixels_{};
-    std::vector<double> depth_;
-    std::vector<std::size_t> owner_;
+    std::vector<float> inverseDepth_;
+    std::vector<std::uint32_t> owner_;
+
+    void createStorage() {
+        BITMAPINFO information{};
+        information.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        information.bmiHeader.biWidth = width_;
+        information.bmiHeader.biHeight = -height_;
+        information.bmiHeader.biPlanes = 1;
+        information.bmiHeader.biBitCount = 32;
+        information.bmiHeader.biCompression = BI_RGB;
+        memory_ = CreateCompatibleDC(target_);
+        bitmap_ = CreateDIBSection(
+            target_, &information, DIB_RGB_COLORS,
+            reinterpret_cast<void**>(&pixels_), nullptr, 0);
+        if (!memory_ || !bitmap_ || !pixels_) {
+            cleanup();
+            return;
+        }
+        oldBitmap_ = SelectObject(memory_, bitmap_);
+        const std::size_t pixelCount =
+            static_cast<std::size_t>(width_)
+            * static_cast<std::size_t>(height_);
+        inverseDepth_.resize(pixelCount);
+        owner_.resize(pixelCount);
+    }
 
     static double edge(
         const RasterVertex& first,
@@ -1275,8 +1596,8 @@ private:
         const RasterVertex& first,
         const RasterVertex& second,
         const RasterVertex& third,
-        COLORREF color,
-        std::size_t owner) {
+        std::uint32_t color,
+        std::uint32_t owner) {
         const double area = edge(first, second, third.x, third.y);
         if (std::abs(area) <= 1e-9) return;
         const int minimumX = std::clamp(
@@ -1297,60 +1618,160 @@ private:
             0, height_ - 1);
         const double sign = area < 0.0 ? -1.0 : 1.0;
         const double absoluteArea = std::abs(area);
+        const double reciprocalArea = 1.0 / absoluteArea;
+        const double startX = static_cast<double>(minimumX) + 0.5;
+        const double startY = static_cast<double>(minimumY) + 0.5;
+        double firstRow =
+            sign * edge(second, third, startX, startY);
+        double secondRow =
+            sign * edge(third, first, startX, startY);
+        double thirdRow =
+            sign * edge(first, second, startX, startY);
+        const double firstStepX =
+            sign * (third.y - second.y);
+        const double secondStepX =
+            sign * (first.y - third.y);
+        const double thirdStepX =
+            sign * (second.y - first.y);
+        const double firstStepY =
+            sign * (second.x - third.x);
+        const double secondStepY =
+            sign * (third.x - first.x);
+        const double thirdStepY =
+            sign * (first.x - second.x);
+        const double inverseDepthRow =
+            (firstRow * first.inverseDepth
+             + secondRow * second.inverseDepth
+             + thirdRow * third.inverseDepth)
+            * reciprocalArea;
+        const double inverseDepthStepX =
+            (firstStepX * first.inverseDepth
+             + secondStepX * second.inverseDepth
+             + thirdStepX * third.inverseDepth)
+            * reciprocalArea;
+        const double inverseDepthStepY =
+            (firstStepY * first.inverseDepth
+             + secondStepY * second.inverseDepth
+             + thirdStepY * third.inverseDepth)
+            * reciprocalArea;
+        double currentInverseDepthRow = inverseDepthRow;
         for (int y = minimumY; y <= maximumY; ++y) {
-            for (int x = minimumX; x <= maximumX; ++x) {
-                const double sampleX = static_cast<double>(x) + 0.5;
-                const double sampleY = static_cast<double>(y) + 0.5;
-                const double firstWeight =
-                    sign * edge(second, third, sampleX, sampleY);
-                const double secondWeight =
-                    sign * edge(third, first, sampleX, sampleY);
-                const double thirdWeight =
-                    sign * edge(first, second, sampleX, sampleY);
-                constexpr double insideTolerance = -1e-7;
-                if (firstWeight < insideTolerance
-                    || secondWeight < insideTolerance
-                    || thirdWeight < insideTolerance) {
-                    continue;
+            const double sampleY = static_cast<double>(y) + 0.5;
+            std::array<double, 3> intersections{};
+            std::size_t intersectionCount = 0;
+            const auto intersectEdge = [&](
+                const RasterVertex& start,
+                const RasterVertex& end) {
+                const double spanY = end.y - start.y;
+                if (std::abs(spanY) <= 1e-12) return;
+                const double low = std::min(start.y, end.y);
+                const double high = std::max(start.y, end.y);
+                if (sampleY < low - 1e-9
+                    || sampleY > high + 1e-9
+                    || intersectionCount >= intersections.size()) {
+                    return;
                 }
-                const double inverseDepth =
-                    (firstWeight * first.inverseDepth
-                     + secondWeight * second.inverseDepth
-                     + thirdWeight * third.inverseDepth)
-                    / absoluteArea;
-                if (inverseDepth <= 0.0) continue;
-                writePixel(
-                    x, y, 1.0 / inverseDepth,
-                    color, owner, false);
+                const double amount =
+                    (sampleY - start.y) / spanY;
+                intersections[intersectionCount++] =
+                    start.x + (end.x - start.x) * amount;
+            };
+            intersectEdge(first, second);
+            intersectEdge(second, third);
+            intersectEdge(third, first);
+            if (intersectionCount < 2) {
+                firstRow += firstStepY;
+                secondRow += secondStepY;
+                thirdRow += thirdStepY;
+                currentInverseDepthRow += inverseDepthStepY;
+                continue;
             }
+            const auto [left, right] = std::minmax_element(
+                intersections.begin(),
+                intersections.begin()
+                    + static_cast<std::ptrdiff_t>(
+                        intersectionCount));
+            const int rowMinimumX = std::clamp(
+                static_cast<int>(std::ceil(*left - 0.5 - 1e-9)),
+                minimumX, maximumX);
+            const int rowMaximumX = std::clamp(
+                static_cast<int>(std::floor(*right - 0.5 + 1e-9)),
+                minimumX, maximumX);
+            const double rowOffset =
+                static_cast<double>(rowMinimumX - minimumX);
+            double firstWeight =
+                firstRow + firstStepX * rowOffset;
+            double secondWeight =
+                secondRow + secondStepX * rowOffset;
+            double thirdWeight =
+                thirdRow + thirdStepX * rowOffset;
+            double inverseDepth =
+                currentInverseDepthRow
+                + inverseDepthStepX * rowOffset;
+            std::size_t pixelIndex =
+                static_cast<std::size_t>(y * width_ + rowMinimumX);
+            for (int x = rowMinimumX; x <= rowMaximumX; ++x) {
+                constexpr double insideTolerance = -1e-7;
+                if (firstWeight >= insideTolerance
+                    && secondWeight >= insideTolerance
+                    && thirdWeight >= insideTolerance
+                    && inverseDepth > 0.0) {
+                    const float candidate =
+                        static_cast<float>(inverseDepth);
+                    const float stored = inverseDepth_[pixelIndex];
+                    if (candidate > stored
+                        || (candidate == stored
+                            && (owner_[pixelIndex] == 0
+                                || owner_[pixelIndex] >= owner))) {
+                        if (candidate > stored) {
+                            inverseDepth_[pixelIndex] = candidate;
+                        }
+                        owner_[pixelIndex] = owner;
+                        pixels_[pixelIndex] = color;
+                    }
+                }
+                firstWeight += firstStepX;
+                secondWeight += secondStepX;
+                thirdWeight += thirdStepX;
+                inverseDepth += inverseDepthStepX;
+                ++pixelIndex;
+            }
+            firstRow += firstStepY;
+            secondRow += secondStepY;
+            thirdRow += thirdStepY;
+            currentInverseDepthRow += inverseDepthStepY;
         }
     }
 
     void writePixel(
         int x,
         int y,
-        double depth,
-        COLORREF color,
-        std::size_t owner,
+        float inverseDepth,
+        std::uint32_t color,
+        std::uint32_t owner,
         bool allowEqualDepth) {
         if (x < 0 || x >= width_ || y < 0 || y >= height_) return;
         const std::size_t index =
             static_cast<std::size_t>(y * width_ + x);
-        const double tolerance =
-            1e-4 * std::max(1.0, depth);
-        if (depth > depth_[index]
-                + (allowEqualDepth ? tolerance : 0.0)) {
+        const float stored = inverseDepth_[index];
+        const float tolerance = allowEqualDepth
+            ? 1e-4F * std::max(
+                inverseDepth, inverseDepth * inverseDepth)
+            : 0.0F;
+        if (inverseDepth + tolerance < stored) {
             return;
         }
         if (!allowEqualDepth
-            && std::abs(depth - depth_[index]) <= tolerance
+            && inverseDepth == stored
             && owner_[index] != 0
             && owner_[index] < owner) {
             return;
         }
-        if (depth < depth_[index]) depth_[index] = depth;
+        if (inverseDepth > stored) {
+            inverseDepth_[index] = inverseDepth;
+        }
         owner_[index] = owner;
-        pixels_[index] = pixelColor(color);
+        pixels_[index] = color;
     }
 
     void cleanup() {
@@ -1367,6 +1788,70 @@ private:
             memory_ = nullptr;
         }
         pixels_ = nullptr;
+        inverseDepth_.clear();
+        owner_.clear();
+        width_ = 0;
+        height_ = 0;
+    }
+};
+
+class PaintBuffer {
+public:
+    ~PaintBuffer() {
+        cleanup();
+    }
+
+    HDC begin(HDC target, int width, int height) {
+        if (width <= 0 || height <= 0) return target;
+        if (!memory_ || !bitmap_
+            || width_ != width || height_ != height) {
+            cleanup();
+            memory_ = CreateCompatibleDC(target);
+            bitmap_ = CreateCompatibleBitmap(target, width, height);
+            if (!memory_ || !bitmap_) {
+                cleanup();
+                return target;
+            }
+            oldBitmap_ = SelectObject(memory_, bitmap_);
+            width_ = width;
+            height_ = height;
+        }
+        return memory_;
+    }
+
+    void present(HDC target) const {
+        if (!memory_ || !bitmap_) return;
+        BitBlt(
+            target, 0, 0, width_, height_,
+            memory_, 0, 0, SRCCOPY);
+    }
+
+    [[nodiscard]] bool active(HDC renderTarget) const {
+        return memory_ && renderTarget == memory_;
+    }
+
+private:
+    HDC memory_{};
+    HBITMAP bitmap_{};
+    HGDIOBJ oldBitmap_{};
+    int width_{};
+    int height_{};
+
+    void cleanup() {
+        if (memory_ && oldBitmap_) {
+            SelectObject(memory_, oldBitmap_);
+            oldBitmap_ = nullptr;
+        }
+        if (bitmap_) {
+            DeleteObject(bitmap_);
+            bitmap_ = nullptr;
+        }
+        if (memory_) {
+            DeleteDC(memory_);
+            memory_ = nullptr;
+        }
+        width_ = 0;
+        height_ = 0;
     }
 };
 
@@ -1393,10 +1878,7 @@ void drawTranslucentMeshFaces(
             vertices.push_back(mesh.vertices[index]);
         }
         const std::vector<lumen::Vec3> clipped =
-            lumen::clipPolygonToCameraFrustum(
-                gApp->editor.camera(),
-                viewportWidth / viewportHeight,
-                vertices);
+            clipPolygonToProjectionFrustum(viewport, vertices);
         std::vector<POINT> points;
         points.reserve(clipped.size());
         for (const lumen::Vec3& vertex : clipped) {
@@ -1483,10 +1965,8 @@ void drawEditableMesh(
                 static_cast<double>(viewport.bottom - viewport.top);
             if (viewportWidth <= 0.0 || viewportHeight <= 0.0) continue;
             const std::vector<lumen::Vec3> clipped =
-                lumen::clipPolygonToCameraFrustum(
-                    gApp->editor.camera(),
-                    viewportWidth / viewportHeight,
-                    worldFace);
+                clipPolygonToProjectionFrustum(
+                    viewport, worldFace);
             std::vector<POINT> polygon;
             polygon.reserve(clipped.size());
             for (const lumen::Vec3& vertex : clipped) {
@@ -1604,27 +2084,19 @@ void drawWorld(HDC dc, const RECT& viewport) {
         std::size_t owner{};
     };
 
-    DepthCanvas depthCanvas(dc, viewport);
+    static DepthCanvas depthCanvas;
+    depthCanvas.begin(dc, viewport);
     std::size_t nextOwner = 1;
     std::vector<SurfaceDraw> surfaceDraws;
     std::vector<EntityDraw> entityDraws;
-    const double viewportWidth =
-        static_cast<double>(viewport.right - viewport.left);
-    const double viewportHeight =
-        static_cast<double>(viewport.bottom - viewport.top);
-    const double viewportAspect =
-        viewportHeight > 0.0
-        ? viewportWidth / viewportHeight : 1.0;
 
     for (const auto& [id, surface] : snapshot.world->surfaces) {
         if (!surface.active || surface.vertices.size() < 3) continue;
         const bool hidden =
             lumen::editorObjectHidden(*snapshot.world, id);
         const std::vector<lumen::Vec3> clipped =
-            lumen::clipPolygonToCameraFrustum(
-                gApp->editor.camera(),
-                viewportAspect,
-                surface.vertices);
+            clipPolygonToProjectionFrustum(
+                viewport, surface.vertices);
         std::vector<POINT> points;
         points.reserve(clipped.size());
         for (const lumen::Vec3& vertex : clipped) {
@@ -1693,38 +2165,52 @@ void drawWorld(HDC dc, const RECT& viewport) {
         }
         const std::size_t owner = nextOwner++;
         entityDraws.push_back({
-            id, entity.kind, entity.editorType, mesh, bounds,
+            id, entity.kind, entity.editorType, std::move(mesh), bounds,
             project(bounds.center(), viewport), color,
             hidden, selected, zoneOn, owner,
         });
         if (hidden) continue;
+        const lumen::EditorMesh& renderMesh =
+            entityDraws.back().mesh;
+        if (!meshIntersectsProjectionFrustum(
+                viewport, renderMesh)) {
+            continue;
+        }
         if (depthCanvas.valid()) {
-            for (const auto& face : mesh.faces) {
+            const int winding = closedMeshWinding(
+                renderMesh, gApp->editor.camera().position);
+            for (const auto& face : renderMesh.faces) {
+                if (!faceFrontFacing(
+                        renderMesh, face,
+                        gApp->editor.camera().position,
+                        winding)) {
+                    continue;
+                }
                 std::vector<lumen::Vec3> vertices;
                 vertices.reserve(face.size());
                 for (const std::uint16_t index : face) {
-                    if (index >= mesh.vertices.size()) {
+                    if (index >= renderMesh.vertices.size()) {
                         vertices.clear();
                         break;
                     }
-                    vertices.push_back(mesh.vertices[index]);
+                    vertices.push_back(renderMesh.vertices[index]);
                 }
                 depthCanvas.fillWorldPolygon(
                     vertices, shade(color, 0.42), owner);
             }
-            for (const auto& edge : mesh.edges) {
-                if (edge[0] >= mesh.vertices.size()
-                    || edge[1] >= mesh.vertices.size()) {
+            for (const auto& edge : renderMesh.edges) {
+                if (edge[0] >= renderMesh.vertices.size()
+                    || edge[1] >= renderMesh.vertices.size()) {
                     continue;
                 }
                 depthCanvas.drawWorldLine(
-                    mesh.vertices[edge[0]],
-                    mesh.vertices[edge[1]],
+                    renderMesh.vertices[edge[0]],
+                    renderMesh.vertices[edge[1]],
                     color, selected ? 3 : 2, owner);
             }
         } else {
             drawTranslucentMeshFaces(
-                dc, mesh, viewport, color,
+                dc, renderMesh, viewport, color,
                 static_cast<BYTE>(255), 0.42);
         }
     }
@@ -3101,9 +3587,9 @@ bool handleTimelineClick(HWND window, const POINT& mouse) {
 void paint(HWND window) {
     PAINTSTRUCT paint{};
     HDC target = BeginPaint(window, &paint);
-    HDC buffer = CreateCompatibleDC(target);
-    HBITMAP bitmap = CreateCompatibleBitmap(target, gApp->width, gApp->height);
-    HGDIOBJ oldBitmap = SelectObject(buffer, bitmap);
+    static PaintBuffer paintBuffer;
+    HDC buffer =
+        paintBuffer.begin(target, gApp->width, gApp->height);
     RECT whole{0, 0, gApp->width, gApp->height};
     fill(buffer, whole, kBackground);
     RECT viewport{0, 58, gApp->width - inspectorWidth(), gApp->height};
@@ -3112,10 +3598,9 @@ void paint(HWND window) {
     drawToolbar(buffer);
     drawInspector(buffer);
     drawTimeline(buffer);
-    BitBlt(target, 0, 0, gApp->width, gApp->height, buffer, 0, 0, SRCCOPY);
-    SelectObject(buffer, oldBitmap);
-    DeleteObject(bitmap);
-    DeleteDC(buffer);
+    if (paintBuffer.active(buffer)) {
+        paintBuffer.present(target);
+    }
     EndPaint(window, &paint);
     ++gApp->renderedFrames;
 }
@@ -5301,7 +5786,6 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int showCommand) {
 
         if (GetUpdateRect(window, nullptr, FALSE)) {
             UpdateWindow(window);
-            DwmFlush();
         } else {
             Sleep(1);
         }

@@ -33,4 +33,6 @@ Object Explorer, opaque filled geometry, eight editor tools including Knife and
 PATH, six primitive shapes, multi-part people with programmable position and
 gaze routes, the deterministic bottom timeline, direct zone sight lines, stable
 widescreen projection, partial zone-volume sampling, and constrained snap
-movement.
+movement. The native viewport also reuses render targets and uses closed-solid
+face culling plus scanline depth updates so close-up objects remain responsive
+without changing depth ownership.
