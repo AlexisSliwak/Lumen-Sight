@@ -1,12 +1,16 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(lumen_sight
-    VERSION 0.2.0
+    VERSION 0.2.1
     DESCRIPTION "Continuous spatial twin and deterministic visibility simulator"
     LANGUAGES CXX)
 
 option(LUMEN_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(LUMEN_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+option(
+    LUMEN_STATIC_MINGW_RUNTIME
+    "Statically link the MinGW GCC runtimes to avoid PATH-dependent DLL conflicts"
+    ON)
 
 function(lumen_target target)
     target_include_directories(${target} PUBLIC include)
@@ -27,6 +31,17 @@ function(lumen_target target)
                 -fsanitize=address,undefined -fno-omit-frame-pointer)
             target_link_options(${target} PRIVATE -fsanitize=address,undefined)
         endif()
+    endif()
+
+    # Git for Windows and other tools commonly add a different MinGW runtime to
+    # PATH. A GCC-built executable can then load that older libstdc++-6.dll and
+    # fail before main() with an entry-point error. Keep release/test binaries
+    # self-contained by default; adapters may opt out for packaging if needed.
+    get_target_property(lumen_target_type ${target} TYPE)
+    if(MINGW
+       AND LUMEN_STATIC_MINGW_RUNTIME
+       AND lumen_target_type STREQUAL "EXECUTABLE")
+        target_link_options(${target} PRIVATE -static)
     endif()
 endfunction()
 

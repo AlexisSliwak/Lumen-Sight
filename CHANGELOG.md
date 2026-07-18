@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- Statically link the GCC, C++, and threading runtimes in MinGW executables by
+  default. This prevents Git for Windows or another MinGW installation from
+  supplying incompatible runtime DLLs at process startup.
+- Added verification that MinGW test executables have no dynamic MinGW runtime
+  dependency.
+
 ## 0.2.0
 
 - Added continuous sparse world coordinates with 5/2.5/1.25 cm precision.

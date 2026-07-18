@@ -24,6 +24,13 @@ The repository currently delivers a complete hardware-free vertical slice:
 External ML and graphics SDKs remain optional adapters. The default build has no
 third-party runtime dependency and is therefore fast to verify everywhere.
 
+MinGW executables statically link `libgcc`, `libstdc++`, and `winpthread` by
+default. This is intentional: Git for Windows ships a different MinGW runtime
+that may otherwise be selected from `PATH` and fail before a test reaches
+`main()`. Set
+`-DLUMEN_STATIC_MINGW_RUNTIME=OFF` only when packaging matching runtime DLLs
+beside every executable.
+
 ## Start here
 
 ```powershell

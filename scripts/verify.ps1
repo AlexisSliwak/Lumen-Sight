@@ -19,6 +19,17 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & cmake --build $Build -j 4
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+if ((Get-Command g++ -ErrorAction SilentlyContinue) -and
+    (Get-Command objdump -ErrorAction SilentlyContinue)) {
+    $RuntimePattern = "libstdc\+\+-6\.dll|libgcc_s_.*\.dll|libwinpthread-1\.dll"
+    Get-ChildItem -Path $Build -Filter "lumen*.exe" | ForEach-Object {
+        $Dependencies = (& objdump -p $_.FullName | Select-String "DLL Name").Line
+        if ($Dependencies -match $RuntimePattern) {
+            throw "$($_.Name) still uses dynamic MinGW runtime DLLs; reconfigure with LUMEN_STATIC_MINGW_RUNTIME=ON."
+        }
+    }
+}
+
 & ctest --test-dir $Build --output-on-failure
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
