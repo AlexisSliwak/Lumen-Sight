@@ -61,6 +61,23 @@ A note appears in non-quiet output:
 at 1s note text="The user looks away"
 ```
 
+A reconstruction proposal supplies virtual evidence:
+
+```text
+at 1s patch id=strong confidence=0.97 frames=30 span=3s \
+    viewpoints=2 metric_depth=false pose_stable=true edits=1
+```
+
+The patch uses the current simulated world revision as its base. It is
+`committed` only when it meets the configured high-confidence policy; otherwise
+it remains `pending` or is `rejected`.
+
+Undo the last committed reconstruction transaction:
+
+```text
+at 2s undo_patch
+```
+
 ## Assertions
 
 Assertions run after every other event at the same timestamp:
@@ -82,6 +99,8 @@ Supported keys:
 | `corridors` | frame-local carve corridor count |
 | `rejected` | rejected observation count in this frame |
 | `command` | `zone:on` or `zone:off` emitted at this timestamp |
+| `patch` | `pending`, `committed`, `rejected`, `undone`, or `nothing_to_undo` |
+| `revision` | Current reconstruction-world revision |
 
 Use separate `expect` lines to assert two lights at the same timestamp.
 
@@ -95,4 +114,8 @@ Use separate `expect` lines to assert two lights at the same timestamp.
 - Confirmed open door: set the obstacle inactive.
 - Mirror ghost: report a person whose camera-to-person segment crosses a mirror.
 - Rest activity: use `posture=sitting` with a `category=rest` zone.
-
+- Thin structure: use a zero-thickness obstacle for the legacy visibility
+  engine; use `SurfacePrimitive` for arbitrary polygonal geometry in
+  `lumen_world`.
+- Reconstruction evidence: submit weak and strong `patch` events, then
+  `undo_patch`.

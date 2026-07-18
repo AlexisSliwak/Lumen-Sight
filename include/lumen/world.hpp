@@ -1,0 +1,225 @@
+#pragma once
+
+#include "lumen/math.hpp"
+#include "lumen/model.hpp"
+
+#include <compare>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace lumen {
+
+inline constexpr double kBaseVoxelSizeM = 0.05;
+inline constexpr std::int64_t kVoxelsPerChunk = 32;
+
+enum class PrecisionLevel : std::uint8_t { Base = 0, Fine = 1, Detail = 2 };
+enum class Provenance : std::uint8_t { Reconstructed, Authored, Imported };
+enum class SemanticClass : std::uint8_t {
+    Unknown,
+    Structure,
+    Door,
+    Window,
+    Fixture,
+    Furniture,
+    Clutter,
+};
+enum class EntityKind : std::uint8_t {
+    HingedDoor,
+    SlidingPanel,
+    Window,
+    Camera,
+    LightZone,
+    Mirror,
+    Furniture,
+    Articulated,
+};
+
+[[nodiscard]] double voxelSize(PrecisionLevel precision);
+[[nodiscard]] std::string toString(PrecisionLevel value);
+[[nodiscard]] std::string toString(Provenance value);
+[[nodiscard]] std::string toString(SemanticClass value);
+[[nodiscard]] std::string toString(EntityKind value);
+[[nodiscard]] PrecisionLevel parsePrecisionLevel(const std::string& value);
+[[nodiscard]] Provenance parseProvenance(const std::string& value);
+[[nodiscard]] SemanticClass parseSemanticClass(const std::string& value);
+[[nodiscard]] EntityKind parseEntityKind(const std::string& value);
+
+struct ChunkKey {
+    std::int64_t x{};
+    std::int64_t y{};
+    std::int64_t z{};
+    PrecisionLevel precision{PrecisionLevel::Base};
+
+    auto operator<=>(const ChunkKey&) const = default;
+};
+
+struct VoxelKey {
+    ChunkKey chunk;
+    std::uint16_t localIndex{};
+
+    auto operator<=>(const VoxelKey&) const = default;
+};
+
+struct VoxelAddress {
+    VoxelKey key;
+    std::int32_t localX{};
+    std::int32_t localY{};
+    std::int32_t localZ{};
+};
+
+struct VoxelCell {
+    float tsdf{1.0F};
+    float occupancy{};
+    float confidence{};
+    SemanticClass semantic{SemanticClass::Unknown};
+    Material material{Material::Solid};
+    std::uint64_t lastObservedRevision{};
+    Provenance provenance{Provenance::Reconstructed};
+    bool locked{};
+};
+
+struct SurfacePrimitive {
+    std::string id;
+    std::vector<Vec3> vertices;
+    Vec3 normal;
+    Material material{Material::Solid};
+    SemanticClass semantic{SemanticClass::Structure};
+    double confidence{1.0};
+    Provenance provenance{Provenance::Authored};
+    bool dynamic{};
+    bool active{true};
+    bool locked{};
+};
+
+struct SpatialEntity {
+    std::string id;
+    EntityKind kind{EntityKind::Furniture};
+    Aabb closedBounds;
+    Vec3 openOffset;
+    Vec3 openRotationDegrees;
+    double parameter{};
+    double confidence{1.0};
+    bool dynamic{true};
+    bool active{true};
+    bool locked{};
+
+    [[nodiscard]] Aabb currentBounds() const;
+};
+
+struct SpatialWorld {
+    std::string id{"untitled"};
+    double baseVoxelSizeM{kBaseVoxelSizeM};
+    std::map<VoxelKey, VoxelCell> voxels;
+    std::map<std::string, SurfacePrimitive> surfaces;
+    std::map<std::string, SpatialEntity> entities;
+    std::map<std::string, std::string> labels;
+};
+
+struct WorldSnapshot {
+    std::uint64_t revision{};
+    std::shared_ptr<const SpatialWorld> world;
+};
+
+struct SetVoxelEdit {
+    VoxelKey key;
+    std::optional<VoxelCell> value;
+};
+struct SetSurfaceEdit {
+    std::string id;
+    std::optional<SurfacePrimitive> value;
+};
+struct SetEntityEdit {
+    std::string id;
+    std::optional<SpatialEntity> value;
+};
+using WorldEdit = std::variant<SetVoxelEdit, SetSurfaceEdit, SetEntityEdit>;
+
+struct WorldTransaction {
+    std::string id;
+    std::string source{"manual"};
+    std::int64_t atNs{};
+    std::vector<WorldEdit> edits;
+};
+
+class IWorldStore {
+public:
+    virtual ~IWorldStore() = default;
+    [[nodiscard]] virtual WorldSnapshot snapshot() const = 0;
+    virtual WorldSnapshot apply(const WorldTransaction& transaction) = 0;
+    [[nodiscard]] virtual bool canUndo() const = 0;
+    [[nodiscard]] virtual bool canRedo() const = 0;
+    virtual WorldSnapshot undo() = 0;
+    virtual WorldSnapshot redo() = 0;
+};
+
+class InMemoryWorldStore final : public IWorldStore {
+public:
+    explicit InMemoryWorldStore(SpatialWorld initial = {});
+
+    [[nodiscard]] WorldSnapshot snapshot() const override;
+    WorldSnapshot apply(const WorldTransaction& transaction) override;
+    [[nodiscard]] bool canUndo() const override;
+    [[nodiscard]] bool canRedo() const override;
+    WorldSnapshot undo() override;
+    WorldSnapshot redo() override;
+
+private:
+    struct Entry {
+        WorldSnapshot snapshot;
+        WorldTransaction transaction;
+    };
+
+    std::vector<Entry> history_;
+    std::size_t cursor_{};
+};
+
+struct SpatialHit {
+    double segmentT{};
+    Vec3 point;
+    Vec3 normal;
+    std::string objectId;
+    Material material{Material::Solid};
+    bool dynamic{};
+};
+
+class ISpatialQuery {
+public:
+    virtual ~ISpatialQuery() = default;
+    [[nodiscard]] virtual std::optional<SpatialHit> firstHit(
+        const Vec3& start, const Vec3& end,
+        const std::vector<std::string>& ignoredObjects = {}) const = 0;
+    [[nodiscard]] virtual bool occupied(const Vec3& point) const = 0;
+};
+
+class SpatialQuery final : public ISpatialQuery {
+public:
+    explicit SpatialQuery(WorldSnapshot snapshot);
+
+    [[nodiscard]] std::optional<SpatialHit> firstHit(
+        const Vec3& start, const Vec3& end,
+        const std::vector<std::string>& ignoredObjects = {}) const override;
+    [[nodiscard]] bool occupied(const Vec3& point) const override;
+
+private:
+    WorldSnapshot snapshot_;
+};
+
+[[nodiscard]] VoxelAddress addressFor(
+    const Vec3& point, PrecisionLevel precision = PrecisionLevel::Base);
+[[nodiscard]] Aabb voxelBounds(const VoxelKey& key);
+[[nodiscard]] bool validateSurface(const SurfacePrimitive& surface, std::string& reason);
+
+class WorldProjectStore {
+public:
+    static void save(const std::filesystem::path& projectDirectory,
+                     const WorldSnapshot& snapshot);
+    [[nodiscard]] static SpatialWorld load(const std::filesystem::path& projectDirectory);
+};
+
+} // namespace lumen

@@ -1,31 +1,14 @@
-# LumenSight Operator Guide
+# Light Engine static guide
 
-A visual, responsive walkthrough for the LumenSight C++ simulator. The site
-explains how to build the project, run scenarios, understand the architecture,
-write synthetic events, and connect physical adapters later.
-
-## Local development
-
-```powershell
-npm install
-npm run dev
-```
-
-Open `http://localhost:3000`.
-
-## Validate
+This directory is a self-contained, backend-free walkthrough for the Light
+Engine spatial twin. It is part of the root Git repository.
 
 ```powershell
 npm test
+npm run dev
 ```
 
-The test command builds the site and verifies its rendered content, metadata,
-responsive safeguards, accessibility hooks, and removal of starter content.
-
-## Main files
-
-- `app/page.tsx` — guide content and small copy/tab interactions
-- `app/globals.css` — complete responsive visual system
-- `app/layout.tsx` — fonts and site metadata
-- `public/og.png` — social preview card
-- `tests/rendered-html.test.mjs` — rendered-site checks
+`npm run build` copies the reviewed static sources into `dist/`. The build uses
+only Node.js built-ins and makes no network requests. The `.openai` project
+identity is retained for provenance, but this guide is intentionally delivered
+and tested locally.

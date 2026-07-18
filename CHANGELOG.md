@@ -1,0 +1,20 @@
+# Changelog
+
+## 0.2.0
+
+- Added continuous sparse world coordinates with 5/2.5/1.25 cm precision.
+- Added zero-thickness polygonal surfaces and parameterized spatial entities.
+- Added immutable world snapshots, transactions, undo/redo, atomic project
+  persistence, schema metadata, and checksums.
+- Added versioned protocol types and a Protobuf reconstruction service contract.
+- Added reconstruction patch evidence policy, clutter filtering, synthetic
+  RGB/depth rendering, and a simulated worker.
+- Added native Windows and portable creative editor applications.
+- Added mobile capture guidance, resumable spool, revisioned preview cache,
+  Flutter UI, native C ABI, and mobile CI.
+- Added idempotent/shadow output mocks and a local mock Home Assistant server.
+- Extended scenario events with reconstruction patches and undo.
+- Added continuous-space and patch-policy executable scenarios.
+- Replaced the guide server scaffold with a backend-free static walkthrough.
+- Added cross-platform CI, sanitizer CI, Git hygiene, and one-command
+  verification.

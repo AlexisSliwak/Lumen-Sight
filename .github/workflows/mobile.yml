@@ -1,0 +1,39 @@
+name: Mobile Capture CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "mobile/**"
+      - "protocol/**"
+
+jobs:
+  flutter:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: android
+          - os: macos-latest
+            platform: ios
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Generate platform shell
+        run: flutter create --project-name light_engine_capture --platforms=${{ matrix.platform }} .
+      - run: flutter pub get
+      - run: flutter test
+      - name: Build Android
+        if: matrix.platform == 'android'
+        run: flutter build apk --debug
+      - name: Build iOS without signing
+        if: matrix.platform == 'ios'
+        run: flutter build ios --debug --no-codesign

@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "runtime": "onnxruntime",
+  "selection_order": [
+    "directml",
+    "cuda",
+    "coreml",
+    "cpu"
+  ],
+  "models": [
+    {
+      "id": "synthetic-depth-v1",
+      "task": "depth",
+      "builtin": true,
+      "license": "Project license",
+      "file": null,
+      "sha256": null,
+      "notes": "Deterministic geometry-backed test inference; no model weight required."
+    },
+    {
+      "id": "depth-anything-v2-small",
+      "task": "monocular-depth",
+      "builtin": false,
+      "license": "Apache-2.0",
+      "file": "depth_anything_v2_small.onnx",
+      "sha256": "RECORD_THE_EXACT_EXPORTED_ARTIFACT_HASH_BEFORE_INSTALL",
+      "notes": "Optional production model. The project does not silently download weights."
+    },
+    {
+      "id": "mask2former-r50-indoor",
+      "task": "semantic-segmentation",
+      "builtin": false,
+      "license": "MIT/Apache-2.0 components; verify exported weights",
+      "file": "mask2former_r50_indoor.onnx",
+      "sha256": "RECORD_THE_EXACT_EXPORTED_ARTIFACT_HASH_BEFORE_INSTALL",
+      "notes": "Optional operator-supplied ONNX export. SegFormer weights are intentionally excluded."
+    }
+  ]
+}

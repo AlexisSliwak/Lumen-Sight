@@ -1,0 +1,30 @@
+# Protocol v1
+
+`protocol/lumen.proto` is the network contract. `include/lumen/protocol.hpp`
+mirrors the messages for builds that do not install Protobuf or gRPC.
+
+The v1 contract includes:
+
+- calibrated RGB/depth `FramePacket` values;
+- world-space `PersonObservation` values;
+- revision-bound `WorldPatch` proposals;
+- coarse `PreviewChunk` geometry;
+- transport-neutral visibility and light-command C++ packets.
+
+The local simulated worker and a future remote worker must produce equivalent
+message semantics. Transport does not get to change patch thresholds, spatial
+coordinates, confidence meaning, or revision rules.
+
+## Production transport requirements
+
+- TLS for all non-loopback traffic.
+- Cryptographically random, short-lived, device-bound pairing credentials.
+- Explicit capture/job summary before upload.
+- Bounded messages and validated paths/URIs.
+- Backpressure and resumable frame acknowledgment.
+- Stale base revisions rejected before patch evaluation.
+- Preview chunks treated as disposable and non-authoritative.
+- No model or service credential in a world project or trace.
+
+The current `PairingAuthority` is a deterministic development fake used by
+tests. It must not be exposed to an untrusted network.

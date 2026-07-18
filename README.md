@@ -1,112 +1,222 @@
-# LumenSight
+# Light Engine
 
-LumenSight is a deterministic, hardware-free simulator for visibility-driven
-smart lighting. It models the latency-sensitive parts in C++20:
+Light Engine is a C++20 continuous spatial twin and deterministic simulator for
+visibility-driven lighting. It can model, edit, reconstruct, and test a building
+without assigning geometry to numbered floors and without requiring a camera,
+GPU model, mobile device, light, or Home Assistant instance.
 
-- camera observation validation and reflection-ghost rejection;
-- multi-camera spatial deduplication and confidence-based winner election;
-- posture-dependent gaze frustums;
-- frame-local carving through stale dynamic occluders such as doors;
-- direct and single-bounce mirror visibility;
-- per-zone asymmetric on/off hysteresis;
-- exact virtual-time scheduling with no sleeps or wall-clock dependence.
+The repository currently delivers a complete hardware-free vertical slice:
 
-The simulator emits light commands instead of contacting real devices. A scenario
-can therefore reproduce a blink, camera dropout, door transition, posture change,
-mirror reflection, or conflicting camera reports in milliseconds and assert the
-result.
+- sparse 5 cm voxels with 2.5 and 1.25 cm localized precision;
+- signed 64-bit chunk coordinates and camera-relative render coordinates;
+- zero-thickness polygonal surfaces for large thin dividers;
+- immutable world snapshots, transactional edits, undo/redo, and project saves;
+- doors and other parameterized dynamic entities;
+- deterministic gaze, posture, camera fusion, mirror filtering, and hysteresis;
+- quality-gated reconstruction patches and small-clutter suppression;
+- synthetic RGB/depth rendering and a simulated reconstruction worker;
+- native Windows and portable command-line creative editors;
+- mobile capture guidance, offline spool, preview revision recovery, and Flutter UI;
+- Protobuf wire contracts plus transport-neutral C++ interfaces;
+- idempotent mock light output and a local mock Home Assistant server;
+- a static visual walkthrough in `guide-site/`.
 
-## Build and test
+External ML and graphics SDKs remain optional adapters. The default build has no
+third-party runtime dependency and is therefore fast to verify everywhere.
 
-On this Windows workspace:
-
-```powershell
-cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Debug
-cmake --build build -j 4
-ctest --test-dir build --output-on-failure
-```
-
-Or run the convenience script:
+## Start here
 
 ```powershell
+./scripts/bootstrap.ps1 -WithGuide
 ./scripts/verify.ps1
+./scripts/run-demo.ps1
 ```
 
-GCC, Clang, and MSVC are supported. The core has no third-party runtime
-dependencies.
-
-## Run a simulation
+On Windows, launch the graphical creative editor directly:
 
 ```powershell
-./build/lumen_sim.exe scenarios/02_dynamic_door.sim --ascii
-./build/lumen_sim.exe scenarios/01_hysteresis.sim --trace work/hysteresis.jsonl
+./build/lumen_editor_native.exe
 ```
 
-A trace is JSON Lines: one self-contained record per virtual timestamp. It is
-suitable for plotting, regression comparison, or replay into another service.
-An embedded `expect` failure makes the process return a nonzero exit code, so
-every `.sim` file can be a CTest/CI test.
+The portable editor exposes the same transactions and controls:
 
-## A small scenario
+```powershell
+./build/lumen_editor.exe
+```
+
+Inside it, use commands such as:
 
 ```text
-world min=0,0,0 max=10,3,10
-camera id=hall pos=1,2,5
-zone id=kitchen min=6,0,4 max=7,2.5,6 category=task on_ms=0 off_ms=3s
-
-at 0 observe camera=hall actor=alex pos=3,1.6,5 gaze=1,0,0 \
-    confidence=0.95 posture=standing
-at 0 expect light=kitchen:on visible=kitchen
-
-at 100ms frame
-at 100ms expect light=kitchen:pending_off
-at 3.1s expect light=kitchen:off command=kitchen:off
+status
+key 2
+add 0 0 0
+door 1
+fov 82
+save work/studio.lumenworld
+quit
 ```
 
-See [docs/scenario-reference.md](docs/scenario-reference.md) for every declaration,
-event, and assertion.
+Run individual hardware-free services:
 
-## Project layout
+```powershell
+./build/lumen_reconstruct.exe 30
+./build/lumen_mobile_sim.exe
+./build/lumen_sim.exe scenarios/06_patch_policy.sim
+node tools/mock-home-assistant.mjs
+```
+
+## Build targets
+
+| Target | Responsibility |
+| --- | --- |
+| `lumen_core` | Deterministic observation filtering, camera fusion, visibility, mirrors, hysteresis |
+| `lumen_world` | Sparse precision, surfaces, entities, queries, revisions, persistence |
+| `lumen_protocol` | Versioned packet types and serialization |
+| `lumen_reconstruction` | Patch policy, clutter filtering, synthetic RGB-D, worker simulation |
+| `lumen_adapters` | Frame sources, inference/output mocks, pairing, mobile spool |
+| `lumen_editor_model` | Tools, camera/FOV state, key map, transactional editing |
+| `lumen_sim_support` | Scenario parsing, virtual time, assertions, traces |
+| `lumen_editor_native` | Native Windows creative-mode viewport |
+| `lumen_editor` | Portable interactive editor shell |
+| `lumen_reconstruct` | Hardware-free reconstruction worker demonstration |
+| `lumen_mobile_sim` | Offline/resumable mobile capture demonstration |
+| `lumen_sim` | Deterministic scenario runner |
+
+`lumen_core` never reads wall time, opens a network connection, contacts a
+device, or links an ML/vision/graphics dependency. Scenarios remain the
+behavioral oracle for every adapter.
+
+## Continuous world model
+
+The coordinate system is right-handed, Y-up, and measured in meters. A base
+chunk contains `32³` 5 cm cells, or 1.6 m on each side. Refinement levels use
+2.5 cm and 1.25 cm cells. CPU positions are doubles; renderers should send
+camera-relative floats to the GPU.
+
+Large thin geometry is not forced into cells. `SurfacePrimitive` stores a
+finite planar polygon with material, semantics, confidence, provenance, and
+dynamic state. A large sheet at `Y=1.5 m` is ordinary geometry; the engine does
+not ask which floor owns it.
+
+`*.lumenworld` projects contain:
 
 ```text
-include/lumen/       Public C++ core API
-src/                 Spatial engine, controller, scenario runner, CLI
-scenarios/           Readable end-to-end simulations with inline assertions
-tests/               Fast focused unit tests
-docs/                Architecture and simulator reference
-scripts/verify.ps1   Configure, build, and test in one command
-guide-site/           Responsive visual operator guide and its site tests
-outputs/              Reproducible packaged deliverables (not tracked by Git)
+manifest.json
+chunks/voxels.lvx
+surfaces.lvs
+entities.lve
+history/
+captures/
+scenarios/
+cache/meshes/
 ```
 
-## Visual operator guide
+Saves use temporary files and atomic replacement. Captures and generated caches
+are ignored by Git.
 
-The complete walkthrough is maintained alongside the engine in `guide-site/`.
-It covers the build flow, processing pipeline, directory map, scenario DSL,
-included recipes, event reference, and production adapter seams.
+## Reconstruction policy
+
+The executable reconstruction path is simulated by default. It exercises the
+same `FramePacket`, `PreviewChunk`, `WorldPatchPacket`, `IReconstructionWorker`,
+and `ReconstructionCoordinator` contracts intended for OpenCV, COLMAP,
+Open3D/OpenVDB, Embree, and ONNX Runtime adapters.
+
+A live patch commits only when it has:
+
+- confidence at least `0.95`;
+- at least 30 qualified frames;
+- at least three seconds of evidence;
+- stable pose;
+- at least two viewpoints or metric depth;
+- a matching base world revision.
+
+Anything weaker remains a pending overlay. An authoritative commit is one
+undoable transaction. Small incidental objects are suppressed unless
+persistent, structural, or user-locked.
+
+Model files are never downloaded silently. See `models/manifest.json` and
+`models/README.md`.
+
+## Simulation
+
+Scenario files are readable executable requirements:
+
+```text
+world min=-10,-10,-10 max=10,10,10
+camera id=below pos=0,0.5,0
+zone id=above min=-1,2,-1 max=1,3,1 on_ms=75ms
+obstacle id=thin_sheet min=-3,1.5,-3 max=3,1.5,3
+
+at 0 observe camera=below actor=test pos=0,1,0 \
+    gaze=0,1,0 confidence=0.99 posture=standing
+at 0 expect visible=-
+
+at 100ms obstacle id=thin_sheet active=false
+at 100ms expect visible=above light=above:pending_on
+at 175ms expect light=above:on command=above:on
+```
+
+The suite covers hysteresis, stale doors, multi-camera election, mirrors,
+posture policies, continuous vertical geometry, reconstruction evidence, and
+automatic-patch undo. A failed inline expectation makes CTest fail.
+
+See [scenario-reference.md](docs/scenario-reference.md) for the complete DSL.
+
+## Mobile capture
+
+`mobile/` contains the Flutter UI, C++ ABI, tests, and CI workflow for Android
+and iOS. It demonstrates:
+
+- capture quality guidance;
+- live coarse spatial preview;
+- explicit paired/offline state;
+- full-quality local spooling;
+- acknowledgment-based upload removal;
+- stale preview rejection.
+
+Flutter platform shells are generated in CI so large generated Android/iOS
+projects do not obscure the shared application logic.
+
+## Static guide
+
+The complete visual walkthrough is self-contained:
 
 ```powershell
 cd guide-site
-npm install
+npm test
 npm run dev
 ```
 
-Run `npm test` in that directory to build the site and verify its server-rendered
-content, metadata, interactions, and responsive safeguards. The guide retains
-its Sites project identity in `guide-site/.openai/hosting.json`; it is source
-controlled by this root repository rather than a nested Git repository.
+Open `http://127.0.0.1:4173`. The site uses only HTML, CSS, JavaScript, and
+Node.js built-ins. It has no backend, database, authentication layer, external
+asset request, or nested Git repository.
 
-## Path to physical hardware
+## Repository map
 
-The simulator is the reference behavior, not a disposable mock. A production
-edge adapter should convert OpenCV/DepthAI pose output into `Observation`.
-An output adapter should translate `LightCommand` into Home Assistant/Matter
-commands. Neither adapter belongs inside the deterministic core.
+```text
+include/lumen/       Public C++ API
+src/                 Core libraries and runnable applications
+protocol/            Protobuf v1 service contract
+scenarios/           End-to-end virtual-time requirements
+tests/               Unit, persistence, editor, pipeline, and adapter tests
+mobile/              Flutter UI and shared C++ mobile ABI
+models/              License-aware model registry (weights ignored)
+tools/               Local integration mocks
+guide-site/          Static visual operator guide
+docs/                Architecture and scenario references
+scripts/             Bootstrap, verification, and demo entry points
+.github/workflows/   Native, sanitizer, guide, Android, and iOS CI
+```
 
-OpenVDB and Embree are sensible later optimizations for a scanned home mesh.
-The current AABB implementation deliberately keeps the first vertical slice
-portable and testable. Replace the `segmentBlocked` and zone intersection
-implementation behind the same contracts once profiling shows the need.
+## Honest boundary
 
-The design and its deliberate corrections to the original AI discussion are in
-[docs/architecture.md](docs/architecture.md).
+The repository includes functional reconstruction, editor, mobile, protocol,
+and output simulations. Production Open3D/OpenVDB/Embree/ONNX adapters, an
+SDL3/bgfx renderer backend, actual RTSP decoding, TLS gRPC transport, ARKit and
+ARCore platform bindings, and physical Home Assistant control remain explicit
+adapter work. Their interfaces and tests exist so adding them does not alter the
+deterministic behavior.
+
+That boundary is deliberate: the project is useful and testable now, while
+heavy platform integrations can be introduced one at a time with executable
+acceptance cases.

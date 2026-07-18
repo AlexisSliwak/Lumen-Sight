@@ -1,4 +1,5 @@
 #include "lumen/scenario.hpp"
+#include "lumen/reconstruction.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -366,6 +367,34 @@ void writeTrace(
     return observation;
 }
 
+[[nodiscard]] WorldPatchPacket parsePatch(
+    const Fields& fields, std::uint64_t baseRevision) {
+    WorldPatchPacket patch;
+    patch.transactionId = required(fields, "id");
+    patch.baseRevision = baseRevision;
+    patch.confidence = parseDouble(required(fields, "confidence"));
+    patch.qualifiedFrames = static_cast<std::uint32_t>(
+        parseInt(required(fields, "frames")));
+    patch.evidenceSpanNs = parseDuration(required(fields, "span")) * 1'000'000LL;
+    patch.distinctViewpoints = static_cast<std::uint32_t>(
+        parseInt(optional(fields, "viewpoints", "1")));
+    patch.metricDepth = parseBool(optional(fields, "metric_depth", "false"));
+    patch.poseStable = parseBool(optional(fields, "pose_stable", "true"));
+    const int editCount = parseInt(optional(fields, "edits", "1"));
+    for (int index = 0; index < editCount; ++index) {
+        VoxelCell cell;
+        cell.occupancy = 0.98F;
+        cell.confidence = static_cast<float>(patch.confidence);
+        cell.semantic = SemanticClass::Structure;
+        cell.lastObservedRevision = baseRevision;
+        patch.edits.emplace_back(SetVoxelEdit{
+            addressFor({static_cast<double>(index) * kBaseVoxelSizeM, 0.0, 0.0}).key,
+            cell,
+        });
+    }
+    return patch;
+}
+
 [[nodiscard]] std::string joinSet(const std::set<std::string>& values) {
     if (values.empty()) return "-";
     std::ostringstream output;
@@ -386,6 +415,9 @@ ScenarioRunResult runScenario(
     std::ostream& errors) {
     const ParsedScenario scenario = parseScenario(path);
     SpatialEngine engine(scenario.world, scenario.config);
+    InMemoryWorldStore patchStore;
+    ReconstructionCoordinator reconstruction(patchStore);
+    std::string lastPatchDecision{"-"};
 
     std::ofstream traceFile;
     if (options.tracePath) {
@@ -424,6 +456,20 @@ ScenarioRunResult runScenario(
                         required(event.fields, "id"),
                         parseBool(required(event.fields, "active")));
                     worldChanged = true;
+                } else if (event.action == "patch") {
+                    const WorldPatchPacket patch =
+                        parsePatch(event.fields, patchStore.snapshot().revision);
+                    const PatchAssessment assessment = reconstruction.submit(patch);
+                    if (assessment.decision == PatchDecision::Commit) {
+                        lastPatchDecision = "committed";
+                    } else if (assessment.decision == PatchDecision::Pending) {
+                        lastPatchDecision = "pending";
+                    } else {
+                        lastPatchDecision = "rejected";
+                    }
+                } else if (event.action == "undo_patch") {
+                    lastPatchDecision = reconstruction.undoAutomaticPatch()
+                        ? "undone" : "nothing_to_undo";
                 } else if (event.action == "expect") {
                     expectations.push_back(&event);
                 } else if (event.action == "note") {
@@ -525,6 +571,13 @@ ScenarioRunResult runScenario(
                             return command.zoneId == zone && command.on == on;
                         });
                     actual = passed ? value : "not emitted";
+                } else if (key == "patch") {
+                    passed = lastPatchDecision == value;
+                    actual = lastPatchDecision;
+                } else if (key == "revision") {
+                    const int wanted = parseInt(value);
+                    passed = static_cast<int>(patchStore.snapshot().revision) == wanted;
+                    actual = std::to_string(patchStore.snapshot().revision);
                 } else {
                     throw std::runtime_error(
                         path.string() + ':' + std::to_string(expectation->line)

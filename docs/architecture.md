@@ -1,123 +1,148 @@
 # Architecture
 
-## Data flow
+## Dependency rule
+
+The deterministic libraries are the source of truth. They accept explicit data
+and virtual timestamps and produce explicit snapshots, visibility results, and
+commands. They do not acquire images, read wall time, perform network I/O, or
+contact devices.
 
 ```text
-synthetic scenario / future edge cameras
-                  |
-                  v
-       observation validation
-   (depth, bounds, wall/mirror ray)
-                  |
-                  v
-  spatial deduplication + camera election
-                  |
-                  v
- frame-local dynamic-obstacle corridors
-                  |
-                  v
- direct + one-bounce zone visibility
-                  |
-                  v
- deterministic per-zone state machines
-                  |
-                  v
- JSONL trace / future Home Assistant sink
+IFrameSource -> IInferenceBackend -> IReconstructionWorker
+                                         |
+                                         v
+                           WorldPatchPacket / PreviewChunk
+                                         |
+                                         v
+                           IWorldStore -> WorldSnapshot
+                                         |
+                                         v
+ observations -> filter -> fuse -> spatial query -> hysteresis
+                                         |
+                                         v
+                                  IOutputAdapter
 ```
 
-`SpatialEngine` owns geometry and frame processing. `StateController` owns no
-geometry and consumes only a set of visible zone IDs plus policy multipliers.
-`runScenario` owns parsing, virtual-time progression, assertions, and trace I/O.
-This keeps camera, network, geometry, and IoT concerns from leaking into each
-other.
+Every arrow can be replaced by a deterministic fake.
 
-## Frame contract
+## Coordinates and precision
 
-Each observation contains:
+The authoritative coordinate system is right-handed, Y-up, and meter-based.
+There is no floor or level index.
 
-- calibrated world-space person position;
-- normalized or normalizable world-space gaze;
-- source camera ID;
-- face confidence;
-- posture;
-- an optional actor hint used only for readable traces.
+- CPU positions use double precision.
+- Signed 64-bit chunk coordinates support negative and large worlds.
+- Base cells are 5 cm; fine and detail cells are 2.5 and 1.25 cm.
+- A chunk contains `32³` cells at one precision.
+- Render backends receive coordinates relative to the active camera/origin.
 
-Observations at the same timestamp form one fusion window. Positions within
-`dedup_m` belong to one target group. The highest-confidence camera wins; gaze
-vectors are not averaged. This avoids the cross-eye failure where a strong front
-view and weak rear view average into a physically meaningless direction.
+`addressFor` uses mathematical floor division, including at negative chunk
+boundaries. Tests cover this because truncating division is a subtle source of
+world seams.
 
-Before fusion, observations are rejected if they are non-finite, too close to
-the camera, outside the world, inside a solid, or occluded from the camera by a
-static wall or mirror. Filtering before deduplication prevents a high-confidence
-mirror ghost from winning an election.
+## Hybrid geometry
 
-## Dynamic geometry
+`SpatialWorld` combines:
 
-A configured dynamic obstacle is treated differently from a structural wall.
-If a real camera reports a person through a dynamic obstacle that the map still
-marks active, the observation is accepted as sensor proof and creates a
-frame-local capsule from camera to person. Gaze rays may ignore a dynamic
-obstacle only where they overlap that capsule.
+1. Sparse `VoxelCell` data for TSDF, occupancy, confidence, semantics,
+   material, revision, provenance, and locking.
+2. `SurfacePrimitive` polygons for large geometry thinner than a cell.
+3. `SpatialEntity` components with behavior parameters and current bounds.
 
-This is intentionally narrower than subtracting an unrestricted cone from the
-entire voxel map:
+Queries evaluate all three layers. A zero-thickness surface can occlude a ray
+without becoming a thick voxel slab. A door can move without rewriting the
+reconstructed static field.
 
-- the proof expires on the next frame;
-- only obstacles tagged `dynamic=true` can be carved;
-- structural walls and mirrors are never removed;
-- the carve has a configurable physical radius.
+## Revisions and editing
 
-Those constraints prevent a noisy detection from punching holes through the
-house model.
+`InMemoryWorldStore` publishes immutable snapshots. Each `WorldTransaction`
+contains a stable ID, source, explicit timestamp, and edits. Applying a
+transaction copies the current spatial state, creates the next revision, and
+invalidates the redo branch. Undo and redo select existing immutable snapshots.
 
-## Mirrors
+`EditorSession` uses this API for:
 
-Camera rays that hit mirrors before reaching a reported person are rejected as
-reflection ghosts. For user visibility, a zone may also be visible through one
-specular bounce. The current engine models a mirror as a plane along the thinnest
-axis of its AABB, reflects the zone into a virtual target, and validates both
-segments around the hit point.
+- add/erase;
+- component placement and parameter changes;
+- deletion;
+- keyboard-driven undo and redo;
+- camera/FOV state;
+- voxel/smooth presentation mode.
 
-The one-bounce cap is a deliberate safety and performance bound. A mesh-backed
-implementation can use Embree hit normals with the same rule.
+Automatic reconstruction patches use the same transaction mechanism, so they
+are not privileged or irreversible.
 
-## State controller
+## Project persistence
 
-Every zone is one of:
+`WorldProjectStore` writes an inspectable `*.lumenworld` directory. Data files
+are first written beside the destination and atomically renamed. The manifest
+records schema, coordinates, revision, base precision, and content checksums.
 
-```text
-OFF -> PENDING_ON -> ON -> PENDING_OFF -> OFF
- ^         |          ^         |
- +---------+          +---------+
- hidden before Ton    visible before Toff
-```
+The v1 loader rejects an unknown schema. Future migrations should read the old
+schema into current types and write a new revision; they must never rewrite the
+only copy in place.
 
-On and off delays are asymmetric. A visible zone can turn on at the current
-virtual timestamp, while a hidden zone remains on until its exact deadline.
-Visibility returning exactly at that deadline wins and cancels the off action.
-No thread sleeps, timers, Redis locks, or Temporal server are needed to test
-this behavior.
+## Reconstruction
 
-The last trusted visible posture is remembered for the pending-off policy:
+The built-in path is a deterministic simulator:
 
-- transit: `1x`;
-- task: sitting `1.5x`, lying `2x`;
-- rest: sitting or lying `10x`.
+1. `FramePacket` describes a source frame, calibration, optional depth and pose.
+2. `SimulatedReconstructionWorker` emits progressive preview chunks.
+3. At 30 frames it proposes a sparse world edit.
+4. `assessPatch` evaluates confidence, frames, evidence duration, pose, and
+   viewpoint/metric-depth support.
+5. `ReconstructionCoordinator` stores a pending patch or publishes one world
+   transaction.
 
-Temporal may still be useful for distributed audit/retry workflows, but a local
-real-time light loop should not require a networked workflow engine to make a
-50 ms decision.
+`SyntheticRenderer` casts pixels through `ISpatialQuery` and produces repeatable
+RGB/depth buffers. This lets future OpenCV/ONNX adapters compare their results
+against known geometry.
 
-## Production seams
+Production stages belong outside the deterministic core:
 
-Keep the following adapters outside `lumen_core`:
+- image/video/RTSP decoding and frame quality;
+- camera calibration, PnP, and multi-view pose recovery;
+- depth and semantic ONNX inference;
+- sparse TSDF fusion and mesh extraction;
+- local or TLS gRPC worker transport.
 
-1. Edge vision: DepthAI/OpenCV/MediaPipe or YOLO pose to `Observation`.
-2. Calibration: camera intrinsics plus `solvePnP` extrinsics to world space.
-3. Geometry: scanned mesh/OpenVDB/Embree behind visibility queries.
-4. Transport: protobuf/gRPC ingestion batching into a frame.
-5. Output: `LightCommand` to Home Assistant, Matter, Zigbee, or shadow logging.
+## Visibility
 
-The scenario suite remains the acceptance oracle as each adapter is introduced.
+The legacy `SpatialEngine` remains the behavioral oracle.
 
+1. Reject invalid depth, non-finite data, out-of-world positions, positions
+   inside solids, and camera rays blocked by a wall or mirror.
+2. Perform this rejection before fusion so a high-confidence mirror ghost can
+   never win.
+3. Group nearby observations and elect the highest-confidence camera. Do not
+   average incompatible gaze vectors.
+4. Create a frame-local visibility corridor only when a sensor sees through an
+   obstacle explicitly marked dynamic.
+5. Test direct gaze visibility and at most one mirror bounce.
+6. OR observers together for each zone.
+7. Apply the per-zone asymmetric state machine.
+
+Visibility at the exact pending-off deadline cancels the off transition.
+
+## Mobile capture
+
+`CaptureSpool` retains full `FramePacket` values until each capture ID is
+acknowledged. It returns bounded pending batches for resumable upload.
+
+Preview chunks are revisioned. A newer world revision clears the old coarse
+cache; a stale revision is ignored. Capture is independent of preview
+connectivity.
+
+`PairingAuthority` is a deterministic development pairing fake, not a
+cryptographic token implementation. Production transport must replace it with
+TLS and cryptographically secure one-time credentials behind the same boundary.
+
+## Output
+
+`MockOutputAdapter` supports injected failures, shadow mode, and idempotency.
+`tools/mock-home-assistant.mjs` exposes the same ideas through a local HTTP
+surface for manual adapter development.
+
+Physical Home Assistant, Matter, Zigbee, and proprietary control remain outside
+the core. A production adapter must preserve command idempotency and report
+delivery failure rather than mutating deterministic state.

@@ -1,0 +1,13 @@
+* text=auto
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.proto text eol=lf
+*.sim text eol=lf
+*.ps1 text eol=crlf
+*.png binary
+*.jpg binary
+*.heic binary
+*.onnx binary
+*.lvx binary
+*.lvs text eol=lf
+*.lve text eol=lf

@@ -1,0 +1,201 @@
+#include "lumen/editor.hpp"
+
+#include <algorithm>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+
+namespace lumen {
+
+std::string toString(EditorTool value) {
+    switch (value) {
+    case EditorTool::Select: return "select";
+    case EditorTool::Add: return "add";
+    case EditorTool::Erase: return "erase";
+    case EditorTool::Paint: return "paint";
+    case EditorTool::Components: return "components";
+    case EditorTool::Zones: return "zones";
+    }
+    return "unknown";
+}
+
+std::string toString(DisplayMode value) {
+    switch (value) {
+    case DisplayMode::Voxels: return "voxels";
+    case DisplayMode::Smooth: return "smooth";
+    }
+    return "unknown";
+}
+
+EditorSession::EditorSession(IWorldStore& store)
+    : store_(store),
+      keyBindings_({
+          {"W/A/S/D", "Move horizontally"},
+          {"Q/E", "Move down/up"},
+          {"Shift/Ctrl", "Fast/slow movement"},
+          {"F", "Focus selection"},
+          {"G/R/S", "Translate/rotate/scale"},
+          {"1", "Select"},
+          {"2", "Add"},
+          {"3", "Erase"},
+          {"4", "Paint"},
+          {"5", "Components"},
+          {"6", "Zones"},
+          {"[/]", "Brush size"},
+          {"`", "Toggle voxel/smooth"},
+          {"C", "Camera preview"},
+          {"P", "Play/pause simulation"},
+          {"Ctrl+Z/Ctrl+Y", "Undo/redo"},
+          {"Delete", "Delete selection"},
+      }) {
+    refreshRevision();
+}
+
+void EditorSession::refreshRevision() {
+    status_.worldRevision = store_.snapshot().revision;
+}
+
+std::string EditorSession::transactionId() {
+    return "editor-" + std::to_string(nextTransaction_++);
+}
+
+void EditorSession::handleKey(const std::string& key, double deltaSeconds) {
+    const double step = camera_.moveSpeedMps * std::max(0.0, deltaSeconds);
+    if (key == "W") camera_.position.z += step;
+    else if (key == "S") camera_.position.z -= step;
+    else if (key == "A") camera_.position.x -= step;
+    else if (key == "D") camera_.position.x += step;
+    else if (key == "Q") camera_.position.y -= step;
+    else if (key == "E") camera_.position.y += step;
+    else if (key == "1") status_.tool = EditorTool::Select;
+    else if (key == "2") status_.tool = EditorTool::Add;
+    else if (key == "3") status_.tool = EditorTool::Erase;
+    else if (key == "4") status_.tool = EditorTool::Paint;
+    else if (key == "5") status_.tool = EditorTool::Components;
+    else if (key == "6") status_.tool = EditorTool::Zones;
+    else if (key == "[") status_.brushSizeM = std::max(0.0125, status_.brushSizeM * 0.5);
+    else if (key == "]") status_.brushSizeM = std::min(10.0, status_.brushSizeM * 2.0);
+    else if (key == "`") {
+        status_.displayMode = status_.displayMode == DisplayMode::Voxels
+            ? DisplayMode::Smooth : DisplayMode::Voxels;
+    } else if (key == "P") {
+        status_.simulationPlaying = !status_.simulationPlaying;
+    } else if (key == "Ctrl+Z") {
+        if (store_.canUndo()) store_.undo();
+    } else if (key == "Ctrl+Y") {
+        if (store_.canRedo()) store_.redo();
+    } else if (key == "Delete" && status_.selection) {
+        const auto snapshot = store_.snapshot();
+        if (snapshot.world->entities.contains(*status_.selection)) {
+            store_.apply({transactionId(), "editor", 0,
+                {SetEntityEdit{*status_.selection, std::nullopt}}});
+        } else if (snapshot.world->surfaces.contains(*status_.selection)) {
+            store_.apply({transactionId(), "editor", 0,
+                {SetSurfaceEdit{*status_.selection, std::nullopt}}});
+        }
+        status_.selection.reset();
+    } else {
+        status_.message = "Unbound key: " + key;
+        return;
+    }
+    status_.message = key + " applied";
+    refreshRevision();
+}
+
+void EditorSession::setCamera(EditorCamera camera) {
+    if (!finite(camera.position) || !finite(camera.rotationEulerDegrees)) {
+        throw std::invalid_argument("Editor camera must be finite");
+    }
+    if (camera.horizontalFovDegrees < 10.0 || camera.horizontalFovDegrees > 170.0) {
+        throw std::invalid_argument("Editor camera FOV must be in [10, 170] degrees");
+    }
+    camera_ = camera;
+    status_.message = "Camera updated";
+}
+
+void EditorSession::setSelection(std::optional<std::string> id) {
+    status_.selection = std::move(id);
+}
+
+void EditorSession::addVoxel(const Vec3& point, SemanticClass semantic) {
+    VoxelCell cell;
+    cell.tsdf = -0.5F;
+    cell.occupancy = 1.0F;
+    cell.confidence = 1.0F;
+    cell.semantic = semantic;
+    cell.provenance = Provenance::Authored;
+    cell.locked = true;
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetVoxelEdit{addressFor(point, status_.precision).key, cell}},
+    });
+    status_.message = "Voxel added";
+    refreshRevision();
+}
+
+void EditorSession::eraseVoxel(const Vec3& point) {
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetVoxelEdit{addressFor(point, status_.precision).key, std::nullopt}},
+    });
+    status_.message = "Voxel erased";
+    refreshRevision();
+}
+
+void EditorSession::placeComponent(SpatialEntity component) {
+    if (component.id.empty()) {
+        throw std::invalid_argument("A component ID is required");
+    }
+    const std::string id = component.id;
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetEntityEdit{id, std::move(component)}},
+    });
+    status_.selection = id;
+    status_.message = "Component placed";
+    refreshRevision();
+}
+
+void EditorSession::setComponentParameter(const std::string& id, double parameter) {
+    const auto snapshot = store_.snapshot();
+    const auto found = snapshot.world->entities.find(id);
+    if (found == snapshot.world->entities.end()) {
+        throw std::out_of_range("Unknown component: " + id);
+    }
+    SpatialEntity changed = found->second;
+    changed.parameter = std::clamp(parameter, 0.0, 1.0);
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetEntityEdit{id, changed}},
+    });
+    status_.message = "Component parameter changed";
+    refreshRevision();
+}
+
+void EditorSession::setCameraFov(double horizontalFovDegrees) {
+    EditorCamera changed = camera_;
+    changed.horizontalFovDegrees = horizontalFovDegrees;
+    setCamera(changed);
+}
+
+std::string EditorSession::renderStatus() const {
+    const WorldSnapshot snapshot = store_.snapshot();
+    std::ostringstream output;
+    output << "LIGHT ENGINE / SPATIAL EDITOR\n"
+           << "revision " << status_.worldRevision
+           << "  mode " << toString(status_.displayMode)
+           << "  tool " << toString(status_.tool)
+           << "  precision " << voxelSize(status_.precision) * 100.0 << " cm\n"
+           << std::fixed << std::setprecision(2)
+           << "camera " << camera_.position << "  fov " << camera_.horizontalFovDegrees
+           << " deg\n"
+           << "voxels " << snapshot.world->voxels.size()
+           << "  surfaces " << snapshot.world->surfaces.size()
+           << "  components " << snapshot.world->entities.size()
+           << "  simulation " << (status_.simulationPlaying ? "playing" : "paused")
+           << "\nselection " << (status_.selection ? *status_.selection : "-")
+           << "  " << status_.message << '\n';
+    return output.str();
+}
+
+} // namespace lumen

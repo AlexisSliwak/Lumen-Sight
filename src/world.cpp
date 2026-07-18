@@ -1,0 +1,725 @@
+#include "lumen/world.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <system_error>
+#include <type_traits>
+
+namespace lumen {
+namespace {
+
+[[nodiscard]] std::int64_t floorDiv(std::int64_t value, std::int64_t divisor) {
+    std::int64_t result = value / divisor;
+    const std::int64_t remainder = value % divisor;
+    if (remainder != 0 && ((remainder < 0) != (divisor < 0))) {
+        --result;
+    }
+    return result;
+}
+
+[[nodiscard]] std::int64_t positiveMod(std::int64_t value, std::int64_t divisor) {
+    const std::int64_t result = value % divisor;
+    return result < 0 ? result + std::abs(divisor) : result;
+}
+
+[[nodiscard]] std::string lower(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char character) {
+        return static_cast<char>(std::tolower(character));
+    });
+    return value;
+}
+
+template <typename Value>
+[[nodiscard]] Value invalid(const std::string& kind, const std::string& value) {
+    throw std::invalid_argument("Unknown " + kind + ": " + value);
+}
+
+[[nodiscard]] Vec3 cross(const Vec3& lhs, const Vec3& rhs) {
+    return {
+        lhs.y * rhs.z - lhs.z * rhs.y,
+        lhs.z * rhs.x - lhs.x * rhs.z,
+        lhs.x * rhs.y - lhs.y * rhs.x,
+    };
+}
+
+[[nodiscard]] bool ignored(
+    const std::string& id, const std::vector<std::string>& ignoredObjects) {
+    return std::find(ignoredObjects.begin(), ignoredObjects.end(), id)
+        != ignoredObjects.end();
+}
+
+[[nodiscard]] bool pointInConvexPolygon(
+    const Vec3& point, const SurfacePrimitive& surface) {
+    double sign{};
+    for (std::size_t index = 0; index < surface.vertices.size(); ++index) {
+        const Vec3& first = surface.vertices[index];
+        const Vec3& second = surface.vertices[(index + 1) % surface.vertices.size()];
+        const double side = dot(cross(second - first, point - first), surface.normal);
+        if (std::abs(side) <= 1e-8) {
+            continue;
+        }
+        if (sign == 0.0) {
+            sign = side;
+        } else if ((sign > 0.0) != (side > 0.0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::optional<SpatialHit> segmentSurfaceHit(
+    const Vec3& start, const Vec3& end, const SurfacePrimitive& surface) {
+    if (!surface.active || surface.vertices.size() < 3) {
+        return std::nullopt;
+    }
+    const Vec3 delta = end - start;
+    const double denominator = dot(surface.normal, delta);
+    if (std::abs(denominator) <= 1e-12) {
+        return std::nullopt;
+    }
+    const double parameter =
+        dot(surface.normal, surface.vertices.front() - start) / denominator;
+    if (parameter < 0.0 || parameter > 1.0) {
+        return std::nullopt;
+    }
+    const Vec3 point = start + delta * parameter;
+    if (!pointInConvexPolygon(point, surface)) {
+        return std::nullopt;
+    }
+    return SpatialHit{
+        parameter, point, denominator < 0.0 ? surface.normal : surface.normal * -1.0,
+        surface.id, surface.material, surface.dynamic,
+    };
+}
+
+[[nodiscard]] std::uint64_t fnv1a(const std::string& text) {
+    std::uint64_t result = 14695981039346656037ULL;
+    for (const unsigned char character : text) {
+        result ^= character;
+        result *= 1099511628211ULL;
+    }
+    return result;
+}
+
+void atomicWrite(const std::filesystem::path& path, const std::string& content) {
+    std::filesystem::create_directories(path.parent_path());
+    const std::filesystem::path temporary = path.string() + ".tmp";
+    {
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            throw std::runtime_error("Could not write " + temporary.string());
+        }
+        output.write(content.data(), static_cast<std::streamsize>(content.size()));
+        if (!output) {
+            throw std::runtime_error("Write failed for " + temporary.string());
+        }
+    }
+    std::error_code error;
+    std::filesystem::remove(path, error);
+    error.clear();
+    std::filesystem::rename(temporary, path, error);
+    if (error) {
+        throw std::runtime_error("Could not atomically replace " + path.string()
+            + ": " + error.message());
+    }
+}
+
+[[nodiscard]] std::string readText(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        throw std::runtime_error("Could not read " + path.string());
+    }
+    std::ostringstream output;
+    output << input.rdbuf();
+    return output.str();
+}
+
+[[nodiscard]] std::optional<std::uint64_t> manifestChecksum(
+    const std::string& manifest, const std::string& name) {
+    const std::string key = '"' + name + '"';
+    const std::size_t keyPosition = manifest.find(key);
+    if (keyPosition == std::string::npos) return std::nullopt;
+    const std::size_t valueStart = manifest.find('"', keyPosition + key.size());
+    if (valueStart == std::string::npos) return std::nullopt;
+    const std::size_t valueEnd = manifest.find('"', valueStart + 1);
+    if (valueEnd == std::string::npos) return std::nullopt;
+    const std::string hex = manifest.substr(valueStart + 1, valueEnd - valueStart - 1);
+    try {
+        return std::stoull(hex, nullptr, 16);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+void verifyChecksum(
+    const std::string& manifest, const std::string& name,
+    const std::string& content) {
+    const std::optional<std::uint64_t> expected = manifestChecksum(manifest, name);
+    if (!expected) {
+        throw std::runtime_error("Missing checksum for " + name);
+    }
+    if (*expected != fnv1a(content)) {
+        throw std::runtime_error("Checksum mismatch for " + name);
+    }
+}
+
+} // namespace
+
+double voxelSize(PrecisionLevel precision) {
+    return kBaseVoxelSizeM / static_cast<double>(1U << static_cast<unsigned>(precision));
+}
+
+std::string toString(PrecisionLevel value) {
+    switch (value) {
+    case PrecisionLevel::Base: return "base";
+    case PrecisionLevel::Fine: return "fine";
+    case PrecisionLevel::Detail: return "detail";
+    }
+    return "unknown";
+}
+
+std::string toString(Provenance value) {
+    switch (value) {
+    case Provenance::Reconstructed: return "reconstructed";
+    case Provenance::Authored: return "authored";
+    case Provenance::Imported: return "imported";
+    }
+    return "unknown";
+}
+
+std::string toString(SemanticClass value) {
+    switch (value) {
+    case SemanticClass::Unknown: return "unknown";
+    case SemanticClass::Structure: return "structure";
+    case SemanticClass::Door: return "door";
+    case SemanticClass::Window: return "window";
+    case SemanticClass::Fixture: return "fixture";
+    case SemanticClass::Furniture: return "furniture";
+    case SemanticClass::Clutter: return "clutter";
+    }
+    return "unknown";
+}
+
+std::string toString(EntityKind value) {
+    switch (value) {
+    case EntityKind::HingedDoor: return "hinged_door";
+    case EntityKind::SlidingPanel: return "sliding_panel";
+    case EntityKind::Window: return "window";
+    case EntityKind::Camera: return "camera";
+    case EntityKind::LightZone: return "light_zone";
+    case EntityKind::Mirror: return "mirror";
+    case EntityKind::Furniture: return "furniture";
+    case EntityKind::Articulated: return "articulated";
+    }
+    return "unknown";
+}
+
+PrecisionLevel parsePrecisionLevel(const std::string& value) {
+    const std::string normalized = lower(value);
+    if (normalized == "base") return PrecisionLevel::Base;
+    if (normalized == "fine") return PrecisionLevel::Fine;
+    if (normalized == "detail") return PrecisionLevel::Detail;
+    return invalid<PrecisionLevel>("precision", value);
+}
+
+Provenance parseProvenance(const std::string& value) {
+    const std::string normalized = lower(value);
+    if (normalized == "reconstructed") return Provenance::Reconstructed;
+    if (normalized == "authored") return Provenance::Authored;
+    if (normalized == "imported") return Provenance::Imported;
+    return invalid<Provenance>("provenance", value);
+}
+
+SemanticClass parseSemanticClass(const std::string& value) {
+    const std::string normalized = lower(value);
+    if (normalized == "unknown") return SemanticClass::Unknown;
+    if (normalized == "structure") return SemanticClass::Structure;
+    if (normalized == "door") return SemanticClass::Door;
+    if (normalized == "window") return SemanticClass::Window;
+    if (normalized == "fixture") return SemanticClass::Fixture;
+    if (normalized == "furniture") return SemanticClass::Furniture;
+    if (normalized == "clutter") return SemanticClass::Clutter;
+    return invalid<SemanticClass>("semantic class", value);
+}
+
+EntityKind parseEntityKind(const std::string& value) {
+    const std::string normalized = lower(value);
+    if (normalized == "hinged_door") return EntityKind::HingedDoor;
+    if (normalized == "sliding_panel") return EntityKind::SlidingPanel;
+    if (normalized == "window") return EntityKind::Window;
+    if (normalized == "camera") return EntityKind::Camera;
+    if (normalized == "light_zone") return EntityKind::LightZone;
+    if (normalized == "mirror") return EntityKind::Mirror;
+    if (normalized == "furniture") return EntityKind::Furniture;
+    if (normalized == "articulated") return EntityKind::Articulated;
+    return invalid<EntityKind>("entity kind", value);
+}
+
+Aabb SpatialEntity::currentBounds() const {
+    constexpr double radians = 3.14159265358979323846 / 180.0;
+    const double amount = std::clamp(parameter, 0.0, 1.0);
+    const Vec3 offset = openOffset * amount;
+    const Vec3 angles = openRotationDegrees * (amount * radians);
+    const Vec3 pivot = closedBounds.min;
+    Vec3 minimum{
+        std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity(),
+    };
+    Vec3 maximum{
+        -std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+    };
+    for (int corner = 0; corner < 8; ++corner) {
+        Vec3 point{
+            (corner & 1) != 0 ? closedBounds.max.x : closedBounds.min.x,
+            (corner & 2) != 0 ? closedBounds.max.y : closedBounds.min.y,
+            (corner & 4) != 0 ? closedBounds.max.z : closedBounds.min.z,
+        };
+        point = point - pivot;
+        point = {
+            point.x,
+            point.y * std::cos(angles.x) - point.z * std::sin(angles.x),
+            point.y * std::sin(angles.x) + point.z * std::cos(angles.x),
+        };
+        point = {
+            point.x * std::cos(angles.y) + point.z * std::sin(angles.y),
+            point.y,
+            -point.x * std::sin(angles.y) + point.z * std::cos(angles.y),
+        };
+        point = {
+            point.x * std::cos(angles.z) - point.y * std::sin(angles.z),
+            point.x * std::sin(angles.z) + point.y * std::cos(angles.z),
+            point.z,
+        };
+        point = point + pivot + offset;
+        minimum = {
+            std::min(minimum.x, point.x),
+            std::min(minimum.y, point.y),
+            std::min(minimum.z, point.z),
+        };
+        maximum = {
+            std::max(maximum.x, point.x),
+            std::max(maximum.y, point.y),
+            std::max(maximum.z, point.z),
+        };
+    }
+    return {minimum, maximum};
+}
+
+VoxelAddress addressFor(const Vec3& point, PrecisionLevel precision) {
+    if (!finite(point)) {
+        throw std::invalid_argument("Cannot address a non-finite point");
+    }
+    const double size = voxelSize(precision);
+    const std::array<std::int64_t, 3> global{
+        static_cast<std::int64_t>(std::floor(point.x / size)),
+        static_cast<std::int64_t>(std::floor(point.y / size)),
+        static_cast<std::int64_t>(std::floor(point.z / size)),
+    };
+    const std::array<std::int32_t, 3> local{
+        static_cast<std::int32_t>(positiveMod(global[0], kVoxelsPerChunk)),
+        static_cast<std::int32_t>(positiveMod(global[1], kVoxelsPerChunk)),
+        static_cast<std::int32_t>(positiveMod(global[2], kVoxelsPerChunk)),
+    };
+    const std::int64_t flat =
+        (static_cast<std::int64_t>(local[0]) * kVoxelsPerChunk
+            + static_cast<std::int64_t>(local[1])) * kVoxelsPerChunk
+        + static_cast<std::int64_t>(local[2]);
+    return {
+        {
+            {
+                floorDiv(global[0], kVoxelsPerChunk),
+                floorDiv(global[1], kVoxelsPerChunk),
+                floorDiv(global[2], kVoxelsPerChunk),
+                precision,
+            },
+            static_cast<std::uint16_t>(flat),
+        },
+        local[0], local[1], local[2],
+    };
+}
+
+Aabb voxelBounds(const VoxelKey& key) {
+    const std::int64_t index = key.localIndex;
+    const std::int64_t localZ = index % kVoxelsPerChunk;
+    const std::int64_t remaining = index / kVoxelsPerChunk;
+    const std::int64_t localY = remaining % kVoxelsPerChunk;
+    const std::int64_t localX = remaining / kVoxelsPerChunk;
+    const double size = voxelSize(key.chunk.precision);
+    const Vec3 minimum{
+        static_cast<double>(key.chunk.x * kVoxelsPerChunk + localX) * size,
+        static_cast<double>(key.chunk.y * kVoxelsPerChunk + localY) * size,
+        static_cast<double>(key.chunk.z * kVoxelsPerChunk + localZ) * size,
+    };
+    const Vec3 extent{size, size, size};
+    return {minimum, minimum + extent};
+}
+
+bool validateSurface(const SurfacePrimitive& surface, std::string& reason) {
+    if (surface.id.empty()) {
+        reason = "missing_id";
+        return false;
+    }
+    if (surface.vertices.size() < 3) {
+        reason = "fewer_than_three_vertices";
+        return false;
+    }
+    for (const Vec3& vertex : surface.vertices) {
+        if (!finite(vertex)) {
+            reason = "non_finite_vertex";
+            return false;
+        }
+    }
+    if (!finite(surface.normal) || lengthSquared(surface.normal) <= 1e-12) {
+        reason = "invalid_normal";
+        return false;
+    }
+    const Vec3 normal = normalized(surface.normal);
+    for (const Vec3& vertex : surface.vertices) {
+        if (std::abs(dot(normal, vertex - surface.vertices.front())) > 1e-5) {
+            reason = "non_planar";
+            return false;
+        }
+    }
+    reason.clear();
+    return true;
+}
+
+InMemoryWorldStore::InMemoryWorldStore(SpatialWorld initial) {
+    auto world = std::make_shared<SpatialWorld>(std::move(initial));
+    history_.push_back({{0, std::move(world)}, {"initial", "system", 0, {}}});
+}
+
+WorldSnapshot InMemoryWorldStore::snapshot() const {
+    return history_.at(cursor_).snapshot;
+}
+
+WorldSnapshot InMemoryWorldStore::apply(const WorldTransaction& transaction) {
+    if (transaction.id.empty()) {
+        throw std::invalid_argument("A transaction ID is required");
+    }
+    auto next = std::make_shared<SpatialWorld>(*snapshot().world);
+    for (const WorldEdit& edit : transaction.edits) {
+        std::visit([&](const auto& typed) {
+            using Edit = std::decay_t<decltype(typed)>;
+            if constexpr (std::is_same_v<Edit, SetVoxelEdit>) {
+                if (typed.value) next->voxels[typed.key] = *typed.value;
+                else next->voxels.erase(typed.key);
+            } else if constexpr (std::is_same_v<Edit, SetSurfaceEdit>) {
+                if (typed.value) {
+                    std::string reason;
+                    if (!validateSurface(*typed.value, reason)) {
+                        throw std::invalid_argument(
+                            "Invalid surface '" + typed.id + "': " + reason);
+                    }
+                    next->surfaces[typed.id] = *typed.value;
+                } else next->surfaces.erase(typed.id);
+            } else {
+                if (typed.value) next->entities[typed.id] = *typed.value;
+                else next->entities.erase(typed.id);
+            }
+        }, edit);
+    }
+    history_.erase(history_.begin() + static_cast<std::ptrdiff_t>(cursor_ + 1),
+                   history_.end());
+    const std::uint64_t revision = snapshot().revision + 1;
+    history_.push_back({{revision, std::move(next)}, transaction});
+    cursor_ = history_.size() - 1;
+    return snapshot();
+}
+
+bool InMemoryWorldStore::canUndo() const {
+    return cursor_ > 0;
+}
+
+bool InMemoryWorldStore::canRedo() const {
+    return cursor_ + 1 < history_.size();
+}
+
+WorldSnapshot InMemoryWorldStore::undo() {
+    if (!canUndo()) {
+        throw std::out_of_range("Nothing to undo");
+    }
+    --cursor_;
+    return snapshot();
+}
+
+WorldSnapshot InMemoryWorldStore::redo() {
+    if (!canRedo()) {
+        throw std::out_of_range("Nothing to redo");
+    }
+    ++cursor_;
+    return snapshot();
+}
+
+SpatialQuery::SpatialQuery(WorldSnapshot snapshot)
+    : snapshot_(std::move(snapshot)) {
+    if (!snapshot_.world) {
+        throw std::invalid_argument("SpatialQuery requires a world snapshot");
+    }
+}
+
+std::optional<SpatialHit> SpatialQuery::firstHit(
+    const Vec3& start, const Vec3& end,
+    const std::vector<std::string>& ignoredObjects) const {
+    if (!finite(start) || !finite(end)) {
+        return std::nullopt;
+    }
+    std::optional<SpatialHit> closest;
+    const auto consider = [&](SpatialHit candidate) {
+        if (!closest || candidate.segmentT < closest->segmentT) {
+            closest = std::move(candidate);
+        }
+    };
+
+    for (const auto& [key, cell] : snapshot_.world->voxels) {
+        if (cell.occupancy < 0.5F) continue;
+        const std::string id =
+            "voxel:" + std::to_string(key.chunk.x) + ',' + std::to_string(key.chunk.y)
+            + ',' + std::to_string(key.chunk.z) + ':' + std::to_string(key.localIndex);
+        if (ignored(id, ignoredObjects)) continue;
+        const Aabb bounds = voxelBounds(key);
+        const std::optional<double> hit = segmentAabbHit(start, end, bounds);
+        if (hit) {
+            consider({*hit, start + (end - start) * *hit, {}, id, cell.material, false});
+        }
+    }
+    for (const auto& [id, surface] : snapshot_.world->surfaces) {
+        if (ignored(id, ignoredObjects)) continue;
+        if (const auto hit = segmentSurfaceHit(start, end, surface)) {
+            consider(*hit);
+        }
+    }
+    for (const auto& [id, entity] : snapshot_.world->entities) {
+        if (!entity.active || ignored(id, ignoredObjects)) continue;
+        const std::optional<double> hit =
+            segmentAabbHit(start, end, entity.currentBounds());
+        if (hit) {
+            const Material material = entity.kind == EntityKind::Mirror
+                ? Material::Mirror : Material::Solid;
+            consider({*hit, start + (end - start) * *hit, {}, id, material, entity.dynamic});
+        }
+    }
+    return closest;
+}
+
+bool SpatialQuery::occupied(const Vec3& point) const {
+    for (const PrecisionLevel precision :
+         {PrecisionLevel::Detail, PrecisionLevel::Fine, PrecisionLevel::Base}) {
+        const VoxelAddress address = addressFor(point, precision);
+        const auto found = snapshot_.world->voxels.find(address.key);
+        if (found != snapshot_.world->voxels.end() && found->second.occupancy >= 0.5F) {
+            return true;
+        }
+    }
+    for (const auto& [id, entity] : snapshot_.world->entities) {
+        static_cast<void>(id);
+        if (entity.active && entity.currentBounds().contains(point)) return true;
+    }
+    for (const auto& [id, surface] : snapshot_.world->surfaces) {
+        static_cast<void>(id);
+        if (!surface.active || surface.vertices.size() < 3) continue;
+        const double planeDistance =
+            std::abs(dot(normalized(surface.normal), point - surface.vertices.front()));
+        if (planeDistance <= 1e-6 && pointInConvexPolygon(point, surface)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void WorldProjectStore::save(
+    const std::filesystem::path& projectDirectory, const WorldSnapshot& snapshot) {
+    if (!snapshot.world) {
+        throw std::invalid_argument("Cannot save an empty snapshot");
+    }
+    std::filesystem::create_directories(projectDirectory / "chunks");
+    std::filesystem::create_directories(projectDirectory / "history");
+    std::filesystem::create_directories(projectDirectory / "captures");
+    std::filesystem::create_directories(projectDirectory / "scenarios");
+    std::filesystem::create_directories(projectDirectory / "cache" / "meshes");
+
+    std::ostringstream voxels;
+    voxels << std::setprecision(9);
+    for (const auto& [key, cell] : snapshot.world->voxels) {
+        voxels << key.chunk.x << ' ' << key.chunk.y << ' ' << key.chunk.z << ' '
+               << toString(key.chunk.precision) << ' ' << key.localIndex << ' '
+               << cell.tsdf << ' ' << cell.occupancy << ' ' << cell.confidence << ' '
+               << toString(cell.semantic) << ' ' << toString(cell.material) << ' '
+               << cell.lastObservedRevision << ' ' << toString(cell.provenance) << ' '
+               << cell.locked << '\n';
+    }
+
+    std::ostringstream surfaces;
+    surfaces << std::setprecision(17);
+    for (const auto& [id, surface] : snapshot.world->surfaces) {
+        surfaces << std::quoted(id) << ' ' << surface.vertices.size() << ' '
+                 << surface.normal.x << ' ' << surface.normal.y << ' ' << surface.normal.z
+                 << ' ' << toString(surface.material) << ' ' << toString(surface.semantic)
+                 << ' ' << surface.confidence << ' ' << toString(surface.provenance) << ' '
+                 << surface.dynamic << ' ' << surface.active << ' ' << surface.locked;
+        for (const Vec3& vertex : surface.vertices) {
+            surfaces << ' ' << vertex.x << ' ' << vertex.y << ' ' << vertex.z;
+        }
+        surfaces << '\n';
+    }
+
+    std::ostringstream entities;
+    entities << std::setprecision(17);
+    for (const auto& [id, entity] : snapshot.world->entities) {
+        entities << std::quoted(id) << ' ' << toString(entity.kind) << ' '
+                 << entity.closedBounds.min.x << ' ' << entity.closedBounds.min.y << ' '
+                 << entity.closedBounds.min.z << ' ' << entity.closedBounds.max.x << ' '
+                 << entity.closedBounds.max.y << ' ' << entity.closedBounds.max.z << ' '
+                 << entity.openOffset.x << ' ' << entity.openOffset.y << ' '
+                 << entity.openOffset.z << ' ' << entity.openRotationDegrees.x << ' '
+                 << entity.openRotationDegrees.y << ' ' << entity.openRotationDegrees.z
+                 << ' ' << entity.parameter << ' ' << entity.confidence << ' '
+                 << entity.dynamic << ' ' << entity.active << ' ' << entity.locked << '\n';
+    }
+
+    std::ostringstream labels;
+    for (const auto& [key, value] : snapshot.world->labels) {
+        labels << std::quoted(key) << ' ' << std::quoted(value) << '\n';
+    }
+
+    const std::string voxelText = voxels.str();
+    const std::string surfaceText = surfaces.str();
+    const std::string entityText = entities.str();
+    const std::string labelText = labels.str();
+    atomicWrite(projectDirectory / "chunks" / "voxels.lvx", voxelText);
+    atomicWrite(projectDirectory / "surfaces.lvs", surfaceText);
+    atomicWrite(projectDirectory / "entities.lve", entityText);
+    atomicWrite(projectDirectory / "labels.lvl", labelText);
+    if (!std::filesystem::exists(projectDirectory / "captures" / "manifest.json")) {
+        atomicWrite(projectDirectory / "captures" / "manifest.json",
+                    "{\n  \"schema_version\": 1,\n  \"captures\": []\n}\n");
+    }
+
+    std::ostringstream manifest;
+    manifest << "{\n"
+             << "  \"schema_version\": 1,\n"
+             << "  \"world_id\": " << std::quoted(snapshot.world->id) << ",\n"
+             << "  \"coordinate_system\": \"right-handed-y-up-meters\",\n"
+             << "  \"revision\": " << snapshot.revision << ",\n"
+             << "  \"base_voxel_size_m\": " << snapshot.world->baseVoxelSizeM << ",\n"
+             << "  \"checksums\": {\n"
+             << "    \"chunks/voxels.lvx\": \"" << std::hex << fnv1a(voxelText) << "\",\n"
+             << "    \"surfaces.lvs\": \"" << fnv1a(surfaceText) << "\",\n"
+             << "    \"entities.lve\": \"" << fnv1a(entityText) << "\",\n"
+             << "    \"labels.lvl\": \"" << fnv1a(labelText) << "\"\n"
+             << "  }\n"
+             << "}\n";
+    atomicWrite(projectDirectory / "manifest.json", manifest.str());
+    atomicWrite(projectDirectory / "history"
+        / ("revision_" + std::to_string(snapshot.revision) + ".txn"),
+        "revision " + std::to_string(snapshot.revision) + "\n");
+}
+
+SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirectory) {
+    const std::string manifest = readText(projectDirectory / "manifest.json");
+    if (manifest.find("\"schema_version\": 1") == std::string::npos) {
+        throw std::runtime_error("Unsupported or missing world schema version");
+    }
+    SpatialWorld world;
+    const std::size_t idKey = manifest.find("\"world_id\":");
+    if (idKey != std::string::npos) {
+        const std::size_t quote = manifest.find('"', idKey + 11);
+        const std::size_t end = manifest.find('"', quote + 1);
+        if (quote != std::string::npos && end != std::string::npos) {
+            world.id = manifest.substr(quote + 1, end - quote - 1);
+        }
+    }
+
+    const std::string voxelText = readText(projectDirectory / "chunks" / "voxels.lvx");
+    const std::string surfaceText = readText(projectDirectory / "surfaces.lvs");
+    const std::string entityText = readText(projectDirectory / "entities.lve");
+    const std::string labelText = readText(projectDirectory / "labels.lvl");
+    verifyChecksum(manifest, "chunks/voxels.lvx", voxelText);
+    verifyChecksum(manifest, "surfaces.lvs", surfaceText);
+    verifyChecksum(manifest, "entities.lve", entityText);
+    verifyChecksum(manifest, "labels.lvl", labelText);
+
+    std::istringstream voxels(voxelText);
+    while (voxels) {
+        ChunkKey chunk;
+        std::string precision;
+        VoxelCell cell;
+        std::string semantic;
+        std::string material;
+        std::string provenance;
+        std::uint16_t local{};
+        if (!(voxels >> chunk.x >> chunk.y >> chunk.z >> precision >> local
+              >> cell.tsdf >> cell.occupancy >> cell.confidence >> semantic >> material
+              >> cell.lastObservedRevision >> provenance >> cell.locked)) {
+            break;
+        }
+        chunk.precision = parsePrecisionLevel(precision);
+        cell.semantic = parseSemanticClass(semantic);
+        cell.material = parseMaterial(material);
+        cell.provenance = parseProvenance(provenance);
+        world.voxels[{chunk, local}] = cell;
+    }
+
+    std::istringstream surfaces(surfaceText);
+    while (surfaces) {
+        SurfacePrimitive surface;
+        std::size_t count{};
+        std::string material;
+        std::string semantic;
+        std::string provenance;
+        if (!(surfaces >> std::quoted(surface.id) >> count
+              >> surface.normal.x >> surface.normal.y >> surface.normal.z
+              >> material >> semantic >> surface.confidence >> provenance
+              >> surface.dynamic >> surface.active >> surface.locked)) {
+            break;
+        }
+        surface.material = parseMaterial(material);
+        surface.semantic = parseSemanticClass(semantic);
+        surface.provenance = parseProvenance(provenance);
+        surface.vertices.resize(count);
+        for (Vec3& vertex : surface.vertices) {
+            if (!(surfaces >> vertex.x >> vertex.y >> vertex.z)) {
+                throw std::runtime_error("Truncated surface record");
+            }
+        }
+        world.surfaces[surface.id] = std::move(surface);
+    }
+
+    std::istringstream entities(entityText);
+    while (entities) {
+        SpatialEntity entity;
+        std::string kind;
+        if (!(entities >> std::quoted(entity.id) >> kind
+              >> entity.closedBounds.min.x >> entity.closedBounds.min.y
+              >> entity.closedBounds.min.z >> entity.closedBounds.max.x
+              >> entity.closedBounds.max.y >> entity.closedBounds.max.z
+              >> entity.openOffset.x >> entity.openOffset.y >> entity.openOffset.z
+              >> entity.openRotationDegrees.x >> entity.openRotationDegrees.y
+              >> entity.openRotationDegrees.z >> entity.parameter >> entity.confidence
+              >> entity.dynamic >> entity.active >> entity.locked)) {
+            break;
+        }
+        entity.kind = parseEntityKind(kind);
+        world.entities[entity.id] = entity;
+    }
+
+    std::istringstream labels(labelText);
+    std::string labelKey;
+    std::string labelValue;
+    while (labels >> std::quoted(labelKey) >> std::quoted(labelValue)) {
+        world.labels[labelKey] = labelValue;
+    }
+    return world;
+}
+
+} // namespace lumen

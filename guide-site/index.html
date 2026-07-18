@@ -1,0 +1,537 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#09101b">
+    <meta name="description" content="Build, scan, edit, and simulate the Light Engine continuous spatial twin without physical hardware.">
+    <title>Light Engine — Spatial Twin Guide</title>
+    <link rel="stylesheet" href="styles.css">
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to the guide</a>
+    <header class="topbar">
+      <a class="brand" href="#top" aria-label="Light Engine guide home">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span><strong>LIGHT ENGINE</strong><small>SPATIAL TWIN / v0.2</small></span>
+      </a>
+      <nav class="desktop-nav" aria-label="Guide sections">
+        <a href="#quickstart">Start</a>
+        <a href="#world-model">World</a>
+        <a href="#capture">Capture</a>
+        <a href="#editor">Editor</a>
+        <a href="#simulation">Simulate</a>
+      </nav>
+      <a class="top-action" href="#commands">Command map <span>↘</span></a>
+    </header>
+
+    <aside class="progress-rail" aria-label="Reading progress">
+      <span class="rail-line"><i id="reading-progress"></i></span>
+      <span>01</span><span>08</span>
+    </aside>
+
+    <main id="main">
+      <section class="hero" id="top">
+        <div class="hero-copy">
+          <p class="eyebrow"><span></span> Continuous geometry. Deterministic behavior.</p>
+          <h1>Build it. Scan it.<br><em>Simulate everything.</em></h1>
+          <p class="lede">
+            Light Engine turns images, depth, authored blocks, and dynamic components
+            into one revisioned 3D world—then lets you test every camera, person,
+            door, mirror, patch, and light command before hardware exists.
+          </p>
+          <div class="hero-actions">
+            <a class="button primary" href="#quickstart">Run the first world</a>
+            <a class="button secondary" href="#world-model">Understand the model</a>
+          </div>
+        </div>
+        <div class="world-visual" aria-label="Illustration of a continuous spatial model">
+          <div class="world-hud hud-top"><span>WORLD REV 42</span><span>5.0 CM BASE</span></div>
+          <div class="scene" id="hero-scene">
+            <div class="grid-plane"></div>
+            <div class="sheet-plane"><span>THIN SURFACE</span></div>
+            <div class="room-block block-one"></div>
+            <div class="room-block block-two"></div>
+            <div class="door-model"><i></i></div>
+            <div class="camera-node"><span></span></div>
+            <div class="zone-glow"></div>
+          </div>
+          <div class="world-hud hud-bottom">
+            <span><b class="dot cyan"></b> AUTHORED</span>
+            <span><b class="dot green"></b> RECONSTRUCTED</span>
+            <span><b class="dot orange"></b> DYNAMIC</span>
+          </div>
+        </div>
+        <div class="hero-metrics">
+          <div><strong>3</strong><span>precision tiers</span></div>
+          <div><strong>0</strong><span>floor assumptions</span></div>
+          <div><strong>11</strong><span>automated tests</span></div>
+          <div><strong>100%</strong><span>hardware optional</span></div>
+        </div>
+      </section>
+
+      <section class="section light" id="quickstart">
+        <div class="section-number">01 / QUICK START</div>
+        <div class="section-intro">
+          <h2>From clean checkout<br>to a living world.</h2>
+          <p>
+            The default build needs only CMake and a C++20 compiler. Heavy vision
+            libraries remain behind adapters, so the oracle, editor model, mobile
+            spool, and reconstruction policy are useful immediately.
+          </p>
+        </div>
+        <div class="steps">
+          <article class="step-card dark-card">
+            <span class="step-index">01</span>
+            <p class="card-label">VERIFY EVERYTHING</p>
+            <h3>Build the complete deterministic stack.</h3>
+            <div class="code-block">
+              <button class="copy" data-copy="./scripts/verify.ps1" aria-label="Copy verification command">COPY</button>
+              <code>./scripts/verify.ps1</code>
+            </div>
+            <p>Configures CMake, builds every C++ target, runs all unit and scenario tests, then validates this guide.</p>
+          </article>
+          <article class="step-card cyan-card">
+            <span class="step-index">02</span>
+            <p class="card-label">OPEN CREATIVE MODE</p>
+            <h3>Launch the native spatial editor.</h3>
+            <div class="code-block pale">
+              <button class="copy" data-copy="./build/lumen_editor_native.exe" aria-label="Copy editor command">COPY</button>
+              <code>./build/lumen_editor_native.exe</code>
+            </div>
+            <p>Windows gets a native graphical viewport. The portable CLI uses the same world transactions and key map.</p>
+          </article>
+          <article class="step-card paper-card">
+            <span class="step-index">03</span>
+            <p class="card-label">PROVE AN EDGE CASE</p>
+            <h3>Run the thin-sheet scenario.</h3>
+            <div class="code-block">
+              <button class="copy" data-copy="./build/lumen_sim.exe scenarios/05_continuous_space.sim" aria-label="Copy scenario command">COPY</button>
+              <code>./build/lumen_sim.exe scenarios/05_continuous_space.sim</code>
+            </div>
+            <p>A zero-thickness divider blocks visibility, disappears transactionally, and never creates a numbered level.</p>
+          </article>
+        </div>
+        <div class="success-strip">
+          <span class="pulse"></span>
+          <p><strong>Expected:</strong> 11 tests pass, the editor reports revisioned voxels/surfaces/components, and no device is contacted.</p>
+        </div>
+      </section>
+
+      <section class="section dark" id="structure">
+        <div class="section-number inverse">02 / STRUCTURE</div>
+        <div class="section-intro inverse">
+          <h2>Small cores.<br>Hard boundaries.</h2>
+          <p>
+            Performance-sensitive paths are C++. The deterministic core never reads
+            a clock or camera and never opens a socket. Everything uncertain arrives
+            through a narrow interface that can be replaced by a simulator.
+          </p>
+        </div>
+        <div class="architecture-flow" aria-label="Light Engine architecture">
+          <article>
+            <span>INPUT</span>
+            <h3>Capture</h3>
+            <p>Images, depth, RTSP, mobile frames, IMU, calibration hints.</p>
+            <code>IFrameSource</code>
+          </article>
+          <i aria-hidden="true">→</i>
+          <article>
+            <span>INFER</span>
+            <h3>Reconstruct</h3>
+            <p>Quality gates, pose, depth, semantics, sparse fusion, patches.</p>
+            <code>IInferenceBackend</code>
+          </article>
+          <i aria-hidden="true">→</i>
+          <article class="featured">
+            <span>TRUTH</span>
+            <h3>World</h3>
+            <p>Immutable snapshots, sparse cells, thin surfaces, entities.</p>
+            <code>IWorldStore</code>
+          </article>
+          <i aria-hidden="true">→</i>
+          <article>
+            <span>DECIDE</span>
+            <h3>Visibility</h3>
+            <p>Filter, fuse, raycast, reflect once, apply hysteresis.</p>
+            <code>ISpatialQuery</code>
+          </article>
+          <i aria-hidden="true">→</i>
+          <article>
+            <span>OUTPUT</span>
+            <h3>Adapters</h3>
+            <p>Shadow log, mock output, future Home Assistant and Matter.</p>
+            <code>IOutputAdapter</code>
+          </article>
+        </div>
+        <div class="target-map">
+          <div class="target-heading">
+            <span>THE BUILD GRAPH</span>
+            <p>Each target owns one reason to change.</p>
+          </div>
+          <div class="target-list">
+            <div><code>lumen_core</code><span>deterministic gaze, fusion, visibility, hysteresis</span></div>
+            <div><code>lumen_world</code><span>precision, snapshots, surfaces, entities, persistence</span></div>
+            <div><code>lumen_protocol</code><span>transport-neutral packets plus Protobuf contract</span></div>
+            <div><code>lumen_reconstruction</code><span>evidence policy, clutter filter, synthetic rendering</span></div>
+            <div><code>lumen_adapters</code><span>mock I/O, pairing, mobile capture spool</span></div>
+            <div><code>lumen_editor_model</code><span>tools, camera, key bindings, undo/redo</span></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section warm" id="world-model">
+        <div class="section-number">03 / WORLD MODEL</div>
+        <div class="section-intro">
+          <h2>A world without floors.</h2>
+          <p>
+            “First floor” and “second floor” are useful human labels, not geometry.
+            Light Engine stores positions, occupied volume, surfaces, and behaviors.
+            Elevation is just another coordinate.
+          </p>
+        </div>
+        <div class="world-principle">
+          <div class="principle-visual" aria-hidden="true">
+            <div class="axis y"><span>+Y</span></div>
+            <div class="axis x"><span>+X</span></div>
+            <div class="axis z"><span>+Z</span></div>
+            <div class="floating-sheet first"></div>
+            <div class="floating-sheet second"></div>
+            <div class="floating-sheet third"></div>
+            <div class="origin">0,0,0</div>
+          </div>
+          <div class="principle-copy">
+            <p class="kicker">THE INVARIANT</p>
+            <blockquote>
+              Any surface may exist at any position and orientation. No API asks
+              which floor owns it.
+            </blockquote>
+            <ul class="check-list">
+              <li><span>01</span><p><strong>Signed 64-bit chunks</strong> continue through negative and extreme coordinates.</p></li>
+              <li><span>02</span><p><strong>Camera-relative rendering</strong> keeps GPU precision stable in large worlds.</p></li>
+              <li><span>03</span><p><strong>SurfacePrimitive</strong> preserves a large sheet even when its thickness is below one voxel.</p></li>
+              <li><span>04</span><p><strong>Arbitrary slice planes</strong> inspect geometry without inventing levels.</p></li>
+            </ul>
+          </div>
+        </div>
+        <div class="precision-grid">
+          <article><span class="precision-cube base"></span><strong>5.0 cm</strong><small>BASE</small><p>Default sparse structure and broad authored blocks.</p></article>
+          <article><span class="precision-cube fine"></span><strong>2.5 cm</strong><small>FINE</small><p>Selected boundaries, openings, fixtures, and edit focus.</p></article>
+          <article><span class="precision-cube detail"></span><strong>1.25 cm</strong><small>DETAIL</small><p>Local refinement where evidence or the operator asks for it.</p></article>
+          <article class="surface-card"><span class="precision-line"></span><strong>≈ 0 cm</strong><small>SURFACE</small><p>Authoritative two-sided sheets for thin, large occluders.</p></article>
+        </div>
+        <div class="format-card">
+          <div>
+            <p class="kicker">ON DISK</p>
+            <h3>One inspectable <code>*.lumenworld</code> directory.</h3>
+            <p>Atomic saves, revision history, checksums, and disposable caches keep the important data obvious.</p>
+          </div>
+          <pre><code>studio.lumenworld/
+├── manifest.json          coordinate system + schema
+├── chunks/voxels.lvx     sparse TSDF / occupancy cells
+├── surfaces.lvs          thin polygonal surfaces
+├── entities.lve          doors, cameras, zones, furniture
+├── history/              reversible transactions
+├── captures/             referenced source manifests
+├── scenarios/            executable behavior cases
+└── cache/meshes/         safe to regenerate</code></pre>
+        </div>
+      </section>
+
+      <section class="section light" id="capture">
+        <div class="section-number">04 / CAPTURE + RECONSTRUCTION</div>
+        <div class="section-intro">
+          <h2>Images become evidence,<br>not unquestioned truth.</h2>
+          <p>
+            A quality-first walkthrough produces previews while it works, but only
+            commits geometry after pose, time, confidence, and viewpoint evidence
+            agree. RGB-only scans need a real scale anchor.
+          </p>
+        </div>
+        <div class="capture-sources">
+          <article><span class="source-icon">▧</span><h3>Image + video</h3><p>Saved files with optional calibration and depth companions.</p></article>
+          <article><span class="source-icon">◉</span><h3>Fixed RTSP</h3><p>Registered cameras propose changed regions over time.</p></article>
+          <article><span class="source-icon">▯</span><h3>Mobile guided</h3><p>AR hints, offline spool, resumable upload, live coarse preview.</p></article>
+          <article><span class="source-icon">⌁</span><h3>Synthetic</h3><p>Deterministic RGB and depth rendered from known test geometry.</p></article>
+        </div>
+        <ol class="pipeline-list">
+          <li><span>01</span><div><strong>Qualify frames</strong><p>Reject blur, darkness, duplicates, wild motion, and weak overlap.</p></div><b>LOCAL</b></li>
+          <li><span>02</span><div><strong>Recover pose + scale</strong><p>Use calibration, multi-view geometry, optional AR hints, and metric anchors.</p></div><b>QUALITY FIRST</b></li>
+          <li><span>03</span><div><strong>Infer depth + semantics</strong><p>Sensor depth wins; model output stays confidence-weighted and replaceable.</p></div><b>MODEL REGISTRY</b></li>
+          <li><span>04</span><div><strong>Fuse sparse volume</strong><p>TSDF, occupancy, provenance, surfaces, and major dynamic entities.</p></div><b>C++</b></li>
+          <li><span>05</span><div><strong>Publish a patch</strong><p>Preview immediately; commit only after evidence crosses the policy.</p></div><b>UNDOABLE</b></li>
+        </ol>
+        <div class="policy-console">
+          <div class="policy-header">
+            <span>LIVE PATCH GATE</span>
+            <span class="status-chip">HIGH CONFIDENCE AUTO-APPLY</span>
+          </div>
+          <div class="policy-body">
+            <div class="gauge"><i style="--value: 97%"></i><strong>0.97</strong><span>CONFIDENCE</span></div>
+            <div class="evidence">
+              <p><span>30 / 30</span> qualified frames</p>
+              <p><span>3.2 s</span> evidence duration</p>
+              <p><span>2</span> distinct viewpoints</p>
+              <p><span>stable</span> recovered pose</p>
+            </div>
+            <div class="decision">
+              <small>DECISION</small>
+              <strong>COMMIT</strong>
+              <p>One transaction · revision 42 → 43</p>
+            </div>
+          </div>
+          <p class="console-note">Lower confidence stays visible as a pending overlay. Movable objects update entities; unexplained static walls are never carved away.</p>
+        </div>
+        <div class="clutter-note">
+          <span class="pencil" aria-hidden="true"></span>
+          <div><p class="kicker">ELEGANT SELECTIVITY</p><h3>A pencil can remain a pencil—not 4,000 precious voxels.</h3></div>
+          <p>Small incidental components are suppressed unless persistent, structural, or explicitly locked. Large thin structure is preserved separately.</p>
+        </div>
+      </section>
+
+      <section class="section editor-section" id="editor">
+        <div class="section-number inverse">05 / CREATIVE EDITOR</div>
+        <div class="section-intro inverse">
+          <h2>Advanced creative mode,<br>with engineering memory.</h2>
+          <p>
+            Every brush stroke, component movement, camera edit, and ML patch is a
+            transaction. The view can be blocky when you build and smooth when you
+            inspect—without changing the authoritative world.
+          </p>
+        </div>
+        <div class="editor-window" role="img" aria-label="Mockup of the native Light Engine spatial editor">
+          <div class="editor-titlebar">
+            <span class="mini-brand">LE</span>
+            <span>SPATIAL TWIN / CREATIVE EDITOR</span>
+            <div class="editor-tools"><b>1 SELECT</b><b>2 ADD</b><b>3 ERASE</b><b>4 PAINT</b><b>5 COMPONENT</b></div>
+          </div>
+          <div class="editor-body">
+            <div class="editor-scene">
+              <div class="editor-grid"></div>
+              <div class="editor-sheet"></div>
+              <div class="editor-wall a"></div>
+              <div class="editor-wall b"></div>
+              <div class="editor-door"><span>STUDIO DOOR</span></div>
+              <div class="editor-camera"><i></i><span>CAM 02 · 72°</span></div>
+              <div class="selection-box"></div>
+              <div class="scene-label">ARBITRARY SLICE · Y 1.50 M</div>
+            </div>
+            <aside class="editor-inspector">
+              <p>WORLD INSPECTOR</p>
+              <dl>
+                <div><dt>REVISION</dt><dd>43</dd></div>
+                <div><dt>VIEW</dt><dd class="accent">VOXELS</dd></div>
+                <div><dt>TOOL</dt><dd class="orange">COMPONENT</dd></div>
+                <div><dt>PRECISION</dt><dd>2.5 CM</dd></div>
+              </dl>
+              <hr>
+              <p>CAMERA / CAM 02</p>
+              <label>POSITION <span>2.4, 2.1, −3.8</span></label>
+              <label>HORIZONTAL FOV <span>72°</span></label>
+              <div class="fake-slider"><i></i></div>
+              <label>CALIBRATION <span class="good">STABLE</span></label>
+              <hr>
+              <p>HISTORY</p>
+              <div class="history"><span>43</span><p><b>Door open 64%</b>operator</p></div>
+              <div class="history"><span>42</span><p><b>Reconstruction patch</b>30 frames</p></div>
+              <div class="history"><span>41</span><p><b>Paint structure</b>84 cells</p></div>
+            </aside>
+          </div>
+          <div class="editor-status"><span>WORLD SPACE · RIGHT-HANDED · Y-UP</span><span>60 FPS</span><span>SIMULATION PAUSED</span></div>
+        </div>
+        <div class="editor-features">
+          <article><span>BUILD</span><h3>Voxel precision, smooth result.</h3><p>Add, erase, fill, paint, and refine at 5, 2.5, or 1.25 cm. Toggle presentation without rewriting data.</p></article>
+          <article><span>BEHAVE</span><h3>Doors are components.</h3><p>Hinge, slide, animate, collide, occlude, and drive a normalized parameter from simulation.</p></article>
+          <article><span>OBSERVE</span><h3>Cameras are editable geometry.</h3><p>Move the pose, set focal length or FOV, inspect the frustum, and bind a synthetic or live source.</p></article>
+          <article><span>RECOVER</span><h3>Everything meaningful is undoable.</h3><p>Manual edits and high-confidence ML patches share the same revisioned transaction history.</p></article>
+        </div>
+      </section>
+
+      <section class="section warm" id="commands">
+        <div class="section-number">06 / COMMAND MAP</div>
+        <div class="section-intro">
+          <h2>Fast hands.<br>Clear intent.</h2>
+          <p>The default bindings favor familiar 3D-editor muscle memory and remain data-driven for remapping.</p>
+        </div>
+        <div class="key-map">
+          <div class="movement-keys">
+            <span class="key q">Q<small>DOWN</small></span>
+            <span class="key w">W<small>FORWARD</small></span>
+            <span class="key e">E<small>UP</small></span>
+            <span class="key a">A<small>LEFT</small></span>
+            <span class="key s">S<small>BACK</small></span>
+            <span class="key d">D<small>RIGHT</small></span>
+          </div>
+          <div class="key-groups">
+            <article><p>TOOLS</p><div><kbd>1</kbd><span>Select</span><kbd>2</kbd><span>Add</span><kbd>3</kbd><span>Erase</span><kbd>4</kbd><span>Paint</span><kbd>5</kbd><span>Components</span><kbd>6</kbd><span>Zones</span></div></article>
+            <article><p>TRANSFORM</p><div><kbd>G</kbd><span>Translate</span><kbd>R</kbd><span>Rotate</span><kbd>S</kbd><span>Scale</span><kbd>F</kbd><span>Focus</span></div></article>
+            <article><p>WORLD</p><div><kbd>`</kbd><span>Voxel / smooth</span><kbd>[ ]</kbd><span>Brush size</span><kbd>C</kbd><span>Camera preview</span><kbd>P</kbd><span>Play / pause</span></div></article>
+            <article><p>HISTORY</p><div><kbd>Ctrl Z</kbd><span>Undo</span><kbd>Ctrl Y</kbd><span>Redo</span><kbd>Del</kbd><span>Delete selection</span></div></article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section light" id="simulation">
+        <div class="section-number">07 / HARDWARE-FREE SIMULATION</div>
+        <div class="section-intro">
+          <h2>Inject the event<br>where it matters.</h2>
+          <p>
+            Test a raw frame, an inference result, a reconstruction proposal, a
+            camera move, a door state, a mirror ghost, a visibility decision, or
+            a failing light adapter. The physical system is just one future source.
+          </p>
+        </div>
+        <div class="simulation-layers">
+          <div><span>01</span><strong>SYNTHETIC FRAME</strong><small>RGB + DEPTH</small></div>
+          <i>↓</i>
+          <div><span>02</span><strong>OBSERVATION</strong><small>POSE + GAZE</small></div>
+          <i>↓</i>
+          <div><span>03</span><strong>WORLD PATCH</strong><small>PENDING / COMMIT</small></div>
+          <i>↓</i>
+          <div><span>04</span><strong>VISIBILITY</strong><small>DIRECT / MIRROR</small></div>
+          <i>↓</i>
+          <div><span>05</span><strong>LIGHT COMMAND</strong><small>MOCK / SHADOW</small></div>
+        </div>
+        <div class="scenario-console">
+          <div class="scenario-tabs" role="tablist" aria-label="Scenario examples">
+            <button role="tab" aria-selected="true" aria-controls="scenario-code" data-scenario="sheet">THIN SHEET</button>
+            <button role="tab" aria-selected="false" aria-controls="scenario-code" data-scenario="patch">LIVE PATCH</button>
+            <button role="tab" aria-selected="false" aria-controls="scenario-code" data-scenario="mirror">MIRROR GHOST</button>
+            <button role="tab" aria-selected="false" aria-controls="scenario-code" data-scenario="door">DYNAMIC DOOR</button>
+          </div>
+          <div class="scenario-content">
+            <div class="scenario-meta">
+              <p class="kicker">EXECUTABLE REQUIREMENT</p>
+              <h3 id="scenario-title">No level numbers. Just a sheet at Y=1.5m.</h3>
+              <p id="scenario-description">The observation is valid below the sheet, but gaze cannot reach the zone until the surface becomes inactive.</p>
+              <div><span>VIRTUAL TIME</span><strong id="scenario-time">175 ms</strong></div>
+              <div><span>ASSERTIONS</span><strong id="scenario-assertions">6 / 6</strong></div>
+            </div>
+            <pre id="scenario-code" tabindex="0"><code>world min=-10,-10,-10 max=10,10,10
+camera id=below pos=0,0.5,0
+zone id=above min=-1,2,-1 max=1,3,1 on_ms=75ms
+obstacle id=thin_sheet min=-3,1.5,-3 max=3,1.5,3
+
+at 0 observe camera=below actor=test pos=0,1,0 \
+    gaze=0,1,0 confidence=0.99 posture=standing
+at 0 expect tracks=1 visible=-
+
+at 100ms obstacle id=thin_sheet active=false
+at 100ms expect visible=above light=above:pending_on
+at 175ms expect light=above:on command=above:on</code></pre>
+          </div>
+        </div>
+        <div class="scenario-run">
+          <div><p class="kicker">RUN IT</p><h3>Every <code>.sim</code> file is a CTest case.</h3></div>
+          <div class="code-block">
+            <button class="copy" data-copy="./build/lumen_sim.exe scenarios/05_continuous_space.sim --trace work/sheet.jsonl" aria-label="Copy trace command">COPY</button>
+            <code>./build/lumen_sim.exe scenarios/05_continuous_space.sim --trace work/sheet.jsonl</code>
+          </div>
+        </div>
+      </section>
+
+      <section class="section dark" id="operations">
+        <div class="section-number inverse">08 / OPERATIONS</div>
+        <div class="section-intro inverse">
+          <h2>Local by default.<br>Explicit at every boundary.</h2>
+          <p>
+            Captures stay local unless a paired worker is selected. Remote workers
+            use the same contract as the local process. Model licenses and hashes
+            belong in manifests, not tribal knowledge.
+          </p>
+        </div>
+        <div class="operations-grid">
+          <article>
+            <span>LOCAL FIRST</span>
+            <h3>Frames do not wander.</h3>
+            <p>Capture directories, credentials, generated meshes, model weights, and traces are ignored by Git. Remote upload needs a paired worker and an explicit job.</p>
+          </article>
+          <article>
+            <span>RESUMABLE</span>
+            <h3>A network failure is boring.</h3>
+            <p>The phone keeps full-quality frames until acknowledgment. Preview loss never stops recording, and stale chunk revisions are discarded.</p>
+          </article>
+          <article>
+            <span>LICENSED</span>
+            <h3>Models are replaceable packages.</h3>
+            <p>The runtime selects a declared inference provider. Restricted weights are not silently bundled, and synthetic inference keeps tests independent.</p>
+          </article>
+          <article>
+            <span>OBSERVABLE</span>
+            <h3>Every decision has a reason.</h3>
+            <p>Rejected observations, pending patches, camera election, visible observers, light commands, and adapter retries can be traced and replayed.</p>
+          </article>
+        </div>
+        <div class="finish-card">
+          <div>
+            <p class="kicker">THE DAILY LOOP</p>
+            <h2>Edit. Simulate. Verify. Commit.</h2>
+            <p>Keep behavior executable and the spatial model revisioned. Hardware can arrive when the software already knows how it should behave.</p>
+          </div>
+          <ol>
+            <li><span>1</span>Make one world or behavior change.</li>
+            <li><span>2</span>Add or update its deterministic scenario.</li>
+            <li><span>3</span>Run <code>./scripts/verify.ps1</code>.</li>
+            <li><span>4</span>Inspect the trace or native editor.</li>
+            <li><span>5</span>Commit the coherent change.</li>
+          </ol>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <a class="brand footer-brand" href="#top">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span><strong>LIGHT ENGINE</strong><small>ROBUST BY CONTRACT</small></span>
+      </a>
+      <p>Continuous spatial twin · deterministic visibility · hardware-free confidence</p>
+      <a href="#top">Back to top ↑</a>
+    </footer>
+
+    <template id="scenario-sheet"><code>world min=-10,-10,-10 max=10,10,10
+camera id=below pos=0,0.5,0
+zone id=above min=-1,2,-1 max=1,3,1 on_ms=75ms
+obstacle id=thin_sheet min=-3,1.5,-3 max=3,1.5,3
+
+at 0 observe camera=below actor=test pos=0,1,0 \
+    gaze=0,1,0 confidence=0.99 posture=standing
+at 0 expect tracks=1 visible=-
+
+at 100ms obstacle id=thin_sheet active=false
+at 100ms expect visible=above light=above:pending_on
+at 175ms expect light=above:on command=above:on</code></template>
+    <template id="scenario-patch"><code>at 0 patch id=weak confidence=0.70 frames=30 \
+    span=3s viewpoints=2 metric_depth=false \
+    pose_stable=true edits=1
+at 0 expect patch=pending
+
+at 1s patch id=strong confidence=0.97 frames=30 \
+    span=3s viewpoints=2 metric_depth=false \
+    pose_stable=true edits=1
+at 1s expect patch=committed revision=1
+
+at 2s undo_patch
+at 2s expect revision=0</code></template>
+    <template id="scenario-mirror"><code>camera id=cam pos=1,1.5,1
+obstacle id=mirror min=0,0,3 max=4,3,3.05 \
+    material=mirror dynamic=false
+
+at 0 observe camera=cam actor=ghost \
+    pos=1,1,5 gaze=0,0,1 confidence=0.99
+at 0 expect tracks=0 rejected=1 visible=-
+
+# Mirror ghosts are rejected before camera election.</code></template>
+    <template id="scenario-door"><code>obstacle id=door min=4,0,3 max=4.2,2.5,4 \
+    material=solid dynamic=true active=true
+
+# Sensor proof may carve only this dynamic component,
+# only inside this frame's camera-to-person corridor.
+at 0 observe camera=hall actor=alex pos=6,1.6,3.5 \
+    gaze=1,0,0 confidence=0.96
+at 0 expect tracks=1 corridors=1
+
+at 50ms frame
+at 50ms expect corridors=0</code></template>
+  </body>
+</html>

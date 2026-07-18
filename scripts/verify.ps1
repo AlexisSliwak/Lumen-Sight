@@ -20,5 +20,20 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 & ctest --test-dir $Build --output-on-failure
-exit $LASTEXITCODE
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+$Guide = Join-Path $Root "guide-site"
+if (Get-Command npm -ErrorAction SilentlyContinue) {
+    Push-Location $Guide
+    try {
+        & npm test
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } finally {
+        Pop-Location
+    }
+} else {
+    Write-Warning "npm was not found; static guide tests were skipped."
+}
+
+Write-Host "Light Engine verification passed." -ForegroundColor Green
+exit 0

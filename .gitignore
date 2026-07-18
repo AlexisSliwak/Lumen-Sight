@@ -1,9 +1,26 @@
 # C++ build products and runtime traces
 /build/
 /work/
+/.cache/
+*.trace.jsonl
+*.lumenworld/cache/
+*.lumenworld/captures/
 
 # Packaged deliverables are reproducible from source
 /outputs/
+
+# Large/private spatial and ML inputs
+/captures/
+/models/*.onnx
+/models/*.engine
+/models/*.bin
+*.heic
+*.depth
+
+# Mobile build products
+/mobile/.dart_tool/
+/mobile/build/
+/mobile/.flutter-plugins*
 
 # Editor and OS noise
 .DS_Store
@@ -15,4 +32,6 @@ Thumbs.db
 # Local environment files
 .env
 .env.*
-
+*.pem
+*.key
+credentials.json

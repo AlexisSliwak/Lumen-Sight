@@ -1,0 +1,16 @@
+# Patch events exercise reconstruction evidence without any image, camera,
+# network, GPU, or model hardware.
+world min=0,0,0 max=5,5,5
+camera id=cam pos=0,1,0
+zone id=zone min=3,0,0 max=4,2,1 category=task on_ms=0 off_ms=2s
+
+at 0 patch id=weak confidence=0.70 frames=30 span=3s viewpoints=2 \
+    metric_depth=false pose_stable=true edits=1
+at 0 expect patch=pending
+
+at 1s patch id=strong confidence=0.97 frames=30 span=3s viewpoints=2 \
+    metric_depth=false pose_stable=true edits=1
+at 1s expect patch=committed revision=1
+
+at 2s undo_patch
+at 2s expect revision=0

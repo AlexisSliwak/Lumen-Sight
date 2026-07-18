@@ -1,0 +1,14 @@
+# A large, zero-thickness horizontal sheet is ordinary geometry. It is not a
+# floor and it has no level number. The legacy simulator models its exact plane
+# as a zero-thickness obstacle while lumen_world retains its polygon vertices.
+world min=-10,-10,-10 max=10,10,10
+camera id=below pos=0,0.5,0
+zone id=above min=-1,2,-1 max=1,3,1 category=task on_ms=75ms off_ms=2s
+obstacle id=thin_sheet min=-3,1.5,-3 max=3,1.5,3 material=solid dynamic=false active=true
+
+at 0 observe camera=below actor=test pos=0,1,0 gaze=0,1,0 confidence=0.99 posture=standing
+at 0 expect tracks=1 visible=-
+
+at 100ms obstacle id=thin_sheet active=false
+at 100ms expect visible=above light=above:pending_on
+at 175ms expect light=above:on command=above:on

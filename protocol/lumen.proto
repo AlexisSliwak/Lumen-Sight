@@ -1,0 +1,93 @@
+syntax = "proto3";
+
+package lumen.protocol.v1;
+
+message Vec3 {
+  double x = 1;
+  double y = 2;
+  double z = 3;
+}
+
+message CameraIntrinsics {
+  uint32 width = 1;
+  uint32 height = 2;
+  double focal_x = 3;
+  double focal_y = 4;
+  double principal_x = 5;
+  double principal_y = 6;
+  double near_m = 7;
+  double far_m = 8;
+}
+
+message Pose {
+  Vec3 position = 1;
+  Vec3 rotation_euler_degrees = 2;
+}
+
+message FramePacket {
+  string session_id = 1;
+  string capture_id = 2;
+  string camera_id = 3;
+  sint64 monotonic_timestamp_ns = 4;
+  string rgb_uri = 5;
+  optional string depth_uri = 6;
+  CameraIntrinsics intrinsics = 7;
+  optional Pose world_pose_hint = 8;
+  Vec3 linear_acceleration = 9;
+  Vec3 angular_velocity = 10;
+  double pose_confidence = 11;
+  bool metric_depth = 12;
+}
+
+message PersonObservation {
+  string camera_id = 1;
+  string track_hint = 2;
+  sint64 monotonic_timestamp_ns = 3;
+  Vec3 head_position_camera = 4;
+  Vec3 head_position_world = 5;
+  Vec3 gaze_world = 6;
+  string posture = 7;
+  double face_confidence = 8;
+  double pose_confidence = 9;
+}
+
+message ChunkKey {
+  sint64 x = 1;
+  sint64 y = 2;
+  sint64 z = 3;
+  uint32 precision = 4;
+}
+
+message PreviewVertex {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+  fixed32 rgba = 4;
+}
+
+message PreviewChunk {
+  uint64 world_revision = 1;
+  ChunkKey chunk = 2;
+  uint32 lod = 3;
+  repeated PreviewVertex vertices = 4;
+  repeated uint32 indices = 5;
+}
+
+message WorldPatch {
+  string transaction_id = 1;
+  uint64 base_revision = 2;
+  double confidence = 3;
+  uint32 qualified_frames = 4;
+  sint64 evidence_span_ns = 5;
+  uint32 distinct_viewpoints = 6;
+  bool metric_depth = 7;
+  bool pose_stable = 8;
+  bytes edit_payload = 9;
+}
+
+message Empty {}
+
+service ReconstructionWorker {
+  rpc SubmitFrames(stream FramePacket) returns (stream WorldPatch);
+  rpc StreamPreview(Empty) returns (stream PreviewChunk);
+}
