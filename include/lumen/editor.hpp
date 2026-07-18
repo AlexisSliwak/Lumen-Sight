@@ -61,6 +61,10 @@ public:
         const Vec3& localDirection,
         double deltaSeconds,
         double speedMultiplier = 1.0);
+    void rotateCameraView(
+        double horizontalPixels,
+        double verticalPixels,
+        double degreesPerPixel = 0.25);
     void setCamera(EditorCamera camera);
     void setSelection(std::optional<std::string> id);
     void addVoxel(const Vec3& point, SemanticClass semantic = SemanticClass::Structure);
@@ -88,5 +92,8 @@ private:
     const EditorCamera& camera,
     Vec3& start,
     Vec3& end);
+[[nodiscard]] std::vector<Vec3> clipPolygonToCameraDepth(
+    const EditorCamera& camera,
+    const std::vector<Vec3>& vertices);
 
 } // namespace lumen

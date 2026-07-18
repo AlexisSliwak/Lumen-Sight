@@ -219,6 +219,10 @@ void testEditorAndDoor() {
             "simultaneous forward and right input should move diagonally");
     require(std::abs(lumen::length(diagonalDelta) - camera.moveSpeedMps) < 1e-9,
             "diagonal movement should be normalized to the configured speed");
+    const double pitchBeforeDrag = editor.camera().rotationEulerDegrees.x;
+    editor.rotateCameraView(0.0, 20.0);
+    require(editor.camera().rotationEulerDegrees.x < pitchBeforeDrag,
+            "dragging the middle mouse downward should rotate the view downward");
     lumen::EditorCamera clippingCamera;
     clippingCamera.position = {};
     clippingCamera.rotationEulerDegrees = {};
@@ -234,6 +238,19 @@ void testEditorAndDoor() {
     require(!lumen::clipSegmentToCameraDepth(
                 clippingCamera, hiddenStart, hiddenEnd),
             "a grid segment fully behind the camera should be rejected");
+    const std::vector<lumen::Vec3> clippedPolygon =
+        lumen::clipPolygonToCameraDepth(clippingCamera, {
+            {-1.0, -1.0, -1.0},
+            {1.0, -1.0, -1.0},
+            {1.0, 1.0, 2.0},
+            {-1.0, 1.0, 2.0},
+        });
+    require(clippedPolygon.size() >= 3,
+            "a surface crossing the camera should be clipped, not discarded");
+    for (const lumen::Vec3& vertex : clippedPolygon) {
+        require(vertex.z >= clippingCamera.nearM - 1e-9,
+                "clipped surface vertices should remain beyond the near plane");
+    }
     editor.addVoxel({0.0, 0.0, 0.0});
     editor.handleKey("`");
     editor.placeComponent({

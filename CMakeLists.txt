@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(lumen_sight
-    VERSION 0.2.3
+    VERSION 0.2.4
     DESCRIPTION "Continuous spatial twin and deterministic visibility simulator"
     LANGUAGES CXX)
 
@@ -88,7 +88,9 @@ lumen_target(lumen_editor)
 
 if(WIN32)
     add_executable(lumen_editor_native WIN32 src/editor_win32.cpp)
-    target_link_libraries(lumen_editor_native PRIVATE lumen_editor_model user32 gdi32)
+    target_link_libraries(
+        lumen_editor_native PRIVATE
+            lumen_editor_model user32 gdi32 msimg32 dwmapi)
     lumen_target(lumen_editor_native)
 endif()
 

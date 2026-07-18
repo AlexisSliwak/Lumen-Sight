@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.4
+
+- Corrected vertical middle-mouse camera rotation to follow the drag direction.
+- Replaced timer-driven movement with a fixed 120 Hz input simulation and
+  compositor-synchronized presentation.
+- Stabilized camera-following grid endpoints on world coordinates to remove
+  sliding and line churn while moving.
+- Added near/far polygon clipping and a translucent contact treatment for
+  surfaces intersecting the camera.
+
 ## 0.2.3
 
 - Replaced discrete Windows key-repeat movement with a 60 Hz held-key input

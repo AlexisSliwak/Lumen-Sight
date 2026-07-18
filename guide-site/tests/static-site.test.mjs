@@ -22,6 +22,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /MMB drag/);
   assert.match(html, /Use active tool/);
   assert.match(html, /XY, XZ, and YZ grids/);
+  assert.match(html, /clipped translucent overlay/);
   assert.match(html, /05_continuous_space\.sim/);
   assert.match(html, /aria-label="Guide sections"/);
   assert.match(html, /aria-controls="scenario-code"/);

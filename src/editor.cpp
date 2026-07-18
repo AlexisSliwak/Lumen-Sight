@@ -70,6 +70,50 @@ bool clipSegmentToCameraDepth(
     return true;
 }
 
+std::vector<Vec3> clipPolygonToCameraDepth(
+    const EditorCamera& camera,
+    const std::vector<Vec3>& vertices) {
+    const EditorCameraBasis basis = cameraBasis(camera);
+    const auto depth = [&](const Vec3& point) {
+        return dot(point - camera.position, basis.forward);
+    };
+    const auto clipPlane = [&](const std::vector<Vec3>& input,
+                               double boundary,
+                               bool keepGreater) {
+        std::vector<Vec3> output;
+        if (input.empty()) return output;
+        output.reserve(input.size() + 2);
+        Vec3 previous = input.back();
+        double previousDepth = depth(previous);
+        bool previousInside = keepGreater
+            ? previousDepth >= boundary
+            : previousDepth <= boundary;
+        for (const Vec3& current : input) {
+            const double currentDepth = depth(current);
+            const bool currentInside = keepGreater
+                ? currentDepth >= boundary
+                : currentDepth <= boundary;
+            if (currentInside != previousInside) {
+                const double denominator = currentDepth - previousDepth;
+                if (std::abs(denominator) > 1e-12) {
+                    const double amount =
+                        (boundary - previousDepth) / denominator;
+                    output.push_back(previous + (current - previous) * amount);
+                }
+            }
+            if (currentInside) output.push_back(current);
+            previous = current;
+            previousDepth = currentDepth;
+            previousInside = currentInside;
+        }
+        return output;
+    };
+
+    const std::vector<Vec3> nearClipped =
+        clipPlane(vertices, camera.nearM, true);
+    return clipPlane(nearClipped, camera.farM, false);
+}
+
 EditorSession::EditorSession(IWorldStore& store)
     : store_(store),
       keyBindings_({
@@ -171,6 +215,23 @@ void EditorSession::moveCameraLocal(
         * deltaSeconds * speedMultiplier;
     camera_.position = camera_.position + worldDirection * distance;
     status_.message = "Camera moving";
+}
+
+void EditorSession::rotateCameraView(
+    double horizontalPixels,
+    double verticalPixels,
+    double degreesPerPixel) {
+    if (!std::isfinite(horizontalPixels)
+        || !std::isfinite(verticalPixels)
+        || !std::isfinite(degreesPerPixel)) {
+        throw std::invalid_argument("Camera rotation input must be finite");
+    }
+    camera_.rotationEulerDegrees.y += horizontalPixels * degreesPerPixel;
+    // Dragging downward rotates the view downward; screen Y grows downward.
+    camera_.rotationEulerDegrees.x -= verticalPixels * degreesPerPixel;
+    camera_.rotationEulerDegrees.x =
+        std::clamp(camera_.rotationEulerDegrees.x, -89.0, 89.0);
+    status_.message = "Camera updated";
 }
 
 void EditorSession::setCamera(EditorCamera camera) {
