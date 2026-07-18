@@ -201,6 +201,17 @@ void testSyntheticRenderer() {
 void testEditorAndDoor() {
     lumen::InMemoryWorldStore store;
     lumen::EditorSession editor(store);
+    lumen::EditorCamera camera;
+    camera.position = {};
+    camera.rotationEulerDegrees = {0.0, 90.0, 0.0};
+    editor.setCamera(camera);
+    const lumen::EditorCameraBasis basis = lumen::cameraBasis(editor.camera());
+    require(std::abs(lumen::dot(basis.forward, basis.right)) < 1e-9,
+            "editor camera basis should be orthogonal");
+    editor.handleKey("W", 1.0);
+    require(editor.camera().position.x > 2.99
+                && std::abs(editor.camera().position.z) < 1e-9,
+            "forward movement should follow the visible camera heading");
     editor.addVoxel({0.0, 0.0, 0.0});
     editor.handleKey("`");
     editor.placeComponent({

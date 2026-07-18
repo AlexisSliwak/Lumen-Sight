@@ -27,6 +27,24 @@ std::string toString(DisplayMode value) {
     return "unknown";
 }
 
+EditorCameraBasis cameraBasis(const EditorCamera& camera) {
+    constexpr double radians = 3.14159265358979323846 / 180.0;
+    const double pitch = camera.rotationEulerDegrees.x * radians;
+    const double yaw = camera.rotationEulerDegrees.y * radians;
+    const Vec3 forward{
+        std::sin(yaw) * std::cos(pitch),
+        std::sin(pitch),
+        std::cos(yaw) * std::cos(pitch),
+    };
+    const Vec3 right{std::cos(yaw), 0.0, -std::sin(yaw)};
+    const Vec3 up{
+        -std::sin(yaw) * std::sin(pitch),
+        std::cos(pitch),
+        -std::cos(yaw) * std::sin(pitch),
+    };
+    return {right, up, forward};
+}
+
 EditorSession::EditorSession(IWorldStore& store)
     : store_(store),
       keyBindings_({
@@ -61,10 +79,12 @@ std::string EditorSession::transactionId() {
 
 void EditorSession::handleKey(const std::string& key, double deltaSeconds) {
     const double step = camera_.moveSpeedMps * std::max(0.0, deltaSeconds);
-    if (key == "W") camera_.position.z += step;
-    else if (key == "S") camera_.position.z -= step;
-    else if (key == "A") camera_.position.x -= step;
-    else if (key == "D") camera_.position.x += step;
+    const EditorCameraBasis basis = cameraBasis(camera_);
+    const Vec3 horizontalForward = normalized({basis.forward.x, 0.0, basis.forward.z});
+    if (key == "W") camera_.position = camera_.position + horizontalForward * step;
+    else if (key == "S") camera_.position = camera_.position - horizontalForward * step;
+    else if (key == "A") camera_.position = camera_.position - basis.right * step;
+    else if (key == "D") camera_.position = camera_.position + basis.right * step;
     else if (key == "Q") camera_.position.y -= step;
     else if (key == "E") camera_.position.y += step;
     else if (key == "1") status_.tool = EditorTool::Select;
@@ -115,6 +135,9 @@ void EditorSession::setCamera(EditorCamera camera) {
 
 void EditorSession::setSelection(std::optional<std::string> id) {
     status_.selection = std::move(id);
+    status_.message = status_.selection
+        ? "Selected " + *status_.selection
+        : "Selection cleared";
 }
 
 void EditorSession::addVoxel(const Vec3& point, SemanticClass semantic) {

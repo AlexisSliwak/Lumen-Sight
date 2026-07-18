@@ -22,11 +22,17 @@ enum class DisplayMode { Voxels, Smooth };
 
 struct EditorCamera {
     Vec3 position{4.0, 3.0, -6.0};
-    Vec3 rotationEulerDegrees{-12.0, 0.0, 0.0};
+    Vec3 rotationEulerDegrees{-20.0, -34.0, 0.0};
     double horizontalFovDegrees{70.0};
     double nearM{0.05};
     double farM{500.0};
     double moveSpeedMps{3.0};
+};
+
+struct EditorCameraBasis {
+    Vec3 right;
+    Vec3 up;
+    Vec3 forward;
 };
 
 struct EditorStatus {
@@ -73,5 +79,6 @@ private:
 
 [[nodiscard]] std::string toString(EditorTool value);
 [[nodiscard]] std::string toString(DisplayMode value);
+[[nodiscard]] EditorCameraBasis cameraBasis(const EditorCamera& camera);
 
 } // namespace lumen

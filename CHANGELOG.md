@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.2
+
+- Replaced the fixed isometric demo projection with a camera-relative
+  perspective viewport, so camera movement and FOV edits visibly affect the
+  scene.
+- Added middle-mouse view rotation, active-tool cursor previews, highlighted
+  tool selection, viewport picking, voxel/material editing, component and zone
+  placement, and interactive door toggling.
+- Added camera-basis and camera-relative movement regression coverage.
+
 ## 0.2.1
 
 - Statically link the GCC, C++, and threading runtimes in MinGW executables by

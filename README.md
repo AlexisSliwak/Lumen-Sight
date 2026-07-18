@@ -45,6 +45,12 @@ On Windows, launch the graphical creative editor directly:
 ./build/lumen_editor_native.exe
 ```
 
+The native viewport is interactive: hold the middle mouse button and drag to
+rotate the view, use `WASD` plus `Q/E` to move, and scroll to change FOV.
+Choose tools with `1`–`6`, then left-click in the viewport to select, add,
+erase, paint, or place components and light zones. Clicking a selected door
+again toggles it open or closed.
+
 The portable editor exposes the same transactions and controls:
 
 ```powershell

@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace {
@@ -28,7 +30,11 @@ struct App {
     int width{1280};
     int height{760};
     POINT lastMouse{};
-    bool looking{};
+    POINT mouse{};
+    bool rotatingView{};
+    bool mouseInViewport{};
+    std::uint64_t nextComponent{1};
+    std::uint64_t nextZone{1};
 
     App()
         : store([] {
@@ -96,17 +102,75 @@ void text(HDC dc, int x, int y, const std::string& value,
     DeleteObject(font);
 }
 
-POINT project(const lumen::Vec3& point, const RECT& viewport) {
-    const double scale = std::min(
-        static_cast<double>(viewport.right - viewport.left) / 12.0,
-        static_cast<double>(viewport.bottom - viewport.top) / 8.0);
+struct ProjectedPoint {
+    POINT screen{};
+    double depth{};
+};
+
+std::optional<ProjectedPoint> project(const lumen::Vec3& point, const RECT& viewport) {
+    const lumen::EditorCamera& camera = gApp->editor.camera();
+    const lumen::EditorCameraBasis basis = lumen::cameraBasis(camera);
+    const lumen::Vec3 relative = point - camera.position;
+    const double depth = lumen::dot(relative, basis.forward);
+    if (depth <= camera.nearM || depth >= camera.farM) return std::nullopt;
+
+    constexpr double radians = 3.14159265358979323846 / 180.0;
+    const double width = static_cast<double>(viewport.right - viewport.left);
+    const double focal = width
+        / (2.0 * std::tan(camera.horizontalFovDegrees * radians * 0.5));
     const double centerX = (viewport.left + viewport.right) * 0.5;
-    const double centerY = (viewport.top + viewport.bottom) * 0.57;
-    return {
-        static_cast<LONG>(centerX + (point.x - point.z) * scale * 0.72),
-        static_cast<LONG>(centerY + (point.x + point.z) * scale * 0.34
-                          - point.y * scale),
+    const double centerY = (viewport.top + viewport.bottom) * 0.5;
+    return ProjectedPoint{{
+        static_cast<LONG>(centerX + lumen::dot(relative, basis.right) * focal / depth),
+        static_cast<LONG>(centerY - lumen::dot(relative, basis.up) * focal / depth),
+    }, depth};
+}
+
+void line3d(HDC dc, const lumen::Vec3& start, const lumen::Vec3& end,
+            const RECT& viewport, COLORREF color, int width = 1) {
+    const auto projectedStart = project(start, viewport);
+    const auto projectedEnd = project(end, viewport);
+    if (!projectedStart || !projectedEnd) return;
+    line(dc, projectedStart->screen.x, projectedStart->screen.y,
+         projectedEnd->screen.x, projectedEnd->screen.y, color, width);
+}
+
+void drawAabb(HDC dc, const lumen::Aabb& bounds, const RECT& viewport,
+              COLORREF color, int width = 1) {
+    lumen::Vec3 corners[8]{};
+    for (int index = 0; index < 8; ++index) {
+        corners[index] = {
+            (index & 1) != 0 ? bounds.max.x : bounds.min.x,
+            (index & 2) != 0 ? bounds.max.y : bounds.min.y,
+            (index & 4) != 0 ? bounds.max.z : bounds.min.z,
+        };
+    }
+    constexpr int edges[12][2]{
+        {0, 1}, {0, 2}, {0, 4}, {1, 3}, {1, 5}, {2, 3},
+        {2, 6}, {3, 7}, {4, 5}, {4, 6}, {5, 7}, {6, 7},
     };
+    for (const auto& edge : edges) {
+        line3d(dc, corners[edge[0]], corners[edge[1]], viewport, color, width);
+    }
+}
+
+std::optional<lumen::Vec3> mouseGroundPoint(const RECT& viewport, const POINT& mouse) {
+    const lumen::EditorCamera& camera = gApp->editor.camera();
+    const lumen::EditorCameraBasis basis = lumen::cameraBasis(camera);
+    constexpr double radians = 3.14159265358979323846 / 180.0;
+    const double width = static_cast<double>(viewport.right - viewport.left);
+    const double focal = width
+        / (2.0 * std::tan(camera.horizontalFovDegrees * radians * 0.5));
+    const double centerX = (viewport.left + viewport.right) * 0.5;
+    const double centerY = (viewport.top + viewport.bottom) * 0.5;
+    const double cameraX = (static_cast<double>(mouse.x) - centerX) / focal;
+    const double cameraY = -(static_cast<double>(mouse.y) - centerY) / focal;
+    const lumen::Vec3 direction = lumen::normalized(
+        basis.forward + basis.right * cameraX + basis.up * cameraY);
+    if (std::abs(direction.y) < 1e-8) return std::nullopt;
+    const double distance = -camera.position.y / direction.y;
+    if (distance <= camera.nearM || distance >= camera.farM) return std::nullopt;
+    return camera.position + direction * distance;
 }
 
 void drawDiamond(HDC dc, const POINT& center, int radius, COLORREF color) {
@@ -129,20 +193,34 @@ void drawDiamond(HDC dc, const POINT& center, int radius, COLORREF color) {
 
 void drawWorld(HDC dc, const RECT& viewport) {
     const auto snapshot = gApp->store.snapshot();
-    for (int grid = -10; grid <= 10; ++grid) {
-        const POINT xStart = project({grid * 0.5, 0.0, -5.0}, viewport);
-        const POINT xEnd = project({grid * 0.5, 0.0, 5.0}, viewport);
-        const POINT zStart = project({-5.0, 0.0, grid * 0.5}, viewport);
-        const POINT zEnd = project({5.0, 0.0, grid * 0.5}, viewport);
-        line(dc, xStart.x, xStart.y, xEnd.x, xEnd.y, kLine);
-        line(dc, zStart.x, zStart.y, zEnd.x, zEnd.y, kLine);
+    for (int grid = -16; grid <= 16; ++grid) {
+        const COLORREF color = grid == 0 ? RGB(67, 91, 116) : kLine;
+        const int width = grid == 0 ? 2 : 1;
+        line3d(dc, {grid * 0.5, 0.0, -8.0}, {grid * 0.5, 0.0, 8.0},
+               viewport, color, width);
+        line3d(dc, {-8.0, 0.0, grid * 0.5}, {8.0, 0.0, grid * 0.5},
+               viewport, color, width);
     }
 
     for (const auto& [key, cell] : snapshot.world->voxels) {
         if (cell.occupancy < 0.5F) continue;
-        const POINT point = project(lumen::voxelBounds(key).center(), viewport);
-        drawDiamond(dc, point, 5,
-                    cell.semantic == lumen::SemanticClass::Structure ? kCyan : kOrange);
+        const lumen::Aabb bounds = lumen::voxelBounds(key);
+        const auto point = project(bounds.center(), viewport);
+        if (!point) continue;
+        const COLORREF color = cell.semantic == lumen::SemanticClass::Structure
+            ? kCyan : kOrange;
+        if (gApp->editor.status().displayMode == lumen::DisplayMode::Voxels) {
+            const int radius = std::clamp(
+                static_cast<int>(140.0 / point->depth), 3, 9);
+            drawDiamond(dc, point->screen, radius, color);
+        } else {
+            HBRUSH brush = CreateSolidBrush(color);
+            HGDIOBJ oldBrush = SelectObject(dc, brush);
+            Ellipse(dc, point->screen.x - 3, point->screen.y - 3,
+                    point->screen.x + 4, point->screen.y + 4);
+            SelectObject(dc, oldBrush);
+            DeleteObject(brush);
+        }
     }
 
     for (const auto& [id, surface] : snapshot.world->surfaces) {
@@ -150,9 +228,16 @@ void drawWorld(HDC dc, const RECT& viewport) {
         if (!surface.active || surface.vertices.size() < 3) continue;
         POINT points[16]{};
         const std::size_t count = std::min<std::size_t>(surface.vertices.size(), 16);
+        bool visible = true;
         for (std::size_t index = 0; index < count; ++index) {
-            points[index] = project(surface.vertices[index], viewport);
+            const auto projected = project(surface.vertices[index], viewport);
+            if (!projected) {
+                visible = false;
+                break;
+            }
+            points[index] = projected->screen;
         }
+        if (!visible) continue;
         HBRUSH brush = CreateSolidBrush(RGB(27, 73, 91));
         HPEN pen = CreatePen(PS_SOLID, 2, kCyan);
         HGDIOBJ oldBrush = SelectObject(dc, brush);
@@ -166,10 +251,51 @@ void drawWorld(HDC dc, const RECT& viewport) {
 
     for (const auto& [id, entity] : snapshot.world->entities) {
         const lumen::Aabb bounds = entity.currentBounds();
-        const POINT center = project(bounds.center(), viewport);
-        drawDiamond(dc, center, 12, entity.kind == lumen::EntityKind::HingedDoor
-                                  ? kOrange : kGreen);
-        text(dc, center.x + 14, center.y - 10, id, kText, 14, FW_SEMIBOLD);
+        const auto center = project(bounds.center(), viewport);
+        if (!center) continue;
+        const bool selected = gApp->editor.status().selection
+            && *gApp->editor.status().selection == id;
+        const COLORREF color = entity.kind == lumen::EntityKind::HingedDoor
+            ? kOrange : entity.kind == lumen::EntityKind::LightZone
+            ? kCyan : kGreen;
+        drawAabb(dc, bounds, viewport, color, selected ? 4 : 2);
+        drawDiamond(dc, center->screen, selected ? 7 : 4, color);
+        text(dc, center->screen.x + 10, center->screen.y - 17, id,
+             selected ? kText : kMuted, 13, selected ? FW_BOLD : FW_SEMIBOLD);
+    }
+
+    if (gApp->mouseInViewport && !gApp->rotatingView) {
+        const auto point = mouseGroundPoint(viewport, gApp->mouse);
+        if (point) {
+            COLORREF color = kCyan;
+            std::string label = "SELECT";
+            const lumen::EditorTool tool = gApp->editor.status().tool;
+            if (tool == lumen::EditorTool::Add) {
+                color = kGreen;
+                label = "ADD VOXEL";
+            } else if (tool == lumen::EditorTool::Erase) {
+                color = RGB(255, 103, 120);
+                label = "ERASE VOXEL";
+            } else if (tool == lumen::EditorTool::Paint) {
+                color = kOrange;
+                label = "PAINT MATERIAL";
+            } else if (tool == lumen::EditorTool::Components) {
+                color = kOrange;
+                label = "PLACE COMPONENT";
+            } else if (tool == lumen::EditorTool::Zones) {
+                label = "PLACE LIGHT ZONE";
+            }
+            const double radius = std::max(0.08, gApp->editor.status().brushSizeM * 0.5);
+            line3d(dc, *point + lumen::Vec3{-radius, 0.01, 0.0},
+                   *point + lumen::Vec3{radius, 0.01, 0.0}, viewport, color, 3);
+            line3d(dc, *point + lumen::Vec3{0.0, 0.01, -radius},
+                   *point + lumen::Vec3{0.0, 0.01, radius}, viewport, color, 3);
+            const auto cursor = project(*point, viewport);
+            if (cursor) {
+                text(dc, cursor->screen.x + 12, cursor->screen.y + 10,
+                     label + " / LEFT CLICK", color, 12, FW_SEMIBOLD);
+            }
+        }
     }
 }
 
@@ -177,12 +303,21 @@ void drawToolbar(HDC dc) {
     RECT top{0, 0, gApp->width, 58};
     fill(dc, top, RGB(13, 21, 34));
     text(dc, 22, 16, "LIGHT ENGINE", kText, 20, FW_BOLD);
-    text(dc, 170, 18, "SPATIAL TWIN / CREATIVE EDITOR", kMuted, 14, FW_SEMIBOLD);
+    text(dc, 165, 18, "CREATIVE EDITOR", kMuted, 13, FW_SEMIBOLD);
     const char* tools[] = {"1 SELECT", "2 ADD", "3 ERASE", "4 PAINT", "5 COMPONENT", "6 ZONE"};
-    int x = 480;
-    for (const char* tool : tools) {
-        text(dc, x, 20, tool, kMuted, 13, FW_SEMIBOLD);
-        x += 112;
+    const int buttonWidth = 104;
+    int x = 310;
+    for (int index = 0; index < 6; ++index) {
+        const bool active = static_cast<int>(gApp->editor.status().tool) == index;
+        if (active) {
+            RECT button{x - 8, 8, x + buttonWidth - 8, 50};
+            fill(dc, button, RGB(24, 57, 73));
+            line(dc, button.left, button.bottom - 2, button.right,
+                 button.bottom - 2, kCyan, 2);
+        }
+        text(dc, x, 20, tools[index], active ? kText : kMuted,
+             12, active ? FW_BOLD : FW_SEMIBOLD);
+        x += buttonWidth;
     }
 }
 
@@ -219,12 +354,13 @@ void drawInspector(HDC dc) {
     line(dc, panel.left + 22, 410, panel.right - 22, 410, kLine);
     text(dc, panel.left + 22, 435, "KEYS", kText, 14, FW_BOLD);
     text(dc, panel.left + 22, 466, "WASD + Q/E     MOVE", kMuted, 12);
-    text(dc, panel.left + 22, 489, "RIGHT DRAG     LOOK", kMuted, 12);
+    text(dc, panel.left + 22, 489, "MIDDLE DRAG    ROTATE VIEW", kMuted, 12);
     text(dc, panel.left + 22, 512, "`              VOXEL / SMOOTH", kMuted, 12);
     text(dc, panel.left + 22, 535, "P              PLAY / PAUSE", kMuted, 12);
     text(dc, panel.left + 22, 558, "CTRL+Z / Y     HISTORY", kMuted, 12);
     text(dc, panel.left + 22, 581, "MOUSE WHEEL    FOV", kMuted, 12);
-    text(dc, panel.left + 22, 630, status.message, kGreen, 12);
+    text(dc, panel.left + 22, 604, "LEFT CLICK     USE ACTIVE TOOL", kMuted, 12);
+    text(dc, panel.left + 22, 641, status.message, kGreen, 12);
 }
 
 void paint(HWND window) {
@@ -235,9 +371,9 @@ void paint(HWND window) {
     HGDIOBJ oldBitmap = SelectObject(buffer, bitmap);
     RECT whole{0, 0, gApp->width, gApp->height};
     fill(buffer, whole, kBackground);
-    drawToolbar(buffer);
     RECT viewport{0, 58, gApp->width - 286, gApp->height};
     drawWorld(buffer, viewport);
+    drawToolbar(buffer);
     drawInspector(buffer);
     BitBlt(target, 0, 0, gApp->width, gApp->height, buffer, 0, 0, SRCCOPY);
     SelectObject(buffer, oldBitmap);
@@ -248,6 +384,7 @@ void paint(HWND window) {
 
 void handleKey(HWND window, WPARAM key) {
     const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     std::string binding;
     if (control && key == 'Z') binding = "Ctrl+Z";
     else if (control && key == 'Y') binding = "Ctrl+Y";
@@ -256,11 +393,89 @@ void handleKey(HWND window, WPARAM key) {
              || key == 'Q' || key == 'E' || key == 'P') {
         binding.assign(1, static_cast<char>(key));
     } else if (key == VK_OEM_3) binding = "`";
+    else if (key == VK_OEM_4) binding = "[";
+    else if (key == VK_OEM_6) binding = "]";
     else if (key == VK_DELETE) binding = "Delete";
     if (!binding.empty()) {
-        gApp->editor.handleKey(binding, 0.12);
+        double movementSeconds = 0.12;
+        if (shift) movementSeconds *= 4.0;
+        else if (control && binding.size() == 1) movementSeconds *= 0.25;
+        gApp->editor.handleKey(binding, movementSeconds);
         InvalidateRect(window, nullptr, FALSE);
     }
+}
+
+void useActiveTool(HWND window, const POINT& mouse) {
+    RECT viewport{0, 58, gApp->width - 286, gApp->height};
+    if (mouse.y < viewport.top || mouse.x >= viewport.right) {
+        if (mouse.y < 58 && mouse.x >= 302) {
+            const int index = (mouse.x - 302) / 104;
+            if (index >= 0 && index < 6) {
+                gApp->editor.handleKey(std::to_string(index + 1));
+                InvalidateRect(window, nullptr, FALSE);
+            }
+        }
+        return;
+    }
+
+    const lumen::EditorTool tool = gApp->editor.status().tool;
+    if (tool == lumen::EditorTool::Select) {
+        const auto snapshot = gApp->store.snapshot();
+        std::optional<std::string> nearest;
+        long long nearestDistance = std::numeric_limits<long long>::max();
+        for (const auto& [id, entity] : snapshot.world->entities) {
+            const auto center = project(entity.currentBounds().center(), viewport);
+            if (!center) continue;
+            const long long dx = static_cast<long long>(center->screen.x - mouse.x);
+            const long long dy = static_cast<long long>(center->screen.y - mouse.y);
+            const long long distanceSquared = dx * dx + dy * dy;
+            if (distanceSquared < nearestDistance && distanceSquared <= 45LL * 45LL) {
+                nearest = id;
+                nearestDistance = distanceSquared;
+            }
+        }
+        if (nearest && gApp->editor.status().selection == nearest) {
+            const auto& entity = snapshot.world->entities.at(*nearest);
+            if (entity.kind == lumen::EntityKind::HingedDoor
+                || entity.kind == lumen::EntityKind::SlidingPanel) {
+                gApp->editor.setComponentParameter(
+                    *nearest, entity.parameter < 0.5 ? 1.0 : 0.0);
+            }
+        } else {
+            gApp->editor.setSelection(nearest);
+        }
+        InvalidateRect(window, nullptr, FALSE);
+        return;
+    }
+
+    const auto point = mouseGroundPoint(viewport, mouse);
+    if (!point) return;
+    if (tool == lumen::EditorTool::Add) {
+        gApp->editor.addVoxel(*point, lumen::SemanticClass::Structure);
+    } else if (tool == lumen::EditorTool::Erase) {
+        gApp->editor.eraseVoxel(*point);
+    } else if (tool == lumen::EditorTool::Paint) {
+        gApp->editor.addVoxel(*point, lumen::SemanticClass::Fixture);
+    } else if (tool == lumen::EditorTool::Components) {
+        const std::string id = "component-" + std::to_string(gApp->nextComponent++);
+        gApp->editor.placeComponent({
+            id,
+            lumen::EntityKind::Furniture,
+            {{point->x - 0.4, 0.0, point->z - 0.4},
+             {point->x + 0.4, 1.0, point->z + 0.4}},
+            {}, {}, 0.0, 1.0, true, true, false,
+        });
+    } else if (tool == lumen::EditorTool::Zones) {
+        const std::string id = "zone-" + std::to_string(gApp->nextZone++);
+        gApp->editor.placeComponent({
+            id,
+            lumen::EntityKind::LightZone,
+            {{point->x - 0.75, 0.02, point->z - 0.75},
+             {point->x + 0.75, 0.12, point->z + 0.75}},
+            {}, {}, 0.0, 1.0, false, true, false,
+        });
+    }
+    InvalidateRect(window, nullptr, FALSE);
 }
 
 LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -272,8 +487,13 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     case WM_PAINT:
         paint(window);
         return 0;
+    case WM_ERASEBKGND:
+        return 1;
     case WM_KEYDOWN:
         handleKey(window, wParam);
+        return 0;
+    case WM_LBUTTONDOWN:
+        useActiveTool(window, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
         return 0;
     case WM_MOUSEWHEEL: {
         const double delta = GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -3.0 : 3.0;
@@ -282,26 +502,34 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         InvalidateRect(window, nullptr, FALSE);
         return 0;
     }
-    case WM_RBUTTONDOWN:
-        gApp->looking = true;
+    case WM_MBUTTONDOWN:
+        gApp->rotatingView = true;
         gApp->lastMouse = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         SetCapture(window);
+        SetCursor(LoadCursor(nullptr, IDC_SIZEALL));
         return 0;
-    case WM_RBUTTONUP:
-        gApp->looking = false;
+    case WM_MBUTTONUP:
+        gApp->rotatingView = false;
         ReleaseCapture();
+        SetCursor(LoadCursor(nullptr, IDC_ARROW));
         return 0;
-    case WM_MOUSEMOVE:
-        if (gApp->looking) {
-            const POINT current{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    case WM_MOUSEMOVE: {
+        const POINT current{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        gApp->mouse = current;
+        gApp->mouseInViewport = current.x >= 0 && current.x < gApp->width - 286
+            && current.y >= 58 && current.y < gApp->height;
+        if (gApp->rotatingView) {
             lumen::EditorCamera camera = gApp->editor.camera();
             camera.rotationEulerDegrees.y += (current.x - gApp->lastMouse.x) * 0.25;
             camera.rotationEulerDegrees.x += (current.y - gApp->lastMouse.y) * 0.25;
+            camera.rotationEulerDegrees.x =
+                std::clamp(camera.rotationEulerDegrees.x, -89.0, 89.0);
             gApp->editor.setCamera(camera);
             gApp->lastMouse = current;
-            InvalidateRect(window, nullptr, FALSE);
         }
+        InvalidateRect(window, nullptr, FALSE);
         return 0;
+    }
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
