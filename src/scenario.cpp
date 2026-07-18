@@ -1,0 +1,561 @@
+#include "lumen/scenario.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <map>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
+
+namespace lumen {
+namespace {
+
+using Fields = std::map<std::string, std::string>;
+
+struct Event {
+    Millis timeMs{};
+    std::string action;
+    Fields fields;
+    std::size_t line{};
+};
+
+struct ParsedScenario {
+    World world;
+    EngineConfig config;
+    std::vector<Event> events;
+};
+
+[[nodiscard]] std::string trim(std::string value) {
+    const auto notSpace = [](unsigned char character) {
+        return !std::isspace(character);
+    };
+    value.erase(value.begin(), std::find_if(value.begin(), value.end(), notSpace));
+    value.erase(std::find_if(value.rbegin(), value.rend(), notSpace).base(), value.end());
+    return value;
+}
+
+[[nodiscard]] std::string stripComment(const std::string& line) {
+    bool quoted = false;
+    for (std::size_t index = 0; index < line.size(); ++index) {
+        if (line[index] == '"' && (index == 0 || line[index - 1] != '\\')) {
+            quoted = !quoted;
+        } else if (line[index] == '#' && !quoted) {
+            return line.substr(0, index);
+        }
+    }
+    return line;
+}
+
+[[nodiscard]] std::vector<std::string> tokenize(const std::string& line) {
+    std::vector<std::string> tokens;
+    std::string current;
+    bool quoted = false;
+    bool escaped = false;
+    for (char character : line) {
+        if (escaped) {
+            current.push_back(character);
+            escaped = false;
+        } else if (character == '\\' && quoted) {
+            escaped = true;
+        } else if (character == '"') {
+            quoted = !quoted;
+        } else if (std::isspace(static_cast<unsigned char>(character)) && !quoted) {
+            if (!current.empty()) {
+                tokens.push_back(current);
+                current.clear();
+            }
+        } else {
+            current.push_back(character);
+        }
+    }
+    if (quoted) {
+        throw std::runtime_error("Unterminated quote");
+    }
+    if (!current.empty()) {
+        tokens.push_back(current);
+    }
+    return tokens;
+}
+
+[[nodiscard]] Fields parseFields(
+    const std::vector<std::string>& tokens, std::size_t start) {
+    Fields result;
+    for (std::size_t index = start; index < tokens.size(); ++index) {
+        const std::size_t equals = tokens[index].find('=');
+        if (equals == std::string::npos || equals == 0) {
+            throw std::runtime_error("Expected key=value, got '" + tokens[index] + "'");
+        }
+        result[tokens[index].substr(0, equals)] = tokens[index].substr(equals + 1);
+    }
+    return result;
+}
+
+[[nodiscard]] const std::string& required(const Fields& fields, const std::string& key) {
+    const auto found = fields.find(key);
+    if (found == fields.end()) {
+        throw std::runtime_error("Missing required field '" + key + "'");
+    }
+    return found->second;
+}
+
+[[nodiscard]] std::string optional(
+    const Fields& fields, const std::string& key, std::string fallback) {
+    const auto found = fields.find(key);
+    return found == fields.end() ? std::move(fallback) : found->second;
+}
+
+[[nodiscard]] double parseDouble(const std::string& value) {
+    std::size_t consumed{};
+    const double result = std::stod(value, &consumed);
+    if (consumed != value.size()) {
+        throw std::runtime_error("Invalid number '" + value + "'");
+    }
+    return result;
+}
+
+[[nodiscard]] int parseInt(const std::string& value) {
+    std::size_t consumed{};
+    const int result = std::stoi(value, &consumed);
+    if (consumed != value.size()) {
+        throw std::runtime_error("Invalid integer '" + value + "'");
+    }
+    return result;
+}
+
+[[nodiscard]] Millis parseDuration(const std::string& value) {
+    if (value.size() > 2 && value.ends_with("ms")) {
+        return static_cast<Millis>(std::llround(parseDouble(value.substr(0, value.size() - 2))));
+    }
+    if (value.size() > 1 && value.ends_with('s')) {
+        return static_cast<Millis>(std::llround(
+            parseDouble(value.substr(0, value.size() - 1)) * 1000.0));
+    }
+    return static_cast<Millis>(std::stoll(value));
+}
+
+[[nodiscard]] bool parseBool(const std::string& value) {
+    if (value == "true" || value == "1" || value == "on" || value == "open") return true;
+    if (value == "false" || value == "0" || value == "off" || value == "closed") return false;
+    throw std::runtime_error("Invalid boolean '" + value + "'");
+}
+
+[[nodiscard]] Vec3 parseVec3(const std::string& value) {
+    std::istringstream input(value);
+    std::string part;
+    std::vector<double> components;
+    while (std::getline(input, part, ',')) {
+        components.push_back(parseDouble(trim(part)));
+    }
+    if (components.size() != 3) {
+        throw std::runtime_error("Expected x,y,z vector, got '" + value + "'");
+    }
+    return {components[0], components[1], components[2]};
+}
+
+[[nodiscard]] std::set<std::string> parseSet(const std::string& value) {
+    std::set<std::string> result;
+    if (value == "-" || value.empty()) {
+        return result;
+    }
+    std::istringstream input(value);
+    std::string part;
+    while (std::getline(input, part, ',')) {
+        result.insert(trim(part));
+    }
+    return result;
+}
+
+void applyConfig(EngineConfig& config, const Fields& fields) {
+    for (const auto& [key, value] : fields) {
+        const double number = parseDouble(value);
+        if (key == "dedup_m") config.dedupRadiusM = number;
+        else if (key == "carve_m") config.carveRadiusM = number;
+        else if (key == "min_depth_m") config.minDepthM = number;
+        else if (key == "max_view_m") config.maxViewDistanceM = number;
+        else if (key == "walking_fov") config.walkingFovDeg = number;
+        else if (key == "standing_fov") config.standingFovDeg = number;
+        else if (key == "sitting_fov") config.sittingFovDeg = number;
+        else if (key == "lying_fov") config.lyingFovDeg = number;
+        else throw std::runtime_error("Unknown config field '" + key + "'");
+    }
+}
+
+[[nodiscard]] ParsedScenario parseScenario(const std::filesystem::path& path) {
+    std::ifstream input(path);
+    if (!input) {
+        throw std::runtime_error("Could not open scenario: " + path.string());
+    }
+
+    ParsedScenario scenario;
+    std::string rawLine;
+    std::size_t lineNumber{};
+    std::size_t statementLine{};
+    std::string continuation;
+    Millis lastEventTime{};
+    bool sawEvent = false;
+    while (std::getline(input, rawLine)) {
+        ++lineNumber;
+        std::string line = trim(stripComment(rawLine));
+        if (line.empty()) continue;
+        if (continuation.empty()) {
+            statementLine = lineNumber;
+        }
+        const bool continues = line.ends_with('\\');
+        if (continues) {
+            line.pop_back();
+            line = trim(line);
+        }
+        if (!continuation.empty()) {
+            continuation.push_back(' ');
+        }
+        continuation += line;
+        if (continues) {
+            continue;
+        }
+        line = std::move(continuation);
+        continuation.clear();
+
+        try {
+            const std::vector<std::string> tokens = tokenize(line);
+            if (tokens.empty()) continue;
+
+            if (tokens[0] == "at") {
+                if (tokens.size() < 3) {
+                    throw std::runtime_error("Expected: at <time> <action> [key=value...]");
+                }
+                const bool relative = tokens[1].starts_with('+');
+                const std::string durationText = relative ? tokens[1].substr(1) : tokens[1];
+                const Millis parsedTime = parseDuration(durationText);
+                const Millis timeMs = relative ? lastEventTime + parsedTime : parsedTime;
+                if (timeMs < lastEventTime) {
+                    throw std::runtime_error("Event times must be non-decreasing");
+                }
+                scenario.events.push_back({
+                    timeMs, tokens[2], parseFields(tokens, 3), statementLine,
+                });
+                lastEventTime = timeMs;
+                sawEvent = true;
+                continue;
+            }
+
+            if (sawEvent) {
+                throw std::runtime_error("World declarations must appear before the first event");
+            }
+            const Fields fields = parseFields(tokens, 1);
+            if (tokens[0] == "world") {
+                scenario.world.bounds = {
+                    parseVec3(required(fields, "min")),
+                    parseVec3(required(fields, "max")),
+                };
+            } else if (tokens[0] == "config") {
+                applyConfig(scenario.config, fields);
+            } else if (tokens[0] == "camera") {
+                Camera camera{required(fields, "id"), parseVec3(required(fields, "pos"))};
+                scenario.world.cameras[camera.id] = camera;
+            } else if (tokens[0] == "zone") {
+                Zone zone;
+                zone.id = required(fields, "id");
+                zone.bounds = {
+                    parseVec3(required(fields, "min")),
+                    parseVec3(required(fields, "max")),
+                };
+                zone.category = parseZoneCategory(optional(fields, "category", "task"));
+                zone.onDelayMs = parseDuration(optional(fields, "on_ms", "0"));
+                zone.offDelayMs = parseDuration(optional(fields, "off_ms", "3000"));
+                scenario.world.zones[zone.id] = zone;
+            } else if (tokens[0] == "obstacle") {
+                Obstacle obstacle;
+                obstacle.id = required(fields, "id");
+                obstacle.bounds = {
+                    parseVec3(required(fields, "min")),
+                    parseVec3(required(fields, "max")),
+                };
+                obstacle.material = parseMaterial(optional(fields, "material", "solid"));
+                obstacle.dynamic = parseBool(optional(fields, "dynamic", "false"));
+                obstacle.active = parseBool(optional(fields, "active", "true"));
+                scenario.world.obstacles[obstacle.id] = obstacle;
+            } else {
+                throw std::runtime_error("Unknown declaration '" + tokens[0] + "'");
+            }
+        } catch (const std::exception& error) {
+            throw std::runtime_error(
+                path.string() + ':' + std::to_string(statementLine) + ": " + error.what());
+        }
+    }
+    if (!continuation.empty()) {
+        throw std::runtime_error(
+            path.string() + ':' + std::to_string(statementLine)
+            + ": file ends during a line continuation");
+    }
+    if (scenario.world.zones.empty()) {
+        throw std::runtime_error(path.string() + ": scenario declares no light zones");
+    }
+    return scenario;
+}
+
+[[nodiscard]] std::string jsonEscape(const std::string& value) {
+    std::ostringstream output;
+    for (char character : value) {
+        switch (character) {
+        case '\\': output << "\\\\"; break;
+        case '"': output << "\\\""; break;
+        case '\n': output << "\\n"; break;
+        case '\r': output << "\\r"; break;
+        case '\t': output << "\\t"; break;
+        default: output << character; break;
+        }
+    }
+    return output.str();
+}
+
+void writeTrace(
+    std::ostream& trace,
+    Millis timeMs,
+    const SpatialEngine& engine,
+    const FrameResult& result,
+    const std::vector<LightCommand>& commands) {
+    trace << "{\"time_ms\":" << timeMs << ",\"tracks\":[";
+    for (std::size_t index = 0; index < engine.tracks().size(); ++index) {
+        if (index != 0) trace << ',';
+        const Track& track = engine.tracks()[index];
+        trace << "{\"id\":\"" << jsonEscape(track.id)
+              << "\",\"source\":\"" << jsonEscape(track.sourceCamera)
+              << "\",\"actor\":\"" << jsonEscape(track.actorHint)
+              << "\",\"confidence\":" << track.confidence << '}';
+    }
+    trace << "],\"rejected\":[";
+    for (std::size_t index = 0; index < result.rejected.size(); ++index) {
+        if (index != 0) trace << ',';
+        trace << "{\"camera\":\"" << jsonEscape(result.rejected[index].cameraId)
+              << "\",\"reason\":\"" << jsonEscape(result.rejected[index].reason) << "\"}";
+    }
+    trace << "],\"visible\":[";
+    std::size_t visibleIndex{};
+    for (const std::string& zone : engine.visibleZones()) {
+        if (visibleIndex++ != 0) trace << ',';
+        trace << '"' << jsonEscape(zone) << '"';
+    }
+    trace << "],\"lights\":{";
+    std::size_t stateIndex{};
+    for (const auto& [id, state] : engine.lightStates()) {
+        if (stateIndex++ != 0) trace << ',';
+        trace << '"' << jsonEscape(id) << "\":\"" << toString(state) << '"';
+    }
+    trace << "},\"commands\":[";
+    for (std::size_t index = 0; index < commands.size(); ++index) {
+        if (index != 0) trace << ',';
+        trace << "{\"at_ms\":" << commands[index].atMs
+              << ",\"zone\":\"" << jsonEscape(commands[index].zoneId)
+              << "\",\"on\":" << (commands[index].on ? "true" : "false") << '}';
+    }
+    trace << "]}\n";
+}
+
+[[nodiscard]] Observation parseObservation(const Fields& fields) {
+    Observation observation;
+    observation.cameraId = required(fields, "camera");
+    observation.actorHint = optional(fields, "actor", "");
+    observation.position = parseVec3(required(fields, "pos"));
+    observation.gaze = parseVec3(required(fields, "gaze"));
+    observation.confidence = parseDouble(optional(fields, "confidence", "1.0"));
+    observation.posture = parsePosture(optional(fields, "posture", "standing"));
+    return observation;
+}
+
+[[nodiscard]] std::string joinSet(const std::set<std::string>& values) {
+    if (values.empty()) return "-";
+    std::ostringstream output;
+    std::size_t index{};
+    for (const std::string& value : values) {
+        if (index++ != 0) output << ',';
+        output << value;
+    }
+    return output.str();
+}
+
+} // namespace
+
+ScenarioRunResult runScenario(
+    const std::filesystem::path& path,
+    const ScenarioRunOptions& options,
+    std::ostream& output,
+    std::ostream& errors) {
+    const ParsedScenario scenario = parseScenario(path);
+    SpatialEngine engine(scenario.world, scenario.config);
+
+    std::ofstream traceFile;
+    if (options.tracePath) {
+        traceFile.open(*options.tracePath);
+        if (!traceFile) {
+            throw std::runtime_error("Could not create trace: " + options.tracePath->string());
+        }
+    }
+
+    ScenarioRunResult summary;
+    std::size_t eventIndex{};
+    while (eventIndex < scenario.events.size()) {
+        const Millis timeMs = scenario.events[eventIndex].timeMs;
+        summary.finalTimeMs = timeMs;
+        std::size_t groupEnd = eventIndex;
+        while (groupEnd < scenario.events.size()
+               && scenario.events[groupEnd].timeMs == timeMs) {
+            ++groupEnd;
+        }
+
+        std::vector<LightCommand> commands = engine.advanceBefore(timeMs);
+        std::vector<Observation> observations;
+        std::vector<const Event*> expectations;
+        bool hasFrame = false;
+        bool worldChanged = false;
+        for (std::size_t index = eventIndex; index < groupEnd; ++index) {
+            const Event& event = scenario.events[index];
+            try {
+                if (event.action == "observe") {
+                    observations.push_back(parseObservation(event.fields));
+                    hasFrame = true;
+                } else if (event.action == "frame") {
+                    hasFrame = true;
+                } else if (event.action == "obstacle") {
+                    engine.setObstacleActive(
+                        required(event.fields, "id"),
+                        parseBool(required(event.fields, "active")));
+                    worldChanged = true;
+                } else if (event.action == "expect") {
+                    expectations.push_back(&event);
+                } else if (event.action == "note") {
+                    if (!options.quiet) {
+                        output << "  note: " << optional(event.fields, "text", "") << '\n';
+                    }
+                } else {
+                    throw std::runtime_error("Unknown event action '" + event.action + "'");
+                }
+            } catch (const std::exception& error) {
+                throw std::runtime_error(
+                    path.string() + ':' + std::to_string(event.line) + ": " + error.what());
+            }
+        }
+
+        FrameResult frame;
+        frame.atMs = timeMs;
+        if (hasFrame) {
+            frame = engine.processFrame(timeMs, observations);
+        } else if (worldChanged) {
+            frame = engine.reevaluate(timeMs);
+        } else {
+            frame.tracks = engine.tracks();
+            frame.visibleZones.assign(engine.visibleZones().begin(), engine.visibleZones().end());
+        }
+        commands.insert(commands.end(), frame.commands.begin(), frame.commands.end());
+        std::vector<LightCommand> settled = engine.settleAt(timeMs);
+        commands.insert(commands.end(), settled.begin(), settled.end());
+
+        if (!options.quiet) {
+            output << '[' << std::setw(6) << timeMs << " ms] tracks=" << engine.tracks().size()
+                   << " visible=" << joinSet(engine.visibleZones());
+            if (!commands.empty()) {
+                output << " commands=";
+                for (std::size_t index = 0; index < commands.size(); ++index) {
+                    if (index != 0) output << ',';
+                    output << commands[index].zoneId << ':'
+                           << (commands[index].on ? "on" : "off")
+                           << '@' << commands[index].atMs;
+                }
+            }
+            output << '\n';
+            for (const RejectedObservation& rejected : frame.rejected) {
+                output << "         rejected " << rejected.cameraId
+                       << '/' << rejected.actorHint << ": " << rejected.reason << '\n';
+            }
+        }
+
+        for (const Event* expectation : expectations) {
+            for (const auto& [key, value] : expectation->fields) {
+                ++summary.assertions;
+                bool passed = false;
+                std::string actual;
+                if (key == "light") {
+                    const std::size_t colon = value.find(':');
+                    if (colon == std::string::npos) {
+                        throw std::runtime_error(
+                            path.string() + ':' + std::to_string(expectation->line)
+                            + ": light expectation must be zone:state");
+                    }
+                    const std::string zone = value.substr(0, colon);
+                    const LightState wanted = parseLightState(value.substr(colon + 1));
+                    const LightState found = engine.lightState(zone);
+                    passed = found == wanted;
+                    actual = zone + ':' + toString(found);
+                } else if (key == "tracks") {
+                    const int wanted = parseInt(value);
+                    passed = static_cast<int>(engine.tracks().size()) == wanted;
+                    actual = std::to_string(engine.tracks().size());
+                } else if (key == "corridors") {
+                    const int wanted = parseInt(value);
+                    passed = static_cast<int>(engine.corridors().size()) == wanted;
+                    actual = std::to_string(engine.corridors().size());
+                } else if (key == "source") {
+                    passed = std::any_of(
+                        engine.tracks().begin(), engine.tracks().end(),
+                        [&](const Track& track) { return track.sourceCamera == value; });
+                    actual = engine.tracks().empty() ? "-" : engine.tracks().front().sourceCamera;
+                } else if (key == "visible") {
+                    const std::set<std::string> wanted = parseSet(value);
+                    passed = engine.visibleZones() == wanted;
+                    actual = joinSet(engine.visibleZones());
+                } else if (key == "rejected") {
+                    const int wanted = parseInt(value);
+                    passed = static_cast<int>(frame.rejected.size()) == wanted;
+                    actual = std::to_string(frame.rejected.size());
+                } else if (key == "command") {
+                    const std::size_t colon = value.find(':');
+                    if (colon == std::string::npos) {
+                        throw std::runtime_error(
+                            path.string() + ':' + std::to_string(expectation->line)
+                            + ": command expectation must be zone:on|off");
+                    }
+                    const std::string zone = value.substr(0, colon);
+                    const bool on = parseBool(value.substr(colon + 1));
+                    passed = std::any_of(
+                        commands.begin(), commands.end(),
+                        [&](const LightCommand& command) {
+                            return command.zoneId == zone && command.on == on;
+                        });
+                    actual = passed ? value : "not emitted";
+                } else {
+                    throw std::runtime_error(
+                        path.string() + ':' + std::to_string(expectation->line)
+                        + ": unknown expectation '" + key + "'");
+                }
+
+                if (!passed) {
+                    ++summary.failures;
+                    errors << path.filename().string() << ':' << expectation->line
+                           << ": expected " << key << '=' << value
+                           << ", got " << actual << '\n';
+                }
+            }
+        }
+
+        if (traceFile) {
+            writeTrace(traceFile, timeMs, engine, frame, commands);
+        }
+        eventIndex = groupEnd;
+    }
+
+    if (options.ascii) {
+        output << '\n' << renderAscii(engine);
+    }
+    if (!options.quiet || summary.failures != 0) {
+        output << path.filename().string() << ": "
+               << (summary.failures == 0 ? "PASS" : "FAIL")
+               << " (" << summary.assertions << " assertions, "
+               << summary.failures << " failures)\n";
+    }
+    return summary;
+}
+
+} // namespace lumen

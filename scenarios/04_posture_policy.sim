@@ -1,0 +1,14 @@
+# A rest zone remembers the last trusted posture and applies a 10x off delay.
+world min=0,0,0 max=10,3,10
+camera id=cam pos=1,2,5
+zone id=couch min=6,0,4 max=7,2.5,6 category=rest on_ms=0 off_ms=1000
+
+at 0 observe camera=cam actor=alex pos=3,1,5 gaze=1,0,0 confidence=0.9 posture=sitting
+at 0 expect visible=couch light=couch:on
+at 100 frame
+at 100 expect visible=- light=couch:pending_off
+
+# Base 1 second * sitting/rest multiplier 10 = 10 seconds.
+at 1099 expect light=couch:pending_off
+at 10100 expect light=couch:off command=couch:off
+

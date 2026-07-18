@@ -1,0 +1,22 @@
+# A camera sighting through a stale "closed" dynamic door creates a frame-local
+# carving corridor. A camera on the person's side does not provide that proof.
+world min=0,0,0 max=10,3,10
+config carve_m=0.45
+camera id=left_cam pos=1,1.8,5
+camera id=right_cam pos=8,1.8,5
+zone id=left_room min=1,0,4 max=2,2.5,6 category=transit on_ms=0 off_ms=1000
+obstacle id=door min=4,0,4.4 max=4.2,2.6,5.6 material=solid dynamic=true active=true
+
+# Sensor proof overrides the stale door voxel for this frame.
+at 0 observe camera=left_cam actor=alex pos=6,1.5,5 gaze=-1,0,0 confidence=0.9 posture=walking
+at 0 expect tracks=1 corridors=1 visible=left_room light=left_room:on
+
+# A same-side camera has no through-door proof, so the active door blocks gaze.
+at 100 observe camera=right_cam actor=alex pos=6,1.5,5 gaze=-1,0,0 confidence=0.9 posture=walking
+at 100 expect tracks=1 corridors=0 visible=- light=left_room:pending_off
+
+# An explicit door-open event makes the zone visible without a carve corridor.
+at 200 obstacle id=door active=false
+at 200 observe camera=right_cam actor=alex pos=6,1.5,5 gaze=-1,0,0 confidence=0.9 posture=walking
+at 200 expect corridors=0 visible=left_room light=left_room:on
+

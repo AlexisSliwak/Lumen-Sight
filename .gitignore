@@ -1,0 +1,18 @@
+# C++ build products and runtime traces
+/build/
+/work/
+
+# Packaged deliverables are reproducible from source
+/outputs/
+
+# Editor and OS noise
+.DS_Store
+Thumbs.db
+*.user
+*.suo
+*.swp
+
+# Local environment files
+.env
+.env.*
+

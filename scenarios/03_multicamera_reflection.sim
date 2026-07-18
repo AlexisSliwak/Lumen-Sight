@@ -1,0 +1,17 @@
+# Multi-camera winner election, one-bounce mirror visibility, and ghost rejection.
+world min=0,0,0 max=12,3,10
+config dedup_m=0.4 standing_fov=60
+camera id=cam_a pos=5,2,0
+camera id=cam_b pos=5.2,2,0
+zone id=behind min=3,0,2 max=4,2.5,4 category=rest on_ms=0 off_ms=2000
+obstacle id=mirror min=7.98,0,2 max=8.02,3,4 material=mirror dynamic=false active=true
+
+# The zone is behind the person, but visible in the mirror. Camera B wins.
+at 0 observe camera=cam_a actor=alex pos=5,1.5,3 gaze=1,0,0 confidence=0.65 posture=standing
+at 0 observe camera=cam_b actor=alex pos=5.1,1.5,3 gaze=1,0,0 confidence=0.94 posture=standing
+at 0 expect tracks=1 source=cam_b visible=behind light=behind:on
+
+# A virtual person behind the mirror is rejected before fusion.
+at 100 observe camera=cam_a actor=ghost pos=9,1.5,3 gaze=1,0,0 confidence=0.99 posture=standing
+at 100 expect tracks=0 rejected=1 visible=- light=behind:pending_off
+

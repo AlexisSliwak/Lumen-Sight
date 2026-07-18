@@ -1,0 +1,19 @@
+# Instant-on / reluctant-off behavior. A blink cancels the first off timer.
+world min=0,0,0 max=10,3,10
+camera id=hall pos=1,2,5
+zone id=kitchen min=6,0,4 max=7,2.5,6 category=task on_ms=0 off_ms=3000
+
+at 0 observe camera=hall actor=alex pos=3,1.6,5 gaze=1,0,0 confidence=0.95 posture=standing
+at 0 expect light=kitchen:on visible=kitchen command=kitchen:on
+
+at 100 frame
+at 100 expect light=kitchen:pending_off visible=-
+
+# The user looks back before the 3-second deadline: no off command is emitted.
+at 1500 observe camera=hall actor=alex pos=3,1.6,5 gaze=1,0,0 confidence=0.95 posture=standing
+at 1500 expect light=kitchen:on visible=kitchen
+
+at 1600 frame
+at 1600 expect light=kitchen:pending_off
+at 4600 expect light=kitchen:off command=kitchen:off
+
