@@ -275,6 +275,15 @@ progress prompts remain visible. The console rescans both `PATH` and known
 manager shim locations afterward, and reports that a restart is required when
 the new executable is not yet visible.
 
+Menu rendering is a pure console-support operation shared by the dashboard,
+confirmation prompts, result actions, package-manager choices, and the
+multi-select test picker. Rich terminals use a warm accent and reverse-video
+selection card plus a non-color `>` focus marker; the currently focused
+description is kept beside that card. `NO_COLOR` and `CLICOLOR=0` disable
+styling without removing keyboard navigation, while `LUMEN_PLAIN=1` selects the
+numbered line interface. Selection state remains readable without ANSI or
+color.
+
 The console prefers the native Windows editor and otherwise starts the portable
 editor. It restores the terminal before handing control to an editor and
 re-enters the dashboard only after that process closes.

@@ -29,6 +29,8 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /Quick Check/);
   assert.match(html, /Scenario Tests/);
   assert.match(html, /Choose Tests/);
+  assert.match(html, /high-contrast selection card/);
+  assert.match(html, /focus marker/);
   assert.match(html, /Run Everything/);
   assert.match(html, /Open Editor/);
   assert.match(html, /Everything looks good/);

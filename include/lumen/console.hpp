@@ -34,6 +34,11 @@ struct PackageManagerInfo {
     std::string sourceDescription;
 };
 
+struct SelectionItem {
+    std::string label;
+    std::string description;
+};
+
 struct CatalogEntry {
     std::string name;
     std::string suite;
@@ -64,6 +69,14 @@ struct CheckResult {
 [[nodiscard]] std::string renderPackageManagerInventory(
     const std::vector<PackageManagerInfo>& managers,
     const std::vector<std::string>& installedManagerIds);
+
+[[nodiscard]] std::string renderSelectionMenu(
+    const std::string& title,
+    const std::vector<SelectionItem>& items,
+    int selected,
+    bool useAnsi,
+    const std::string& controls =
+        "Up/Down navigate   Enter select   Esc back");
 
 int runInteractiveConsole();
 

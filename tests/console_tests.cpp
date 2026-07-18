@@ -143,6 +143,46 @@ void testPackageManagerInventoryIsPlainAndExplicit() {
         "inventory should not imply every manager carries every dependency");
 }
 
+void testModernSelectionRendering() {
+    const std::vector<lumen::console::SelectionItem> items{
+        {"Run Everything", "Check the complete project."},
+        {"Quick Check", "Run the fast checks."},
+        {"Open Editor", "Open the spatial editor."},
+    };
+    const std::string styled = lumen::console::renderSelectionMenu(
+        "What would you like to do?", items, 1, true,
+        "Up/Down navigate   Enter select");
+    require(
+        styled.find("\x1b[1;7m") != std::string::npos,
+        "the focused option should use a high-contrast reverse style");
+    require(
+        styled.find("\x1b[38;5;173m  >") != std::string::npos,
+        "the focused option should have a persistent accent marker");
+    require(
+        styled.find("2  Quick Check") != std::string::npos
+            && styled.find("Run the fast checks.") != std::string::npos,
+        "the focused label and its explanation should remain together");
+    require(
+        styled.find("Check the complete project.") == std::string::npos,
+        "inactive descriptions should not compete with the focus");
+
+    const std::string monochrome = lumen::console::renderSelectionMenu(
+        "Choose", items, 2, false);
+    require(
+        monochrome.find("\x1b[") == std::string::npos,
+        "the monochrome renderer should never emit ANSI escapes");
+    require(
+        monochrome.find("> [ 3  Open Editor ]") != std::string::npos,
+        "focus must remain unmistakable when color is disabled");
+
+    const std::string lineMode = lumen::console::renderSelectionMenu(
+        "Choose", items, -1, false, {});
+    require(
+        lineMode.find("[1] Run Everything") != std::string::npos
+            && lineMode.find("[3] Open Editor") != std::string::npos,
+        "line-oriented terminals should retain obvious numbered choices");
+}
+
 } // namespace
 
 int main() {
@@ -156,6 +196,7 @@ int main() {
          testDependencyCatalogsStayPlatformSpecific},
         {"package_manager_inventory",
          testPackageManagerInventoryIsPlainAndExplicit},
+        {"modern_selection_rendering", testModernSelectionRendering},
     };
     int failures{};
     for (const auto& [name, test] : tests) {

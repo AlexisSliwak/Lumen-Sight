@@ -12,6 +12,10 @@
   and Flutter screens now list relevant package managers with installed status,
   can set up supported missing managers, show exact commands and sources, and
   require separate confirmation before installing a dependency.
+- Refreshed every interactive console selection with a high-contrast focused
+  card, persistent non-color focus marker, visible shortcuts, contextual
+  explanations, and consistent controls. Added monochrome and line-oriented
+  accessibility modes through standard environment settings.
 - Added programmable, entity-owned paths for detected people. Timed waypoints
   interpolate both world position and normalized gaze while keeping authored
   routes relative to each person's base anchor.

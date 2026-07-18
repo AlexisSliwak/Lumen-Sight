@@ -18,6 +18,11 @@ asks separately before setting up a missing manager and before installing the
 dependency, shows the exact fixed commands and sources, and retains the
 official manual-installation option.
 
+Interactive selections use a high-contrast focused card, warm accent, visible
+number, and persistent `>` marker. The focused explanation appears directly
+below the choice. `NO_COLOR`/`CLICOLOR=0` preserve that focus treatment without
+color, and `LUMEN_PLAIN=1` switches to the numbered line interface.
+
 `npm run build` copies the reviewed static sources into `dist/`. The build uses
 only Node.js built-ins and makes no network requests. The `.openai` project
 identity is retained for provenance, but this guide is intentionally delivered

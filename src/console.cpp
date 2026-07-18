@@ -495,6 +495,12 @@ public:
 #ifdef _WIN32
         fancy_ = interactive_ && vtEnabled_;
 #endif
+        if (std::getenv("LUMEN_PLAIN") != nullptr) fancy_ = false;
+        const char* colorPreference = std::getenv("CLICOLOR");
+        styled_ = fancy_
+            && std::getenv("NO_COLOR") == nullptr
+            && !(colorPreference != nullptr
+                 && std::string(colorPreference) == "0");
         if (fancy_) resume();
     }
 
@@ -511,6 +517,7 @@ public:
     Terminal& operator=(const Terminal&) = delete;
 
     [[nodiscard]] bool fancy() const { return fancy_; }
+    [[nodiscard]] bool styled() const { return styled_; }
 
     void clear() const {
         if (fancy_) {
@@ -602,6 +609,7 @@ public:
 private:
     bool interactive_{};
     bool fancy_{};
+    bool styled_{};
     bool active_{};
 #ifdef _WIN32
     HANDLE outputHandle_{INVALID_HANDLE_VALUE};
@@ -619,9 +627,17 @@ struct MenuOption {
     char shortcut{};
 };
 
-void printHeader() {
+void printHeader(bool styled = false) {
+    if (styled) {
+        std::cout
+            << "\x1b[1;38;5;173mLumenSight\x1b[0m"
+            << "  \x1b[2mTEST CONSOLE\x1b[0m\n"
+            << "\x1b[2mTest your project and open the spatial editor."
+               "\x1b[0m\n\n";
+        return;
+    }
     std::cout
-        << "LumenSight Console\n"
+        << "LumenSight  TEST CONSOLE\n"
         << "Test your project and open the spatial editor.\n\n";
 }
 
@@ -631,17 +647,18 @@ void printHeader() {
     const std::vector<MenuOption>& options,
     int initial = 0) {
     if (options.empty()) return -1;
+    std::vector<SelectionItem> items;
+    items.reserve(options.size());
+    for (const auto& option : options) {
+        items.push_back({option.label, option.description});
+    }
     if (!terminal.fancy()) {
-        printHeader();
-        std::cout << title << "\n\n";
-        for (std::size_t index = 0; index < options.size(); ++index) {
-            std::cout << "  " << index + 1 << ". " << options[index].label;
-            if (!options[index].description.empty()) {
-                std::cout << " - " << options[index].description;
-            }
-            std::cout << '\n';
-        }
-        std::cout << "\nChoose 1-" << options.size() << ": " << std::flush;
+        printHeader(false);
+        std::cout << renderSelectionMenu(
+                         title, items, -1, false,
+                         "Type a number and press Enter.")
+                  << "\nSelection [1-" << options.size() << "]: "
+                  << std::flush;
         std::string value;
         if (!std::getline(std::cin, value)) return -1;
         try {
@@ -659,20 +676,13 @@ void printHeader() {
         initial, 0, static_cast<int>(options.size()) - 1);
     while (true) {
         terminal.clear();
-        printHeader();
-        std::cout << title << "\n\n";
-        for (std::size_t index = 0; index < options.size(); ++index) {
-            const bool active = static_cast<int>(index) == selected;
-            std::cout << (active ? " > " : "   ")
-                      << options[index].label << '\n';
-            if (active && !options[index].description.empty()) {
-                std::cout << "     " << options[index].description << '\n';
-            }
-        }
-        std::cout
-            << "\nUse Up/Down and Enter. Number shortcuts also work; "
-               "Esc goes back.\n"
-            << std::flush;
+        printHeader(terminal.styled());
+        std::cout << renderSelectionMenu(
+                         title, items, selected, terminal.styled(),
+                         "Up/Down navigate   Enter select   "
+                         "1-" + std::to_string(options.size())
+                             + " shortcut   Esc back")
+                  << std::flush;
         const Key key = terminal.readKey();
         if (key.kind == KeyKind::Up) {
             selected = (selected - 1 + static_cast<int>(options.size()))
@@ -1008,7 +1018,7 @@ private:
                 findExecutable(manager.executable).has_value();
             if (manager.installCommands.empty()) {
                 terminal_.clear();
-                printHeader();
+                printHeader(terminal_.styled());
                 std::cout << manager.displayName << " cannot install "
                           << dependencyName << " directly.\n";
                 if (manager.id == "winget"
@@ -1026,7 +1036,7 @@ private:
                 const ManagerSetup setup = managerSetup(manager);
                 if (setup.commands.empty() && setup.setupUrl.empty()) {
                     terminal_.clear();
-                    printHeader();
+                    printHeader(terminal_.styled());
                     std::cout
                         << manager.displayName
                         << " is part of the operating system and cannot be "
@@ -1190,7 +1200,7 @@ private:
         const std::vector<CheckResult>& results,
         std::size_t active) {
         terminal_.clear();
-        printHeader();
+        printHeader(terminal_.styled());
         std::cout << "Running checks\n\n";
         for (std::size_t index = 0; index < checks.size(); ++index) {
             if (index < results.size()) {
@@ -1346,7 +1356,7 @@ private:
     void runChecks(std::vector<CheckSpec> checks) {
         if (checks.empty()) {
             terminal_.clear();
-            printHeader();
+            printHeader(terminal_.styled());
             std::cout
                 << "No tests are available in this build.\n"
                 << "Configure the project with BUILD_TESTING=ON and rebuild it.\n\n"
@@ -1442,7 +1452,7 @@ private:
 
     void showDetails(const std::vector<CheckResult>& results) {
         terminal_.clear();
-        printHeader();
+        printHeader(terminal_.styled());
         std::cout << "Technical details\n\n";
         bool printed{};
         for (const auto& result : results) {
@@ -1481,7 +1491,7 @@ private:
         std::ofstream output(path);
         if (output) output << renderTextReport(results);
         terminal_.clear();
-        printHeader();
+        printHeader(terminal_.styled());
         if (output) {
             std::cout << "Report saved to:\n" << path.string() << "\n";
         } else {
@@ -1496,15 +1506,19 @@ private:
         if (available.empty()) return;
         if (!terminal_.fancy()) {
             terminal_.clear();
-            printHeader();
-            std::cout
-                << "Choose Tests\n"
-                << "Enter test numbers separated by commas, or type 'all'.\n\n";
+            printHeader(false);
+            std::vector<SelectionItem> items;
+            items.reserve(available.size());
             for (std::size_t index = 0; index < available.size(); ++index) {
-                std::cout << "  " << index + 1 << ". "
-                          << available[index].entry.displayName << " ["
-                          << available[index].entry.suite << "]\n";
+                items.push_back({
+                    available[index].entry.displayName + "  ["
+                        + available[index].entry.suite + "]",
+                    {}});
             }
+            std::cout << renderSelectionMenu(
+                "Choose Tests\nEnter numbers separated by commas, or type "
+                "'all'.",
+                items, -1, false, {});
             std::cout << "\nSelection: " << std::flush;
             std::string selection;
             if (!std::getline(std::cin, selection)) return;
@@ -1534,17 +1548,26 @@ private:
         std::size_t active{};
         while (true) {
             terminal_.clear();
-            printHeader();
-            std::cout
-                << "Choose Tests\n"
-                << "Space toggles a check. A selects all. Enter runs the "
-                   "selection. Esc goes back.\n\n";
+            printHeader(terminal_.styled());
+            std::vector<SelectionItem> items;
+            items.reserve(available.size());
             for (std::size_t index = 0; index < available.size(); ++index) {
-                std::cout << (index == active ? " > " : "   ")
-                          << (selected[index] ? "[x] " : "[ ] ")
-                          << available[index].entry.displayName << "  ["
-                          << available[index].entry.suite << "]\n";
+                items.push_back({
+                    std::string(selected[index] ? "[x] " : "[ ] ")
+                        + available[index].entry.displayName + "  ["
+                        + available[index].entry.suite + "]",
+                    selected[index]
+                        ? "Included in the next run."
+                        : "Not included in the next run."});
             }
+            std::cout << renderSelectionMenu(
+                             "Choose Tests\nThe > marker is keyboard focus; "
+                             "[x] means selected to run.",
+                             items, static_cast<int>(active),
+                             terminal_.styled(),
+                             "Up/Down navigate   Space toggle   "
+                             "A select all   Enter run   Esc back")
+                      << std::flush;
             const Key key = terminal_.readKey();
             if (key.kind == KeyKind::Up) {
                 active = (active + available.size() - 1) % available.size();
@@ -1598,7 +1621,7 @@ private:
         if (!editor) editor = editorPath("lumen_editor");
         if (!editor) {
             terminal_.clear();
-            printHeader();
+            printHeader(terminal_.styled());
             std::cout
                 << "The editor is not available in this build.\n"
                 << "Build the lumen_editor target, then try again.\n\n"
@@ -1644,7 +1667,7 @@ private:
 
     void showHelp() {
         terminal_.clear();
-        printHeader();
+        printHeader(terminal_.styled());
         std::cout
             << "Quick Check\n"
             << "  Confirms the compiled engine, world model, demonstrations, "
@@ -1863,6 +1886,79 @@ std::string renderPackageManagerInventory(
             output << " (no package for this dependency)";
         }
         output << '\n';
+    }
+    return output.str();
+}
+
+std::string renderSelectionMenu(
+    const std::string& title,
+    const std::vector<SelectionItem>& items,
+    int selected,
+    bool useAnsi,
+    const std::string& controls) {
+    constexpr std::string_view reset = "\x1b[0m";
+    constexpr std::string_view accent = "\x1b[38;5;173m";
+    constexpr std::string_view bold = "\x1b[1m";
+    constexpr std::string_view dim = "\x1b[2m";
+    constexpr std::string_view selectedStyle = "\x1b[1;7m";
+
+    std::ostringstream output;
+    if (useAnsi) {
+        const std::size_t firstBreak = title.find('\n');
+        const std::string firstLine = title.substr(0, firstBreak);
+        output << bold << firstLine << reset << '\n';
+        if (firstBreak != std::string::npos) {
+            output << title.substr(firstBreak + 1);
+            if (title.back() != '\n') output << '\n';
+        }
+    } else {
+        output << title << '\n';
+    }
+    output << '\n';
+
+    for (std::size_t index = 0; index < items.size(); ++index) {
+        const bool active = static_cast<int>(index) == selected;
+        const std::string number = std::to_string(index + 1);
+        if (active) {
+            if (useAnsi) {
+                output << accent << "  >" << reset << ' '
+                       << selectedStyle << "  " << number << "  "
+                       << items[index].label << "  " << reset << '\n';
+                if (!items[index].description.empty()) {
+                    output << accent << "  |" << reset << ' '
+                           << dim << items[index].description << reset << '\n';
+                }
+            } else {
+                output << "  > [ " << number << "  "
+                       << items[index].label << " ]\n";
+                if (!items[index].description.empty()) {
+                    output << "    | " << items[index].description << '\n';
+                }
+            }
+            continue;
+        }
+
+        if (selected < 0) {
+            output << "  [" << number << "] " << items[index].label;
+            if (!items[index].description.empty()) {
+                output << "\n      " << items[index].description;
+            }
+            output << '\n';
+        } else if (useAnsi) {
+            output << dim << "    " << number << reset << "  "
+                   << items[index].label << '\n';
+        } else {
+            output << "    " << number << "  " << items[index].label << '\n';
+        }
+    }
+
+    if (!controls.empty()) {
+        output << '\n';
+        if (useAnsi) {
+            output << dim << controls << reset << '\n';
+        } else {
+            output << controls << '\n';
+        }
     }
     return output.str();
 }

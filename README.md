@@ -54,6 +54,15 @@ arrow keys and Enter, or the visible number shortcuts:
 6. **Help** explains each choice in plain language.
 7. **Exit** closes the dashboard and restores the terminal.
 
+In an interactive terminal, the focused choice is rendered as a compact
+high-contrast selection card with a warm accent, a persistent `>` marker, and
+its plain-language explanation directly underneath. Numbered choices remain
+visible, and **Choose Tests** distinguishes keyboard focus (`>`) from checks
+included in the run (`[x]`). Set `NO_COLOR` or `CLICOLOR=0` for a monochrome
+version that keeps the same focus markers. Set `LUMEN_PLAIN=1` for the fully
+line-oriented numbered interface used by screen readers, basic terminals, and
+automation.
+
 The dashboard shows progress and summarizes results as “Everything looks
 good,” “checks need attention,” or “incomplete,” with technical details hidden
 until requested. A run can be cancelled with `Ctrl+C`; failed checks

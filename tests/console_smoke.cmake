@@ -21,9 +21,17 @@ if(NOT "${lumen_result}" STREQUAL "0")
         "stderr:\n${lumen_error}")
 endif()
 
-if(NOT lumen_output MATCHES "LumenSight Console")
+if(NOT lumen_output MATCHES "LumenSight  TEST CONSOLE")
     message(FATAL_ERROR
         "lumen did not render its dashboard\n"
+        "stdout:\n${lumen_output}\n"
+        "stderr:\n${lumen_error}")
+endif()
+
+if(NOT lumen_output MATCHES "\\[1\\] Run Everything"
+        OR NOT lumen_output MATCHES "Selection \\[1-7\\]:")
+    message(FATAL_ERROR
+        "lumen did not render the numbered plain-terminal selector\n"
         "stdout:\n${lumen_output}\n"
         "stderr:\n${lumen_error}")
 endif()
