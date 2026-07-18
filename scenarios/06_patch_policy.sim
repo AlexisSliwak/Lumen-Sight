@@ -8,6 +8,10 @@ at 0 patch id=weak confidence=0.70 frames=30 span=3s viewpoints=2 \
     metric_depth=false pose_stable=true edits=1
 at 0 expect patch=pending
 
+at 500ms patch id=invalid confidence=nan frames=30 span=3s viewpoints=2 \
+    metric_depth=false pose_stable=true edits=1
+at 500ms expect patch=rejected revision=0
+
 at 1s patch id=strong confidence=0.97 frames=30 span=3s viewpoints=2 \
     metric_depth=false pose_stable=true edits=1
 at 1s expect patch=committed revision=1

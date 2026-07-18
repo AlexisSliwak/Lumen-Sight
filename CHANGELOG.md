@@ -2,6 +2,9 @@
 
 ## 0.7.0
 
+- Reject reconstruction patches whose confidence is NaN, infinite, negative,
+  or greater than one instead of allowing non-finite evidence to bypass the
+  minimum-confidence gate.
 - Accelerated synthetic image and spatial processing. Camera Euler
   coefficients are calculated once per rendered frame, immutable spatial
   queries precompile occupied voxel IDs/bounds and active entity bounds, frame

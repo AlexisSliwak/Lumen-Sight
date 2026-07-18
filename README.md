@@ -344,6 +344,7 @@ explicitly.
 A live patch commits only when it has:
 
 - confidence at least `0.95`;
+- finite confidence within the protocol range `[0, 1]`;
 - at least 30 qualified frames;
 - at least three seconds of evidence;
 - stable pose;

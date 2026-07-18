@@ -12,6 +12,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -393,6 +394,15 @@ void testPatchPolicyAndUndo() {
     const lumen::PatchAssessment pending = coordinator.submit(patch);
     require(pending.decision == lumen::PatchDecision::Pending,
             "low-confidence patch should remain pending");
+
+    patch.transactionId = "patch-non-finite";
+    patch.confidence = std::numeric_limits<double>::quiet_NaN();
+    const lumen::PatchAssessment invalid = coordinator.submit(patch);
+    require(invalid.decision == lumen::PatchDecision::Reject
+                && std::find(
+                    invalid.reasons.begin(), invalid.reasons.end(),
+                    "invalid_confidence") != invalid.reasons.end(),
+            "non-finite patch confidence should be rejected");
 }
 
 void testClutterPolicy() {

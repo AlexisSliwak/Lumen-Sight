@@ -65,9 +65,20 @@ struct EulerRotation {
 
 PatchAssessment assessPatch(const WorldPatchPacket& patch, const PatchPolicy& policy) {
     PatchAssessment result;
-    if (patch.transactionId.empty()) result.reasons.push_back("missing_transaction_id");
-    if (patch.edits.empty()) result.reasons.push_back("empty_patch");
-    if (patch.confidence < policy.minimumConfidence) {
+    bool reject = false;
+    if (patch.transactionId.empty()) {
+        result.reasons.push_back("missing_transaction_id");
+        reject = true;
+    }
+    if (patch.edits.empty()) {
+        result.reasons.push_back("empty_patch");
+        reject = true;
+    }
+    if (!std::isfinite(patch.confidence)
+        || patch.confidence < 0.0 || patch.confidence > 1.0) {
+        result.reasons.push_back("invalid_confidence");
+        reject = true;
+    } else if (patch.confidence < policy.minimumConfidence) {
         result.reasons.push_back("confidence_below_threshold");
     }
     if (patch.qualifiedFrames < policy.minimumQualifiedFrames) {
@@ -82,14 +93,10 @@ PatchAssessment assessPatch(const WorldPatchPacket& patch, const PatchPolicy& po
     }
     if (patch.baseRevision == std::numeric_limits<std::uint64_t>::max()) {
         result.reasons.push_back("invalid_base_revision");
+        reject = true;
     }
 
-    if (std::find(result.reasons.begin(), result.reasons.end(), "missing_transaction_id")
-            != result.reasons.end()
-        || std::find(result.reasons.begin(), result.reasons.end(), "empty_patch")
-            != result.reasons.end()
-        || std::find(result.reasons.begin(), result.reasons.end(), "invalid_base_revision")
-            != result.reasons.end()) {
+    if (reject) {
         result.decision = PatchDecision::Reject;
     } else if (result.reasons.empty()) {
         result.decision = PatchDecision::Commit;

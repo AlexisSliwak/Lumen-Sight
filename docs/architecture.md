@@ -205,6 +205,9 @@ The built-in path is a deterministic simulator:
 5. `ReconstructionCoordinator` stores a pending patch or publishes one world
    transaction.
 
+Confidence outside `[0,1]`, including NaN and infinity, is malformed evidence
+and is rejected before the pending/commit quality decision.
+
 `SyntheticRenderer` casts pixels through `ISpatialQuery` and produces repeatable
 RGB/depth buffers. Its camera Euler coefficients are computed once per frame
 rather than once per pixel. This lets future OpenCV/ONNX adapters compare their
