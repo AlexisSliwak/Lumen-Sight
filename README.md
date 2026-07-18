@@ -205,9 +205,10 @@ angles. Horizontal FOV is aspect-ratio invariant: a wider viewport shows less
 vertically without stretching the world.
 
 The Windows viewport reuses its color, inverse-depth, and ownership buffers
-across frames. It rejects fully off-frustum meshes, skips hidden back faces on
-closed solids, and advances triangle coverage and depth by scanline. Large
-objects can therefore fill the view without recreating render targets or
+across frames, along with its style-keyed Windows pens, brushes, and fonts. It
+rejects fully off-frustum meshes, skips hidden back faces on closed solids, and
+advances triangle coverage and depth by scanline. Large objects can therefore
+fill the view without recreating render targets, churning drawing handles, or
 repeating full bounding-box depth calculations, while frontmost ownership and
 selection overlays remain depth-correct.
 

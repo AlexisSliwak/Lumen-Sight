@@ -162,8 +162,11 @@ closed meshes omit camera-hidden faces unless the camera is inside their
 bounds. Triangle rasterization walks only covered scanline spans and
 incrementally advances edge equations and inverse depth. The color target,
 depth/owner arrays, and outer paint buffer persist until resize instead of
-being allocated for every paint. These are Windows-adapter presentation caches;
-they never enter `lumen_core` or affect deterministic simulation state.
+being allocated for every paint. Pens, brushes, and fonts are likewise cached
+by their complete visual style and are restored out of each device context
+after use, avoiding per-primitive GDI handle creation while retaining bounded
+process-lifetime ownership. These are Windows-adapter presentation caches; they
+never enter `lumen_core` or affect deterministic simulation state.
 Projection remains defined by horizontal FOV. Pixel focal length scales with
 viewport width, and vertical FOV is derived from aspect ratio, preventing
 widescreen stretching.

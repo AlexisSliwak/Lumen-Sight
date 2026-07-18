@@ -202,33 +202,88 @@ int inspectorWidth() {
     return std::clamp(gApp->width / 4, 286, 420);
 }
 
+class GdiResourceCache {
+public:
+    GdiResourceCache() = default;
+
+    ~GdiResourceCache() {
+        for (const auto& [key, handle] : brushes_) {
+            static_cast<void>(key);
+            DeleteObject(handle);
+        }
+        for (const auto& [key, handle] : pens_) {
+            static_cast<void>(key);
+            DeleteObject(handle);
+        }
+        for (const auto& [key, handle] : fonts_) {
+            static_cast<void>(key);
+            DeleteObject(handle);
+        }
+    }
+
+    GdiResourceCache(const GdiResourceCache&) = delete;
+    GdiResourceCache& operator=(const GdiResourceCache&) = delete;
+
+    [[nodiscard]] HBRUSH brush(COLORREF color) {
+        const auto found = brushes_.find(color);
+        if (found != brushes_.end()) return found->second;
+        HBRUSH handle = CreateSolidBrush(color);
+        brushes_.emplace(color, handle);
+        return handle;
+    }
+
+    [[nodiscard]] HPEN pen(COLORREF color, int width) {
+        const std::pair<COLORREF, int> key{color, width};
+        const auto found = pens_.find(key);
+        if (found != pens_.end()) return found->second;
+        HPEN handle = CreatePen(PS_SOLID, width, color);
+        pens_.emplace(key, handle);
+        return handle;
+    }
+
+    [[nodiscard]] HFONT font(int height, int weight) {
+        const std::pair<int, int> key{height, weight};
+        const auto found = fonts_.find(key);
+        if (found != fonts_.end()) return found->second;
+        HFONT handle = CreateFontA(
+            height, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, "Segoe UI");
+        fonts_.emplace(key, handle);
+        return handle;
+    }
+
+private:
+    std::map<COLORREF, HBRUSH> brushes_;
+    std::map<std::pair<COLORREF, int>, HPEN> pens_;
+    std::map<std::pair<int, int>, HFONT> fonts_;
+};
+
+GdiResourceCache& gdiResources() {
+    static GdiResourceCache resources;
+    return resources;
+}
+
 void fill(HDC dc, const RECT& rectangle, COLORREF color) {
-    HBRUSH brush = CreateSolidBrush(color);
-    FillRect(dc, &rectangle, brush);
-    DeleteObject(brush);
+    FillRect(dc, &rectangle, gdiResources().brush(color));
 }
 
 void line(HDC dc, int x1, int y1, int x2, int y2, COLORREF color, int width = 1) {
-    HPEN pen = CreatePen(PS_SOLID, width, color);
+    HPEN pen = gdiResources().pen(color, width);
     HGDIOBJ old = SelectObject(dc, pen);
     MoveToEx(dc, x1, y1, nullptr);
     LineTo(dc, x2, y2);
     SelectObject(dc, old);
-    DeleteObject(pen);
 }
 
 void text(HDC dc, int x, int y, const std::string& value,
           COLORREF color, int height = 16, int weight = FW_NORMAL) {
-    HFONT font = CreateFontA(
-        height, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, "Segoe UI");
+    HFONT font = gdiResources().font(height, weight);
     HGDIOBJ old = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, color);
     TextOutA(dc, x, y, value.c_str(), static_cast<int>(value.size()));
     SelectObject(dc, old);
-    DeleteObject(font);
 }
 
 void translucentPolygon(
@@ -711,15 +766,13 @@ void drawDiamond(HDC dc, const POINT& center, int radius, COLORREF color) {
         {center.x, center.y + radius / 2},
         {center.x - radius, center.y},
     };
-    HBRUSH brush = CreateSolidBrush(color);
-    HPEN pen = CreatePen(PS_SOLID, 1, RGB(11, 20, 31));
+    HBRUSH brush = gdiResources().brush(color);
+    HPEN pen = gdiResources().pen(RGB(11, 20, 31), 1);
     HGDIOBJ oldBrush = SelectObject(dc, brush);
     HGDIOBJ oldPen = SelectObject(dc, pen);
     Polygon(dc, points, 4);
     SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
-    DeleteObject(brush);
-    DeleteObject(pen);
 }
 
 void drawGrid(HDC dc, const RECT& viewport) {
@@ -2048,12 +2101,11 @@ void drawWorld(HDC dc, const RECT& viewport) {
                 static_cast<int>(140.0 / point->depth), 3, 9);
             drawDiamond(dc, point->screen, selected ? radius + 4 : radius, color);
         } else {
-            HBRUSH brush = CreateSolidBrush(color);
+            HBRUSH brush = gdiResources().brush(color);
             HGDIOBJ oldBrush = SelectObject(dc, brush);
             Ellipse(dc, point->screen.x - 3, point->screen.y - 3,
                     point->screen.x + 4, point->screen.y + 4);
             SelectObject(dc, oldBrush);
-            DeleteObject(brush);
         }
     }
 
@@ -2225,9 +2277,9 @@ void drawWorld(HDC dc, const RECT& viewport) {
                                : RGB(76, 151, 162),
                 surface.hidden ? static_cast<BYTE>(42)
                                : static_cast<BYTE>(58));
-            HPEN pen = CreatePen(
-                PS_SOLID, surface.cameraContact ? 3 : 2,
-                surface.hidden ? kMuted : kGreen);
+            HPEN pen = gdiResources().pen(
+                surface.hidden ? kMuted : kGreen,
+                surface.cameraContact ? 3 : 2);
             HGDIOBJ oldPen = SelectObject(dc, pen);
             Polyline(
                 dc, surface.points.data(),
@@ -2239,7 +2291,6 @@ void drawWorld(HDC dc, const RECT& viewport) {
                 surface.hidden ? kMuted : kGreen,
                 surface.cameraContact ? 3 : 2);
             SelectObject(dc, oldPen);
-            DeleteObject(pen);
         }
         if (surface.cameraContact) {
             LONG labelX = 0;
@@ -2490,13 +2541,12 @@ void drawChoiceButton(
     const std::string& label,
     bool active) {
     fill(dc, rectangle, active ? RGB(31, 73, 91) : RGB(14, 23, 37));
-    HPEN pen = CreatePen(PS_SOLID, 1, active ? kCyan : kLine);
+    HPEN pen = gdiResources().pen(active ? kCyan : kLine, 1);
     HGDIOBJ oldPen = SelectObject(dc, pen);
     HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
     Rectangle(dc, rectangle.left, rectangle.top, rectangle.right, rectangle.bottom);
     SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
-    DeleteObject(pen);
     text(dc, rectangle.left + 8, rectangle.top + 8, label,
          active ? kText : kMuted, 11, active ? FW_BOLD : FW_SEMIBOLD);
 }

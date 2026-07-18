@@ -2,6 +2,9 @@
 
 ## 0.7.0
 
+- Reused native-editor GDI pens, brushes, and fonts by visual style instead of
+  creating and deleting Windows kernel objects for every grid line, mesh edge,
+  marker, button, and text label on every repaint.
 - Reduced per-frame person-fusion and visibility overhead without changing
   election or lighting semantics. Valid observations are referenced instead of
   copied, union-find paths are compressed, distance comparisons avoid
