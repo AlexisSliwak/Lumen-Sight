@@ -66,6 +66,30 @@ void testHighestConfidenceCameraWins() {
     require(result.tracks[0].sourceCamera == "b", "highest-confidence camera should win");
 }
 
+void testTransitiveCameraFusionPreservesElectionOrder() {
+    lumen::World world;
+    world.bounds = {{-2.0, 0.0, -2.0}, {8.0, 4.0, 8.0}};
+    world.cameras.emplace("a", lumen::Camera{"a", {0.0, 2.0, 0.0}});
+    world.cameras.emplace("b", lumen::Camera{"b", {0.0, 2.0, 0.2}});
+    world.cameras.emplace("c", lumen::Camera{"c", {0.0, 2.0, 0.4}});
+    lumen::SpatialEngine engine(world);
+
+    const auto result = engine.processFrame(0, {
+        {"a", "first", {2.0, 1.6, 2.0}, {1.0, 0.0, 0.0}, 0.8,
+         lumen::Posture::Standing},
+        {"b", "middle", {2.35, 1.6, 2.0}, {0.0, 0.0, 1.0}, 0.9,
+         lumen::Posture::Standing},
+        {"c", "last", {2.7, 1.6, 2.0}, {-1.0, 0.0, 0.0}, 0.9,
+         lumen::Posture::Standing},
+    });
+
+    require(result.tracks.size() == 1,
+            "transitively nearby observations should form one group");
+    require(result.tracks.front().sourceCamera == "b"
+                && result.tracks.front().actorHint == "middle",
+            "the first highest-confidence observation should win a tie");
+}
+
 void testMirrorGhostRejected() {
     lumen::World world;
     world.cameras.emplace("cam", lumen::Camera{"cam", {1.0, 1.5, 1.0}});
@@ -120,6 +144,8 @@ int main() {
         {"segment_aabb", testSegmentAabb},
         {"hysteresis_deadline_cancellation", testHysteresisDeadlineCancellation},
         {"highest_confidence_camera_wins", testHighestConfidenceCameraWins},
+        {"transitive_camera_fusion_preserves_election_order",
+         testTransitiveCameraFusionPreservesElectionOrder},
         {"mirror_ghost_rejected", testMirrorGhostRejected},
         {"partially_visible_zone_uses_volume_samples",
          testPartiallyVisibleZoneUsesVolumeSamples},

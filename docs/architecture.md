@@ -229,6 +229,16 @@ The legacy `SpatialEngine` remains the behavioral oracle.
 
 Visibility at the exact pending-off deadline cancels the off transition.
 
+The hot path preserves the same deterministic ordering while avoiding
+frame-local heap churn. Fusion candidates reference the input frame, proximity
+uses squared distances and path-compressed union-find, and strict
+higher-confidence election still leaves the first observation as the winner
+of a tie. Each zone's closest point, center, corners, and face centers are
+deduplicated in a fixed 16-element stack buffer. Per-posture gaze thresholds
+are precomputed when the engine is constructed. None of these caches can admit
+an observation before mirror/static input filtering or persist a carving
+corridor across frames.
+
 The editor uses this same pipeline rather than a display-only approximation.
 Authored camera entities observe detected-person entities at their head
 positions and preserve each person's gaze vector and confidence. The current

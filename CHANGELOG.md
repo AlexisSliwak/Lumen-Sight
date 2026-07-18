@@ -2,6 +2,11 @@
 
 ## 0.7.0
 
+- Reduced per-frame person-fusion and visibility overhead without changing
+  election or lighting semantics. Valid observations are referenced instead of
+  copied, union-find paths are compressed, distance comparisons avoid
+  unnecessary square roots, gaze thresholds are precomputed, and the ordered
+  zone-volume samples now use fixed stack storage.
 - Optimized curved editor primitive construction while preserving serialized
   topology order. Sphere, cylinder, and cone meshes now index previously seen
   edges in constant time, reserve their exact topology, and reuse circle

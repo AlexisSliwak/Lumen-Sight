@@ -2,6 +2,7 @@
 
 #include "lumen/model.hpp"
 
+#include <array>
 #include <map>
 #include <set>
 #include <string>
@@ -69,6 +70,7 @@ private:
     std::set<std::string> visibleZones_;
     std::map<std::string, double> lastOffMultipliers_;
     std::size_t nextTrackId_{1};
+    std::array<double, 4> gazeCosines_{};
 
     [[nodiscard]] bool isObservationValid(
         const Observation& observation, std::string& reason,
@@ -82,7 +84,6 @@ private:
         const Vec3& start, const Vec3& end,
         const std::string& ignoredObstacle = {}) const;
     [[nodiscard]] bool withinGaze(const Track& track, const Vec3& target) const;
-    [[nodiscard]] double fovDegrees(Posture posture) const;
     [[nodiscard]] double offDelayMultiplier(
         const Zone& zone, const std::vector<Track>& tracks) const;
     [[nodiscard]] FrameResult evaluate(Millis timeMs);

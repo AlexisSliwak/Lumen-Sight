@@ -41,41 +41,61 @@ template <typename Enum>
     return {0.0, 0.0, 1.0};
 }
 
-[[nodiscard]] std::vector<Vec3> zoneVisibilityTargets(
+struct VisibilityTargets {
+    std::array<Vec3, 16> values{};
+    std::size_t count{};
+
+    [[nodiscard]] const Vec3* begin() const {
+        return values.data();
+    }
+    [[nodiscard]] const Vec3* end() const {
+        return values.data() + count;
+    }
+};
+
+[[nodiscard]] VisibilityTargets zoneVisibilityTargets(
     const Aabb& bounds,
     const Vec3& observer) {
     const Vec3 center = bounds.center();
-    std::vector<Vec3> targets;
-    targets.reserve(16);
-    targets.push_back(bounds.closestPoint(observer));
-    targets.push_back(center);
+    VisibilityTargets targets;
+    const auto appendUnique = [&](const Vec3& target) {
+        for (std::size_t index = 0; index < targets.count; ++index) {
+            if (lengthSquared(targets.values[index] - target) <= 1e-18) {
+                return;
+            }
+        }
+        targets.values[targets.count++] = target;
+    };
+    appendUnique(bounds.closestPoint(observer));
+    appendUnique(center);
     for (int corner = 0; corner < 8; ++corner) {
-        targets.push_back({
+        appendUnique({
             (corner & 1) != 0 ? bounds.max.x : bounds.min.x,
             (corner & 2) != 0 ? bounds.max.y : bounds.min.y,
             (corner & 4) != 0 ? bounds.max.z : bounds.min.z,
         });
     }
-    targets.insert(targets.end(), {
-        {bounds.min.x, center.y, center.z},
-        {bounds.max.x, center.y, center.z},
-        {center.x, bounds.min.y, center.z},
-        {center.x, bounds.max.y, center.z},
-        {center.x, center.y, bounds.min.z},
-        {center.x, center.y, bounds.max.z},
-    });
-    std::vector<Vec3> unique;
-    unique.reserve(targets.size());
-    for (const Vec3& target : targets) {
-        if (std::none_of(
-                unique.begin(), unique.end(),
-                [&](const Vec3& existing) {
-                    return distance(existing, target) <= 1e-9;
-                })) {
-            unique.push_back(target);
-        }
+    appendUnique({bounds.min.x, center.y, center.z});
+    appendUnique({bounds.max.x, center.y, center.z});
+    appendUnique({center.x, bounds.min.y, center.z});
+    appendUnique({center.x, bounds.max.y, center.z});
+    appendUnique({center.x, center.y, bounds.min.z});
+    appendUnique({center.x, center.y, bounds.max.z});
+    return targets;
+}
+
+[[nodiscard]] double pointSegmentDistanceSquared(
+    const Vec3& point,
+    const Vec3& start,
+    const Vec3& end) {
+    const Vec3 span = end - start;
+    const double spanLengthSquared = lengthSquared(span);
+    if (spanLengthSquared <= 1e-12) {
+        return lengthSquared(point - start);
     }
-    return unique;
+    const double amount = std::clamp(
+        dot(point - start, span) / spanLengthSquared, 0.0, 1.0);
+    return lengthSquared(point - (start + span * amount));
 }
 
 } // namespace
@@ -240,7 +260,15 @@ std::map<std::string, LightState> StateController::states() const {
 SpatialEngine::SpatialEngine(World world, EngineConfig config)
     : world_(std::move(world)),
       config_(config),
-      controller_(world_.zones) {}
+      controller_(world_.zones) {
+    constexpr double pi = 3.14159265358979323846;
+    gazeCosines_ = {
+        std::cos(config_.walkingFovDeg * pi / 360.0),
+        std::cos(config_.standingFovDeg * pi / 360.0),
+        std::cos(config_.sittingFovDeg * pi / 360.0),
+        std::cos(config_.lyingFovDeg * pi / 360.0),
+    };
+}
 
 std::vector<LightCommand> SpatialEngine::advanceBefore(Millis timeMs) {
     return controller_.advanceBefore(timeMs);
@@ -279,7 +307,9 @@ bool SpatialEngine::isObservationValid(
     }
 
     const Vec3 cameraPosition = cameraIt->second.position;
-    if (distance(cameraPosition, observation.position) <= config_.minDepthM) {
+    if (config_.minDepthM >= 0.0
+        && lengthSquared(cameraPosition - observation.position)
+            <= config_.minDepthM * config_.minDepthM) {
         reason = "invalid_depth";
         return false;
     }
@@ -326,10 +356,11 @@ std::vector<Track> SpatialEngine::fuse(
     const std::vector<Observation>& observations,
     std::vector<RejectedObservation>& rejected) {
     struct Candidate {
-        Observation observation;
+        const Observation* observation{};
         VisibilityCorridor corridor;
     };
     std::vector<Candidate> candidates;
+    candidates.reserve(observations.size());
     for (const Observation& observation : observations) {
         std::string reason;
         VisibilityCorridor corridor;
@@ -337,42 +368,53 @@ std::vector<Track> SpatialEngine::fuse(
             rejected.push_back({observation.cameraId, observation.actorHint, reason});
             continue;
         }
-        candidates.push_back({observation, corridor});
+        candidates.push_back({&observation, corridor});
     }
 
     std::vector<std::size_t> parent(candidates.size());
     std::iota(parent.begin(), parent.end(), 0);
-    const auto root = [&](std::size_t index, const auto& self) -> std::size_t {
-        return parent[index] == index ? index : self(parent[index], self);
+    const auto root = [&](std::size_t index) {
+        while (parent[index] != index) {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        return index;
     };
+    const double dedupRadiusSquared =
+        config_.dedupRadiusM * config_.dedupRadiusM;
     for (std::size_t lhs = 0; lhs < candidates.size(); ++lhs) {
         for (std::size_t rhs = lhs + 1; rhs < candidates.size(); ++rhs) {
-            if (distance(candidates[lhs].observation.position,
-                         candidates[rhs].observation.position) > config_.dedupRadiusM) {
+            if (config_.dedupRadiusM < 0.0
+                || lengthSquared(
+                    candidates[lhs].observation->position
+                    - candidates[rhs].observation->position)
+                > dedupRadiusSquared) {
                 continue;
             }
-            const std::size_t lhsRoot = root(lhs, root);
-            const std::size_t rhsRoot = root(rhs, root);
+            const std::size_t lhsRoot = root(lhs);
+            const std::size_t rhsRoot = root(rhs);
             parent[rhsRoot] = lhsRoot;
         }
     }
 
-    std::map<std::size_t, std::size_t> winners;
+    const std::size_t noWinner = candidates.size();
+    std::vector<std::size_t> winners(candidates.size(), noWinner);
     for (std::size_t index = 0; index < candidates.size(); ++index) {
-        const std::size_t group = root(index, root);
-        const auto found = winners.find(group);
-        if (found == winners.end()
-            || candidates[index].observation.confidence
-                > candidates[found->second].observation.confidence) {
+        const std::size_t group = root(index);
+        if (winners[group] == noWinner
+            || candidates[index].observation->confidence
+                > candidates[winners[group]].observation->confidence) {
             winners[group] = index;
         }
     }
 
     std::vector<Track> tracks;
-    for (const auto& [group, winnerIndex] : winners) {
-        static_cast<void>(group);
+    tracks.reserve(candidates.size());
+    corridors_.reserve(candidates.size());
+    for (const std::size_t winnerIndex : winners) {
+        if (winnerIndex == noWinner) continue;
         const Candidate& winner = candidates[winnerIndex];
-        const Observation& observation = winner.observation;
+        const Observation& observation = *winner.observation;
         tracks.push_back({
             "target-" + std::to_string(nextTrackId_++),
             observation.cameraId,
@@ -382,41 +424,34 @@ std::vector<Track> SpatialEngine::fuse(
             observation.confidence,
             observation.posture,
         });
-        if (distance(winner.corridor.start, winner.corridor.end) > 1e-9) {
+        if (lengthSquared(winner.corridor.start - winner.corridor.end) > 1e-18) {
             corridors_.push_back(winner.corridor);
         }
     }
     return tracks;
 }
 
-double SpatialEngine::fovDegrees(Posture posture) const {
-    switch (posture) {
-    case Posture::Walking: return config_.walkingFovDeg;
-    case Posture::Standing: return config_.standingFovDeg;
-    case Posture::Sitting: return config_.sittingFovDeg;
-    case Posture::Lying: return config_.lyingFovDeg;
-    }
-    return config_.standingFovDeg;
-}
-
 bool SpatialEngine::withinGaze(const Track& track, const Vec3& target) const {
     const Vec3 toTarget = target - track.position;
-    const double targetDistance = length(toTarget);
-    if (targetDistance <= 1e-9) {
+    const double targetDistanceSquared = lengthSquared(toTarget);
+    if (targetDistanceSquared <= 1e-18) {
         return true;
     }
-    if (targetDistance > config_.maxViewDistanceM) {
+    if (config_.maxViewDistanceM < 0.0
+        || targetDistanceSquared
+        > config_.maxViewDistanceM * config_.maxViewDistanceM) {
         return false;
     }
-    constexpr double pi = 3.14159265358979323846;
-    const double halfAngleRadians = fovDegrees(track.posture) * pi / 360.0;
-    return dot(normalized(track.gaze), toTarget / targetDistance) >= std::cos(halfAngleRadians);
+    const auto postureIndex = static_cast<std::size_t>(track.posture);
+    return dot(track.gaze, toTarget) / std::sqrt(targetDistanceSquared)
+        >= gazeCosines_[postureIndex];
 }
 
 bool SpatialEngine::segmentBlocked(
     const Vec3& start,
     const Vec3& end,
     const std::string& ignoredObstacle) const {
+    const Vec3 span = end - start;
     for (const auto& [id, obstacle] : world_.obstacles) {
         if (!obstacle.active || id == ignoredObstacle) {
             continue;
@@ -427,12 +462,14 @@ bool SpatialEngine::segmentBlocked(
         }
 
         if (obstacle.dynamic) {
-            const Vec3 hitPoint = start + (end - start) * *hit;
+            const Vec3 hitPoint = start + span * *hit;
             const bool carved = std::any_of(
                 corridors_.begin(), corridors_.end(),
                 [&](const VisibilityCorridor& corridor) {
-                    return pointSegmentDistance(hitPoint, corridor.start, corridor.end)
-                        <= corridor.radius;
+                    return pointSegmentDistanceSquared(
+                               hitPoint, corridor.start, corridor.end)
+                        <= corridor.radius * corridor.radius
+                        && corridor.radius >= 0.0;
                 });
             if (carved) {
                 continue;
@@ -559,6 +596,7 @@ FrameResult SpatialEngine::processFrame(
     Millis timeMs, const std::vector<Observation>& observations) {
     corridors_.clear();
     std::vector<RejectedObservation> rejected;
+    rejected.reserve(observations.size());
     tracks_ = fuse(observations, rejected);
     FrameResult result = evaluate(timeMs);
     result.rejected = std::move(rejected);
