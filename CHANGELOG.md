@@ -2,6 +2,10 @@
 
 ## 0.7.0
 
+- Optimized curved editor primitive construction while preserving serialized
+  topology order. Sphere, cylinder, and cone meshes now index previously seen
+  edges in constant time, reserve their exact topology, and reuse circle
+  samples instead of repeatedly scanning edges and recalculating angles.
 - Fixed severe native-editor frame drops when objects fill the viewport. The
   software renderer now reuses its render targets, stores compact inverse depth
   and ownership, caches camera projection, culls off-frustum and closed

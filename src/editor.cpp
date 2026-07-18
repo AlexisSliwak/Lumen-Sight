@@ -7,6 +7,7 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace lumen {
 
@@ -115,22 +116,31 @@ EditorMesh boxMesh(const Aabb& bounds) {
 
 namespace {
 
+using EdgeIndex = std::unordered_set<std::uint32_t>;
+
 void appendUniqueEdge(
     EditorMesh& mesh,
+    EdgeIndex& edgeIndex,
     std::uint16_t first,
     std::uint16_t second) {
     if (first > second) std::swap(first, second);
     const std::array<std::uint16_t, 2> edge{first, second};
-    if (std::find(mesh.edges.begin(), mesh.edges.end(), edge)
-        == mesh.edges.end()) {
+    const std::uint32_t key =
+        (static_cast<std::uint32_t>(first) << 16U)
+        | static_cast<std::uint32_t>(second);
+    if (edgeIndex.insert(key).second) {
         mesh.edges.push_back(edge);
     }
 }
 
-void appendFace(EditorMesh& mesh, std::vector<std::uint16_t> face) {
+void appendFace(
+    EditorMesh& mesh,
+    EdgeIndex& edgeIndex,
+    std::vector<std::uint16_t> face) {
     for (std::size_t index = 0; index < face.size(); ++index) {
         appendUniqueEdge(
-            mesh, face[index], face[(index + 1) % face.size()]);
+            mesh, edgeIndex,
+            face[index], face[(index + 1) % face.size()]);
     }
     mesh.faces.push_back(std::move(face));
 }
@@ -143,18 +153,18 @@ std::size_t checkedSegments(std::size_t segments) {
     return segments;
 }
 
-Vec3 ellipsoidPoint(
-    const Aabb& bounds,
-    double longitude,
-    double latitude) {
-    const Vec3 center = bounds.center();
-    const Vec3 radius = (bounds.max - bounds.min) * 0.5;
-    const double latitudeCosine = std::cos(latitude);
-    return {
-        center.x + radius.x * latitudeCosine * std::cos(longitude),
-        center.y + radius.y * std::sin(latitude),
-        center.z + radius.z * latitudeCosine * std::sin(longitude),
-    };
+std::vector<std::array<double, 2>> unitCircle(
+    std::size_t segments) {
+    constexpr double pi = 3.14159265358979323846;
+    std::vector<std::array<double, 2>> samples;
+    samples.reserve(segments);
+    for (std::size_t segment = 0; segment < segments; ++segment) {
+        const double angle =
+            2.0 * pi * static_cast<double>(segment)
+            / static_cast<double>(segments);
+        samples.push_back({std::cos(angle), std::sin(angle)});
+    }
+    return samples;
 }
 
 } // namespace
@@ -166,19 +176,33 @@ EditorMesh sphereMesh(const Aabb& bounds, std::size_t segments) {
         throw std::length_error("Sphere mesh exceeds editor index limit");
     }
     EditorMesh mesh;
+    const std::size_t vertexCount = segments * (rings - 1) + 2;
+    const std::size_t faceCount = segments * rings;
+    const std::size_t edgeCount = segments * (2 * rings - 1);
+    mesh.vertices.reserve(vertexCount);
+    mesh.edges.reserve(edgeCount);
+    mesh.faces.reserve(faceCount);
+    EdgeIndex edgeIndex;
+    edgeIndex.reserve(edgeCount);
     constexpr double pi = 3.14159265358979323846;
     const Vec3 center = bounds.center();
+    const Vec3 radius = (bounds.max - bounds.min) * 0.5;
+    const auto circle = unitCircle(segments);
     mesh.vertices.push_back({center.x, bounds.min.y, center.z});
     for (std::size_t ring = 1; ring < rings; ++ring) {
         const double latitude =
             -pi * 0.5 + pi * static_cast<double>(ring)
                 / static_cast<double>(rings);
+        const double latitudeCosine = std::cos(latitude);
+        const double latitudeSine = std::sin(latitude);
         for (std::size_t segment = 0; segment < segments; ++segment) {
-            const double longitude =
-                2.0 * pi * static_cast<double>(segment)
-                / static_cast<double>(segments);
-            mesh.vertices.push_back(
-                ellipsoidPoint(bounds, longitude, latitude));
+            mesh.vertices.push_back({
+                center.x + radius.x * latitudeCosine
+                    * circle[segment][0],
+                center.y + radius.y * latitudeSine,
+                center.z + radius.z * latitudeCosine
+                    * circle[segment][1],
+            });
         }
     }
     const std::uint16_t top =
@@ -189,14 +213,14 @@ EditorMesh sphereMesh(const Aabb& bounds, std::size_t segments) {
             static_cast<std::uint16_t>(1 + segment);
         const std::uint16_t next = static_cast<std::uint16_t>(
             1 + (segment + 1) % segments);
-        appendFace(mesh, {0, next, current});
+        appendFace(mesh, edgeIndex, {0, next, current});
     }
     for (std::size_t ring = 0; ring + 2 < rings; ++ring) {
         const std::size_t firstRing = 1 + ring * segments;
         const std::size_t nextRing = firstRing + segments;
         for (std::size_t segment = 0; segment < segments; ++segment) {
             const std::size_t next = (segment + 1) % segments;
-            appendFace(mesh, {
+            appendFace(mesh, edgeIndex, {
                 static_cast<std::uint16_t>(firstRing + segment),
                 static_cast<std::uint16_t>(firstRing + next),
                 static_cast<std::uint16_t>(nextRing + next),
@@ -207,7 +231,7 @@ EditorMesh sphereMesh(const Aabb& bounds, std::size_t segments) {
     const std::size_t lastRing = 1 + (rings - 2) * segments;
     for (std::size_t segment = 0; segment < segments; ++segment) {
         const std::size_t next = (segment + 1) % segments;
-        appendFace(mesh, {
+        appendFace(mesh, edgeIndex, {
             static_cast<std::uint16_t>(lastRing + segment),
             static_cast<std::uint16_t>(lastRing + next),
             top,
@@ -220,39 +244,42 @@ EditorMesh cylinderMesh(const Aabb& bounds, std::size_t segments) {
     segments = checkedSegments(segments);
     EditorMesh mesh;
     mesh.vertices.reserve(segments * 2);
-    constexpr double pi = 3.14159265358979323846;
+    mesh.edges.reserve(segments * 3);
+    mesh.faces.reserve(segments + 2);
+    EdgeIndex edgeIndex;
+    edgeIndex.reserve(segments * 3);
     const Vec3 center = bounds.center();
     const double radiusX = (bounds.max.x - bounds.min.x) * 0.5;
     const double radiusZ = (bounds.max.z - bounds.min.z) * 0.5;
+    const auto circle = unitCircle(segments);
     for (double y : {bounds.min.y, bounds.max.y}) {
         for (std::size_t segment = 0; segment < segments; ++segment) {
-            const double angle =
-                2.0 * pi * static_cast<double>(segment)
-                / static_cast<double>(segments);
             mesh.vertices.push_back({
-                center.x + radiusX * std::cos(angle),
+                center.x + radiusX * circle[segment][0],
                 y,
-                center.z + radiusZ * std::sin(angle),
+                center.z + radiusZ * circle[segment][1],
             });
         }
     }
     std::vector<std::uint16_t> bottom;
     std::vector<std::uint16_t> top;
+    bottom.reserve(segments);
+    top.reserve(segments);
     for (std::size_t segment = 0; segment < segments; ++segment) {
         const std::size_t next = (segment + 1) % segments;
         bottom.push_back(static_cast<std::uint16_t>(
             segments - 1 - segment));
         top.push_back(static_cast<std::uint16_t>(
             segments + segment));
-        appendFace(mesh, {
+        appendFace(mesh, edgeIndex, {
             static_cast<std::uint16_t>(segment),
             static_cast<std::uint16_t>(next),
             static_cast<std::uint16_t>(segments + next),
             static_cast<std::uint16_t>(segments + segment),
         });
     }
-    appendFace(mesh, std::move(bottom));
-    appendFace(mesh, std::move(top));
+    appendFace(mesh, edgeIndex, std::move(bottom));
+    appendFace(mesh, edgeIndex, std::move(top));
     return mesh;
 }
 
@@ -260,35 +287,37 @@ EditorMesh coneMesh(const Aabb& bounds, std::size_t segments) {
     segments = checkedSegments(segments);
     EditorMesh mesh;
     mesh.vertices.reserve(segments + 1);
-    constexpr double pi = 3.14159265358979323846;
+    mesh.edges.reserve(segments * 2);
+    mesh.faces.reserve(segments + 1);
+    EdgeIndex edgeIndex;
+    edgeIndex.reserve(segments * 2);
     const Vec3 center = bounds.center();
     const double radiusX = (bounds.max.x - bounds.min.x) * 0.5;
     const double radiusZ = (bounds.max.z - bounds.min.z) * 0.5;
+    const auto circle = unitCircle(segments);
     for (std::size_t segment = 0; segment < segments; ++segment) {
-        const double angle =
-            2.0 * pi * static_cast<double>(segment)
-            / static_cast<double>(segments);
         mesh.vertices.push_back({
-            center.x + radiusX * std::cos(angle),
+            center.x + radiusX * circle[segment][0],
             bounds.min.y,
-            center.z + radiusZ * std::sin(angle),
+            center.z + radiusZ * circle[segment][1],
         });
     }
     const std::uint16_t apex =
         static_cast<std::uint16_t>(mesh.vertices.size());
     mesh.vertices.push_back({center.x, bounds.max.y, center.z});
     std::vector<std::uint16_t> base;
+    base.reserve(segments);
     for (std::size_t segment = 0; segment < segments; ++segment) {
         const std::size_t next = (segment + 1) % segments;
         base.push_back(static_cast<std::uint16_t>(
             segments - 1 - segment));
-        appendFace(mesh, {
+        appendFace(mesh, edgeIndex, {
             static_cast<std::uint16_t>(segment),
             static_cast<std::uint16_t>(next),
             apex,
         });
     }
-    appendFace(mesh, std::move(base));
+    appendFace(mesh, edgeIndex, std::move(base));
     return mesh;
 }
 

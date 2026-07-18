@@ -12,6 +12,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -20,6 +21,27 @@ namespace {
 
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+std::vector<std::array<std::uint16_t, 2>> firstEncounterEdges(
+    const lumen::EditorMesh& mesh) {
+    std::set<std::array<std::uint16_t, 2>> known;
+    std::vector<std::array<std::uint16_t, 2>> result;
+    result.reserve(mesh.edges.size());
+    for (const auto& face : mesh.faces) {
+        for (std::size_t index = 0; index < face.size(); ++index) {
+            std::uint16_t first = face[index];
+            std::uint16_t second =
+                face[(index + 1) % face.size()];
+            if (first > second) std::swap(first, second);
+            const std::array<std::uint16_t, 2> edge{
+                first, second};
+            if (known.insert(edge).second) {
+                result.push_back(edge);
+            }
+        }
+    }
+    return result;
 }
 
 void testNegativeChunkCoordinates() {
@@ -1016,6 +1038,66 @@ void testModernEditorSceneAndCollections() {
                 && std::abs(meshBounds.max.y - bounds.max.y) < 1e-9,
             "primitive topology should preserve requested dimensions");
     }
+
+    constexpr std::size_t maximumSegments = 128;
+    constexpr std::size_t sphereRings = maximumSegments / 2;
+    const lumen::EditorMesh detailedSphere =
+        lumen::sphereMesh(bounds, maximumSegments);
+    require(
+        detailedSphere.vertices.size()
+                == maximumSegments * (sphereRings - 1) + 2
+            && detailedSphere.edges.size()
+                == maximumSegments * (2 * sphereRings - 1)
+            && detailedSphere.faces.size()
+                == maximumSegments * sphereRings,
+        "maximum-detail sphere topology should have exact closed-mesh counts");
+    require(
+        detailedSphere.faces.front()
+                == std::vector<std::uint16_t>({0, 2, 1})
+            && detailedSphere.faces[maximumSegments]
+                == std::vector<std::uint16_t>({1, 2, 130, 129})
+            && detailedSphere.faces[
+                   maximumSegments * (sphereRings - 1)]
+                == std::vector<std::uint16_t>({
+                    7937, 7938, 8065})
+            && detailedSphere.faces.back()
+                == std::vector<std::uint16_t>({
+                    8064, 7937, 8065}),
+        "maximum-detail sphere faces should retain deterministic ring order");
+    require(
+        detailedSphere.edges
+            == firstEncounterEdges(detailedSphere),
+        "sphere edges should be unique in deterministic first-face order");
+
+    const lumen::EditorMesh detailedCylinder =
+        lumen::cylinderMesh(bounds, maximumSegments);
+    require(
+        detailedCylinder.vertices.size() == maximumSegments * 2
+            && detailedCylinder.edges.size() == maximumSegments * 3
+            && detailedCylinder.faces.size() == maximumSegments + 2
+            && detailedCylinder.faces.front()
+                == std::vector<std::uint16_t>({
+                    0, 1, 129, 128})
+            && detailedCylinder.faces[maximumSegments - 1]
+                == std::vector<std::uint16_t>({
+                    127, 0, 128, 255})
+            && detailedCylinder.edges
+                == firstEncounterEdges(detailedCylinder),
+        "maximum-detail cylinder topology should retain exact counts and order");
+
+    const lumen::EditorMesh detailedCone =
+        lumen::coneMesh(bounds, maximumSegments);
+    require(
+        detailedCone.vertices.size() == maximumSegments + 1
+            && detailedCone.edges.size() == maximumSegments * 2
+            && detailedCone.faces.size() == maximumSegments + 1
+            && detailedCone.faces.front()
+                == std::vector<std::uint16_t>({0, 1, 128})
+            && detailedCone.faces[maximumSegments - 1]
+                == std::vector<std::uint16_t>({127, 0, 128})
+            && detailedCone.edges
+                == firstEncounterEdges(detailedCone),
+        "maximum-detail cone topology should retain exact counts and order");
 
     lumen::InMemoryWorldStore store(std::move(home));
     lumen::EditorSession editor(store);
