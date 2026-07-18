@@ -46,10 +46,12 @@ On Windows, launch the graphical creative editor directly:
 ```
 
 The native viewport is interactive: hold the middle mouse button and drag to
-rotate the view, use `WASD` plus `Q/E` to move, and scroll to change FOV.
-Choose tools with `1`–`6`, then left-click in the viewport to select, add,
-erase, paint, or place components and light zones. Clicking a selected door
-again toggles it open or closed.
+rotate the view, hold any combination of `WASD` plus `Q/E` for smooth diagonal
+movement, and scroll to change FOV. The camera-relative input loop runs at
+60 Hz and normalizes combined directions. Choose tools with `1`–`6`, then
+left-click in the viewport to select, add, erase, paint, or place components
+and light zones. Clicking a selected door again toggles it open or closed.
+Camera-following XY, XZ, and YZ grids keep all three world axes readable.
 
 The portable editor exposes the same transactions and controls:
 

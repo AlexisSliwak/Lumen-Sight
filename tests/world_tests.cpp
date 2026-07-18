@@ -212,6 +212,28 @@ void testEditorAndDoor() {
     require(editor.camera().position.x > 2.99
                 && std::abs(editor.camera().position.z) < 1e-9,
             "forward movement should follow the visible camera heading");
+    const lumen::Vec3 beforeDiagonal = editor.camera().position;
+    editor.moveCameraLocal({1.0, 0.0, 1.0}, 1.0);
+    const lumen::Vec3 diagonalDelta = editor.camera().position - beforeDiagonal;
+    require(diagonalDelta.x > 2.0 && diagonalDelta.z < -2.0,
+            "simultaneous forward and right input should move diagonally");
+    require(std::abs(lumen::length(diagonalDelta) - camera.moveSpeedMps) < 1e-9,
+            "diagonal movement should be normalized to the configured speed");
+    lumen::EditorCamera clippingCamera;
+    clippingCamera.position = {};
+    clippingCamera.rotationEulerDegrees = {};
+    lumen::Vec3 crossingStart{0.0, 0.0, -1.0};
+    lumen::Vec3 crossingEnd{0.0, 0.0, 2.0};
+    require(lumen::clipSegmentToCameraDepth(
+                clippingCamera, crossingStart, crossingEnd),
+            "a grid segment crossing the near plane should remain visible");
+    require(std::abs(crossingStart.z - clippingCamera.nearM) < 1e-9,
+            "a crossing segment should be clipped to the camera near plane");
+    lumen::Vec3 hiddenStart{0.0, 0.0, -2.0};
+    lumen::Vec3 hiddenEnd{0.0, 0.0, -1.0};
+    require(!lumen::clipSegmentToCameraDepth(
+                clippingCamera, hiddenStart, hiddenEnd),
+            "a grid segment fully behind the camera should be rejected");
     editor.addVoxel({0.0, 0.0, 0.0});
     editor.handleKey("`");
     editor.placeComponent({

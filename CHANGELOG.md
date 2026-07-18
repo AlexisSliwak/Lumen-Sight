@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.3
+
+- Replaced discrete Windows key-repeat movement with a 60 Hz held-key input
+  loop supporting simultaneous, normalized camera-relative movement.
+- Added camera-near/far clipping for grid segments so crossing lines are
+  clipped instead of disappearing wholesale.
+- Added camera-following XY, XZ, and YZ grid planes with colored world axes.
+
 ## 0.2.2
 
 - Replaced the fixed isometric demo projection with a camera-relative

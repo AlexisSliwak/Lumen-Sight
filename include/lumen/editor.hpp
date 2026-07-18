@@ -57,6 +57,10 @@ public:
     }
 
     void handleKey(const std::string& key, double deltaSeconds = 1.0 / 60.0);
+    void moveCameraLocal(
+        const Vec3& localDirection,
+        double deltaSeconds,
+        double speedMultiplier = 1.0);
     void setCamera(EditorCamera camera);
     void setSelection(std::optional<std::string> id);
     void addVoxel(const Vec3& point, SemanticClass semantic = SemanticClass::Structure);
@@ -80,5 +84,9 @@ private:
 [[nodiscard]] std::string toString(EditorTool value);
 [[nodiscard]] std::string toString(DisplayMode value);
 [[nodiscard]] EditorCameraBasis cameraBasis(const EditorCamera& camera);
+[[nodiscard]] bool clipSegmentToCameraDepth(
+    const EditorCamera& camera,
+    Vec3& start,
+    Vec3& end);
 
 } // namespace lumen

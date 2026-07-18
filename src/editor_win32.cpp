@@ -6,6 +6,7 @@
 #include "lumen/world.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -23,6 +24,9 @@ constexpr COLORREF kMuted = RGB(132, 151, 171);
 constexpr COLORREF kCyan = RGB(99, 216, 255);
 constexpr COLORREF kOrange = RGB(255, 174, 94);
 constexpr COLORREF kGreen = RGB(103, 232, 174);
+constexpr COLORREF kAxisX = RGB(244, 104, 116);
+constexpr COLORREF kAxisY = RGB(103, 232, 174);
+constexpr COLORREF kAxisZ = RGB(90, 150, 255);
 
 struct App {
     lumen::InMemoryWorldStore store;
@@ -35,6 +39,9 @@ struct App {
     bool mouseInViewport{};
     std::uint64_t nextComponent{1};
     std::uint64_t nextZone{1};
+    std::array<bool, 256> keys{};
+    LARGE_INTEGER performanceFrequency{};
+    LARGE_INTEGER lastMovementTick{};
 
     App()
         : store([] {
@@ -60,6 +67,8 @@ struct App {
             return world;
         }()),
           editor(store) {
+        QueryPerformanceFrequency(&performanceFrequency);
+        QueryPerformanceCounter(&lastMovementTick);
         for (int x = -6; x <= 6; ++x) {
             for (int z = -6; z <= 6; ++z) {
                 if (std::abs(x) == 6 || std::abs(z) == 6 || ((x + z) % 7 == 0)) {
@@ -112,7 +121,7 @@ std::optional<ProjectedPoint> project(const lumen::Vec3& point, const RECT& view
     const lumen::EditorCameraBasis basis = lumen::cameraBasis(camera);
     const lumen::Vec3 relative = point - camera.position;
     const double depth = lumen::dot(relative, basis.forward);
-    if (depth <= camera.nearM || depth >= camera.farM) return std::nullopt;
+    if (depth < camera.nearM || depth > camera.farM) return std::nullopt;
 
     constexpr double radians = 3.14159265358979323846 / 180.0;
     const double width = static_cast<double>(viewport.right - viewport.left);
@@ -120,16 +129,26 @@ std::optional<ProjectedPoint> project(const lumen::Vec3& point, const RECT& view
         / (2.0 * std::tan(camera.horizontalFovDegrees * radians * 0.5));
     const double centerX = (viewport.left + viewport.right) * 0.5;
     const double centerY = (viewport.top + viewport.bottom) * 0.5;
+    const double projectedX =
+        centerX + lumen::dot(relative, basis.right) * focal / depth;
+    const double projectedY =
+        centerY - lumen::dot(relative, basis.up) * focal / depth;
     return ProjectedPoint{{
-        static_cast<LONG>(centerX + lumen::dot(relative, basis.right) * focal / depth),
-        static_cast<LONG>(centerY - lumen::dot(relative, basis.up) * focal / depth),
+        static_cast<LONG>(std::clamp(projectedX, -1000000.0, 1000000.0)),
+        static_cast<LONG>(std::clamp(projectedY, -1000000.0, 1000000.0)),
     }, depth};
 }
 
 void line3d(HDC dc, const lumen::Vec3& start, const lumen::Vec3& end,
             const RECT& viewport, COLORREF color, int width = 1) {
-    const auto projectedStart = project(start, viewport);
-    const auto projectedEnd = project(end, viewport);
+    lumen::Vec3 clippedStart = start;
+    lumen::Vec3 clippedEnd = end;
+    if (!lumen::clipSegmentToCameraDepth(
+            gApp->editor.camera(), clippedStart, clippedEnd)) {
+        return;
+    }
+    const auto projectedStart = project(clippedStart, viewport);
+    const auto projectedEnd = project(clippedEnd, viewport);
     if (!projectedStart || !projectedEnd) return;
     line(dc, projectedStart->screen.x, projectedStart->screen.y,
          projectedEnd->screen.x, projectedEnd->screen.y, color, width);
@@ -191,17 +210,78 @@ void drawDiamond(HDC dc, const POINT& center, int radius, COLORREF color) {
     DeleteObject(pen);
 }
 
-void drawWorld(HDC dc, const RECT& viewport) {
-    const auto snapshot = gApp->store.snapshot();
-    for (int grid = -16; grid <= 16; ++grid) {
-        const COLORREF color = grid == 0 ? RGB(67, 91, 116) : kLine;
-        const int width = grid == 0 ? 2 : 1;
-        line3d(dc, {grid * 0.5, 0.0, -8.0}, {grid * 0.5, 0.0, 8.0},
-               viewport, color, width);
-        line3d(dc, {-8.0, 0.0, grid * 0.5}, {8.0, 0.0, grid * 0.5},
-               viewport, color, width);
+void drawGrid(HDC dc, const RECT& viewport) {
+    constexpr double spacing = 1.0;
+    constexpr double radius = 20.0;
+    const lumen::Vec3 camera = gApp->editor.camera().position;
+    const auto first = [=](double center) {
+        return static_cast<int>(std::floor((center - radius) / spacing));
+    };
+    const auto last = [=](double center) {
+        return static_cast<int>(std::ceil((center + radius) / spacing));
+    };
+    const int firstX = first(camera.x);
+    const int lastX = last(camera.x);
+    const int firstY = first(camera.y);
+    const int lastY = last(camera.y);
+    const int firstZ = first(camera.z);
+    const int lastZ = last(camera.z);
+
+    // XZ plane (Y = 0).
+    for (int x = firstX; x <= lastX; ++x) {
+        line3d(dc, {x * spacing, 0.0, camera.z - radius},
+               {x * spacing, 0.0, camera.z + radius},
+               viewport, RGB(38, 57, 78));
+    }
+    for (int z = firstZ; z <= lastZ; ++z) {
+        line3d(dc, {camera.x - radius, 0.0, z * spacing},
+               {camera.x + radius, 0.0, z * spacing},
+               viewport, RGB(38, 57, 78));
     }
 
+    // XY plane (Z = 0).
+    for (int x = firstX; x <= lastX; ++x) {
+        line3d(dc, {x * spacing, camera.y - radius, 0.0},
+               {x * spacing, camera.y + radius, 0.0},
+               viewport, RGB(37, 52, 68));
+    }
+    for (int y = firstY; y <= lastY; ++y) {
+        line3d(dc, {camera.x - radius, y * spacing, 0.0},
+               {camera.x + radius, y * spacing, 0.0},
+               viewport, RGB(37, 52, 68));
+    }
+
+    // YZ plane (X = 0).
+    for (int y = firstY; y <= lastY; ++y) {
+        line3d(dc, {0.0, y * spacing, camera.z - radius},
+               {0.0, y * spacing, camera.z + radius},
+               viewport, RGB(34, 55, 70));
+    }
+    for (int z = firstZ; z <= lastZ; ++z) {
+        line3d(dc, {0.0, camera.y - radius, z * spacing},
+               {0.0, camera.y + radius, z * spacing},
+               viewport, RGB(34, 55, 70));
+    }
+
+    const double axisExtent = std::max({
+        std::abs(camera.x), std::abs(camera.y), std::abs(camera.z)}) + radius;
+    line3d(dc, {-axisExtent, 0.0, 0.0}, {axisExtent, 0.0, 0.0},
+           viewport, kAxisX, 3);
+    line3d(dc, {0.0, -axisExtent, 0.0}, {0.0, axisExtent, 0.0},
+           viewport, kAxisY, 3);
+    line3d(dc, {0.0, 0.0, -axisExtent}, {0.0, 0.0, axisExtent},
+           viewport, kAxisZ, 3);
+
+    const auto xLabel = project({axisExtent, 0.0, 0.0}, viewport);
+    const auto yLabel = project({0.0, axisExtent, 0.0}, viewport);
+    const auto zLabel = project({0.0, 0.0, axisExtent}, viewport);
+    if (xLabel) text(dc, xLabel->screen.x + 6, xLabel->screen.y, "X", kAxisX, 14, FW_BOLD);
+    if (yLabel) text(dc, yLabel->screen.x + 6, yLabel->screen.y, "Y", kAxisY, 14, FW_BOLD);
+    if (zLabel) text(dc, zLabel->screen.x + 6, zLabel->screen.y, "Z", kAxisZ, 14, FW_BOLD);
+}
+
+void drawWorld(HDC dc, const RECT& viewport) {
+    const auto snapshot = gApp->store.snapshot();
     for (const auto& [key, cell] : snapshot.world->voxels) {
         if (cell.occupancy < 0.5F) continue;
         const lumen::Aabb bounds = lumen::voxelBounds(key);
@@ -248,6 +328,10 @@ void drawWorld(HDC dc, const RECT& viewport) {
         DeleteObject(brush);
         DeleteObject(pen);
     }
+
+    // The grid is an editor overlay. Drawing it after opaque reconstructed
+    // sheets keeps working planes readable while editing dense geometry.
+    drawGrid(dc, viewport);
 
     for (const auto& [id, entity] : snapshot.world->entities) {
         const lumen::Aabb bounds = entity.currentBounds();
@@ -353,7 +437,7 @@ void drawInspector(HDC dc) {
     text(dc, panel.left + 22, 372, fov, kCyan, 13, FW_SEMIBOLD);
     line(dc, panel.left + 22, 410, panel.right - 22, 410, kLine);
     text(dc, panel.left + 22, 435, "KEYS", kText, 14, FW_BOLD);
-    text(dc, panel.left + 22, 466, "WASD + Q/E     MOVE", kMuted, 12);
+    text(dc, panel.left + 22, 466, "HOLD WASD + Q/E  MOVE / COMBINE", kMuted, 12);
     text(dc, panel.left + 22, 489, "MIDDLE DRAG    ROTATE VIEW", kMuted, 12);
     text(dc, panel.left + 22, 512, "`              VOXEL / SMOOTH", kMuted, 12);
     text(dc, panel.left + 22, 535, "P              PLAY / PAUSE", kMuted, 12);
@@ -382,25 +466,48 @@ void paint(HWND window) {
     EndPaint(window, &paint);
 }
 
-void handleKey(HWND window, WPARAM key) {
+bool isMovementKey(WPARAM key) {
+    return key == 'W' || key == 'A' || key == 'S'
+        || key == 'D' || key == 'Q' || key == 'E';
+}
+
+void updateMovement(HWND window) {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const double elapsed = static_cast<double>(
+        now.QuadPart - gApp->lastMovementTick.QuadPart)
+        / static_cast<double>(gApp->performanceFrequency.QuadPart);
+    gApp->lastMovementTick = now;
+
+    lumen::Vec3 localDirection{
+        (gApp->keys['D'] ? 1.0 : 0.0) - (gApp->keys['A'] ? 1.0 : 0.0),
+        (gApp->keys['E'] ? 1.0 : 0.0) - (gApp->keys['Q'] ? 1.0 : 0.0),
+        (gApp->keys['W'] ? 1.0 : 0.0) - (gApp->keys['S'] ? 1.0 : 0.0),
+    };
+    if (lumen::lengthSquared(localDirection) <= 1e-12) return;
+
+    double speedMultiplier = 1.0;
+    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) speedMultiplier = 4.0;
+    else if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) speedMultiplier = 0.25;
+    gApp->editor.moveCameraLocal(
+        localDirection, std::clamp(elapsed, 0.0, 0.05), speedMultiplier);
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+void handleCommandKey(HWND window, WPARAM key) {
     const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     std::string binding;
     if (control && key == 'Z') binding = "Ctrl+Z";
     else if (control && key == 'Y') binding = "Ctrl+Y";
     else if (key >= '1' && key <= '6') binding.assign(1, static_cast<char>(key));
-    else if (key == 'W' || key == 'A' || key == 'S' || key == 'D'
-             || key == 'Q' || key == 'E' || key == 'P') {
+    else if (key == 'P') {
         binding.assign(1, static_cast<char>(key));
     } else if (key == VK_OEM_3) binding = "`";
     else if (key == VK_OEM_4) binding = "[";
     else if (key == VK_OEM_6) binding = "]";
     else if (key == VK_DELETE) binding = "Delete";
     if (!binding.empty()) {
-        double movementSeconds = 0.12;
-        if (shift) movementSeconds *= 4.0;
-        else if (control && binding.size() == 1) movementSeconds *= 0.25;
-        gApp->editor.handleKey(binding, movementSeconds);
+        gApp->editor.handleKey(binding);
         InvalidateRect(window, nullptr, FALSE);
     }
 }
@@ -490,7 +597,19 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     case WM_ERASEBKGND:
         return 1;
     case WM_KEYDOWN:
-        handleKey(window, wParam);
+        if (isMovementKey(wParam)) {
+            gApp->keys[static_cast<std::size_t>(wParam)] = true;
+        } else if ((lParam & (1L << 30)) == 0) {
+            handleCommandKey(window, wParam);
+        }
+        return 0;
+    case WM_KEYUP:
+        if (isMovementKey(wParam)) {
+            gApp->keys[static_cast<std::size_t>(wParam)] = false;
+        }
+        return 0;
+    case WM_TIMER:
+        updateMovement(window);
         return 0;
     case WM_LBUTTONDOWN:
         useActiveTool(window, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
@@ -530,7 +649,13 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         InvalidateRect(window, nullptr, FALSE);
         return 0;
     }
+    case WM_KILLFOCUS:
+        gApp->keys.fill(false);
+        gApp->rotatingView = false;
+        ReleaseCapture();
+        return 0;
     case WM_DESTROY:
+        KillTimer(window, 1);
         PostQuitMessage(0);
         return 0;
     default:
@@ -558,6 +683,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int showCommand) {
     if (!window) return 2;
     ShowWindow(window, showCommand);
     UpdateWindow(window);
+    SetTimer(window, 1, 16, nullptr);
 
     MSG message{};
     while (GetMessage(&message, nullptr, 0, 0) > 0) {

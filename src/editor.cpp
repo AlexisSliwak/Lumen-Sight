@@ -45,6 +45,31 @@ EditorCameraBasis cameraBasis(const EditorCamera& camera) {
     return {right, up, forward};
 }
 
+bool clipSegmentToCameraDepth(
+    const EditorCamera& camera,
+    Vec3& start,
+    Vec3& end) {
+    const EditorCameraBasis basis = cameraBasis(camera);
+    const Vec3 originalStart = start;
+    const Vec3 span = end - start;
+    const double startDepth = dot(originalStart - camera.position, basis.forward);
+    const double endDepth = dot(end - camera.position, basis.forward);
+    const double depthSpan = endDepth - startDepth;
+    if (std::abs(depthSpan) <= 1e-12) {
+        return startDepth >= camera.nearM && startDepth <= camera.farM;
+    }
+
+    double first = (camera.nearM - startDepth) / depthSpan;
+    double second = (camera.farM - startDepth) / depthSpan;
+    if (first > second) std::swap(first, second);
+    const double enter = std::max(0.0, first);
+    const double exit = std::min(1.0, second);
+    if (enter > exit) return false;
+    start = originalStart + span * enter;
+    end = originalStart + span * exit;
+    return true;
+}
+
 EditorSession::EditorSession(IWorldStore& store)
     : store_(store),
       keyBindings_({
@@ -78,15 +103,12 @@ std::string EditorSession::transactionId() {
 }
 
 void EditorSession::handleKey(const std::string& key, double deltaSeconds) {
-    const double step = camera_.moveSpeedMps * std::max(0.0, deltaSeconds);
-    const EditorCameraBasis basis = cameraBasis(camera_);
-    const Vec3 horizontalForward = normalized({basis.forward.x, 0.0, basis.forward.z});
-    if (key == "W") camera_.position = camera_.position + horizontalForward * step;
-    else if (key == "S") camera_.position = camera_.position - horizontalForward * step;
-    else if (key == "A") camera_.position = camera_.position - basis.right * step;
-    else if (key == "D") camera_.position = camera_.position + basis.right * step;
-    else if (key == "Q") camera_.position.y -= step;
-    else if (key == "E") camera_.position.y += step;
+    if (key == "W") moveCameraLocal({0.0, 0.0, 1.0}, deltaSeconds);
+    else if (key == "S") moveCameraLocal({0.0, 0.0, -1.0}, deltaSeconds);
+    else if (key == "A") moveCameraLocal({-1.0, 0.0, 0.0}, deltaSeconds);
+    else if (key == "D") moveCameraLocal({1.0, 0.0, 0.0}, deltaSeconds);
+    else if (key == "Q") moveCameraLocal({0.0, -1.0, 0.0}, deltaSeconds);
+    else if (key == "E") moveCameraLocal({0.0, 1.0, 0.0}, deltaSeconds);
     else if (key == "1") status_.tool = EditorTool::Select;
     else if (key == "2") status_.tool = EditorTool::Add;
     else if (key == "3") status_.tool = EditorTool::Erase;
@@ -120,6 +142,35 @@ void EditorSession::handleKey(const std::string& key, double deltaSeconds) {
     }
     status_.message = key + " applied";
     refreshRevision();
+}
+
+void EditorSession::moveCameraLocal(
+    const Vec3& localDirection,
+    double deltaSeconds,
+    double speedMultiplier) {
+    if (!finite(localDirection)
+        || !std::isfinite(deltaSeconds)
+        || !std::isfinite(speedMultiplier)) {
+        throw std::invalid_argument("Camera movement must be finite");
+    }
+    const double magnitude = length(localDirection);
+    if (magnitude <= 1e-12 || deltaSeconds <= 0.0 || speedMultiplier <= 0.0) {
+        return;
+    }
+    const Vec3 input = magnitude > 1.0
+        ? localDirection / magnitude
+        : localDirection;
+    const EditorCameraBasis basis = cameraBasis(camera_);
+    const Vec3 horizontalForward =
+        normalized({basis.forward.x, 0.0, basis.forward.z});
+    const Vec3 worldDirection =
+        basis.right * input.x
+        + Vec3{0.0, 1.0, 0.0} * input.y
+        + horizontalForward * input.z;
+    const double distance = camera_.moveSpeedMps
+        * deltaSeconds * speedMultiplier;
+    camera_.position = camera_.position + worldDirection * distance;
+    status_.message = "Camera moving";
 }
 
 void EditorSession::setCamera(EditorCamera camera) {

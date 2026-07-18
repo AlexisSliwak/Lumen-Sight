@@ -1,6 +1,6 @@
 {
   "name": "light-engine",
-  "version-string": "0.2.2",
+  "version-string": "0.2.3",
   "description": "Continuous spatial twin and visibility-driven lighting simulator",
   "dependencies": []
 }
