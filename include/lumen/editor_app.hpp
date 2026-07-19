@@ -154,6 +154,7 @@ private:
     std::uint64_t nextObjectId_{1};
     std::uint64_t nextFrameVersion_{1};
     std::optional<EditorSceneFrame> cachedFrame_;
+    bool renderFrameDirty_{true};
     std::uint64_t cachedCameraHash_{};
 
     [[nodiscard]] std::uint64_t cameraHash() const;

@@ -790,7 +790,8 @@ std::uint64_t EditorApplication::cameraHash() const {
 const EditorSceneFrame& EditorApplication::renderFrame() {
     const WorldSnapshot current = store_.snapshot();
     const std::uint64_t currentCameraHash = cameraHash();
-    if (!cachedFrame_
+    if (renderFrameDirty_
+        || !cachedFrame_
         || cachedFrame_->worldRevision != current.revision
         || cachedFrame_->playbackTimeNs
             != editor_.status().playbackTimeNs
@@ -802,12 +803,13 @@ const EditorSceneFrame& EditorApplication::renderFrame() {
 }
 
 void EditorApplication::invalidateRenderFrame() {
-    cachedFrame_.reset();
+    renderFrameDirty_ = true;
 }
 
 void EditorApplication::rebuildRenderFrame() {
     const WorldSnapshot current = store_.snapshot();
-    EditorSceneFrame frame;
+    if (!cachedFrame_) cachedFrame_.emplace();
+    EditorSceneFrame& frame = *cachedFrame_;
     frame.version = nextFrameVersion_++;
     frame.worldRevision = current.revision;
     frame.playbackTimeNs = editor_.status().playbackTimeNs;
@@ -815,6 +817,12 @@ void EditorApplication::rebuildRenderFrame() {
     frame.viewportHeight = viewportHeight_;
     frame.camera = editor_.camera();
     frame.cameraOrigin = frame.camera.position;
+    // Camera motion and playback rebuild this frame at up to the fixed 120 Hz
+    // input rate. Reuse the geometric batch storage so those steady updates do
+    // not repeatedly return and reacquire the same large heap blocks.
+    frame.triangles.clear();
+    frame.lines.clear();
+    frame.overlays.clear();
 
     constexpr int gridRadius = 20;
     for (int offset = -gridRadius; offset <= gridRadius; ++offset) {
@@ -906,7 +914,7 @@ void EditorApplication::rebuildRenderFrame() {
         {132, 151, 171, 255},
         "WASD + QE fly  |  MMB look  |  wheel FOV",
     });
-    cachedFrame_ = std::move(frame);
+    renderFrameDirty_ = false;
 }
 
 } // namespace lumen
