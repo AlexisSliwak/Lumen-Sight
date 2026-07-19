@@ -64,9 +64,12 @@ Object Explorer, opaque filled geometry, eight editor tools including Knife and
 PATH, six primitive shapes, multi-part people with programmable position and
 gaze routes, the deterministic bottom timeline, direct zone sight lines, stable
 widescreen projection, partial zone-volume sampling, and constrained snap
-movement. The native viewport also reuses render targets and uses closed-solid
-face culling plus scanline depth updates so close-up objects remain responsive
-without changing depth ownership.
+movement. The native Windows viewport now prefers a double-buffered Direct3D 11
+backend. It uploads camera-relative floats once per changed scene, batches the
+grid, opaque faces, and constant-width edges into two depth-tested draw calls,
+and reuses static batches for telemetry-only frames. Native controls share the
+GDI-compatible swap-chain surface, and resize, device-loss, or hardware setup
+failure retains the software depth renderer.
 
 The capture/reconstruction section distinguishes the implemented simulator from
 the production adapter contract. The built-in inference fixture does not read

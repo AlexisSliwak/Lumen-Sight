@@ -87,11 +87,15 @@ target_link_libraries(lumen_editor PRIVATE lumen_editor_model)
 lumen_target(lumen_editor)
 
 if(WIN32)
-    add_executable(lumen_editor_native WIN32 src/editor_win32.cpp)
+    add_executable(
+        lumen_editor_native WIN32
+        src/editor_win32.cpp
+        src/editor_gpu_d3d11.cpp)
     target_link_libraries(
         lumen_editor_native PRIVATE
             lumen_editor_model lumen_visibility
-            user32 gdi32 msimg32 dwmapi ole32 shell32)
+            user32 gdi32 msimg32 dwmapi ole32 shell32
+            d3d11 dxgi d3dcompiler)
     lumen_target(lumen_editor_native)
 endif()
 

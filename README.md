@@ -184,8 +184,9 @@ original hierarchy, provides per-object viewport visibility and Show All, and
 supports reliably clickable nested collections, grouping, renaming, scrolling,
 and contextual right-click actions. Hidden objects stay visible as translucent
 references but are ignored by viewport picking. Options can show measured
-framerate in any viewport corner and reports live people and visible zones. The
-Add palette includes Box, Wall, Slab, Sphere, Cylinder, and Cone.
+framerate in any viewport corner, identify the active graphics adapter, and
+reports live people and visible zones. The Add palette includes Box, Wall,
+Slab, Sphere, Cylinder, and Cone.
 
 The native File menu creates the default home, opens or atomically saves
 `*.lumenworld` layout folders, supports Save As, and protects dirty layouts on
@@ -199,10 +200,21 @@ Camera-following XY, XZ, and YZ grids keep all three world axes readable.
 Surfaces intersecting the camera are near-plane clipped and fade to a
 low-opacity contact overlay instead of abruptly disappearing.
 All other entity faces are filled and opaque, with translucent treatment
-reserved for hidden references. Meshes are clipped from their actual faces
-rather than their centers, so partial objects remain stable at difficult camera
-angles. Horizontal FOV is aspect-ratio invariant: a wider viewport shows less
-vertically without stretching the world.
+reserved for hidden references. On Windows, Direct3D 11 is the default
+viewport backend: it converts double-precision world positions to
+camera-relative floats, uploads one geometrically grown dynamic vertex buffer,
+and submits the working grid plus all opaque faces and edges in two
+depth-tested batches. The double-buffered flip-model swap chain presents on
+vertical sync, while the existing native editor controls are composited onto
+its GDI-compatible surface. Static scene batches are reused across FPS-only
+repaints. Resize and device-loss paths release surface references before
+recreating buffers, and failure to initialize hardware automatically retains
+the software inverse-depth renderer. Set
+`LUMEN_FORCE_SOFTWARE_RENDERER=1` before launch to exercise that fallback.
+Meshes are clipped from their actual faces rather than their centers, so
+partial objects remain stable at difficult camera angles. Horizontal FOV is
+aspect-ratio invariant: a wider viewport shows less vertically without
+stretching the world.
 
 The Windows viewport reuses its color, inverse-depth, and ownership buffers
 across frames, along with its style-keyed Windows pens, brushes, and fonts. It

@@ -81,6 +81,8 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /next action/);
   assert.doesNotMatch(html, /restart (?:Codex|the console)/i);
   assert.match(html, /lumen_editor_native/);
+  assert.match(html, /two Direct3D 11 draw calls/);
+  assert.match(html, /software depth renderer/);
   assert.match(html, /MMB drag/);
   assert.match(html, /Select and reshape/);
   assert.match(html, /Add, erase, and paint/);
@@ -158,10 +160,9 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /DISPLAY FRAMERATE/);
   assert.match(html, /TOP LEFT/);
   assert.match(html, /BOTTOM RIGHT/);
-  assert.match(html, /Reused render targets/);
-  assert.match(html, /closed-solid back-face culling/);
-  assert.match(html, /scanline depth updates/);
-  assert.match(html, /without changing frontmost ownership/);
+  assert.match(html, /camera-relative floats/);
+  assert.match(html, /double-buffered, vsynced swap chain/);
+  assert.match(html, /Static batches are reused/);
   assert.match(html, /does not run a person model on camera pixels/);
   assert.match(html, /no production person detector is installed/);
   assert.match(html, /image-to-light bridge is complete/);

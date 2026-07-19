@@ -158,13 +158,31 @@ in a pinned, path-labeled Hidden Objects section. They render as translucent
 references, are omitted from viewport picking, and can be restored together
 with Show All without changing visibility physics or saved geometry.
 
-The native renderer uses a software inverse-depth and ownership buffer.
-Ordinary objects are opaque; hidden references are composited translucently
-after solid geometry. Equal-depth ownership is deterministic, so labels and
-selection overlays agree with the frontmost solid rather than map order.
-Frustum clipping is applied to the actual edges and face polygons, never an
-entity-center proxy, so a mesh remains visible whenever any of its geometry
-intersects the view.
+The native Windows editor prefers a Direct3D 11 hardware viewport. World-space
+doubles are converted to camera-relative floats before upload. One dynamic
+vertex buffer grows geometrically and receives one discard-map upload per
+frame; the renderer submits the one-pixel grid and the opaque triangle/edge
+batch with two depth-tested draw calls. Constant-width authored edges are
+expanded into camera-facing triangles, so selected and ordinary outlines
+retain their editor-readable pixel widths without adding per-edge draw calls.
+The double-buffered flip-sequential swap chain is synchronized to display
+refresh. Static batches are retained when only presentation telemetry changes.
+
+The swap-chain back buffer is BGRA and GDI-compatible. Direct3D renders and
+releases its commands first; the adapter then acquires one surface DC for
+native controls, labels, and translucent hidden references, releases it, and
+presents. Render targets, depth storage, shaders, state objects, and vertex
+capacity survive across frames. Resize releases every outstanding DC and
+back-buffer reference before `ResizeBuffers`; device removal or any setup
+failure selects the established software renderer. Operators can set
+`LUMEN_FORCE_SOFTWARE_RENDERER=1` to test this fallback. The Options panel
+reports the active graphics adapter.
+
+The fallback uses the software inverse-depth and ownership buffer. Equal-depth
+ownership remains deterministic, so labels and selection overlays agree with
+the frontmost solid rather than map order. In both backends, frustum clipping
+is applied to the actual edges and face polygons, never an entity-center proxy,
+so a mesh remains visible whenever any of its geometry intersects the view.
 
 Opened-entity translation and X/Y/Z Euler coefficients are derived once per
 bounds or evaluated-mesh operation and then applied to every corner or vertex.
@@ -174,14 +192,14 @@ path translation is still applied after the entity's open transform.
 Projection constants are cached for one camera and viewport state. Fully
 off-frustum meshes are rejected before face submission, and consistently wound
 closed meshes omit camera-hidden faces unless the camera is inside their
-bounds. Triangle rasterization walks only covered scanline spans and
-incrementally advances edge equations and inverse depth. The color target,
-depth/owner arrays, and outer paint buffer persist until resize instead of
-being allocated for every paint. Pens, brushes, and fonts are likewise cached
-by their complete visual style and are restored out of each device context
-after use, avoiding per-primitive GDI handle creation while retaining bounded
-process-lifetime ownership. These are Windows-adapter presentation caches; they
-never enter `lumen_core` or affect deterministic simulation state.
+bounds. In the fallback, triangle rasterization walks only covered scanline
+spans and incrementally advances edge equations and inverse depth. Its color
+target, depth/owner arrays, and outer paint buffer persist until resize instead
+of being allocated for every paint. Pens, brushes, and fonts are likewise
+cached by their complete visual style and are restored out of each device
+context after use, avoiding per-primitive GDI handle creation while retaining
+bounded process-lifetime ownership. These are Windows-adapter presentation
+caches; they never enter `lumen_core` or affect deterministic simulation state.
 Projection remains defined by horizontal FOV. Pixel focal length scales with
 viewport width, and vertical FOV is derived from aspect ratio, preventing
 widescreen stretching.

@@ -4,6 +4,7 @@
 #include <dwmapi.h>
 #include <shobjidl.h>
 
+#include "editor_gpu_d3d11.hpp"
 #include "lumen/editor.hpp"
 #include "lumen/engine.hpp"
 #include "lumen/world.hpp"
@@ -84,6 +85,8 @@ struct App {
     double displayedFps{};
     std::uint64_t renderedFrames{};
     double fpsWindowSeconds{};
+    std::size_t gpuTriangleVertices{};
+    std::size_t gpuLineVertices{};
     double pendingLookX{};
     double pendingLookY{};
     std::set<std::string> collapsedCollections;
@@ -113,6 +116,8 @@ struct App {
 };
 
 std::unique_ptr<App> gApp;
+std::unique_ptr<lumen::editor_native::D3d11EditorRenderer>
+    gGpuRenderer;
 
 lumen::EditorMesh meshForEntity(
     const lumen::SpatialEntity& entity);
@@ -2084,34 +2089,439 @@ COLORREF entityColor(lumen::EntityKind kind) {
     return kGreen;
 }
 
-void drawWorld(HDC dc, const RECT& viewport) {
+lumen::editor_native::GpuViewportFrame buildGpuViewportFrame(
+    const RECT& viewport) {
+    using lumen::editor_native::GpuVertex;
+    using lumen::editor_native::GpuViewportFrame;
+
+    const ProjectionCache& projection = projectionFor(viewport);
+    GpuViewportFrame frame;
+    frame.viewport = viewport;
+    frame.horizontalTangent =
+        static_cast<float>(projection.horizontalTangent);
+    frame.verticalTangent =
+        static_cast<float>(projection.verticalTangent);
+    frame.nearM =
+        static_cast<float>(projection.camera.nearM);
+    frame.farM =
+        static_cast<float>(projection.camera.farM);
+    frame.triangles.reserve(4096);
+    frame.lines.reserve(2048);
+
+    const auto cameraPoint =
+        [&](const lumen::Vec3& point) {
+            const lumen::Vec3 relative =
+                point - projection.camera.position;
+            return lumen::Vec3{
+                lumen::dot(relative, projection.basis.right),
+                lumen::dot(relative, projection.basis.up),
+                lumen::dot(relative, projection.basis.forward),
+            };
+        };
+    const auto vertex =
+        [](const lumen::Vec3& point, COLORREF color) {
+            constexpr float scale = 1.0F / 255.0F;
+            return GpuVertex{
+                static_cast<float>(point.x),
+                static_cast<float>(point.y),
+                static_cast<float>(point.z),
+                static_cast<float>(GetRValue(color)) * scale,
+                static_cast<float>(GetGValue(color)) * scale,
+                static_cast<float>(GetBValue(color)) * scale,
+                1.0F,
+            };
+        };
+    const auto addCameraTriangle =
+        [&](const lumen::Vec3& first,
+            const lumen::Vec3& second,
+            const lumen::Vec3& third,
+            COLORREF color) {
+            frame.triangles.push_back(vertex(first, color));
+            frame.triangles.push_back(vertex(second, color));
+            frame.triangles.push_back(vertex(third, color));
+        };
+    const auto addWorldTriangle =
+        [&](const lumen::Vec3& first,
+            const lumen::Vec3& second,
+            const lumen::Vec3& third,
+            COLORREF color) {
+            addCameraTriangle(
+                cameraPoint(first),
+                cameraPoint(second),
+                cameraPoint(third),
+                color);
+        };
+    const auto addWorldPolygon =
+        [&](const std::vector<lumen::Vec3>& points,
+            COLORREF color) {
+            if (points.size() < 3) return;
+            for (std::size_t index = 1;
+                 index + 1 < points.size(); ++index) {
+                addWorldTriangle(
+                    points.front(), points[index],
+                    points[index + 1], color);
+            }
+        };
+    const auto addWorldStroke =
+        [&](lumen::Vec3 first,
+            lumen::Vec3 second,
+            COLORREF color,
+            int width) {
+            if (!clipSegmentToProjectionFrustum(
+                    viewport, first, second)) {
+                return;
+            }
+            const lumen::Vec3 firstCamera = cameraPoint(first);
+            const lumen::Vec3 secondCamera = cameraPoint(second);
+            if (width <= 1) {
+                frame.lines.push_back(vertex(firstCamera, color));
+                frame.lines.push_back(vertex(secondCamera, color));
+                return;
+            }
+            const double firstX =
+                firstCamera.x * projection.focal / firstCamera.z;
+            const double firstY =
+                -firstCamera.y * projection.focal / firstCamera.z;
+            const double secondX =
+                secondCamera.x * projection.focal / secondCamera.z;
+            const double secondY =
+                -secondCamera.y * projection.focal / secondCamera.z;
+            const double deltaX = secondX - firstX;
+            const double deltaY = secondY - firstY;
+            const double length =
+                std::hypot(deltaX, deltaY);
+            if (length <= 1e-8) return;
+            const double halfWidth =
+                static_cast<double>(width) * 0.5;
+            const double offsetX =
+                -deltaY / length * halfWidth;
+            const double offsetY =
+                deltaX / length * halfWidth;
+            const auto offsetCamera =
+                [&](const lumen::Vec3& point, double sign) {
+                    return lumen::Vec3{
+                        point.x
+                            + sign * offsetX
+                                * point.z / projection.focal,
+                        point.y
+                            - sign * offsetY
+                                * point.z / projection.focal,
+                        point.z,
+                    };
+                };
+            const lumen::Vec3 firstPositive =
+                offsetCamera(firstCamera, 1.0);
+            const lumen::Vec3 firstNegative =
+                offsetCamera(firstCamera, -1.0);
+            const lumen::Vec3 secondPositive =
+                offsetCamera(secondCamera, 1.0);
+            const lumen::Vec3 secondNegative =
+                offsetCamera(secondCamera, -1.0);
+            addCameraTriangle(
+                firstPositive, secondPositive,
+                secondNegative, color);
+            addCameraTriangle(
+                firstPositive, secondNegative,
+                firstNegative, color);
+        };
+
+    constexpr double spacing = 1.0;
+    constexpr double radius = 32.0;
+    constexpr double windowStep = 16.0;
+    const lumen::Vec3 camera = projection.camera.position;
+    const auto stableCenter = [](double coordinate) {
+        return std::floor(coordinate / windowStep) * windowStep;
+    };
+    const lumen::Vec3 center{
+        stableCenter(camera.x),
+        stableCenter(camera.y),
+        stableCenter(camera.z),
+    };
+    const auto firstGrid = [](double coordinate) {
+        return static_cast<int>(
+            std::floor((coordinate - radius) / spacing));
+    };
+    const auto lastGrid = [](double coordinate) {
+        return static_cast<int>(
+            std::ceil((coordinate + radius) / spacing));
+    };
+    const int firstX = firstGrid(center.x);
+    const int lastX = lastGrid(center.x);
+    const int firstY = firstGrid(center.y);
+    const int lastY = lastGrid(center.y);
+    const int firstZ = firstGrid(center.z);
+    const int lastZ = lastGrid(center.z);
+    const double minimumX = firstX * spacing;
+    const double maximumX = lastX * spacing;
+    const double minimumY = firstY * spacing;
+    const double maximumY = lastY * spacing;
+    const double minimumZ = firstZ * spacing;
+    const double maximumZ = lastZ * spacing;
+    for (int x = firstX; x <= lastX; ++x) {
+        addWorldStroke(
+            {x * spacing, 0.0, minimumZ},
+            {x * spacing, 0.0, maximumZ},
+            RGB(38, 57, 78), 1);
+        addWorldStroke(
+            {x * spacing, minimumY, 0.0},
+            {x * spacing, maximumY, 0.0},
+            RGB(37, 52, 68), 1);
+    }
+    for (int y = firstY; y <= lastY; ++y) {
+        addWorldStroke(
+            {minimumX, y * spacing, 0.0},
+            {maximumX, y * spacing, 0.0},
+            RGB(37, 52, 68), 1);
+        addWorldStroke(
+            {0.0, y * spacing, minimumZ},
+            {0.0, y * spacing, maximumZ},
+            RGB(34, 55, 70), 1);
+    }
+    for (int z = firstZ; z <= lastZ; ++z) {
+        addWorldStroke(
+            {minimumX, 0.0, z * spacing},
+            {maximumX, 0.0, z * spacing},
+            RGB(38, 57, 78), 1);
+        addWorldStroke(
+            {0.0, minimumY, z * spacing},
+            {0.0, maximumY, z * spacing},
+            RGB(34, 55, 70), 1);
+    }
+    const double axisExtent = std::max({
+        std::abs(center.x),
+        std::abs(center.y),
+        std::abs(center.z),
+    }) + radius;
+    addWorldStroke(
+        {-axisExtent, 0.0, 0.0},
+        {axisExtent, 0.0, 0.0},
+        kAxisX, 3);
+    addWorldStroke(
+        {0.0, -axisExtent, 0.0},
+        {0.0, axisExtent, 0.0},
+        kAxisY, 3);
+    addWorldStroke(
+        {0.0, 0.0, -axisExtent},
+        {0.0, 0.0, axisExtent},
+        kAxisZ, 3);
+
     const auto snapshot = gApp->store.snapshot();
     for (const auto& [key, cell] : snapshot.world->voxels) {
         if (cell.occupancy < 0.5F) continue;
-        const lumen::Aabb bounds = lumen::voxelBounds(key);
-        const auto point = project(bounds.center(), viewport);
-        if (!point) continue;
+        const lumen::Vec3 point =
+            lumen::voxelBounds(key).center();
+        const lumen::Vec3 cameraCenter = cameraPoint(point);
+        if (cameraCenter.z < projection.camera.nearM
+            || cameraCenter.z > projection.camera.farM) {
+            continue;
+        }
         const bool selected = gApp->editor.status().selection
             && *gApp->editor.status().selection == voxelId(key);
         const COLORREF color = selected ? kOrange
             : cell.semantic == lumen::SemanticClass::Structure
             ? kCyan : kOrange;
-        if (gApp->editor.status().displayMode == lumen::DisplayMode::Voxels) {
-            const int radius = std::clamp(
-                static_cast<int>(140.0 / point->depth), 3, 9);
-            drawDiamond(dc, point->screen, selected ? radius + 4 : radius, color);
-        } else {
-            HBRUSH brush = gdiResources().brush(color);
-            HGDIOBJ oldBrush = SelectObject(dc, brush);
-            Ellipse(dc, point->screen.x - 3, point->screen.y - 3,
-                    point->screen.x + 4, point->screen.y + 4);
-            SelectObject(dc, oldBrush);
+        const int pixelRadius =
+            gApp->editor.status().displayMode
+                == lumen::DisplayMode::Voxels
+            ? std::clamp(
+                static_cast<int>(140.0 / cameraCenter.z),
+                3, 9)
+            : 3;
+        const double horizontal =
+            static_cast<double>(
+                selected ? pixelRadius + 4 : pixelRadius)
+            * cameraCenter.z / projection.focal;
+        const double vertical = horizontal * 0.5;
+        const lumen::Vec3 top =
+            cameraCenter + lumen::Vec3{0.0, vertical, 0.0};
+        const lumen::Vec3 right =
+            cameraCenter + lumen::Vec3{horizontal, 0.0, 0.0};
+        const lumen::Vec3 bottom =
+            cameraCenter - lumen::Vec3{0.0, vertical, 0.0};
+        const lumen::Vec3 left =
+            cameraCenter - lumen::Vec3{horizontal, 0.0, 0.0};
+        addCameraTriangle(top, right, bottom, color);
+        addCameraTriangle(top, bottom, left, color);
+    }
+
+    for (const auto& [id, surface] : snapshot.world->surfaces) {
+        if (!surface.active || surface.vertices.size() < 3
+            || lumen::editorObjectHidden(*snapshot.world, id)) {
+            continue;
+        }
+        const lumen::Vec3 normal =
+            lumen::normalized(surface.normal);
+        const double signedPlaneDistance = lumen::dot(
+            projection.camera.position
+                - surface.vertices.front(),
+            normal);
+        const lumen::Vec3 contactPoint =
+            projection.camera.position
+            - normal * signedPlaneDistance;
+        const bool cameraContact =
+            std::abs(signedPlaneDistance) <= 0.3
+            && pointInConvexSurface(
+                contactPoint, surface, normal);
+        if (cameraContact) continue;
+        const bool selected =
+            entityHasSelectedVertices(id)
+            || (gApp->editor.status().selection
+                && *gApp->editor.status().selection == id);
+        addWorldPolygon(
+            surface.vertices, RGB(27, 91, 111));
+        for (std::size_t index = 0;
+             index < surface.vertices.size(); ++index) {
+            addWorldStroke(
+                surface.vertices[index],
+                surface.vertices[
+                    (index + 1) % surface.vertices.size()],
+                selected ? kOrange : kCyan,
+                selected ? 4 : 2);
+        }
+    }
+
+    for (const auto& [id, entity] : snapshot.world->entities) {
+        if (lumen::editorObjectHidden(*snapshot.world, id)) {
+            continue;
+        }
+        const bool selected =
+            gApp->editor.status().selection
+            && *gApp->editor.status().selection == id;
+        const bool zoneOn =
+            entity.kind == lumen::EntityKind::LightZone
+            && gApp->visibleZones.contains(id);
+        const COLORREF color =
+            entity.kind == lumen::EntityKind::LightZone
+            ? (zoneOn ? kZoneOn : kZoneOff)
+            : entityColor(entity.kind);
+        lumen::EditorMesh mesh = meshForEntity(entity);
+        if (const auto preview =
+                gApp->transformPreviewMeshes.find(id);
+            preview != gApp->transformPreviewMeshes.end()) {
+            mesh = preview->second;
+        }
+        if (!meshIntersectsProjectionFrustum(
+                viewport, mesh)) {
+            continue;
+        }
+        const int winding = closedMeshWinding(
+            mesh, projection.camera.position);
+        for (const auto& face : mesh.faces) {
+            if (!faceFrontFacing(
+                    mesh, face,
+                    projection.camera.position,
+                    winding)) {
+                continue;
+            }
+            std::vector<lumen::Vec3> vertices;
+            vertices.reserve(face.size());
+            for (const std::uint16_t index : face) {
+                if (index >= mesh.vertices.size()) {
+                    vertices.clear();
+                    break;
+                }
+                vertices.push_back(mesh.vertices[index]);
+            }
+            addWorldPolygon(vertices, shade(color, 0.42));
+        }
+        for (const auto& edge : mesh.edges) {
+            if (edge[0] >= mesh.vertices.size()
+                || edge[1] >= mesh.vertices.size()) {
+                continue;
+            }
+            addWorldStroke(
+                mesh.vertices[edge[0]],
+                mesh.vertices[edge[1]],
+                color, selected ? 3 : 2);
+        }
+    }
+    return frame;
+}
+
+void drawGpuGridLabels(HDC dc, const RECT& viewport) {
+    constexpr double radius = 32.0;
+    constexpr double windowStep = 16.0;
+    const lumen::Vec3 camera =
+        gApp->editor.camera().position;
+    const auto stableCenter = [](double coordinate) {
+        return std::floor(coordinate / windowStep) * windowStep;
+    };
+    const lumen::Vec3 center{
+        stableCenter(camera.x),
+        stableCenter(camera.y),
+        stableCenter(camera.z),
+    };
+    const double axisExtent = std::max({
+        std::abs(center.x),
+        std::abs(center.y),
+        std::abs(center.z),
+    }) + radius;
+    const auto xLabel =
+        project({axisExtent, 0.0, 0.0}, viewport);
+    const auto yLabel =
+        project({0.0, axisExtent, 0.0}, viewport);
+    const auto zLabel =
+        project({0.0, 0.0, axisExtent}, viewport);
+    if (xLabel) {
+        text(
+            dc, xLabel->screen.x + 6,
+            xLabel->screen.y,
+            "X", kAxisX, 14, FW_BOLD);
+    }
+    if (yLabel) {
+        text(
+            dc, yLabel->screen.x + 6,
+            yLabel->screen.y,
+            "Y", kAxisY, 14, FW_BOLD);
+    }
+    if (zLabel) {
+        text(
+            dc, zLabel->screen.x + 6,
+            zLabel->screen.y,
+            "Z", kAxisZ, 14, FW_BOLD);
+    }
+}
+
+void drawWorld(
+    HDC dc,
+    const RECT& viewport,
+    bool gpuBase = false) {
+    const auto snapshot = gApp->store.snapshot();
+    if (!gpuBase) {
+        for (const auto& [key, cell] : snapshot.world->voxels) {
+            if (cell.occupancy < 0.5F) continue;
+            const lumen::Aabb bounds = lumen::voxelBounds(key);
+            const auto point = project(bounds.center(), viewport);
+            if (!point) continue;
+            const bool selected = gApp->editor.status().selection
+                && *gApp->editor.status().selection == voxelId(key);
+            const COLORREF color = selected ? kOrange
+                : cell.semantic == lumen::SemanticClass::Structure
+                ? kCyan : kOrange;
+            if (gApp->editor.status().displayMode
+                == lumen::DisplayMode::Voxels) {
+                const int radius = std::clamp(
+                    static_cast<int>(140.0 / point->depth), 3, 9);
+                drawDiamond(
+                    dc, point->screen,
+                    selected ? radius + 4 : radius, color);
+            } else {
+                HBRUSH brush = gdiResources().brush(color);
+                HGDIOBJ oldBrush = SelectObject(dc, brush);
+                Ellipse(
+                    dc, point->screen.x - 3,
+                    point->screen.y - 3,
+                    point->screen.x + 4,
+                    point->screen.y + 4);
+                SelectObject(dc, oldBrush);
+            }
         }
     }
 
     // The working grid is background geometry. Opaque authored faces cover it
     // just as they cover other objects.
-    drawGrid(dc, viewport);
+    if (gpuBase) drawGpuGridLabels(dc, viewport);
+    else drawGrid(dc, viewport);
 
     struct SurfaceDraw {
         std::string id;
@@ -2137,7 +2547,7 @@ void drawWorld(HDC dc, const RECT& viewport) {
     };
 
     static DepthCanvas depthCanvas;
-    depthCanvas.begin(dc, viewport);
+    if (!gpuBase) depthCanvas.begin(dc, viewport);
     std::size_t nextOwner = 1;
     std::vector<SurfaceDraw> surfaceDraws;
     std::vector<EntityDraw> entityDraws;
@@ -2177,23 +2587,25 @@ void drawWorld(HDC dc, const RECT& viewport) {
             selected, surface.locked, owner,
         });
         if (hidden || cameraContact) continue;
-        if (depthCanvas.valid()) {
-            depthCanvas.fillWorldPolygon(
-                surface.vertices, RGB(27, 91, 111), owner);
-            for (std::size_t index = 0;
-                 index < surface.vertices.size(); ++index) {
-                depthCanvas.drawWorldLine(
-                    surface.vertices[index],
-                    surface.vertices[
-                        (index + 1) % surface.vertices.size()],
-                    selected ? kOrange : kCyan,
-                    selected ? 4 : 2,
-                    owner);
+        if (!gpuBase) {
+            if (depthCanvas.valid()) {
+                depthCanvas.fillWorldPolygon(
+                    surface.vertices, RGB(27, 91, 111), owner);
+                for (std::size_t index = 0;
+                     index < surface.vertices.size(); ++index) {
+                    depthCanvas.drawWorldLine(
+                        surface.vertices[index],
+                        surface.vertices[
+                            (index + 1) % surface.vertices.size()],
+                        selected ? kOrange : kCyan,
+                        selected ? 4 : 2,
+                        owner);
+                }
+            } else {
+                translucentPolygon(
+                    dc, surfaceDraws.back().points,
+                    RGB(27, 91, 111), static_cast<BYTE>(255));
             }
-        } else {
-            translucentPolygon(
-                dc, surfaceDraws.back().points,
-                RGB(27, 91, 111), static_cast<BYTE>(255));
         }
     }
 
@@ -2210,10 +2622,14 @@ void drawWorld(HDC dc, const RECT& viewport) {
         const COLORREF color = entity.kind == lumen::EntityKind::LightZone
             ? (zoneOn ? kZoneOn : kZoneOff)
             : entityColor(entity.kind);
-        lumen::EditorMesh mesh = meshForEntity(entity);
-        if (const auto preview = gApp->transformPreviewMeshes.find(id);
-            preview != gApp->transformPreviewMeshes.end()) {
-            mesh = preview->second;
+        lumen::EditorMesh mesh;
+        if (!gpuBase || hidden || selected) {
+            mesh = meshForEntity(entity);
+            if (const auto preview =
+                    gApp->transformPreviewMeshes.find(id);
+                preview != gApp->transformPreviewMeshes.end()) {
+                mesh = preview->second;
+            }
         }
         const std::size_t owner = nextOwner++;
         entityDraws.push_back({
@@ -2221,53 +2637,56 @@ void drawWorld(HDC dc, const RECT& viewport) {
             project(bounds.center(), viewport), color,
             hidden, selected, zoneOn, owner,
         });
-        if (hidden) continue;
+        if (hidden || gpuBase) continue;
         const lumen::EditorMesh& renderMesh =
             entityDraws.back().mesh;
         if (!meshIntersectsProjectionFrustum(
                 viewport, renderMesh)) {
             continue;
         }
-        if (depthCanvas.valid()) {
-            const int winding = closedMeshWinding(
-                renderMesh, gApp->editor.camera().position);
-            for (const auto& face : renderMesh.faces) {
-                if (!faceFrontFacing(
-                        renderMesh, face,
-                        gApp->editor.camera().position,
-                        winding)) {
-                    continue;
-                }
-                std::vector<lumen::Vec3> vertices;
-                vertices.reserve(face.size());
-                for (const std::uint16_t index : face) {
-                    if (index >= renderMesh.vertices.size()) {
-                        vertices.clear();
-                        break;
+        if (!gpuBase) {
+            if (depthCanvas.valid()) {
+                const int winding = closedMeshWinding(
+                    renderMesh, gApp->editor.camera().position);
+                for (const auto& face : renderMesh.faces) {
+                    if (!faceFrontFacing(
+                            renderMesh, face,
+                            gApp->editor.camera().position,
+                            winding)) {
+                        continue;
                     }
-                    vertices.push_back(renderMesh.vertices[index]);
+                    std::vector<lumen::Vec3> vertices;
+                    vertices.reserve(face.size());
+                    for (const std::uint16_t index : face) {
+                        if (index >= renderMesh.vertices.size()) {
+                            vertices.clear();
+                            break;
+                        }
+                        vertices.push_back(
+                            renderMesh.vertices[index]);
+                    }
+                    depthCanvas.fillWorldPolygon(
+                        vertices, shade(color, 0.42), owner);
                 }
-                depthCanvas.fillWorldPolygon(
-                    vertices, shade(color, 0.42), owner);
-            }
-            for (const auto& edge : renderMesh.edges) {
-                if (edge[0] >= renderMesh.vertices.size()
-                    || edge[1] >= renderMesh.vertices.size()) {
-                    continue;
+                for (const auto& edge : renderMesh.edges) {
+                    if (edge[0] >= renderMesh.vertices.size()
+                        || edge[1] >= renderMesh.vertices.size()) {
+                        continue;
+                    }
+                    depthCanvas.drawWorldLine(
+                        renderMesh.vertices[edge[0]],
+                        renderMesh.vertices[edge[1]],
+                        color, selected ? 3 : 2, owner);
                 }
-                depthCanvas.drawWorldLine(
-                    renderMesh.vertices[edge[0]],
-                    renderMesh.vertices[edge[1]],
-                    color, selected ? 3 : 2, owner);
+            } else {
+                drawTranslucentMeshFaces(
+                    dc, renderMesh, viewport, color,
+                    static_cast<BYTE>(255), 0.42);
             }
-        } else {
-            drawTranslucentMeshFaces(
-                dc, renderMesh, viewport, color,
-                static_cast<BYTE>(255), 0.42);
         }
     }
 
-    depthCanvas.present();
+    if (!gpuBase) depthCanvas.present();
 
     for (const SurfaceDraw& surface : surfaceDraws) {
         if (surface.hidden || surface.cameraContact) {
@@ -2367,14 +2786,15 @@ void drawWorld(HDC dc, const RECT& viewport) {
                 dc, draw.mesh, viewport,
                 kMuted, false, draw.id);
         } else {
-            // Base edges are already depth-tested in the software viewport.
-            // Selection handles remain an editor overlay.
+            // Base edges are already depth-tested by the active viewport
+            // renderer. Selection handles remain an editor overlay.
             drawEditableMesh(
                 dc, draw.mesh, viewport,
                 draw.color, draw.selected, draw.id, false);
         }
         if (draw.center
             && (draw.hidden
+                || gpuBase
                 || depthCanvas.owns(*draw.center, draw.owner))) {
             drawDiamond(
                 dc, draw.center->screen,
@@ -3332,21 +3752,47 @@ void drawOptions(HDC dc, const RECT& panel) {
             labels[index],
             static_cast<std::size_t>(gApp->fpsCorner) == index);
     }
-    line(dc, panel.left + 18, 312,
-         panel.right - 18, 312, kLine);
-    text(dc, panel.left + 18, 332,
+    std::string backend = gGpuRenderer
+        ? gGpuRenderer->backendName()
+        : "Software / GDI";
+    if (backend.size() > 37) {
+        backend.resize(34);
+        backend += "...";
+    }
+    text(
+        dc, panel.left + 18, 304,
+        "RENDERER  " + backend,
+        gGpuRenderer && gGpuRenderer->hardwareActive()
+            ? kGreen : kMuted,
+        9, FW_SEMIBOLD);
+    const bool hardware =
+        gGpuRenderer && gGpuRenderer->hardwareActive();
+    text(
+        dc, panel.left + 18, 319,
+        hardware
+            ? "GPU BATCH  2 DRAWS / "
+                + std::to_string(
+                    gApp->gpuTriangleVertices
+                    + gApp->gpuLineVertices)
+                + " VERTICES"
+            : "SOFTWARE DEPTH BUFFER",
+        hardware ? kCyan : kMuted,
+        9, FW_SEMIBOLD);
+    line(dc, panel.left + 18, 338,
+         panel.right - 18, 338, kLine);
+    text(dc, panel.left + 18, 358,
          "LIVE VISIBILITY", kText, 11, FW_BOLD);
     text(
-        dc, panel.left + 18, 355,
+        dc, panel.left + 18, 381,
         "DETECTED PEOPLE  " + std::to_string(gApp->detectedTracks),
         gApp->detectedTracks > 0 ? kGreen : kMuted,
         11, FW_SEMIBOLD);
     text(
-        dc, panel.left + 18, 377,
+        dc, panel.left + 18, 403,
         "VISIBLE ZONES    " + std::to_string(gApp->visibleZones.size()),
         gApp->visibleZones.empty() ? kMuted : kZoneOn,
         11, FW_SEMIBOLD);
-    int y = 405;
+    int y = 431;
     for (const auto& [id, state] : gApp->lightStates) {
         if (y > panel.bottom - 45) break;
         const bool on = state == lumen::LightState::On
@@ -3634,15 +4080,111 @@ bool handleTimelineClick(HWND window, const POINT& mouse) {
     return true;
 }
 
+const lumen::editor_native::GpuViewportFrame&
+cachedGpuViewportFrame(const RECT& viewport) {
+    struct Cache {
+        bool valid{};
+        RECT viewport{};
+        std::uint64_t worldRevision{};
+        lumen::EditorCamera camera;
+        lumen::DisplayMode displayMode{
+            lumen::DisplayMode::Voxels};
+        std::int64_t playbackTimeNs{};
+        std::optional<std::string> selection;
+        std::set<lumen::EditorVertexRef> selectedVertexRefs;
+        std::set<std::string> visibleZones;
+        lumen::editor_native::GpuViewportFrame frame;
+        std::uint64_t nextBatchVersion{1};
+    };
+    static Cache cache;
+    const lumen::EditorStatus& status =
+        gApp->editor.status();
+    const lumen::EditorCamera& camera =
+        gApp->editor.camera();
+    const bool cacheable =
+        gApp->transformPreviewMeshes.empty();
+    const bool sameCamera = cache.valid
+        && sameVector(cache.camera.position, camera.position)
+        && sameVector(
+            cache.camera.rotationEulerDegrees,
+            camera.rotationEulerDegrees)
+        && cache.camera.horizontalFovDegrees
+            == camera.horizontalFovDegrees
+        && cache.camera.nearM == camera.nearM
+        && cache.camera.farM == camera.farM;
+    if (cacheable
+        && cache.valid
+        && EqualRect(&cache.viewport, &viewport)
+        && cache.worldRevision == status.worldRevision
+        && sameCamera
+        && cache.displayMode == status.displayMode
+        && cache.playbackTimeNs == status.playbackTimeNs
+        && cache.selection == status.selection
+        && cache.selectedVertexRefs
+            == status.selectedVertexRefs
+        && cache.visibleZones == gApp->visibleZones) {
+        return cache.frame;
+    }
+
+    cache.frame = buildGpuViewportFrame(viewport);
+    cache.frame.batchVersion = cache.nextBatchVersion++;
+    if (cache.nextBatchVersion == 0) {
+        cache.nextBatchVersion = 1;
+    }
+    cache.valid = cacheable;
+    cache.viewport = viewport;
+    cache.worldRevision = status.worldRevision;
+    cache.camera = camera;
+    cache.displayMode = status.displayMode;
+    cache.playbackTimeNs = status.playbackTimeNs;
+    cache.selection = status.selection;
+    cache.selectedVertexRefs =
+        status.selectedVertexRefs;
+    cache.visibleZones = gApp->visibleZones;
+    return cache.frame;
+}
+
 void paint(HWND window) {
     PAINTSTRUCT paint{};
     HDC target = BeginPaint(window, &paint);
+    RECT viewport{
+        0, 58,
+        gApp->width - inspectorWidth(),
+        gApp->height,
+    };
+    bool presented = false;
+    if (gGpuRenderer) {
+        const lumen::editor_native::GpuViewportFrame& frame =
+            cachedGpuViewportFrame(viewport);
+        gApp->gpuTriangleVertices = frame.triangles.size();
+        gApp->gpuLineVertices = frame.lines.size();
+        if (gGpuRenderer->render(
+                window, gApp->width, gApp->height, frame)) {
+            if (HDC overlay = gGpuRenderer->acquireOverlayDc()) {
+                drawWorld(overlay, viewport, true);
+                drawFramerate(overlay, viewport);
+                drawToolbar(overlay);
+                drawInspector(overlay);
+                drawTimeline(overlay);
+                gGpuRenderer->releaseOverlayDc();
+                presented = gGpuRenderer->present();
+            }
+        }
+        if (!presented && gGpuRenderer->hardwareActive()) {
+            gGpuRenderer->reset();
+        }
+    }
+    if (presented) {
+        EndPaint(window, &paint);
+        ++gApp->renderedFrames;
+        return;
+    }
+
     static PaintBuffer paintBuffer;
     HDC buffer =
         paintBuffer.begin(target, gApp->width, gApp->height);
     RECT whole{0, 0, gApp->width, gApp->height};
     fill(buffer, whole, kBackground);
-    RECT viewport{0, 58, gApp->width - inspectorWidth(), gApp->height};
     drawWorld(buffer, viewport);
     drawFramerate(buffer, viewport);
     drawToolbar(buffer);
@@ -5738,6 +6280,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int showCommand) {
     const HRESULT comResult =
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     gApp = std::make_unique<App>();
+    gGpuRenderer = std::make_unique<
+        lumen::editor_native::D3d11EditorRenderer>();
     const char* className = "LightEngineSpatialEditor";
     WNDCLASSA windowClass{};
     windowClass.style = CS_DBLCLKS;
@@ -5840,6 +6384,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int showCommand) {
             Sleep(1);
         }
     }
+    gGpuRenderer.reset();
     gApp.reset();
     if (SUCCEEDED(comResult)) CoUninitialize();
     return exitCode;
