@@ -3030,12 +3030,9 @@ private:
     }
 
     void openEditor() {
-        std::optional<std::filesystem::path> editor;
-        [[maybe_unused]] bool selectedNative{};
-#ifdef _WIN32
-        editor = editorPath("lumen_editor_native");
-        selectedNative = editor.has_value();
-#endif
+        std::optional<std::filesystem::path> editor =
+            editorPath("lumen_editor_native");
+        const bool selectedNative = editor.has_value();
         if (!editor) editor = editorPath("lumen_editor");
         if (!editor) {
             showStateMessage(
@@ -3103,7 +3100,6 @@ private:
                 + (launched.error.empty()
                        ? std::string{"No additional reason was provided."}
                        : launched.error);
-#ifdef _WIN32
         const auto portable = selectedNative
             ? editorPath("lumen_editor") : std::nullopt;
         if (portable
@@ -3127,7 +3123,6 @@ private:
                 : "The portable editor could not be started. "
                     + launched.error;
         }
-#endif
         showStateMessage(
             ActivityState::NeedsAttention,
             "The editor could not stay open",
@@ -3165,8 +3160,8 @@ private:
                "happened and what\n"
             << "  to do next. Ctrl+C safely cancels an active command.\n\n"
             << "Open Editor\n"
-            << "  Opens the graphical Windows editor when available, otherwise "
-               "the portable editor.\n\n"
+            << "  Opens the graphical desktop editor when available, otherwise "
+               "the command-line editor.\n\n"
             << "Open Guide\n"
             << "  Builds the latest illustrated guide, opens it privately in "
                "your browser, and\n"
