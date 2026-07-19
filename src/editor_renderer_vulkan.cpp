@@ -452,6 +452,7 @@ private:
     VkPipelineLayout worldPipelineLayout_{VK_NULL_HANDLE};
     VkPipelineLayout compositePipelineLayout_{VK_NULL_HANDLE};
     VkPipeline trianglePipeline_{VK_NULL_HANDLE};
+    VkPipeline translucentTrianglePipeline_{VK_NULL_HANDLE};
     VkPipeline linePipeline_{VK_NULL_HANDLE};
     VkPipeline compositePipeline_{VK_NULL_HANDLE};
     VkFormat pipelineFormat_{VK_FORMAT_UNDEFINED};
@@ -1921,6 +1922,7 @@ bool VulkanState::createPipelines(std::string& error) {
     const auto makeWorldPipeline =
         [&](VkPrimitiveTopology topology,
             bool depthWrite,
+            bool blendEnabled,
             VkPipeline& pipeline) {
             assembly.topology = topology;
             VkPipelineDepthStencilStateCreateInfo pipelineDepth = depth;
@@ -1928,6 +1930,12 @@ bool VulkanState::createPipelines(std::string& error) {
             // modify depth and hide later edges within this line batch.
             pipelineDepth.depthWriteEnable =
                 depthWrite ? VK_TRUE : VK_FALSE;
+            VkPipelineColorBlendAttachmentState pipelineBlendAttachment =
+                blendAttachment;
+            pipelineBlendAttachment.blendEnable =
+                blendEnabled ? VK_TRUE : VK_FALSE;
+            VkPipelineColorBlendStateCreateInfo pipelineBlend = blend;
+            pipelineBlend.pAttachments = &pipelineBlendAttachment;
             VkGraphicsPipelineCreateInfo pipelineInfo{
                 VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
             pipelineInfo.stageCount =
@@ -1939,7 +1947,7 @@ bool VulkanState::createPipelines(std::string& error) {
             pipelineInfo.pRasterizationState = &rasterizer;
             pipelineInfo.pMultisampleState = &multisample;
             pipelineInfo.pDepthStencilState = &pipelineDepth;
-            pipelineInfo.pColorBlendState = &blend;
+            pipelineInfo.pColorBlendState = &pipelineBlend;
             pipelineInfo.pDynamicState = &dynamic;
             pipelineInfo.layout = worldPipelineLayout_;
             pipelineInfo.renderPass = worldRenderPass_;
@@ -1954,10 +1962,17 @@ bool VulkanState::createPipelines(std::string& error) {
     if (!makeWorldPipeline(
             VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
             true,
+            false,
             trianglePipeline_)
+        || !makeWorldPipeline(
+            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+            false,
+            true,
+            translucentTrianglePipeline_)
         || !makeWorldPipeline(
             VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
             false,
+            true,
             linePipeline_)) {
         destroyModules();
         return false;
@@ -2214,6 +2229,14 @@ bool VulkanState::uploadRequired(
                     * sizeof(EditorRenderVertex));
             destination += frame.triangles.size();
         }
+        if (!frame.translucentTriangles.empty()) {
+            std::memcpy(
+                destination,
+                frame.translucentTriangles.data(),
+                frame.translucentTriangles.size()
+                    * sizeof(EditorRenderVertex));
+            destination += frame.translucentTriangles.size();
+        }
         if (!frame.lines.empty()) {
             std::memcpy(
                 destination,
@@ -2371,6 +2394,21 @@ bool VulkanState::recordCommands(
             1, 0, 0);
         ++drawCalls;
     }
+    if (!frame.translucentTriangles.empty()) {
+        vkCmdBindPipeline(
+            resources.commandBuffer,
+            VK_PIPELINE_BIND_POINT_GRAPHICS,
+            translucentTrianglePipeline_);
+        vkCmdDraw(
+            resources.commandBuffer,
+            static_cast<std::uint32_t>(
+                frame.translucentTriangles.size()),
+            1,
+            static_cast<std::uint32_t>(
+                frame.triangles.size()),
+            0);
+        ++drawCalls;
+    }
     if (!frame.lines.empty()) {
         vkCmdBindPipeline(
             resources.commandBuffer,
@@ -2381,7 +2419,8 @@ bool VulkanState::recordCommands(
             static_cast<std::uint32_t>(frame.lines.size()),
             1,
             static_cast<std::uint32_t>(
-                frame.triangles.size()),
+                frame.triangles.size()
+                + frame.translucentTriangles.size()),
             0);
         ++drawCalls;
     }
@@ -2865,6 +2904,11 @@ void VulkanState::destroyPipelinesAndRenderPasses() {
     if (linePipeline_) {
         vkDestroyPipeline(device_, linePipeline_, nullptr);
         linePipeline_ = VK_NULL_HANDLE;
+    }
+    if (translucentTrianglePipeline_) {
+        vkDestroyPipeline(
+            device_, translucentTrianglePipeline_, nullptr);
+        translucentTrianglePipeline_ = VK_NULL_HANDLE;
     }
     if (trianglePipeline_) {
         vkDestroyPipeline(

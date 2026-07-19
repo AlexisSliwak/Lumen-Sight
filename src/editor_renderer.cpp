@@ -274,40 +274,55 @@ bool EditorRenderFrame::valid() const {
         || !unitFloat(clearBlue)
         || !unitFloat(clearAlpha)
         || triangles.size() % 3 != 0
+        || translucentTriangles.size() % 3 != 0
         || lines.size() % 2 != 0) {
         return false;
     }
     const std::uint64_t trianglesCount =
         static_cast<std::uint64_t>(triangles.size());
+    const std::uint64_t translucentTrianglesCount =
+        static_cast<std::uint64_t>(translucentTriangles.size());
     const std::uint64_t linesCount =
         static_cast<std::uint64_t>(lines.size());
     if (trianglesCount
         > std::numeric_limits<std::uint64_t>::max()
-            - linesCount) {
+            - translucentTrianglesCount
+        || trianglesCount + translucentTrianglesCount
+            > std::numeric_limits<std::uint64_t>::max()
+                - linesCount) {
         return false;
     }
     // Vulkan draw counts are uint32_t. Reject here instead of silently
     // truncating a pathological batch in a backend.
-    if (trianglesCount + linesCount
+    if (trianglesCount + translucentTrianglesCount + linesCount
         > std::numeric_limits<std::uint32_t>::max()) {
         return false;
     }
     return std::all_of(
                triangles.begin(), triangles.end(), validRenderVertex)
+        && std::all_of(
+            translucentTriangles.begin(),
+            translucentTriangles.end(),
+            validRenderVertex)
         && std::all_of(lines.begin(), lines.end(), validRenderVertex);
 }
 
 std::uint64_t EditorRenderFrame::vertexCount() const {
     const std::uint64_t trianglesCount =
         static_cast<std::uint64_t>(triangles.size());
+    const std::uint64_t translucentTrianglesCount =
+        static_cast<std::uint64_t>(translucentTriangles.size());
     const std::uint64_t linesCount =
         static_cast<std::uint64_t>(lines.size());
     if (trianglesCount
         > std::numeric_limits<std::uint64_t>::max()
-            - linesCount) {
+            - translucentTrianglesCount
+        || trianglesCount + translucentTrianglesCount
+            > std::numeric_limits<std::uint64_t>::max()
+                - linesCount) {
         return std::numeric_limits<std::uint64_t>::max();
     }
-    return trianglesCount + linesCount;
+    return trianglesCount + translucentTrianglesCount + linesCount;
 }
 
 std::unique_ptr<IEditorRenderer> createEditorRenderer(

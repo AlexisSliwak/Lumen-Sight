@@ -59,9 +59,27 @@ void testRenderFrameValidation() {
     frame.nearM = 0.05F;
     frame.farM = 500.0F;
     frame.triangles.resize(3);
+    frame.translucentTriangles.resize(3);
     frame.lines.resize(2);
-    require(frame.valid(), "a normal two-batch frame should validate");
-    require(frame.vertexCount() == 5, "vertex count should combine both batches");
+    require(frame.valid(), "a normal three-batch frame should validate");
+    require(
+        frame.vertexCount() == 8,
+        "vertex count should combine opaque, translucent, and line batches");
+
+    frame.translucentTriangles.push_back({});
+    require(
+        !frame.valid(),
+        "an incomplete translucent triangle should be rejected");
+    frame.translucentTriangles.pop_back();
+    frame.translucentTriangles.back().alpha =
+        std::numeric_limits<float>::quiet_NaN();
+    require(
+        !frame.valid(),
+        "non-finite translucent geometry should be rejected");
+    frame.translucentTriangles.back().alpha = 0.5F;
+    require(
+        frame.valid(),
+        "a normalized translucent alpha should validate");
 }
 
 void testRenderFrameRejectsInvalidViewportAndProjection() {

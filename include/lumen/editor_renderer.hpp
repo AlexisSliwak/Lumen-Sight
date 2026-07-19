@@ -53,7 +53,11 @@ struct EditorRenderFrame {
     float clearGreen{16.0F / 255.0F};
     float clearBlue{27.0F / 255.0F};
     float clearAlpha{1.0F};
+    // Opaque triangles are submitted first and write depth. Translucent
+    // triangles must be sorted far-to-near by the application layer; Vulkan
+    // renders them with depth testing enabled and depth writes disabled.
     std::vector<EditorRenderVertex> triangles;
+    std::vector<EditorRenderVertex> translucentTriangles;
     std::vector<EditorRenderVertex> lines;
 
     [[nodiscard]] bool valid() const;

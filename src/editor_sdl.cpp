@@ -872,6 +872,8 @@ private:
     std::uint64_t rendererGeneration_{};
     lumen::EditorRendererNativeHandles imguiRendererHandles_;
     std::optional<lumen::EditorRenderFrame> cachedGpuFrame_;
+    std::vector<std::pair<float, std::size_t>>
+        translucentTriangleOrder_;
 #endif
     bool imguiSdlRendererInitialized_{};
     bool imguiPlatformInitialized_{};
@@ -1537,9 +1539,28 @@ private:
         const bool explicitlyReset = resetWorkspaceLayout_;
         resetWorkspaceLayout_ = false;
 
+#if LUMEN_SDL_HAS_VULKAN
+        const bool transparentGpuWorkspace =
+            gpuRenderer_ != nullptr;
+        if (transparentGpuWorkspace) {
+            // DockSpaceOverViewport records a root WindowBg quad whenever its
+            // central node contains a window, even with PassthruCentralNode.
+            // Vulkan has already composited the world at this point, so make
+            // only that host quad transparent. Docked tool panels draw their
+            // normal backgrounds later.
+            ImGui::PushStyleColor(
+                ImGuiCol_WindowBg,
+                ImVec4(0.0F, 0.0F, 0.0F, 0.0F));
+        }
+#endif
         ImGui::DockSpaceOverViewport(
             dockspaceId, viewport,
             ImGuiDockNodeFlags_PassthruCentralNode);
+#if LUMEN_SDL_HAS_VULKAN
+        if (transparentGpuWorkspace) {
+            ImGui::PopStyleColor();
+        }
+#endif
         if (rebuild) {
             buildDefaultWorkspace(dockspaceId, *viewport);
             if (explicitlyReset) {
@@ -1678,10 +1699,20 @@ private:
         ImGui::SetNextWindowSize(
             ImVec2(900.0F * dpiScale_, 610.0F * dpiScale_),
             ImGuiCond_FirstUseEver);
-        const bool visible = ImGui::Begin(
-            "Viewport", nullptr,
+        ImGuiWindowFlags windowFlags =
             ImGuiWindowFlags_NoScrollbar
-                | ImGuiWindowFlags_NoScrollWithMouse);
+            | ImGuiWindowFlags_NoScrollWithMouse;
+#if LUMEN_SDL_HAS_VULKAN
+        // Vulkan composites the world before recording ImGui. Do not let the
+        // viewport's parent background cover that already-rendered image.
+        // The portable path still needs its normal background around the
+        // ImGui::Image texture.
+        if (gpuRenderer_) {
+            windowFlags |= ImGuiWindowFlags_NoBackground;
+        }
+#endif
+        const bool visible = ImGui::Begin(
+            "Viewport", nullptr, windowFlags);
         viewportVisible_ = visible;
         viewportHovered_ = false;
         viewportFocused_ =
@@ -4826,14 +4857,20 @@ private:
             application_.renderFrame();
         if (!cachedGpuFrame_
             || cachedGpuFrame_->batchVersion != source.version) {
-            cachedGpuFrame_.emplace();
+            // Preserve batch capacity across camera updates. Camera-relative
+            // vertices change while navigating, but their count usually does
+            // not, so rebuilding should not churn host allocations.
+            if (!cachedGpuFrame_) cachedGpuFrame_.emplace();
             lumen::EditorRenderFrame& rebuilt = *cachedGpuFrame_;
             rebuilt.batchVersion = source.version;
             rebuilt.nearM = static_cast<float>(source.camera.nearM);
             rebuilt.farM = static_cast<float>(source.camera.farM);
             rebuilt.triangles.clear();
+            rebuilt.translucentTriangles.clear();
             rebuilt.lines.clear();
             rebuilt.triangles.reserve(source.triangles.size() * 3);
+            rebuilt.translucentTriangles.reserve(
+                source.triangles.size() * 3);
             rebuilt.lines.reserve(source.lines.size() * 2);
             const lumen::EditorCameraBasis basis =
                 lumen::cameraBasis(source.camera);
@@ -4856,11 +4893,48 @@ private:
                         static_cast<float>(vertex.color.a) * colorScale,
                     };
                 };
-            for (const lumen::EditorSceneTriangle& triangle :
-                 source.triangles) {
+            translucentTriangleOrder_.clear();
+            translucentTriangleOrder_.reserve(
+                source.triangles.size());
+            for (std::size_t triangleIndex = 0;
+                 triangleIndex < source.triangles.size();
+                 ++triangleIndex) {
+                const lumen::EditorSceneTriangle& triangle =
+                    source.triangles[triangleIndex];
+                const bool translucent = std::any_of(
+                    triangle.vertices.begin(),
+                    triangle.vertices.end(),
+                    [](const lumen::EditorSceneVertex& vertex) {
+                        return vertex.color.a < 255;
+                    });
+                if (translucent) {
+                    float depth = 0.0F;
+                    for (const lumen::EditorSceneVertex& vertex :
+                         triangle.vertices) {
+                        depth += convert(vertex).z;
+                    }
+                    translucentTriangleOrder_.emplace_back(
+                        depth / 3.0F, triangleIndex);
+                    continue;
+                }
                 for (const lumen::EditorSceneVertex& vertex :
                      triangle.vertices) {
                     rebuilt.triangles.push_back(convert(vertex));
+                }
+            }
+            std::stable_sort(
+                translucentTriangleOrder_.begin(),
+                translucentTriangleOrder_.end(),
+                [](const auto& left, const auto& right) {
+                    return left.first > right.first;
+                });
+            for (const auto& [depth, triangleIndex] :
+                 translucentTriangleOrder_) {
+                static_cast<void>(depth);
+                for (const lumen::EditorSceneVertex& vertex :
+                     source.triangles[triangleIndex].vertices) {
+                    rebuilt.translucentTriangles.push_back(
+                        convert(vertex));
                 }
             }
             for (const lumen::EditorSceneLine& line : source.lines) {
