@@ -48,8 +48,11 @@ struct EditorEdgeSplit {
 };
 
 struct EditorCamera {
-    Vec3 position{4.0, 3.0, -6.0};
-    Vec3 rotationEulerDegrees{-20.0, -34.0, 0.0};
+    // Start outside the authored home and frame its center. The previous
+    // position sat on the right-wall boundary, so the first viewport was
+    // dominated by a clipped wall instead of presenting the scene.
+    Vec3 position{7.5, 5.0, -9.0};
+    Vec3 rotationEulerDegrees{-17.0, -40.0, 0.0};
     double horizontalFovDegrees{70.0};
     double nearM{0.05};
     double farM{500.0};

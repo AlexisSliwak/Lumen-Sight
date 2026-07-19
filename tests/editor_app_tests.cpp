@@ -49,6 +49,41 @@ void testRenderFrameCachingAndCameraPrecision() {
     }
 }
 
+void testDefaultCameraFramesTheHome() {
+    lumen::EditorApplication application;
+    application.resizeViewport(1280, 720);
+    const lumen::EditorCamera& camera = application.session().camera();
+    const lumen::EditorCameraBasis basis = lumen::cameraBasis(camera);
+    constexpr lumen::Vec3 homeCenter{0.0, 1.5, 0.0};
+    const lumen::Vec3 toHome = lumen::normalized(
+        homeCenter - camera.position);
+
+    require(
+        camera.position.x > 4.0
+            && camera.position.y > 3.16
+            && camera.position.z < -3.0,
+        "the default camera should begin outside the home shell");
+    require(
+        lumen::dot(basis.forward, toHome) > 0.995,
+        "the default camera should look at the center of the home");
+
+    const lumen::EditorSceneFrame& frame = application.renderFrame();
+    std::size_t verticesInFront = 0;
+    std::size_t totalVertices = 0;
+    for (const lumen::EditorSceneTriangle& triangle : frame.triangles) {
+        for (const lumen::EditorSceneVertex& vertex : triangle.vertices) {
+            const lumen::Vec3 relative{vertex.x, vertex.y, vertex.z};
+            if (lumen::dot(relative, basis.forward) > camera.nearM) {
+                ++verticesInFront;
+            }
+            ++totalVertices;
+        }
+    }
+    require(
+        totalVertices != 0 && verticesInFront == totalVertices,
+        "the default home should begin entirely in front of the camera");
+}
+
 void testEditingAndHiddenStateUseWorldTransactions() {
     lumen::EditorApplication application;
     const std::uint64_t initialRevision = application.snapshot().revision;
@@ -164,6 +199,7 @@ void testWindowTitleUsesUtf8ProjectName() {
 int main() {
     try {
         testRenderFrameCachingAndCameraPrecision();
+        testDefaultCameraFramesTheHome();
         testEditingAndHiddenStateUseWorldTransactions();
         testExplicitFixedPlaybackTime();
         testHiddenObjectsRemainTranslucentReferences();
