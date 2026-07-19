@@ -2,6 +2,9 @@
 
 ## 0.7.0
 
+- Cached person-path duration and loop metadata by immutable world revision, so
+  fixed-step editor playback scans scene entities once after a revision change
+  instead of up to three times per 120 Hz transport step.
 - Reject reconstruction patches whose confidence is NaN, infinite, negative,
   or greater than one instead of allowing non-finite evidence to bypass the
   minimum-confidence gate.

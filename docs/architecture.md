@@ -136,6 +136,11 @@ looping paths wrap independently. A backward seek previews the sampled pose,
 then deterministically rebuilds derived lighting state by replaying from time
 zero when the seek is committed.
 
+Path duration and whether any path loops are derived together and cached by
+immutable world revision. Transport-only steps reuse that metadata; edits,
+undo/redo, and world reloads refresh it without adding wall-clock or mutable
+simulation state to the world.
+
 The native `8 / PATH` tool displays numbered position waypoints, connecting
 segments, and gaze arrows for the selected detected person. Viewport clicks
 append one-second waypoints transactionally; its inspector edits the last

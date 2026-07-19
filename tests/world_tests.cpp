@@ -1396,6 +1396,46 @@ void testEditorPersonPathBridge() {
         "playing a completed editor path should restart from time zero");
 }
 
+void testEditorPathMetadataTracksExternalRevision() {
+    lumen::InMemoryWorldStore store(lumen::defaultEditorHome());
+    lumen::EditorSession editor(store);
+    lumen::SpatialEntity person =
+        store.snapshot().world->entities.at("detected-person");
+    const lumen::Vec3 anchor{
+        person.closedBounds.center().x,
+        person.closedBounds.min.y,
+        person.closedBounds.center().z,
+    };
+    person.personPath = lumen::PersonPath{{
+        {0, {}, {1.0, 0.0, 0.0}},
+        {3'000'000'000LL, {3.0, 0.0, 0.0}, {1.0, 0.0, 0.0}},
+    }, false};
+    store.apply({
+        "external-path-1", "test", 0,
+        {lumen::SetEntityEdit{person.id, person}},
+    });
+    editor.advanceSimulation(0);
+    require(editor.status().playbackDurationNs == 3'000'000'000LL,
+            "path metadata should refresh after an external world revision");
+
+    person.closedBounds = store.snapshot().world
+        ->entities.at("detected-person").closedBounds;
+    person.personPath->keyframes.back().atNs = 5'000'000'000LL;
+    person.personPath->keyframes.back().positionOffset =
+        {5.0, 0.0, 0.0};
+    store.apply({
+        "external-path-2", "test", 0,
+        {lumen::SetEntityEdit{person.id, person}},
+    });
+    editor.advanceSimulation(0);
+    require(editor.status().playbackDurationNs == 5'000'000'000LL,
+            "cached path metadata should invalidate on each new revision");
+    require(lumen::distance(
+                lumen::evaluatePersonPose(person, 0).position, anchor)
+                < 1e-9,
+            "external metadata coverage should preserve the authored anchor");
+}
+
 void testMobileSpoolAndPreviewRecovery() {
     lumen::CaptureSpool spool;
     for (int index = 0; index < 4; ++index) {
@@ -1464,6 +1504,8 @@ int main() {
         {"snap_axis_constraints_and_live_visibility_bridge",
          testSnapAxisConstraintsAndLiveVisibilityBridge},
         {"editor_person_path_bridge", testEditorPersonPathBridge},
+        {"editor_path_metadata_tracks_external_revision",
+         testEditorPathMetadataTracksExternalRevision},
         {"mobile_spool_and_preview_recovery", testMobileSpoolAndPreviewRecovery},
         {"pairing_and_idempotent_output", testPairingAndIdempotentOutput},
     };

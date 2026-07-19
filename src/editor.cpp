@@ -1241,26 +1241,34 @@ void EditorSession::refreshRevision() {
 }
 
 std::int64_t EditorSession::playbackDurationNs() const {
-    std::int64_t duration{};
-    for (const auto& [id, entity] : store_.snapshot().world->entities) {
-        static_cast<void>(id);
-        if (entity.kind == EntityKind::Person && entity.personPath) {
-            duration = std::max(
-                duration, personPathDuration(*entity.personPath));
-        }
-    }
-    return duration;
+    refreshPathMetadata();
+    return cachedPlaybackDurationNs_;
 }
 
 bool EditorSession::hasLoopingPersonPath() const {
-    for (const auto& [id, entity] : store_.snapshot().world->entities) {
+    refreshPathMetadata();
+    return cachedLoopingPersonPath_;
+}
+
+void EditorSession::refreshPathMetadata() const {
+    const WorldSnapshot snapshot = store_.snapshot();
+    if (pathMetadataRevision_
+        && *pathMetadataRevision_ == snapshot.revision) {
+        return;
+    }
+    cachedPlaybackDurationNs_ = 0;
+    cachedLoopingPersonPath_ = false;
+    for (const auto& [id, entity] : snapshot.world->entities) {
         static_cast<void>(id);
-        if (entity.kind == EntityKind::Person
-            && entity.personPath && entity.personPath->loop) {
-            return true;
+        if (entity.kind == EntityKind::Person && entity.personPath) {
+            cachedPlaybackDurationNs_ = std::max(
+                cachedPlaybackDurationNs_,
+                personPathDuration(*entity.personPath));
+            cachedLoopingPersonPath_ =
+                cachedLoopingPersonPath_ || entity.personPath->loop;
         }
     }
-    return false;
+    pathMetadataRevision_ = snapshot.revision;
 }
 
 void EditorSession::refreshPlaybackStatus() {
@@ -2541,6 +2549,7 @@ void EditorSession::renameCollection(
 void EditorSession::worldReloaded() {
     storedSnapSelection_.reset();
     transport_.reset();
+    pathMetadataRevision_.reset();
     status_.selection.reset();
     status_.selectedElement.reset();
     status_.selectedVertexRefs.clear();

@@ -191,9 +191,13 @@ private:
     };
     std::optional<StoredSnapSelection> storedSnapSelection_;
     TimelineTransport transport_;
+    mutable std::optional<std::uint64_t> pathMetadataRevision_;
+    mutable std::int64_t cachedPlaybackDurationNs_{};
+    mutable bool cachedLoopingPersonPath_{};
 
     void refreshRevision();
     void refreshPlaybackStatus();
+    void refreshPathMetadata() const;
     [[nodiscard]] std::int64_t playbackDurationNs() const;
     [[nodiscard]] bool hasLoopingPersonPath() const;
     void reconcileSelection();
