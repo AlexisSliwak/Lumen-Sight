@@ -73,7 +73,7 @@
         <div class="hero-metrics">
           <div><strong>3</strong><span>precision tiers</span></div>
           <div><strong>0</strong><span>floor assumptions</span></div>
-          <div><strong>18</strong><span>automated tests</span></div>
+          <div><strong>22</strong><span>automated tests</span></div>
           <div><strong>100%</strong><span>hardware optional</span></div>
         </div>
       </section>
@@ -107,7 +107,7 @@
               <button class="copy" data-copy="./build/lumen.exe" aria-label="Copy dashboard command for opening the guide">COPY</button>
               <code>Open Guide</code>
             </div>
-            <p>The dashboard prepares this illustrated guide and opens it privately in your browser. Its address and simple controls stay visible: press <code>O</code> to reopen it, or <code>Q</code> / <code>Esc</code> to close the preview and return. If the usual port is busy, Lumen quietly selects another one, and nothing is left running afterward. Choose <code>Open Editor</code> anytime you are ready to work in <code>lumen_editor_native</code> or its portable fallback.</p>
+            <p>The dashboard prepares this illustrated guide and opens it privately in your browser. Its address and simple controls stay visible: press <code>O</code> to reopen it, or <code>Q</code> / <code>Esc</code> to close the preview and return. If the usual port is busy, Lumen quietly selects another one, and nothing is left running afterward. Choose <code>Open Editor</code> anytime you are ready to work in <code>lumen_editor_native</code> or its command-line fallback. The graphical executable runs on Windows, Linux, and macOS; launch <code>./build/lumen_editor_native.exe</code> on Windows or <code>./build/lumen_editor_native</code> on Linux/macOS.</p>
           </article>
           <article class="step-card paper-card">
             <span class="step-index">03</span>
@@ -123,7 +123,7 @@
         <div class="success-strip">
           <span class="pulse"></span>
           <div>
-            <p><strong>Expected:</strong> 18 tests pass and the dashboard says “Everything looks good.” Long operations always show a named state, progress, elapsed time, useful output, and the next action.</p>
+            <p><strong>Expected:</strong> 22 tests pass and the dashboard says “Everything looks good.” Long operations always show a named state, progress, elapsed time, useful output, and the next action.</p>
             <details>
               <summary>Dependency and installer behavior</summary>
               <p>Compiled checks, guide tests, mobile package preparation, and Flutter tests show a live heartbeat, overall step, latest useful output, and cancellation guidance. Browser, installer, and editor handoffs remain visibly waiting until the next action is clear.</p>
@@ -390,7 +390,8 @@
             Open the complete rectangular starter home from the traditional File
             menu, then shape, organize, simulate, and save it. Mesh creation, voxel
             edits, component changes, and ML patches are transactions. Camera flight
-            and FOV remain responsive view state.
+            and FOV remain responsive view state. SDL3 and Dear ImGui provide the
+            same graphical shell on Windows, Linux, and macOS.
           </p>
         </div>
         <div class="editor-window" role="img" aria-label="Mockup of the native Light Engine spatial editor with four implied vertices selected, the PATH tool, numbered person waypoints, gaze arrows, exact last-keyframe controls, and a deterministic bottom timeline.">
@@ -479,11 +480,12 @@
           <div class="editor-status"><span>WORLD SPACE · RIGHT-HANDED · Y-UP</span><span>60 FPS</span><span>SIMULATION PAUSED</span></div>
         </div>
         <div class="editor-features">
-          <article><span>BUILD</span><h3>The GPU keeps solid geometry fast.</h3><p>Box, Wall, Slab, Sphere, Cylinder, and Cone faces are filled and opaque. The Windows editor uploads camera-relative floats once, batches the grid, faces, and constant-width edges into two Direct3D 11 draw calls, and presents through a double-buffered, vsynced swap chain. Static batches are reused for telemetry-only frames; resize or device loss safely falls back to the software depth renderer.</p></article>
+          <article><span>BUILD</span><h3>The GPU keeps solid geometry fast.</h3><p>Box, Wall, Slab, Sphere, Cylinder, and Cone faces are filled and opaque. Vulkan 1.1 uses volk and VMA to upload camera-relative floats for grid, face, and constant-width edge batches only when they change. Adjustable render scale and MSAA control GPU fill cost while ImGui stays at native DPI. Windows and Linux use the installed Vulkan driver; macOS uses an installed MoltenVK runtime over Metal. Missing Vulkan or device loss falls back to the portable SDL/software renderer.</p></article>
           <article><span>BEHAVE</span><h3>People follow authored routes.</h3><p>Detected PERSON entities use a simple head, torso, arms, and legs. PATH keyframes program both position and gaze; the sampled pose drives the same visibility pipeline and gold lines to zones they can see directly.</p></article>
           <article><span>SHAPE</span><h3>Cut, extrude, and snap.</h3><p>Use the color- and label-coded X/Y/Z gizmo, extrude a face, or press K / 7 and drag a Knife line to insert vertices at every crossed edge. Every topology change is undoable.</p></article>
           <article><span>RECOVER</span><h3>Everything meaningful is undoable.</h3><p>Creation, erase, topology edits, component changes, and high-confidence ML patches share the same revisioned transaction history.</p></article>
         </div>
+        <p class="context-note"><strong>Graphics setup and diagnostics.</strong> The root <code>vcpkg.json</code> installs SDL3 and Dear ImGui; its default feature adds Vulkan support, volk, VMA, and the shader toolchain. macOS GPU rendering also requires an installed MoltenVK runtime, while a no-default-features install keeps the portable editor. Run <code>lumen_editor_native --graphics-info</code> to inspect the effective GPU and driver, or <code>lumen_editor_native --smoke-test --renderer=portable|vulkan</code> to validate three frames.</p>
         <div class="tool-workflows" aria-label="Editor tool walkthrough">
           <article>
             <div><span>01</span><h3>Select and reshape</h3></div>
@@ -528,7 +530,8 @@
             <ol>
               <li>Open <b>View → Object Explorer</b> for the complete Blender-inspired scene tree. Hidden objects remain in their original hierarchy and also appear by full path in <b>HIDDEN OBJECTS</b>.</li>
               <li>Hidden objects are translucent references ignored by viewport picking. Use each object's visibility action, <b>SHOW ALL HIDDEN</b>, or <kbd>Alt+H</kbd>. Click anywhere on nested folders to reliably expand or collapse them.</li>
-              <li>Open <b>View → Options</b> to enable <b>DISPLAY FRAMERATE</b> and choose <b>TOP LEFT</b>, <b>TOP RIGHT</b>, <b>BOTTOM LEFT</b>, or <b>BOTTOM RIGHT</b>. The same panel reports detected people, visible zones, and live light state.</li>
+              <li>Open <b>View → Options</b> for Graphics Options: choose the <b>Auto</b>, <b>Vulkan</b>, or <b>Portable</b> backend, automatic or explicit <b>GPU Device</b>, VSync/Low Latency/Uncapped <b>Presentation</b>, display/fixed/custom/unlimited <b>Frame Cap</b>, one to three <b>Frames in Flight</b>, 50–200% <b>Render Scale</b>, Off/2x/4x/8x <b>MSAA</b>, and automatic or 75–200% <b>UI Scale</b>. Performance, Balanced, and Quality presets provide starting points; <b>Apply</b>/<b>Revert</b> makes reconfiguration transactional.</li>
+              <li>Enable <b>DISPLAY FRAMERATE</b> and choose <b>TOP LEFT</b>, <b>TOP RIGHT</b>, <b>BOTTOM LEFT</b>, or <b>BOTTOM RIGHT</b>. Live telemetry reports effective backend/GPU, fallback reason, CPU/GPU frame time, FPS, allocations, uploads, vertices, and draw count. Per-user settings live in versioned <code>editor-preferences.ini</code>, never in a <code>*.lumenworld</code> project.</li>
               <li>Use <b>File → Save</b>, <b>Save As</b>, or <b>Open Layout</b> for checksummed <code>*.lumenworld</code> folders. <b>New Default Home</b> restores the floor, ceiling, four wall assemblies, teal door, camera, person, and light zone.</li>
             </ol>
           </article>
@@ -629,6 +632,7 @@ at 100ms expect visible=above light=above:pending_on
 at 175ms expect light=above:on command=above:on</code></pre>
           </div>
         </div>
+        <p class="context-note"><strong>Graphics policy is executable too.</strong> <code>scenarios/12_editor_graphics_preferences.sim</code> supplies mocked integrated and discrete GPUs, verifies deterministic high-performance selection and unsupported-setting fallback, exercises the Performance preset and portable renderer, and proves that presentation settings cannot change the editor world revision.</p>
         <div class="scenario-run">
           <div><p class="kicker">RUN IT</p><h3>Every <code>.sim</code> file is a CTest case.</h3></div>
           <div class="code-block">

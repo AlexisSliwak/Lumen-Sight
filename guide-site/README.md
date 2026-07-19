@@ -17,7 +17,7 @@ default browser. The local address remains visible; `O` reopens the browser,
 and `Q` or `Esc` closes the preview and returns to the dashboard. An occupied
 default port is replaced automatically, browser failures retain a copyable
 address, and the managed preview leaves no background process behind.
-**Run Everything** includes the guide's `npm test` alongside all 18 CTest cases
+**Run Everything** includes the guide's `npm test` alongside all 22 CTest cases
 and the Flutter tests. When Node.js/npm or Flutter is unavailable, the
 dashboard lists relevant package managers and marks which are installed. It
 asks separately before setting up a missing manager and before installing the
@@ -59,17 +59,26 @@ preview card for rich link unfurls and a deterministic Sites worker that serves
 the same reviewed HTML, CSS, JavaScript, and image without adding a backend.
 
 The v0.7 walkthrough covers the interactive mobile-capture guide, traditional
-editor menu, Blender-inspired
-Object Explorer, opaque filled geometry, eight editor tools including Knife and
-PATH, six primitive shapes, multi-part people with programmable position and
-gaze routes, the deterministic bottom timeline, direct zone sight lines, stable
-widescreen projection, partial zone-volume sampling, and constrained snap
-movement. The native Windows viewport now prefers a double-buffered Direct3D 11
-backend. It uploads camera-relative floats once per changed scene, batches the
-grid, opaque faces, and constant-width edges into two depth-tested draw calls,
-and reuses static batches for telemetry-only frames. Native controls share the
-GDI-compatible swap-chain surface, and resize, device-loss, or hardware setup
-failure retains the software depth renderer.
+editor menu, Blender-inspired Object Explorer, opaque filled geometry, eight
+editor tools including Knife and PATH, six primitive shapes, multi-part people
+with programmable position and gaze routes, the deterministic bottom timeline,
+direct zone sight lines, stable widescreen projection, partial zone-volume
+sampling, constrained snap movement, and Graphics Options. The same SDL3/Dear
+ImGui graphical editor runs on Windows, Linux, and macOS. It prefers Vulkan 1.1
+through volk and VMA, uses MoltenVK over Metal on macOS, uploads
+camera-relative batches only when they change, and retains a portable
+SDL/software renderer when Vulkan cannot present.
+
+Graphics Options includes Auto/Vulkan/Portable backend selection, explicit GPU,
+presentation and frame caps, one to three frames in flight, render scale, MSAA,
+UI scale, Performance/Balanced/Quality presets, Apply/Revert, and live
+telemetry. Preferences are per-user rather than project data. Developers can
+inspect negotiation with `lumen_editor_native --graphics-info` or validate
+three frames with
+`lumen_editor_native --smoke-test --renderer=portable|vulkan`. The graphical
+dependencies are installed from the root `vcpkg.json`; macOS GPU rendering also
+needs an installed MoltenVK runtime. The portable SDL/ImGui editor can be built
+without the manifest's default Vulkan feature.
 
 The capture/reconstruction section distinguishes the implemented simulator from
 the production adapter contract. The built-in inference fixture does not read

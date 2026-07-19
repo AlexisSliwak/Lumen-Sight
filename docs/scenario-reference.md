@@ -109,6 +109,37 @@ Undo the last committed reconstruction transaction:
 at 2s undo_patch
 ```
 
+Graphics-policy scenarios provide deterministic adapter capabilities without
+opening SDL, Vulkan, or a device:
+
+```text
+at 0 editor_graphics_adapter uuid=discrete-gpu name="Discrete GPU" \
+     type=discrete vram_mb=24576 presentation=vsync,low-latency \
+     msaa=1,2,4,8 max_frames=3 loader=true
+```
+
+`type` accepts `discrete`, `integrated`, `virtual`, `cpu`, or `other`.
+`vulkan`, `present`, `portability`, and `loader` are optional booleans;
+`presentation` accepts `vsync`, `low-latency`, and `uncapped`; `msaa` is a
+comma-separated sample-count list; and `max_frames` is the maximum supported
+frames in flight. Multiple adapter events build one capability set.
+
+Stage and normalize an editor presentation policy:
+
+```text
+at 1 editor_graphics backend=vulkan gpu=discrete-gpu \
+     presentation=low-latency frames=2 render_scale=125 msaa=4 \
+     ui_scale=100
+```
+
+`backend` accepts `auto`, `vulkan`, or `portable`; `gpu=auto` and `gpu=-`
+clear an explicit UUID. `preset` accepts `custom`, `performance`, `balanced`,
+or `quality`; the last three select 75%/Off, 100%/2x, or 125%/4x
+render-scale/MSAA pairs before explicit fields override them.
+`force_portable=true` simulates the software-renderer environment override.
+Graphics events mutate only adapter presentation state and never the editor
+world, undo stack, dirty state, or project contents.
+
 Editor scenarios use the same virtual timeline and world store as the native
 editor. Add a typed entity with explicit bounds:
 
@@ -235,6 +266,13 @@ Supported keys:
 | `person_gaze` | Exact sampled normalized gaze: `person:x,y,z` |
 | `patch` | `pending`, `committed`, `rejected`, `undone`, or `nothing_to_undo` |
 | `revision` | Current reconstruction-world revision |
+| `graphics_backend` | Effective backend: `vulkan` or `portable` |
+| `graphics_gpu` | Effective adapter UUID, or `-` for the portable backend |
+| `graphics_presentation` | Effective `vsync`, `low-latency`, or `uncapped` mode |
+| `graphics_frames` | Effective frames in flight |
+| `graphics_msaa` | Effective sample count: `1`, `2`, `4`, or `8` |
+| `graphics_render_scale` | Effective render-scale percentage |
+| `graphics_fallback` | Whether any requested graphics field was normalized or fell back: `true` or `false` |
 | `editor_revision` | Current editor world revision |
 | `editor_entities` | Exact entity count |
 | `editor_voxels` | Exact occupied voxel count |
@@ -291,3 +329,7 @@ Use separate `expect` lines to assert two lights at the same timestamp.
   cancellation, and independently looping person paths.
 - Console selection: `scenarios/11_console_test_contract.sim` is the small,
   fast behavior fixture exposed by the interactive console's scenario picker.
+- Graphics policy: `scenarios/12_editor_graphics_preferences.sim` uses mocked
+  integrated and discrete adapters to verify deterministic ranking, stale UUID
+  fallback, presentation/MSAA/frame normalization, the Performance preset, and
+  an unchanged editor revision.

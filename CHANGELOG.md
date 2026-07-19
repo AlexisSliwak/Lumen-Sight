@@ -2,6 +2,20 @@
 
 ## 0.7.0
 
+- Replaced the Win32/GDI/Direct3D 11 graphical shell with one SDL3 and Dear
+  ImGui editor for Windows, Linux, and macOS. Vulkan 1.1 is loaded through volk,
+  GPU memory is managed by VMA, macOS can run through an installed MoltenVK
+  runtime, and an SDL/software raster path keeps the editor available when
+  Vulkan cannot present.
+- Added per-user Graphics Options for Auto/Vulkan/Portable backend selection,
+  explicit GPU UUID, presentation mode, frame cap, one to three frames in
+  flight, 50–200% render scale, Off/2x/4x/8x MSAA, UI scale, FPS placement,
+  Performance/Balanced/Quality presets, Apply/Revert, and live renderer
+  telemetry. Versioned preferences are written atomically outside projects.
+- Added `--graphics-info` and
+  `--smoke-test --renderer=portable|vulkan` diagnostics, manifest-mode vcpkg
+  dependencies, cross-platform graphical-editor builds, and scenario 12 for
+  deterministic graphics-capability normalization without world mutation.
 - Stopped the open-guide CLI from clearing and repainting its entire ready
   screen on every server-monitor heartbeat. Startup remains animated, while
   the ready state redraws only for reopen, shutdown, or another visible state

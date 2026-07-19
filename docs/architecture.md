@@ -23,6 +23,16 @@ There is not yet an executable consumer that converts inference people into
 core observations; the first line describes a tested interface and mock, not a
 production pixel-to-light path.
 
+The graphics adapter remains outside this graph and outside `lumen_core`.
+`LUMEN_BUILD_GRAPHICAL_EDITOR` controls the SDL3/ImGui executable. Its
+manifest-mode vcpkg dependencies are SDL3, Dear ImGui, Vulkan headers, volk,
+Vulkan Memory Allocator, and glslang for SPIR-V generation. A Vulkan loader is
+dynamically discovered at runtime; macOS uses an installed MoltenVK runtime as
+the Vulkan-over-Metal implementation. The manifest's default feature enables
+the Vulkan backend, while a no-default-features manifest install still builds
+the SDL/ImGui portable renderer. Turning the option off retains
+dependency-light core, scenario, and command-line builds.
+
 ## Coordinates and precision
 
 The authoritative coordinate system is right-handed, Y-up, and meter-based.
@@ -158,31 +168,73 @@ in a pinned, path-labeled Hidden Objects section. They render as translucent
 references, are omitted from viewport picking, and can be restored together
 with Show All without changing visibility physics or saved geometry.
 
-The native Windows editor prefers a Direct3D 11 hardware viewport. World-space
-doubles are converted to camera-relative floats before upload. One dynamic
-vertex buffer grows geometrically and receives one discard-map upload per
-frame; the renderer submits the one-pixel grid and the opaque triangle/edge
-batch with two depth-tested draw calls. Constant-width authored edges are
-expanded into camera-facing triangles, so selected and ordinary outlines
-retain their editor-readable pixel widths without adding per-edge draw calls.
-The double-buffered flip-sequential swap chain is synchronized to display
-refresh. Static batches are retained when only presentation telemetry changes.
+The graphical editor is split into portable application, presentation, and
+renderer layers. `EditorApplication` owns controller state, projection,
+clipping, picking, camera-relative batching, cache invalidation, and
+backend-neutral overlay commands. SDL3 owns windows, logical-coordinate input,
+framebuffer-pixel sizing, DPI, cursors, clipboard, message boxes, and
+asynchronous folder/save dialogs. Dear ImGui renders the menus, panels,
+timeline, overlays, and Graphics Options through its SDL3/Vulkan or
+SDL3/SDLRenderer3 backends. Dialog callbacks only enqueue paths; world
+transactions remain on the main thread.
 
-The swap-chain back buffer is BGRA and GDI-compatible. Direct3D renders and
-releases its commands first; the adapter then acquires one surface DC for
-native controls, labels, and translucent hidden references, releases it, and
-presents. Render targets, depth storage, shaders, state objects, and vertex
-capacity survive across frames. Resize releases every outstanding DC and
-back-buffer reference before `ResizeBuffers`; device removal or any setup
-failure selects the established software renderer. Operators can set
-`LUMEN_FORCE_SOFTWARE_RENDERER=1` to test this fallback. The Options panel
-reports the active graphics adapter.
+Vulkan 1.1 is the preferred renderer on Windows, Linux, and macOS. SDL creates
+the platform surface, volk loads Vulkan entry points, and Vulkan Memory
+Allocator owns image and buffer memory. macOS uses the portability-enumeration
+extensions and MoltenVK to execute Vulkan over Metal. World-space doubles are
+converted to camera-relative floats before upload. Each frame-in-flight owns a
+command pool and buffer, fence, presentation semaphores, persistently mapped
+staging storage, and geometrically grown device-local vertex storage.
+Per-swap-chain-image resources include color, resolve, depth, framebuffer,
+descriptor, and in-flight tracking. Static batch versions avoid upload work
+when only UI or telemetry changes, and the world remains batched instead of
+issuing per-primitive draws.
 
-The fallback uses the software inverse-depth and ownership buffer. Equal-depth
-ownership remains deterministic, so labels and selection overlays agree with
-the frontmost solid rather than map order. In both backends, frustum clipping
-is applied to the actual edges and face polygons, never an entity-center proxy,
-so a mesh remains visible whenever any of its geometry intersects the view.
+The world first renders to a viewport-sized offscreen color/depth target at the
+selected 50–200% render scale and Off/2x/4x/8x MSAA level. The planner respects
+the device image limit and caps all swap-image targets to one eighth of
+reported VRAM within a conservative 64–512 MiB envelope, reducing effective
+scale with a visible warning when necessary. It resolves and composites only
+the editor viewport into the swap chain before ImGui is recorded at native
+display DPI. Live presentation and quality changes drain outstanding overlay
+work, replace the Vulkan state serially, and attempt to restore the prior state
+if initialization fails. Backend, GPU, and UI scale selections are persisted
+for restart so window/backend ownership changes cannot partially apply. The
+steady frame loop does not call `vkDeviceWaitIdle`. Minimized windows skip
+rendering, and out-of-date/suboptimal swap chains, surface loss, and device loss
+enter bounded recovery paths instead of retrying setup every frame.
+
+`GraphicsCapabilities` describes Vulkan loader availability and eligible
+adapters, stable UUIDs, type, dedicated memory, presentation modes, sample
+counts, and maximum frames in flight. Adapter selection honors a saved UUID;
+otherwise it deterministically ranks discrete, integrated, virtual, then CPU
+devices, with memory and stable identity as tie-breakers. `GraphicsPreferences`
+requests Auto/Vulkan/Portable, GPU UUID, VSync/Low Latency/Uncapped
+presentation, display/fixed/custom/unlimited frame cap, one to three frames in
+flight, render scale, MSAA, and automatic or 75–200% UI scale. Performance,
+Balanced, and Quality presets map to 75%/Off, 100%/2x, and 125%/4x.
+
+Graphics changes are staged and normalized against capabilities before Apply.
+A failed live reconfiguration rolls back to the prior requested state when the
+device remains available; otherwise the shell reports the failure and can use
+the portable renderer. Revert restores the last applied values. Versioned
+`editor-preferences.ini` is stored atomically under `SDL_GetPrefPath`, outside
+`.lumenworld` persistence. Invalid fields default independently, unknown fields
+are ignored for forward compatibility, and a missing saved GPU uses automatic
+selection with a visible warning. `GraphicsStatus` exposes
+requested/effective settings, fallback reason, API/driver, VRAM, render
+dimensions, CPU/GPU frame time, FPS, allocations, uploads, vertices, and draw
+counts.
+
+`Auto` tries Vulkan and selects the portable backend when the loader, driver,
+or presentation-capable adapter is unavailable. The fallback uses the software
+RGBA, inverse-depth, and ownership rasterizer, uploads its complete result as
+one SDL texture, and renders ImGui through SDLRenderer3. Equal-depth ownership
+remains deterministic, so labels and selection overlays agree with the
+frontmost solid rather than map order. `LUMEN_FORCE_SOFTWARE_RENDERER=1`
+forces this path for compatibility and tests. In both backends, frustum
+clipping is applied to actual edges and face polygons, never an entity-center
+proxy, so a mesh remains visible whenever any geometry intersects the view.
 
 Opened-entity translation and X/Y/Z Euler coefficients are derived once per
 bounds or evaluated-mesh operation and then applied to every corner or vertex.
@@ -194,21 +246,17 @@ off-frustum meshes are rejected before face submission, and consistently wound
 closed meshes omit camera-hidden faces unless the camera is inside their
 bounds. In the fallback, triangle rasterization walks only covered scanline
 spans and incrementally advances edge equations and inverse depth. Its color
-target, depth/owner arrays, and outer paint buffer persist until resize instead
-of being allocated for every paint. Pens, brushes, and fonts are likewise
-cached by their complete visual style and are restored out of each device
-context after use, avoiding per-primitive GDI handle creation while retaining
-bounded process-lifetime ownership. These are Windows-adapter presentation
-caches; they never enter `lumen_core` or affect deterministic simulation state.
-Projection remains defined by horizontal FOV. Pixel focal length scales with
-viewport width, and vertical FOV is derived from aspect ratio, preventing
-widescreen stretching.
+target, depth/owner arrays, and SDL texture persist until resize instead of
+being allocated for every paint. These presentation caches never enter
+`lumen_core` or affect deterministic simulation state. Projection remains
+defined by horizontal FOV. Pixel focal length scales with viewport width, and
+vertical FOV is derived from aspect ratio, preventing widescreen stretching.
 
 Middle-mouse look deltas and simultaneous keyboard movement are accumulated
 and consumed in one fixed 120 Hz camera step. One coherent camera state is then
 rendered, avoiding alternating position-only and orientation-only frames.
-The Windows adapter also reconciles its movement cache with physical key state
-each step because native menus may consume a key-up message.
+The SDL shell reconciles its movement cache with current key state each step
+because menus or focus transitions may consume a key-up event.
 
 ## Project persistence
 
@@ -392,11 +440,14 @@ styling without removing keyboard navigation, while `LUMEN_PLAIN=1` selects the
 numbered line interface. Selection state remains readable without ANSI or
 color.
 
-The console prefers the native Windows editor and otherwise starts the portable
-editor. It restores the terminal before handing control to an editor, labels
-the handoff as waiting for the operator, reports periodic open-state
-heartbeats, checks the editor exit code, and offers or reports the portable
-fallback explicitly before returning to the dashboard.
+The console prefers `lumen_editor_native` on Windows, Linux, and macOS and
+otherwise starts the command-line editor. It restores the terminal before
+handing control to an editor, labels the handoff as waiting for the operator,
+reports periodic open-state heartbeats, checks the editor exit code, and offers
+or reports the fallback explicitly before returning to the dashboard. The
+graphical executable also supports `--graphics-info` for negotiated backend and
+device diagnostics and `--smoke-test --renderer=portable|vulkan` for a
+three-frame startup validation.
 
 The guide launcher is another console adapter. It verifies or offers guided
 setup for Node.js/npm, rebuilds the reviewed static sources, then starts the

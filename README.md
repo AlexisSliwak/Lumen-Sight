@@ -16,14 +16,15 @@ The repository currently delivers a complete hardware-free vertical slice:
 - deterministic gaze, posture, camera fusion, mirror filtering, and hysteresis;
 - quality-gated reconstruction patches and small-clutter suppression;
 - synthetic RGB/depth rendering and a simulated reconstruction worker;
-- native Windows and portable command-line creative editors;
+- a cross-platform SDL3/ImGui graphical editor and a command-line editor;
 - mobile capture guidance, offline spool, preview revision recovery, and Flutter UI;
 - Protobuf wire contracts plus transport-neutral C++ interfaces;
 - idempotent mock light output and a local mock Home Assistant server;
 - a static visual walkthrough in `guide-site/`.
 
-External ML and graphics SDKs remain optional adapters. The default build has no
-third-party runtime dependency and is therefore fast to verify everywhere.
+External ML SDKs remain optional adapters. The deterministic libraries and
+command-line tools still build without a graphics runtime; the graphical editor
+uses the dependencies declared in `vcpkg.json`.
 
 MinGW executables statically link `libgcc`, `libstdc++`, and `winpthread` by
 default. This is intentional: Git for Windows ships a different MinGW runtime
@@ -31,6 +32,33 @@ that may otherwise be selected from `PATH` and fail before a test reaches
 `main()`. Set
 `-DLUMEN_STATIC_MINGW_RUNTIME=OFF` only when packaging matching runtime DLLs
 beside every executable.
+
+### Graphical editor dependencies
+
+The graphical editor is available on Windows, Linux, and macOS. Install
+[vcpkg](https://github.com/microsoft/vcpkg), bootstrap it, then configure CMake
+with its toolchain file. Manifest mode installs SDL3, Dear ImGui, Vulkan
+headers/loader support, volk, Vulkan Memory Allocator (VMA), and the shader
+toolchain pinned by `vcpkg.json`.
+
+```powershell
+$env:VCPKG_ROOT = "C:\src\vcpkg"
+& "$env:VCPKG_ROOT\bootstrap-vcpkg.bat"
+cmake --preset default `
+  -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+cmake --build --preset default
+```
+
+Use `bootstrap-vcpkg.sh` on Linux or macOS. A Vulkan 1.1-capable loader and
+driver are required for GPU rendering. macOS additionally requires MoltenVK,
+which translates Vulkan to Metal. The default manifest feature installs the
+Vulkan build dependencies. Set
+`-DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON` for an SDL/ImGui portable-only
+editor, or configure with `-DLUMEN_BUILD_GRAPHICAL_EDITOR=OFF` when only the
+dependency-light core and command-line tools are wanted. CI uses
+`-DLUMEN_REQUIRE_GRAPHICAL_EDITOR=ON -DLUMEN_REQUIRE_VULKAN_EDITOR=ON` so a
+missing desktop or Vulkan dependency fails instead of silently reducing
+coverage.
 
 ## Start here
 
@@ -45,7 +73,7 @@ executable. After that, run `lumen` with no arguments whenever you want to
 check or edit Light Engine. It opens a keyboard-friendly dashboard; use the
 arrow keys and Enter, or the visible number shortcuts:
 
-1. **Run Everything** checks all 18 CTest cases, the operator guide, and the
+1. **Run Everything** checks all 22 CTest cases, the operator guide, and the
    Flutter mobile app.
 2. **Quick Check** runs the fast C++ checks.
 3. **Scenario Tests** exercises the executable product requirements.
@@ -114,13 +142,23 @@ state when attention may be required. Successes, cancellations, invalid input,
 launch failures, nonzero exits, and report errors use the same plain-language
 status vocabulary and always include a next action.
 
-On Windows, **Open Editor** launches the native graphical creative editor. If
-that is unavailable or fails to start, the dashboard offers the portable
-editor instead. Advanced users can still launch the native editor directly:
+On Windows, Linux, and macOS, **Open Editor** launches the graphical creative
+editor. If the graphical executable is unavailable or fails to start, the
+dashboard offers the command-line editor instead. Advanced users can launch the
+graphical editor directly:
 
 ```powershell
+# Windows
 ./build/lumen_editor_native.exe
+
+# Linux or macOS
+./build/lumen_editor_native
 ```
+
+The same executable accepts `--graphics-info` to print the effective renderer,
+GPU, driver, and negotiated settings, and
+`--smoke-test --renderer=portable|vulkan` to render three startup frames with a
+specific backend.
 
 **Open Guide** builds the latest static walkthrough, starts a private local
 preview, and opens it in the default browser. The dashboard keeps the local
@@ -143,8 +181,8 @@ drag direction. Look and movement are consumed together by the fixed
 1/120-second input step, eliminating mixed-input camera jitter. Native key
 state is reconciled every step, so clicking a toolbar or menu while flying
 cannot leave movement latched after the key is released.
-The camera-relative input loop
-normalizes combined directions, and presents through the Windows compositor.
+The camera-relative input loop normalizes combined directions and presents
+through SDL on every supported desktop.
 Choose tools with `1`–`8`. Add, Component, and Zone use drag-sized previews;
 Erase removes exact ray-hit voxels; Select exposes object, vertex, edge, and
 face modes. In Select, LMB toggles the element in the current mode. `Ctrl+LMB`
@@ -185,10 +223,20 @@ objects at the top with their full collection paths, keeps them in their
 original hierarchy, provides per-object viewport visibility and Show All, and
 supports reliably clickable nested collections, grouping, renaming, scrolling,
 and contextual right-click actions. Hidden objects stay visible as translucent
-references but are ignored by viewport picking. Options can show measured
-framerate in any viewport corner, identify the active graphics adapter, and
-reports live people and visible zones. The Add palette includes Box, Wall,
-Slab, Sphere, Cylinder, and Cone.
+references but are ignored by viewport picking. Graphics Options controls the
+Auto/Vulkan/Portable backend, GPU, VSync/Low Latency/Uncapped presentation,
+display/fixed/custom/unlimited frame cap, one to three frames in flight,
+50–200% render scale, Off/2x/4x/8x MSAA, automatic or 75–200% UI scale, and
+FPS placement. Performance, Balanced, and Quality presets select useful
+render-scale/MSAA pairs. Apply/Revert stages changes safely, while live
+telemetry reports the effective backend and GPU, fallback reason, CPU/GPU frame
+time, FPS, allocations, uploads, vertices, and draw count. These per-user
+settings are atomically stored in versioned `editor-preferences.ini` under the
+directory returned by `SDL_GetPrefPath`; they never modify a `.lumenworld`
+project. Presentation and quality settings apply live; backend, GPU, and UI
+scale changes are saved transactionally and clearly marked for the next
+restart. The panel also reports live people and visible zones. The Add palette
+includes Box, Wall, Slab, Sphere, Cylinder, and Cone.
 
 The native File menu creates the default home, opens or atomically saves
 `*.lumenworld` layout folders, supports Save As, and protects dirty layouts on
@@ -202,34 +250,41 @@ Camera-following XY, XZ, and YZ grids keep all three world axes readable.
 Surfaces intersecting the camera are near-plane clipped and fade to a
 low-opacity contact overlay instead of abruptly disappearing.
 All other entity faces are filled and opaque, with translucent treatment
-reserved for hidden references. On Windows, Direct3D 11 is the default
-viewport backend: it converts double-precision world positions to
-camera-relative floats, uploads one geometrically grown dynamic vertex buffer,
-and submits the working grid plus all opaque faces and edges in two
-depth-tested batches. The double-buffered flip-model swap chain presents on
-vertical sync, while the existing native editor controls are composited onto
-its GDI-compatible surface. Static scene batches are reused across FPS-only
-repaints. Resize and device-loss paths release surface references before
-recreating buffers, and failure to initialize hardware automatically retains
-the software inverse-depth renderer. Set
-`LUMEN_FORCE_SOFTWARE_RENDERER=1` before launch to exercise that fallback.
+reserved for hidden references. Vulkan 1.1 is the preferred viewport backend
+on every desktop. SDL3 creates the native window and Vulkan surface, volk loads
+entry points, VMA owns GPU allocations, and Dear ImGui supplies the editor
+interface. The renderer converts double-precision world positions to
+camera-relative floats, grows per-frame staging and device-local vertex buffers
+geometrically, and submits the grid plus opaque faces and edges as depth-tested
+batches instead of per-primitive draws. Two frames are in flight by default.
+Stable batch versions avoid redundant uploads, while offscreen render-scale and
+MSAA targets keep the 3D workload adjustable without reducing ImGui DPI.
+Swap-chain resize, minimize/restore, surface loss, and device loss are handled
+without stalling the steady frame loop.
+
+`Auto` selects the highest-ranked presentation-capable GPU and falls back to
+the portable SDL renderer when the Vulkan loader, driver, or selected device is
+unavailable. That fallback keeps the software RGBA, inverse-depth, and
+ownership rasterizer and presents it as one SDL texture; the UI uses ImGui's
+SDLRenderer3 backend. Set `LUMEN_FORCE_SOFTWARE_RENDERER=1` before launch to
+force this path for compatibility or testing. On macOS, Vulkan runs through
+MoltenVK over Metal when that runtime is installed.
 Meshes are clipped from their actual faces rather than their centers, so
 partial objects remain stable at difficult camera angles. Horizontal FOV is
 aspect-ratio invariant: a wider viewport shows less vertically without
 stretching the world.
 
-The Windows viewport reuses its color, inverse-depth, and ownership buffers
-across frames, along with its style-keyed Windows pens, brushes, and fonts. It
-rejects fully off-frustum meshes, skips hidden back faces on closed solids, and
-advances triangle coverage and depth by scanline. Large objects can therefore
-fill the view without recreating render targets, churning drawing handles, or
-repeating full bounding-box depth calculations, while frontmost ownership and
-selection overlays remain depth-correct.
+The portable viewport reuses its color, inverse-depth, ownership, and SDL
+texture buffers across frames. It rejects fully off-frustum meshes, skips
+hidden back faces on closed solids, and advances triangle coverage and depth by
+scanline. Large objects can therefore fill the view without recreating render
+targets or repeating full bounding-box depth calculations, while frontmost
+ownership and selection overlays remain depth-correct.
 
 Grid primitives are clipped against all six camera-frustum planes before
 screen projection. The visible grid window is anchored to 16 m world chunks,
 so ordinary camera movement never changes line identity or feeds enormous
-off-screen coordinates into the Windows rasterizer.
+off-screen coordinates into either renderer.
 
 Detected-person entities use simple editable head, torso, arm, and leg geometry
 and publish head positions and gaze vectors through every authored camera. Gold
@@ -295,9 +350,11 @@ node tools/mock-home-assistant.mjs
 | `lumen_reconstruction` | Patch policy, clutter filtering, synthetic RGB-D, worker simulation |
 | `lumen_adapters` | Frame sources, inference/output mocks, pairing, mobile spool |
 | `lumen_editor_model` | Tools, camera/FOV state, key map, transactional editing |
+| `lumen_editor_graphics` | Portable graphics preferences, normalization, adapter ranking, and persistence |
+| `lumen_editor_app` | Platform-neutral graphical-editor controller, picking, batching, and overlays |
 | `lumen_sim_support` | Scenario parsing, virtual time, assertions, traces |
 | `lumen` | Friendly interactive dashboard for tests, reports, setup help, and editor launch |
-| `lumen_editor_native` | Native Windows creative-mode viewport |
+| `lumen_editor_native` | SDL3/ImGui Vulkan editor with a portable SDL/software fallback |
 | `lumen_editor` | Portable interactive editor shell |
 | `lumen_reconstruct` | Hardware-free reconstruction worker demonstration |
 | `lumen_mobile_sim` | Offline/resumable mobile capture demonstration |
@@ -393,8 +450,10 @@ at 175ms expect light=above:on command=above:on
 
 The suite covers hysteresis, stale doors, multi-camera election, mirrors,
 posture policies, continuous vertical geometry, reconstruction evidence,
-automatic-patch undo, deterministic path transport, and animated-person
-visibility. A failed inline expectation makes CTest fail.
+automatic-patch undo, deterministic path transport, animated-person
+visibility, and graphics-preference normalization. Scenario 12 supplies mocked
+GPU capabilities and proves graphics policy cannot change the world revision.
+A failed inline expectation makes CTest fail.
 
 See [scenario-reference.md](docs/scenario-reference.md) for the complete DSL.
 
@@ -446,12 +505,12 @@ scripts/             Bootstrap, verification, and demo entry points
 
 ## Honest boundary
 
-The repository includes functional reconstruction, editor, mobile, protocol,
-and output simulations. Production Open3D/OpenVDB/Embree/ONNX adapters, an
-SDL3/bgfx renderer backend, actual RTSP decoding, TLS gRPC transport, ARKit and
-ARCore platform bindings, and physical Home Assistant control remain explicit
-adapter work. Their interfaces and tests exist so adding them does not alter the
-deterministic behavior.
+The repository includes functional reconstruction, a cross-platform
+SDL3/ImGui/Vulkan editor, mobile, protocol, and output simulations. Production
+Open3D/OpenVDB/Embree/ONNX adapters, actual RTSP decoding, TLS gRPC transport,
+ARKit and ARCore platform bindings, and physical Home Assistant control remain
+explicit adapter work. Their interfaces and tests exist so adding them does
+not alter the deterministic behavior.
 
 That boundary is deliberate: the project is useful and testable now, while
 heavy platform integrations can be introduced one at a time with executable
