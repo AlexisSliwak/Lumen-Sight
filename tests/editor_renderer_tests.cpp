@@ -1,5 +1,6 @@
 #include "lumen/editor_renderer.hpp"
 
+#include <array>
 #include <exception>
 #include <iostream>
 #include <limits>
@@ -10,6 +11,36 @@ namespace {
 
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+[[nodiscard]] lumen::EditorRenderVertex validVertex(
+    float x,
+    float y,
+    float z) {
+    return {x, y, z, 0.25F, 0.5F, 0.75F, 1.0F};
+}
+
+[[nodiscard]] lumen::EditorRenderFrame validRenderFrame() {
+    lumen::EditorRenderFrame frame;
+    frame.viewport = {-16, 24, 1280, 720};
+    frame.horizontalTangent = 0.7F;
+    frame.verticalTangent = 0.4F;
+    frame.nearM = 0.05F;
+    frame.farM = 500.0F;
+    frame.clearRed = 0.1F;
+    frame.clearGreen = 0.2F;
+    frame.clearBlue = 0.3F;
+    frame.clearAlpha = 1.0F;
+    frame.triangles = {
+        validVertex(-1.0F, -1.0F, 2.0F),
+        validVertex(1.0F, -1.0F, 2.0F),
+        validVertex(0.0F, 1.0F, 2.0F),
+    };
+    frame.lines = {
+        validVertex(-1.0F, 0.0F, 3.0F),
+        validVertex(1.0F, 0.0F, 3.0F),
+    };
+    return frame;
 }
 
 void testRenderFrameValidation() {
@@ -31,6 +62,165 @@ void testRenderFrameValidation() {
     frame.lines.resize(2);
     require(frame.valid(), "a normal two-batch frame should validate");
     require(frame.vertexCount() == 5, "vertex count should combine both batches");
+}
+
+void testRenderFrameRejectsInvalidViewportAndProjection() {
+    const lumen::EditorRenderFrame baseline = validRenderFrame();
+    require(baseline.valid(), "the validation fixture should be valid");
+
+    for (const lumen::EditorViewport viewport : std::array{
+             lumen::EditorViewport{0, 0, 0, 720},
+             lumen::EditorViewport{0, 0, -1, 720},
+             lumen::EditorViewport{0, 0, 1280, 0},
+             lumen::EditorViewport{0, 0, 1280, -1},
+         }) {
+        lumen::EditorRenderFrame changed = baseline;
+        changed.viewport = viewport;
+        require(!changed.valid(), "empty viewport extents must be rejected");
+    }
+
+    constexpr std::array<float lumen::EditorRenderFrame::*, 4>
+        finitePositiveFields{
+            &lumen::EditorRenderFrame::horizontalTangent,
+            &lumen::EditorRenderFrame::verticalTangent,
+            &lumen::EditorRenderFrame::nearM,
+            &lumen::EditorRenderFrame::farM,
+        };
+    for (float lumen::EditorRenderFrame::* field : finitePositiveFields) {
+        for (float invalid : {
+                 -1.0F,
+                 0.0F,
+                 std::numeric_limits<float>::infinity(),
+                 std::numeric_limits<float>::quiet_NaN(),
+             }) {
+            lumen::EditorRenderFrame changed = baseline;
+            changed.*field = invalid;
+            require(
+                !changed.valid(),
+                "projection and depth values must be finite and positive");
+        }
+    }
+
+    lumen::EditorRenderFrame emptyDepth = baseline;
+    emptyDepth.farM = emptyDepth.nearM;
+    require(
+        !emptyDepth.valid(),
+        "the far plane must be strictly beyond the near plane");
+}
+
+void testRenderFrameRejectsInvalidClearColors() {
+    const lumen::EditorRenderFrame baseline = validRenderFrame();
+    constexpr std::array<float lumen::EditorRenderFrame::*, 4> fields{
+        &lumen::EditorRenderFrame::clearRed,
+        &lumen::EditorRenderFrame::clearGreen,
+        &lumen::EditorRenderFrame::clearBlue,
+        &lumen::EditorRenderFrame::clearAlpha,
+    };
+    for (float lumen::EditorRenderFrame::* field : fields) {
+        for (float invalid : {
+                 -0.001F,
+                 1.001F,
+                 std::numeric_limits<float>::infinity(),
+                 std::numeric_limits<float>::quiet_NaN(),
+             }) {
+            lumen::EditorRenderFrame changed = baseline;
+            changed.*field = invalid;
+            require(
+                !changed.valid(),
+                "clear colors must be finite normalized values");
+        }
+    }
+
+    lumen::EditorRenderFrame endpoints = baseline;
+    endpoints.clearRed = 0.0F;
+    endpoints.clearGreen = 1.0F;
+    endpoints.clearBlue = 0.0F;
+    endpoints.clearAlpha = 1.0F;
+    require(endpoints.valid(), "normalized clear-color endpoints should validate");
+}
+
+void testRenderFrameRejectsIncompleteTopology() {
+    const lumen::EditorRenderFrame baseline = validRenderFrame();
+    for (std::size_t triangleCount : {1U, 2U, 4U, 5U}) {
+        lumen::EditorRenderFrame changed = baseline;
+        changed.triangles.resize(
+            triangleCount, validVertex(0.0F, 0.0F, 1.0F));
+        require(
+            !changed.valid(),
+            "triangle batches must contain complete three-vertex primitives");
+    }
+    for (std::size_t lineCount : {1U, 3U, 5U}) {
+        lumen::EditorRenderFrame changed = baseline;
+        changed.lines.resize(
+            lineCount, validVertex(0.0F, 0.0F, 1.0F));
+        require(
+            !changed.valid(),
+            "line batches must contain complete two-vertex primitives");
+    }
+}
+
+void testRenderFrameRejectsInvalidVertices() {
+    const lumen::EditorRenderFrame baseline = validRenderFrame();
+    constexpr std::array<float lumen::EditorRenderVertex::*, 7> fields{
+        &lumen::EditorRenderVertex::x,
+        &lumen::EditorRenderVertex::y,
+        &lumen::EditorRenderVertex::z,
+        &lumen::EditorRenderVertex::red,
+        &lumen::EditorRenderVertex::green,
+        &lumen::EditorRenderVertex::blue,
+        &lumen::EditorRenderVertex::alpha,
+    };
+    for (float lumen::EditorRenderVertex::* field : fields) {
+        for (bool triangleBatch : {true, false}) {
+            lumen::EditorRenderFrame changed = baseline;
+            lumen::EditorRenderVertex& vertex = triangleBatch
+                ? changed.triangles.back() : changed.lines.back();
+            vertex.*field = std::numeric_limits<float>::quiet_NaN();
+            require(
+                !changed.valid(),
+                "every vertex component must be finite in every batch");
+        }
+    }
+
+    constexpr std::array<float lumen::EditorRenderVertex::*, 4> colorFields{
+        &lumen::EditorRenderVertex::red,
+        &lumen::EditorRenderVertex::green,
+        &lumen::EditorRenderVertex::blue,
+        &lumen::EditorRenderVertex::alpha,
+    };
+    for (float lumen::EditorRenderVertex::* field : colorFields) {
+        for (float invalid : {-0.001F, 1.001F}) {
+            lumen::EditorRenderFrame changed = baseline;
+            changed.triangles.front().*field = invalid;
+            require(
+                !changed.valid(),
+                "vertex colors must stay in the normalized range");
+        }
+    }
+
+    lumen::EditorRenderFrame endpoints = baseline;
+    endpoints.triangles.front().red = 0.0F;
+    endpoints.triangles.front().green = 1.0F;
+    endpoints.lines.front().blue = 0.0F;
+    endpoints.lines.front().alpha = 1.0F;
+    require(endpoints.valid(), "normalized vertex-color endpoints should validate");
+}
+
+void testLargeValidRenderFrameValidation() {
+    lumen::EditorRenderFrame frame = validRenderFrame();
+    const lumen::EditorRenderVertex vertex =
+        validVertex(1.0F, 2.0F, 3.0F);
+    frame.triangles.assign(30'000, vertex);
+    frame.lines.assign(20'000, vertex);
+    require(
+        frame.valid(),
+        "large complete finite batches should remain valid");
+
+    frame.lines.back().alpha =
+        std::numeric_limits<float>::infinity();
+    require(
+        !frame.valid(),
+        "validation must inspect the full large batch");
 }
 
 void testUnavailableRendererContract() {
@@ -112,6 +302,11 @@ void testOffscreenTargetPlanning() {
 int main() {
     try {
         testRenderFrameValidation();
+        testRenderFrameRejectsInvalidViewportAndProjection();
+        testRenderFrameRejectsInvalidClearColors();
+        testRenderFrameRejectsIncompleteTopology();
+        testRenderFrameRejectsInvalidVertices();
+        testLargeValidRenderFrameValidation();
         testUnavailableRendererContract();
         testOffscreenTargetPlanning();
         std::cout << "editor renderer tests passed\n";

@@ -101,6 +101,20 @@ private:
     std::string reason_;
 };
 
+[[nodiscard]] bool unitFloat(float value) {
+    return std::isfinite(value) && value >= 0.0F && value <= 1.0F;
+}
+
+[[nodiscard]] bool validRenderVertex(const EditorRenderVertex& vertex) {
+    return std::isfinite(vertex.x)
+        && std::isfinite(vertex.y)
+        && std::isfinite(vertex.z)
+        && unitFloat(vertex.red)
+        && unitFloat(vertex.green)
+        && unitFloat(vertex.blue)
+        && unitFloat(vertex.alpha);
+}
+
 } // namespace
 
 namespace editor_renderer_detail {
@@ -254,7 +268,13 @@ bool EditorRenderFrame::valid() const {
         || horizontalTangent <= 0.0F
         || verticalTangent <= 0.0F
         || nearM <= 0.0F
-        || farM <= nearM) {
+        || farM <= nearM
+        || !unitFloat(clearRed)
+        || !unitFloat(clearGreen)
+        || !unitFloat(clearBlue)
+        || !unitFloat(clearAlpha)
+        || triangles.size() % 3 != 0
+        || lines.size() % 2 != 0) {
         return false;
     }
     const std::uint64_t trianglesCount =
@@ -268,8 +288,13 @@ bool EditorRenderFrame::valid() const {
     }
     // Vulkan draw counts are uint32_t. Reject here instead of silently
     // truncating a pathological batch in a backend.
-    return trianglesCount + linesCount
-        <= std::numeric_limits<std::uint32_t>::max();
+    if (trianglesCount + linesCount
+        > std::numeric_limits<std::uint32_t>::max()) {
+        return false;
+    }
+    return std::all_of(
+               triangles.begin(), triangles.end(), validRenderVertex)
+        && std::all_of(lines.begin(), lines.end(), validRenderVertex);
 }
 
 std::uint64_t EditorRenderFrame::vertexCount() const {
