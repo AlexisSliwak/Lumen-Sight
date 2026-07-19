@@ -279,6 +279,36 @@ supportedPresentations(
     }
 }
 
+[[nodiscard]] VkRect2D clippedViewportRect(
+    const EditorViewport& viewport,
+    std::uint32_t targetWidth,
+    std::uint32_t targetHeight) {
+    const std::int64_t rawLeft = viewport.x;
+    const std::int64_t rawTop = viewport.y;
+    const std::int64_t rawRight =
+        rawLeft + static_cast<std::int64_t>(viewport.width);
+    const std::int64_t rawBottom =
+        rawTop + static_cast<std::int64_t>(viewport.height);
+    const std::int64_t left = std::clamp<std::int64_t>(
+        rawLeft, 0, targetWidth);
+    const std::int64_t top = std::clamp<std::int64_t>(
+        rawTop, 0, targetHeight);
+    const std::int64_t right = std::clamp<std::int64_t>(
+        rawRight, left, targetWidth);
+    const std::int64_t bottom = std::clamp<std::int64_t>(
+        rawBottom, top, targetHeight);
+    return {
+        {
+            static_cast<std::int32_t>(left),
+            static_cast<std::int32_t>(top),
+        },
+        {
+            static_cast<std::uint32_t>(right - left),
+            static_cast<std::uint32_t>(bottom - top),
+        },
+    };
+}
+
 [[nodiscard]] std::uintptr_t handleBits(auto handle) {
     using Handle = decltype(handle);
     if constexpr (std::is_pointer_v<Handle>) {
@@ -362,6 +392,9 @@ public:
     [[nodiscard]] bool recreateSurfaceAndSwapchain(
         std::string& error);
     [[nodiscard]] bool recreateSwapchain(std::string& error);
+    [[nodiscard]] bool waitIdle(std::string& error) {
+        return waitForOutstandingWork(error);
+    }
 
     [[nodiscard]] const GraphicsCapabilities& capabilities() const {
         return capabilities_;
@@ -399,8 +432,11 @@ private:
         VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
     VkExtent2D swapExtent_{};
     VkExtent2D worldExtent_{};
+    VkExtent2D targetViewportExtent_{};
     VkPresentModeKHR presentMode_{VK_PRESENT_MODE_FIFO_KHR};
     VkSampleCountFlagBits samples_{VK_SAMPLE_COUNT_1_BIT};
+    std::uint32_t configuredRenderScalePercent_{100};
+    std::string configurationFallbackReason_;
 
     VkRenderPass worldRenderPass_{VK_NULL_HANDLE};
     VkRenderPass compositeRenderPass_{VK_NULL_HANDLE};
@@ -855,6 +891,8 @@ bool VulkanState::selectAndCreateDevice(
     }
     status_.requested = normalized.requested;
     status_.effective = normalized.effective;
+    configuredRenderScalePercent_ =
+        normalized.effective.renderScalePercent;
     if (!normalized.warnings.empty()) {
         std::ostringstream warning;
         for (std::size_t index = 0;
@@ -864,6 +902,7 @@ bool VulkanState::selectAndCreateDevice(
         }
         status_.fallbackReason = warning.str();
     }
+    configurationFallbackReason_ = status_.fallbackReason;
 
     const DeviceCandidate& selected =
         candidates[*normalized.adapterIndex];
@@ -1325,24 +1364,33 @@ bool VulkanState::createSwapchain(std::string& error) {
         return false;
     }
 
-    const std::uint64_t scaledWidth =
-        static_cast<std::uint64_t>(swapExtent_.width)
-        * status_.effective.renderScalePercent;
-    const std::uint64_t scaledHeight =
-        static_cast<std::uint64_t>(swapExtent_.height)
-        * status_.effective.renderScalePercent;
-    const std::uint64_t maximumImageDimension =
-        physicalProperties_.limits.maxImageDimension2D;
-    worldExtent_.width = std::max<std::uint32_t>(
-        1, static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(
-                maximumImageDimension,
-                (scaledWidth + 50) / 100)));
-    worldExtent_.height = std::max<std::uint32_t>(
-        1, static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(
-                maximumImageDimension,
-                (scaledHeight + 50) / 100)));
+    if (targetViewportExtent_.width == 0
+        || targetViewportExtent_.height == 0) {
+        targetViewportExtent_ = swapExtent_;
+    }
+    const EditorOffscreenTargetPlan targetPlan =
+        planEditorOffscreenTarget(
+            targetViewportExtent_.width,
+            targetViewportExtent_.height,
+            configuredRenderScalePercent_,
+            status_.effective.msaaSamples,
+            actualCount,
+            physicalProperties_.limits.maxImageDimension2D,
+            status_.dedicatedVideoMemoryBytes);
+    worldExtent_ = {targetPlan.width, targetPlan.height};
+    status_.effective.renderScalePercent =
+        targetPlan.effectiveRenderScalePercent;
+    status_.fallbackReason = configurationFallbackReason_;
+    if (targetPlan.limited) {
+        if (!status_.fallbackReason.empty()) {
+            status_.fallbackReason += "; ";
+        }
+        status_.fallbackReason +=
+            "Offscreen resolution was bounded to "
+            + std::to_string(targetPlan.width) + "x"
+            + std::to_string(targetPlan.height)
+            + " to stay within the renderer memory budget";
+    }
 
     swapImages_.resize(actualCount);
     for (std::size_t index = 0;
@@ -2257,58 +2305,12 @@ bool VulkanState::recordCommands(
         &worldBegin,
         VK_SUBPASS_CONTENTS_INLINE);
 
-    const double xScale =
-        static_cast<double>(worldExtent_.width)
-        / static_cast<double>(swapExtent_.width);
-    const double yScale =
-        static_cast<double>(worldExtent_.height)
-        / static_cast<double>(swapExtent_.height);
-    const auto scaledCoordinate =
-        [](std::int64_t value, double scale) {
-            return static_cast<std::int64_t>(
-                std::llround(
-                    static_cast<double>(value) * scale));
-        };
-    const std::int64_t rawX =
-        scaledCoordinate(frame.viewport.x, xScale);
-    const std::int64_t rawY =
-        scaledCoordinate(frame.viewport.y, yScale);
-    const std::int64_t rawRight = scaledCoordinate(
-        static_cast<std::int64_t>(frame.viewport.x)
-            + frame.viewport.width,
-        xScale);
-    const std::int64_t rawBottom = scaledCoordinate(
-        static_cast<std::int64_t>(frame.viewport.y)
-            + frame.viewport.height,
-        yScale);
-    const std::int64_t left = std::clamp<std::int64_t>(
-        rawX, 0, worldExtent_.width);
-    const std::int64_t top = std::clamp<std::int64_t>(
-        rawY, 0, worldExtent_.height);
-    const std::int64_t right = std::clamp<std::int64_t>(
-        rawRight, left, worldExtent_.width);
-    const std::int64_t bottom = std::clamp<std::int64_t>(
-        rawBottom, top, worldExtent_.height);
-
     VkViewport worldViewport{};
-    worldViewport.x = static_cast<float>(left);
-    worldViewport.y = static_cast<float>(top);
-    worldViewport.width =
-        static_cast<float>(right - left);
-    worldViewport.height =
-        static_cast<float>(bottom - top);
+    worldViewport.width = static_cast<float>(worldExtent_.width);
+    worldViewport.height = static_cast<float>(worldExtent_.height);
     worldViewport.minDepth = 0.0F;
     worldViewport.maxDepth = 1.0F;
-    const VkRect2D worldScissor{
-        {
-            static_cast<std::int32_t>(left),
-            static_cast<std::int32_t>(top),
-        },
-        {
-            static_cast<std::uint32_t>(right - left),
-            static_cast<std::uint32_t>(bottom - top),
-        },
-    };
+    const VkRect2D worldScissor{{0, 0}, worldExtent_};
     vkCmdSetViewport(
         resources.commandBuffer, 0, 1, &worldViewport);
     vkCmdSetScissor(
@@ -2385,33 +2387,43 @@ bool VulkanState::recordCommands(
         &compositeBegin,
         VK_SUBPASS_CONTENTS_INLINE);
 
+    const VkRect2D compositeScissor = clippedViewportRect(
+        frame.viewport, swapExtent_.width, swapExtent_.height);
     VkViewport compositeViewport{};
+    compositeViewport.x =
+        static_cast<float>(compositeScissor.offset.x);
+    compositeViewport.y =
+        static_cast<float>(compositeScissor.offset.y);
     compositeViewport.width =
-        static_cast<float>(swapExtent_.width);
+        static_cast<float>(std::max(
+            compositeScissor.extent.width, 1U));
     compositeViewport.height =
-        static_cast<float>(swapExtent_.height);
+        static_cast<float>(std::max(
+            compositeScissor.extent.height, 1U));
     compositeViewport.minDepth = 0.0F;
     compositeViewport.maxDepth = 1.0F;
-    const VkRect2D compositeScissor{{0, 0}, swapExtent_};
     vkCmdSetViewport(
         resources.commandBuffer,
         0, 1, &compositeViewport);
     vkCmdSetScissor(
         resources.commandBuffer,
         0, 1, &compositeScissor);
-    vkCmdBindPipeline(
-        resources.commandBuffer,
-        VK_PIPELINE_BIND_POINT_GRAPHICS,
-        compositePipeline_);
-    vkCmdBindDescriptorSets(
-        resources.commandBuffer,
-        VK_PIPELINE_BIND_POINT_GRAPHICS,
-        compositePipelineLayout_,
-        0, 1,
-        &swapImages_[imageIndex].compositeDescriptor,
-        0, nullptr);
-    vkCmdDraw(resources.commandBuffer, 3, 1, 0, 0);
-    ++drawCalls;
+    if (compositeScissor.extent.width != 0
+        && compositeScissor.extent.height != 0) {
+        vkCmdBindPipeline(
+            resources.commandBuffer,
+            VK_PIPELINE_BIND_POINT_GRAPHICS,
+            compositePipeline_);
+        vkCmdBindDescriptorSets(
+            resources.commandBuffer,
+            VK_PIPELINE_BIND_POINT_GRAPHICS,
+            compositePipelineLayout_,
+            0, 1,
+            &swapImages_[imageIndex].compositeDescriptor,
+            0, nullptr);
+        vkCmdDraw(resources.commandBuffer, 3, 1, 0, 0);
+        ++drawCalls;
+    }
 
     if (overlayRecorder) {
         overlayRecorder(
@@ -2487,11 +2499,31 @@ EditorFrameReport VulkanState::render(
             "Window is minimized",
         };
     }
-    if (minimized_
-        || static_cast<std::uint32_t>(pixelWidth)
-            != swapExtent_.width
-        || static_cast<std::uint32_t>(pixelHeight)
-            != swapExtent_.height) {
+    const VkRect2D visibleViewport = clippedViewportRect(
+        frame.viewport,
+        static_cast<std::uint32_t>(pixelWidth),
+        static_cast<std::uint32_t>(pixelHeight));
+    targetViewportExtent_ = {
+        std::max(visibleViewport.extent.width, 1U),
+        std::max(visibleViewport.extent.height, 1U),
+    };
+    const EditorOffscreenTargetPlan targetPlan =
+        planEditorOffscreenTarget(
+            targetViewportExtent_.width,
+            targetViewportExtent_.height,
+            configuredRenderScalePercent_,
+            status_.effective.msaaSamples,
+            static_cast<std::uint32_t>(
+                std::max<std::size_t>(swapImages_.size(), 1)),
+            physicalProperties_.limits.maxImageDimension2D,
+            status_.dedicatedVideoMemoryBytes);
+    const bool windowExtentChanged =
+        static_cast<std::uint32_t>(pixelWidth) != swapExtent_.width
+        || static_cast<std::uint32_t>(pixelHeight) != swapExtent_.height;
+    const bool worldExtentChanged =
+        targetPlan.width != worldExtent_.width
+        || targetPlan.height != worldExtent_.height;
+    if (minimized_ || windowExtentChanged || worldExtentChanged) {
         minimized_ = false;
         std::string resizeError;
         if (!recreateSwapchain(resizeError)) {
@@ -3078,14 +3110,47 @@ public:
             error.clear();
             return true;
         }
+        if (!state_) {
+            error = "Vulkan renderer is shut down";
+            return false;
+        }
+
+        // volk's default dispatch table is process-global. Never initialize a
+        // second instance/device while the old state is alive: doing so would
+        // redirect old-state destruction through the new device's entry
+        // points, which is unsafe when adapters or ICDs differ.
+        const GraphicsPreferences previous =
+            state_->status().requested;
+        state_->shutdown();
+        state_.reset();
+
+        const std::uint64_t nextGeneration = generation_ + 1;
         auto replacement = std::make_unique<VulkanState>();
         if (!replacement->initialize(
                 createInfo_, *staged_,
-                generation_ + 1, error)) {
+                nextGeneration, error)) {
+            const std::string applyError = error;
+            replacement.reset();
+
+            auto rollback = std::make_unique<VulkanState>();
+            std::string rollbackError;
+            if (rollback->initialize(
+                    createInfo_, previous,
+                    nextGeneration, rollbackError)) {
+                state_ = std::move(rollback);
+                generation_ = nextGeneration;
+                error = applyError;
+            } else {
+                rollback.reset();
+                error = applyError
+                    + "; restoring the previous Vulkan configuration "
+                      "also failed: "
+                    + rollbackError;
+            }
             return false;
         }
         state_ = std::move(replacement);
-        ++generation_;
+        generation_ = nextGeneration;
         staged_.reset();
         return true;
     }
@@ -3107,6 +3172,14 @@ public:
             frame, overlayRecorder_, overlayUserData_);
     }
 
+    [[nodiscard]] bool waitIdle(std::string& error) override {
+        if (!state_) {
+            error = "Vulkan renderer is shut down";
+            return false;
+        }
+        return state_->waitIdle(error);
+    }
+
     [[nodiscard]] bool recover(std::string& error) override {
         if (!state_) {
             error = "Vulkan renderer is shut down";
@@ -3114,14 +3187,19 @@ public:
         }
         const GraphicsPreferences requested =
             state_->status().requested;
+        state_->shutdown();
+        state_.reset();
+
+        const std::uint64_t nextGeneration = generation_ + 1;
         auto replacement = std::make_unique<VulkanState>();
         if (!replacement->initialize(
                 createInfo_, requested,
-                generation_ + 1, error)) {
+                nextGeneration, error)) {
+            replacement.reset();
             return false;
         }
         state_ = std::move(replacement);
-        ++generation_;
+        generation_ = nextGeneration;
         return true;
     }
 

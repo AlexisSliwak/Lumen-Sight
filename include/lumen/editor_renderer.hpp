@@ -124,6 +124,17 @@ struct EditorRendererSmokeResult {
     std::string message;
 };
 
+struct EditorOffscreenTargetPlan {
+    std::uint32_t width{1};
+    std::uint32_t height{1};
+    std::uint32_t effectiveRenderScalePercent{100};
+    std::uint64_t estimatedAllocationBytes{};
+    std::uint64_t allocationBudgetBytes{};
+    bool limited{};
+
+    bool operator==(const EditorOffscreenTargetPlan&) const = default;
+};
+
 class IEditorRenderer {
 public:
     virtual ~IEditorRenderer() = default;
@@ -142,6 +153,11 @@ public:
 
     [[nodiscard]] virtual EditorFrameReport render(
         const EditorRenderFrame& frame) = 0;
+    // Waits until renderer-owned submissions and presentation work no longer
+    // reference externally recorded overlay resources. UI backends must call
+    // this before destroying pipelines, buffers, or descriptors used by an
+    // EditorOverlayRecorder.
+    [[nodiscard]] virtual bool waitIdle(std::string& error) = 0;
     [[nodiscard]] virtual bool recover(std::string& error) = 0;
     virtual void shutdown() = 0;
 
@@ -169,6 +185,19 @@ public:
 [[nodiscard]] bool vulkanRendererCompiled();
 
 namespace editor_renderer_detail {
+
+// Plans a viewport-sized offscreen target. The estimate includes one color and
+// depth attachment per sample, an additional resolve image when MSAA is active,
+// and one target set per swap-chain image. The budget is deliberately bounded
+// so extreme render-scale/MSAA combinations cannot consume multiple gigabytes.
+[[nodiscard]] EditorOffscreenTargetPlan planEditorOffscreenTarget(
+    std::uint32_t viewportWidth,
+    std::uint32_t viewportHeight,
+    std::uint32_t renderScalePercent,
+    std::uint32_t msaaSamples,
+    std::uint32_t imageCount,
+    std::uint32_t maximumImageDimension,
+    std::uint64_t dedicatedVideoMemoryBytes);
 
 [[nodiscard]] std::unique_ptr<IEditorRenderer> createVulkanEditorRenderer(
     const EditorRendererCreateInfo& createInfo,

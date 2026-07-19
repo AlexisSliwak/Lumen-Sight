@@ -60,7 +60,51 @@ void testUnavailableRendererContract() {
         !renderer->stageConfiguration(preferences, stagedError)
             && !stagedError.empty(),
         "unavailable renderers should reject staged GPU changes");
+    std::string waitError = "stale";
+    require(
+        renderer->waitIdle(waitError) && waitError.empty(),
+        "an unavailable renderer should have no outstanding GPU work");
     renderer->shutdown();
+}
+
+void testOffscreenTargetPlanning() {
+    const auto normal =
+        lumen::editor_renderer_detail::planEditorOffscreenTarget(
+            1920, 1080, 100, 2, 3, 16384,
+            8ULL * 1024ULL * 1024ULL * 1024ULL);
+    require(
+        normal.width == 1920 && normal.height == 1080
+            && !normal.limited,
+        "normal viewport targets should retain requested resolution");
+    require(
+        normal.estimatedAllocationBytes
+            <= normal.allocationBudgetBytes,
+        "normal viewport targets should fit their allocation budget");
+
+    const auto extreme =
+        lumen::editor_renderer_detail::planEditorOffscreenTarget(
+            3840, 2160, 200, 8, 4, 16384,
+            24ULL * 1024ULL * 1024ULL * 1024ULL);
+    require(extreme.limited, "extreme targets should be memory bounded");
+    require(
+        extreme.width < 7680 && extreme.height < 4320,
+        "bounding should reduce both dimensions without changing aspect");
+    require(
+        extreme.estimatedAllocationBytes
+            <= extreme.allocationBudgetBytes,
+        "bounded targets must not exceed the offscreen allocation budget");
+    require(
+        extreme.effectiveRenderScalePercent < 200,
+        "bounded targets should report their effective render scale");
+
+    const auto deviceLimited =
+        lumen::editor_renderer_detail::planEditorOffscreenTarget(
+            4000, 1000, 200, 1, 2, 4096, 0);
+    require(
+        deviceLimited.width <= 4096
+            && deviceLimited.height <= 4096
+            && deviceLimited.limited,
+        "targets should respect the device image-dimension limit");
 }
 
 } // namespace
@@ -69,6 +113,7 @@ int main() {
     try {
         testRenderFrameValidation();
         testUnavailableRendererContract();
+        testOffscreenTargetPlanning();
         std::cout << "editor renderer tests passed\n";
         return 0;
     } catch (const std::exception& error) {

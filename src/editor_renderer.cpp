@@ -1,6 +1,8 @@
 #include "lumen/editor_renderer.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <sstream>
 #include <utility>
@@ -57,6 +59,11 @@ public:
         };
     }
 
+    [[nodiscard]] bool waitIdle(std::string& error) override {
+        error.clear();
+        return true;
+    }
+
     [[nodiscard]] bool recover(std::string& error) override {
         error = reason_;
         return false;
@@ -95,6 +102,148 @@ private:
 };
 
 } // namespace
+
+namespace editor_renderer_detail {
+namespace {
+
+constexpr std::uint64_t mebibyte = 1024ULL * 1024ULL;
+constexpr std::uint64_t minimumOffscreenBudget = 64ULL * mebibyte;
+constexpr std::uint64_t defaultOffscreenBudget = 256ULL * mebibyte;
+constexpr std::uint64_t maximumOffscreenBudget = 512ULL * mebibyte;
+
+[[nodiscard]] std::uint64_t saturatingMultiply(
+    std::uint64_t left,
+    std::uint64_t right) {
+    if (left == 0 || right == 0) return 0;
+    if (left > std::numeric_limits<std::uint64_t>::max() / right) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    return left * right;
+}
+
+[[nodiscard]] std::uint32_t normalizedSamples(std::uint32_t samples) {
+    switch (samples) {
+    case 8:
+    case 4:
+    case 2:
+        return samples;
+    default:
+        return 1;
+    }
+}
+
+} // namespace
+
+EditorOffscreenTargetPlan planEditorOffscreenTarget(
+    std::uint32_t viewportWidth,
+    std::uint32_t viewportHeight,
+    std::uint32_t renderScalePercent,
+    std::uint32_t msaaSamples,
+    std::uint32_t imageCount,
+    std::uint32_t maximumImageDimension,
+    std::uint64_t dedicatedVideoMemoryBytes) {
+    const std::uint32_t baseWidth = std::max(viewportWidth, 1U);
+    const std::uint32_t baseHeight = std::max(viewportHeight, 1U);
+    const std::uint32_t requestedScale =
+        std::clamp(renderScalePercent, 50U, 200U);
+    const std::uint32_t samples = normalizedSamples(msaaSamples);
+    const std::uint32_t targets = std::max(imageCount, 1U);
+    const std::uint32_t maximumDimension =
+        std::max(maximumImageDimension, 1U);
+
+    const std::uint64_t requestedWidth64 = std::max<std::uint64_t>(
+        1, (static_cast<std::uint64_t>(baseWidth) * requestedScale + 50) / 100);
+    const std::uint64_t requestedHeight64 = std::max<std::uint64_t>(
+        1, (static_cast<std::uint64_t>(baseHeight) * requestedScale + 50) / 100);
+    const double requestedWidth = static_cast<double>(requestedWidth64);
+    const double requestedHeight = static_cast<double>(requestedHeight64);
+
+    std::uint64_t budget = defaultOffscreenBudget;
+    if (dedicatedVideoMemoryBytes != 0) {
+        budget = dedicatedVideoMemoryBytes / 8;
+    }
+    budget = std::clamp(
+        budget, minimumOffscreenBudget, maximumOffscreenBudget);
+
+    const std::uint64_t multisampledBytesPerPixel =
+        8ULL * static_cast<std::uint64_t>(samples);
+    const std::uint64_t resolveBytesPerPixel = samples > 1 ? 4ULL : 0ULL;
+    const std::uint64_t bytesPerPixel =
+        multisampledBytesPerPixel + resolveBytesPerPixel;
+    const std::uint64_t maximumPixelsPerTarget =
+        std::max<std::uint64_t>(
+            1, budget
+                / static_cast<std::uint64_t>(targets)
+                / bytesPerPixel);
+
+    double reduction = 1.0;
+    reduction = std::min(
+        reduction,
+        static_cast<double>(maximumDimension) / requestedWidth);
+    reduction = std::min(
+        reduction,
+        static_cast<double>(maximumDimension) / requestedHeight);
+    const long double requestedPixels =
+        static_cast<long double>(requestedWidth64)
+        * static_cast<long double>(requestedHeight64);
+    if (requestedPixels
+        > static_cast<long double>(maximumPixelsPerTarget)) {
+        reduction = std::min(
+            reduction,
+            std::sqrt(
+                static_cast<double>(maximumPixelsPerTarget)
+                / static_cast<double>(requestedPixels)));
+    }
+    reduction = std::clamp(reduction, 0.0, 1.0);
+
+    EditorOffscreenTargetPlan result;
+    result.width = std::max(
+        1U, static_cast<std::uint32_t>(
+            std::floor(requestedWidth * reduction)));
+    result.height = std::max(
+        1U, static_cast<std::uint32_t>(
+            std::floor(requestedHeight * reduction)));
+    result.width = std::min(result.width, maximumDimension);
+    result.height = std::min(result.height, maximumDimension);
+
+    // Floating-point rounding must never push the final integer extent over
+    // the allocation budget.
+    while (saturatingMultiply(result.width, result.height)
+           > maximumPixelsPerTarget) {
+        if (result.width >= result.height && result.width > 1) {
+            --result.width;
+        } else if (result.height > 1) {
+            --result.height;
+        } else {
+            break;
+        }
+    }
+
+    const std::uint64_t pixels = saturatingMultiply(
+        result.width, result.height);
+    result.estimatedAllocationBytes = saturatingMultiply(
+        saturatingMultiply(pixels, bytesPerPixel), targets);
+    result.allocationBudgetBytes = budget;
+    result.limited =
+        result.width != requestedWidth64
+        || result.height != requestedHeight64;
+    if (!result.limited) {
+        result.effectiveRenderScalePercent = requestedScale;
+    } else {
+        const double widthScale =
+            static_cast<double>(result.width)
+            / static_cast<double>(baseWidth);
+        const double heightScale =
+            static_cast<double>(result.height)
+            / static_cast<double>(baseHeight);
+        result.effectiveRenderScalePercent = std::max(
+            1U, static_cast<std::uint32_t>(std::floor(
+                std::min(widthScale, heightScale) * 100.0)));
+    }
+    return result;
+}
+
+} // namespace editor_renderer_detail
 
 bool EditorRenderFrame::valid() const {
     if (viewport.empty()
