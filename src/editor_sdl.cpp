@@ -1020,6 +1020,8 @@ public:
         while (running_) {
             pumpEvents();
             if (!running_) break;
+            applyPendingGraphicsPreferences();
+            if (!running_) break;
             beginUiFrame();
             advanceFixedSimulation();
             drawEditor();
@@ -1062,6 +1064,7 @@ private:
     bool viewportHovered_{};
     bool graphicsApplyPending_{};
     bool graphicsRestartRequired_{};
+    std::optional<lumen::GraphicsPreferences> pendingGraphicsPreferences_;
     std::string notification_;
     DialogMailbox dialog_;
     lumen::GraphicsPreferences preferences_;
@@ -4671,10 +4674,15 @@ private:
         }
 
         ImGui::Separator();
-        graphicsApplyPending_ =
-            stagedPreferences_ != preferences_;
+        graphicsApplyPending_ = stagedPreferences_ != preferences_;
         if (!graphicsApplyPending_) ImGui::BeginDisabled();
-        if (ImGui::Button("Apply")) applyGraphicsPreferences();
+        if (ImGui::Button("Apply")) {
+            // Vulkan and ImGui own resources referenced by this frame's draw
+            // data. Reconfiguration must happen on the next frame boundary,
+            // after the current overlay has been submitted.
+            pendingGraphicsPreferences_ = stagedPreferences_;
+            notification_ = "Applying graphics preferences...";
+        }
         ImGui::SameLine();
         if (ImGui::Button("Revert")) {
             stagedPreferences_ = preferences_;
@@ -4770,17 +4778,26 @@ private:
         ImGui::Text("World draws: CPU depth-buffered batch");
     }
 
-    void applyGraphicsPreferences() {
+    void applyPendingGraphicsPreferences() {
+        if (!pendingGraphicsPreferences_) return;
+        const lumen::GraphicsPreferences requested =
+            std::move(*pendingGraphicsPreferences_);
+        pendingGraphicsPreferences_.reset();
+        applyGraphicsPreferencesAtFrameBoundary(requested);
+    }
+
+    void applyGraphicsPreferencesAtFrameBoundary(
+        const lumen::GraphicsPreferences& requested) {
         const bool needsRestart =
-            stagedPreferences_.backend != preferences_.backend
-            || stagedPreferences_.gpuUuid != preferences_.gpuUuid
-            || stagedPreferences_.uiScalePercent
+            requested.backend != preferences_.backend
+            || requested.gpuUuid != preferences_.gpuUuid
+            || requested.uiScalePercent
                 != preferences_.uiScalePercent;
 #if LUMEN_SDL_HAS_VULKAN
         if (gpuRenderer_ && !needsRestart) {
             std::string error;
             if (!gpuRenderer_->stageConfiguration(
-                    stagedPreferences_, error)) {
+                    requested, error)) {
                 gpuRenderer_->discardStagedConfiguration();
                 notification_ = "Graphics change rejected: " + error;
                 return;
@@ -4810,7 +4827,8 @@ private:
             }
         }
 #endif
-        preferences_ = stagedPreferences_;
+        preferences_ = requested;
+        stagedPreferences_ = requested;
         if (sdlRenderer_) {
             SDL_SetRenderVSync(
                 sdlRenderer_,

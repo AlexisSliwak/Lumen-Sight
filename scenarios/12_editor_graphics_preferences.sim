@@ -28,3 +28,12 @@ at 2 editor_graphics backend=portable gpu=auto preset=performance \
 at 2 expect graphics_backend=portable graphics_gpu=- \
     graphics_frames=1 graphics_msaa=1 graphics_render_scale=75 \
     graphics_fallback=false editor_revision=0
+
+# A second live change remains independent of authored editor state. The shell
+# commits equivalent user requests only between rendered UI frames so graphics
+# resources are never replaced while current draw data still references them.
+at 3 editor_graphics backend=vulkan gpu=integrated-gpu \
+    presentation=low-latency frames=3 render_scale=160 msaa=2
+at 3 expect graphics_backend=vulkan graphics_gpu=integrated-gpu \
+    graphics_presentation=low-latency graphics_frames=3 graphics_msaa=2 \
+    graphics_render_scale=160 graphics_fallback=false editor_revision=0
