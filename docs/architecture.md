@@ -166,6 +166,11 @@ Frustum clipping is applied to the actual edges and face polygons, never an
 entity-center proxy, so a mesh remains visible whenever any of its geometry
 intersects the view.
 
+Opened-entity translation and X/Y/Z Euler coefficients are derived once per
+bounds or evaluated-mesh operation and then applied to every corner or vertex.
+The pivot remains `closedBounds.min`, rotation order is unchanged, and person
+path translation is still applied after the entity's open transform.
+
 Projection constants are cached for one camera and viewport state. Fully
 off-frustum meshes are rejected before face submission, and consistently wound
 closed meshes omit camera-hidden faces unless the camera is inside their

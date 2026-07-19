@@ -734,22 +734,56 @@ namespace {
     };
 }
 
-[[nodiscard]] Vec3 rotateEntityVector(Vec3 vector, const Vec3& angles) {
+struct EulerRotation {
+    double pitchCosine{};
+    double pitchSine{};
+    double yawCosine{};
+    double yawSine{};
+    double rollCosine{};
+    double rollSine{};
+};
+
+[[nodiscard]] EulerRotation eulerRotation(const Vec3& angles) {
+    return {
+        std::cos(angles.x),
+        std::sin(angles.x),
+        std::cos(angles.y),
+        std::sin(angles.y),
+        std::cos(angles.z),
+        std::sin(angles.z),
+    };
+}
+
+[[nodiscard]] Vec3 rotateEntityVector(
+    Vec3 vector,
+    const EulerRotation& rotation) {
     vector = {
         vector.x,
-        vector.y * std::cos(angles.x) - vector.z * std::sin(angles.x),
-        vector.y * std::sin(angles.x) + vector.z * std::cos(angles.x),
+        vector.y * rotation.pitchCosine
+            - vector.z * rotation.pitchSine,
+        vector.y * rotation.pitchSine
+            + vector.z * rotation.pitchCosine,
     };
     vector = {
-        vector.x * std::cos(angles.y) + vector.z * std::sin(angles.y),
+        vector.x * rotation.yawCosine
+            + vector.z * rotation.yawSine,
         vector.y,
-        -vector.x * std::sin(angles.y) + vector.z * std::cos(angles.y),
+        -vector.x * rotation.yawSine
+            + vector.z * rotation.yawCosine,
     };
     return {
-        vector.x * std::cos(angles.z) - vector.y * std::sin(angles.z),
-        vector.x * std::sin(angles.z) + vector.y * std::cos(angles.z),
+        vector.x * rotation.rollCosine
+            - vector.y * rotation.rollSine,
+        vector.x * rotation.rollSine
+            + vector.y * rotation.rollCosine,
         vector.z,
     };
+}
+
+[[nodiscard]] Vec3 rotateEntityVectorByAngles(
+    const Vec3& vector,
+    const Vec3& angles) {
+    return rotateEntityVector(vector, eulerRotation(angles));
 }
 
 [[nodiscard]] Vec3 entityRotationRadians(const SpatialEntity& entity) {
@@ -758,14 +792,34 @@ namespace {
         * (std::clamp(entity.parameter, 0.0, 1.0) * radians);
 }
 
+struct CurrentEntityTransform {
+    Vec3 pivot;
+    Vec3 offset;
+    EulerRotation rotation;
+};
+
+[[nodiscard]] CurrentEntityTransform currentEntityTransform(
+    const SpatialEntity& entity) {
+    const double amount = std::clamp(entity.parameter, 0.0, 1.0);
+    return {
+        entity.closedBounds.min,
+        entity.openOffset * amount,
+        eulerRotation(entityRotationRadians(entity)),
+    };
+}
+
+[[nodiscard]] Vec3 entityPointToCurrent(
+    const CurrentEntityTransform& transform,
+    const Vec3& point) {
+    return rotateEntityVector(
+               point - transform.pivot, transform.rotation)
+        + transform.pivot + transform.offset;
+}
+
 [[nodiscard]] Vec3 entityPointToCurrent(
     const SpatialEntity& entity,
     const Vec3& point) {
-    const double amount = std::clamp(entity.parameter, 0.0, 1.0);
-    const Vec3 pivot = entity.closedBounds.min;
-    return rotateEntityVector(
-               point - pivot, entityRotationRadians(entity))
-        + pivot + entity.openOffset * amount;
+    return entityPointToCurrent(currentEntityTransform(entity), point);
 }
 
 [[nodiscard]] Vec3 entityPointToClosed(
@@ -775,9 +829,12 @@ namespace {
     const Vec3 pivot = entity.closedBounds.min;
     const Vec3 angles = entityRotationRadians(entity);
     point = point - pivot - entity.openOffset * amount;
-    point = rotateEntityVector(point, {0.0, 0.0, -angles.z});
-    point = rotateEntityVector(point, {0.0, -angles.y, 0.0});
-    point = rotateEntityVector(point, {-angles.x, 0.0, 0.0});
+    point = rotateEntityVectorByAngles(
+        point, {0.0, 0.0, -angles.z});
+    point = rotateEntityVectorByAngles(
+        point, {0.0, -angles.y, 0.0});
+    point = rotateEntityVectorByAngles(
+        point, {-angles.x, 0.0, 0.0});
     return point + pivot;
 }
 
@@ -923,8 +980,10 @@ EditorMesh evaluatedEntityMesh(
     const SpatialEntity& entity,
     std::int64_t playbackTimeNs) {
     EditorMesh mesh = editableMesh(entity);
+    const CurrentEntityTransform transform =
+        currentEntityTransform(entity);
     for (Vec3& vertex : mesh.vertices) {
-        vertex = entityPointToCurrent(entity, vertex);
+        vertex = entityPointToCurrent(transform, vertex);
     }
     if (entity.kind == EntityKind::Person) {
         const Aabb current = entity.currentBounds();

@@ -2,6 +2,9 @@
 
 ## 0.7.0
 
+- Precomputed opened-entity Euler coefficients once per bounds or evaluated-mesh
+  operation, replacing repeated trigonometric calls for every box corner and
+  every rendered mesh vertex while preserving the X/Y/Z transform order.
 - Cached person-path duration and loop metadata by immutable world revision, so
   fixed-step editor playback scans scene entities once after a revision change
   instead of up to three times per 120 Hz transport step.

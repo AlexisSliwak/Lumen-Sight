@@ -457,6 +457,30 @@ void testSyntheticRenderer() {
         "camera rotation should be applied once to the calibrated center ray");
 }
 
+void testEntityTransformBoundsAgreement() {
+    lumen::SpatialEntity entity;
+    entity.id = "mixed-transform";
+    entity.kind = lumen::EntityKind::Articulated;
+    entity.closedBounds = {{-1.0, 0.25, -0.5}, {2.0, 3.0, 1.5}};
+    entity.openOffset = {0.8, -0.4, 1.2};
+    entity.openRotationDegrees = {31.0, -47.0, 23.0};
+    const lumen::EditorMesh source = lumen::boxMesh(entity.closedBounds);
+    entity.controlVertices = source.vertices;
+    entity.controlEdges = source.edges;
+    entity.controlFaces = source.faces;
+
+    for (const double parameter : {-0.5, 0.0, 0.37, 1.0, 1.5}) {
+        entity.parameter = parameter;
+        const lumen::Aabb queryBounds = entity.currentBounds();
+        const lumen::Aabb meshBounds = lumen::boundsForVertices(
+            lumen::evaluatedEntityMesh(entity, 0).vertices);
+        require(
+            lumen::distance(queryBounds.min, meshBounds.min) < 1e-9
+                && lumen::distance(queryBounds.max, meshBounds.max) < 1e-9,
+            "precomputed mixed-axis transforms should match queried bounds");
+    }
+}
+
 void testCompiledSpatialQueryHitSemantics() {
     lumen::SpatialWorld world;
     lumen::VoxelCell occupied;
@@ -1495,6 +1519,8 @@ int main() {
         {"patch_policy_and_undo", testPatchPolicyAndUndo},
         {"clutter_policy", testClutterPolicy},
         {"synthetic_renderer", testSyntheticRenderer},
+        {"entity_transform_bounds_agreement",
+         testEntityTransformBoundsAgreement},
         {"compiled_spatial_query_hit_semantics",
          testCompiledSpatialQueryHitSemantics},
         {"simulated_worker_uses_bounded_frame_state",
