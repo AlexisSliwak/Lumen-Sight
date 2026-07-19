@@ -30,8 +30,9 @@ at 2 expect graphics_backend=portable graphics_gpu=- \
     graphics_fallback=false editor_revision=0
 
 # A second live change remains independent of authored editor state. The shell
-# commits equivalent user requests only between rendered UI frames so graphics
-# resources are never replaced while current draw data still references them.
+# commits equivalent user requests only between rendered UI frames and renews
+# both UI backends as one transaction, so neither draw data nor stale pointer
+# capture survives the Vulkan surface replacement.
 at 3 editor_graphics backend=vulkan gpu=integrated-gpu \
     presentation=low-latency frames=3 render_scale=160 msaa=2
 at 3 expect graphics_backend=vulkan graphics_gpu=integrated-gpu \

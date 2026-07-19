@@ -220,7 +220,10 @@ inspects a grid of viewport samples in the generated ImGui triangles and fails
 if opaque UI geometry covers every sample, supplementing frame-presentation
 checks with a compositor-ordering invariant. Live presentation and quality
 changes drain outstanding overlay work, replace the Vulkan state serially, and
-attempt to restore the prior state if initialization fails.
+attempt to restore the prior state if initialization fails. The ImGui Vulkan
+renderer and SDL platform/input backends are replaced together at that frame
+boundary; stale events and mouse capture from the Apply click are cleared before
+the new backend accepts input.
 Backend, GPU, and UI scale selections are persisted for restart so
 window/backend ownership changes cannot partially apply. The steady frame loop
 does not call `vkDeviceWaitIdle`. Minimized windows skip rendering, and

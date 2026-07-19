@@ -1306,18 +1306,7 @@ private:
             window_ = nullptr;
             return false;
         }
-        if (!ImGui_ImplSDL3_InitForVulkan(window_)) {
-            notification_ = "ImGui SDL Vulkan platform initialization failed";
-            gpuRenderer_->shutdown();
-            gpuRenderer_.reset();
-            SDL_DestroyWindow(window_);
-            window_ = nullptr;
-            return false;
-        }
-        imguiPlatformInitialized_ = true;
-        if (!initializeImGuiVulkan()) {
-            ImGui_ImplSDL3_Shutdown();
-            imguiPlatformInitialized_ = false;
+        if (!initializeImGuiVulkanBackends()) {
             gpuRenderer_->shutdown();
             gpuRenderer_.reset();
             SDL_DestroyWindow(window_);
@@ -1326,6 +1315,34 @@ private:
         }
         effectiveBackend_ = lumen::GraphicsBackend::Vulkan;
         invalidateGraphicsCapabilityCache();
+        return true;
+    }
+
+    [[nodiscard]] bool initializeImGuiVulkanBackends() {
+        if (!ImGui_ImplSDL3_InitForVulkan(window_)) {
+            notification_ =
+                "ImGui SDL Vulkan platform initialization failed";
+            return false;
+        }
+        imguiPlatformInitialized_ = true;
+        if (!initializeImGuiVulkan()) {
+            ImGui_ImplSDL3_Shutdown();
+            imguiPlatformInitialized_ = false;
+            return false;
+        }
+
+        // The SDL backend caches mouse capture, focus, and the native window
+        // identity. A Vulkan state replacement recreates the SDL surface, so
+        // start the replacement backend with no input carried across from the
+        // Apply click that initiated the transaction.
+        ImGuiIO& io = ImGui::GetIO();
+        io.ClearEventsQueue();
+        io.ClearInputKeys();
+        SDL_CaptureMouse(false);
+        SDL_SetWindowMouseGrab(window_, false);
+        middleLook_ = false;
+        application_.clearInput();
+        cancelViewportInteraction();
         return true;
     }
 
@@ -1382,6 +1399,14 @@ private:
         ImGui_ImplVulkan_Shutdown();
         imguiVulkanInitialized_ = false;
         imguiRendererHandles_ = {};
+    }
+
+    void shutdownImGuiVulkanBackends() {
+        shutdownImGuiVulkan();
+        if (imguiPlatformInitialized_) {
+            ImGui_ImplSDL3_Shutdown();
+            imguiPlatformInitialized_ = false;
+        }
     }
 #endif
 
@@ -4802,15 +4827,16 @@ private:
                 notification_ = "Graphics change rejected: " + error;
                 return;
             }
-            // A successful apply may replace the swap chain or render pass.
-            // Release ImGui's pipeline while the old native handles are still
-            // valid, then recreate it from the committed renderer state.
-            shutdownImGuiVulkan();
+            // A successful apply replaces the Vulkan surface/device state.
+            // The SDL platform backend caches native-window input and capture
+            // state, so it must be part of the same transaction as ImGui's
+            // Vulkan renderer backend.
+            shutdownImGuiVulkanBackends();
             if (!gpuRenderer_->applyStagedConfiguration(error)) {
                 gpuRenderer_->discardStagedConfiguration();
-                if (!initializeImGuiVulkan()) {
+                if (!initializeImGuiVulkanBackends()) {
                     notification_ =
-                        "Graphics change failed and the UI renderer could "
+                        "Graphics change failed and the UI backends could "
                         "not be restored: " + error;
                     running_ = false;
                     return;
@@ -4818,10 +4844,10 @@ private:
                 notification_ = "Graphics change rejected: " + error;
                 return;
             }
-            if (!initializeImGuiVulkan()) {
+            if (!initializeImGuiVulkanBackends()) {
                 notification_ =
-                    "Graphics applied, but the Vulkan UI pipeline could "
-                    "not be recreated";
+                    "Graphics applied, but the SDL/Vulkan UI backends "
+                    "could not be recreated";
                 running_ = false;
                 return;
             }
