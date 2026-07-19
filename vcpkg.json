@@ -1,6 +1,32 @@
 {
   "name": "light-engine",
-  "version-string": "0.3.0",
+  "version-string": "0.7.0",
   "description": "Continuous spatial twin and visibility-driven lighting simulator",
-  "dependencies": []
+  "builtin-baseline": "0878b5224d4a4968940ee296a2e7fae2d3b62983",
+  "dependencies": [
+    {
+      "name": "imgui",
+      "features": [
+        "docking-experimental",
+        "sdl3-binding",
+        "sdl3-renderer-binding",
+        "vulkan-binding"
+      ]
+    },
+    {
+      "name": "sdl3",
+      "features": [
+        "vulkan"
+      ]
+    },
+    {
+      "name": "glslang",
+      "features": [
+        "tools"
+      ]
+    },
+    "volk",
+    "vulkan",
+    "vulkan-memory-allocator"
+  ]
 }

@@ -88,6 +88,14 @@ lumen_target(lumen_editor_model)
 add_library(lumen_editor_graphics src/editor_graphics.cpp)
 lumen_target(lumen_editor_graphics)
 
+add_library(
+    lumen_editor_renderer
+    src/editor_renderer.cpp
+    src/editor_renderer_vulkan.cpp)
+target_link_libraries(
+    lumen_editor_renderer PUBLIC lumen_editor_graphics)
+lumen_target(lumen_editor_renderer)
+
 add_library(lumen_editor_app src/editor_app.cpp)
 target_link_libraries(lumen_editor_app PUBLIC lumen_editor_model)
 lumen_target(lumen_editor_app)
@@ -109,17 +117,92 @@ add_executable(lumen_editor src/editor_main.cpp)
 target_link_libraries(lumen_editor PRIVATE lumen_editor_model)
 lumen_target(lumen_editor)
 
-if(WIN32)
-    add_executable(
-        lumen_editor_native WIN32
-        src/editor_win32.cpp
-        src/editor_gpu_d3d11.cpp)
-    target_link_libraries(
-        lumen_editor_native PRIVATE
-            lumen_editor_model lumen_visibility
-            user32 gdi32 msimg32 dwmapi ole32 shell32
-            d3d11 dxgi d3dcompiler)
-    lumen_target(lumen_editor_native)
+set(LUMEN_GRAPHICAL_EDITOR_AVAILABLE OFF)
+if(LUMEN_BUILD_GRAPHICAL_EDITOR)
+    find_package(SDL3 CONFIG QUIET)
+    find_package(imgui CONFIG QUIET)
+    find_package(Vulkan QUIET)
+    find_package(volk CONFIG QUIET)
+    find_package(VulkanMemoryAllocator CONFIG QUIET)
+    find_program(
+        LUMEN_GLSLANG_VALIDATOR
+        NAMES glslangValidator
+        HINTS
+            "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/tools/glslang"
+            "$ENV{VULKAN_SDK}/Bin"
+            "$ENV{VULKAN_SDK}/bin")
+
+    set(LUMEN_GRAPHICS_MISSING "")
+    if(NOT SDL3_FOUND)
+        list(APPEND LUMEN_GRAPHICS_MISSING SDL3)
+    endif()
+    if(NOT imgui_FOUND)
+        list(APPEND LUMEN_GRAPHICS_MISSING "Dear ImGui")
+    endif()
+    if(NOT Vulkan_FOUND)
+        list(APPEND LUMEN_GRAPHICS_MISSING Vulkan)
+    endif()
+    if(NOT volk_FOUND)
+        list(APPEND LUMEN_GRAPHICS_MISSING volk)
+    endif()
+    if(NOT VulkanMemoryAllocator_FOUND)
+        list(APPEND LUMEN_GRAPHICS_MISSING VMA)
+    endif()
+    if(NOT LUMEN_GLSLANG_VALIDATOR)
+        list(APPEND LUMEN_GRAPHICS_MISSING glslangValidator)
+    endif()
+
+    if(NOT LUMEN_GRAPHICS_MISSING)
+        set(LUMEN_SHADER_OUTPUTS "")
+        foreach(shader IN ITEMS
+                editor_world.vert
+                editor_world.frag
+                editor_composite.vert
+                editor_composite.frag)
+            set(
+                shader_output
+                "${CMAKE_CURRENT_BINARY_DIR}/shaders/${shader}.spv")
+            add_custom_command(
+                OUTPUT "${shader_output}"
+                COMMAND
+                    "${CMAKE_COMMAND}" -E make_directory
+                    "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+                COMMAND
+                    "${LUMEN_GLSLANG_VALIDATOR}"
+                    -V --target-env vulkan1.1
+                    -o "${shader_output}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${shader}"
+                DEPENDS
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${shader}"
+                COMMENT "Compiling ${shader} for Vulkan 1.1"
+                VERBATIM)
+            list(APPEND LUMEN_SHADER_OUTPUTS "${shader_output}")
+        endforeach()
+        add_custom_target(
+            lumen_editor_shaders DEPENDS ${LUMEN_SHADER_OUTPUTS})
+
+        target_link_libraries(
+            lumen_editor_renderer PRIVATE
+                SDL3::SDL3
+                volk::volk_headers
+                GPUOpen::VulkanMemoryAllocator
+                ${CMAKE_DL_LIBS})
+        target_compile_definitions(
+            lumen_editor_renderer PRIVATE
+            LUMEN_ENABLE_VULKAN_EDITOR=1)
+    else()
+        list(JOIN LUMEN_GRAPHICS_MISSING ", " LUMEN_GRAPHICS_MISSING_TEXT)
+        string(
+            CONCAT LUMEN_GRAPHICS_MESSAGE
+            "The graphical editor is disabled because these dependencies "
+            "were not found: ${LUMEN_GRAPHICS_MISSING_TEXT}. "
+            "Configure with the repository vcpkg manifest to enable it.")
+        if(LUMEN_REQUIRE_GRAPHICAL_EDITOR)
+            message(FATAL_ERROR "${LUMEN_GRAPHICS_MESSAGE}")
+        else()
+            message(STATUS "${LUMEN_GRAPHICS_MESSAGE}")
+        endif()
+    endif()
 endif()
 
 add_executable(lumen_reconstruct src/reconstruct_main.cpp)
@@ -217,6 +300,17 @@ if(BUILD_TESTING)
         SUITE editor
         DISPLAY "Graphics preferences and adapter selection"
         COMMAND lumen_editor_graphics_tests)
+
+    add_executable(
+        lumen_editor_renderer_tests tests/editor_renderer_tests.cpp)
+    target_link_libraries(
+        lumen_editor_renderer_tests PRIVATE lumen_editor_renderer)
+    lumen_target(lumen_editor_renderer_tests)
+    lumen_register_test(
+        NAME editor_renderer
+        SUITE editor
+        DISPLAY "Renderer batching and unavailable-backend contract"
+        COMMAND lumen_editor_renderer_tests)
 
     lumen_register_test(
         NAME editor_smoke
