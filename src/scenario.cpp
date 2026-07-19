@@ -1,5 +1,6 @@
 #include "lumen/scenario.hpp"
 #include "lumen/editor.hpp"
+#include "lumen/editor_graphics.hpp"
 #include "lumen/reconstruction.hpp"
 
 #include <algorithm>
@@ -247,6 +248,64 @@ struct VoxelExpectation {
     if (value == "edge") return EditorSelectionMode::Edge;
     if (value == "face") return EditorSelectionMode::Face;
     throw std::runtime_error("Unknown editor selection mode '" + value + "'");
+}
+
+[[nodiscard]] GraphicsBackend parseGraphicsBackend(
+    const std::string& value) {
+    if (value == "auto") return GraphicsBackend::Auto;
+    if (value == "vulkan") return GraphicsBackend::Vulkan;
+    if (value == "portable") return GraphicsBackend::Portable;
+    throw std::runtime_error("Unknown graphics backend '" + value + "'");
+}
+
+[[nodiscard]] GraphicsPresentation parseGraphicsPresentation(
+    const std::string& value) {
+    if (value == "vsync") return GraphicsPresentation::VSync;
+    if (value == "low-latency" || value == "low_latency") {
+        return GraphicsPresentation::LowLatency;
+    }
+    if (value == "uncapped") return GraphicsPresentation::Uncapped;
+    throw std::runtime_error(
+        "Unknown graphics presentation mode '" + value + "'");
+}
+
+[[nodiscard]] GraphicsAdapterType parseGraphicsAdapterType(
+    const std::string& value) {
+    if (value == "discrete") return GraphicsAdapterType::Discrete;
+    if (value == "integrated") return GraphicsAdapterType::Integrated;
+    if (value == "virtual") return GraphicsAdapterType::Virtual;
+    if (value == "cpu") return GraphicsAdapterType::Cpu;
+    if (value == "other") return GraphicsAdapterType::Other;
+    throw std::runtime_error("Unknown graphics adapter type '" + value + "'");
+}
+
+[[nodiscard]] GraphicsPreset parseGraphicsPreset(
+    const std::string& value) {
+    if (value == "custom") return GraphicsPreset::Custom;
+    if (value == "performance") return GraphicsPreset::Performance;
+    if (value == "balanced") return GraphicsPreset::Balanced;
+    if (value == "quality") return GraphicsPreset::Quality;
+    throw std::runtime_error("Unknown graphics preset '" + value + "'");
+}
+
+[[nodiscard]] std::vector<std::uint32_t> parseUnsignedList(
+    const std::string& value) {
+    std::vector<std::uint32_t> result;
+    std::istringstream input(value);
+    std::string part;
+    while (std::getline(input, part, ',')) {
+        const int parsed = parseInt(trim(part));
+        if (parsed <= 0) {
+            throw std::runtime_error(
+                "Graphics capability values must be positive");
+        }
+        result.push_back(static_cast<std::uint32_t>(parsed));
+    }
+    if (result.empty()) {
+        throw std::runtime_error(
+            "Graphics capability list may not be empty");
+    }
+    return result;
 }
 
 [[nodiscard]] std::string joinVertexIndices(
@@ -702,6 +761,11 @@ ScenarioRunResult runScenario(
     InMemoryWorldStore patchStore;
     ReconstructionCoordinator reconstruction(patchStore);
     EditorSession editor(patchStore);
+    GraphicsCapabilities graphicsCapabilities;
+    graphicsCapabilities.portableAvailable = true;
+    GraphicsPreferences graphicsRequested = defaultGraphicsPreferences();
+    GraphicsNormalization graphicsState = normalizeGraphicsPreferences(
+        graphicsRequested, graphicsCapabilities);
     std::string lastPatchDecision{"-"};
     std::string lastEditorDecision{"-"};
     std::string lastEditorFrontmost{"-"};
@@ -910,6 +974,97 @@ ScenarioRunResult runScenario(
                 } else if (event.action == "undo_patch") {
                     lastPatchDecision = reconstruction.undoAutomaticPatch()
                         ? "undone" : "nothing_to_undo";
+                } else if (event.action == "editor_graphics_adapter") {
+                    GraphicsAdapterCapabilities adapter;
+                    adapter.uuid = required(event.fields, "uuid");
+                    adapter.name = optional(
+                        event.fields, "name", adapter.uuid);
+                    adapter.type = parseGraphicsAdapterType(optional(
+                        event.fields, "type", "other"));
+                    const int videoMemoryMb = parseInt(optional(
+                        event.fields, "vram_mb", "0"));
+                    if (videoMemoryMb < 0) {
+                        throw std::runtime_error(
+                            "Graphics adapter VRAM may not be negative");
+                    }
+                    adapter.dedicatedVideoMemoryBytes =
+                        static_cast<std::uint64_t>(videoMemoryMb)
+                        * 1024ULL * 1024ULL;
+                    adapter.supportsVulkan = parseBool(optional(
+                        event.fields, "vulkan", "true"));
+                    adapter.supportsPresentation = parseBool(optional(
+                        event.fields, "present", "true"));
+                    adapter.portabilitySubset = parseBool(optional(
+                        event.fields, "portability", "false"));
+                    adapter.maxFramesInFlight =
+                        static_cast<std::uint32_t>(parseInt(optional(
+                            event.fields, "max_frames", "2")));
+                    adapter.msaaSampleCounts = parseUnsignedList(optional(
+                        event.fields, "msaa", "1"));
+                    adapter.presentationModes.clear();
+                    std::istringstream modes(optional(
+                        event.fields, "presentation", "vsync"));
+                    std::string mode;
+                    while (std::getline(modes, mode, ',')) {
+                        adapter.presentationModes.push_back(
+                            parseGraphicsPresentation(trim(mode)));
+                    }
+                    graphicsCapabilities.vulkanLoaderAvailable =
+                        parseBool(optional(
+                            event.fields, "loader", "true"));
+                    graphicsCapabilities.adapters.push_back(
+                        std::move(adapter));
+                    graphicsState = normalizeGraphicsPreferences(
+                        graphicsRequested, graphicsCapabilities);
+                } else if (event.action == "editor_graphics") {
+                    GraphicsPreferences staged = graphicsRequested;
+                    if (event.fields.contains("preset")) {
+                        staged = preferencesForPreset(
+                            parseGraphicsPreset(required(
+                                event.fields, "preset")),
+                            staged);
+                    }
+                    if (event.fields.contains("backend")) {
+                        staged.backend = parseGraphicsBackend(required(
+                            event.fields, "backend"));
+                    }
+                    if (event.fields.contains("gpu")) {
+                        staged.gpuUuid = required(event.fields, "gpu");
+                        if (staged.gpuUuid == "auto"
+                            || staged.gpuUuid == "-") {
+                            staged.gpuUuid.clear();
+                        }
+                    }
+                    if (event.fields.contains("presentation")) {
+                        staged.presentation = parseGraphicsPresentation(
+                            required(event.fields, "presentation"));
+                    }
+                    if (event.fields.contains("frames")) {
+                        staged.framesInFlight =
+                            static_cast<std::uint32_t>(parseInt(
+                                required(event.fields, "frames")));
+                    }
+                    if (event.fields.contains("render_scale")) {
+                        staged.renderScalePercent =
+                            static_cast<std::uint32_t>(parseInt(
+                                required(event.fields, "render_scale")));
+                    }
+                    if (event.fields.contains("msaa")) {
+                        staged.msaaSamples =
+                            static_cast<std::uint32_t>(parseInt(
+                                required(event.fields, "msaa")));
+                    }
+                    if (event.fields.contains("ui_scale")) {
+                        staged.uiScalePercent =
+                            static_cast<std::uint32_t>(parseInt(
+                                required(event.fields, "ui_scale")));
+                    }
+                    graphicsRequested = staged;
+                    graphicsState = normalizeGraphicsPreferences(
+                        graphicsRequested,
+                        graphicsCapabilities,
+                        parseBool(optional(
+                            event.fields, "force_portable", "false")));
                 } else if (event.action == "editor_entity") {
                     editor.placeComponent(parseEditorEntity(event.fields));
                 } else if (event.action == "editor_extrude") {
@@ -1236,6 +1391,31 @@ ScenarioRunResult runScenario(
                     const int wanted = parseInt(value);
                     passed = static_cast<int>(patchStore.snapshot().revision) == wanted;
                     actual = std::to_string(patchStore.snapshot().revision);
+                } else if (key == "graphics_backend") {
+                    actual = toString(graphicsState.effective.backend);
+                    passed = actual == value;
+                } else if (key == "graphics_gpu") {
+                    actual = graphicsState.effective.gpuUuid.empty()
+                        ? "-" : graphicsState.effective.gpuUuid;
+                    passed = actual == value;
+                } else if (key == "graphics_presentation") {
+                    actual = toString(graphicsState.effective.presentation);
+                    passed = actual == value;
+                } else if (key == "graphics_msaa") {
+                    actual = std::to_string(
+                        graphicsState.effective.msaaSamples);
+                    passed = actual == value;
+                } else if (key == "graphics_frames") {
+                    actual = std::to_string(
+                        graphicsState.effective.framesInFlight);
+                    passed = actual == value;
+                } else if (key == "graphics_render_scale") {
+                    actual = std::to_string(
+                        graphicsState.effective.renderScalePercent);
+                    passed = actual == value;
+                } else if (key == "graphics_fallback") {
+                    actual = graphicsState.fellBack ? "true" : "false";
+                    passed = actual == value;
                 } else if (key == "editor_revision") {
                     const int wanted = parseInt(value);
                     passed = static_cast<int>(patchStore.snapshot().revision) == wanted;

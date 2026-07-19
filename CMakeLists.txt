@@ -8,11 +8,25 @@ project(lumen_sight
 option(LUMEN_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(LUMEN_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(
+    LUMEN_BUILD_GRAPHICAL_EDITOR
+    "Build the SDL3/Vulkan graphical editor when its dependencies are available"
+    ON)
+option(
+    LUMEN_REQUIRE_GRAPHICAL_EDITOR
+    "Fail configuration instead of keeping the CLI when graphical dependencies are unavailable"
+    OFF)
+option(
     LUMEN_STATIC_MINGW_RUNTIME
     "Statically link the MinGW GCC runtimes to avoid PATH-dependent DLL conflicts"
     ON)
 
 function(lumen_target target)
+    cmake_parse_arguments(
+        LUMEN_TARGET
+        "DYNAMIC_MINGW_RUNTIME"
+        ""
+        ""
+        ${ARGN})
     target_include_directories(${target} PUBLIC include)
     target_compile_features(${target} PUBLIC cxx_std_20)
     if(MSVC)
@@ -40,6 +54,7 @@ function(lumen_target target)
     get_target_property(lumen_target_type ${target} TYPE)
     if(MINGW
        AND LUMEN_STATIC_MINGW_RUNTIME
+       AND NOT LUMEN_TARGET_DYNAMIC_MINGW_RUNTIME
        AND lumen_target_type STREQUAL "EXECUTABLE")
         target_link_options(${target} PRIVATE -static)
     endif()
@@ -70,12 +85,20 @@ add_library(lumen_editor_model src/editor.cpp)
 target_link_libraries(lumen_editor_model PUBLIC lumen_world)
 lumen_target(lumen_editor_model)
 
+add_library(lumen_editor_graphics src/editor_graphics.cpp)
+lumen_target(lumen_editor_graphics)
+
+add_library(lumen_editor_app src/editor_app.cpp)
+target_link_libraries(lumen_editor_app PUBLIC lumen_editor_model)
+lumen_target(lumen_editor_app)
+
 add_library(lumen_visibility INTERFACE)
 target_link_libraries(lumen_visibility INTERFACE lumen_core lumen_world)
 
 add_library(lumen_sim_support src/scenario.cpp)
 target_link_libraries(lumen_sim_support PUBLIC
-    lumen_visibility lumen_reconstruction lumen_adapters lumen_editor_model)
+    lumen_visibility lumen_reconstruction lumen_adapters
+    lumen_editor_model lumen_editor_graphics)
 lumen_target(lumen_sim_support)
 
 add_executable(lumen_sim src/main.cpp)
@@ -175,6 +198,26 @@ if(BUILD_TESTING)
         DISPLAY "World and editor behavior"
         COMMAND lumen_world_tests)
 
+    add_executable(lumen_editor_app_tests tests/editor_app_tests.cpp)
+    target_link_libraries(lumen_editor_app_tests PRIVATE lumen_editor_app)
+    lumen_target(lumen_editor_app_tests)
+    lumen_register_test(
+        NAME editor_app
+        SUITE editor
+        DISPLAY "Portable graphical editor application"
+        COMMAND lumen_editor_app_tests)
+
+    add_executable(
+        lumen_editor_graphics_tests tests/editor_graphics_tests.cpp)
+    target_link_libraries(
+        lumen_editor_graphics_tests PRIVATE lumen_editor_graphics)
+    lumen_target(lumen_editor_graphics_tests)
+    lumen_register_test(
+        NAME editor_graphics
+        SUITE editor
+        DISPLAY "Graphics preferences and adapter selection"
+        COMMAND lumen_editor_graphics_tests)
+
     lumen_register_test(
         NAME editor_smoke
         SUITE smoke
@@ -202,7 +245,8 @@ if(BUILD_TESTING)
         "08_person_zone_visibility|People and zone visibility"
         "09_person_path_transport|Person path playback"
         "10_person_path_visibility|Moving-person visibility"
-        "11_console_test_contract|Console scenario selection")
+        "11_console_test_contract|Console scenario selection"
+        "12_editor_graphics_preferences|Editor graphics preferences")
     foreach(scenario_entry IN LISTS LUMEN_SCENARIOS)
         string(REPLACE "|" ";" scenario_fields "${scenario_entry}")
         list(GET scenario_fields 0 scenario)

@@ -1,0 +1,29 @@
+# Graphics policy is adapter state, not project state. This headless scenario
+# supplies deterministic capabilities and proves normalization never touches
+# the authored world revision, undo history, or simulation state.
+world min=-2,0,-2 max=2,3,2
+camera id=fixture pos=0,2,-2
+zone id=fixture_zone min=-0.5,0,0 max=0.5,1,1 category=task on_ms=0 off_ms=1s
+
+at 0 editor_graphics_adapter uuid=integrated-gpu name="Integrated GPU" \
+    type=integrated vram_mb=8192 presentation=vsync,low-latency \
+    msaa=1,2,4 max_frames=3
+at 0 editor_graphics_adapter uuid=discrete-gpu name="Discrete GPU" \
+    type=discrete vram_mb=24576 presentation=vsync msaa=1,4 max_frames=2
+
+# A stale explicit UUID falls back to the highest-ranked presentation-capable
+# device. Unsupported presentation, MSAA, and queue-depth requests are reduced
+# independently and reported as an effective fallback.
+at 1 editor_graphics backend=vulkan gpu=removed-gpu \
+    presentation=low-latency frames=3 render_scale=125 msaa=8
+at 1 expect graphics_backend=vulkan graphics_gpu=discrete-gpu \
+    graphics_presentation=vsync graphics_frames=2 graphics_msaa=4 \
+    graphics_render_scale=125 graphics_fallback=true editor_revision=0
+
+# Portable mode remains available when Vulkan is absent or explicitly bypassed.
+# The performance preset reduces fill rate and software rendering owns one frame.
+at 2 editor_graphics backend=portable gpu=auto preset=performance \
+    presentation=vsync frames=1
+at 2 expect graphics_backend=portable graphics_gpu=- \
+    graphics_frames=1 graphics_msaa=1 graphics_render_scale=75 \
+    graphics_fallback=false editor_revision=0
