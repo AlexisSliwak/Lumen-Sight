@@ -405,5 +405,8 @@ alive. The server binds only to `127.0.0.1` and publishes a machine-readable
 `LUMEN_GUIDE_READY` address. If the preferred port is occupied it retries once
 with an operating-system-selected port. The console opens that exact address,
 keeps it visible if browser launch fails, supports `O` to reopen and `Q` or
-`Esc` to stop, and owns the child process until it exits. Returning to the
-dashboard therefore cannot orphan a guide server.
+`Esc` to stop, and owns the child process until it exits. Startup retains its
+bounded animation, but the ready screen is stable: unchanged server-monitor
+callbacks do not clear or repaint the terminal. Only a visible reopen, stop, or
+state transition redraws it. Returning to the dashboard therefore cannot
+orphan a guide server.

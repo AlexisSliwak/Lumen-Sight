@@ -2896,6 +2896,7 @@ private:
         }
 
         const auto progress = [&](const ProcessProgress& update) {
+            bool visibleStateChanged{};
             activity.elapsedMs = update.elapsedMs;
             activity.latestOutput =
                 latestActivityLine(update.outputTail);
@@ -2916,6 +2917,7 @@ private:
                           "to try again, or copy the address above. Press "
                           "Q / Esc to close the preview.";
                     activity.cancellable = false;
+                    visibleStateChanged = true;
                 }
             }
 
@@ -2931,6 +2933,7 @@ private:
                     : "The browser still could not open automatically. "
                       "Copy the address above into any browser, or press "
                       "Q / Esc to return.";
+                visibleStateChanged = true;
             } else if (action == GuideKeyAction::Stop) {
                 stopRequested = true;
                 cancelRequested.store(true);
@@ -2940,10 +2943,14 @@ private:
                 activity.detail =
                     "Stopping the private local preview safely.";
                 activity.cancellable = false;
+                visibleStateChanged = true;
             }
 
             if (terminal_.fancy()) {
-                renderActivityFrame(activity, ++animationFrame);
+                if (guideActivityRefreshRequired(
+                        activity.state, visibleStateChanged)) {
+                    renderActivityFrame(activity, ++animationFrame);
+                }
                 return;
             }
             if (guideUrl && !readyPrinted) {
@@ -3520,6 +3527,12 @@ std::optional<std::string> guideSiteUrlFromOutput(
     const int numericPort = std::stoi(port);
     if (numericPort < 1 || numericPort > 65535) return std::nullopt;
     return url;
+}
+
+bool guideActivityRefreshRequired(
+    ActivityState state,
+    bool visibleStateChanged) {
+    return state != ActivityState::Waiting || visibleStateChanged;
 }
 
 std::string renderActivityView(

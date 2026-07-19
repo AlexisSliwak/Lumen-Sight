@@ -112,6 +112,10 @@ struct CheckResult {
 [[nodiscard]] std::optional<std::string> guideSiteUrlFromOutput(
     const std::string& processOutput);
 
+[[nodiscard]] bool guideActivityRefreshRequired(
+    ActivityState state,
+    bool visibleStateChanged);
+
 [[nodiscard]] std::string summarizeInstallFailure(
     const std::string& installerOutput,
     const std::string& launchError,

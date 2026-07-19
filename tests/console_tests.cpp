@@ -406,6 +406,19 @@ void testGuideSiteReadinessParsing() {
             && rendered.find("Q / Esc")
                 != std::string::npos,
         "the live guide state should keep its URL and simple controls visible");
+
+    require(
+        lumen::console::guideActivityRefreshRequired(
+            lumen::console::ActivityState::Running, false),
+        "guide startup should keep its bounded activity animation");
+    require(
+        lumen::console::guideActivityRefreshRequired(
+            lumen::console::ActivityState::Waiting, true),
+        "a visible guide state transition should redraw once");
+    require(
+        !lumen::console::guideActivityRefreshRequired(
+            lumen::console::ActivityState::Waiting, false),
+        "an unchanged ready guide must not continuously repaint the terminal");
 }
 
 } // namespace

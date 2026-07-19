@@ -2,6 +2,10 @@
 
 ## 0.7.0
 
+- Stopped the open-guide CLI from clearing and repainting its entire ready
+  screen on every server-monitor heartbeat. Startup remains animated, while
+  the ready state redraws only for reopen, shutdown, or another visible state
+  transition.
 - Precomputed opened-entity Euler coefficients once per bounds or evaluated-mesh
   operation, replacing repeated trigonometric calls for every box corner and
   every rendered mesh vertex while preserving the X/Y/Z transform order.

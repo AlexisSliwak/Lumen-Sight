@@ -129,8 +129,10 @@ browser, or `Q`/`Esc` to close the preview and return. If the usual port is
 busy, Lumen selects a free one automatically. If a browser cannot be opened,
 the address remains available to copy. The preview listens only on
 `127.0.0.1`, stays attached to the dashboard, and leaves no background server
-behind. Missing Node.js/npm uses the same guided package-manager setup as a
-complete test run.
+behind. After the guide is ready, its CLI screen stays stable instead of
+clearing and repainting on background server heartbeats; it redraws only for a
+visible reopen, close, or state change. Missing Node.js/npm uses the same
+guided package-manager setup as a complete test run.
 
 The native viewport opens on an editable rectangular home with a floor,
 ceiling, four wall assemblies, a teal hinged door, tracking camera, detected

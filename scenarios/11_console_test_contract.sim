@@ -10,6 +10,8 @@
 # resumes the pending check without affecting deterministic scenario state. The
 # loopback-only, managed guide preview and browser handoff likewise remain in
 # the console adapter and cannot participate in deterministic world behavior.
+# Once its ready address is visible, unchanged server-monitor heartbeats do not
+# repaint the terminal; only a visible reopen, stop, or state transition does.
 # Keeping this fast makes filtered runs useful as a first check.
 world min=0,0,0 max=10,3,10
 camera id=desk_camera pos=1,2,5
