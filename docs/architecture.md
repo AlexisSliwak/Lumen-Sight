@@ -215,9 +215,12 @@ display DPI. The Vulkan dock host and viewport backgrounds are transparent, so
 that later UI recording cannot cover the composite; docked tool panels retain
 their opaque graphite backgrounds. Opaque triangles write depth first,
 translucent triangles are sorted far-to-near with depth writes disabled, and
-lines depth-test without modifying the depth buffer. Live presentation and
-quality changes drain outstanding overlay work, replace the Vulkan state
-serially, and attempt to restore the prior state if initialization fails.
+lines depth-test without modifying the depth buffer. The Vulkan smoke path
+inspects a grid of viewport samples in the generated ImGui triangles and fails
+if opaque UI geometry covers every sample, supplementing frame-presentation
+checks with a compositor-ordering invariant. Live presentation and quality
+changes drain outstanding overlay work, replace the Vulkan state serially, and
+attempt to restore the prior state if initialization fails.
 Backend, GPU, and UI scale selections are persisted for restart so
 window/backend ownership changes cannot partially apply. The steady frame loop
 does not call `vkDeviceWaitIdle`. Minimized windows skip rendering, and

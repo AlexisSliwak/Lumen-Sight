@@ -70,7 +70,8 @@ UI scale, Performance/Balanced/Quality presets, Apply/Revert, and live
 telemetry. Preferences are per-user rather than project data. Developers can
 inspect negotiation with `lumen_editor_native --graphics-info` or validate
 three frames with
-`lumen_editor_native --smoke-test --renderer=portable|vulkan`. The graphical
+`lumen_editor_native --smoke-test --renderer=portable|vulkan`; the Vulkan path
+also rejects an opaque ImGui layer covering the viewport. The graphical
 dependencies are installed from the root `vcpkg.json`; reviewed Vulkan 1.1
 SPIR-V is embedded instead of requiring builders to compile glslang. macOS GPU
 rendering also needs an installed MoltenVK runtime. The portable SDL/ImGui

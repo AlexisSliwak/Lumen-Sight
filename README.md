@@ -162,6 +162,10 @@ lumen_editor_native --graphics-info
 lumen_editor_native --smoke-test --renderer=portable|vulkan
 ```
 
+The Vulkan smoke path also samples the generated ImGui geometry and fails when
+an opaque UI layer covers the 3D viewport, guarding the compositor ordering
+that presentation-only checks cannot observe.
+
 The command-line editor remains a deterministic low-level voxel and transaction
 shell. Its `step` command advances virtual time and never reads a wall clock.
 
