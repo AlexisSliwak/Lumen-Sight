@@ -54,9 +54,12 @@ color, and `LUMEN_PLAIN=1` switches to the numbered line interface.
 `npm run build` copies the reviewed static sources into `dist/`. The build uses
 only Node.js built-ins and makes no network requests. The `.openai` project
 identity is retained for provenance, but this guide is intentionally delivered
-and tested locally.
+and tested locally. The build also includes the guide's Light Engine social
+preview card for rich link unfurls and a deterministic Sites worker that serves
+the same reviewed HTML, CSS, JavaScript, and image without adding a backend.
 
-The v0.7 walkthrough covers the traditional editor menu, Blender-inspired
+The v0.7 walkthrough covers the interactive mobile-capture guide, traditional
+editor menu, Blender-inspired
 Object Explorer, opaque filled geometry, eight editor tools including Knife and
 PATH, six primitive shapes, multi-part people with programmable position and
 gaze routes, the deterministic bottom timeline, direct zone sight lines, stable
@@ -68,4 +71,8 @@ without changing depth ownership.
 The capture/reconstruction section distinguishes the implemented simulator from
 the production adapter contract. The built-in inference fixture does not read
 camera pixels, no person/pose model is installed, and no image-to-light bridge
-is presented as complete.
+is presented as complete. The mobile section mirrors the current Flutter screen:
+operators can try capture and offline state changes, then follow the documented
+launch, pairing-state, walkthrough, and finish-pass workflow. It explicitly
+labels camera pixels, production credentials, platform AR bindings, and person
+detection as future adapter work.

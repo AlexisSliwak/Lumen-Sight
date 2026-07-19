@@ -19,12 +19,17 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /<title>Light Engine — Spatial Twin Guide<\/title>/);
   assert.match(
     html,
+    /property="og:image" content="https:\/\/lumensight-operator-guide\.sliwakalexis\.chatgpt\.site\/og-v2\.png"/,
+  );
+  assert.match(
+    html,
     new RegExp(`SPATIAL TWIN / v${packageVersion.replaceAll(".", "\\.")}`),
   );
   assert.match(html, /A world without floors/);
   assert.match(html, /Build it\. Scan it\.<br><em>Simulate everything\.<\/em>/);
   assert.match(html, /id="quickstart"/);
   assert.match(html, /id="world-model"/);
+  assert.match(html, /id="mobile"/);
   assert.match(html, /id="editor"/);
   assert.match(html, /id="simulation"/);
   assert.match(html, /\.\/build\/lumen\.exe/);
@@ -65,6 +70,13 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /latest useful output/);
   assert.match(html, /cancellation guidance/);
   assert.match(html, /mobile package preparation/);
+  assert.match(html, /START WALKTHROUGH/);
+  assert.match(html, /Finish This Pass/);
+  assert.match(html, /FULL-QUALITY FRAMES ARE SAFE ON THIS DEVICE/);
+  assert.match(html, /flutter pub get/);
+  assert.match(html, /flutter run/);
+  assert.match(html, /Current scope:/);
+  assert.match(html, /Camera pixels, production pairing credentials/);
   assert.match(html, /Browser, installer, and editor handoffs/);
   assert.match(html, /next action/);
   assert.doesNotMatch(html, /restart (?:Codex|the console)/i);
@@ -182,20 +194,27 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(css, /\.snap-readout/);
   assert.match(css, /\.person-path/);
   assert.match(css, /\.timeline/);
+  assert.match(css, /\.phone-shell/);
+  assert.match(css, /grid-template-columns: repeat\(3, minmax\(0, 1fr\)\)/);
   assert.match(script, /navigator\.clipboard/);
   assert.match(script, /aria-live/);
   assert.match(script, /ArrowRight/);
   assert.match(script, /candidate\.tabIndex/);
   assert.match(script, /IntersectionObserver/);
+  assert.match(script, /renderMobileDemo/);
+  assert.match(script, /mobileDemo\.offline/);
+  assert.match(script, /FINISH THIS PASS/);
   assert.doesNotMatch(html + css + script, /codex-preview|database|Sign in/);
 });
 
-test("contains only local static assets and no server runtime", async () => {
+test("contains only local static assets and no application backend", async () => {
   const html = await readFile(new URL("dist/index.html", root), "utf8");
   assert.doesNotMatch(html, /https?:\/\/[^"]+\.(js|css)/);
   assert.doesNotMatch(html, /<script[^>]+type="module"[^>]+src="https:/);
   await access(new URL("dist/styles.css", root));
   await access(new URL("dist/app.js", root));
+  await access(new URL("dist/og-v2.png", root));
+  await access(new URL("dist/server/index.js", root));
   assert.ok((await stat(new URL("dist/index.html", root))).size > 20_000);
   await assert.rejects(access(new URL("app/chatgpt-auth.ts", root)));
   await assert.rejects(access(new URL("db/schema.ts", root)));

@@ -1,4 +1,4 @@
-import { cp, mkdir, rm } from "node:fs/promises";
+import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 
 const root = new URL("../", import.meta.url);
 const dist = new URL("dist/", root);
@@ -10,4 +10,57 @@ await Promise.all(
     cp(new URL(name, root), new URL(name, dist)),
   ),
 );
+await cp(new URL("public/", root), dist, { recursive: true });
+
+const [html, css, script, socialCard] = await Promise.all([
+  readFile(new URL("index.html", root), "utf8"),
+  readFile(new URL("styles.css", root), "utf8"),
+  readFile(new URL("app.js", root), "utf8"),
+  readFile(new URL("public/og-v2.png", root)),
+]);
+const textRoutes = [
+  ["/", ["text/html; charset=utf-8", html]],
+  ["/index.html", ["text/html; charset=utf-8", html]],
+  ["/styles.css", ["text/css; charset=utf-8", css]],
+  ["/app.js", ["text/javascript; charset=utf-8", script]],
+];
+const worker = `const TEXT_ROUTES = new Map(${JSON.stringify(textRoutes)});
+const SOCIAL_CARD = ${JSON.stringify(socialCard.toString("base64"))};
+const securityHeaders = {
+  "Content-Security-Policy": "default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+  "Referrer-Policy": "no-referrer",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+};
+export default {
+  async fetch(request) {
+    const { pathname } = new URL(request.url);
+    const textRoute = TEXT_ROUTES.get(pathname);
+    if (textRoute) {
+      const [contentType, body] = textRoute;
+      return new Response(request.method === "HEAD" ? null : body, {
+        headers: { ...securityHeaders, "Content-Type": contentType },
+      });
+    }
+    if (pathname === "/og-v2.png") {
+      const bytes = Uint8Array.from(atob(SOCIAL_CARD), (character) =>
+        character.charCodeAt(0),
+      );
+      return new Response(request.method === "HEAD" ? null : bytes, {
+        headers: {
+          ...securityHeaders,
+          "Cache-Control": "public, max-age=86400",
+          "Content-Type": "image/png",
+        },
+      });
+    }
+    return new Response("Not found", {
+      status: 404,
+      headers: { ...securityHeaders, "Content-Type": "text/plain; charset=utf-8" },
+    });
+  },
+};
+`;
+await mkdir(new URL("server/", dist), { recursive: true });
+await writeFile(new URL("server/index.js", dist), worker);
 console.log("Static guide built in guide-site/dist");

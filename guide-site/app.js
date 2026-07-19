@@ -144,3 +144,54 @@ if (scene && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
     scene.style.transform = "";
   });
 }
+
+const mobileDemo = {
+  capturing: false,
+  offline: false,
+  frames: 0,
+};
+const mobileNetwork = document.querySelector("[data-mobile-network]");
+const mobileCapture = document.querySelector("[data-mobile-capture]");
+const mobileGuidance = document.querySelector("[data-mobile-guidance]");
+const mobileDetail = document.querySelector("[data-mobile-detail]");
+const mobileOverlap = document.querySelector("[data-mobile-overlap]");
+const mobileFrames = document.querySelector("[data-mobile-frames]");
+const mobileSpoolLabel = document.querySelector("[data-mobile-spool-label]");
+const mobileSpool = document.querySelector("[data-mobile-spool]");
+const mobileOffline = document.querySelector("[data-mobile-offline]");
+
+const renderMobileDemo = () => {
+  if (!mobileNetwork || !mobileCapture) return;
+  mobileNetwork.setAttribute("aria-pressed", String(mobileDemo.offline));
+  mobileNetwork.querySelector("b").textContent =
+    mobileDemo.offline ? "OFFLINE" : "PAIRED";
+  mobileCapture.setAttribute("aria-pressed", String(mobileDemo.capturing));
+  mobileCapture.querySelector("b").textContent =
+    mobileDemo.capturing ? "FINISH THIS PASS" : "START WALKTHROUGH";
+  mobileGuidance.textContent = mobileDemo.capturing
+    ? "MOVE SLOWLY AROUND THE SPACE"
+    : "READY FOR A NEW PASS";
+  mobileDetail.textContent = mobileDemo.capturing
+    ? "Keep previous surfaces in view. Depth and pose are stable."
+    : mobileDemo.offline
+      ? "Frames are safe on this device and will resume uploading later."
+      : "The worker is paired. Capture can continue without a connection.";
+  mobileOverlap.textContent = mobileDemo.frames ? "72%" : "—";
+  mobileFrames.textContent = String(mobileDemo.frames);
+  mobileSpoolLabel.textContent = mobileDemo.offline ? "SPOOLED" : "UPLOADED";
+  mobileSpool.textContent = String(mobileDemo.frames);
+  mobileOffline.hidden = !mobileDemo.offline;
+};
+
+mobileNetwork?.addEventListener("click", () => {
+  mobileDemo.offline = !mobileDemo.offline;
+  renderMobileDemo();
+});
+
+mobileCapture?.addEventListener("click", () => {
+  mobileDemo.capturing = !mobileDemo.capturing;
+  if (mobileDemo.capturing) mobileDemo.frames += 24;
+  renderMobileDemo();
+});
+
+renderMobileDemo();

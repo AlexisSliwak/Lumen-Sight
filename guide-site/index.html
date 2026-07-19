@@ -5,6 +5,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#09101b">
     <meta name="description" content="Build, scan, edit, and simulate the Light Engine continuous spatial twin without physical hardware.">
+    <meta property="og:title" content="Light Engine — Spatial Twin Guide">
+    <meta property="og:description" content="Build, scan, edit, and simulate a continuous spatial twin—including guided mobile capture.">
+    <meta property="og:type" content="website">
+    <meta property="og:image" content="https://lumensight-operator-guide.sliwakalexis.chatgpt.site/og-v2.png">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:image" content="https://lumensight-operator-guide.sliwakalexis.chatgpt.site/og-v2.png">
     <title>Light Engine — Spatial Twin Guide</title>
     <link rel="stylesheet" href="styles.css">
     <script src="app.js" defer></script>
@@ -20,6 +26,7 @@
         <a href="#quickstart">Start</a>
         <a href="#world-model">World</a>
         <a href="#capture">Capture</a>
+        <a href="#mobile">Mobile</a>
         <a href="#editor">Editor</a>
         <a href="#simulation">Simulate</a>
       </nav>
@@ -28,7 +35,7 @@
 
     <aside class="progress-rail" aria-label="Reading progress">
       <span class="rail-line"><i id="reading-progress"></i></span>
-      <span>01</span><span>08</span>
+      <span>01</span><span>09</span>
     </aside>
 
     <main id="main">
@@ -115,7 +122,16 @@
         </div>
         <div class="success-strip">
           <span class="pulse"></span>
-          <p><strong>Expected:</strong> 18 tests pass and the dashboard says “Everything looks good.” Every long operation uses explicit RUNNING, WAITING FOR YOU, DONE, NEEDS ATTENTION, or CANCELLED states. Compiled checks, guide tests, mobile package preparation, and Flutter tests show a live heartbeat, elapsed time, overall step, latest useful output, and cancellation guidance. Browser, installer, and editor handoffs remain visibly waiting until the next action is clear. If Node.js/npm or Flutter is missing, the dashboard lists relevant package managers, marks each installed or not installed, and shows the exact command and source before separately confirming manager setup or dependency installation. Windows requests administrator permission through its standard security prompt when required and elevates only protected machine-scoped Chocolatey. Download progress stays visible, and failed installs show their reason, exit code, available log path, and next action. WinGet lets its package installer own any UAC prompt. After an install, Lumen reloads the machine and user PATH, preserves the current process paths, rescans known manager locations, and continues the pending check in the same console. An external parent terminal keeps its own environment until that shell refreshes it, but Codex never needs a full restart. An official manual setup option remains available.</p>
+          <div>
+            <p><strong>Expected:</strong> 18 tests pass and the dashboard says “Everything looks good.” Long operations always show a named state, progress, elapsed time, useful output, and the next action.</p>
+            <details>
+              <summary>Dependency and installer behavior</summary>
+              <p>Compiled checks, guide tests, mobile package preparation, and Flutter tests show a live heartbeat, overall step, latest useful output, and cancellation guidance. Browser, installer, and editor handoffs remain visibly waiting until the next action is clear.</p>
+              <p>If Node.js/npm or Flutter is missing, the dashboard lists relevant package managers, marks each installed or not installed, and shows the exact command and source before separately confirming manager setup or dependency installation. RUNNING, WAITING FOR YOU, DONE, NEEDS ATTENTION, or CANCELLED remain explicit.</p>
+              <p>Windows requests administrator permission through its standard security prompt when required and elevates only protected machine-scoped Chocolatey. Download progress stays visible, and failed installs show their reason, exit code, available log path, and next action. WinGet lets its package installer own any UAC prompt.</p>
+              <p>After an install, Lumen reloads the machine and user PATH, preserves the current process paths, rescans known manager locations, and continues the pending check in the same console. An external parent terminal keeps its own environment until that shell refreshes it, but Codex never needs a full restart. An official manual setup option remains available.</p>
+            </details>
+          </div>
         </div>
       </section>
 
@@ -293,8 +309,81 @@
         </div>
       </section>
 
+      <section class="section mobile-section" id="mobile">
+        <div class="section-number inverse">05 / MOBILE CAPTURE</div>
+        <div class="section-intro inverse">
+          <h2>Walk the room.<br>Keep every frame.</h2>
+          <p>
+            The capture app guides a slow pass around the space, shows coarse
+            reconstruction progress, and keeps full-quality frames on the phone
+            until the worker acknowledges them. Use the working demo below to
+            learn the two controls that matter during a capture.
+          </p>
+        </div>
+        <div class="mobile-guide">
+          <div class="phone-stage">
+            <div class="phone-shell" aria-label="Interactive preview of the Light Engine Capture mobile app">
+              <div class="phone-speaker" aria-hidden="true"></div>
+              <div class="phone-screen">
+                <div class="mobile-appbar">
+                  <span class="mobile-app-icon" aria-hidden="true">LE</span>
+                  <span><strong>LIGHT ENGINE</strong><small>GUIDED SPATIAL CAPTURE</small></span>
+                  <button class="network-toggle" type="button" data-mobile-network aria-pressed="false" aria-label="Simulate network state">
+                    <span aria-hidden="true">●</span><b>PAIRED</b>
+                  </button>
+                </div>
+                <div class="mobile-preview">
+                  <div class="mobile-grid" aria-hidden="true"></div>
+                  <div class="mobile-surface" aria-hidden="true"></div>
+                  <div class="mobile-point camera" aria-hidden="true"></div>
+                  <div class="mobile-point target" aria-hidden="true"></div>
+                  <div class="guidance-card" aria-live="polite">
+                    <span class="guidance-icon" aria-hidden="true">✓</span>
+                    <span><strong data-mobile-guidance>READY FOR A NEW PASS</strong><small data-mobile-detail>The worker is paired. Capture can continue without a connection.</small></span>
+                  </div>
+                  <div class="mobile-controls">
+                    <div class="mobile-metrics" aria-label="Capture metrics">
+                      <span><small>OVERLAP</small><strong data-mobile-overlap>—</strong></span>
+                      <span><small>FRAMES</small><strong data-mobile-frames>0</strong></span>
+                      <span><small data-mobile-spool-label>UPLOADED</small><strong data-mobile-spool>0</strong></span>
+                    </div>
+                    <button class="capture-toggle" type="button" data-mobile-capture aria-pressed="false">
+                      <span aria-hidden="true">●</span><b>START WALKTHROUGH</b>
+                    </button>
+                    <p class="offline-note" data-mobile-offline hidden>OFFLINE — FULL-QUALITY FRAMES ARE SAFE ON THIS DEVICE</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <p class="demo-caption"><span></span> Interactive guide preview — try Start Walkthrough and the Paired control.</p>
+          </div>
+          <div class="mobile-steps">
+            <p class="kicker">USE THE APP</p>
+            <ol>
+              <li>
+                <span>01</span>
+                <div><h3>Launch the capture screen</h3><p>From <code>mobile/</code>, run <code>flutter pub get</code> once and then <code>flutter run</code>. Choose <b>Run Everything</b> in the Lumen dashboard when you only need to verify the app.</p></div>
+              </li>
+              <li>
+                <span>02</span>
+                <div><h3>Check the worker state</h3><p>A green <b>Paired</b> control means previews can sync. If it turns orange and says <b>Offline</b>, keep scanning—the phone continues spooling full-quality frames locally.</p></div>
+              </li>
+              <li>
+                <span>03</span>
+                <div><h3>Start a walkthrough</h3><p>Tap <b>Start Walkthrough</b>, then move slowly around the room. Keep previously seen surfaces in view and follow the guidance card instead of chasing frame count.</p></div>
+              </li>
+              <li>
+                <span>04</span>
+                <div><h3>Finish the pass</h3><p>Watch overlap, frame, and upload or spool counts. Tap <b>Finish This Pass</b> when coverage is complete. Acknowledged frames leave the spool; newer preview revisions replace stale coarse geometry.</p></div>
+              </li>
+            </ol>
+            <p class="implementation-note"><strong>Current scope:</strong> the Flutter screen, quality guidance, offline state, spool, and preview recovery are implemented and simulator-driven. Camera pixels, production pairing credentials, ARKit/ARCore bindings, and person detection remain platform-adapter work.</p>
+          </div>
+        </div>
+      </section>
+
       <section class="section editor-section" id="editor">
-        <div class="section-number inverse">05 / CREATIVE EDITOR</div>
+        <div class="section-number inverse">06 / CREATIVE EDITOR</div>
         <div class="section-intro inverse">
           <h2>Advanced creative mode,<br>with engineering memory.</h2>
           <p>
@@ -457,13 +546,13 @@
       </section>
 
       <section class="section warm" id="commands">
-        <div class="section-number">06 / COMMAND MAP</div>
+        <div class="section-number">07 / COMMAND MAP</div>
         <div class="section-intro">
           <h2>Fast hands.<br>Clear intent.</h2>
           <p>The default bindings favor familiar 3D-editor muscle memory. Movement keys are reconciled after menu and toolbar interactions, preventing latched camera velocity. Horizontal FOV remains constant as the window widens, reducing vertical coverage without stretching the world. Filled objects and camera-following XY, XZ, and YZ grids are clipped against the complete camera frustum; a surface touching the camera uses a clipped translucent overlay.</p>
         </div>
         <div class="key-map">
-          <div class="movement-keys">
+          <div class="movement-keys" role="img" aria-label="Camera movement keys: W forward, A left, S back, D right, Q down, and E up">
             <span class="key q">Q<small>DOWN</small></span>
             <span class="key w">W<small>FORWARD</small></span>
             <span class="key e">E<small>UP</small></span>
@@ -488,7 +577,7 @@
       </section>
 
       <section class="section light" id="simulation">
-        <div class="section-number">07 / HARDWARE-FREE SIMULATION</div>
+        <div class="section-number">08 / HARDWARE-FREE SIMULATION</div>
         <div class="section-intro">
           <h2>Inject the event<br>where it matters.</h2>
           <p>
@@ -550,7 +639,7 @@ at 175ms expect light=above:on command=above:on</code></pre>
       </section>
 
       <section class="section dark" id="operations">
-        <div class="section-number inverse">08 / OPERATIONS</div>
+        <div class="section-number inverse">09 / OPERATIONS</div>
         <div class="section-intro inverse">
           <h2>Local by default.<br>Explicit at every boundary.</h2>
           <p>
