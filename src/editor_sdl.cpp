@@ -18,6 +18,9 @@ int main() {
 #include <SDL3/SDL_main.h>
 
 #include <imgui.h>
+#if defined(IMGUI_HAS_DOCK)
+#include <imgui_internal.h>
+#endif
 #if __has_include(<imgui_impl_sdl3.h>)
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_sdlrenderer3.h>
@@ -70,6 +73,26 @@ namespace {
 constexpr int kInitialWidth = 1440;
 constexpr int kInitialHeight = 900;
 constexpr double kFixedStepSeconds = 1.0 / 120.0;
+#if defined(IMGUI_HAS_DOCK)
+// Changing this name intentionally invalidates an older default workspace
+// without discarding unrelated ImGui settings.
+constexpr char kWorkspaceDockspaceName[] =
+    "LumenSight.Workspace.Dockspace.v2";
+#endif
+
+#if defined(__APPLE__)
+constexpr char kNewShortcut[] = "Cmd+N";
+constexpr char kOpenShortcut[] = "Cmd+O";
+constexpr char kSaveShortcut[] = "Cmd+S";
+constexpr char kUndoShortcut[] = "Cmd+Z";
+constexpr char kRedoShortcut[] = "Cmd+Y";
+#else
+constexpr char kNewShortcut[] = "Ctrl+N";
+constexpr char kOpenShortcut[] = "Ctrl+O";
+constexpr char kSaveShortcut[] = "Ctrl+S";
+constexpr char kUndoShortcut[] = "Ctrl+Z";
+constexpr char kRedoShortcut[] = "Ctrl+Y";
+#endif
 
 struct ProjectedVertex {
     float x{};
@@ -857,11 +880,15 @@ private:
     bool running_{true};
     bool middleLook_{};
     bool requestClose_{};
-    bool showOptions_{true};
+    bool showOptions_{};
     bool showOutliner_{true};
     bool showInspector_{true};
     bool showDemo_{};
     bool openViewportContextMenu_{};
+    bool resetWorkspaceLayout_{};
+    bool viewportVisible_{};
+    bool viewportFocused_{};
+    bool viewportHovered_{};
     bool graphicsApplyPending_{};
     bool graphicsRestartRequired_{};
     std::string notification_;
@@ -1019,8 +1046,8 @@ private:
     [[nodiscard]] SDL_Window* createWindow(SDL_WindowFlags flags) {
         return SDL_CreateWindow(
             application_.windowTitle().c_str(),
-            static_cast<int>(static_cast<float>(kInitialWidth) * dpiScale_),
-            static_cast<int>(static_cast<float>(kInitialHeight) * dpiScale_),
+            kInitialWidth,
+            kInitialHeight,
             flags | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
                 | SDL_WINDOW_HIDDEN);
     }
@@ -1258,17 +1285,25 @@ private:
     void handleShortcut(SDL_Keycode key, SDL_Keymod modifiers) {
         ImGuiIO& io = ImGui::GetIO();
         if (io.WantTextInput) return;
-        const bool control = (modifiers & SDL_KMOD_CTRL) != 0;
+#if defined(__APPLE__)
+        const bool primary = (modifiers & SDL_KMOD_GUI) != 0;
+#else
+        const bool primary = (modifiers & SDL_KMOD_CTRL) != 0;
+#endif
         const bool alternate = (modifiers & SDL_KMOD_ALT) != 0;
         const bool shift = (modifiers & SDL_KMOD_SHIFT) != 0;
+        const bool viewportReady =
+            viewportVisible_ && viewportFocused_
+            && !ImGui::IsPopupOpen(
+                nullptr, ImGuiPopupFlags_AnyPopup);
         if (key == SDLK_APPLICATION || key == SDLK_MENU
             || (key == SDLK_F10 && shift)) {
-            openViewportContextMenu_ = true;
+            if (viewportReady) openViewportContextMenu_ = true;
             return;
         }
         const bool digitKey = key >= SDLK_1 && key <= SDLK_8;
         const bool commandKey =
-            (control
+            (primary
              && (key == SDLK_S || key == SDLK_O || key == SDLK_N
                  || key == SDLK_Z || key == SDLK_Y))
             || (alternate && (key == SDLK_H || digitKey))
@@ -1282,23 +1317,35 @@ private:
             || (key >= SDLK_F1 && key <= SDLK_F4)
             || key == SDLK_P || key == SDLK_LEFTBRACKET
             || key == SDLK_RIGHTBRACKET || key == SDLK_GRAVE;
+        const bool globalCommand =
+            primary
+            && (key == SDLK_S || key == SDLK_O || key == SDLK_N
+                || key == SDLK_Z || key == SDLK_Y);
+        const bool cancellingViewportAction =
+            key == SDLK_ESCAPE
+            && (viewportInteraction_ != ViewportInteraction::None
+                || snapStage_ != SnapStage::Inactive);
+        if (commandKey && !globalCommand && !viewportReady
+            && !cancellingViewportAction) {
+            return;
+        }
         if (commandKey && key != SDLK_ESCAPE) {
             if (snapStage_ != SnapStage::Inactive) cancelSnap();
             cancelViewportInteraction();
         }
-        if (control && key == SDLK_S) {
+        if (primary && key == SDLK_S) {
             requestSave(false);
-        } else if (control && key == SDLK_O) {
+        } else if (primary && key == SDLK_O) {
             requestOpen();
-        } else if (control && key == SDLK_N) {
+        } else if (primary && key == SDLK_N) {
             if (confirmDiscardOrSave(
                     "creating a new layout",
                     DeferredFileAction::NewLayout)) {
                 application_.newDefaultHome();
             }
-        } else if (control && key == SDLK_Z) {
+        } else if (primary && key == SDLK_Z) {
             application_.undo();
-        } else if (control && key == SDLK_Y) {
+        } else if (primary && key == SDLK_Y) {
             application_.redo();
         } else if (alternate && key == SDLK_H) {
             application_.showAllHidden();
@@ -1386,6 +1433,10 @@ private:
         ImGuiIO& io = ImGui::GetIO();
         lumen::EditorMovementInput input;
         if (!io.WantTextInput
+            && viewportVisible_
+            && viewportFocused_
+            && !ImGui::IsPopupOpen(
+                nullptr, ImGuiPopupFlags_AnyPopup)
             && viewportInteraction_ == ViewportInteraction::None) {
             input.right =
                 (ImGui::IsKeyDown(ImGuiKey_D) ? 1.0 : 0.0)
@@ -1432,13 +1483,77 @@ private:
         ImGui::NewFrame();
     }
 
-    void drawEditor() {
 #if defined(IMGUI_HAS_DOCK)
+    void buildDefaultWorkspace(
+        ImGuiID dockspaceId,
+        const ImGuiViewport& viewport) {
+        ImGui::DockBuilderRemoveNode(dockspaceId);
+        const ImGuiDockNodeFlags workspaceFlags =
+            static_cast<ImGuiDockNodeFlags>(
+                ImGuiDockNodeFlags_DockSpace)
+            | static_cast<ImGuiDockNodeFlags>(
+                ImGuiDockNodeFlags_PassthruCentralNode);
+        ImGui::DockBuilderAddNode(
+            dockspaceId, workspaceFlags);
+        ImGui::DockBuilderSetNodePos(dockspaceId, viewport.WorkPos);
+        ImGui::DockBuilderSetNodeSize(dockspaceId, viewport.WorkSize);
+
+        ImGuiID center = dockspaceId;
+        const ImGuiID timeline = ImGui::DockBuilderSplitNode(
+            center, ImGuiDir_Down, 0.20F, nullptr, &center);
+        const ImGuiID right = ImGui::DockBuilderSplitNode(
+            center, ImGuiDir_Right, 0.25F, nullptr, &center);
+        ImGuiID objectExplorer = right;
+        const ImGuiID inspector = ImGui::DockBuilderSplitNode(
+            objectExplorer, ImGuiDir_Down, 0.58F,
+            nullptr, &objectExplorer);
+
+        // Clear the malformed floating-window settings produced by older
+        // shells before assigning the versioned workspace.
+        ImGui::ClearWindowSettings("Viewport");
+        ImGui::ClearWindowSettings("Object Explorer");
+        ImGui::ClearWindowSettings("Inspector");
+        ImGui::ClearWindowSettings("Timeline");
+        ImGui::ClearWindowSettings("Graphics Options");
+        ImGui::DockBuilderDockWindow("Viewport", center);
+        ImGui::DockBuilderDockWindow(
+            "Object Explorer", objectExplorer);
+        ImGui::DockBuilderDockWindow("Inspector", inspector);
+        ImGui::DockBuilderDockWindow("Timeline", timeline);
+        ImGui::DockBuilderFinish(dockspaceId);
+
+        showOutliner_ = true;
+        showInspector_ = true;
+        showOptions_ = false;
+    }
+
+    void drawWorkspaceDockspace() {
+        const ImGuiViewport* viewport = ImGui::GetMainViewport();
+        const ImGuiID dockspaceId =
+            ImHashStr(kWorkspaceDockspaceName);
+        const bool missing =
+            ImGui::DockBuilderGetNode(dockspaceId) == nullptr;
+        const bool rebuild = missing || resetWorkspaceLayout_;
+        const bool explicitlyReset = resetWorkspaceLayout_;
+        resetWorkspaceLayout_ = false;
+
         ImGui::DockSpaceOverViewport(
-            0, ImGui::GetMainViewport(),
+            dockspaceId, viewport,
             ImGuiDockNodeFlags_PassthruCentralNode);
+        if (rebuild) {
+            buildDefaultWorkspace(dockspaceId, *viewport);
+            if (explicitlyReset) {
+                notification_ = "Workspace layout reset";
+            }
+        }
+    }
 #endif
+
+    void drawEditor() {
         drawMainMenu();
+#if defined(IMGUI_HAS_DOCK)
+        drawWorkspaceDockspace();
+#endif
         drawViewport();
         if (showOutliner_) drawOutliner();
         if (showInspector_) drawInspector();
@@ -1452,15 +1567,19 @@ private:
     void drawMainMenu() {
         if (!ImGui::BeginMainMenuBar()) return;
         if (ImGui::BeginMenu("File")) {
-            if (ImGui::MenuItem("New Default Home", "Ctrl+N")
+            if (ImGui::MenuItem("New Default Home", kNewShortcut)
                 && confirmDiscardOrSave(
                     "creating a new layout",
                     DeferredFileAction::NewLayout)) {
                 application_.newDefaultHome();
             }
-            if (ImGui::MenuItem("Open Layout...", "Ctrl+O")) requestOpen();
+            if (ImGui::MenuItem("Open Layout...", kOpenShortcut)) {
+                requestOpen();
+            }
             ImGui::Separator();
-            if (ImGui::MenuItem("Save", "Ctrl+S")) requestSave(false);
+            if (ImGui::MenuItem("Save", kSaveShortcut)) {
+                requestSave(false);
+            }
             if (ImGui::MenuItem("Save As...")) requestSave(true);
             ImGui::Separator();
             if (ImGui::MenuItem("Exit")) requestClose_ = true;
@@ -1468,12 +1587,12 @@ private:
         }
         if (ImGui::BeginMenu("Edit")) {
             if (ImGui::MenuItem(
-                    "Undo", "Ctrl+Z", false,
+                    "Undo", kUndoShortcut, false,
                     application_.store().canUndo())) {
                 application_.undo();
             }
             if (ImGui::MenuItem(
-                    "Redo", "Ctrl+Y", false,
+                    "Redo", kRedoShortcut, false,
                     application_.store().canRedo())) {
                 application_.redo();
             }
@@ -1489,6 +1608,12 @@ private:
                 stagedPreferences_.showFps = preferences_.showFps;
                 persistPreferencesQuietly();
             }
+#if defined(IMGUI_HAS_DOCK)
+            ImGui::Separator();
+            if (ImGui::MenuItem("Reset Workspace")) {
+                resetWorkspaceLayout_ = true;
+            }
+#endif
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Object")) {
@@ -1512,14 +1637,63 @@ private:
         ImGui::EndMainMenuBar();
     }
 
+    void drawViewportHeader() {
+        const lumen::EditorStatus& status =
+            application_.session().status();
+        const std::string tool = lumen::toString(status.tool);
+        const std::string selectionMode =
+            lumen::toString(status.selectionMode);
+        const std::string displayMode =
+            lumen::toString(status.displayMode);
+        constexpr ImGuiTableFlags flags =
+            ImGuiTableFlags_SizingStretchProp
+            | ImGuiTableFlags_NoSavedSettings
+            | ImGuiTableFlags_NoPadOuterX;
+        if (ImGui::BeginTable("##viewport-header", 3, flags)) {
+            ImGui::TableSetupColumn(
+                "View", ImGuiTableColumnFlags_WidthFixed,
+                92.0F * dpiScale_);
+            ImGui::TableSetupColumn(
+                "State", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn(
+                "Navigation", ImGuiTableColumnFlags_WidthFixed,
+                202.0F * dpiScale_);
+            ImGui::TableNextColumn();
+            ImGui::TextColored(
+                ImVec4(0.32F, 0.68F, 0.92F, 1.0F),
+                "3D VIEWPORT");
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled(
+                "%s / %s / %s",
+                tool.c_str(), selectionMode.c_str(),
+                displayMode.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("MMB Look  |  Wheel FOV  |  F Frame");
+            ImGui::EndTable();
+        }
+        ImGui::Separator();
+    }
+
     void drawViewport() {
         ImGui::SetNextWindowSize(
             ImVec2(900.0F * dpiScale_, 610.0F * dpiScale_),
             ImGuiCond_FirstUseEver);
-        ImGui::Begin(
+        const bool visible = ImGui::Begin(
             "Viewport", nullptr,
             ImGuiWindowFlags_NoScrollbar
                 | ImGuiWindowFlags_NoScrollWithMouse);
+        viewportVisible_ = visible;
+        viewportHovered_ = false;
+        viewportFocused_ =
+            visible
+            && ImGui::IsWindowFocused(
+                ImGuiFocusedFlags_RootAndChildWindows);
+        if (!visible) {
+            middleLook_ = false;
+            ImGui::End();
+            return;
+        }
+        drawViewportHeader();
         const ImVec2 origin = ImGui::GetCursorScreenPos();
         ImVec2 available = ImGui::GetContentRegionAvail();
         available.x = std::max(1.0F, available.x);
@@ -1574,16 +1748,27 @@ private:
         drawSceneOverlays(origin, available);
         drawInteractionOverlays(origin, available);
         drawFpsOverlay(origin, available);
+        viewportFocused_ =
+            ImGui::IsWindowFocused(
+                ImGuiFocusedFlags_RootAndChildWindows);
         ImGui::End();
     }
 
     void handleViewportInput(ImVec2 origin, ImVec2 available) {
         const bool hovered =
             ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+        viewportHovered_ = hovered;
         const ImVec2 mouse = ImGui::GetIO().MousePos;
         const lumen::EditorPoint local{
             mouse.x - origin.x, mouse.y - origin.y,
         };
+        if (hovered
+            && (ImGui::IsMouseClicked(ImGuiMouseButton_Left)
+                || ImGui::IsMouseClicked(ImGuiMouseButton_Right)
+                || ImGui::IsMouseClicked(ImGuiMouseButton_Middle))) {
+            ImGui::SetWindowFocus();
+            viewportFocused_ = true;
+        }
         if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             try {
                 beginViewportInteraction(local);
@@ -4132,6 +4317,9 @@ private:
     }
 
     void drawOptions() {
+        ImGui::SetNextWindowPos(
+            ImGui::GetMainViewport()->GetCenter(),
+            ImGuiCond_FirstUseEver, ImVec2(0.5F, 0.5F));
         ImGui::SetNextWindowSize(
             ImVec2(410.0F * dpiScale_, 650.0F * dpiScale_),
             ImGuiCond_FirstUseEver);
@@ -4348,14 +4536,22 @@ private:
 #if LUMEN_SDL_HAS_VULKAN
         if (gpuRenderer_) {
             const lumen::GraphicsStatus status = gpuRenderer_->status();
+            const lumen::EditorSceneFrame& source =
+                application_.renderFrame();
+            const std::uint64_t sceneVertices =
+                static_cast<std::uint64_t>(source.triangles.size()) * 3U
+                + static_cast<std::uint64_t>(source.lines.size()) * 2U;
             ImGui::Text("Renderer: %s", status.apiVersion.c_str());
             ImGui::Text("GPU: %s", status.effectiveGpuName.c_str());
             ImGui::Text(
                 "Frame: CPU %.2f ms / GPU %.2f ms",
                 status.cpuFrameTimeMs, status.gpuFrameTimeMs);
             ImGui::Text(
-                "Draws %llu  Vertices %llu  Upload %.1f KiB",
+                "Draws %llu  Scene vertices %llu",
                 static_cast<unsigned long long>(status.drawCalls),
+                static_cast<unsigned long long>(sceneVertices));
+            ImGui::Text(
+                "Uploaded total: %llu vertices / %.1f KiB",
                 static_cast<unsigned long long>(status.uploadedVertices),
                 static_cast<double>(status.uploadBytes) / 1024.0);
             if (!status.fallbackReason.empty()) {

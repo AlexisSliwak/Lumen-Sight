@@ -182,6 +182,17 @@ timeline, overlays, and Graphics Options through its SDL3/Vulkan or
 SDL3/SDLRenderer3 backends. Dialog callbacks only enqueue paths; world
 transactions remain on the main thread.
 
+The versioned default workspace docks the 3D viewport in the center, the
+Object Explorer and Inspector in a split column on the right, and the Timeline
+along the bottom. Graphics Options opens as a separate window only when
+requested. Changing the workspace identifier migrates malformed legacy ImGui
+layouts without deleting graphics preferences, and View > Reset Workspace
+rebuilds the same arrangement on demand. Contextual editor shortcuts and
+continuous camera movement are accepted only while the visible viewport owns
+keyboard focus; project shortcuts remain global. Initial window dimensions are
+SDL logical units, while high-density framebuffer sizing remains the
+renderer’s responsibility.
+
 Vulkan 1.1 is the preferred renderer on Windows, Linux, and macOS. SDL creates
 the platform surface, volk loads Vulkan entry points, and Vulkan Memory
 Allocator owns image and buffer memory. macOS uses the portability-enumeration
