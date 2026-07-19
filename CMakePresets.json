@@ -31,6 +31,7 @@
       "inherits": "default",
       "binaryDir": "${sourceDir}/build/sanitized",
       "cacheVariables": {
+        "LUMEN_BUILD_GRAPHICAL_EDITOR": "OFF",
         "LUMEN_ENABLE_SANITIZERS": "ON"
       }
     }

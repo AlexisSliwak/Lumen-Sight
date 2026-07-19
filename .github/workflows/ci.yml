@@ -11,21 +11,112 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux window-system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            libasound2-dev \
+            libdbus-1-dev \
+            libdecor-0-dev \
+            libdrm-dev \
+            libegl1-mesa-dev \
+            libgbm-dev \
+            libgl1-mesa-dev \
+            libibus-1.0-dev \
+            libpulse-dev \
+            libudev-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxext-dev \
+            libxfixes-dev \
+            libxi-dev \
+            libxinerama-dev \
+            libxkbcommon-dev \
+            libxrandr-dev \
+            libxss-dev \
+            libxtst-dev \
+            mesa-vulkan-drivers \
+            xvfb
+      - name: Check out the pinned vcpkg toolchain
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: 0878b5224d4a4968940ee296a2e7fae2d3b62983
+          path: .vcpkg
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ runner.arch }}-
+      - name: Prepare vcpkg binary cache
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force .vcpkg-cache
+      - name: Bootstrap vcpkg
+        shell: pwsh
+        run: |
+          if ($IsWindows) {
+            & "$env:VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics
+          } else {
+            & "$env:VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+          }
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DLUMEN_WARNINGS_AS_ERRORS=ON
+        shell: pwsh
+        run: |
+          $commonArguments = @(
+            "-S", ".",
+            "-B", "build",
+            "-DCMAKE_BUILD_TYPE=Debug",
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake",
+            "-DLUMEN_BUILD_GRAPHICAL_EDITOR=ON",
+            "-DLUMEN_REQUIRE_GRAPHICAL_EDITOR=ON",
+            "-DLUMEN_REQUIRE_VULKAN_EDITOR=ON",
+            "-DLUMEN_WARNINGS_AS_ERRORS=ON"
+          )
+          if ($IsWindows) {
+            cmake @commonArguments -A x64
+          } else {
+            cmake @commonArguments -G Ninja
+          }
       - name: Build
         run: cmake --build build --config Debug --parallel 4
       - name: Test
         run: ctest --test-dir build -C Debug --output-on-failure
+      - name: Smoke test Vulkan editor renderer
+        if: runner.os == 'Linux'
+        run: xvfb-run -a ./build/lumen_editor_native --smoke-test --renderer=vulkan
+      - name: Smoke test portable editor renderer
+        shell: pwsh
+        run: |
+          $env:LUMEN_FORCE_SOFTWARE_RENDERER = "1"
+          if ($IsLinux) {
+            xvfb-run -a ./build/lumen_editor_native --smoke-test --renderer=portable
+          } elseif ($IsMacOS) {
+            $env:SDL_VIDEODRIVER = "dummy"
+            $env:SDL_RENDER_DRIVER = "software"
+            ./build/lumen_editor_native --smoke-test --renderer=portable
+          } else {
+            ./build/Debug/lumen_editor_native.exe --smoke-test --renderer=portable
+          }
 
   sanitized:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Configure with sanitizers
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DLUMEN_ENABLE_SANITIZERS=ON
+        run: >-
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Debug
+          -DLUMEN_BUILD_GRAPHICAL_EDITOR=OFF
+          -DLUMEN_ENABLE_SANITIZERS=ON
       - name: Build
         run: cmake --build build --parallel 4
       - name: Test
