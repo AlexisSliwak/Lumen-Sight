@@ -198,6 +198,60 @@ void testModernSelectionRendering() {
         "line-oriented terminals should retain obvious numbered choices");
 }
 
+void testSelectionViewportStaysStable() {
+    std::vector<lumen::console::SelectionItem> items;
+    for (int index = 1; index <= 22; ++index) {
+        items.push_back({
+            "Check " + std::to_string(index),
+            "Details for check " + std::to_string(index) + "."});
+    }
+
+    const auto render = [&](int selected) {
+        return lumen::console::renderSelectionMenu(
+            "Choose Tests\nStatus: 0 of 22 selected.",
+            items, selected, false, "Up/Down move   Enter run", 7);
+    };
+    const std::string first = render(0);
+    const std::string middle = render(10);
+    const std::string last = render(21);
+    const auto lineCount = [](const std::string& value) {
+        return static_cast<std::size_t>(
+            std::count(value.begin(), value.end(), '\n'));
+    };
+
+    require(
+        lineCount(first) == lineCount(middle)
+            && lineCount(middle) == lineCount(last),
+        "moving through a windowed picker must not change its frame height");
+    require(
+        first.find("> [ 1  Check 1 ]") != std::string::npos
+            && middle.find("> [ 11  Check 11 ]") != std::string::npos
+            && last.find("> [ 22  Check 22 ]") != std::string::npos,
+        "the picker viewport must keep the focused item visible");
+    require(
+        first.find("Showing 1-7 of 22") != std::string::npos
+            && middle.find("of 22") != std::string::npos
+            && last.find("Showing 16-22 of 22") != std::string::npos,
+        "a long picker should make its visible range explicit");
+}
+
+void testTerminalUpdatesPaintAtomically() {
+    const std::string update =
+        lumen::console::renderTerminalUpdate("Header\nBody\n");
+    require(
+        update.rfind("\x1b[?2026h\x1b[HHeader\nBody", 0) == 0,
+        "a rich refresh should begin synchronized at the home position");
+    require(
+        update.find("\x1b[2J") == std::string::npos,
+        "refreshes must not erase the screen before drawing the next frame");
+    require(
+        update.find("\n\x1b[J") == std::string::npos
+            && update.find("Body\x1b[J\x1b[?2026l")
+                != std::string::npos,
+        "a refresh should avoid a scrolling trailing newline and erase only "
+        "stale content after painting");
+}
+
 void testInstallFailureSummary() {
     const std::string chocolateyOutput =
         "flutter not installed. An error occurred during installation:\n"
@@ -421,6 +475,29 @@ void testGuideSiteReadinessParsing() {
         "an unchanged ready guide must not continuously repaint the terminal");
 }
 
+void testWorkspaceStatusRendering() {
+    const std::string ready = lumen::console::renderWorkspaceStatus(
+        true, "Debug",
+        std::optional<std::string>{"http://127.0.0.1:53123"});
+    require(
+        ready.find("+ BUILD READY") != std::string::npos
+            && ready.find("Debug") != std::string::npos
+            && ready.find("+ GUIDE RUNNING") != std::string::npos
+            && ready.find("http://127.0.0.1:53123")
+                != std::string::npos,
+        "the command center should keep build and background guide readiness "
+        "visible together");
+
+    const std::string stopped = lumen::console::renderWorkspaceStatus(
+        false, {}, std::nullopt, "Guide stopped safely.");
+    require(
+        stopped.find("! LEGACY BUILD") != std::string::npos
+            && stopped.find("GUIDE STOPPED - Guide stopped safely.")
+                != std::string::npos,
+        "legacy builds and guide shutdowns should remain explicit without "
+        "depending on color");
+}
+
 } // namespace
 
 int main() {
@@ -435,11 +512,14 @@ int main() {
         {"package_manager_inventory",
          testPackageManagerInventoryIsPlainAndExplicit},
         {"modern_selection_rendering", testModernSelectionRendering},
+        {"selection_viewport_stability", testSelectionViewportStaysStable},
+        {"atomic_terminal_updates", testTerminalUpdatesPaintAtomically},
         {"install_failure_summary", testInstallFailureSummary},
         {"search_path_merge", testSearchPathMerge},
         {"activity_rendering", testActivityRendering},
         {"activity_latest_output", testLatestActivityLine},
         {"guide_site_readiness", testGuideSiteReadinessParsing},
+        {"workspace_status", testWorkspaceStatusRendering},
     };
     int failures{};
     for (const auto& [name, test] : tests) {

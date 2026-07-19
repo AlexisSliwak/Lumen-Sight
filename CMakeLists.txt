@@ -132,13 +132,6 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
     find_package(imgui CONFIG QUIET)
     find_package(volk CONFIG QUIET)
     find_package(VulkanMemoryAllocator CONFIG QUIET)
-    find_program(
-        LUMEN_GLSLANG_VALIDATOR
-        NAMES glslangValidator
-        HINTS
-            "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/tools/glslang"
-            "$ENV{VULKAN_SDK}/Bin"
-            "$ENV{VULKAN_SDK}/bin")
 
     set(LUMEN_PORTABLE_GRAPHICS_MISSING "")
     if(NOT TARGET SDL3::SDL3)
@@ -158,43 +151,8 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
     if(NOT TARGET GPUOpen::VulkanMemoryAllocator)
         list(APPEND LUMEN_VULKAN_GRAPHICS_MISSING VMA)
     endif()
-    if(NOT LUMEN_GLSLANG_VALIDATOR)
-        list(APPEND LUMEN_VULKAN_GRAPHICS_MISSING glslangValidator)
-    endif()
-
     if(NOT LUMEN_PORTABLE_GRAPHICS_MISSING)
         if(NOT LUMEN_VULKAN_GRAPHICS_MISSING)
-            set(LUMEN_SHADER_OUTPUTS "")
-            set(
-                LUMEN_GENERATED_SHADER_DIR
-                "${CMAKE_CURRENT_BINARY_DIR}/generated/shaders")
-            foreach(shader IN ITEMS
-                    editor_world.vert
-                    editor_world.frag
-                    editor_composite.vert
-                    editor_composite.frag)
-                set(
-                    shader_output
-                    "${LUMEN_GENERATED_SHADER_DIR}/${shader}.spv")
-                add_custom_command(
-                    OUTPUT "${shader_output}"
-                    COMMAND
-                        "${CMAKE_COMMAND}" -E make_directory
-                        "${LUMEN_GENERATED_SHADER_DIR}"
-                    COMMAND
-                        "${LUMEN_GLSLANG_VALIDATOR}"
-                        -V --target-env vulkan1.1
-                        -o "${shader_output}"
-                        "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${shader}"
-                    DEPENDS
-                        "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${shader}"
-                    COMMENT "Compiling ${shader} for Vulkan 1.1"
-                    VERBATIM)
-                list(APPEND LUMEN_SHADER_OUTPUTS "${shader_output}")
-            endforeach()
-            add_custom_target(
-                lumen_editor_shaders DEPENDS ${LUMEN_SHADER_OUTPUTS})
-
             target_link_libraries(
                 lumen_editor_renderer PRIVATE
                     SDL3::SDL3
@@ -238,22 +196,11 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
             lumen_editor_native PRIVATE
             LUMEN_ENABLE_CROSS_PLATFORM_EDITOR=1)
         if(LUMEN_VULKAN_EDITOR_AVAILABLE)
-            add_dependencies(lumen_editor_native lumen_editor_shaders)
             target_link_libraries(
                 lumen_editor_native PRIVATE Vulkan::Vulkan)
             target_compile_definitions(
                 lumen_editor_native PRIVATE
                 LUMEN_SDL_VULKAN_AVAILABLE=1)
-            add_custom_command(
-                TARGET lumen_editor_native POST_BUILD
-                COMMAND
-                    "${CMAKE_COMMAND}" -E make_directory
-                    "$<TARGET_FILE_DIR:lumen_editor_native>/shaders"
-                COMMAND
-                    "${CMAKE_COMMAND}" -E copy_if_different
-                    ${LUMEN_SHADER_OUTPUTS}
-                    "$<TARGET_FILE_DIR:lumen_editor_native>/shaders"
-                COMMAND_EXPAND_LISTS)
         else()
             target_compile_definitions(
                 lumen_editor_native PRIVATE
@@ -313,6 +260,18 @@ endif()
 add_executable(lumen src/console_main.cpp)
 target_link_libraries(lumen PRIVATE lumen_console_support)
 lumen_target(lumen)
+
+add_custom_target(
+    lumen_ready
+    DEPENDS
+        lumen
+        lumen_editor
+        lumen_mobile_sim
+        lumen_reconstruct
+        lumen_sim)
+if(TARGET lumen_editor_native)
+    add_dependencies(lumen_ready lumen_editor_native)
+endif()
 
 include(CTest)
 if(BUILD_TESTING)
@@ -441,6 +400,18 @@ if(BUILD_TESTING)
     add_executable(lumen_console_tests tests/console_tests.cpp)
     target_link_libraries(lumen_console_tests PRIVATE lumen_console_support)
     lumen_target(lumen_console_tests)
+
+    add_custom_target(
+        lumen_checks
+        DEPENDS
+            lumen_ready
+            lumen_console_tests
+            lumen_editor_app_tests
+            lumen_editor_graphics_tests
+            lumen_editor_renderer_tests
+            lumen_unit_tests
+            lumen_world_tests)
+
     lumen_register_test(
         NAME console_unit
         SUITE cli

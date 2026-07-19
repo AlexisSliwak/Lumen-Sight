@@ -8,10 +8,25 @@
 # remain in that adapter. Same-process environment refresh merges fresh
 # machine/user paths with inherited paths, rescans known manager locations, and
 # resumes the pending check without affecting deterministic scenario state. The
-# loopback-only, managed guide preview and browser handoff likewise remain in
-# the console adapter and cannot participate in deterministic world behavior.
-# Once its ready address is visible, unchanged server-monitor heartbeats do not
-# repaint the terminal; only a visible reopen, stop, or state transition does.
+# activation CLI owns its repository-local vcpkg checkout, automatically asks
+# CMake to compile only missing or stale work, and exposes build state without
+# introducing toolchain or filesystem access into lumen_core. Binary-cache
+# reuse, the MinGW single-variant dependency triplet, single managed console
+# compilation, runtime-only activation, and on-demand parallel preparation of
+# selected compiled checks are likewise adapter-owned orchestration. Reviewed
+# SPIR-V lives in the graphics adapter so clean activation need not build a
+# shader compiler. Complete verification still prepares every native test
+# target. Rich terminal pages are composed and painted as one bounded frame:
+# refreshes do not erase to a blank screen first, activity animation uses a
+# calm cadence, and long test lists use a stable focus-following viewport with
+# details in a fixed row. These presentation rules remain adapter-only and do
+# not add time or terminal access to the deterministic core. The loopback-only
+# guide preview is an asynchronous console-owned process: once its ready address
+# is visible, the operator returns to the command center with a persistent
+# running indicator and may reopen, refresh, or stop it. Background polling
+# does not repaint unchanged screens, and CLI shutdown cancels the preview so
+# no server is orphaned. None of this adapter lifecycle can participate in
+# deterministic world behavior.
 # Keeping this fast makes filtered runs useful as a first check.
 world min=0,0,0 max=10,3,10
 camera id=desk_camera pos=1,2,5

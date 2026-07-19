@@ -73,7 +73,7 @@
         <div class="hero-metrics">
           <div><strong>3</strong><span>precision tiers</span></div>
           <div><strong>0</strong><span>floor assumptions</span></div>
-          <div><strong>22</strong><span>automated tests</span></div>
+          <div><strong>24</strong><span>project checks</span></div>
           <div><strong>100%</strong><span>hardware optional</span></div>
         </div>
       </section>
@@ -83,9 +83,10 @@
         <div class="section-intro">
           <h2>From clean checkout<br>to a living world.</h2>
           <p>
-            The default build needs only CMake and a C++20 compiler. Heavy vision
-            libraries remain behind adapters, so the oracle, editor model, mobile
-            spool, and reconstruction policy are useful immediately.
+            Activation checks the foundational tools, manages a pinned local
+            vcpkg toolchain, restores compatible dependency archives before
+            compiling, and prepares only missing or stale runnable work. Heavy
+            vision libraries remain behind adapters.
           </p>
         </div>
         <div class="steps">
@@ -94,39 +95,39 @@
             <p class="card-label">OPEN THE DASHBOARD</p>
             <h3>Start with one friendly command.</h3>
             <div class="code-block">
-              <button class="copy" data-copy="./build/lumen.exe" aria-label="Copy dashboard command">COPY</button>
-              <code>./build/lumen.exe</code>
+              <button class="copy" data-copy="./scripts/activate.ps1" aria-label="Copy Windows activation command">COPY</button>
+              <code>./scripts/activate.ps1</code>
             </div>
-            <p>Run <code>lumen</code> with no arguments. Use the arrow keys and Enter or a visible number shortcut; no test commands or technical knowledge are required.</p>
+            <p>Use <code>bash ./scripts/activate.sh</code> on macOS or Linux. Lumen guides any foundational setup, installs the graphical dependencies from the repository manifest, and opens the project command center. Machine, repository, and configured team caches are reused automatically; MinGW avoids an unused second dependency variant. Activation prepares runnable tools first, then compiles selected test programs together only when checks need them. No manual vcpkg configuration is required.</p>
           </article>
           <article class="step-card cyan-card">
             <span class="step-index">02</span>
             <p class="card-label">VIEW THE WALKTHROUGH</p>
-            <h3>Choose Open Guide.</h3>
+            <h3>Choose Guide.</h3>
             <div class="code-block pale">
-              <button class="copy" data-copy="./build/lumen.exe" aria-label="Copy dashboard command for opening the guide">COPY</button>
-              <code>Open Guide</code>
+              <button class="copy" data-copy="Guide" aria-label="Copy guide action name">COPY</button>
+              <code>Guide</code>
             </div>
-            <p>The dashboard prepares this illustrated guide and opens it privately in your browser. Its address and simple controls stay visible: press <code>O</code> to reopen it, or <code>Q</code> / <code>Esc</code> to close the preview and return. If the usual port is busy, Lumen quietly selects another one, and nothing is left running afterward. Choose <code>Open Editor</code> anytime you are ready to work in <code>lumen_editor_native</code> or its command-line fallback. The graphical executable runs on Windows, Linux, and macOS; launch <code>./build/lumen_editor_native.exe</code> on Windows or <code>./build/lumen_editor_native</code> on Linux/macOS.</p>
+            <p>The command center prepares this illustrated guide, opens it privately in your browser, and immediately returns to navigation. A persistent <code>GUIDE RUNNING</code> indicator and local URL stay visible while you choose <code>Open Editor</code>, run tests, or inspect diagnostics. Choose <code>Guide</code> again to reopen, refresh, or stop it. If the usual port is busy, Lumen quietly selects another one, and CLI shutdown leaves nothing running.</p>
           </article>
           <article class="step-card paper-card">
             <span class="step-index">03</span>
             <p class="card-label">CHECK THE PROJECT</p>
             <h3>Choose the right-sized test.</h3>
             <div class="code-block">
-              <button class="copy" data-copy="./build/lumen.exe" aria-label="Copy dashboard command for running tests">COPY</button>
+              <button class="copy" data-copy="./scripts/activate.ps1 -Verify" aria-label="Copy complete verification command">COPY</button>
               <code>Run Everything</code>
             </div>
-            <p>Quick Check covers the fast C++ checks; Scenario Tests exercises product behavior; Choose Tests offers categories and individual checks. Run Everything covers CTest, this guide, and Flutter. The active choice appears as a high-contrast selection card with a warm accent, visible number, persistent <code>&gt;</code> focus marker, and its explanation immediately underneath.</p>
+            <p>Quick Check covers the fast C++ checks; Scenario Tests exercises product behavior; Choose Tests offers categories and individual checks. Run Everything covers CTest, this guide, and Flutter. The active choice appears as a high-contrast selection card with a warm accent, visible number, and persistent <code>&gt;</code> focus marker. Its explanation stays in a fixed detail row, while long lists use a terminal-height-aware viewport with a visible range. Navigation stays steady instead of shifting or scrolling the whole screen.</p>
           </article>
         </div>
         <div class="success-strip">
           <span class="pulse"></span>
           <div>
-            <p><strong>Expected:</strong> 22 tests pass and the dashboard says “Everything looks good.” Long operations always show a named state, progress, elapsed time, useful output, and the next action.</p>
+            <p><strong>Expected:</strong> all 24 checks pass and the command center says “Everything looks good.” Long operations always show a named state, progress, elapsed time, useful output, and the next action.</p>
             <details>
               <summary>Dependency and installer behavior</summary>
-              <p>Compiled checks, guide tests, mobile package preparation, and Flutter tests show a live heartbeat, overall step, latest useful output, and cancellation guidance. Browser, installer, and editor handoffs remain visibly waiting until the next action is clear.</p>
+              <p>Compiled checks, guide tests, mobile package preparation, and Flutter tests show a live heartbeat, overall step, latest useful output, and cancellation guidance. Rich activity pages paint complete frames at a calm cadence without blank erase-before-paint flashes. Browser, installer, and editor handoffs remain visibly waiting until the next action is clear.</p>
               <p>If Node.js/npm or Flutter is missing, the dashboard lists relevant package managers, marks each installed or not installed, and shows the exact command and source before separately confirming manager setup or dependency installation. RUNNING, WAITING FOR YOU, DONE, NEEDS ATTENTION, or CANCELLED remain explicit.</p>
               <p>Windows requests administrator permission through its standard security prompt when required and elevates only protected machine-scoped Chocolatey. Download progress stays visible, and failed installs show their reason, exit code, available log path, and next action. WinGet lets its package installer own any UAC prompt.</p>
               <p>After an install, Lumen reloads the machine and user PATH, preserves the current process paths, rescans known manager locations, and continues the pending check in the same console. An external parent terminal keeps its own environment until that shell refreshes it, but Codex never needs a full restart. An official manual setup option remains available.</p>
@@ -485,7 +486,7 @@
           <article><span>SHAPE</span><h3>Cut, extrude, and snap.</h3><p>Use the color- and label-coded X/Y/Z gizmo, extrude a face, or press K / 7 and drag a Knife line to insert vertices at every crossed edge. Every topology change is undoable.</p></article>
           <article><span>RECOVER</span><h3>Everything meaningful is undoable.</h3><p>Creation, erase, topology edits, component changes, and high-confidence ML patches share the same revisioned transaction history.</p></article>
         </div>
-        <p class="context-note"><strong>Graphics setup and diagnostics.</strong> The root <code>vcpkg.json</code> installs SDL3 and Dear ImGui; its default feature adds Vulkan support, volk, VMA, and the shader toolchain. macOS GPU rendering also requires an installed MoltenVK runtime, while a no-default-features install keeps the portable editor. Run <code>lumen_editor_native --graphics-info</code> to inspect the effective GPU and driver, or <code>lumen_editor_native --smoke-test --renderer=portable|vulkan</code> to validate three frames.</p>
+        <p class="context-note"><strong>Graphics setup and diagnostics.</strong> Activation owns a pinned repository-local vcpkg checkout and configures the root <code>vcpkg.json</code>, which installs SDL3, Dear ImGui, Vulkan support, volk, and VMA without manual CMake flags. Reviewed Vulkan 1.1 shaders are embedded, avoiding a multi-minute glslang build on each clean workstation. macOS GPU rendering can use an installed MoltenVK runtime, while the editor retains its portable renderer when Vulkan cannot present. Run <code>lumen_editor_native --graphics-info</code> to inspect the effective GPU and driver, or <code>lumen_editor_native --smoke-test --renderer=portable|vulkan</code> to validate three frames.</p>
         <div class="tool-workflows" aria-label="Editor tool walkthrough">
           <article>
             <div><span>01</span><h3>Select and reshape</h3></div>
@@ -636,8 +637,8 @@ at 175ms expect light=above:on command=above:on</code></pre>
         <div class="scenario-run">
           <div><p class="kicker">RUN IT</p><h3>Every <code>.sim</code> file is a CTest case.</h3></div>
           <div class="code-block">
-            <button class="copy" data-copy="./build/lumen_sim.exe scenarios/05_continuous_space.sim --trace work/sheet.jsonl" aria-label="Copy trace command">COPY</button>
-            <code>./build/lumen_sim.exe scenarios/05_continuous_space.sim --trace work/sheet.jsonl</code>
+            <button class="copy" data-copy="./build/managed/debug/lumen_sim.exe scenarios/05_continuous_space.sim --trace work/sheet.jsonl" aria-label="Copy trace command">COPY</button>
+            <code>./build/managed/debug/lumen_sim.exe scenarios/05_continuous_space.sim --trace work/sheet.jsonl</code>
           </div>
         </div>
       </section>

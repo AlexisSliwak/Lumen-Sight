@@ -1,4 +1,5 @@
 #include "lumen/editor_renderer.hpp"
+#include "shaders/embedded_spirv.hpp"
 
 #if defined(LUMEN_ENABLE_VULKAN_EDITOR) && LUMEN_ENABLE_VULKAN_EDITOR
 
@@ -141,6 +142,11 @@ constexpr std::uint64_t kFenceTimeoutNs =
     std::string& error) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input) {
+        const auto embedded =
+            embedded_shaders::find(path.filename().string());
+        if (!embedded.empty()) {
+            return {embedded.begin(), embedded.end()};
+        }
         error = "Unable to open shader " + path.string();
         return {};
     }

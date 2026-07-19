@@ -2,6 +2,30 @@
 
 ## 0.7.0
 
+- Added one-command managed activation on Windows, macOS, and Linux. The new
+  project CLI checks for stale build work, guides foundational tool setup,
+  owns a pinned repository-local vcpkg checkout, configures the full
+  SDL3/ImGui/Vulkan editor, and exposes status, build, verify, and doctor modes
+  without requiring manual dependency or toolchain configuration.
+- Cut initial activation work by using shallow pinned vcpkg checkouts,
+  preserving configured binary feeds, restoring from both machine-wide and
+  repository caches, and avoiding duplicate Debug/Release dependency builds
+  under MinGW. The unused second console compilation was removed. Activation
+  now builds runnable targets only; selected compiled checks are prepared
+  together on demand, while verification still builds the complete test
+  target. Successful configuration is stamped separately and package lookup
+  caches are refreshed, preventing a failed or migrated configure from being
+  treated as current.
+- Embedded the four reviewed Vulkan 1.1 SPIR-V modules with an external-file
+  override, removing glslang from ordinary project dependencies and eliminating
+  roughly two minutes of shader-toolchain compilation from a clean MinGW setup.
+- Reworked the interactive console into a project command center with
+  persistent build/configuration/guide status, direct editor and verification
+  actions, and an explicit Build & Update workflow.
+- Made the local operator guide a managed background session. After startup the
+  CLI returns to its command center with the URL and running indicator visible;
+  operators can reopen, refresh, or stop it, and CLI shutdown guarantees
+  cleanup.
 - Replaced the Win32/GDI/Direct3D 11 graphical shell with one SDL3 and Dear
   ImGui editor for Windows, Linux, and macOS. Vulkan 1.1 is loaded through volk,
   GPU memory is managed by VMA, macOS can run through an installed MoltenVK

@@ -33,12 +33,6 @@
             "vulkan"
           ]
         },
-        {
-          "name": "glslang",
-          "features": [
-            "tools"
-          ]
-        },
         "volk",
         "vulkan",
         "vulkan-memory-allocator"

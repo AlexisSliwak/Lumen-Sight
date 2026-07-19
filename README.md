@@ -33,65 +33,78 @@ that may otherwise be selected from `PATH` and fail before a test reaches
 `-DLUMEN_STATIC_MINGW_RUNTIME=OFF` only when packaging matching runtime DLLs
 beside every executable.
 
-### Graphical editor dependencies
+### Managed graphical build
 
-The graphical editor is available on Windows, Linux, and macOS. Install
-[vcpkg](https://github.com/microsoft/vcpkg), bootstrap it, then configure CMake
-with its toolchain file. Manifest mode installs SDL3, Dear ImGui, Vulkan
-headers/loader support, volk, Vulkan Memory Allocator (VMA), and the shader
-toolchain pinned by `vcpkg.json`.
+The graphical editor is available on Windows, Linux, and macOS without a
+manual vcpkg installation or CMake toolchain configuration. Activation checks
+the foundational tools, offers one guided package-manager setup when something
+is missing, and owns a pinned vcpkg checkout under ignored `build/deps/`.
+It installs SDL3, Dear ImGui, Vulkan headers/loader support, volk, and Vulkan
+Memory Allocator from `vcpkg.json`, then builds the project CLI once as part of
+the complete managed build. The four reviewed Vulkan shaders ship as embedded
+SPIR-V, so a multi-minute shader compiler toolchain is not rebuilt on every
+clean workstation.
 
-```powershell
-$env:VCPKG_ROOT = "C:\src\vcpkg"
-& "$env:VCPKG_ROOT\bootstrap-vcpkg.bat"
-cmake --preset default `
-  -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
-cmake --build --preset default
-```
+Network downloads, administrator access, and machine-level package changes
+always require informed consent. Ordinary compilation does not: CMake checks
+its dependency graph and compiles only missing or stale work. Existing manual
+build trees and global vcpkg installations are never changed.
 
-Use `bootstrap-vcpkg.sh` on Linux or macOS. A Vulkan 1.1-capable loader and
-driver are required for GPU rendering. macOS additionally requires MoltenVK,
-which translates Vulkan to Metal. The default manifest feature installs the
-Vulkan build dependencies. Set
-`-DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON` for an SDL/ImGui portable-only
-editor, or configure with `-DLUMEN_BUILD_GRAPHICAL_EDITOR=OFF` when only the
-dependency-light core and command-line tools are wanted. CI uses
-`-DLUMEN_REQUIRE_GRAPHICAL_EDITOR=ON -DLUMEN_REQUIRE_VULKAN_EDITOR=ON` so a
-missing desktop or Vulkan dependency fails instead of silently reducing
-coverage.
+Dependency archives are restored from vcpkg's standard machine cache and the
+repository cache before anything is compiled. An existing
+`VCPKG_BINARY_SOURCES` setting is preserved, so team and CI feeds continue to
+work. On MinGW, the managed triplet builds the one dependency variant needed by
+the editor instead of compiling both Debug and Release copies. Activation then
+builds only the runnable project targets; compiled test programs are prepared
+in parallel when their checks are first selected. `--verify` still prepares
+every test target before running the complete suite.
+
+A Vulkan 1.1-capable loader and driver are required for GPU rendering. macOS
+can use an installed MoltenVK runtime over Metal. If Vulkan cannot present at
+runtime, the same native editor retains its portable SDL/software renderer.
 
 ## Start here
 
 ```powershell
-./scripts/bootstrap.ps1 -WithGuide
-./scripts/verify.ps1
-./build/lumen.exe
+# Windows
+./scripts/activate.ps1
+
+# macOS or Linux
+bash ./scripts/activate.sh
 ```
 
-Bootstrap checks the required build tools, and verification creates the
-executable. After that, run `lumen` with no arguments whenever you want to
-check or edit Light Engine. It opens a keyboard-friendly dashboard; use the
-arrow keys and Enter, or the visible number shortcuts:
+Activation is the normal build and run command. It checks whether the managed
+runtime is current, automatically compiles stale work, and then opens a
+keyboard-friendly project command center. Test-only executables remain lazy
+until a check needs them. Use the arrow keys and Enter, or the visible number
+shortcuts:
 
-1. **Run Everything** checks all 22 CTest cases, the operator guide, and the
-   Flutter mobile app.
+1. **Open Editor** starts the complete graphical editor.
 2. **Quick Check** runs the fast C++ checks.
-3. **Scenario Tests** exercises the executable product requirements.
-4. **Choose Tests** lets you select categories or individual checks.
-5. **Open Editor** starts the best editor available on this computer.
-6. **Open Guide** prepares the illustrated walkthrough and opens it in your
-   browser.
-7. **Help** explains each choice in plain language.
-8. **Exit** closes the dashboard and restores the terminal.
+3. **Run Everything** checks all 22 CTest cases, the operator guide, and the
+   Flutter mobile app.
+4. **Scenario Tests** exercises the executable product requirements.
+5. **Choose Tests** selects categories or individual checks.
+6. **Guide** starts or manages the illustrated browser walkthrough.
+7. **Build & Update** synchronizes missing or stale runnable project work.
+8. **Diagnostics** explains the managed build, tools, editor, and guide state.
+9. **Exit** stops owned background services and restores the terminal.
+
+For automation, the built CLI also supports `--status`, `--build`, `--verify`,
+and `--doctor`. `scripts/verify.ps1` remains as a compatibility wrapper over
+activation and the CLI verification command.
 
 In an interactive terminal, the focused choice is rendered as a compact
 high-contrast selection card with a warm accent, a persistent `>` marker, and
-its plain-language explanation directly underneath. Numbered choices remain
+its plain-language explanation in a fixed detail row. Numbered choices remain
 visible, and **Choose Tests** distinguishes keyboard focus (`>`) from checks
-included in the run (`[x]`). Set `NO_COLOR` or `CLICOLOR=0` for a monochrome
-version that keeps the same focus markers. Set `LUMEN_PLAIN=1` for the fully
-line-oriented numbered interface used by screen readers, basic terminals, and
-automation.
+included in the run (`[x]`). Long lists stay inside the available terminal
+height and show the visible range, so moving focus does not scroll or shift the
+screen. Rich pages are composed before they are painted and never erase to a
+blank screen between activity updates. Set `NO_COLOR` or `CLICOLOR=0` for a
+monochrome version that keeps the same focus markers. Set `LUMEN_PLAIN=1` for
+the fully line-oriented numbered interface used by screen readers, basic
+terminals, and automation.
 
 The dashboard shows progress and summarizes results as “Everything looks
 good,” “checks need attention,” or “incomplete,” with technical details hidden
@@ -136,7 +149,9 @@ required.
 Long operations never leave the dashboard on a static confirmation screen.
 Compiled checks, `npm test`, `flutter pub get`, and `flutter test` transition to
 a live activity card showing the current phase, animated heartbeat, elapsed
-time, overall step number, latest useful output line, and how to cancel.
+time, overall step number, latest useful output line, and how to cancel. Rich
+activity frames update at a calm bounded cadence without full-screen
+erase-before-paint flashes.
 Installers, browser setup, and the editor use an explicit **Waiting for you**
 state when attention may be required. Successes, cancellations, invalid input,
 launch failures, nonzero exits, and report errors use the same plain-language
@@ -149,10 +164,10 @@ graphical editor directly:
 
 ```powershell
 # Windows
-./build/lumen_editor_native.exe
+./build/managed/debug/lumen_editor_native.exe
 
 # Linux or macOS
-./build/lumen_editor_native
+./build/managed/debug/lumen_editor_native
 ```
 
 The same executable accepts `--graphics-info` to print the effective renderer,
@@ -160,17 +175,15 @@ GPU, driver, and negotiated settings, and
 `--smoke-test --renderer=portable|vulkan` to render three startup frames with a
 specific backend.
 
-**Open Guide** builds the latest static walkthrough, starts a private local
-preview, and opens it in the default browser. The dashboard keeps the local
-address and controls visible while the guide is open: press `O` to reopen the
-browser, or `Q`/`Esc` to close the preview and return. If the usual port is
-busy, Lumen selects a free one automatically. If a browser cannot be opened,
-the address remains available to copy. The preview listens only on
-`127.0.0.1`, stays attached to the dashboard, and leaves no background server
-behind. After the guide is ready, its CLI screen stays stable instead of
-clearing and repainting on background server heartbeats; it redraws only for a
-visible reopen, close, or state change. Missing Node.js/npm uses the same
-guided package-manager setup as a complete test run.
+**Guide** builds the latest static walkthrough, starts a private local preview,
+opens it in the default browser, and immediately returns to the project command
+center. A persistent status strip shows that the guide is running and keeps
+its exact URL visible while every other menu remains available. Choose Guide
+again to reopen the browser, refresh the reviewed files, stop the preview, or
+return. If the usual port is busy, Lumen selects a free one automatically. The
+preview listens only on `127.0.0.1`, redraws the terminal only when its visible
+state changes, and is stopped automatically when the CLI exits. Missing
+Node.js/npm uses the same guided package-manager setup as complete verification.
 
 The native viewport opens on an editable rectangular home with a floor,
 ceiling, four wall assemblies, a teal hinged door, tracking camera, detected
@@ -301,7 +314,7 @@ It is useful in scripts and terminals, but the graphical primitive, component,
 and topology tools live in `lumen_editor_native`:
 
 ```powershell
-./build/lumen_editor.exe
+./build/managed/debug/lumen_editor.exe
 ```
 
 Inside it, use commands such as:
@@ -333,10 +346,10 @@ one fixed virtual frame rather than consulting a wall clock.
 Run individual hardware-free services:
 
 ```powershell
-./build/lumen_reconstruct.exe 30
-./build/lumen_mobile_sim.exe
-./build/lumen_sim.exe scenarios/06_patch_policy.sim
-./build/lumen_sim.exe scenarios/07_editor_mesh_tools.sim
+./build/managed/debug/lumen_reconstruct.exe 30
+./build/managed/debug/lumen_mobile_sim.exe
+./build/managed/debug/lumen_sim.exe scenarios/06_patch_policy.sim
+./build/managed/debug/lumen_sim.exe scenarios/07_editor_mesh_tools.sim
 node tools/mock-home-assistant.mjs
 ```
 

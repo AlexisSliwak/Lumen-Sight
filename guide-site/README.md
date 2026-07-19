@@ -8,15 +8,25 @@ npm test
 npm run dev
 ```
 
-Operators can also run `build/lumen` (`build/lumen.exe` on Windows) with no
-arguments from the repository root. The interactive dashboard provides Quick
-Check, Scenario Tests, Choose Tests, Run Everything, Open Editor, Open Guide,
-Help, and Exit. **Open Guide** is the recommended way to view this walkthrough:
-it builds the current copy, starts a private local preview, and opens the
-default browser. The local address remains visible; `O` reopens the browser,
-and `Q` or `Esc` closes the preview and returns to the dashboard. An occupied
-default port is replaced automatically, browser failures retain a copyable
-address, and the managed preview leaves no background process behind.
+Operators run `scripts/activate.ps1` on Windows or
+`bash scripts/activate.sh` on
+macOS/Linux. Activation checks and updates the managed full graphical build,
+then opens the project command center with Editor, Tests, Guide, Build &
+Update, Diagnostics, and Exit actions. No global vcpkg setup or manual CMake
+toolchain configuration is required. Compiled dependency archives are reused
+from machine, repository, and configured team caches; MinGW avoids building an
+unused second dependency variant. Activation prepares the runnable tools first,
+then compiles only the selected test programs when checks are requested. The
+reviewed Vulkan shaders are embedded, avoiding a multi-minute shader compiler
+build on each clean workstation.
+
+**Guide** is the recommended way to view this walkthrough: it builds the
+current copy, starts a private local preview, opens the default browser, and
+immediately returns to the command center. The persistent status strip keeps
+the URL and running indicator visible. Choose Guide again to reopen, refresh,
+or stop it. An occupied default port is replaced automatically, browser
+failures retain a copyable address, and CLI shutdown leaves no background
+process behind.
 **Run Everything** includes the guide's `npm test` alongside all 22 CTest cases
 and the Flutter tests. When Node.js/npm or Flutter is unavailable, the
 dashboard lists relevant package managers and marks which are installed. It
@@ -47,9 +57,13 @@ cancellation, invalid-input, and report branches use persistent text labels and
 provide a next action without requiring technical knowledge.
 
 Interactive selections use a high-contrast focused card, warm accent, visible
-number, and persistent `>` marker. The focused explanation appears directly
-below the choice. `NO_COLOR`/`CLICOLOR=0` preserve that focus treatment without
-color, and `LUMEN_PLAIN=1` switches to the numbered line interface.
+number, and persistent `>` marker. The focused explanation stays in a fixed
+detail row, while long lists use a terminal-height-aware viewport with a visible
+range. Moving through Choose Tests therefore neither shifts the remaining rows
+nor scrolls the whole screen. Rich activity pages paint complete frames at a
+calm cadence without blank erase-before-paint flashes.
+`NO_COLOR`/`CLICOLOR=0` preserve that focus treatment without color, and
+`LUMEN_PLAIN=1` switches to the numbered line interface.
 
 `npm run build` copies the reviewed static sources into `dist/`. The build uses
 only Node.js built-ins and makes no network requests. The `.openai` project
@@ -58,7 +72,9 @@ and tested locally. The build also includes the guide's Light Engine social
 preview card for rich link unfurls and a deterministic Sites worker that serves
 the same reviewed HTML, CSS, JavaScript, and image without adding a backend.
 
-The v0.7 walkthrough covers the interactive mobile-capture guide, traditional
+The v0.7 walkthrough covers managed one-command project activation, the
+project command center and its background guide indicator, the interactive
+mobile-capture guide, traditional
 editor menu, Blender-inspired Object Explorer, opaque filled geometry, eight
 editor tools including Knife and PATH, six primitive shapes, multi-part people
 with programmable position and gaze routes, the deterministic bottom timeline,
@@ -76,9 +92,10 @@ telemetry. Preferences are per-user rather than project data. Developers can
 inspect negotiation with `lumen_editor_native --graphics-info` or validate
 three frames with
 `lumen_editor_native --smoke-test --renderer=portable|vulkan`. The graphical
-dependencies are installed from the root `vcpkg.json`; macOS GPU rendering also
-needs an installed MoltenVK runtime. The portable SDL/ImGui editor can be built
-without the manifest's default Vulkan feature.
+dependencies are installed from the root `vcpkg.json`; reviewed Vulkan 1.1
+SPIR-V is embedded instead of requiring builders to compile glslang. macOS GPU
+rendering also needs an installed MoltenVK runtime. The portable SDL/ImGui
+editor can be built without the manifest's default Vulkan feature.
 
 The capture/reconstruction section distinguishes the implemented simulator from
 the production adapter contract. The built-in inference fixture does not read

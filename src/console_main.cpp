@@ -10,10 +10,19 @@ int main(int argc, char** argv) {
             const std::string argument = argv[1];
             if (argument == "--help" || argument == "-h") {
                 std::cout
-                    << "LumenSight Console\n\n"
-                    << "Run lumen without arguments to open the interactive "
-                       "testing and editor dashboard.\n";
+                    << "LumenSight Project CLI\n\n"
+                    << "  lumen             Open the interactive command center\n"
+                    << "  lumen --status    Show managed workspace readiness\n"
+                    << "  lumen --build     Compile missing or stale work\n"
+                    << "  lumen --verify    Build and run the complete checks\n"
+                    << "  lumen --doctor    Show tool and build diagnostics\n";
                 return 0;
+            }
+            if (argument == "--status"
+                || argument == "--build"
+                || argument == "--verify"
+                || argument == "--doctor") {
+                return lumen::console::runConsoleCommand(argument.substr(2));
             }
             std::cerr << "lumen: unknown option '" << argument << "'\n";
             return 2;

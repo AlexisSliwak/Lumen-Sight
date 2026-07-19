@@ -12,6 +12,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -35,6 +36,7 @@
 #include <limits.h>
 #include <spawn.h>
 #include <sys/select.h>
+#include <sys/ioctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -1022,6 +1024,206 @@ public:
     }
 };
 
+class BackgroundProcess {
+public:
+    BackgroundProcess() = default;
+    ~BackgroundProcess() { stop(); }
+
+    BackgroundProcess(const BackgroundProcess&) = delete;
+    BackgroundProcess& operator=(const BackgroundProcess&) = delete;
+
+    [[nodiscard]] bool start(
+        std::vector<std::string> arguments,
+        const std::filesystem::path& workingDirectory) {
+        stop();
+        error_.clear();
+        exitCode_.reset();
+        outputPath_ = temporaryFilePath();
+        if (arguments.empty()) {
+            error_ = "No program was supplied.";
+            return false;
+        }
+        const auto executable = findExecutable(arguments.front());
+        if (!executable) {
+            error_ = "Could not find " + arguments.front() + ".";
+            return false;
+        }
+#ifdef _WIN32
+        std::wstring commandLine = quoteWindows(executable->wstring());
+        for (std::size_t index = 1; index < arguments.size(); ++index) {
+            commandLine.push_back(L' ');
+            commandLine += quoteWindows(widen(arguments[index]));
+        }
+        SECURITY_ATTRIBUTES security{
+            sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+        HANDLE output = CreateFileW(
+            outputPath_.c_str(), GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, &security,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+        if (output == INVALID_HANDLE_VALUE) {
+            error_ = "Could not create the background process log.";
+            return false;
+        }
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdOutput = output;
+        startup.hStdError = output;
+        startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        PROCESS_INFORMATION process{};
+        std::wstring mutableCommand = commandLine;
+        const std::wstring working = workingDirectory.wstring();
+        const BOOL created = CreateProcessW(
+            executable->c_str(), mutableCommand.data(), nullptr, nullptr,
+            TRUE, CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW, nullptr,
+            working.empty() ? nullptr : working.c_str(),
+            &startup, &process);
+        CloseHandle(output);
+        if (!created) {
+            error_ = "The background process could not start: "
+                + windowsErrorMessage(GetLastError()) + ".";
+            return false;
+        }
+        processHandle_ = process.hProcess;
+        processId_ = process.dwProcessId;
+        CloseHandle(process.hThread);
+#else
+        const int output = open(
+            outputPath_.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        if (output < 0) {
+            error_ = "Could not create the background process log.";
+            return false;
+        }
+        const pid_t child = fork();
+        if (child == 0) {
+            setpgid(0, 0);
+            if (!workingDirectory.empty()
+                && chdir(workingDirectory.c_str()) != 0) {
+                _exit(126);
+            }
+            dup2(output, STDOUT_FILENO);
+            dup2(output, STDERR_FILENO);
+            close(output);
+            arguments.front() = executable->string();
+            std::vector<char*> rawArguments;
+            rawArguments.reserve(arguments.size() + 1);
+            for (auto& argument : arguments) {
+                rawArguments.push_back(argument.data());
+            }
+            rawArguments.push_back(nullptr);
+            execv(executable->c_str(), rawArguments.data());
+            _exit(127);
+        }
+        close(output);
+        if (child < 0) {
+            error_ = "The background process could not start.";
+            return false;
+        }
+        processId_ = child;
+#endif
+        return true;
+    }
+
+    [[nodiscard]] bool running() {
+#ifdef _WIN32
+        if (processHandle_ == nullptr) return false;
+        if (WaitForSingleObject(processHandle_, 0) == WAIT_TIMEOUT) {
+            return true;
+        }
+        DWORD code{};
+        GetExitCodeProcess(processHandle_, &code);
+        exitCode_ = static_cast<int>(code);
+        CloseHandle(processHandle_);
+        processHandle_ = nullptr;
+        processId_ = 0;
+#else
+        if (processId_ <= 0) return false;
+        int status{};
+        const pid_t waited = waitpid(processId_, &status, WNOHANG);
+        if (waited == 0) return true;
+        if (waited == processId_) {
+            if (WIFEXITED(status)) exitCode_ = WEXITSTATUS(status);
+            else if (WIFSIGNALED(status)) {
+                exitCode_ = 128 + WTERMSIG(status);
+            }
+        }
+        processId_ = -1;
+#endif
+        return false;
+    }
+
+    [[nodiscard]] std::string outputTail() const {
+        return readFileTail(outputPath_);
+    }
+
+    [[nodiscard]] const std::string& error() const { return error_; }
+    [[nodiscard]] std::optional<int> exitCode() const { return exitCode_; }
+
+    void stop() {
+        if (!running()) {
+            cleanupLog();
+            return;
+        }
+#ifdef _WIN32
+        SetConsoleCtrlHandler(nullptr, TRUE);
+        const bool signalled =
+            GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, processId_) != FALSE;
+        if (!signalled
+            || WaitForSingleObject(processHandle_, 1000) == WAIT_TIMEOUT) {
+            TerminateProcess(processHandle_, 130);
+        }
+        WaitForSingleObject(processHandle_, INFINITE);
+        DWORD code{};
+        GetExitCodeProcess(processHandle_, &code);
+        exitCode_ = static_cast<int>(code);
+        CloseHandle(processHandle_);
+        processHandle_ = nullptr;
+        processId_ = 0;
+        SetConsoleCtrlHandler(nullptr, FALSE);
+#else
+        kill(-processId_, SIGTERM);
+        for (int attempt = 0; attempt < 40; ++attempt) {
+            int status{};
+            const pid_t waited = waitpid(processId_, &status, WNOHANG);
+            if (waited == processId_) {
+                if (WIFEXITED(status)) exitCode_ = WEXITSTATUS(status);
+                else if (WIFSIGNALED(status)) {
+                    exitCode_ = 128 + WTERMSIG(status);
+                }
+                processId_ = -1;
+                cleanupLog();
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        kill(-processId_, SIGKILL);
+        int status{};
+        waitpid(processId_, &status, 0);
+        exitCode_ = 130;
+        processId_ = -1;
+#endif
+        cleanupLog();
+    }
+
+private:
+    void cleanupLog() {
+        if (outputPath_.empty()) return;
+        std::error_code ignored;
+        std::filesystem::remove(outputPath_, ignored);
+        outputPath_.clear();
+    }
+
+    std::filesystem::path outputPath_;
+    std::string error_;
+    std::optional<int> exitCode_;
+#ifdef _WIN32
+    HANDLE processHandle_{nullptr};
+    DWORD processId_{};
+#else
+    pid_t processId_{-1};
+#endif
+};
+
 enum class KeyKind {
     Up,
     Down,
@@ -1092,8 +1294,26 @@ public:
 
     [[nodiscard]] bool fancy() const { return fancy_; }
     [[nodiscard]] bool styled() const { return styled_; }
+    [[nodiscard]] std::size_t rows() const {
+        if (!interactive_) return 24;
+#ifdef _WIN32
+        CONSOLE_SCREEN_BUFFER_INFO info{};
+        if (outputHandle_ != INVALID_HANDLE_VALUE
+            && GetConsoleScreenBufferInfo(outputHandle_, &info)) {
+            return static_cast<std::size_t>(
+                info.srWindow.Bottom - info.srWindow.Top + 1);
+        }
+#else
+        winsize size{};
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0
+            && size.ws_row > 0) {
+            return size.ws_row;
+        }
+#endif
+        return 24;
+    }
     [[nodiscard]] std::string continuePrompt() const {
-        return fancy_
+        return fancy_ && active_
             ? "Press any key to return."
             : "Press Enter to return.";
     }
@@ -1143,12 +1363,22 @@ public:
         return GuideKeyAction::None;
     }
 
-    void clear() const {
+    void clear() {
         if (fancy_) {
-            std::cout << "\x1b[2J\x1b[H";
+            present({});
         } else {
             std::cout << '\n';
         }
+    }
+
+    void present(const std::string& frame) {
+        if (!fancy_) {
+            std::cout << frame << std::flush;
+            return;
+        }
+        if (lastFrame_ && *lastFrame_ == frame) return;
+        std::cout << renderTerminalUpdate(frame) << std::flush;
+        lastFrame_ = frame;
     }
 
     void suspend() {
@@ -1159,6 +1389,7 @@ public:
         }
 #endif
         if (fancy_) std::cout << "\x1b[?25h\x1b[?1049l" << std::flush;
+        lastFrame_.reset();
         active_ = false;
     }
 
@@ -1173,7 +1404,8 @@ public:
             tcsetattr(STDIN_FILENO, TCSANOW, &raw);
         }
 #endif
-        std::cout << "\x1b[?1049h\x1b[?25l" << std::flush;
+        std::cout << "\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l" << std::flush;
+        lastFrame_.reset();
         active_ = true;
     }
 
@@ -1222,7 +1454,7 @@ public:
     }
 
     void waitForKey() const {
-        if (fancy_) {
+        if (fancy_ && active_) {
             static_cast<void>(readKey());
         } else {
             std::string ignored;
@@ -1235,6 +1467,7 @@ private:
     bool fancy_{};
     bool styled_{};
     bool active_{};
+    std::optional<std::string> lastFrame_;
 #ifdef _WIN32
     HANDLE outputHandle_{INVALID_HANDLE_VALUE};
     std::optional<DWORD> originalOutputMode_;
@@ -1251,18 +1484,32 @@ struct MenuOption {
     char shortcut{};
 };
 
-void printHeader(bool styled = false) {
+std::string headerStatusLine;
+
+[[nodiscard]] std::string renderHeader(bool styled = false) {
+    std::ostringstream output;
     if (styled) {
-        std::cout
+        output
             << "\x1b[1;38;5;173mLumenSight\x1b[0m"
-            << "  \x1b[2mTEST CONSOLE\x1b[0m\n"
-            << "\x1b[2mTest your project and open the spatial editor."
-               "\x1b[0m\n\n";
-        return;
+            << "  \x1b[2mPROJECT CLI\x1b[0m\n"
+            << "\x1b[2mBuild, test, explore, and operate the complete project."
+               "\x1b[0m\n";
+        if (!headerStatusLine.empty()) {
+            output << "\x1b[2m" << headerStatusLine << "\x1b[0m\n";
+        }
+        output << "\n";
+        return output.str();
     }
-    std::cout
-        << "LumenSight  TEST CONSOLE\n"
-        << "Test your project and open the spatial editor.\n\n";
+    output
+        << "LumenSight  PROJECT CLI\n"
+        << "Build, test, explore, and operate the complete project.\n";
+    if (!headerStatusLine.empty()) output << headerStatusLine << '\n';
+    output << '\n';
+    return output.str();
+}
+
+void printHeader(bool styled = false) {
+    std::cout << renderHeader(styled);
 }
 
 [[nodiscard]] int chooseMenu(
@@ -1304,14 +1551,13 @@ void printHeader(bool styled = false) {
     int selected = std::clamp(
         initial, 0, static_cast<int>(options.size()) - 1);
     while (true) {
-        terminal.clear();
-        printHeader(terminal.styled());
-        std::cout << renderSelectionMenu(
-                         title, items, selected, terminal.styled(),
-                         "Up/Down navigate   Enter select   "
-                         "1-" + std::to_string(options.size())
-                             + " shortcut   " + escapeControl)
-                  << std::flush;
+        terminal.present(
+            renderHeader(terminal.styled())
+            + renderSelectionMenu(
+                title, items, selected, terminal.styled(),
+                "Up/Down navigate   Enter select   "
+                "1-" + std::to_string(options.size())
+                    + " shortcut   " + escapeControl));
         const Key key = terminal.readKey();
         if (key.kind == KeyKind::Up) {
             selected = (selected - 1 + static_cast<int>(options.size()))
@@ -1584,48 +1830,61 @@ public:
         catalog_ = loadCatalog(buildRoot_ / "lumen-tests.tsv");
     }
 
+    ~Application() {
+        if (guideProcess_) guideProcess_->stop();
+    }
+
     int run() {
         std::signal(SIGINT, handleInterrupt);
         while (true) {
             cancelRequested.store(false);
+            updateHeaderStatus();
+            const std::string guideLabel = guideRunning()
+                ? "Guide [running]" : "Guide";
             const int choice = chooseMenu(
                 terminal_, "What would you like to do?", {
-                    {"Run Everything",
-                     "Check C++, scenarios, the operator guide, and the mobile app.",
-                     'a'},
+                    {"Open Editor",
+                     "Open the complete graphical spatial editor.",
+                     'e'},
                     {"Quick Check",
                      "Run the fast unit, world, smoke, and console checks.",
                      'q'},
+                    {"Run Everything",
+                     "Check C++, scenarios, the operator guide, and the mobile app.",
+                     'a'},
                     {"Scenario Tests",
                      "Run every executable spatial behavior requirement.",
                      's'},
                     {"Choose Tests",
                      "Select exactly which checks you want to run.",
                      'c'},
-                    {"Open Editor",
-                     "Open the best editor available on this computer.",
-                     'e'},
-                    {"Open Guide",
-                     "Open the illustrated step-by-step guide in your web "
-                     "browser.",
+                    {guideLabel,
+                     guideRunning()
+                         ? "Reopen, refresh, or stop the background guide."
+                         : "Start the illustrated guide and keep navigating.",
                      'g'},
-                    {"Help",
-                     "Learn what each check means and what to do if one fails.",
-                     'h'},
+                    {"Build & Update",
+                     "Ask CMake to compile only missing or stale project work.",
+                     'b'},
+                    {"Diagnostics",
+                     "Inspect the managed build, tools, editor, and help.",
+                     'd'},
                     {"Exit", "Close LumenSight Console.", 'x'},
                 }, 0, "Esc exit");
             switch (choice) {
-            case 0: runChecks(allChecks()); break;
+            case 0: openEditor(); break;
             case 1: runChecks(checksForSuite("quick")); break;
-            case 2: runChecks(checksForSuite("scenario")); break;
-            case 3: chooseTests(); break;
-            case 4: openEditor(); break;
+            case 2: runChecks(allChecks()); break;
+            case 3: runChecks(checksForSuite("scenario")); break;
+            case 4: chooseTests(); break;
             case 5: openGuide(); break;
-            case 6: showHelp(); break;
-            case 7:
+            case 6: buildProject(); break;
+            case 7: showDiagnostics(); break;
+            case 8:
             case -1:
-                terminal_.clear();
-                std::cout << "Goodbye.\n";
+                stopGuide();
+                terminal_.suspend();
+                std::cout << "Goodbye.\n" << std::flush;
                 return 0;
             default: break;
             }
@@ -1633,36 +1892,156 @@ public:
     }
 
 private:
+    [[nodiscard]] bool guideRunning() {
+        if (!guideProcess_) return false;
+        if (guideProcess_->running()) return true;
+        const auto code = guideProcess_->exitCode();
+        guideNotice_ = "Guide stopped"
+            + (code ? " (exit " + std::to_string(*code) + ")" : "")
+            + ".";
+        guideProcess_.reset();
+        guideUrl_.reset();
+        return false;
+    }
+
+    void updateHeaderStatus() {
+        const bool managed =
+            std::getenv("LUMEN_MANAGED_BUILD") != nullptr;
+        const bool running = guideRunning();
+        headerStatusLine = renderWorkspaceStatus(
+            managed,
+            configuration_.empty() ? "Default" : configuration_,
+            running ? guideUrl_ : std::nullopt,
+            running ? std::string{} : guideNotice_);
+    }
+
+    void stopGuide() {
+        if (guideProcess_) guideProcess_->stop();
+        guideProcess_.reset();
+        guideUrl_.reset();
+        guideNotice_.clear();
+        updateHeaderStatus();
+    }
+
+    void buildProject() {
+        const auto cmake = refreshAndFindExecutable("cmake");
+        if (!cmake) {
+            showStateMessage(
+                ActivityState::NeedsAttention,
+                "CMake is unavailable",
+                "The project CLI could not locate CMake after refreshing "
+                "the current environment.",
+                "Launch the project through scripts/activate.ps1 or "
+                "scripts/activate.sh for guided setup.");
+            return;
+        }
+        std::vector<std::string> command{
+            pathArgument(*cmake), "--build", pathArgument(buildRoot_)};
+        if (!configuration_.empty()) {
+            command.insert(
+                command.end(), {"--config", configuration_});
+        }
+        command.insert(
+            command.end(), {"--target", "lumen_ready", "--parallel"});
+        totalSteps_ = 1;
+        activeStep_ = 0;
+        const ProcessResult build = runCapturedActivity(
+            command, sourceRoot_, "Checking and building the project",
+            displayCommand(command),
+            "CMake will compile only work that is missing or stale.");
+        if (!build.launched || build.cancelled || build.exitCode != 0) {
+            showStateMessage(
+                build.cancelled
+                    ? ActivityState::Cancelled
+                    : ActivityState::NeedsAttention,
+                build.cancelled
+                    ? "The build was stopped"
+                    : "The build needs attention",
+                processResultDetails("Managed build", build),
+                "Review Diagnostics, then retry Build & Update.");
+            return;
+        }
+        showStateMessage(
+            ActivityState::Done,
+            "The project is ready",
+            "All missing or stale build work completed successfully.",
+            "Open the editor, run checks, or continue exploring the CLI.");
+    }
+
+    void showDiagnostics() {
+        updateHeaderStatus();
+        std::ostringstream page;
+        page
+            << renderHeader(terminal_.styled())
+            << "Workspace\n"
+            << "  Source: " << pathArgument(sourceRoot_) << "\n"
+            << "  Build:  " << pathArgument(buildRoot_) << "\n"
+            << "  Mode:   "
+            << (std::getenv("LUMEN_MANAGED_BUILD")
+                    ? "managed full graphical build"
+                    : "legacy/direct build")
+            << "\n"
+            << "  Config: "
+            << (configuration_.empty() ? "generator default" : configuration_)
+            << "\n\n"
+            << "Detected tools\n"
+            << "  CMake:  "
+            << (findExecutable("cmake") ? "available" : "missing") << "\n"
+            << "  Git:    "
+            << (findExecutable("git") ? "available" : "missing") << "\n"
+            << "  Node:   "
+            << (findExecutable("node") ? "available" : "missing") << "\n"
+            << "  npm:    "
+            << (findExecutable("npm") ? "available" : "missing") << "\n\n"
+            << "Editor\n"
+            << "  Native: "
+            << (editorPath("lumen_editor_native")
+                    ? "ready" : "not present") << "\n"
+            << "  CLI:    "
+            << (editorPath("lumen_editor") ? "ready" : "not present")
+            << "\n\n"
+            << "Guide\n"
+            << "  State:  "
+            << (guideRunning() ? "running" : "stopped") << "\n";
+        if (guideUrl_) page << "  URL:    " << *guideUrl_ << "\n";
+        page
+            << "\nBuild & Update uses CMake's dependency graph and does not "
+               "recompile current targets.\n"
+            << "Launch through scripts/activate.ps1 or scripts/activate.sh "
+               "to manage vcpkg automatically.\n\n"
+            << terminal_.continuePrompt() << "\n";
+        terminal_.present(page.str());
+        terminal_.waitForKey();
+    }
+
     void showStateMessage(
         ActivityState state,
         const std::string& title,
         const std::string& message,
         const std::string& nextStep = {}) {
-        terminal_.clear();
-        printHeader(terminal_.styled());
+        std::ostringstream page;
+        page << renderHeader(terminal_.styled());
         ActivityView view;
         view.state = state;
         view.title = title;
         view.detail = message;
         view.cancellable = false;
-        std::cout << renderActivityView(view, 0, terminal_.styled());
+        page << renderActivityView(view, 0, terminal_.styled());
         if (!nextStep.empty()) {
-            std::cout << "\n  Next: " << nextStep << "\n";
+            page << "\n  Next: " << nextStep << "\n";
         }
-        std::cout << "\n" << terminal_.continuePrompt() << "\n"
-                  << std::flush;
+        page << "\n" << terminal_.continuePrompt() << "\n";
+        terminal_.present(page.str());
         terminal_.waitForKey();
     }
 
     void renderActivityFrame(
         const ActivityView& activity,
         std::size_t animationFrame) {
-        terminal_.clear();
-        printHeader(terminal_.styled());
-        std::cout
-            << renderActivityView(
-                   activity, animationFrame, terminal_.styled())
-            << std::flush;
+        terminal_.present(
+            renderHeader(terminal_.styled())
+            + renderActivityView(
+                activity, animationFrame, terminal_.styled()));
     }
 
     [[nodiscard]] ProcessResult runCapturedActivity(
@@ -1682,6 +2061,7 @@ private:
 
         std::size_t animationFrame{};
         long long lastPlainBucket{-1};
+        long long lastFancyRender{};
         long long lastElapsed{};
         if (terminal_.fancy()) {
             renderActivityFrame(activity, animationFrame);
@@ -1703,7 +2083,13 @@ private:
                     "Stopping safely. Waiting for the active process to exit.";
             }
             if (terminal_.fancy()) {
-                renderActivityFrame(activity, ++animationFrame);
+                const bool stateChanged =
+                    activity.state == ActivityState::Waiting;
+                if (stateChanged
+                    || update.elapsedMs - lastFancyRender >= 250) {
+                    lastFancyRender = update.elapsedMs;
+                    renderActivityFrame(activity, ++animationFrame);
+                }
                 return;
             }
             const long long bucket = update.elapsedMs / 5000;
@@ -2541,6 +2927,89 @@ private:
         return title.str();
     }
 
+    [[nodiscard]] bool prepareCompiledChecks(
+        const std::vector<CheckSpec>& checks) {
+        std::vector<std::string> targets;
+        const auto addTarget = [&](std::string target) {
+            if (std::find(targets.begin(), targets.end(), target)
+                == targets.end()) {
+                targets.push_back(std::move(target));
+            }
+        };
+        for (const CheckSpec& check : checks) {
+            if (check.kind != CheckKind::CTest) continue;
+            const std::string& name = check.entry.name;
+            if (name == "unit") {
+                addTarget("lumen_unit_tests");
+            } else if (name == "world") {
+                addTarget("lumen_world_tests");
+            } else if (name == "editor_app") {
+                addTarget("lumen_editor_app_tests");
+            } else if (name == "editor_graphics") {
+                addTarget("lumen_editor_graphics_tests");
+            } else if (name == "editor_renderer") {
+                addTarget("lumen_editor_renderer_tests");
+            } else if (name == "console_unit") {
+                addTarget("lumen_console_tests");
+            } else if (name == "editor_smoke") {
+                addTarget("lumen_editor");
+            } else if (name == "reconstruction_smoke") {
+                addTarget("lumen_reconstruct");
+            } else if (name == "mobile_capture_smoke") {
+                addTarget("lumen_mobile_sim");
+            } else if (name == "console_smoke") {
+                addTarget("lumen");
+            } else if (name.starts_with("scenario_")) {
+                addTarget("lumen_sim");
+            } else {
+                addTarget("lumen_checks");
+            }
+        }
+        if (targets.empty()) return true;
+
+        const auto cmake = refreshAndFindExecutable("cmake");
+        if (!cmake) {
+            showStateMessage(
+                ActivityState::NeedsAttention,
+                "The compiled checks are not ready",
+                "CMake is unavailable, so the selected test programs could "
+                "not be synchronized.",
+                "Launch through scripts/activate.ps1 or scripts/activate.sh, "
+                "then try the checks again.");
+            return false;
+        }
+
+        std::vector<std::string> command{
+            pathArgument(*cmake), "--build", pathArgument(buildRoot_)};
+        if (!configuration_.empty()) {
+            command.insert(
+                command.end(), {"--config", configuration_});
+        }
+        command.push_back("--target");
+        command.insert(command.end(), targets.begin(), targets.end());
+        command.push_back("--parallel");
+
+        totalSteps_ = checks.size() + 1;
+        activeStep_ = 0;
+        const ProcessResult build = runCapturedActivity(
+            command, sourceRoot_, "Preparing the selected checks",
+            displayCommand(command),
+            "CMake will compile only test programs that are missing or stale.");
+        if (build.launched && !build.cancelled && build.exitCode == 0) {
+            return true;
+        }
+        showStateMessage(
+            build.cancelled
+                ? ActivityState::Cancelled
+                : ActivityState::NeedsAttention,
+            build.cancelled
+                ? "Check preparation was stopped"
+                : "The selected checks could not be prepared",
+            processResultDetails("Compiled check preparation", build),
+            "Review Diagnostics, then select the checks again.");
+        return false;
+    }
+
     void runChecks(std::vector<CheckSpec> checks) {
         if (checks.empty()) {
             showStateMessage(
@@ -2551,13 +3020,17 @@ private:
             return;
         }
 
+        if (!prepareCompiledChecks(checks)) return;
+
         while (!checks.empty()) {
             cancelRequested.store(false);
             std::vector<CheckResult> results;
             totalSteps_ = checks.size();
             for (std::size_t index = 0; index < checks.size(); ++index) {
                 activeStep_ = index;
-                renderProgress(checks, results, index);
+                if (!terminal_.fancy()) {
+                    renderProgress(checks, results, index);
+                }
                 results.push_back(runOne(checks[index]));
                 if (results.back().status == CheckStatus::Cancelled
                     || cancelRequested.load()) {
@@ -2742,11 +3215,11 @@ private:
         std::size_t active{};
         std::string selectionNotice;
         while (true) {
-            terminal_.clear();
-            printHeader(terminal_.styled());
             std::vector<SelectionItem> items;
             items.reserve(available.size());
+            std::size_t selectedCount{};
             for (std::size_t index = 0; index < available.size(); ++index) {
+                if (selected[index]) ++selectedCount;
                 items.push_back({
                     std::string(selected[index] ? "[x] " : "[ ] ")
                         + available[index].entry.displayName + "  ["
@@ -2755,17 +3228,24 @@ private:
                         ? "Included in the next run."
                         : "Not included in the next run."});
             }
-            std::cout << renderSelectionMenu(
-                             "Choose Tests\nThe > marker is keyboard focus; "
-                             "[x] means selected to run."
-                                 + (selectionNotice.empty()
-                                        ? std::string{}
-                                        : "\n\n! " + selectionNotice),
-                             items, static_cast<int>(active),
-                             terminal_.styled(),
-                             "Up/Down navigate   Space toggle   "
-                             "A select all   Enter run   Esc back")
-                      << std::flush;
+            const std::string status = selectionNotice.empty()
+                ? std::to_string(selectedCount) + " of "
+                    + std::to_string(available.size()) + " selected."
+                : "! " + selectionNotice;
+            const std::size_t rows = terminal_.rows();
+            const std::size_t maximumVisible = std::clamp<std::size_t>(
+                rows > 13 ? rows - 13 : 3, 3, 12);
+            terminal_.present(
+                renderHeader(terminal_.styled())
+                + renderSelectionMenu(
+                    "Choose Tests\n"
+                    "The > marker is focus; [x] means selected.\n"
+                    "Status: " + status,
+                    items, static_cast<int>(active),
+                    terminal_.styled(),
+                    "Up/Down move   Space toggle   A all   "
+                    "Enter run   Esc back",
+                    maximumVisible));
             const Key key = terminal_.readKey();
             if (key.kind == KeyKind::Up) {
                 active = (active + available.size() - 1) % available.size();
@@ -2802,6 +3282,178 @@ private:
     }
 
     void openGuide() {
+        if (guideRunning()) {
+            const int action = chooseMenu(
+                terminal_, "Guide is running\n\n"
+                    + guideUrl_.value_or("Address is becoming available."),
+                {
+                    {"Reopen Browser",
+                     "Open the current guide address again.", 'o'},
+                    {"Refresh Guide",
+                     "Rebuild the reviewed files and restart the preview.", 'r'},
+                    {"Stop Guide",
+                     "Close the private preview while keeping the CLI open.", 's'},
+                    {"Back", "Return to the project command center.", 'b'},
+                });
+            if (action == 0 && guideUrl_) {
+                if (!openUrl(*guideUrl_)) {
+                    guideNotice_ =
+                        "Browser handoff failed; copy the visible URL.";
+                }
+                return;
+            }
+            if (action == 2) {
+                stopGuide();
+                guideNotice_ = "Guide stopped safely.";
+                return;
+            }
+            if (action != 1) return;
+            stopGuide();
+        }
+        startGuideInBackground();
+    }
+
+    void startGuideInBackground() {
+        totalSteps_ = 2;
+        activeStep_ = 0;
+        auto npm = refreshAndFindExecutable("npm");
+        if (!npm) {
+            const GuidedInstallResult installation =
+                installMissingDependency(
+                    DependencyId::NodeJs, "Node.js and npm", "npm",
+                    nodeSetupUrl);
+            if (installation.status == GuidedInstallStatus::Declined) {
+                showStateMessage(
+                    ActivityState::Cancelled,
+                    "The guide was not opened",
+                    "Node.js setup was skipped. No changes were made.",
+                    "Choose Guide whenever you are ready.");
+                return;
+            }
+            if (installation.status != GuidedInstallStatus::Installed) return;
+            npm = refreshAndFindExecutable("npm");
+        }
+        const auto node = refreshAndFindExecutable("node");
+        if (!npm || !node) {
+            showStateMessage(
+                ActivityState::NeedsAttention,
+                "Node.js is still needed",
+                "Lumen could not locate both Node.js and npm after "
+                "refreshing this console.",
+                "Finish Node.js setup, then choose Guide again.");
+            return;
+        }
+
+        const std::filesystem::path guideRoot = sourceRoot_ / "guide-site";
+        const std::filesystem::path serverScript =
+            guideRoot / "scripts/serve.mjs";
+        if (!std::filesystem::is_regular_file(guideRoot / "package.json")
+            || !std::filesystem::is_regular_file(serverScript)) {
+            showStateMessage(
+                ActivityState::NeedsAttention,
+                "The guide files are incomplete",
+                "Lumen could not find the guide build or preview files.",
+                "Restore guide-site, then choose Guide again.");
+            return;
+        }
+
+        const ProcessResult build = runCapturedActivity(
+            {pathArgument(*npm), "run", "build"}, guideRoot,
+            "Preparing the visual guide", "npm run build",
+            "Creating the latest local copy. Nothing is uploaded.");
+        if (!build.launched || build.cancelled || build.exitCode != 0) {
+            showStateMessage(
+                build.cancelled
+                    ? ActivityState::Cancelled
+                    : ActivityState::NeedsAttention,
+                build.cancelled
+                    ? "Guide preparation was stopped"
+                    : "The guide could not be prepared",
+                processResultDetails("Guide preparation", build),
+                "Review the reason above, then choose Guide to retry.");
+            return;
+        }
+
+        activeStep_ = 1;
+        ActivityView activity;
+        activity.state = ActivityState::Running;
+        activity.title = "Starting the visual guide";
+        activity.command = "Private local preview";
+        activity.detail =
+            "Waiting for the loopback-only preview address.";
+        activity.completedSteps = activeStep_;
+        activity.totalSteps = totalSteps_;
+        activity.cancellable = true;
+        renderActivityFrame(activity, 0);
+
+        guideProcess_ = std::make_unique<BackgroundProcess>();
+        if (!guideProcess_->start(
+                {
+                    pathArgument(*node),
+                    pathArgument(serverScript),
+                    "dist",
+                },
+                guideRoot)) {
+            const std::string error = guideProcess_->error();
+            guideProcess_.reset();
+            showStateMessage(
+                ActivityState::NeedsAttention,
+                "The guide could not start", error,
+                "Choose Guide to try again.");
+            return;
+        }
+
+        const auto started = Clock::now();
+        auto lastRendered = started - std::chrono::seconds(1);
+        std::size_t animationFrame{};
+        while (guideProcess_->running()) {
+            const auto now = Clock::now();
+            const std::string output = guideProcess_->outputTail();
+            guideUrl_ = guideSiteUrlFromOutput(output);
+            if (guideUrl_) break;
+            if (cancelRequested.load()
+                || now - started > std::chrono::seconds(15)) {
+                break;
+            }
+            activity.elapsedMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - started).count();
+            activity.latestOutput = latestActivityLine(output);
+            if (terminal_.fancy()
+                && now - lastRendered > std::chrono::milliseconds(120)) {
+                lastRendered = now;
+                renderActivityFrame(activity, ++animationFrame);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        }
+        cancelRequested.store(false);
+
+        if (!guideUrl_) {
+            const std::string output = guideProcess_->outputTail();
+            const auto exitCode = guideProcess_->exitCode();
+            stopGuide();
+            showStateMessage(
+                ActivityState::NeedsAttention,
+                "The guide could not start",
+                !output.empty()
+                    ? output
+                    : exitCode
+                    ? "The preview exited with code "
+                        + std::to_string(*exitCode) + "."
+                    : "The preview did not publish a local address in time.",
+                "Choose Guide to retry; a free private port is selected "
+                "automatically.");
+            return;
+        }
+
+        const bool browserOpened = openUrl(*guideUrl_);
+        guideNotice_ = browserOpened
+            ? "Browser opened; preview remains available."
+            : "Browser handoff failed; use the visible URL.";
+        updateHeaderStatus();
+    }
+
+    void openGuideLegacy() {
         totalSteps_ = 2;
         activeStep_ = 0;
         auto npm = refreshAndFindExecutable("npm");
@@ -3013,7 +3665,6 @@ private:
             "The local guide server closed normally.",
             "Choose Open Guide to launch it again.");
     }
-
     [[nodiscard]] std::optional<std::filesystem::path> editorPath(
         const std::string& baseName) const {
 #ifdef _WIN32
@@ -3182,6 +3833,9 @@ private:
     std::filesystem::path sourceRoot_;
     std::string configuration_;
     std::vector<CatalogEntry> catalog_;
+    std::unique_ptr<BackgroundProcess> guideProcess_;
+    std::optional<std::string> guideUrl_;
+    std::string guideNotice_;
     std::size_t activeStep_{};
     std::size_t totalSteps_{};
 };
@@ -3381,7 +4035,8 @@ std::string renderSelectionMenu(
     const std::vector<SelectionItem>& items,
     int selected,
     bool useAnsi,
-    const std::string& controls) {
+    const std::string& controls,
+    std::size_t maximumVisibleItems) {
     constexpr std::string_view reset = "\x1b[0m";
     constexpr std::string_view accent = "\x1b[38;5;173m";
     constexpr std::string_view bold = "\x1b[1m";
@@ -3402,7 +4057,25 @@ std::string renderSelectionMenu(
     }
     output << '\n';
 
-    for (std::size_t index = 0; index < items.size(); ++index) {
+    std::size_t firstVisible{};
+    std::size_t visibleCount = items.size();
+    if (selected >= 0 && maximumVisibleItems > 0
+        && items.size() > maximumVisibleItems) {
+        visibleCount = maximumVisibleItems;
+        const std::size_t focused = std::min(
+            static_cast<std::size_t>(selected), items.size() - 1);
+        const std::size_t half = visibleCount / 2;
+        firstVisible = focused > half ? focused - half : 0;
+        firstVisible = std::min(firstVisible, items.size() - visibleCount);
+        if (useAnsi) output << dim;
+        output << "  Showing " << firstVisible + 1 << '-'
+               << firstVisible + visibleCount << " of " << items.size();
+        if (useAnsi) output << reset;
+        output << '\n';
+    }
+
+    const std::size_t lastVisible = firstVisible + visibleCount;
+    for (std::size_t index = firstVisible; index < lastVisible; ++index) {
         const bool active = static_cast<int>(index) == selected;
         const std::string number = std::to_string(index + 1);
         if (active) {
@@ -3410,16 +4083,9 @@ std::string renderSelectionMenu(
                 output << accent << "  >" << reset << ' '
                        << selectedStyle << "  " << number << "  "
                        << items[index].label << "  " << reset << '\n';
-                if (!items[index].description.empty()) {
-                    output << accent << "  |" << reset << ' '
-                           << dim << items[index].description << reset << '\n';
-                }
             } else {
                 output << "  > [ " << number << "  "
                        << items[index].label << " ]\n";
-                if (!items[index].description.empty()) {
-                    output << "    | " << items[index].description << '\n';
-                }
             }
             continue;
         }
@@ -3438,6 +4104,22 @@ std::string renderSelectionMenu(
         }
     }
 
+    if (selected >= 0 && !items.empty()) {
+        const std::size_t focused = std::min(
+            static_cast<std::size_t>(selected), items.size() - 1);
+        output << '\n';
+        if (useAnsi) {
+            output << accent << "  |" << reset << ' ' << dim;
+        } else {
+            output << "    | ";
+        }
+        output << (items[focused].description.empty()
+                ? "No additional details."
+                : items[focused].description);
+        if (useAnsi) output << reset;
+        output << '\n';
+    }
+
     if (!controls.empty()) {
         output << '\n';
         if (useAnsi) {
@@ -3447,6 +4129,16 @@ std::string renderSelectionMenu(
         }
     }
     return output.str();
+}
+
+std::string renderTerminalUpdate(const std::string& frame) {
+    std::string content = frame;
+    while (!content.empty()
+           && (content.back() == '\n' || content.back() == '\r')) {
+        content.pop_back();
+    }
+    return "\x1b[?2026h\x1b[H" + content
+        + "\x1b[J\x1b[?2026l";
 }
 
 std::string latestActivityLine(
@@ -3609,6 +4301,24 @@ std::string renderActivityView(
         output << "\n  Ctrl+C cancels this step safely.\n";
     }
     return output.str();
+}
+
+std::string renderWorkspaceStatus(
+    bool managedBuild,
+    const std::string& configuration,
+    const std::optional<std::string>& guideUrl,
+    const std::string& notice) {
+    std::ostringstream status;
+    status << (managedBuild ? "+ BUILD READY" : "! LEGACY BUILD")
+           << "  |  "
+           << (configuration.empty() ? "Default" : configuration);
+    if (guideUrl) {
+        status << "  |  + GUIDE RUNNING  " << *guideUrl;
+    } else {
+        status << "  |  GUIDE STOPPED";
+        if (!notice.empty()) status << " - " << notice;
+    }
+    return status.str();
 }
 
 std::string summarizeInstallFailure(
@@ -3799,6 +4509,114 @@ std::string mergeSearchPathValues(
 int runInteractiveConsole() {
     Application application;
     return application.run();
+}
+
+int runConsoleCommand(const std::string& command) {
+    const std::filesystem::path executable = currentExecutablePath();
+    const std::filesystem::path buildRoot = findBuildRoot(executable);
+    const std::filesystem::path sourceRoot =
+        std::filesystem::path(LUMEN_SOURCE_DIR);
+    const std::string configuration = inferredConfiguration(executable);
+    const bool managed = std::getenv("LUMEN_MANAGED_BUILD") != nullptr;
+
+    if (command == "status" || command == "doctor") {
+        std::cout
+            << "LumenSight  PROJECT STATUS\n"
+            << (managed ? "[READY] Managed build\n"
+                        : "[ATTENTION] Legacy/direct build\n")
+            << "Source: " << pathArgument(sourceRoot) << "\n"
+            << "Build:  " << pathArgument(buildRoot) << "\n"
+            << "Config: "
+            << (configuration.empty() ? "default" : configuration) << "\n"
+            << "CMake:  "
+            << (findExecutable("cmake") ? "available" : "missing") << "\n"
+            << "Git:    "
+            << (findExecutable("git") ? "available" : "missing") << "\n"
+            << "Node:   "
+            << (findExecutable("node") ? "available" : "missing") << "\n";
+        if (command == "doctor") {
+            std::cout
+                << "Native editor: "
+                << (std::filesystem::exists(
+#ifdef _WIN32
+                        executable.parent_path() / "lumen_editor_native.exe")
+#else
+                        executable.parent_path() / "lumen_editor_native")
+#endif
+                        ? "ready" : "not present")
+                << "\n"
+                << "Activation: "
+                << (std::getenv("LUMEN_ACTIVATION_SCRIPT")
+                        ? std::getenv("LUMEN_ACTIVATION_SCRIPT")
+                        : "not recorded")
+                << "\n";
+        }
+        return managed ? 0 : 1;
+    }
+
+    const auto cmake = refreshAndFindExecutable("cmake");
+    if (!cmake) {
+        std::cerr
+            << "lumen: CMake is missing. Launch through scripts/activate.ps1 "
+               "or scripts/activate.sh.\n";
+        return 2;
+    }
+    ProcessRunner runner;
+    std::vector<std::string> buildCommand{
+        pathArgument(*cmake), "--build", pathArgument(buildRoot)};
+    if (!configuration.empty()) {
+        buildCommand.insert(
+            buildCommand.end(), {"--config", configuration});
+    }
+    buildCommand.insert(
+        buildCommand.end(),
+        {"--target", command == "verify" ? "lumen_checks" : "lumen_ready",
+         "--parallel"});
+    std::cout << "[CHECKING] Compiling only missing or stale work.\n";
+    ProcessResult result =
+        runner.run(buildCommand, sourceRoot, false);
+    if (!result.launched || result.exitCode != 0) {
+        std::cerr << "lumen: managed build failed";
+        if (!result.error.empty()) std::cerr << ": " << result.error;
+        std::cerr << "\n";
+        return result.exitCode;
+    }
+    std::cout << "[READY] Managed build is current.\n";
+    if (command == "build") return 0;
+
+    std::vector<std::string> ctestCommand{
+        std::string(LUMEN_CTEST_COMMAND),
+        "--test-dir", pathArgument(buildRoot),
+        "--output-on-failure"};
+    if (!configuration.empty()) {
+        ctestCommand.insert(
+            ctestCommand.end(), {"-C", configuration});
+    }
+    std::cout << "[RUNNING] Native and scenario checks.\n";
+    result = runner.run(ctestCommand, sourceRoot, false);
+    if (!result.launched || result.exitCode != 0) return result.exitCode;
+
+    if (const auto npm = refreshAndFindExecutable("npm")) {
+        std::cout << "[RUNNING] Operator guide checks.\n";
+        result = runner.run(
+            {pathArgument(*npm), "test"},
+            sourceRoot / "guide-site", false);
+        if (!result.launched || result.exitCode != 0) return result.exitCode;
+    } else {
+        std::cout << "[INCOMPLETE] npm is unavailable; guide checks skipped.\n";
+    }
+    if (const auto flutter = refreshAndFindExecutable("flutter")) {
+        std::cout << "[RUNNING] Mobile application checks.\n";
+        result = runner.run(
+            {pathArgument(*flutter), "test"},
+            sourceRoot / "mobile", false);
+        if (!result.launched || result.exitCode != 0) return result.exitCode;
+    } else {
+        std::cout
+            << "[INCOMPLETE] Flutter is unavailable; mobile checks skipped.\n";
+    }
+    std::cout << "[READY] LumenSight verification passed.\n";
+    return 0;
 }
 
 } // namespace lumen::console

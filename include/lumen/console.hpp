@@ -98,12 +98,22 @@ struct CheckResult {
     int selected,
     bool useAnsi,
     const std::string& controls =
-        "Up/Down navigate   Enter select   Esc back");
+        "Up/Down navigate   Enter select   Esc back",
+    std::size_t maximumVisibleItems = 0);
+
+[[nodiscard]] std::string renderTerminalUpdate(
+    const std::string& frame);
 
 [[nodiscard]] std::string renderActivityView(
     const ActivityView& activity,
     std::size_t animationFrame,
     bool useAnsi);
+
+[[nodiscard]] std::string renderWorkspaceStatus(
+    bool managedBuild,
+    const std::string& configuration,
+    const std::optional<std::string>& guideUrl,
+    const std::string& notice = {});
 
 [[nodiscard]] std::string latestActivityLine(
     const std::string& processOutput,
@@ -130,6 +140,7 @@ struct CheckResult {
     char separator,
     bool caseInsensitive);
 
+int runConsoleCommand(const std::string& command);
 int runInteractiveConsole();
 
 } // namespace lumen::console
