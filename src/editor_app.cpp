@@ -82,6 +82,11 @@ EditorRgba shade(EditorRgba color, double amount) {
     };
 }
 
+EditorRgba hiddenReferenceColor(EditorRgba color) {
+    color.a = std::min<std::uint8_t>(color.a, 72);
+    return color;
+}
+
 bool rayAabb(
     const Vec3& origin,
     const Vec3& direction,
@@ -193,13 +198,17 @@ void appendBox(
         }
     }
     for (const auto& edge : mesh.edges) {
+        EditorRgba edgeColor = selected ? kSelected : kEdge;
+        if (!selected && color.a < 255) {
+            edgeColor.a = color.a;
+        }
         frame.lines.push_back({{
             sceneVertex(
                 mesh.vertices[edge[0]], frame.cameraOrigin,
-                selected ? kSelected : kEdge),
+                edgeColor),
             sceneVertex(
                 mesh.vertices[edge[1]], frame.cameraOrigin,
-                selected ? kSelected : kEdge),
+                edgeColor),
         }});
     }
 }
@@ -242,13 +251,17 @@ void appendMesh(
             || edge[1] >= mesh.vertices.size()) {
             continue;
         }
+        EditorRgba edgeColor = selected ? kSelected : kEdge;
+        if (!selected && color.a < 255) {
+            edgeColor.a = color.a;
+        }
         frame.lines.push_back({{
             sceneVertex(
                 mesh.vertices[edge[0]], frame.cameraOrigin,
-                selected ? kSelected : kEdge),
+                edgeColor),
             sceneVertex(
                 mesh.vertices[edge[1]], frame.cameraOrigin,
-                selected ? kSelected : kEdge),
+                edgeColor),
         }});
     }
 }
@@ -867,10 +880,11 @@ void EditorApplication::rebuildRenderFrame() {
     }
     for (const auto& [id, surface] : current.world->surfaces) {
         if (!surface.active
-            || surface.vertices.size() < 3
-            || editorObjectHidden(*current.world, id)) {
+            || surface.vertices.size() < 3) {
             continue;
         }
+        const bool hidden =
+            editorObjectHidden(*current.world, id);
         EditorMesh mesh;
         mesh.vertices = surface.vertices;
         if (surface.vertices.size()
@@ -889,20 +903,25 @@ void EditorApplication::rebuildRenderFrame() {
             mesh.faces.push_back(std::move(face));
         }
         appendMesh(
-            frame, mesh, semanticColor(surface.semantic),
-            selection && *selection == id);
+            frame, mesh,
+            hidden
+                ? hiddenReferenceColor(
+                    semanticColor(surface.semantic))
+                : semanticColor(surface.semantic),
+            !hidden && selection && *selection == id);
     }
     for (const auto& [id, entity] : current.world->entities) {
-        if (!entity.active
-            || editorObjectHidden(*current.world, id)) {
-            continue;
-        }
+        if (!entity.active) continue;
+        const bool hidden =
+            editorObjectHidden(*current.world, id);
         appendMesh(
             frame,
             evaluatedEntityMesh(
                 entity, editor_.status().playbackTimeNs),
-            entityColor(entity),
-            selection && *selection == id);
+            hidden
+                ? hiddenReferenceColor(entityColor(entity))
+                : entityColor(entity),
+            !hidden && selection && *selection == id);
     }
 
     frame.overlays.push_back({

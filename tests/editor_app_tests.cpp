@@ -5,6 +5,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -100,6 +101,42 @@ void testExplicitFixedPlaybackTime() {
         "timeline playback must not create world revisions");
 }
 
+void testHiddenObjectsRemainTranslucentReferences() {
+    lumen::SpatialWorld world;
+    lumen::SpatialEntity entity;
+    entity.id = "reference";
+    entity.kind = lumen::EntityKind::Furniture;
+    entity.dynamic = false;
+    entity.active = true;
+    entity.closedBounds = {
+        {-0.5, 0.0, -0.5},
+        {0.5, 1.0, 0.5},
+    };
+    const lumen::EditorMesh mesh =
+        lumen::boxMesh(entity.closedBounds);
+    entity.controlVertices = mesh.vertices;
+    entity.controlEdges = mesh.edges;
+    entity.controlFaces = mesh.faces;
+    world.entities.emplace(entity.id, entity);
+
+    lumen::EditorApplication application(std::move(world));
+    application.session().setObjectHidden("reference", true);
+    const lumen::EditorSceneFrame& frame =
+        application.renderFrame();
+    require(
+        !frame.triangles.empty(),
+        "hidden objects should remain visible as reference geometry");
+    for (const lumen::EditorSceneTriangle& triangle :
+         frame.triangles) {
+        for (const lumen::EditorSceneVertex& vertex :
+             triangle.vertices) {
+            require(
+                vertex.color.a > 0 && vertex.color.a < 255,
+                "hidden reference faces should be translucent");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -107,6 +144,7 @@ int main() {
         testRenderFrameCachingAndCameraPrecision();
         testEditingAndHiddenStateUseWorldTransactions();
         testExplicitFixedPlaybackTime();
+        testHiddenObjectsRemainTranslucentReferences();
         std::cout << "editor app tests passed\n";
         return 0;
     } catch (const std::exception& error) {
