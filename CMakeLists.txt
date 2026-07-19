@@ -272,13 +272,13 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
                         "${LUMEN_${runtime_name}_PATH}")
                 endforeach()
             endif()
-            add_custom_target(
-                lumen_editor_runtime_sync ALL
+            add_custom_command(
+                TARGET lumen_editor_native
+                POST_BUILD
                 COMMAND
                     "${CMAKE_COMMAND}" -E copy_if_different
                     ${LUMEN_EDITOR_RUNTIME_DLLS}
                     "$<TARGET_FILE_DIR:lumen_editor_native>"
-                DEPENDS lumen_editor_native
                 COMMENT
                     "Synchronizing native editor runtime libraries"
                 COMMAND_EXPAND_LISTS)
