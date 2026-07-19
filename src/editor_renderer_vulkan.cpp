@@ -1169,11 +1169,14 @@ bool VulkanState::createFrameResources(std::string& error) {
 
 VkSurfaceFormatKHR VulkanState::chooseSurfaceFormat(
     const std::vector<VkSurfaceFormatKHR>& formats) const {
+    // EditorRgba and Dear ImGui vertex colors are authored in display space.
+    // UNORM preserves those values; an SRGB attachment would encode them a
+    // second time and wash out the editor palette.
     constexpr std::array<VkFormat, 4> preferred{{
-        VK_FORMAT_B8G8R8A8_SRGB,
-        VK_FORMAT_R8G8B8A8_SRGB,
         VK_FORMAT_B8G8R8A8_UNORM,
         VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_B8G8R8A8_SRGB,
+        VK_FORMAT_R8G8B8A8_SRGB,
     }};
     for (VkFormat wanted : preferred) {
         const auto match = std::find_if(
@@ -1916,8 +1919,15 @@ bool VulkanState::createPipelines(std::string& error) {
     dynamic.pDynamicStates = dynamicStates.data();
 
     const auto makeWorldPipeline =
-        [&](VkPrimitiveTopology topology, VkPipeline& pipeline) {
+        [&](VkPrimitiveTopology topology,
+            bool depthWrite,
+            VkPipeline& pipeline) {
             assembly.topology = topology;
+            VkPipelineDepthStencilStateCreateInfo pipelineDepth = depth;
+            // Lines still depth-test against filled geometry, but must not
+            // modify depth and hide later edges within this line batch.
+            pipelineDepth.depthWriteEnable =
+                depthWrite ? VK_TRUE : VK_FALSE;
             VkGraphicsPipelineCreateInfo pipelineInfo{
                 VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
             pipelineInfo.stageCount =
@@ -1928,7 +1938,7 @@ bool VulkanState::createPipelines(std::string& error) {
             pipelineInfo.pViewportState = &viewport;
             pipelineInfo.pRasterizationState = &rasterizer;
             pipelineInfo.pMultisampleState = &multisample;
-            pipelineInfo.pDepthStencilState = &depth;
+            pipelineInfo.pDepthStencilState = &pipelineDepth;
             pipelineInfo.pColorBlendState = &blend;
             pipelineInfo.pDynamicState = &dynamic;
             pipelineInfo.layout = worldPipelineLayout_;
@@ -1943,9 +1953,11 @@ bool VulkanState::createPipelines(std::string& error) {
         };
     if (!makeWorldPipeline(
             VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+            true,
             trianglePipeline_)
         || !makeWorldPipeline(
             VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+            false,
             linePipeline_)) {
         destroyModules();
         return false;
@@ -2347,6 +2359,18 @@ bool VulkanState::recordCommands(
             &vertexOffset);
     }
     std::uint64_t drawCalls = 0;
+    if (!frame.triangles.empty()) {
+        vkCmdBindPipeline(
+            resources.commandBuffer,
+            VK_PIPELINE_BIND_POINT_GRAPHICS,
+            trianglePipeline_);
+        vkCmdDraw(
+            resources.commandBuffer,
+            static_cast<std::uint32_t>(
+                frame.triangles.size()),
+            1, 0, 0);
+        ++drawCalls;
+    }
     if (!frame.lines.empty()) {
         vkCmdBindPipeline(
             resources.commandBuffer,
@@ -2359,18 +2383,6 @@ bool VulkanState::recordCommands(
             static_cast<std::uint32_t>(
                 frame.triangles.size()),
             0);
-        ++drawCalls;
-    }
-    if (!frame.triangles.empty()) {
-        vkCmdBindPipeline(
-            resources.commandBuffer,
-            VK_PIPELINE_BIND_POINT_GRAPHICS,
-            trianglePipeline_);
-        vkCmdDraw(
-            resources.commandBuffer,
-            static_cast<std::uint32_t>(
-                frame.triangles.size()),
-            1, 0, 0);
         ++drawCalls;
     }
     vkCmdEndRenderPass(resources.commandBuffer);
