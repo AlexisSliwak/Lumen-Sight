@@ -54,15 +54,15 @@ the same reviewed HTML, CSS, JavaScript, and image without adding a backend.
 
 The v0.8 walkthrough covers the production application dashboard and update
 emulator, the interactive mobile-capture guide, traditional
-editor menu, Blender-inspired Object Explorer, opaque filled geometry, eight
-editor tools including Knife and PATH, six primitive shapes, multi-part people
-with programmable position and gaze routes, the deterministic bottom timeline,
-direct zone sight lines, stable widescreen projection, partial zone-volume
-sampling, constrained snap movement, and Graphics Options. The same SDL3/Dear
-ImGui graphical editor runs on Windows, Linux, and macOS. It prefers Vulkan 1.1
-through volk and VMA, uses MoltenVK over Metal on macOS, uploads
-camera-relative batches only when they change, and retains a portable
-SDL/software renderer when Vulkan cannot present.
+editor menu, a versioned Blender-inspired dock workspace and Object Explorer,
+opaque filled geometry, eight editor tools including Knife and PATH, six
+primitive shapes, multi-part people with programmable position and gaze routes,
+the deterministic bottom timeline, direct zone sight lines, stable widescreen
+projection, partial zone-volume sampling, constrained snap movement, and
+Graphics Options. The same SDL3/Dear ImGui graphical editor runs on Windows,
+Linux, and macOS. It prefers Vulkan 1.1 through volk and VMA, uses MoltenVK over
+Metal on macOS, uploads camera-relative batches only when they change, and
+retains a bounded portable SDL/software renderer when Vulkan cannot present.
 
 Graphics Options includes Auto/Vulkan/Portable backend selection, explicit GPU,
 presentation and frame caps, one to three frames in flight, render scale, MSAA,

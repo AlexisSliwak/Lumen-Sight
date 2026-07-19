@@ -142,13 +142,18 @@ camera, detected person, light zone, and fixed-step timeline. It supports
 Add/Erase/Component/Zone/Select/Knife/Path tools; object, vertex, edge, and face
 selection; move/rotate/scale gizmos; constrained vertex snapping; primitive
 boxes, walls, slabs, spheres, cylinders, and cones; nested collections; and
-checksummed `*.lumenworld` layout folders.
+checksummed `*.lumenworld` layout folders. Its versioned default workspace uses
+a Blender-inspired central 3D viewport, a split Object Explorer/Inspector
+column, and a bottom Timeline. Graphics Options stays out of the workspace
+until requested, and View > Reset Workspace restores the default arrangement.
 
 Vulkan 1.1 is preferred through SDL3, volk, VMA, and Dear ImGui. The portable
 SDL/software renderer remains available when Vulkan cannot present. The
 renderer uses camera-relative floats, depth-tested batches, bounded frames in
-flight, cached immutable batches, frustum clipping, and configurable render
-scale/MSAA. Graphics preferences are per-user and never mutate a project.
+flight, retained batch capacity, GPU frustum clipping, bounded portable
+rasterization, and configurable render scale/MSAA. Opaque geometry, sorted
+translucent references, and depth-tested lines use explicit depth policies.
+Graphics preferences are per-user and never mutate a project.
 
 Advanced developer diagnostics:
 

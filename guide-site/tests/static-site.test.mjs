@@ -160,7 +160,9 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /Object Explorer/);
   assert.match(html, /HIDDEN OBJECTS/);
   assert.match(html, /nested folders/);
-  assert.match(html, /DISPLAY FRAMERATE/);
+  assert.match(html, /Blender-inspired workspace/);
+  assert.match(html, /Reset Workspace/);
+  assert.match(html, /SHOW FRAMERATE/);
   assert.match(html, /TOP LEFT/);
   assert.match(html, /BOTTOM RIGHT/);
   assert.match(html, /Graphics Options/);

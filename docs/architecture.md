@@ -211,13 +211,18 @@ the device image limit and caps all swap-image targets to one eighth of
 reported VRAM within a conservative 64–512 MiB envelope, reducing effective
 scale with a visible warning when necessary. It resolves and composites only
 the editor viewport into the swap chain before ImGui is recorded at native
-display DPI. Live presentation and quality changes drain outstanding overlay
-work, replace the Vulkan state serially, and attempt to restore the prior state
-if initialization fails. Backend, GPU, and UI scale selections are persisted
-for restart so window/backend ownership changes cannot partially apply. The
-steady frame loop does not call `vkDeviceWaitIdle`. Minimized windows skip
-rendering, and out-of-date/suboptimal swap chains, surface loss, and device loss
-enter bounded recovery paths instead of retrying setup every frame.
+display DPI. The Vulkan dock host and viewport backgrounds are transparent, so
+that later UI recording cannot cover the composite; docked tool panels retain
+their opaque graphite backgrounds. Opaque triangles write depth first,
+translucent triangles are sorted far-to-near with depth writes disabled, and
+lines depth-test without modifying the depth buffer. Live presentation and
+quality changes drain outstanding overlay work, replace the Vulkan state
+serially, and attempt to restore the prior state if initialization fails.
+Backend, GPU, and UI scale selections are persisted for restart so
+window/backend ownership changes cannot partially apply. The steady frame loop
+does not call `vkDeviceWaitIdle`. Minimized windows skip rendering, and
+out-of-date/suboptimal swap chains, surface loss, and device loss enter bounded
+recovery paths instead of retrying setup every frame.
 
 `GraphicsCapabilities` describes Vulkan loader availability and eligible
 adapters, stable UUIDs, type, dedicated memory, presentation modes, sample
