@@ -430,7 +430,13 @@ private:
             static_cast<double>(height) * 0.5
             - static_cast<double>(vertex.y) * focal
                 / static_cast<double>(vertex.z);
-        if (!std::isfinite(x) || !std::isfinite(y)) return {};
+        constexpr double maximumProjectedCoordinate =
+            static_cast<double>(std::numeric_limits<float>::max());
+        if (!std::isfinite(x) || !std::isfinite(y)
+            || std::abs(x) > maximumProjectedCoordinate
+            || std::abs(y) > maximumProjectedCoordinate) {
+            return {};
+        }
         return {
             static_cast<float>(x),
             static_cast<float>(y),
@@ -504,28 +510,40 @@ private:
         const float area = edge(
             triangle[0], triangle[1],
             triangle[2].x, triangle[2].y);
-        if (std::abs(area) < 1e-6F) return;
-        const int minimumX = std::clamp(
-            static_cast<int>(std::floor(std::min({
-                triangle[0].x, triangle[1].x, triangle[2].x,
-            }))),
-            0, renderedWidth_ - 1);
-        const int maximumX = std::clamp(
-            static_cast<int>(std::ceil(std::max({
-                triangle[0].x, triangle[1].x, triangle[2].x,
-            }))),
-            0, renderedWidth_ - 1);
-        const int minimumY = std::clamp(
-            static_cast<int>(std::floor(std::min({
-                triangle[0].y, triangle[1].y, triangle[2].y,
-            }))),
-            0, renderedHeight_ - 1);
-        const int maximumY = std::clamp(
-            static_cast<int>(std::ceil(std::max({
-                triangle[0].y, triangle[1].y, triangle[2].y,
-            }))),
-            0, renderedHeight_ - 1);
-        if (maximumX < minimumX || maximumY < minimumY) return;
+        if (!std::isfinite(area) || std::abs(area) < 1e-6F) return;
+        const float rawMinimumX = std::min({
+            triangle[0].x, triangle[1].x, triangle[2].x,
+        });
+        const float rawMaximumX = std::max({
+            triangle[0].x, triangle[1].x, triangle[2].x,
+        });
+        const float rawMinimumY = std::min({
+            triangle[0].y, triangle[1].y, triangle[2].y,
+        });
+        const float rawMaximumY = std::max({
+            triangle[0].y, triangle[1].y, triangle[2].y,
+        });
+        const float viewportMaximumX =
+            static_cast<float>(renderedWidth_ - 1);
+        const float viewportMaximumY =
+            static_cast<float>(renderedHeight_ - 1);
+        if (rawMaximumX < 0.0F
+            || rawMinimumX > viewportMaximumX
+            || rawMaximumY < 0.0F
+            || rawMinimumY > viewportMaximumY) {
+            return;
+        }
+        // Clamp in floating point before converting. A side-frustum-adjacent
+        // primitive can project far beyond the integer range even though only
+        // a small part of it intersects the viewport.
+        const int minimumX = static_cast<int>(std::floor(
+            std::clamp(rawMinimumX, 0.0F, viewportMaximumX)));
+        const int maximumX = static_cast<int>(std::ceil(
+            std::clamp(rawMaximumX, 0.0F, viewportMaximumX)));
+        const int minimumY = static_cast<int>(std::floor(
+            std::clamp(rawMinimumY, 0.0F, viewportMaximumY)));
+        const int maximumY = static_cast<int>(std::ceil(
+            std::clamp(rawMaximumY, 0.0F, viewportMaximumY)));
         const float inverseArea = 1.0F / area;
         for (int y = minimumY; y <= maximumY; ++y) {
             for (int x = minimumX; x <= maximumX; ++x) {
@@ -566,12 +584,46 @@ private:
         bool writeDepth) {
         const float spanX = second.x - first.x;
         const float spanY = second.y - first.y;
+        if (!std::isfinite(spanX) || !std::isfinite(spanY)) return;
+        float startAmount = 0.0F;
+        float endAmount = 1.0F;
+        const auto clipBoundary =
+            [&](float direction, float distance) {
+                if (std::abs(direction) <= 1e-8F) {
+                    return distance >= 0.0F;
+                }
+                const float amount = distance / direction;
+                if (direction < 0.0F) {
+                    startAmount = std::max(startAmount, amount);
+                } else {
+                    endAmount = std::min(endAmount, amount);
+                }
+                return startAmount <= endAmount;
+            };
+        const float maximumX =
+            static_cast<float>(renderedWidth_ - 1);
+        const float maximumY =
+            static_cast<float>(renderedHeight_ - 1);
+        if (!clipBoundary(-spanX, first.x)
+            || !clipBoundary(spanX, maximumX - first.x)
+            || !clipBoundary(-spanY, first.y)
+            || !clipBoundary(spanY, maximumY - first.y)) {
+            return;
+        }
+        startAmount = std::clamp(startAmount, 0.0F, 1.0F);
+        endAmount = std::clamp(endAmount, startAmount, 1.0F);
+        const float visibleFraction = endAmount - startAmount;
         const int steps = std::max(
             1, static_cast<int>(std::ceil(
-                std::max(std::abs(spanX), std::abs(spanY)))));
+                std::max(
+                    std::abs(spanX) * visibleFraction,
+                    std::abs(spanY) * visibleFraction))));
         for (int step = 0; step <= steps; ++step) {
-            const float amount =
-                static_cast<float>(step) / static_cast<float>(steps);
+            const float amount = std::lerp(
+                startAmount,
+                endAmount,
+                static_cast<float>(step)
+                    / static_cast<float>(steps));
             const int x = static_cast<int>(std::lround(
                 first.x + spanX * amount));
             const int y = static_cast<int>(std::lround(
