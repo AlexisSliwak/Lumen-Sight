@@ -109,6 +109,123 @@ struct CameraVertex {
     lumen::EditorRgba color;
 };
 
+#if LUMEN_SDL_HAS_VULKAN
+[[nodiscard]] bool viewportHasUncoveredUiSample(
+    const ImDrawData& drawData,
+    const lumen::EditorRect& viewport) {
+    if (viewport.width <= 1.0F || viewport.height <= 1.0F) {
+        return false;
+    }
+    std::array<ImVec2, 9> samples{};
+    std::size_t sampleIndex = 0;
+    for (float yFraction : {0.25F, 0.5F, 0.75F}) {
+        for (float xFraction : {0.25F, 0.5F, 0.75F}) {
+            samples[sampleIndex++] = {
+                viewport.x + viewport.width * xFraction,
+                viewport.y + viewport.height * yFraction,
+            };
+        }
+    }
+    std::array<bool, 9> covered{};
+    const auto triangleContains = [](
+        ImVec2 point,
+        ImVec2 first,
+        ImVec2 second,
+        ImVec2 third) {
+        const auto edge = [](ImVec2 start, ImVec2 end, ImVec2 sample) {
+            return (sample.x - end.x) * (start.y - end.y)
+                - (start.x - end.x) * (sample.y - end.y);
+        };
+        const float firstEdge = edge(first, second, point);
+        const float secondEdge = edge(second, third, point);
+        const float thirdEdge = edge(third, first, point);
+        const bool hasNegative =
+            firstEdge < 0.0F || secondEdge < 0.0F || thirdEdge < 0.0F;
+        const bool hasPositive =
+            firstEdge > 0.0F || secondEdge > 0.0F || thirdEdge > 0.0F;
+        return !(hasNegative && hasPositive);
+    };
+
+    for (int listIndex = 0;
+         listIndex < drawData.CmdListsCount;
+         ++listIndex) {
+        const ImDrawList& list = *drawData.CmdLists[listIndex];
+        for (const ImDrawCmd& command : list.CmdBuffer) {
+            if (command.UserCallback || command.ElemCount < 3) continue;
+            const std::size_t firstIndex = command.IdxOffset;
+            const std::size_t lastIndex =
+                firstIndex + command.ElemCount;
+            if (lastIndex
+                > static_cast<std::size_t>(list.IdxBuffer.Size)) {
+                return false;
+            }
+            for (std::size_t index = firstIndex;
+                 index + 2 < lastIndex;
+                 index += 3) {
+                const std::array<std::size_t, 3> vertexIndices{{
+                    static_cast<std::size_t>(list.IdxBuffer[
+                        static_cast<int>(index)])
+                        + command.VtxOffset,
+                    static_cast<std::size_t>(list.IdxBuffer[
+                        static_cast<int>(index + 1)])
+                        + command.VtxOffset,
+                    static_cast<std::size_t>(list.IdxBuffer[
+                        static_cast<int>(index + 2)])
+                        + command.VtxOffset,
+                }};
+                if (std::any_of(
+                        vertexIndices.begin(),
+                        vertexIndices.end(),
+                        [&](std::size_t vertexIndex) {
+                            return vertexIndex
+                                >= static_cast<std::size_t>(
+                                    list.VtxBuffer.Size);
+                        })) {
+                    return false;
+                }
+                const ImDrawVert& first =
+                    list.VtxBuffer[
+                        static_cast<int>(vertexIndices[0])];
+                const ImDrawVert& second =
+                    list.VtxBuffer[
+                        static_cast<int>(vertexIndices[1])];
+                const ImDrawVert& third =
+                    list.VtxBuffer[
+                        static_cast<int>(vertexIndices[2])];
+                constexpr ImU32 opaqueAlpha = 0xffU;
+                const auto alpha = [](const ImDrawVert& vertex) {
+                    return (vertex.col >> IM_COL32_A_SHIFT) & 0xffU;
+                };
+                if (alpha(first) != opaqueAlpha
+                    || alpha(second) != opaqueAlpha
+                    || alpha(third) != opaqueAlpha) {
+                    continue;
+                }
+                for (std::size_t sample = 0;
+                     sample < samples.size();
+                     ++sample) {
+                    if (covered[sample]) continue;
+                    const ImVec2 point = samples[sample];
+                    if (point.x < command.ClipRect.x
+                        || point.y < command.ClipRect.y
+                        || point.x >= command.ClipRect.z
+                        || point.y >= command.ClipRect.w) {
+                        continue;
+                    }
+                    if (triangleContains(
+                            point, first.pos, second.pos, third.pos)) {
+                        covered[sample] = true;
+                    }
+                }
+            }
+        }
+    }
+    return std::any_of(
+        covered.begin(), covered.end(),
+        [](bool isCovered) { return !isCovered; });
+}
+#endif
+
 class PortableViewportRenderer {
 public:
     explicit PortableViewportRenderer(SDL_Renderer* renderer)
@@ -5238,6 +5355,14 @@ private:
             beginUiFrame();
             drawEditor();
             ImGui::Render();
+            if (!viewportHasUncoveredUiSample(
+                    *ImGui::GetDrawData(), viewportRect_)) {
+                std::fputs(
+                    "Vulkan smoke test failed: an opaque UI layer covers "
+                    "the 3D viewport\n",
+                    stderr);
+                return false;
+            }
             const lumen::EditorRendererSmokeResult result =
                 gpuRenderer_->runSmokeTest(gpuFrame(), 3);
             std::puts(result.message.c_str());
