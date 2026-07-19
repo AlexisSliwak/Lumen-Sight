@@ -8,13 +8,16 @@ import { fileURLToPath } from "node:url";
 const root = new URL("../", import.meta.url);
 
 test("builds a complete static Light Engine walkthrough", async () => {
-  const [html, css, script, packageText] = await Promise.all([
+  const [html, css, script, packageText, appPackageText] = await Promise.all([
     readFile(new URL("dist/index.html", root), "utf8"),
     readFile(new URL("dist/styles.css", root), "utf8"),
     readFile(new URL("dist/app.js", root), "utf8"),
     readFile(new URL("package.json", root), "utf8"),
+    readFile(new URL("../package.json", root), "utf8"),
   ]);
-  const packageVersion = JSON.parse(packageText).version;
+  const guideVersion = JSON.parse(packageText).version;
+  const packageVersion = JSON.parse(appPackageText).version;
+  assert.equal(guideVersion, packageVersion, "guide version must match Lumen");
 
   assert.match(html, /<title>Light Engine — Spatial Twin Guide<\/title>/);
   assert.match(
@@ -32,54 +35,40 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /id="mobile"/);
   assert.match(html, /id="editor"/);
   assert.match(html, /id="simulation"/);
-  assert.match(html, /\.\/scripts\/activate\.ps1/);
-  assert.match(html, /bash \.\/scripts\/activate\.sh/);
-  assert.match(html, /No manual vcpkg configuration is required/);
-  assert.match(html, /Machine, repository, and configured team caches/);
-  assert.match(html, /MinGW avoids an unused second dependency variant/);
-  assert.match(html, /compiles selected test programs together only when checks need them/);
-  assert.match(html, /avoiding a multi-minute glslang build/);
-  assert.match(html, /Quick Check/);
-  assert.match(html, /Scenario Tests/);
-  assert.match(html, /Choose Tests/);
-  assert.match(html, /terminal-height-aware viewport/);
-  assert.match(html, /without blank erase-before-paint flashes/);
-  assert.match(html, /high-contrast selection card/);
-  assert.match(html, /focus marker/);
-  assert.match(html, /Run Everything/);
+  assert.match(html, /From installer/);
+  assert.match(html, /MSI/);
+  assert.match(html, /PKG/);
+  assert.match(html, /DEB\/RPM/);
+  assert.match(html, /x64 or ARM64/);
+  assert.match(html, /private Node runtime/);
+  assert.match(html, /do not need npm, CMake, vcpkg, or a compiler/);
+  assert.match(html, /lumen status \[--json\]/);
+  assert.match(html, /lumen doctor \[--json\]/);
+  assert.match(html, /never builds the source tree/);
   assert.match(html, /Choose Guide/);
-  assert.match(html, /GUIDE RUNNING/);
-  assert.match(html, /immediately returns to navigation/);
-  assert.match(html, /reopen, refresh, or stop it/);
-  assert.match(html, /CLI shutdown leaves nothing running/);
-  assert.match(html, /Open Editor/);
-  assert.match(html, /Everything looks good/);
-  assert.match(html, /all 24 checks pass/);
-  assert.match(html, /Node\.js\/npm or Flutter/);
-  assert.match(html, /package managers/);
-  assert.match(html, /installed or not installed/);
-  assert.match(html, /exact command and source/);
-  assert.match(html, /administrator permission/);
-  assert.match(html, /protected machine-scoped Chocolatey/);
-  assert.match(html, /WinGet lets its package installer own any UAC prompt/);
-  assert.match(html, /download progress stays visible/i);
-  assert.match(html, /failed installs show their reason/);
-  assert.match(html, /reloads the machine and user PATH/);
-  assert.match(html, /preserves the current process paths/);
-  assert.match(html, /rescans known manager locations/);
-  assert.match(html, /continues the pending check in the same console/);
+  assert.match(html, /127\.0\.0\.1/);
+  assert.match(html, /persistent green/);
+  assert.match(html, /Guide running · address/);
+  assert.match(html, /choose <code>Stop Guide<\/code> to stop it/i);
+  assert.match(html, /processes it owns/);
+  assert.match(html, /avoiding incompatible DLLs from <code>PATH<\/code>/);
   assert.match(
     html,
-    /external parent terminal keeps its own environment until that shell refreshes it/i,
+    new RegExp(
+      `Already at the latest version · v${packageVersion.replaceAll(".", "\\.")}`,
+    ),
   );
-  assert.match(html, /Codex never needs a full restart/);
-  assert.match(html, /RUNNING, WAITING FOR YOU, DONE, NEEDS ATTENTION, or CANCELLED/);
-  assert.match(html, /live heartbeat/);
-  assert.match(html, /elapsed time/);
-  assert.match(html, /overall step/);
-  assert.match(html, /latest useful output/);
-  assert.match(html, /cancellation guidance/);
-  assert.match(html, /mobile package preparation/);
+  assert.match(html, /Update to vX\.Y\.Z/);
+  assert.match(html, /every 60 seconds/);
+  assert.match(html, /%ProgramData%\\LumenSight\\UpdateFeed/);
+  assert.match(html, /\/Library\/Application Support\/LumenSight\/UpdateFeed/);
+  assert.match(html, /\/var\/lib\/lumensight\/update-feed/);
+  assert.match(html, /single-update lock/);
+  assert.match(html, /SHA-256/);
+  assert.match(html, /Wrong-platform, wrong-architecture/);
+  assert.match(html, /path-traversing artifacts are rejected/);
+  assert.match(html, /signed\/notarized platform packages/);
+  assert.match(html, /intentionally unsigned/);
   assert.match(html, /START WALKTHROUGH/);
   assert.match(html, /Finish This Pass/);
   assert.match(html, /FULL-QUALITY FRAMES ARE SAFE ON THIS DEVICE/);
@@ -87,9 +76,6 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /flutter run/);
   assert.match(html, /Current scope:/);
   assert.match(html, /Camera pixels, production pairing credentials/);
-  assert.match(html, /Browser, installer, and editor handoffs/);
-  assert.match(html, /next action/);
-  assert.doesNotMatch(html, /restart (?:Codex|the console)/i);
   assert.match(html, /lumen_editor_native/);
   assert.match(html, /Windows, Linux, and macOS/);
   assert.match(html, /Vulkan 1\.1/);
@@ -97,7 +83,6 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /MoltenVK runtime over Metal/);
   assert.match(html, /portable SDL\/software renderer/);
   assert.doesNotMatch(html, /Direct3D 11|GDI-compatible/);
-  assert.match(html, /vcpkg\.json/);
   assert.match(html, /--graphics-info/);
   assert.match(html, /--smoke-test --renderer=portable\|vulkan/);
   assert.match(html, /MMB drag/);
@@ -132,7 +117,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /paths\.lvp/);
   assert.match(html, /Schema v2/);
   assert.match(html, /schema-v1 projects/i);
-  assert.match(html, /24 checks pass/);
+  assert.match(html, /8<\/strong><span>release packages/);
   assert.match(html, /Knife line/);
   assert.match(html, /SHOW ALL HIDDEN/);
   assert.match(html, /original hierarchy/);

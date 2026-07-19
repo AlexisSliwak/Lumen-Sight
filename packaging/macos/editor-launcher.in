@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "/Library/Application Support/LumenSight/Lumen/native/lumen_editor_native" "$@"

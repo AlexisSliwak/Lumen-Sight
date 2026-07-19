@@ -1,0 +1,445 @@
+name: Build production installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      sign_packages:
+        description: Use configured signing and notarization secrets
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: 24.18.0
+  VCPKG_COMMIT: 0878b5224d4a4968940ee296a2e7fae2d3b62983
+  VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
+  VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite
+
+jobs:
+  metadata:
+    name: Read release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - id: package
+        run: echo version=$(node -p "require('./package.json').version") >> "$GITHUB_OUTPUT"
+
+  native-installers:
+    name: ${{ matrix.platform }} ${{ matrix.arch }} ${{ matrix.kind }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            platform: win32
+            arch: x64
+            cmake_arch: x64
+            generator: WIX
+            kind: msi
+          - runner: windows-11-arm
+            platform: win32
+            arch: arm64
+            cmake_arch: ARM64
+            generator: WIX
+            kind: msi
+          - runner: macos-15-intel
+            platform: darwin
+            arch: x64
+            generator: productbuild
+            kind: pkg
+          - runner: macos-15
+            platform: darwin
+            arch: arm64
+            generator: productbuild
+            kind: pkg
+          - runner: ubuntu-24.04
+            platform: linux
+            arch: x64
+            generator: DEB
+            kind: deb
+          - runner: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            generator: DEB
+            kind: deb
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            guide-site/package-lock.json
+      - name: Install Linux build and package dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            build-essential \
+            libasound2-dev \
+            libdbus-1-dev \
+            libdecor-0-dev \
+            libdrm-dev \
+            libegl1-mesa-dev \
+            libgbm-dev \
+            libgl1-mesa-dev \
+            libibus-1.0-dev \
+            libpulse-dev \
+            libudev-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxext-dev \
+            libxfixes-dev \
+            libxi-dev \
+            libxinerama-dev \
+            libxkbcommon-dev \
+            libxrandr-dev \
+            libxss-dev \
+            libxtst-dev \
+            ninja-build \
+            xvfb
+      - name: Install WiX
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install wixtoolset --no-progress --yes
+      - name: Install and verify CLI
+        run: npm ci
+      - run: npm test
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Build and verify guide
+        working-directory: guide-site
+        run: npm ci
+      - working-directory: guide-site
+        run: npm test
+      - name: Retain production Node dependencies only
+        run: npm prune --omit=dev
+      - name: Stage private Node runtime
+        shell: pwsh
+        run: |
+          $nodePath = (Get-Command node).Source
+          if ($IsWindows) {
+            New-Item -ItemType Directory -Force .runtime/node
+            Copy-Item $nodePath .runtime/node/node.exe
+          } else {
+            New-Item -ItemType Directory -Force .runtime/node/bin
+            Copy-Item $nodePath .runtime/node/bin/node
+          }
+          $licenseCandidates = @(
+            (Join-Path (Split-Path $nodePath) "LICENSE")
+            (Join-Path (Split-Path (Split-Path $nodePath)) "LICENSE")
+          )
+          $license = $licenseCandidates |
+            Where-Object { Test-Path -LiteralPath $_ } |
+            Select-Object -First 1
+          if (-not $license) {
+            throw "The pinned Node distribution LICENSE was not found."
+          }
+          Copy-Item $license .runtime/node/LICENSE
+      - name: Check out the pinned vcpkg toolchain
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ env.VCPKG_COMMIT }}
+          path: .vcpkg
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: .vcpkg-cache
+          key: release-vcpkg-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('vcpkg.json') }}
+      - name: Bootstrap vcpkg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force .vcpkg-cache
+          if ($IsWindows) {
+            & "$env:VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics
+          } else {
+            & "$env:VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+          }
+      - name: Configure production package
+        shell: pwsh
+        env:
+          APPLE_INSTALLER_IDENTITY: ${{ secrets.APPLE_INSTALLER_IDENTITY }}
+        run: |
+          $arguments = @(
+            "-S", ".",
+            "-B", "build-package",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake",
+            "-DBUILD_TESTING=ON",
+            "-DLUMEN_BUILD_GRAPHICAL_EDITOR=ON",
+            "-DLUMEN_REQUIRE_GRAPHICAL_EDITOR=ON",
+            "-DLUMEN_ENABLE_PACKAGING=ON",
+            "-DLUMEN_NODE_RUNTIME_DIR=$PWD/.runtime/node"
+          )
+          if ($IsMacOS -and '${{ inputs.sign_packages }}' -eq 'true') {
+            $arguments += "-DLUMEN_APPLE_INSTALLER_IDENTITY=$env:APPLE_INSTALLER_IDENTITY"
+          }
+          if ($IsWindows) {
+            cmake @arguments -A "${{ matrix.cmake_arch }}"
+          } else {
+            cmake @arguments -G Ninja
+          }
+      - name: Build native payload
+        run: >-
+          cmake --build build-package --config Release
+          --target lumen_checks --parallel 4
+      - name: Verify native behavior before packaging
+        run: ctest --test-dir build-package -C Release --output-on-failure
+      - name: Create installer
+        run: >-
+          cpack
+          --config build-package/CPackConfig.cmake
+          -C Release
+          -G ${{ matrix.generator }}
+      - name: Sign Windows installer
+        if: runner.os == 'Windows' && inputs.sign_packages
+        shell: pwsh
+        env:
+          SIGNING_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_BASE64 }}
+          SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PASSWORD }}
+        run: |
+          if (-not $env:SIGNING_CERTIFICATE_BASE64) {
+            throw "WINDOWS_SIGNING_CERTIFICATE_BASE64 is required."
+          }
+          $certificate = Join-Path $env:RUNNER_TEMP "lumensight-signing.pfx"
+          [IO.File]::WriteAllBytes(
+            $certificate,
+            [Convert]::FromBase64String($env:SIGNING_CERTIFICATE_BASE64))
+          $installer = Get-ChildItem "outputs/releases/*/*.msi" -File -Recurse |
+            Select-Object -First 1
+          & signtool sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com `
+            /f $certificate /p $env:SIGNING_CERTIFICATE_PASSWORD `
+            $installer.FullName
+          Remove-Item -LiteralPath $certificate -Force
+      - name: Notarize macOS installer
+        if: runner.os == 'macOS' && inputs.sign_packages
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          installer="$(find outputs/releases -name '*.pkg' -type f -print -quit)"
+          xcrun notarytool submit "$installer" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --wait
+          xcrun stapler staple "$installer"
+      - name: Install and smoke-test Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem "outputs/releases/*/*.msi" -File -Recurse |
+            Select-Object -First 1
+          $result = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
+            "/i", "`"$($installer.FullName)`"", "/qn", "/norestart")
+          if ($result.ExitCode -ne 0) {
+            throw "MSI installation failed with $($result.ExitCode)."
+          }
+          $installRoot = Join-Path $env:ProgramFiles "LumenSight/Lumen"
+          $doctor = & (Join-Path $installRoot "lumen.cmd") doctor --json |
+            ConvertFrom-Json
+          if (-not $doctor.healthy) {
+            throw "Installed Lumen diagnostics are unhealthy."
+          }
+          if (-not (Test-Path (Join-Path $installRoot "guide/index.html"))) {
+            throw "Packaged guide is missing."
+          }
+          & (Join-Path $installRoot "native/lumen_editor_native.exe") `
+            --smoke-test --renderer=portable
+      - name: Install and smoke-test macOS package
+        if: runner.os == 'macOS'
+        run: |
+          installer="$(find outputs/releases -name '*.pkg' -type f -print -quit)"
+          sudo installer -pkg "$installer" -target /
+          doctor="$(/usr/local/bin/lumen doctor --json)"
+          printf '%s' "$doctor" | \
+            "/Library/Application Support/LumenSight/Lumen/runtime/bin/node" \
+            -e "let value='';process.stdin.on('data',chunk=>value+=chunk).on('end',()=>{if(!JSON.parse(value).healthy)process.exit(1)})"
+          test -f "/Library/Application Support/LumenSight/Lumen/guide/index.html"
+          SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software \
+            "/Library/Application Support/LumenSight/Lumen/native/lumen_editor_native" \
+            --smoke-test --renderer=portable
+      - name: Install and smoke-test Debian package
+        if: runner.os == 'Linux'
+        run: |
+          installer="$(find outputs/releases -name '*.deb' -type f -print -quit)"
+          sudo apt-get install --yes "$installer"
+          doctor="$(/usr/bin/lumen doctor --json)"
+          printf '%s' "$doctor" | /opt/lumensight/runtime/bin/node \
+            -e "let value='';process.stdin.on('data',chunk=>value+=chunk).on('end',()=>{if(!JSON.parse(value).healthy)process.exit(1)})"
+          test -f /opt/lumensight/guide/index.html
+          xvfb-run -a /opt/lumensight/native/lumen_editor_native \
+            --smoke-test --renderer=portable
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.kind }}
+          path: outputs/releases/**/*.${{ matrix.kind }}
+          if-no-files-found: error
+
+  rpm-installers:
+    name: linux ${{ matrix.arch }} rpm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    container: fedora:42
+    steps:
+      - name: Install Fedora build dependencies
+        run: |
+          dnf install --assumeyes \
+            alsa-lib-devel \
+            cmake \
+            curl \
+            dbus-devel \
+            gcc-c++ \
+            git \
+            ibus-devel \
+            libX11-devel \
+            libXScrnSaver-devel \
+            libXcursor-devel \
+            libXext-devel \
+            libXfixes-devel \
+            libXi-devel \
+            libXinerama-devel \
+            libXrandr-devel \
+            libXtst-devel \
+            libdecor-devel \
+            libdrm-devel \
+            libxkbcommon-devel \
+            mesa-libEGL-devel \
+            mesa-libGL-devel \
+            mesa-libgbm-devel \
+            ninja-build \
+            patch \
+            perl \
+            pkgconf-pkg-config \
+            pulseaudio-libs-devel \
+            rpm-build \
+            tar \
+            unzip \
+            wayland-devel \
+            which \
+            xorg-x11-server-Xvfb \
+            zip
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            guide-site/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run typecheck
+      - run: npm run build
+      - working-directory: guide-site
+        run: npm ci
+      - working-directory: guide-site
+        run: npm test
+      - run: npm prune --omit=dev
+      - name: Stage private Node runtime
+        run: |
+          mkdir -p .runtime/node/bin .vcpkg-cache
+          node_path="$(command -v node)"
+          cp "$node_path" .runtime/node/bin/node
+          node_license="$(dirname "$(dirname "$node_path")")/LICENSE"
+          test -f "$node_license"
+          cp "$node_license" .runtime/node/LICENSE
+      - name: Check out the pinned vcpkg toolchain
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ env.VCPKG_COMMIT }}
+          path: .vcpkg
+      - uses: actions/cache@v4
+        with:
+          path: .vcpkg-cache
+          key: release-vcpkg-linux-rpm-${{ matrix.arch }}-${{ hashFiles('vcpkg.json') }}
+      - name: Build native package payload
+        run: |
+          .vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          cmake -S . -B build-package -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DBUILD_TESTING=ON \
+            -DLUMEN_BUILD_GRAPHICAL_EDITOR=ON \
+            -DLUMEN_REQUIRE_GRAPHICAL_EDITOR=ON \
+            -DLUMEN_ENABLE_PACKAGING=ON \
+            -DLUMEN_NODE_RUNTIME_DIR="$PWD/.runtime/node"
+          cmake --build build-package --target lumen_checks --parallel 4
+          ctest --test-dir build-package -C Release --output-on-failure
+          cpack --config build-package/CPackConfig.cmake -C Release -G RPM
+      - name: Install and smoke-test RPM
+        run: |
+          installer="$(find outputs/releases -name '*.rpm' -type f -print -quit)"
+          dnf install --assumeyes "$installer"
+          doctor="$(/usr/bin/lumen doctor --json)"
+          printf '%s' "$doctor" | /opt/lumensight/runtime/bin/node \
+            -e "let value='';process.stdin.on('data',chunk=>value+=chunk).on('end',()=>{if(!JSON.parse(value).healthy)process.exit(1)})"
+          test -f /opt/lumensight/guide/index.html
+          xvfb-run -a /opt/lumensight/native/lumen_editor_native \
+            --smoke-test --renderer=portable
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-linux-${{ matrix.arch }}-rpm
+          path: outputs/releases/**/*.rpm
+          if-no-files-found: error
+
+  update-feed:
+    name: Assemble local update feed
+    needs: [metadata, native-installers, rpm-installers]
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          path: outputs/releases/${{ env.RELEASE_VERSION }}
+          merge-multiple: true
+      - name: Validate and publish all installers
+        run: >-
+          node scripts/publish-local-feed.mjs
+          --input outputs/releases/${{ env.RELEASE_VERSION }}
+          --feed outputs/update-feed
+          --require-complete
+      - name: Verify manifest is written last and complete
+        run: |
+          node --input-type=module -e "
+            import {readFile} from 'node:fs/promises';
+            const manifest = JSON.parse(await readFile(
+              'outputs/update-feed/manifest.json', 'utf8'));
+            const release = manifest.releases.find(
+              ({version}) => version === process.env.RELEASE_VERSION);
+            if (manifest.schemaVersion !== 1 || release?.artifacts.length !== 8) {
+              throw new Error('Expected a schema-v1 feed with eight artifacts.');
+            }
+          "
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LumenSight-${{ env.RELEASE_VERSION }}-update-feed
+          path: outputs/update-feed
+          if-no-files-found: error

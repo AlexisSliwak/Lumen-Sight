@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.8.0
+
+- Added a persistent green guide-running indicator with the active loopback
+  address and a conditional **Stop Guide** dashboard action.
+- Made Windows native-editor launches self-contained in development as well as
+  installed packages by copying the matching MinGW runtimes beside the editor.
+  Startup errors now identify Windows loader failures such as an incompatible
+  runtime DLL instead of reporting only an unsigned decimal exit code. Native
+  verification now smoke-tests the editor with an empty `PATH`.
+- Replaced the C++ project console with a TypeScript/ESM production CLI built
+  with Commander 15, React 19.2, and Ink 7. The installed application provides
+  `status`, `doctor`, `update`, `editor`, and `guide` commands plus a compact
+  TTY dashboard; redirected use produces plain text or JSON.
+- Removed installed build/test orchestration and the legacy `--status`,
+  `--doctor`, `--build`, and `--verify` options. Production packages contain a
+  private Node 24 LTS runtime, native tools and libraries, the prebuilt guide,
+  models/resources, and examples—not CMake, vcpkg, compilers, source, or tests.
+- Replaced **Build & Update** with a production **Update** action. Current
+  installations show a disabled grey
+  `Already at the latest version · v0.8.0`; a newer compatible release adds a
+  banner and enables `Update to vX.Y.Z`.
+- Added immediate and 60-second update polling with overlap prevention,
+  unchanged-state suppression, cleanup on unmount, and polling suspension while
+  staging or installing.
+- Added the schema-versioned local release-feed emulator. It selects only the
+  highest newer stable version for the current OS and architecture and rejects
+  malformed/oversized manifests, traversal, symlinks, missing files, and
+  size/SHA-256 mismatches.
+- Added locked cache staging, confirmation, and platform-native installer
+  handoff for MSI, PKG, DEB, and RPM packages. The CLI restores the terminal and
+  exits after successful handoff rather than replacing or relaunching itself.
+- Added x64 and ARM64 packaging metadata for Windows, macOS, and Linux plus a
+  developer command that publishes artifacts before atomically replacing the
+  local feed manifest. Emulator packages remain explicitly unsigned until a
+  signed public release channel exists.
+- Kept guide/editor process ownership, polling, filesystem access, installer
+  lifecycle, and all wall-clock behavior in the TypeScript adapter layer.
+  Scenario 11 now makes that boundary an executable product requirement.
+- Reframed activation, bootstrap, demo, and verification scripts as source-only
+  developer helpers. Complete verification now covers native/CTest scenarios,
+  CLI typecheck/tests/build, and the static guide.
+- Updated the README, architecture, changelog, and packaged operator guide for
+  the self-hosted production installation and update flow.
+
 ## 0.7.0
 
 - Added one-command managed activation on Windows, macOS, and Linux. The new

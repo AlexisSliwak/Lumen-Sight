@@ -1,0 +1,5 @@
+LumenSight local update-feed package
+
+This package is an unsigned development artifact used to emulate the future
+LumenSight release service. Do not redistribute or treat it as a trusted
+public release.

@@ -782,8 +782,8 @@ public:
             return false;
         }
         SDL_SetAppMetadata(
-            "Light Engine Spatial Twin Editor", "0.7.0",
-            "com.lumensight.editor");
+            "LumenSight Editor", LUMEN_VERSION,
+            "io.lumensight.lumen.editor");
         loadPreferences();
         if (commandLine_.backendOverride) {
             preferences_.backend = *commandLine_.backendOverride;
@@ -810,6 +810,7 @@ public:
         SDL_SetWindowPosition(
             window_, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
         SDL_ShowWindow(window_);
+        SDL_RaiseWindow(window_);
         updateDisplayRefreshRate();
         updateTitle(true);
         lastFrameTicks_ = SDL_GetTicksNS();
@@ -4604,6 +4605,7 @@ private:
         SDL_SetWindowPosition(
             window_, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
         SDL_ShowWindow(window_);
+        SDL_RaiseWindow(window_);
         updateTitle(true);
         notification_ =
             std::move(reason) + " Switched to the portable renderer.";

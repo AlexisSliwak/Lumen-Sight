@@ -4,14 +4,13 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CONFIGURATION=${LUMEN_CONFIGURATION:-Debug}
 ACCEPT_DOWNLOADS=${LUMEN_ACCEPT_DOWNLOADS:-0}
-MODE=interactive
+BUILD_ONLY=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --configuration) CONFIGURATION=$2; shift 2 ;;
-    --verify) MODE=verify; shift ;;
-    --doctor) MODE=doctor; shift ;;
     --accept-downloads) ACCEPT_DOWNLOADS=1; shift ;;
+    --build-only) BUILD_ONLY=1; shift ;;
     --) shift; break ;;
     *) break ;;
   esac
@@ -29,7 +28,7 @@ VCPKG="$DEPS/vcpkg"
 VCPKG_REVISION=0878b5224d4a4968940ee296a2e7fae2d3b62983
 
 header() {
-  printf '\n\033[38;5;173mLumenSight\033[0m  PROJECT CLI\n'
+  printf '\n\033[38;5;173mLumenSight\033[0m  SOURCE DEVELOPMENT\n'
   printf '\033[2m%-12s %s\033[0m\n\n' "$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')" "$2"
 }
 
@@ -155,7 +154,10 @@ elif ! printf '%s' "$VCPKG_BINARY_SOURCES" | grep -F "$LOCAL_CACHE_SOURCE" >/dev
   export VCPKG_BINARY_SOURCES="$VCPKG_BINARY_SOURCES;$LOCAL_CACHE_SOURCE"
 fi
 
-header checking "Resolving the managed $CONFIGURATION build"
+printf '%s\n' \
+  "Warning: activate.sh is a developer source-build helper. Installed Lumen packages never run CMake, vcpkg, or npm." >&2
+
+header checking "Resolving the managed $CONFIGURATION native build"
 if configure_needed "$BUILD"; then
   if [ -n "$GENERATOR" ]; then
     cmake -U '*_DIR' -U 'Vulkan_*' -U 'LUMEN_GLSLANG_VALIDATOR' \
@@ -183,13 +185,40 @@ fi
 header building "CMake will compile only work that is missing or stale"
 cmake --build "$BUILD" --config "$CONFIGURATION" --target lumen_ready --parallel
 
-export LUMEN_MANAGED_BUILD=1
-export LUMEN_BUILD_ALREADY_CHECKED=1
-export LUMEN_ACTIVATION_SCRIPT="$ROOT/scripts/activate.sh"
-export LUMEN_MANAGED_CONFIGURATION="$CONFIGURATION"
+command -v node >/dev/null 2>&1 ||
+  { printf '%s\n' "Node.js 24 LTS or newer is required to develop the Lumen CLI." >&2; exit 2; }
+NODE_MAJOR=$(node -p "Number(process.versions.node.split('.')[0])")
+[ "$NODE_MAJOR" -ge 24 ] ||
+  { printf '%s\n' "Node.js 24 LTS or newer is required to develop the Lumen CLI." >&2; exit 2; }
+command -v npm >/dev/null 2>&1 ||
+  { printf '%s\n' "npm is required to develop the Lumen CLI." >&2; exit 2; }
 
-case "$MODE" in
-  verify) exec "$BUILD/lumen" --verify ;;
-  doctor) exec "$BUILD/lumen" --doctor ;;
-  *) exec "$BUILD/lumen" "$@" ;;
-esac
+if [ ! -d "$ROOT/node_modules" ] ||
+   [ ! -f "$ROOT/node_modules/.package-lock.json" ] ||
+   [ "$ROOT/package-lock.json" -nt "$ROOT/node_modules/.package-lock.json" ]; then
+  header installing "Restoring source-only CLI dependencies"
+  npm ci --prefix "$ROOT"
+fi
+header building "Compiling the Commander and Ink development CLI"
+npm run build --prefix "$ROOT"
+
+if [ ! -d "$ROOT/guide-site/node_modules" ] ||
+   [ ! -f "$ROOT/guide-site/node_modules/.package-lock.json" ] ||
+   [ "$ROOT/guide-site/package-lock.json" -nt "$ROOT/guide-site/node_modules/.package-lock.json" ]; then
+  header installing "Restoring source-only guide dependencies"
+  npm ci --prefix "$ROOT/guide-site"
+fi
+header building "Preparing the packaged guide for the development CLI"
+npm run build --prefix "$ROOT/guide-site"
+
+export LUMEN_DEVELOPMENT=1
+export LUMEN_RUNTIME_ROOT="$BUILD"
+export LUMEN_NATIVE_ROOT="$BUILD"
+export LUMEN_GUIDE_ROOT="$ROOT/guide-site/dist"
+
+if [ "$BUILD_ONLY" = 1 ]; then
+  header ready "Native tools and the development CLI are built"
+  exit 0
+fi
+
+exec npm run dev --prefix "$ROOT" -- "$@"

@@ -1,7 +1,38 @@
 cmake_minimum_required(VERSION 3.22)
 
+set(LUMEN_PACKAGE_JSON "${CMAKE_CURRENT_SOURCE_DIR}/package.json")
+if(NOT EXISTS "${LUMEN_PACKAGE_JSON}")
+    message(FATAL_ERROR
+        "The root package.json is required and owns the LumenSight version.")
+endif()
+file(READ "${LUMEN_PACKAGE_JSON}" LUMEN_PACKAGE_JSON_CONTENT)
+string(
+    JSON LUMEN_PROJECT_VERSION
+    ERROR_VARIABLE LUMEN_PACKAGE_VERSION_ERROR
+    GET "${LUMEN_PACKAGE_JSON_CONTENT}" version)
+if(LUMEN_PACKAGE_VERSION_ERROR
+   OR NOT LUMEN_PROJECT_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR
+        "package.json must contain a numeric SemVer version; found "
+        "'${LUMEN_PROJECT_VERSION}'.")
+endif()
+file(
+    READ
+    "${CMAKE_CURRENT_SOURCE_DIR}/guide-site/package.json"
+    LUMEN_GUIDE_PACKAGE_JSON_CONTENT)
+string(
+    JSON LUMEN_GUIDE_VERSION
+    ERROR_VARIABLE LUMEN_GUIDE_VERSION_ERROR
+    GET "${LUMEN_GUIDE_PACKAGE_JSON_CONTENT}" version)
+if(LUMEN_GUIDE_VERSION_ERROR
+   OR NOT LUMEN_GUIDE_VERSION STREQUAL LUMEN_PROJECT_VERSION)
+    message(FATAL_ERROR
+        "guide-site/package.json version '${LUMEN_GUIDE_VERSION}' must match "
+        "the authoritative root version '${LUMEN_PROJECT_VERSION}'.")
+endif()
+
 project(lumen_sight
-    VERSION 0.7.0
+    VERSION "${LUMEN_PROJECT_VERSION}"
     DESCRIPTION "Continuous spatial twin and deterministic visibility simulator"
     LANGUAGES CXX)
 
@@ -13,7 +44,7 @@ option(
     ON)
 option(
     LUMEN_REQUIRE_GRAPHICAL_EDITOR
-    "Fail configuration instead of keeping the CLI when graphical dependencies are unavailable"
+    "Fail configuration instead of disabling the graphical editor when its dependencies are unavailable"
     OFF)
 option(
     LUMEN_REQUIRE_VULKAN_EDITOR
@@ -23,6 +54,15 @@ option(
     LUMEN_STATIC_MINGW_RUNTIME
     "Statically link the MinGW GCC runtimes to avoid PATH-dependent DLL conflicts"
     ON)
+option(
+    LUMEN_ENABLE_PACKAGING
+    "Install the production CLI, native tools, guide, and private Node runtime"
+    OFF)
+set(
+    LUMEN_NODE_RUNTIME_DIR
+    ""
+    CACHE PATH
+    "Directory containing node.exe or bin/node for a production package")
 
 function(lumen_target target)
     cmake_parse_arguments(
@@ -194,7 +234,8 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
                 imgui::imgui)
         target_compile_definitions(
             lumen_editor_native PRIVATE
-            LUMEN_ENABLE_CROSS_PLATFORM_EDITOR=1)
+            LUMEN_ENABLE_CROSS_PLATFORM_EDITOR=1
+            LUMEN_VERSION="${PROJECT_VERSION}")
         if(LUMEN_VULKAN_EDITOR_AVAILABLE)
             target_link_libraries(
                 lumen_editor_native PRIVATE Vulkan::Vulkan)
@@ -209,12 +250,37 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
         lumen_target(
             lumen_editor_native DYNAMIC_MINGW_RUNTIME)
         if(WIN32)
-            add_custom_command(
-                TARGET lumen_editor_native POST_BUILD
+            set(LUMEN_EDITOR_RUNTIME_DLLS
+                "$<TARGET_RUNTIME_DLLS:lumen_editor_native>")
+            if(MINGW)
+                get_filename_component(
+                    LUMEN_MINGW_RUNTIME_DIRECTORY
+                    "${CMAKE_CXX_COMPILER}"
+                    DIRECTORY)
+                foreach(runtime_name IN ITEMS
+                        libgcc_s_seh-1.dll
+                        libstdc++-6.dll
+                        libwinpthread-1.dll)
+                    find_file(
+                        "LUMEN_${runtime_name}_PATH"
+                        NAMES "${runtime_name}"
+                        PATHS "${LUMEN_MINGW_RUNTIME_DIRECTORY}"
+                        NO_DEFAULT_PATH
+                        REQUIRED)
+                    list(APPEND
+                        LUMEN_EDITOR_RUNTIME_DLLS
+                        "${LUMEN_${runtime_name}_PATH}")
+                endforeach()
+            endif()
+            add_custom_target(
+                lumen_editor_runtime_sync ALL
                 COMMAND
                     "${CMAKE_COMMAND}" -E copy_if_different
-                    "$<TARGET_RUNTIME_DLLS:lumen_editor_native>"
+                    ${LUMEN_EDITOR_RUNTIME_DLLS}
                     "$<TARGET_FILE_DIR:lumen_editor_native>"
+                DEPENDS lumen_editor_native
+                COMMENT
+                    "Synchronizing native editor runtime libraries"
                 COMMAND_EXPAND_LISTS)
         endif()
         set(LUMEN_GRAPHICAL_EDITOR_AVAILABLE ON)
@@ -244,33 +310,18 @@ add_executable(lumen_mobile_sim src/mobile_sim_main.cpp)
 target_link_libraries(lumen_mobile_sim PRIVATE lumen_adapters)
 lumen_target(lumen_mobile_sim)
 
-add_library(lumen_console_support src/console.cpp)
-lumen_target(lumen_console_support)
-file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}" LUMEN_SOURCE_DIR_NORMALIZED)
-file(TO_CMAKE_PATH "${CMAKE_CTEST_COMMAND}" LUMEN_CTEST_COMMAND_NORMALIZED)
-target_compile_definitions(lumen_console_support PRIVATE
-    LUMEN_SOURCE_DIR="${LUMEN_SOURCE_DIR_NORMALIZED}"
-    LUMEN_CTEST_COMMAND="${LUMEN_CTEST_COMMAND_NORMALIZED}"
-    LUMEN_BUILD_CONFIGURATION="$<CONFIG>")
-if(WIN32)
-    target_link_libraries(
-        lumen_console_support PRIVATE advapi32 ole32 shell32)
-endif()
-
-add_executable(lumen src/console_main.cpp)
-target_link_libraries(lumen PRIVATE lumen_console_support)
-lumen_target(lumen)
-
 add_custom_target(
     lumen_ready
     DEPENDS
-        lumen
         lumen_editor
         lumen_mobile_sim
         lumen_reconstruct
         lumen_sim)
 if(TARGET lumen_editor_native)
     add_dependencies(lumen_ready lumen_editor_native)
+endif()
+if(TARGET lumen_editor_runtime_sync)
+    add_dependencies(lumen_ready lumen_editor_runtime_sync)
 endif()
 
 include(CTest)
@@ -360,6 +411,21 @@ if(BUILD_TESTING)
         SUITE smoke
         DISPLAY "Portable editor startup"
         COMMAND lumen_editor --snapshot)
+    if(WIN32 AND TARGET lumen_editor_native)
+        lumen_register_test(
+            NAME native_editor_runtime_smoke
+            SUITE smoke
+            DISPLAY "Self-contained native editor startup"
+            COMMAND lumen_editor_native
+                --smoke-test
+                --renderer=portable)
+        set_tests_properties(
+            native_editor_runtime_smoke
+            PROPERTIES
+                ENVIRONMENT
+                    "PATH=$<TARGET_FILE_DIR:lumen_editor_native>\\;$ENV{SystemRoot}/System32\\;$ENV{SystemRoot}"
+                TIMEOUT 30)
+    endif()
     lumen_register_test(
         NAME reconstruction_smoke
         SUITE smoke
@@ -382,7 +448,7 @@ if(BUILD_TESTING)
         "08_person_zone_visibility|People and zone visibility"
         "09_person_path_transport|Person path playback"
         "10_person_path_visibility|Moving-person visibility"
-        "11_console_test_contract|Console scenario selection"
+        "11_console_test_contract|Production CLI adapter boundary"
         "12_editor_graphics_preferences|Editor graphics preferences")
     foreach(scenario_entry IN LISTS LUMEN_SCENARIOS)
         string(REPLACE "|" ";" scenario_fields "${scenario_entry}")
@@ -397,39 +463,22 @@ if(BUILD_TESTING)
                 --quiet)
     endforeach()
 
-    add_executable(lumen_console_tests tests/console_tests.cpp)
-    target_link_libraries(lumen_console_tests PRIVATE lumen_console_support)
-    lumen_target(lumen_console_tests)
-
     add_custom_target(
         lumen_checks
         DEPENDS
             lumen_ready
-            lumen_console_tests
             lumen_editor_app_tests
             lumen_editor_graphics_tests
             lumen_editor_renderer_tests
             lumen_unit_tests
             lumen_world_tests)
 
-    lumen_register_test(
-        NAME console_unit
-        SUITE cli
-        DISPLAY "Interactive console behavior"
-        COMMAND lumen_console_tests)
-
-    lumen_register_test(
-        NAME console_smoke
-        SUITE cli
-        DISPLAY "Interactive console startup"
-        COMMAND
-            "${CMAKE_COMMAND}"
-            "-DLUMEN_EXECUTABLE=$<TARGET_FILE:lumen>"
-            "-DLUMEN_INPUT_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/console_exit.txt"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/console_smoke.cmake")
-
     file(
         GENERATE
         OUTPUT "${CMAKE_BINARY_DIR}/lumen-tests.tsv"
         CONTENT "${LUMEN_TEST_CATALOG}")
+endif()
+
+if(LUMEN_ENABLE_PACKAGING)
+    include(cmake/LumenPackaging.cmake)
 endif()

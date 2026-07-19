@@ -1,0 +1,3 @@
+#!/bin/sh
+export LUMEN_APP_ROOT="/opt/lumensight"
+exec "/opt/lumensight/runtime/bin/node" "/opt/lumensight/app/dist/cli/main.js" "$@"

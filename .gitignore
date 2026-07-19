@@ -4,11 +4,16 @@
 /vcpkg_installed/
 /work/
 /.cache/
+/node_modules/
+/dist/
 *.trace.jsonl
 *.lumenworld/cache/
 *.lumenworld/captures/
 
 # Packaged deliverables are reproducible from source
+/outputs/releases/
+/outputs/update-feed/manifest.json
+/outputs/update-feed/artifacts/
 /outputs/
 
 # Large/private spatial and ML inputs

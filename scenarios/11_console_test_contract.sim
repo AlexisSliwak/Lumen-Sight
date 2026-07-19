@@ -1,32 +1,25 @@
-# Small deterministic scenario exposed by the interactive console's scenario
-# picker. The guided dependency installer must still leave this hardware-free
-# check selectable and unchanged; package setup belongs only to console
-# adapters. The modern selector keeps keyboard focus separate from checked test
-# state. Trusted elevated installers, visible progress, and failure diagnostics
-# remain console-only behavior. The explicit running/waiting/done/attention/
-# cancelled activity state machine and its elapsed-time/output heartbeat also
-# remain in that adapter. Same-process environment refresh merges fresh
-# machine/user paths with inherited paths, rescans known manager locations, and
-# resumes the pending check without affecting deterministic scenario state. The
-# activation CLI owns its repository-local vcpkg checkout, automatically asks
-# CMake to compile only missing or stale work, and exposes build state without
-# introducing toolchain or filesystem access into lumen_core. Binary-cache
-# reuse, the MinGW single-variant dependency triplet, single managed console
-# compilation, runtime-only activation, and on-demand parallel preparation of
-# selected compiled checks are likewise adapter-owned orchestration. Reviewed
-# SPIR-V lives in the graphics adapter so clean activation need not build a
-# shader compiler. Complete verification still prepares every native test
-# target. Rich terminal pages are composed and painted as one bounded frame:
-# refreshes do not erase to a blank screen first, activity animation uses a
-# calm cadence, and long test lists use a stable focus-following viewport with
-# details in a fixed row. These presentation rules remain adapter-only and do
-# not add time or terminal access to the deterministic core. The loopback-only
-# guide preview is an asynchronous console-owned process: once its ready address
-# is visible, the operator returns to the command center with a persistent
-# running indicator and may reopen, refresh, or stop it. Background polling
-# does not repaint unchanged screens, and CLI shutdown cancels the preview so
-# no server is orphaned. None of this adapter lifecycle can participate in
-# deterministic world behavior.
+# Small deterministic scenario retained as an executable product contract.
+# The Commander/Ink application is a production operator adapter: it launches
+# packaged native tools and a prebuilt loopback-only guide, but never invokes a
+# compiler, package manager, dependency restore, or source build.
+#
+# Update discovery also remains entirely outside lumen_core. The CLI may read a
+# local release manifest immediately and every 60 seconds, compare stable
+# semantic versions, stage a platform/architecture-specific installer, verify
+# its size and SHA-256, acquire an update lock, and hand off to the native
+# installer. Wall-clock polling, filesystem and environment access, progress
+# display, confirmation, child-process ownership, installer lifecycle, and
+# terminal repaint suppression are all adapter behavior. They cannot alter a
+# world snapshot, participate in confidence election, advance virtual time, or
+# affect deterministic visibility and hysteresis.
+#
+# The guide and editor are likewise owned child processes. Guide running
+# indicators, reopen/stop controls, CLI shutdown, editor launch, startup failure
+# detection, working-directory and runtime-library selection, detachment, and
+# native window focus are adapter behavior. They stop only processes Lumen owns
+# and cannot affect core state. The TypeScript adapter may report unavailable,
+# current, available, staging, installing, or failed update state; none of those
+# states can enter this scenario.
 # Keeping this fast makes filtered runs useful as a first check.
 world min=0,0,0 max=10,3,10
 camera id=desk_camera pos=1,2,5

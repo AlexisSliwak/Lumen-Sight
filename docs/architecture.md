@@ -386,115 +386,106 @@ Physical Home Assistant, Matter, Zigbee, and proprietary control remain outside
 the core. A production adapter must preserve command idempotency and report
 delivery failure rather than mutating deterministic state.
 
-## Operator console
+## Production CLI and update boundary
 
-`scripts/activate.ps1` and `scripts/activate.sh` are the source-tree entry
-points. They detect or offer guided setup for foundational build tools, adopt
-or create only a clean pinned repository-local vcpkg checkout, and synchronize
-the complete managed
-Debug/Release tree. The vcpkg binary-source chain retains any developer or CI
-feeds, then adds both the standard machine cache and a repository cache. The
-MinGW overlay triplet builds release dependency artifacts only because MinGW
-has no separate Debug CRT; MSVC retains its normal configuration-specific
-artifacts. CMake remains the dependency authority, so repeated activation is a
-fast no-op when the project is current. Network and machine-level changes
-require consent; ordinary stale compilation proceeds automatically. Managed
-checkout markers live beside the checkout, and unrecognized or dirty
-dependency trees are never reset. A separate success stamp, rather than the
-presence of a partial CMake cache, records completed configuration. Package
-discovery entries are refreshed during explicit reconfiguration so triplet
-migrations cannot retain paths to removed artifacts.
+`lumen` is a TypeScript/ESM adapter application built with Commander and Ink.
+It is packaged with a private Node 24 LTS runtime, native executables and
+libraries, the prebuilt guide, models/resources, and examples. The installed
+payload contains no compiler, CMake, vcpkg, npm build workflow, tests, or source
+tree. The root `package.json` version is authoritative for native metadata,
+editor titles, the guide, platform packages, and release manifests.
 
-`lumen_ready` is the activation and Build & Update target. It contains every
-runnable project program, including the native editor when configured, but
-does not eagerly compile test-only executables. Before an interactive CTest
-selection, the console maps those checks to the smallest set of required CMake
-targets and builds them together with CMake's parallel scheduler.
-`lumen_checks` is the complete compiled verification target used by
-`lumen --verify`. This keeps first activation focused while preserving the
-same complete verification contract.
+Commander owns the non-interactive interface:
 
-`lumen` is an adapter-layer project console. It reads a CMake-generated catalog
-and runs each selected compiled check through CTest, while guide and mobile
-checks remain separate Node and Flutter processes. Terminal input, build and
-process control, browser setup links, report timestamps, and editor launching
-are deliberately isolated in `lumen_console_support`; none of them link into
-or change the deterministic core.
+- `lumen status [--json]`
+- `lumen doctor [--json]`
+- `lumen update [--yes]`
+- `lumen editor`
+- `lumen guide [--no-open]`
 
-Missing Node.js/npm and Flutter prerequisites use a declarative,
-platform-specific package-manager catalog. The console renders an installed
-inventory before offering any action. Package-manager bootstrap and dependency
-installation are separate, explicit decisions with fixed argument vectors;
-user input never becomes shell text. Install processes temporarily leave the
-alternate screen and inherit the real terminal so UAC, password, license, and
-progress prompts remain visible. The console rescans both `PATH` and known
-manager shim locations afterward. On Windows it rebuilds the effective search
-path from the latest machine and user environment values plus paths inherited
-by the current process. This lets the same console locate the new executable
-and continue the pending check. An external parent terminal needs its own
-environment refresh because a child cannot rewrite its parent's process
-environment, but the Codex process does not need to restart.
+No arguments render the Ink dashboard only for a TTY; redirected use prints one
+plain status summary. The dashboard order is Open Home Model, Guide, the
+conditional Stop Guide action, Diagnostics, Update, and Exit. While its
+loopback site is active, a persistent green status indicator at the top shows
+the guide address. `NO_COLOR` disables styling while retaining the indicator
+and focus markers. Update is non-focusable while checking, unavailable,
+current, staging, or installing. Current state renders the grey text
+`Already at the latest version · vX.Y.Z`; an available release renders a banner
+and `Update to vX.Y.Z`.
 
-On Windows, manager descriptors that require elevation are gated by
-`TokenElevation`. A non-elevated console launches only the fixed, selected
-installer command through `ShellExecuteExW` with the `runas` verb and waits on
-the returned process handle; Windows owns the UAC consent dialog. Installer
-resolution is not delegated to inherited `PATH`: Chocolatey must resolve from
-its machine-scoped registry installation and its executable must be
-non-writable to the current standard-integrity token. WinGet runs without
-pre-elevation and lets its selected package installer own any UAC request.
-Elevated batch execution, if introduced, is restricted to the system
-`cmd.exe`. Output and download progress stay visible in the elevated window. For
-Chocolatey, the console checkpoints the package-manager log before launch and
-reads only the newly appended section after a non-success exit. A pure
-summarizer prioritizes permission/access errors, then lock contention,
-package-source errors, and network failures, while preserving the exit code and
-full log path. It never removes a package lock automatically.
+Process launch, terminal access, guide serving, filesystem inspection,
+environment reads, update polling, wall time, and installer handoff remain
+adapter concerns. They do not link into `lumen_core`, advance scenario time, or
+mutate a world snapshot. The CLI owns its guide/editor child processes, serves
+the packaged guide only on `127.0.0.1`, and stops owned children during clean
+shutdown.
 
-Captured child processes publish progress from the platform wait loop at a
-bounded cadence. The adapter reads only a small tail of the active output file,
-removes terminal control sequences, and renders the latest useful line together
-with monotonic elapsed time. `ActivityView` is the pure presentation contract
-for `RUNNING`, `WAITING FOR YOU`, `DONE`, `NEEDS ATTENTION`, and `CANCELLED`
-states. Rich terminals compose a complete frame, paint it from the home
-position, and erase only stale content after the new frame is present. They
-skip identical frames and animate at a bounded cadence; line-oriented terminals
-emit a start line, five-second heartbeats, and one terminal status. Process
-launch failures map to incomplete setup, cancellations remain distinct, and a
-launched nonzero process maps to failure with its exit code and a next action.
+Windows native builds copy the exact MinGW compiler runtimes and linked
+application DLLs beside `lumen_editor_native.exe`. Windows therefore resolves
+the editor from its own payload rather than accepting a possibly incompatible
+`libstdc++`, `libgcc`, or `libwinpthread` from `PATH`. The process adapter keeps
+a short startup grace period and translates Windows loader failures into
+actionable hexadecimal diagnostics.
 
-Menu rendering is a pure console-support operation shared by the dashboard,
-confirmation prompts, result actions, package-manager choices, and the
-multi-select test picker. Rich terminals use a warm accent and reverse-video
-selection card plus a non-color `>` focus marker. Each option occupies one
-stable row and the focused description stays in a fixed detail area. Long lists
-use the detected terminal height to render a focus-following viewport with an
-explicit visible range, preventing navigation from scrolling or moving the
-layout. `NO_COLOR` and `CLICOLOR=0` disable styling without removing keyboard
-navigation, while `LUMEN_PLAIN=1` selects the numbered line interface.
-Selection state remains readable without ANSI or color.
+### Update services
 
-The console prefers `lumen_editor_native` on Windows, Linux, and macOS and
-otherwise starts the command-line editor. It restores the terminal before
-handing control to an editor, labels the handoff as waiting for the operator,
-reports periodic open-state heartbeats, checks the editor exit code, and offers
-or reports the fallback explicitly before returning to the dashboard. The
-graphical executable also supports `--graphics-info` for negotiated backend and
-device diagnostics and `--smoke-test --renderer=portable|vulkan` for a
-three-frame startup validation.
+The UI depends on framework-neutral TypeScript services. `UpdateSource`
+retrieves a release manifest and stages an artifact;
+`DirectoryUpdateSource` implements the local emulator. Platform-specific
+`InstallerAdapter` implementations produce argument arrays for MSI, PKG, DEB,
+or RPM handoff. `UpdateState` distinguishes `checking`, `current`, `available`,
+`staging`, `installing`, `unavailable`, and `failed`.
 
-The guide launcher is another console adapter. It verifies or offers guided
-setup for Node.js/npm, rebuilds the reviewed static sources, then starts the
-server directly with Node so package-manager script wrappers are not retained.
-The server binds only to `127.0.0.1` and publishes a machine-readable
-`LUMEN_GUIDE_READY` address. If the preferred port is occupied it retries with
-an operating-system-selected port.
+The schema-versioned manifest contains stable SemVer releases and artifacts with
+`platform`, `arch`, `kind`, relative path, byte size, and SHA-256. Selection
+chooses the highest compatible stable version strictly greater than the
+installed version. Parsing and resolution reject oversized/malformed metadata,
+unsupported schema or artifact kinds, missing files, symlinks, traversal beyond
+the feed root, size mismatches, and hash mismatches. Invalid or absent feeds
+produce unavailable state, never a false current state.
 
-`BackgroundProcess` owns the server handle/process group and a bounded output
-log. Startup waits only until the ready marker appears; the browser is opened
-once and control returns to the command center. The shared header continues to
-show `GUIDE RUNNING` and the exact address while tests, editor, build, and
-diagnostic menus remain usable. The Guide submenu reopens, refreshes, or stops
-the preview. Unchanged polling does not repaint the terminal, unexpected exits
-become a visible stopped notice, and application teardown sends a graceful
-termination before bounded forced cleanup so a CLI exit cannot orphan a server.
+`DirectoryUpdateSource` reads one fixed system location:
+
+- `%ProgramData%\LumenSight\UpdateFeed`
+- `/Library/Application Support/LumenSight/UpdateFeed`
+- `/var/lib/lumensight/update-feed`
+
+`LUMEN_UPDATE_SOURCE` exists only for development and tests. A developer publish
+command copies complete artifacts before atomically replacing `manifest.json`,
+so readers never observe metadata for partially copied packages.
+
+The dashboard checks once on mount and every 60 seconds. A single in-flight
+promise prevents overlap; unchanged state does not trigger a repaint; unmount
+cancels timers; and polling pauses during staging or installation. An update
+rechecks the manifest, obtains one update lock, copies to the OS-standard
+per-user cache with progress, and verifies size and SHA-256 again. After
+confirmation, the CLI stops the guide, restores the terminal, and hands off:
+
+- Windows: `msiexec /i <msi> /passive /norestart`
+- macOS: open the PKG in Installer
+- Linux: use the matching DEB/RPM package manager with visible privilege prompts
+
+Arguments are passed as arrays, never composed as shell text. Successful
+handoff exits without in-process replacement or automatic relaunch. Pre-handoff
+failure returns to the dashboard and retains the staged artifact. Rollback and
+post-handoff diagnostics belong to the platform installer.
+
+### Packaging and source development
+
+System packages use `io.lumensight.lumen` as product identity and `lumensight`
+as the Linux package name. MSI/PKG/DEB/RPM packages are generated for x64 and
+ARM64. Installed mutable state follows platform conventions: AppData on
+Windows, Application Support/Caches on macOS, and XDG directories on Linux.
+Generated packages and update feeds stay below `outputs/`; only small fake feed
+fixtures are tracked.
+
+The directory provider deliberately emulates a future HTTPS provider. Local
+packages are unsigned and not a production trust boundary. Enabling public
+updates requires signed manifests plus signed/notarized platform packages.
+
+`scripts/activate.ps1` and `scripts/activate.sh` are explicitly source-only
+developer helpers. They may prepare a pinned vcpkg checkout, build native tools,
+restore root npm dependencies, build the precompiled guide, and launch the
+development CLI with native/guide root overrides. `scripts/verify.ps1` builds
+and tests the native project and scenarios, then runs CLI typecheck/tests/build
+and guide tests. None of these workflows is reachable from the installed CLI.

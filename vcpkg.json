@@ -1,6 +1,6 @@
 {
   "name": "light-engine",
-  "version-string": "0.7.0",
+  "version-string": "0.8.0",
   "description": "Continuous spatial twin and visibility-driven lighting simulator",
   "builtin-baseline": "0878b5224d4a4968940ee296a2e7fae2d3b62983",
   "default-features": [

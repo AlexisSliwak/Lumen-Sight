@@ -2,11 +2,10 @@
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Debug",
-    [switch]$Verify,
-    [switch]$Doctor,
     [switch]$AcceptDownloads,
+    [switch]$BuildOnly,
     [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]]$ConsoleArguments
+    [string[]]$CliArguments
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,7 +20,7 @@ function Write-LumenHeader {
     param([string]$State, [string]$Detail)
     Write-Host ""
     Write-Host "LumenSight" -ForegroundColor DarkYellow -NoNewline
-    Write-Host "  PROJECT CLI"
+    Write-Host "  SOURCE DEVELOPMENT"
     Write-Host ("{0,-12} {1}" -f $State.ToUpperInvariant(), $Detail) -ForegroundColor DarkGray
     Write-Host ""
 }
@@ -281,37 +280,78 @@ function Sync-ManagedBuild {
     } "The managed project build failed"
 }
 
-function Find-ManagedLumen {
-    $names = if ($IsWindows -or $PSVersionTable.PSVersion.Major -lt 6) {
-        @("$Configuration\lumen.exe", "lumen.exe")
-    } else {
-        @("lumen")
+function Test-NodeVersion {
+    $node = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $node) { return $false }
+    $version = (& $node.Source --version).TrimStart("v")
+    if ($LASTEXITCODE -ne 0) { return $false }
+    return ([int]($version.Split(".")[0])) -ge 24
+}
+
+function Sync-CliBuild {
+    if (-not (Test-NodeVersion)) {
+        throw "Node.js 24 LTS or newer is required to develop the Lumen CLI."
     }
-    foreach ($name in $names) {
-        $candidate = Join-Path $Build $name
-        if (Test-Path $candidate) { return $candidate }
+    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
+        throw "npm is required to develop the Lumen CLI."
     }
-    throw "The managed build completed without producing the Lumen console."
+
+    $nodeModules = Join-Path $Root "node_modules"
+    $lockFile = Join-Path $Root "package-lock.json"
+    $installMarker = Join-Path $nodeModules ".package-lock.json"
+    if (-not (Test-Path $nodeModules) -or
+        ((Test-Path $lockFile) -and
+         (-not (Test-Path $installMarker) -or
+          (Get-Item -LiteralPath $lockFile).LastWriteTimeUtc -gt
+              (Get-Item -LiteralPath $installMarker).LastWriteTimeUtc))) {
+        Write-LumenHeader "Installing" "Restoring source-only CLI dependencies"
+        Invoke-Checked { & npm ci --prefix $Root } "CLI dependency restore failed"
+    }
+
+    Write-LumenHeader "Building" "Compiling the Commander and Ink development CLI"
+    Invoke-Checked { & npm run build --prefix $Root } "CLI build failed"
+
+    $guideRoot = Join-Path $Root "guide-site"
+    $guideModules = Join-Path $guideRoot "node_modules"
+    $guideLock = Join-Path $guideRoot "package-lock.json"
+    $guideMarker = Join-Path $guideModules ".package-lock.json"
+    if (-not (Test-Path $guideModules) -or
+        (-not (Test-Path $guideMarker)) -or
+        (Get-Item -LiteralPath $guideLock).LastWriteTimeUtc -gt
+            (Get-Item -LiteralPath $guideMarker).LastWriteTimeUtc) {
+        Write-LumenHeader "Installing" "Restoring source-only guide dependencies"
+        Invoke-Checked {
+            & npm ci --prefix $guideRoot
+        } "Guide dependency restore failed"
+    }
+    Write-LumenHeader "Building" "Preparing the packaged guide for the development CLI"
+    Invoke-Checked {
+        & npm run build --prefix $guideRoot
+    } "Guide build failed"
 }
 
 try {
+    Write-Warning (
+        "activate.ps1 is a developer source-build helper. " +
+        "Installed Lumen packages never run CMake, vcpkg, or npm.")
     Ensure-Foundation
     Ensure-Vcpkg
     Sync-ManagedBuild
+    Sync-CliBuild
 
-    $lumen = Find-ManagedLumen
-    $env:LUMEN_MANAGED_BUILD = "1"
-    $env:LUMEN_BUILD_ALREADY_CHECKED = "1"
-    $env:LUMEN_ACTIVATION_SCRIPT = $PSCommandPath
-    $env:LUMEN_MANAGED_CONFIGURATION = $Configuration
+    $nativeRoot = Join-Path $Build $Configuration
+    if (-not (Test-Path -LiteralPath $nativeRoot)) { $nativeRoot = $Build }
+    $env:LUMEN_DEVELOPMENT = "1"
+    $env:LUMEN_RUNTIME_ROOT = $Build
+    $env:LUMEN_NATIVE_ROOT = $nativeRoot
+    $env:LUMEN_GUIDE_ROOT = Join-Path $Root "guide-site\dist"
 
-    if ($Doctor) {
-        & $lumen --doctor
-    } elseif ($Verify) {
-        & $lumen --verify
-    } else {
-        & $lumen @ConsoleArguments
+    if ($BuildOnly) {
+        Write-LumenHeader "Ready" "Native tools and the development CLI are built"
+        exit 0
     }
+
+    & npm run dev --prefix $Root -- @CliArguments
     exit $LASTEXITCODE
 } catch {
     Write-LumenHeader "Needs attention" $_.Exception.Message

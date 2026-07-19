@@ -327,8 +327,9 @@ Use separate `expect` lines to assert two lights at the same timestamp.
 - Path visibility: `scenarios/10_person_path_visibility.sim` demonstrates
   camera election, mirror rejection, frame-local carving, deadline
   cancellation, and independently looping person paths.
-- Console selection: `scenarios/11_console_test_contract.sim` is the small,
-  fast behavior fixture exposed by the interactive console's scenario picker.
+- Console boundary: `scenarios/11_console_test_contract.sim` is the small,
+  fast fixture proving that CLI polling, installer handoff, and filesystem
+  access cannot affect deterministic visibility behavior.
 - Graphics policy: `scenarios/12_editor_graphics_preferences.sim` uses mocked
   integrated and discrete adapters to verify deterministic ranking, stale UUID
   fallback, presentation/MSAA/frame normalization, the Performance preset, and
