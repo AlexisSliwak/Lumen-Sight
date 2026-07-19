@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -137,6 +138,27 @@ void testHiddenObjectsRemainTranslucentReferences() {
     }
 }
 
+void testWindowTitleUsesUtf8ProjectName() {
+    lumen::EditorApplication application;
+    const std::u8string projectName =
+        u8"lumen-\u706f-\U0001f4a1.lumenworld";
+    const std::filesystem::path projectPath =
+        std::filesystem::temp_directory_path()
+        / std::filesystem::path(projectName);
+    std::filesystem::remove_all(projectPath);
+    require(
+        application.saveProjectAs(projectPath),
+        "the Unicode-named project should save");
+    const std::string utf8Name{
+        reinterpret_cast<const char*>(projectName.data()),
+        projectName.size(),
+    };
+    require(
+        application.windowTitle().find(utf8Name) != std::string::npos,
+        "the window title should preserve a UTF-8 project name");
+    std::filesystem::remove_all(projectPath);
+}
+
 } // namespace
 
 int main() {
@@ -145,6 +167,7 @@ int main() {
         testEditingAndHiddenStateUseWorldTransactions();
         testExplicitFixedPlaybackTime();
         testHiddenObjectsRemainTranslucentReferences();
+        testWindowTitleUsesUtf8ProjectName();
         std::cout << "editor app tests passed\n";
         return 0;
     } catch (const std::exception& error) {

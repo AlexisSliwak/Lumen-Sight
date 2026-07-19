@@ -22,8 +22,9 @@ at 1 expect graphics_backend=vulkan graphics_gpu=discrete-gpu \
 
 # Portable mode remains available when Vulkan is absent or explicitly bypassed.
 # The performance preset reduces fill rate and software rendering owns one frame.
+# UI scale is per-user shell state and must not create an authored revision.
 at 2 editor_graphics backend=portable gpu=auto preset=performance \
-    presentation=vsync frames=1
+    presentation=vsync frames=1 ui_scale=150
 at 2 expect graphics_backend=portable graphics_gpu=- \
     graphics_frames=1 graphics_msaa=1 graphics_render_scale=75 \
     graphics_fallback=false editor_revision=0

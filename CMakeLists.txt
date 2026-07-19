@@ -16,6 +16,10 @@ option(
     "Fail configuration instead of keeping the CLI when graphical dependencies are unavailable"
     OFF)
 option(
+    LUMEN_REQUIRE_VULKAN_EDITOR
+    "Fail configuration when the optional Vulkan editor backend is unavailable"
+    OFF)
+option(
     LUMEN_STATIC_MINGW_RUNTIME
     "Statically link the MinGW GCC runtimes to avoid PATH-dependent DLL conflicts"
     ON)
@@ -118,10 +122,14 @@ target_link_libraries(lumen_editor PRIVATE lumen_editor_model)
 lumen_target(lumen_editor)
 
 set(LUMEN_GRAPHICAL_EDITOR_AVAILABLE OFF)
+set(LUMEN_VULKAN_EDITOR_AVAILABLE OFF)
 if(LUMEN_BUILD_GRAPHICAL_EDITOR)
     find_package(SDL3 CONFIG QUIET)
-    find_package(imgui CONFIG QUIET)
+    # A vcpkg ImGui build with vulkan-binding declares Vulkan as a package
+    # dependency, while a portable-only ImGui package does not. Probe Vulkan
+    # first so either package shape can be consumed.
     find_package(Vulkan QUIET)
+    find_package(imgui CONFIG QUIET)
     find_package(volk CONFIG QUIET)
     find_package(VulkanMemoryAllocator CONFIG QUIET)
     find_program(
@@ -132,70 +140,146 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
             "$ENV{VULKAN_SDK}/Bin"
             "$ENV{VULKAN_SDK}/bin")
 
-    set(LUMEN_GRAPHICS_MISSING "")
-    if(NOT SDL3_FOUND)
-        list(APPEND LUMEN_GRAPHICS_MISSING SDL3)
+    set(LUMEN_PORTABLE_GRAPHICS_MISSING "")
+    if(NOT TARGET SDL3::SDL3)
+        list(APPEND LUMEN_PORTABLE_GRAPHICS_MISSING SDL3)
     endif()
-    if(NOT imgui_FOUND)
-        list(APPEND LUMEN_GRAPHICS_MISSING "Dear ImGui")
+    if(NOT TARGET imgui::imgui)
+        list(APPEND LUMEN_PORTABLE_GRAPHICS_MISSING "Dear ImGui")
     endif()
-    if(NOT Vulkan_FOUND)
-        list(APPEND LUMEN_GRAPHICS_MISSING Vulkan)
+
+    set(LUMEN_VULKAN_GRAPHICS_MISSING "")
+    if(NOT TARGET Vulkan::Vulkan)
+        list(APPEND LUMEN_VULKAN_GRAPHICS_MISSING Vulkan)
     endif()
-    if(NOT volk_FOUND)
-        list(APPEND LUMEN_GRAPHICS_MISSING volk)
+    if(NOT TARGET volk::volk_headers)
+        list(APPEND LUMEN_VULKAN_GRAPHICS_MISSING volk)
     endif()
-    if(NOT VulkanMemoryAllocator_FOUND)
-        list(APPEND LUMEN_GRAPHICS_MISSING VMA)
+    if(NOT TARGET GPUOpen::VulkanMemoryAllocator)
+        list(APPEND LUMEN_VULKAN_GRAPHICS_MISSING VMA)
     endif()
     if(NOT LUMEN_GLSLANG_VALIDATOR)
-        list(APPEND LUMEN_GRAPHICS_MISSING glslangValidator)
+        list(APPEND LUMEN_VULKAN_GRAPHICS_MISSING glslangValidator)
     endif()
 
-    if(NOT LUMEN_GRAPHICS_MISSING)
-        set(LUMEN_SHADER_OUTPUTS "")
-        foreach(shader IN ITEMS
-                editor_world.vert
-                editor_world.frag
-                editor_composite.vert
-                editor_composite.frag)
+    if(NOT LUMEN_PORTABLE_GRAPHICS_MISSING)
+        if(NOT LUMEN_VULKAN_GRAPHICS_MISSING)
+            set(LUMEN_SHADER_OUTPUTS "")
             set(
-                shader_output
-                "${CMAKE_CURRENT_BINARY_DIR}/shaders/${shader}.spv")
+                LUMEN_GENERATED_SHADER_DIR
+                "${CMAKE_CURRENT_BINARY_DIR}/generated/shaders")
+            foreach(shader IN ITEMS
+                    editor_world.vert
+                    editor_world.frag
+                    editor_composite.vert
+                    editor_composite.frag)
+                set(
+                    shader_output
+                    "${LUMEN_GENERATED_SHADER_DIR}/${shader}.spv")
+                add_custom_command(
+                    OUTPUT "${shader_output}"
+                    COMMAND
+                        "${CMAKE_COMMAND}" -E make_directory
+                        "${LUMEN_GENERATED_SHADER_DIR}"
+                    COMMAND
+                        "${LUMEN_GLSLANG_VALIDATOR}"
+                        -V --target-env vulkan1.1
+                        -o "${shader_output}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${shader}"
+                    DEPENDS
+                        "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${shader}"
+                    COMMENT "Compiling ${shader} for Vulkan 1.1"
+                    VERBATIM)
+                list(APPEND LUMEN_SHADER_OUTPUTS "${shader_output}")
+            endforeach()
+            add_custom_target(
+                lumen_editor_shaders DEPENDS ${LUMEN_SHADER_OUTPUTS})
+
+            target_link_libraries(
+                lumen_editor_renderer PRIVATE
+                    SDL3::SDL3
+                    volk::volk_headers
+                    GPUOpen::VulkanMemoryAllocator
+                    ${CMAKE_DL_LIBS})
+            target_compile_definitions(
+                lumen_editor_renderer PRIVATE
+                LUMEN_ENABLE_VULKAN_EDITOR=1)
+            set(LUMEN_VULKAN_EDITOR_AVAILABLE ON)
+        elseif(LUMEN_REQUIRE_VULKAN_EDITOR)
+            list(
+                JOIN LUMEN_VULKAN_GRAPHICS_MISSING
+                ", "
+                LUMEN_VULKAN_GRAPHICS_MISSING_TEXT)
+            message(
+                FATAL_ERROR
+                "The Vulkan editor backend requires: "
+                "${LUMEN_VULKAN_GRAPHICS_MISSING_TEXT}")
+        else()
+            list(
+                JOIN LUMEN_VULKAN_GRAPHICS_MISSING
+                ", "
+                LUMEN_VULKAN_GRAPHICS_MISSING_TEXT)
+            message(
+                STATUS
+                "The graphical editor will use its portable renderer because "
+                "the Vulkan backend requires: "
+                "${LUMEN_VULKAN_GRAPHICS_MISSING_TEXT}")
+        endif()
+
+        add_executable(lumen_editor_native src/editor_sdl.cpp)
+        target_link_libraries(
+            lumen_editor_native PRIVATE
+                lumen_editor_app
+                lumen_editor_graphics
+                lumen_editor_renderer
+                SDL3::SDL3
+                imgui::imgui)
+        target_compile_definitions(
+            lumen_editor_native PRIVATE
+            LUMEN_ENABLE_CROSS_PLATFORM_EDITOR=1)
+        if(LUMEN_VULKAN_EDITOR_AVAILABLE)
+            add_dependencies(lumen_editor_native lumen_editor_shaders)
+            target_link_libraries(
+                lumen_editor_native PRIVATE Vulkan::Vulkan)
+            target_compile_definitions(
+                lumen_editor_native PRIVATE
+                LUMEN_SDL_VULKAN_AVAILABLE=1)
             add_custom_command(
-                OUTPUT "${shader_output}"
+                TARGET lumen_editor_native POST_BUILD
                 COMMAND
                     "${CMAKE_COMMAND}" -E make_directory
-                    "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+                    "$<TARGET_FILE_DIR:lumen_editor_native>/shaders"
                 COMMAND
-                    "${LUMEN_GLSLANG_VALIDATOR}"
-                    -V --target-env vulkan1.1
-                    -o "${shader_output}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${shader}"
-                DEPENDS
-                    "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${shader}"
-                COMMENT "Compiling ${shader} for Vulkan 1.1"
-                VERBATIM)
-            list(APPEND LUMEN_SHADER_OUTPUTS "${shader_output}")
-        endforeach()
-        add_custom_target(
-            lumen_editor_shaders DEPENDS ${LUMEN_SHADER_OUTPUTS})
-
-        target_link_libraries(
-            lumen_editor_renderer PRIVATE
-                SDL3::SDL3
-                volk::volk_headers
-                GPUOpen::VulkanMemoryAllocator
-                ${CMAKE_DL_LIBS})
-        target_compile_definitions(
-            lumen_editor_renderer PRIVATE
-            LUMEN_ENABLE_VULKAN_EDITOR=1)
+                    "${CMAKE_COMMAND}" -E copy_if_different
+                    ${LUMEN_SHADER_OUTPUTS}
+                    "$<TARGET_FILE_DIR:lumen_editor_native>/shaders"
+                COMMAND_EXPAND_LISTS)
+        else()
+            target_compile_definitions(
+                lumen_editor_native PRIVATE
+                LUMEN_SDL_VULKAN_AVAILABLE=0)
+        endif()
+        lumen_target(
+            lumen_editor_native DYNAMIC_MINGW_RUNTIME)
+        if(WIN32)
+            add_custom_command(
+                TARGET lumen_editor_native POST_BUILD
+                COMMAND
+                    "${CMAKE_COMMAND}" -E copy_if_different
+                    "$<TARGET_RUNTIME_DLLS:lumen_editor_native>"
+                    "$<TARGET_FILE_DIR:lumen_editor_native>"
+                COMMAND_EXPAND_LISTS)
+        endif()
+        set(LUMEN_GRAPHICAL_EDITOR_AVAILABLE ON)
     else()
-        list(JOIN LUMEN_GRAPHICS_MISSING ", " LUMEN_GRAPHICS_MISSING_TEXT)
+        list(
+            JOIN LUMEN_PORTABLE_GRAPHICS_MISSING
+            ", "
+            LUMEN_PORTABLE_GRAPHICS_MISSING_TEXT)
         string(
             CONCAT LUMEN_GRAPHICS_MESSAGE
             "The graphical editor is disabled because these dependencies "
-            "were not found: ${LUMEN_GRAPHICS_MISSING_TEXT}. "
+            "were not found: ${LUMEN_PORTABLE_GRAPHICS_MISSING_TEXT}. "
             "Configure with the repository vcpkg manifest to enable it.")
         if(LUMEN_REQUIRE_GRAPHICAL_EDITOR)
             message(FATAL_ERROR "${LUMEN_GRAPHICS_MESSAGE}")

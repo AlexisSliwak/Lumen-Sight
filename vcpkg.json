@@ -3,30 +3,46 @@
   "version-string": "0.7.0",
   "description": "Continuous spatial twin and visibility-driven lighting simulator",
   "builtin-baseline": "0878b5224d4a4968940ee296a2e7fae2d3b62983",
+  "default-features": [
+    "vulkan-editor"
+  ],
   "dependencies": [
     {
       "name": "imgui",
       "features": [
         "docking-experimental",
         "sdl3-binding",
-        "sdl3-renderer-binding",
-        "vulkan-binding"
+        "sdl3-renderer-binding"
       ]
     },
-    {
-      "name": "sdl3",
-      "features": [
-        "vulkan"
+    "sdl3"
+  ],
+  "features": {
+    "vulkan-editor": {
+      "description": "Build the accelerated Vulkan editor backend",
+      "dependencies": [
+        {
+          "name": "imgui",
+          "features": [
+            "vulkan-binding"
+          ]
+        },
+        {
+          "name": "sdl3",
+          "features": [
+            "vulkan"
+          ]
+        },
+        {
+          "name": "glslang",
+          "features": [
+            "tools"
+          ]
+        },
+        "volk",
+        "vulkan",
+        "vulkan-memory-allocator"
       ]
-    },
-    {
-      "name": "glslang",
-      "features": [
-        "tools"
-      ]
-    },
-    "volk",
-    "vulkan",
-    "vulkan-memory-allocator"
-  ]
+    }
+  }
 }

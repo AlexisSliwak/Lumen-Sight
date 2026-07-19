@@ -395,9 +395,19 @@ bool EditorApplication::dirty() const {
 std::string EditorApplication::windowTitle() const {
     std::ostringstream title;
     title << "Light Engine - Spatial Twin Editor - ";
-    title << (projectPath_.empty()
-        ? "Default Home"
-        : projectPath_.filename().string());
+    if (projectPath_.empty()) {
+        title << "Default Home";
+    } else {
+        try {
+            const std::u8string filename =
+                projectPath_.filename().u8string();
+            title.write(
+                reinterpret_cast<const char*>(filename.data()),
+                static_cast<std::streamsize>(filename.size()));
+        } catch (const std::filesystem::filesystem_error&) {
+            title << "Layout";
+        }
+    }
     if (dirty()) title << " *";
     return title.str();
 }
