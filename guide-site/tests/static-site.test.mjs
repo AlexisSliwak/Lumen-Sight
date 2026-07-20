@@ -109,7 +109,9 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /8 PATH/);
   assert.match(html, /Program and play a person path/);
   assert.match(html, /\.\/build\/managed\/debug\/lumen_sim\.exe/);
-  assert.match(html, /numbered position and gaze handles|numbered person waypoints/i);
+  assert.match(html, /numbered person keyframes/i);
+  assert.match(html, /closer, warmer marks mean slower movement/i);
+  assert.match(html, /LIGHT ON.*LIGHT OFF/s);
   assert.match(html, /bottom deterministic timeline/i);
   assert.match(html, /0\.25x.*0\.5x.*1x.*2x.*4x/s);
   assert.match(html, /play, pause, resume, seek, reset, step/i);
@@ -125,7 +127,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /latched camera velocity/);
   assert.match(html, /without stretching the world/);
   assert.match(html, /head, torso, arms, and legs/);
-  assert.match(html, /zones they can see directly/);
+  assert.match(html, /same visibility and light-state pipeline/);
   assert.match(html, /Alt\+LMB/);
   assert.match(html, /EDIT SELECTED/);
   assert.match(html, /never deletes a whole component or surface/);

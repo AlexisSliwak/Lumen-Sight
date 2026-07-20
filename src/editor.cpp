@@ -114,6 +114,150 @@ EditorMesh boxMesh(const Aabb& bounds) {
     return mesh;
 }
 
+EditorDerivedSelection deriveMeshSelection(
+    const EditorMesh& mesh,
+    const std::vector<std::uint16_t>& selectedVertices) {
+    std::vector<bool> selected(mesh.vertices.size(), false);
+    for (const std::uint16_t vertex : selectedVertices) {
+        if (vertex < selected.size()) selected[vertex] = true;
+    }
+
+    EditorDerivedSelection result;
+    result.edges.reserve(mesh.edges.size());
+    for (std::size_t index = 0; index < mesh.edges.size(); ++index) {
+        const auto& edge = mesh.edges[index];
+        if (edge[0] < selected.size()
+            && edge[1] < selected.size()
+            && selected[edge[0]]
+            && selected[edge[1]]) {
+            result.edges.push_back(index);
+        }
+    }
+
+    result.faces.reserve(mesh.faces.size());
+    for (std::size_t index = 0; index < mesh.faces.size(); ++index) {
+        const std::vector<std::uint16_t>& face = mesh.faces[index];
+        if (face.size() < 3) continue;
+        const bool boundarySelected = std::all_of(
+            face.begin(), face.end(),
+            [&](std::uint16_t vertex) {
+                return vertex < selected.size() && selected[vertex];
+            });
+        if (boundarySelected) result.faces.push_back(index);
+    }
+    return result;
+}
+
+EditorPathPlot buildEditorPathPlot(
+    const SpatialEntity& person,
+    std::int64_t preferredSampleIntervalNs,
+    std::size_t maximumSamples) {
+    EditorPathPlot result;
+    if (person.kind != EntityKind::Person || !person.personPath) {
+        return result;
+    }
+    std::string reason;
+    if (!validatePersonPath(*person.personPath, reason)) {
+        throw std::invalid_argument("Invalid person path: " + reason);
+    }
+    if (preferredSampleIntervalNs <= 0 || maximumSamples < 2) {
+        throw std::invalid_argument(
+            "Path density sampling requires a positive interval "
+            "and at least two samples");
+    }
+
+    const PersonPath& path = *person.personPath;
+    const Aabb bounds = person.currentBounds();
+    const Vec3 anchor{
+        bounds.center().x,
+        bounds.min.y,
+        bounds.center().z,
+    };
+    std::vector<double> segmentSpeeds;
+    segmentSpeeds.reserve(path.keyframes.size() - 1);
+    double minimumSpeed = std::numeric_limits<double>::infinity();
+    double maximumSpeed{};
+    for (std::size_t index = 0;
+         index + 1 < path.keyframes.size(); ++index) {
+        const PersonPathKeyframe& first = path.keyframes[index];
+        const PersonPathKeyframe& second = path.keyframes[index + 1];
+        const double seconds =
+            static_cast<double>(second.atNs - first.atNs) / 1.0e9;
+        const double speed =
+            distance(first.positionOffset, second.positionOffset) / seconds;
+        segmentSpeeds.push_back(speed);
+        minimumSpeed = std::min(minimumSpeed, speed);
+        maximumSpeed = std::max(maximumSpeed, speed);
+    }
+    const auto densityForSpeed = [&](double speed) {
+        if (maximumSpeed - minimumSpeed <= 1e-12) return 0.5;
+        return std::clamp(
+            1.0 - (speed - minimumSpeed)
+                / (maximumSpeed - minimumSpeed),
+            0.0, 1.0);
+    };
+    const auto segmentForTime = [&](std::int64_t atNs) {
+        const auto upper = std::upper_bound(
+            path.keyframes.begin(), path.keyframes.end(), atNs,
+            [](std::int64_t time, const PersonPathKeyframe& keyframe) {
+                return time < keyframe.atNs;
+            });
+        if (upper == path.keyframes.begin()) return std::size_t{0};
+        return std::min<std::size_t>(
+            static_cast<std::size_t>(
+                std::distance(path.keyframes.begin(), upper) - 1),
+            segmentSpeeds.size() - 1);
+    };
+
+    result.keyframes.reserve(path.keyframes.size());
+    for (std::size_t index = 0;
+         index < path.keyframes.size(); ++index) {
+        const PersonPathKeyframe& keyframe = path.keyframes[index];
+        const std::size_t segment = std::min(
+            index, segmentSpeeds.size() - 1);
+        const double speed = segmentSpeeds[segment];
+        result.keyframes.push_back({
+            keyframe.atNs,
+            anchor + keyframe.positionOffset,
+            speed,
+            densityForSpeed(speed),
+        });
+    }
+
+    const std::int64_t duration = personPathDuration(path);
+    const std::int64_t minimumInterval =
+        (duration + static_cast<std::int64_t>(maximumSamples) - 2)
+        / static_cast<std::int64_t>(maximumSamples - 1);
+    const std::int64_t interval = std::max(
+        preferredSampleIntervalNs, minimumInterval);
+    result.densitySamples.reserve(std::min<std::size_t>(
+        maximumSamples,
+        static_cast<std::size_t>(duration / interval) + 2));
+    for (std::int64_t atNs = 0; atNs < duration;) {
+        const std::size_t segment = segmentForTime(atNs);
+        const double speed = segmentSpeeds[segment];
+        result.densitySamples.push_back({
+            atNs,
+            evaluatePersonPose(person, atNs).position,
+            speed,
+            densityForSpeed(speed),
+        });
+        if (atNs > std::numeric_limits<std::int64_t>::max() - interval) {
+            break;
+        }
+        atNs += interval;
+    }
+    const std::size_t finalSegment = segmentSpeeds.size() - 1;
+    const double finalSpeed = segmentSpeeds[finalSegment];
+    result.densitySamples.push_back({
+        duration,
+        evaluatePersonPose(person, duration).position,
+        finalSpeed,
+        densityForSpeed(finalSpeed),
+    });
+    return result;
+}
+
 namespace {
 
 using EdgeIndex = std::unordered_set<std::uint32_t>;
@@ -1370,11 +1514,22 @@ void EditorSession::reconcileSelection() {
             status_.selectedVertexRefs.begin()->entityId;
     }
     status_.selectedVertices.clear();
+    status_.selectedEdges.clear();
+    status_.selectedFaces.clear();
     if (status_.selection) {
         for (const EditorVertexRef& reference : status_.selectedVertexRefs) {
             if (reference.entityId == *status_.selection) {
                 status_.selectedVertices.push_back(reference.vertexIndex);
             }
+        }
+        const auto selectedEntity =
+            snapshot.world->entities.find(*status_.selection);
+        if (selectedEntity != snapshot.world->entities.end()) {
+            EditorDerivedSelection derived = deriveMeshSelection(
+                editableMesh(selectedEntity->second),
+                status_.selectedVertices);
+            status_.selectedEdges = std::move(derived.edges);
+            status_.selectedFaces = std::move(derived.faces);
         }
     }
     if (status_.selectedVertices.empty()) {
@@ -2613,6 +2768,8 @@ void EditorSession::worldReloaded() {
     status_.selectedElement.reset();
     status_.selectedVertexRefs.clear();
     status_.selectedVertices.clear();
+    status_.selectedEdges.clear();
+    status_.selectedFaces.clear();
     status_.snapSelectionStored = false;
     status_.message = "Layout loaded";
     refreshRevision();

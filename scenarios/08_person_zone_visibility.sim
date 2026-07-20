@@ -14,8 +14,8 @@ obstacle id=narrow_column min=4,0,4.8 max=5,2.5,5.2 \
 at 0 observe camera=ceiling_cam actor=alex pos=2,1.6,5 \
     gaze=1,0,0 confidence=0.95 posture=standing
 at 0 expect tracks=1 visible=right_zone \
-    light=right_zone:on
-at 0 expect light=left_zone:off
+    light=right_zone:on zone_visual=right_zone:on
+at 0 expect light=left_zone:off zone_visual=left_zone:off
 
 # Visibility is a union across people: Alex needs the right zone while Blair
 # looks left, so neither observer can turn off light needed by the other.

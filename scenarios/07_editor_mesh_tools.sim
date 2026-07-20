@@ -80,17 +80,22 @@ at 110ms expect editor_revision=7 editor_entities=3 \
 # editable vertices.
 at 120ms editor_select_element id=build_box mode=vertex index=0
 at 121ms editor_select_element id=build_box mode=vertex index=7 additive=true
-at 121ms expect editor_selected_vertices=0,7 editor_revision=7
+at 121ms expect editor_selected_vertices=0,7 editor_selected_edges=- \
+    editor_selected_faces=- editor_revision=7
 at 122ms editor_transform delta=0.25,0.5,-0.25
 at 122ms expect editor_revision=8 \
     editor_vertex=build_box:0:1.25,0.5,0.75
 
 at 130ms editor_select_element id=build_box mode=edge index=0
-at 130ms expect editor_selected_vertices=0,1
+at 130ms expect editor_selected_vertices=0,1 editor_selected_edges=0 \
+    editor_selected_faces=-
 at 140ms editor_select_element id=build_box mode=face index=0
-at 140ms expect editor_selected_vertices=0,2,4,6
+at 140ms expect editor_selected_vertices=0,2,4,6 \
+    editor_selected_edges=1,2,6,9 editor_selected_faces=0
 at 150ms editor_select_element id=build_box mode=object index=0
-at 150ms expect editor_selected_vertices=0,1,2,3,4,5,6,7
+at 150ms expect editor_selected_vertices=0,1,2,3,4,5,6,7 \
+    editor_selected_edges=0,1,2,3,4,5,6,7,8,9,10,11 \
+    editor_selected_faces=0,1,2,3,4,5
 
 # Rotation and scale each apply once to the complete selected set.
 at 160ms editor_entity id=gizmo_box kind=furniture type="box primitive" \

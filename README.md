@@ -139,13 +139,18 @@ npm run publish:local-feed
 
 The editor opens an editable home with floor, ceiling, walls, a hinged door,
 camera, detected person, light zone, and fixed-step timeline. It supports
-Add/Erase/Component/Zone/Select/Knife/Path tools; object, vertex, edge, and face
-selection; move/rotate/scale gizmos; constrained vertex snapping; primitive
+Add/Erase/Component/Zone/Select/Knife/Path tools; vertex-derived component
+selection where edges require both endpoints and faces require every boundary
+vertex; move/rotate/scale gizmos; constrained vertex snapping; primitive
 boxes, walls, slabs, spheres, cylinders, and cones; nested collections; and
 checksummed `*.lumenworld` layout folders. Its versioned default workspace uses
 a Blender-inspired central 3D viewport, a split Object Explorer/Inspector
-column, and a bottom Timeline. Graphics Options stays out of the workspace
-until requested, and View > Reset Workspace restores the default arrangement.
+column, and a bottom Timeline. Light zones use explicit `LIGHT ON`/`LIGHT OFF`
+labels, warm active-volume fills, and bright active outlines. Selected person
+paths show exact keyframe markers plus fixed-time density marks: closely spaced,
+warmer marks identify slower motion. Graphics Options stays out of the
+workspace until requested, and View > Reset Workspace restores the default
+arrangement.
 
 Vulkan 1.1 is preferred through SDL3, volk, VMA, and Dear ImGui. The portable
 SDL/software renderer remains available when Vulkan cannot present. The

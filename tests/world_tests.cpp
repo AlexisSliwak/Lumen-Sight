@@ -234,6 +234,29 @@ void testPersonPathSamplingAndValidation() {
     require(swept.contains({16.5, 1.8, 3.0}),
             "swept bounds should include the translated path endpoint");
 
+    lumen::SpatialEntity plotted = person;
+    plotted.personPath = lumen::PersonPath{{
+        {0, {}, {1.0, 0.0, 0.0}},
+        {1'000'000'000LL, {4.0, 0.0, 0.0}, {1.0, 0.0, 0.0}},
+        {3'000'000'000LL, {5.0, 0.0, 0.0}, {1.0, 0.0, 0.0}},
+    }, false};
+    const lumen::EditorPathPlot plot =
+        lumen::buildEditorPathPlot(plotted);
+    require(
+        plot.keyframes.size() == 3
+            && plot.densitySamples.size() == 13,
+        "the editor plot should expose exact keyframes and fixed-time samples");
+    require(
+        lumen::distance(
+            plot.keyframes[1].position, {16.5, 0.0, 4.5}) < 1e-12,
+        "keyframe plot positions should use the person's authored anchor");
+    require(
+        plot.densitySamples[1].speedMps
+                > plot.densitySamples[5].speedMps
+            && plot.densitySamples[1].relativeDensity
+                < plot.densitySamples[5].relativeDensity,
+        "slower path segments should have greater plotted density");
+
     person.personPath->keyframes[1].atNs = 0;
     require(!lumen::validatePersonPath(*person.personPath, reason),
             "duplicate keyframe times should be rejected");
@@ -813,11 +836,20 @@ void testEditorAndDoor() {
     require(editor.status().selectedVertices
                 == std::vector<std::uint16_t>({0, 1}),
             "an edge selection should imply both endpoint vertices");
+    require(editor.status().selectedEdges
+                == std::vector<std::size_t>{0}
+                && editor.status().selectedFaces.empty(),
+            "only an edge with two selected endpoints should derive selected");
     editor.selectEntityElement(
         "zone", lumen::EditorSelectionMode::Face, 0, false);
     require(editor.status().selectedVertices
                 == std::vector<std::uint16_t>({0, 2, 4, 6}),
             "a face selection should imply every face vertex");
+    require(editor.status().selectedEdges
+                == std::vector<std::size_t>({1, 2, 6, 9})
+                && editor.status().selectedFaces
+                    == std::vector<std::size_t>{0},
+            "a face and its boundary edges should derive from selected vertices");
     editor.selectEntityElement(
         "zone", lumen::EditorSelectionMode::Object, 0, false);
     require(editor.status().selectedVertices.size() == 12,

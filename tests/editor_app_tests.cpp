@@ -1,5 +1,6 @@
 #include "lumen/editor_app.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <exception>
 #include <filesystem>
@@ -173,6 +174,170 @@ void testHiddenObjectsRemainTranslucentReferences() {
     }
 }
 
+void testComponentHighlightsAreDerivedFromSelectedVertices() {
+    lumen::SpatialWorld world;
+    lumen::SpatialEntity entity;
+    entity.id = "quad";
+    entity.kind = lumen::EntityKind::Furniture;
+    entity.active = true;
+    entity.closedBounds = {{0.0, 0.0, 0.0}, {1.0, 1.0, 0.01}};
+    entity.controlVertices = {
+        {0.0, 0.0, 0.0},
+        {1.0, 0.0, 0.0},
+        {1.0, 1.0, 0.0},
+        {0.0, 1.0, 0.0},
+    };
+    entity.controlEdges = {
+        {0, 1}, {1, 2}, {2, 3}, {3, 0},
+    };
+    entity.controlFaces = {{0, 1, 2, 3}};
+    world.entities.emplace(entity.id, entity);
+
+    lumen::EditorApplication application(std::move(world));
+    const lumen::EditorRgba selectedEdge{255, 174, 94, 255};
+    const auto highlightedEdges =
+        [&](const lumen::EditorSceneFrame& frame) {
+            return std::count_if(
+                frame.lines.begin(), frame.lines.end(),
+                [&](const lumen::EditorSceneLine& line) {
+                    return line.vertices[0].color == selectedEdge
+                        && line.vertices[1].color == selectedEdge;
+                });
+        };
+
+    const lumen::EditorSceneFrame& baseline =
+        application.renderFrame();
+    require(
+        baseline.triangles.size() == 2,
+        "the quad fixture should triangulate into two faces");
+    const lumen::EditorRgba baselineFace =
+        baseline.triangles.front().vertices.front().color;
+
+    application.session().selectEntityElement(
+        "quad", lumen::EditorSelectionMode::Vertex, 0, false);
+    application.invalidateRenderFrame();
+    require(
+        application.session().status().selectedEdges.empty()
+            && application.session().status().selectedFaces.empty(),
+        "one selected vertex must not imply an edge or face");
+    require(
+        highlightedEdges(application.renderFrame()) == 0,
+        "one selected vertex must not highlight an adjacent edge");
+
+    application.session().selectEntityElement(
+        "quad", lumen::EditorSelectionMode::Vertex, 1, true);
+    application.invalidateRenderFrame();
+    require(
+        application.session().status().selectedEdges
+                == std::vector<std::size_t>{0}
+            && application.session().status().selectedFaces.empty(),
+        "an edge is selected exactly when both endpoints are selected");
+    const lumen::EditorSceneFrame& edgeFrame =
+        application.renderFrame();
+    require(
+        highlightedEdges(edgeFrame) == 1,
+        "only the edge between two selected vertices should highlight");
+    require(
+        edgeFrame.triangles.front().vertices.front().color
+            == baselineFace,
+        "a partial face boundary must retain its normal fill");
+
+    application.session().selectEntityElement(
+        "quad", lumen::EditorSelectionMode::Vertex, 2, true);
+    application.session().selectEntityElement(
+        "quad", lumen::EditorSelectionMode::Vertex, 3, true);
+    application.invalidateRenderFrame();
+    require(
+        application.session().status().selectedEdges
+                == std::vector<std::size_t>({0, 1, 2, 3})
+            && application.session().status().selectedFaces
+                == std::vector<std::size_t>{0},
+        "a face is selected only when every boundary vertex is selected");
+    const lumen::EditorSceneFrame& faceFrame =
+        application.renderFrame();
+    require(
+        highlightedEdges(faceFrame) == 4,
+        "all and only fully selected boundary edges should highlight");
+    require(
+        std::all_of(
+            faceFrame.triangles.begin(), faceFrame.triangles.end(),
+            [&](const lumen::EditorSceneTriangle& triangle) {
+                return triangle.vertices.front().color != baselineFace;
+            }),
+        "a fully selected boundary should highlight the enclosed face");
+}
+
+void testLightZonesAndDensityPathsAreExplicitlyVisualized() {
+    lumen::EditorApplication application;
+    const std::string zoneId = "living-light-zone";
+    const std::string personId = "detected-person";
+    const lumen::EditorSceneFrame& litFrame =
+        application.renderFrame();
+    require(
+        litFrame.lightZoneStates.at(zoneId)
+            == lumen::LightState::On,
+        "the viewport frame should expose the evaluated light state");
+    require(
+        std::any_of(
+            litFrame.overlays.begin(), litFrame.overlays.end(),
+            [&](const lumen::EditorOverlayCommand& command) {
+                return command.kind == lumen::EditorOverlayKind::Text
+                    && command.text.find("LIGHT ON") != std::string::npos
+                    && command.text.find(zoneId) != std::string::npos;
+            }),
+        "an activated zone should carry an explicit LIGHT ON label");
+
+    lumen::SpatialWorld unlitWorld = lumen::defaultEditorHome();
+    unlitWorld.entities.at(personId).gazeDirection =
+        {-1.0, 0.0, 0.0};
+    lumen::EditorApplication unlitApplication(
+        std::move(unlitWorld));
+    const lumen::EditorSceneFrame& unlitFrame =
+        unlitApplication.renderFrame();
+    require(
+        unlitFrame.lightZoneStates.at(zoneId)
+                == lumen::LightState::Off
+            && std::any_of(
+                unlitFrame.overlays.begin(), unlitFrame.overlays.end(),
+                [&](const lumen::EditorOverlayCommand& command) {
+                    return command.text.find("LIGHT OFF")
+                            != std::string::npos
+                        && command.text.find(zoneId)
+                            != std::string::npos;
+                }),
+        "an inactive zone should carry a distinct LIGHT OFF label");
+
+    lumen::PersonPath path;
+    path.keyframes = {
+        {0, {}, {1.0, 0.0, 0.0}},
+        {1'000'000'000LL, {3.0, 0.0, 0.0}, {1.0, 0.0, 0.0}},
+        {3'000'000'000LL, {4.0, 0.0, 0.0}, {1.0, 0.0, 0.0}},
+    };
+    application.session().setPersonPath(personId, path);
+    application.session().setSelection(personId);
+    application.session().handleKey("8");
+    application.invalidateRenderFrame();
+    const lumen::EditorSceneFrame& pathFrame =
+        application.renderFrame();
+    require(
+        std::any_of(
+            pathFrame.overlays.begin(), pathFrame.overlays.end(),
+            [](const lumen::EditorOverlayCommand& command) {
+                return command.text.find("PATH DENSITY")
+                    != std::string::npos;
+            }),
+        "the selected route should explain its speed-density encoding");
+    require(
+        std::count_if(
+            pathFrame.overlays.begin(), pathFrame.overlays.end(),
+            [](const lumen::EditorOverlayCommand& command) {
+                return command.kind == lumen::EditorOverlayKind::Text
+                    && !command.text.empty()
+                    && command.text.front() == 'K';
+            }) == 3,
+        "every programmed position keyframe should have a viewport label");
+}
+
 void testWindowTitleUsesUtf8ProjectName() {
     lumen::EditorApplication application;
     const std::u8string projectName =
@@ -203,6 +368,8 @@ int main() {
         testEditingAndHiddenStateUseWorldTransactions();
         testExplicitFixedPlaybackTime();
         testHiddenObjectsRemainTranslucentReferences();
+        testComponentHighlightsAreDerivedFromSelectedVertices();
+        testLightZonesAndDensityPathsAreExplicitlyVisualized();
         testWindowTitleUsesUtf8ProjectName();
         std::cout << "editor app tests passed\n";
         return 0;

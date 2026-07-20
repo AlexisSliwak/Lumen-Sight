@@ -172,7 +172,9 @@ two endpoints, face mode every polygon vertex, and object mode every editable
 vertex. With `additive=false`, selecting the same sole logical item a second
 time clears the edit selection. With `additive=true`, the implied references
 are added when absent and removed when already selected; references may span
-multiple entities.
+multiple entities. Derived highlighting follows the canonical vertex set: an
+edge is selected only when both endpoints are selected, and a face is selected
+only when every boundary vertex is selected.
 
 Apply one transaction to every selected vertex reference:
 
@@ -264,6 +266,8 @@ Supported keys:
 | `playback_rate` | `0.25x`, `0.5x`, `1x`, `2x`, or `4x` |
 | `person_position` | Exact sampled world-space bottom center: `person:x,y,z` |
 | `person_gaze` | Exact sampled normalized gaze: `person:x,y,z` |
+| `path_keyframes` | Exact keyframe count exposed by the editor plot: `person:count` |
+| `path_density_samples` | Fixed-time density sample count exposed by the editor plot: `person:count` |
 | `patch` | `pending`, `committed`, `rejected`, `undone`, or `nothing_to_undo` |
 | `revision` | Current reconstruction-world revision |
 | `graphics_backend` | Effective backend: `vulkan` or `portable` |
@@ -283,11 +287,14 @@ Supported keys:
 | `editor_faces` | Exact mesh face count: `id:count` |
 | `editor_extent` | Exact mesh bounds extent: `id:x,y,z` |
 | `editor_selected_vertices` | Sorted local indices for the current entity, such as `0,2,4,6`, or `-` |
+| `editor_selected_edges` | Sorted edge indices whose two endpoints are selected, or `-` |
+| `editor_selected_faces` | Sorted face indices whose complete boundary is selected, or `-` |
 | `editor_selected_refs` | Sorted cross-entity references, such as `box:0,wall:3`, or `-` |
 | `editor_snap_stored` | Whether a frozen snap selection exists: `true` or `false` |
 | `editor_snap_axes` | Enabled snap axes in canonical order, such as `xz` or `xyz` |
 | `editor_vertex` | Exact vertex position: `id:index:x,y,z` |
 | `editor_action` | Last transform decision: `transformed`, `rotated`, `scaled`, `snapped`, `cancelled`, or `rejected` |
+| `zone_visual` | Editor viewport state treatment: `zone:off`, `zone:pending_on`, `zone:on`, or `zone:pending_off` |
 
 Use separate `expect` lines to assert two lights at the same timestamp.
 

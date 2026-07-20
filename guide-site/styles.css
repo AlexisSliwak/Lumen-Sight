@@ -517,6 +517,27 @@ code, pre, kbd { font-family: var(--mono); }
 .editor-camera { background: var(--green); border-radius: 50%; box-shadow: 0 0 20px var(--green); height: 9px; left: 20%; position: absolute; top: 25%; width: 9px; }
 .editor-camera i { border-bottom: 48px solid transparent; border-left: 180px solid rgba(103,232,174,.08); border-top: 48px solid transparent; left: 6px; position: absolute; top: -43px; }
 .editor-camera span { color: var(--green); font: 8px var(--mono); left: 16px; position: absolute; top: -18px; white-space: nowrap; }
+.editor-zone-on {
+  background: rgba(255, 190, 61, .18);
+  border: 2px solid #ffde70;
+  box-shadow: 0 0 28px rgba(255, 190, 61, .35), inset 0 0 24px rgba(255, 190, 61, .12);
+  height: 112px;
+  left: 56%;
+  position: absolute;
+  top: 24%;
+  transform: skewY(-10deg);
+  width: 155px;
+  z-index: 3;
+}
+.editor-zone-on span {
+  color: #ffde70;
+  font: 800 8px var(--mono);
+  left: 10px;
+  letter-spacing: .08em;
+  position: absolute;
+  top: -20px;
+  white-space: nowrap;
+}
 .person-path { inset: 0; pointer-events: none; position: absolute; z-index: 7; }
 .path-segment {
   background: var(--orange);
@@ -526,6 +547,28 @@ code, pre, kbd { font-family: var(--mono); }
 }
 .segment-a { left: 20%; top: 68%; transform: rotate(-24deg); width: 28%; }
 .segment-b { left: 45%; top: 57%; transform: rotate(18deg); width: 29%; }
+.path-density {
+  background: var(--cyan);
+  border: 1px solid #d8f5ff;
+  height: 5px;
+  position: absolute;
+  transform: rotate(45deg);
+  width: 5px;
+}
+.density-a1 { left: 26%; top: 65%; }
+.density-a2 { left: 33%; top: 62%; }
+.density-a3 { left: 40%; top: 59%; }
+.density-b1, .density-b2, .density-b3, .density-b4, .density-b5 {
+  background: var(--orange);
+  border-color: #ffd4ac;
+  height: 6px;
+  width: 6px;
+}
+.density-b1 { left: 50%; top: 58%; }
+.density-b2 { left: 54%; top: 59%; }
+.density-b3 { left: 58%; top: 60%; }
+.density-b4 { left: 62%; top: 62%; }
+.density-b5 { left: 66%; top: 63%; }
 .path-waypoint {
   align-items: center;
   background: var(--ink);

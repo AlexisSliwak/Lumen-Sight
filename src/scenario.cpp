@@ -319,6 +319,17 @@ struct VoxelExpectation {
     return output.str();
 }
 
+[[nodiscard]] std::string joinElementIndices(
+    const std::vector<std::size_t>& indices) {
+    if (indices.empty()) return "-";
+    std::ostringstream output;
+    for (std::size_t index = 0; index < indices.size(); ++index) {
+        if (index != 0) output << ',';
+        output << indices[index];
+    }
+    return output.str();
+}
+
 [[nodiscard]] std::string joinVertexReferences(
     const std::set<EditorVertexRef>& references) {
     if (references.empty()) return "-";
@@ -1336,6 +1347,23 @@ ScenarioRunResult runScenario(
                     std::ostringstream formatted;
                     formatted << wanted.id << ':' << foundValue;
                     actual = formatted.str();
+                } else if (key == "path_keyframes"
+                           || key == "path_density_samples") {
+                    const NamedCount wanted = parseNamedCount(value);
+                    const auto found =
+                        scenario.pathWorld.entities.find(wanted.id);
+                    std::size_t count{};
+                    if (found != scenario.pathWorld.entities.end()) {
+                        const EditorPathPlot plot =
+                            buildEditorPathPlot(found->second);
+                        count = key == "path_keyframes"
+                            ? plot.keyframes.size()
+                            : plot.densitySamples.size();
+                    }
+                    passed = found != scenario.pathWorld.entities.end()
+                        && static_cast<int>(count) == wanted.count;
+                    actual =
+                        wanted.id + ':' + std::to_string(count);
                 } else if (key == "light") {
                     const std::size_t colon = value.find(':');
                     if (colon == std::string::npos) {
@@ -1345,6 +1373,21 @@ ScenarioRunResult runScenario(
                     }
                     const std::string zone = value.substr(0, colon);
                     const LightState wanted = parseLightState(value.substr(colon + 1));
+                    const LightState found = engine.lightState(zone);
+                    passed = found == wanted;
+                    actual = zone + ':' + toString(found);
+                } else if (key == "zone_visual") {
+                    const std::size_t colon = value.find(':');
+                    if (colon == std::string::npos) {
+                        throw std::runtime_error(
+                            path.string() + ':'
+                            + std::to_string(expectation->line)
+                            + ": zone_visual expectation must be "
+                              "zone:state");
+                    }
+                    const std::string zone = value.substr(0, colon);
+                    const LightState wanted =
+                        parseLightState(value.substr(colon + 1));
                     const LightState found = engine.lightState(zone);
                     passed = found == wanted;
                     actual = zone + ':' + toString(found);
@@ -1518,6 +1561,14 @@ ScenarioRunResult runScenario(
                 } else if (key == "editor_selected_vertices") {
                     actual = joinVertexIndices(
                         editor.status().selectedVertices);
+                    passed = actual == value;
+                } else if (key == "editor_selected_edges") {
+                    actual = joinElementIndices(
+                        editor.status().selectedEdges);
+                    passed = actual == value;
+                } else if (key == "editor_selected_faces") {
+                    actual = joinElementIndices(
+                        editor.status().selectedFaces);
                     passed = actual == value;
                 } else if (key == "editor_selected_refs") {
                     actual = joinVertexReferences(

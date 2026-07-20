@@ -12,7 +12,8 @@ waypoint person=alex time=2s position=6,0,2 gaze=0,0,1
 
 at 0 expect playback=paused playhead=0 \
     playback_rate=1x person_position=alex:2,0,2 \
-    person_gaze=alex:1,0,0
+    person_gaze=alex:1,0,0 path_keyframes=alex:2 \
+    path_density_samples=alex:9
 at 1ms playback action=play
 at 1ms expect playback=playing
 

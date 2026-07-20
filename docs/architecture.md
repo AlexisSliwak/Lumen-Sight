@@ -85,7 +85,8 @@ invalidates the redo branch. Undo and redo select existing immutable snapshots.
 
 - exact voxel add, paint, and erase;
 - drag-sized box, wall, slab, sphere, cylinder, cone, and zone meshes;
-- object, vertex, edge, and face selection resolved to explicit vertex sets;
+- object, vertex, edge, and face selection resolved to explicit vertex sets,
+  with edge and face highlights derived only from complete selected boundaries;
 - toggle selection and additive/removal selection without duplicate vertices;
 - labeled X/Y/Z move, rotate, and scale gizmo transforms;
 - topology-producing face extrusion and vertex-to-vertex snapping;
@@ -155,10 +156,15 @@ immutable world revision. Transport-only steps reuse that metadata; edits,
 undo/redo, and world reloads refresh it without adding wall-clock or mutable
 simulation state to the world.
 
-The native `8 / PATH` tool displays numbered position waypoints, connecting
-segments, and gaze arrows for the selected detected person. Viewport clicks
-append one-second waypoints transactionally; its inspector edits the last
-waypoint's exact time, world position, gaze, and loop/hold settings.
+The native `8 / PATH` tool displays numbered position keyframes, connecting
+segments, and gaze arrows for the selected detected person. It samples the
+route at fixed 250 ms authored-time intervals, capped at 512 samples, and draws
+small density diamonds at those positions. Slow segments place those samples
+closer together and shift them toward warm orange; fast segments spread them
+out and shift them toward cyan. Viewport clicks append one-second keyframes
+transactionally. The inspector lists every keyframe with exact time, world
+position, and segment speed, and lets the operator select and edit any
+keyframe's time, position, or gaze plus the path's loop/hold setting.
 The bottom timeline controls the shared transport and automatically pauses
 while a path is being authored.
 
@@ -371,17 +377,20 @@ The editor uses this same pipeline rather than a display-only approximation.
 Authored camera entities observe detected-person entities at their head
 positions and preserve each person's gaze vector and confidence. The current
 spatial snapshot supplies static surfaces, dynamic doors, mirrors, and zones.
-The resulting union drives the live gold/off zone presentation and the Options
-diagnostics.
+`EditorApplication` retains the compiled lighting engine for the current world
+revision, advances it only when playback time changes, and rebuilds it for
+world edits or backward seeks. Camera-only redraws therefore do not repeat
+visibility work. The resulting light state drives an explicit per-zone label:
+active and pending-off output uses a warm translucent fill, bright gold outline,
+and raised beacon, while off zones keep a cool teal fill and `LIGHT OFF` label.
 At each playback step, sampled path poses replace the detected person's display
 and observation pose before camera observations are built. They therefore pass
 through the same input rejection, mirror-ghost filtering, confidence election,
 frame-local dynamic carving, zone union, and hysteresis rules as a stationary
 person. A path's swept bounds are included when deriving the visibility world,
 but people never become obstacles.
-For presentation, the engine also exposes the first unobstructed direct target
-sample for each person/zone pair. Gold viewport lines use only these direct
-targets and therefore never imply a mirror bounce or an unrelated union result.
+For diagnostics, the engine also exposes the first unobstructed direct target
+sample for each person/zone pair.
 
 ## Mobile capture
 

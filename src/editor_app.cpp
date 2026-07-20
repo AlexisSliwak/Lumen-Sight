@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <iomanip>
 #include <limits>
+#include <map>
 #include <numbers>
 #include <sstream>
 #include <stdexcept>
@@ -21,12 +23,24 @@ constexpr EditorRgba kMirror{144, 180, 214, 210};
 constexpr EditorRgba kCamera{255, 174, 94, 255};
 constexpr EditorRgba kPerson{103, 232, 174, 255};
 constexpr EditorRgba kZoneOff{57, 113, 137, 150};
+constexpr EditorRgba kZoneOn{255, 190, 61, 210};
+constexpr EditorRgba kZoneOnEdge{255, 222, 112, 255};
+constexpr EditorRgba kZonePending{245, 155, 61, 205};
 constexpr EditorRgba kSelected{255, 174, 94, 255};
+constexpr EditorRgba kSelectedFace{224, 124, 48, 255};
 constexpr EditorRgba kEdge{34, 54, 73, 255};
 constexpr EditorRgba kGrid{39, 58, 75, 255};
 constexpr EditorRgba kAxisX{244, 104, 116, 255};
 constexpr EditorRgba kAxisY{103, 232, 174, 255};
 constexpr EditorRgba kAxisZ{90, 150, 255, 255};
+constexpr EditorRgba kPathFast{82, 184, 218, 220};
+constexpr EditorRgba kPathSlow{255, 174, 94, 255};
+constexpr EditorRgba kPathKeyframe{238, 244, 250, 255};
+
+EditorSceneVertex sceneVertex(
+    const Vec3& world,
+    const Vec3& cameraOrigin,
+    EditorRgba color);
 
 Vec3 crossProduct(const Vec3& left, const Vec3& right) {
     return {
@@ -82,9 +96,204 @@ EditorRgba shade(EditorRgba color, double amount) {
     };
 }
 
+EditorRgba mixColor(
+    EditorRgba first,
+    EditorRgba second,
+    double amount) {
+    amount = std::clamp(amount, 0.0, 1.0);
+    const auto channel = [amount](
+        std::uint8_t start,
+        std::uint8_t end) {
+        return static_cast<std::uint8_t>(std::lround(
+            static_cast<double>(start)
+            + (static_cast<double>(end)
+               - static_cast<double>(start)) * amount));
+    };
+    return {
+        channel(first.r, second.r),
+        channel(first.g, second.g),
+        channel(first.b, second.b),
+        channel(first.a, second.a),
+    };
+}
+
+EditorRgba lightZoneColor(LightState state) {
+    switch (state) {
+    case LightState::On:
+    case LightState::PendingOff:
+        return kZoneOn;
+    case LightState::PendingOn:
+        return kZonePending;
+    case LightState::Off:
+        return kZoneOff;
+    }
+    return kZoneOff;
+}
+
+bool lightOutputActive(LightState state) {
+    return state == LightState::On
+        || state == LightState::PendingOff;
+}
+
+std::string lightZoneStateLabel(LightState state) {
+    switch (state) {
+    case LightState::On: return "LIGHT ON";
+    case LightState::PendingOn: return "LIGHT ARMING";
+    case LightState::PendingOff: return "LIGHT ON - COOLDOWN";
+    case LightState::Off: return "LIGHT OFF";
+    }
+    return "LIGHT OFF";
+}
+
 EditorRgba hiddenReferenceColor(EditorRgba color) {
     color.a = std::min<std::uint8_t>(color.a, 72);
     return color;
+}
+
+void appendSceneLine(
+    EditorSceneFrame& frame,
+    const Vec3& first,
+    const Vec3& second,
+    EditorRgba color) {
+    frame.lines.push_back({{
+        sceneVertex(first, frame.cameraOrigin, color),
+        sceneVertex(second, frame.cameraOrigin, color),
+    }});
+}
+
+void appendBoxOutline(
+    EditorSceneFrame& frame,
+    const Aabb& bounds,
+    EditorRgba color) {
+    const EditorMesh mesh = boxMesh(bounds);
+    for (const auto& edge : mesh.edges) {
+        appendSceneLine(
+            frame,
+            mesh.vertices[edge[0]],
+            mesh.vertices[edge[1]],
+            color);
+    }
+}
+
+void appendHorizontalDiamond(
+    EditorSceneFrame& frame,
+    const Vec3& center,
+    double radius,
+    EditorRgba color) {
+    const std::array<Vec3, 4> points{{
+        center + Vec3{radius, 0.0, 0.0},
+        center + Vec3{0.0, 0.0, radius},
+        center + Vec3{-radius, 0.0, 0.0},
+        center + Vec3{0.0, 0.0, -radius},
+    }};
+    for (std::size_t index = 0; index < points.size(); ++index) {
+        appendSceneLine(
+            frame,
+            points[index],
+            points[(index + 1) % points.size()],
+            color);
+    }
+}
+
+std::optional<EditorPoint> projectOverlayPoint(
+    const EditorSceneFrame& frame,
+    const Vec3& world) {
+    const EditorCameraBasis basis = cameraBasis(frame.camera);
+    const Vec3 relative = world - frame.camera.position;
+    const double depth = dot(relative, basis.forward);
+    if (depth <= frame.camera.nearM || depth >= frame.camera.farM) {
+        return std::nullopt;
+    }
+    const double width =
+        static_cast<double>(std::max(1, frame.viewportWidth));
+    const double height =
+        static_cast<double>(std::max(1, frame.viewportHeight));
+    const double horizontalTangent = std::tan(
+        frame.camera.horizontalFovDegrees * std::numbers::pi / 360.0);
+    const double verticalTangent = horizontalTangent * height / width;
+    const double normalizedX =
+        dot(relative, basis.right) / (depth * horizontalTangent);
+    const double normalizedY =
+        dot(relative, basis.up) / (depth * verticalTangent);
+    if (std::abs(normalizedX) > 1.1 || std::abs(normalizedY) > 1.1) {
+        return std::nullopt;
+    }
+    return EditorPoint{
+        static_cast<float>((normalizedX + 1.0) * 0.5 * width),
+        static_cast<float>((1.0 - normalizedY) * 0.5 * height),
+    };
+}
+
+void appendPersonPathPlot(
+    EditorSceneFrame& frame,
+    const SpatialEntity& person,
+    bool emphasized) {
+    const EditorPathPlot plot = buildEditorPathPlot(person);
+    if (plot.keyframes.size() < 2) return;
+    EditorRgba routeColor = kPathFast;
+    if (!emphasized) routeColor.a = 105;
+    constexpr double pathLift = 0.035;
+    for (std::size_t index = 1;
+         index < plot.keyframes.size(); ++index) {
+        Vec3 first = plot.keyframes[index - 1].position;
+        Vec3 second = plot.keyframes[index].position;
+        first.y += pathLift;
+        second.y += pathLift;
+        appendSceneLine(frame, first, second, routeColor);
+    }
+    for (const EditorPathPlotPoint& sample : plot.densitySamples) {
+        Vec3 point = sample.position;
+        point.y += pathLift + 0.004;
+        EditorRgba color =
+            mixColor(kPathFast, kPathSlow, sample.relativeDensity);
+        if (!emphasized) {
+            color.a = static_cast<std::uint8_t>(
+                std::min<int>(color.a, 115));
+        }
+        const double radius =
+            0.025 + sample.relativeDensity * 0.035;
+        appendHorizontalDiamond(frame, point, radius, color);
+    }
+    for (std::size_t index = 0;
+         index < plot.keyframes.size(); ++index) {
+        Vec3 point = plot.keyframes[index].position;
+        point.y += pathLift + 0.008;
+        EditorRgba marker = kPathKeyframe;
+        if (!emphasized) marker.a = 145;
+        appendHorizontalDiamond(frame, point, 0.11, marker);
+        appendSceneLine(
+            frame,
+            point,
+            point + Vec3{0.0, 0.32, 0.0},
+            marker);
+        if (index < person.personPath->keyframes.size()) {
+            const Vec3 gaze =
+                person.personPath->keyframes[index].gazeDirection;
+            appendSceneLine(
+                frame,
+                point + Vec3{0.0, 0.18, 0.0},
+                point + Vec3{0.0, 0.18, 0.0} + gaze * 0.42,
+                marker);
+        }
+        if (!emphasized) continue;
+        const auto projected = projectOverlayPoint(
+            frame, point + Vec3{0.0, 0.38, 0.0});
+        if (!projected) continue;
+        std::ostringstream label;
+        label << "K" << (index + 1) << "  "
+              << std::fixed << std::setprecision(2)
+              << static_cast<double>(plot.keyframes[index].atNs) / 1.0e9
+              << "s";
+        frame.overlays.push_back({
+            EditorOverlayKind::Text,
+            *projected,
+            {},
+            0.0F,
+            1.0F,
+            marker,
+            label.str(),
+        });
+    }
 }
 
 bool rayAabb(
@@ -217,8 +426,15 @@ void appendMesh(
     EditorSceneFrame& frame,
     const EditorMesh& mesh,
     EditorRgba color,
-    bool selected) {
-    for (const std::vector<std::uint16_t>& face : mesh.faces) {
+    bool objectSelected,
+    bool fillDerivedFaces,
+    const std::vector<std::uint16_t>& selectedVertices) {
+    const EditorDerivedSelection derived =
+        deriveMeshSelection(mesh, selectedVertices);
+    for (std::size_t faceIndex = 0;
+         faceIndex < mesh.faces.size(); ++faceIndex) {
+        const std::vector<std::uint16_t>& face =
+            mesh.faces[faceIndex];
         if (face.size() < 3) continue;
         if (std::any_of(
                 face.begin(), face.end(),
@@ -233,7 +449,14 @@ void appendMesh(
         const double directional =
             0.62 + 0.22 * std::abs(normal.y)
             + 0.16 * std::max(0.0, normal.z);
-        const EditorRgba faceColor = shade(color, directional);
+        const bool faceSelected =
+            fillDerivedFaces
+            && std::binary_search(
+                derived.faces.begin(), derived.faces.end(),
+                faceIndex);
+        const EditorRgba faceColor = shade(
+            faceSelected ? kSelectedFace : color,
+            directional);
         for (std::size_t index = 1; index + 1 < face.size(); ++index) {
             frame.triangles.push_back({{
                 sceneVertex(
@@ -246,13 +469,20 @@ void appendMesh(
             }});
         }
     }
-    for (const auto& edge : mesh.edges) {
+    for (std::size_t edgeIndex = 0;
+         edgeIndex < mesh.edges.size(); ++edgeIndex) {
+        const auto& edge = mesh.edges[edgeIndex];
         if (edge[0] >= mesh.vertices.size()
             || edge[1] >= mesh.vertices.size()) {
             continue;
         }
-        EditorRgba edgeColor = selected ? kSelected : kEdge;
-        if (!selected && color.a < 255) {
+        const bool edgeSelected =
+            objectSelected
+            || std::binary_search(
+                derived.edges.begin(), derived.edges.end(),
+                edgeIndex);
+        EditorRgba edgeColor = edgeSelected ? kSelected : kEdge;
+        if (!edgeSelected && color.a < 255) {
             edgeColor.a = color.a;
         }
         frame.lines.push_back({{
@@ -419,6 +649,11 @@ const std::string& EditorApplication::lastError() const {
 void EditorApplication::newDefaultHome() {
     store_.reset(defaultEditorHome());
     editor_.worldReloaded();
+    lightingEngine_.reset();
+    lightingWorldRevision_ =
+        std::numeric_limits<std::uint64_t>::max();
+    lightingTimeNs_ = -1;
+    lightingStates_.clear();
     projectPath_.clear();
     savedRevision_ = store_.snapshot().revision;
     lastError_.clear();
@@ -431,6 +666,11 @@ bool EditorApplication::openProject(const std::filesystem::path& path) {
         SpatialWorld world = WorldProjectStore::load(path);
         store_.reset(std::move(world));
         editor_.worldReloaded();
+        lightingEngine_.reset();
+        lightingWorldRevision_ =
+            std::numeric_limits<std::uint64_t>::max();
+        lightingTimeNs_ = -1;
+        lightingStates_.clear();
         projectPath_ = path;
         savedRevision_ = store_.snapshot().revision;
         lastError_.clear();
@@ -829,8 +1069,43 @@ void EditorApplication::invalidateRenderFrame() {
     renderFrameDirty_ = true;
 }
 
+void EditorApplication::refreshLighting(
+    const WorldSnapshot& current) {
+    const std::int64_t playbackTimeNs =
+        std::max<std::int64_t>(
+            0, editor_.status().playbackTimeNs);
+    const bool rebuild =
+        !lightingEngine_
+        || lightingWorldRevision_ != current.revision
+        || playbackTimeNs < lightingTimeNs_;
+    if (rebuild) {
+        lightingEngine_ = std::make_unique<SpatialEngine>(
+            visibilityWorldForSpatial(*current.world));
+        lightingWorldRevision_ = current.revision;
+        lightingTimeNs_ = -1;
+        lightingStates_.clear();
+    }
+    if (lightingTimeNs_ == playbackTimeNs) return;
+
+    const Millis timeMs = static_cast<Millis>(
+        playbackTimeNs / 1'000'000LL);
+    if (lightingTimeNs_ >= 0) {
+        static_cast<void>(lightingEngine_->advanceBefore(timeMs));
+    }
+    static_cast<void>(lightingEngine_->processFrame(
+        timeMs,
+        detectedPersonObservations(
+            *current.world,
+            lightingEngine_->world(),
+            playbackTimeNs)));
+    static_cast<void>(lightingEngine_->settleAt(timeMs));
+    lightingStates_ = lightingEngine_->lightStates();
+    lightingTimeNs_ = playbackTimeNs;
+}
+
 void EditorApplication::rebuildRenderFrame() {
     const WorldSnapshot current = store_.snapshot();
+    refreshLighting(current);
     if (!cachedFrame_) cachedFrame_.emplace();
     EditorSceneFrame& frame = *cachedFrame_;
     frame.version = nextFrameVersion_++;
@@ -846,6 +1121,7 @@ void EditorApplication::rebuildRenderFrame() {
     frame.triangles.clear();
     frame.lines.clear();
     frame.overlays.clear();
+    frame.lightZoneStates = lightingStates_;
 
     constexpr int gridRadius = 20;
     for (int offset = -gridRadius; offset <= gridRadius; ++offset) {
@@ -883,6 +1159,17 @@ void EditorApplication::rebuildRenderFrame() {
 
     const std::optional<std::string>& selection =
         editor_.status().selection;
+    std::map<std::string, std::vector<std::uint16_t>>
+        selectedVerticesByEntity;
+    for (const EditorVertexRef& reference :
+         editor_.status().selectedVertexRefs) {
+        selectedVerticesByEntity[reference.entityId].push_back(
+            reference.vertexIndex);
+    }
+    const std::vector<std::uint16_t> noSelectedVertices;
+    const bool fillDerivedFaces =
+        editor_.status().selectionMode
+        != EditorSelectionMode::Object;
     for (const auto& [key, voxel] : current.world->voxels) {
         if (voxel.occupancy < 0.5F) continue;
         appendBox(
@@ -912,26 +1199,132 @@ void EditorApplication::rebuildRenderFrame() {
             }
             mesh.faces.push_back(std::move(face));
         }
+        const auto selectedVertices =
+            selectedVerticesByEntity.find(id);
+        const std::vector<std::uint16_t>& selectedForSurface =
+            selectedVertices == selectedVerticesByEntity.end()
+            ? noSelectedVertices : selectedVertices->second;
+        const bool objectSelected =
+            !hidden && selection && *selection == id
+            && selectedForSurface.empty();
         appendMesh(
             frame, mesh,
             hidden
                 ? hiddenReferenceColor(
                     semanticColor(surface.semantic))
                 : semanticColor(surface.semantic),
-            !hidden && selection && *selection == id);
+            objectSelected,
+            fillDerivedFaces && !hidden,
+            hidden ? noSelectedVertices : selectedForSurface);
     }
     for (const auto& [id, entity] : current.world->entities) {
         if (!entity.active) continue;
         const bool hidden =
             editorObjectHidden(*current.world, id);
+        const auto selectedVertices =
+            selectedVerticesByEntity.find(id);
+        const std::vector<std::uint16_t>& selectedForEntity =
+            selectedVertices == selectedVerticesByEntity.end()
+            ? noSelectedVertices : selectedVertices->second;
+        const bool objectSelected =
+            !hidden && selection && *selection == id
+            && selectedForEntity.empty();
+        const auto lightStateEntry =
+            lightingStates_.find(id);
+        const LightState lightState =
+            lightStateEntry == lightingStates_.end()
+            ? LightState::Off : lightStateEntry->second;
+        const EditorRgba baseColor =
+            entity.kind == EntityKind::LightZone
+            ? lightZoneColor(lightState)
+            : entityColor(entity);
         appendMesh(
             frame,
             evaluatedEntityMesh(
                 entity, editor_.status().playbackTimeNs),
             hidden
-                ? hiddenReferenceColor(entityColor(entity))
-                : entityColor(entity),
-            !hidden && selection && *selection == id);
+                ? hiddenReferenceColor(baseColor)
+                : baseColor,
+            objectSelected,
+            fillDerivedFaces && !hidden,
+            hidden ? noSelectedVertices : selectedForEntity);
+        if (entity.kind == EntityKind::LightZone && !hidden) {
+            const Aabb bounds = evaluatedEntityBounds(
+                entity, editor_.status().playbackTimeNs);
+            const bool outputActive =
+                lightOutputActive(lightState);
+            const EditorRgba outline = outputActive
+                ? kZoneOnEdge
+                : lightState == LightState::PendingOn
+                    ? kZonePending
+                    : EditorRgba{75, 151, 174, 205};
+            appendBoxOutline(frame, bounds, outline);
+            if (outputActive) {
+                const Vec3 beacon{
+                    bounds.center().x,
+                    bounds.max.y + 0.08,
+                    bounds.center().z,
+                };
+                appendHorizontalDiamond(
+                    frame, beacon, 0.22, kZoneOnEdge);
+                appendSceneLine(
+                    frame,
+                    beacon,
+                    beacon + Vec3{0.0, 0.34, 0.0},
+                    kZoneOnEdge);
+            }
+            const auto labelPosition = projectOverlayPoint(
+                frame,
+                {
+                    bounds.center().x,
+                    bounds.max.y + (outputActive ? 0.48 : 0.18),
+                    bounds.center().z,
+                });
+            if (labelPosition) {
+                frame.overlays.push_back({
+                    EditorOverlayKind::Text,
+                    *labelPosition,
+                    {},
+                    0.0F,
+                    1.0F,
+                    outline,
+                    lightZoneStateLabel(lightState) + "  |  " + id,
+                });
+            }
+        }
+    }
+
+    bool drewPathPlot = false;
+    for (const auto& [id, entity] : current.world->entities) {
+        if (!entity.active
+            || entity.kind != EntityKind::Person
+            || !entity.personPath
+            || editorObjectHidden(*current.world, id)) {
+            continue;
+        }
+        const bool emphasized =
+            selection && *selection == id;
+        if (!emphasized) {
+            continue;
+        }
+        appendPersonPathPlot(frame, entity, emphasized);
+        drewPathPlot = true;
+    }
+    if (drewPathPlot) {
+        frame.overlays.push_back({
+            EditorOverlayKind::Text,
+            {
+                16.0F,
+                static_cast<float>(
+                    std::max(32, frame.viewportHeight - 28)),
+            },
+            {},
+            0.0F,
+            1.0F,
+            {155, 190, 207, 255},
+            "PATH DENSITY  |  closer, warmer marks = slower  |  "
+            "large diamonds = keyframes",
+        });
     }
 
     frame.overlays.push_back({

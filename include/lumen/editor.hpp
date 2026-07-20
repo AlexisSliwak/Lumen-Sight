@@ -47,6 +47,23 @@ struct EditorEdgeSplit {
     double amount{};
 };
 
+struct EditorDerivedSelection {
+    std::vector<std::size_t> edges;
+    std::vector<std::size_t> faces;
+};
+
+struct EditorPathPlotPoint {
+    std::int64_t atNs{};
+    Vec3 position;
+    double speedMps{};
+    double relativeDensity{};
+};
+
+struct EditorPathPlot {
+    std::vector<EditorPathPlotPoint> keyframes;
+    std::vector<EditorPathPlotPoint> densitySamples;
+};
+
 struct EditorCamera {
     // Start outside the authored home and frame its center. The previous
     // position sat on the right-wall boundary, so the first viewport was
@@ -87,6 +104,8 @@ struct EditorStatus {
     std::optional<std::size_t> selectedElement;
     std::set<EditorVertexRef> selectedVertexRefs;
     std::vector<std::uint16_t> selectedVertices;
+    std::vector<std::size_t> selectedEdges;
+    std::vector<std::size_t> selectedFaces;
     bool snapSelectionStored{};
     std::array<bool, 3> snapAxes{true, true, true};
     EditorSelectionMode selectionMode{EditorSelectionMode::Object};
@@ -222,6 +241,13 @@ private:
 [[nodiscard]] std::string toString(EditorSelectionMode value);
 [[nodiscard]] std::string toString(EditorPrimitive value);
 [[nodiscard]] std::string toString(ComponentPreset value);
+[[nodiscard]] EditorDerivedSelection deriveMeshSelection(
+    const EditorMesh& mesh,
+    const std::vector<std::uint16_t>& selectedVertices);
+[[nodiscard]] EditorPathPlot buildEditorPathPlot(
+    const SpatialEntity& person,
+    std::int64_t preferredSampleIntervalNs = 250'000'000LL,
+    std::size_t maximumSamples = 512);
 [[nodiscard]] EditorMesh boxMesh(const Aabb& bounds);
 [[nodiscard]] EditorMesh sphereMesh(const Aabb& bounds, std::size_t segments = 16);
 [[nodiscard]] EditorMesh cylinderMesh(const Aabb& bounds, std::size_t segments = 16);

@@ -1,10 +1,14 @@
 #pragma once
 
 #include "lumen/editor.hpp"
+#include "lumen/engine.hpp"
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
+#include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -79,6 +83,7 @@ struct EditorSceneFrame {
     std::vector<EditorSceneTriangle> triangles;
     std::vector<EditorSceneLine> lines;
     std::vector<EditorOverlayCommand> overlays;
+    std::map<std::string, LightState> lightZoneStates;
 };
 
 struct EditorMovementInput {
@@ -156,6 +161,11 @@ private:
     std::optional<EditorSceneFrame> cachedFrame_;
     bool renderFrameDirty_{true};
     std::uint64_t cachedCameraHash_{};
+    std::unique_ptr<SpatialEngine> lightingEngine_;
+    std::uint64_t lightingWorldRevision_{
+        std::numeric_limits<std::uint64_t>::max()};
+    std::int64_t lightingTimeNs_{-1};
+    std::map<std::string, LightState> lightingStates_;
 
     [[nodiscard]] std::uint64_t cameraHash() const;
     [[nodiscard]] std::pair<Vec3, Vec3> viewportRay(
@@ -164,6 +174,7 @@ private:
     void placePrimitive(const Vec3& point);
     void placeComponent(const Vec3& point);
     void appendPathPoint(const Vec3& point);
+    void refreshLighting(const WorldSnapshot& current);
     void rebuildRenderFrame();
 };
 

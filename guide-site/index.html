@@ -394,7 +394,7 @@
             same graphical shell on Windows, Linux, and macOS.
           </p>
         </div>
-        <div class="editor-window" role="img" aria-label="Mockup of the native Light Engine spatial editor with four implied vertices selected, the PATH tool, numbered person waypoints, gaze arrows, exact last-keyframe controls, and a deterministic bottom timeline.">
+        <div class="editor-window" role="img" aria-label="Mockup of the native Light Engine spatial editor with an active light zone, four implied vertices selected, the PATH tool, numbered person keyframes, speed-density marks, gaze arrows, exact keyframe controls, and a deterministic bottom timeline.">
           <div class="editor-titlebar">
             <span class="mini-brand">LE</span>
             <span>SPATIAL TWIN / CREATIVE EDITOR</span>
@@ -408,9 +408,18 @@
               <div class="editor-wall b"></div>
               <div class="editor-door"><span>STUDIO DOOR</span></div>
               <div class="editor-camera"><i></i><span>CAM 02 · 72°</span></div>
+              <div class="editor-zone-on"><span>LIGHT ON / LIVING</span></div>
               <div class="person-path" aria-hidden="true">
                 <span class="path-segment segment-a"></span>
                 <span class="path-segment segment-b"></span>
+                <i class="path-density density-a1"></i>
+                <i class="path-density density-a2"></i>
+                <i class="path-density density-a3"></i>
+                <i class="path-density density-b1"></i>
+                <i class="path-density density-b2"></i>
+                <i class="path-density density-b3"></i>
+                <i class="path-density density-b4"></i>
+                <i class="path-density density-b5"></i>
                 <span class="path-waypoint waypoint-a">1</span>
                 <span class="path-waypoint waypoint-b">2</span>
                 <span class="path-waypoint waypoint-c">3</span>
@@ -481,7 +490,7 @@
         </div>
         <div class="editor-features">
           <article><span>BUILD</span><h3>The GPU keeps solid geometry fast.</h3><p>Box, Wall, Slab, Sphere, Cylinder, and Cone faces are filled and opaque. Vulkan 1.1 uses volk and VMA to upload camera-relative floats for grid, face, and constant-width edge batches only when they change. Adjustable render scale and MSAA control GPU fill cost while ImGui stays at native DPI. Windows and Linux use the installed Vulkan driver; macOS uses an installed MoltenVK runtime over Metal. Missing Vulkan or device loss falls back to the portable SDL/software renderer.</p></article>
-          <article><span>BEHAVE</span><h3>People follow authored routes.</h3><p>Detected PERSON entities use a simple head, torso, arms, and legs. PATH keyframes program both position and gaze; the sampled pose drives the same visibility pipeline and gold lines to zones they can see directly.</p></article>
+          <article><span>BEHAVE</span><h3>People follow authored routes.</h3><p>Detected PERSON entities use a simple head, torso, arms, and legs. PATH keyframes program position and gaze. Fixed-time diamonds form a density plot: closer, warmer marks mean slower movement. The sampled pose drives the same visibility and light-state pipeline.</p></article>
           <article><span>SHAPE</span><h3>Cut, extrude, and snap.</h3><p>Use the color- and label-coded X/Y/Z gizmo, extrude a face, or press K / 7 and drag a Knife line to insert vertices at every crossed edge. Every topology change is undoable.</p></article>
           <article><span>RECOVER</span><h3>Everything meaningful is undoable.</h3><p>Creation, erase, topology edits, component changes, and high-confidence ML patches share the same revisioned transaction history.</p></article>
         </div>
@@ -491,7 +500,7 @@
             <div><span>01</span><h3>Select and reshape</h3></div>
             <ol>
               <li>Press <kbd>1</kbd>, then use <kbd>LMB</kbd> to toggle the object or mesh element under the cursor. Picking follows the camera ray. Click a zone outline to target the zone; use <kbd>Alt+LMB</kbd> to cycle behind a front object.</li>
-              <li>Choose <b>OBJECT</b>, <b>VERTEX</b>, <b>EDGE</b>, or <b>FACE</b>. Each target resolves to implied vertices: one for a vertex, two for an edge, every corner of a face, or the whole object. <kbd>Ctrl+LMB</kbd> adds or removes that implied set without discarding the rest.</li>
+              <li>Choose <b>OBJECT</b>, <b>VERTEX</b>, <b>EDGE</b>, or <b>FACE</b>. Each target resolves to implied vertices: one for a vertex, two for an edge, every corner of a face, or the whole object. <kbd>Ctrl+LMB</kbd> adds or removes that implied set without discarding the rest. Highlighting follows those vertices exactly: an edge lights only when both endpoints are selected, and a face lights only when its complete boundary is selected.</li>
               <li>Choose <b>MOVE</b>, <b>ROTATE</b>, or <b>SCALE</b> in the sidebar, then drag the gizmo's labeled <b>X</b>, <b>Y</b>, or <b>Z</b> handle. Hold <kbd>Shift</kbd> during the gizmo drag for fine control at 0.1 sensitivity.</li>
               <li>Press <kbd>K</kbd> or <kbd>7</kbd>, then drag a Knife line across the selected object. Every crossed edge receives a vertex and its adjacent faces are updated in one undoable transaction.</li>
               <li>The sidebar offers only valid actions. <b>DELETE</b> appears in Object mode with an unlocked deletable selection; <kbd>X</kbd> and <b>+ FACE</b> (Extrude) appear only when one Face is selected. <kbd>RMB</kbd> cancels an active transform before it can open the context menu; <kbd>Shift+F10</kbd> is the keyboard equivalent.</li>
@@ -519,6 +528,7 @@
             <div><span>04</span><h3>Author an irregular zone</h3></div>
             <ol>
               <li>Press <kbd>6</kbd> and drag a starter box over the desired area.</li>
+              <li>Every zone reports <b>LIGHT ON</b>, <b>LIGHT OFF</b>, <b>LIGHT ARMING</b>, or <b>LIGHT ON / COOLDOWN</b> above its volume. Active output uses a warm gold fill, bright outline, and raised beacon; inactive zones remain cool teal.</li>
               <li>The new zone stays selected. Click <b>EDIT SELECTED</b> or press <kbd>1</kbd>, then enter vertex, edge, or face mode and build the desired implied-vertex selection.</li>
               <li>Choose <b>SNAP</b>. The editor freezes the selected vertices, asks for any source <b>FROM</b> vertex, then any destination <b>TO</b> vertex. It translates the frozen set by exactly <code>TO − FROM</code>; the source and destination do not have to belong to the frozen set.</li>
               <li>Toggle <b>X AXIS</b>, <b>Y AXIS</b>, and <b>Z AXIS</b> to constrain that vector to one, two, or all three axes. XYZ is the default and one axis always remains enabled. <kbd>WASD</kbd> and <kbd>Q/E</kbd> keep flying the camera while snap is selected.</li>
@@ -540,7 +550,8 @@
             <div><span>06</span><h3>Program and play a person path</h3></div>
             <ol>
               <li>Select a <b>PERSON</b> and press <kbd>8</kbd> for <b>PATH</b>. The first waypoint starts at the person's current bottom-center pose at time zero.</li>
-              <li>Click the viewport to append one-second waypoints as undoable edits. The path panel edits the last waypoint's exact time, world position, and normalized gaze, or removes it. Choose <b>LOOP</b> or <b>HOLD</b>.</li>
+              <li>Click the viewport to append one-second keyframes as undoable edits. Large diamonds mark exact positions and gaze arrows; smaller fixed-time diamonds form a density plot, so slow sections appear closer together and warmer.</li>
+              <li>The path table lists every keyframe's time, world position, and segment speed. Select any row to edit its exact time, position, and normalized gaze, or delete any keyframe after the required time-zero anchor. Choose <b>LOOP</b> or <b>HOLD</b>.</li>
               <li>Path edits are committed transactionally and pause the timeline automatically; clear the complete route from the same panel.</li>
               <li>Use the bottom deterministic timeline to play, pause, resume, seek, reset, step, jump between keyframes, and select 0.25x, 0.5x, 1x, 2x, or 4x. <kbd>P</kbd> toggles play/pause.</li>
               <li>Playback samples fixed 120 Hz virtual steps and never changes the world revision. Animated positions and gaze still pass through camera filtering, fusion, mirror rejection, frame-local dynamic carving, and light hysteresis.</li>

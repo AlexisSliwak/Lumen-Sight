@@ -943,6 +943,7 @@ struct SceneHit {
 struct PathEditDraft {
     std::string entityId;
     std::uint64_t worldRevision{};
+    std::size_t keyframeIndex{};
     std::int64_t atMs{};
     std::array<double, 3> worldPosition{};
     std::array<double, 3> gazeDirection{};
@@ -1104,6 +1105,7 @@ private:
     std::string collectionPromptBase_;
     std::array<char, 256> collectionNameBuffer_{};
     std::optional<PathEditDraft> pathEditDraft_;
+    std::size_t selectedPathKeyframeIndex_{};
     SnapStage snapStage_{SnapStage::Inactive};
     std::optional<std::pair<std::string, std::size_t>> snapFrom_;
     std::uint64_t nextCreatedObject_{1};
@@ -3333,6 +3335,10 @@ private:
             : found->second.gazeDirection;
         application_.session().appendPersonPathKeyframe(
             *selection, atNs, *point, gaze);
+        selectedPathKeyframeIndex_ =
+            found->second.personPath
+            ? found->second.personPath->keyframes.size()
+            : 1;
         application_.invalidateRenderFrame();
     }
 
@@ -4104,6 +4110,9 @@ private:
         }
         const lumen::PersonPath& livePath =
             *found->second.personPath;
+        selectedPathKeyframeIndex_ = std::min(
+            selectedPathKeyframeIndex_,
+            livePath.keyframes.size() - 1);
         bool loop = livePath.loop;
         if (ImGui::Checkbox("Loop Path", &loop)) {
             try {
@@ -4116,43 +4125,123 @@ private:
             }
             return;
         }
+        const lumen::Aabb pathBounds =
+            found->second.currentBounds();
+        const lumen::Vec3 pathAnchor{
+            pathBounds.center().x,
+            pathBounds.min.y,
+            pathBounds.center().z,
+        };
+        if (ImGui::BeginTable(
+                "Path Keyframes", 4,
+                ImGuiTableFlags_Borders
+                    | ImGuiTableFlags_RowBg
+                    | ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn(
+                "Key", ImGuiTableColumnFlags_WidthFixed, 42.0F);
+            ImGui::TableSetupColumn(
+                "Time", ImGuiTableColumnFlags_WidthFixed, 72.0F);
+            ImGui::TableSetupColumn("World Position");
+            ImGui::TableSetupColumn(
+                "Speed", ImGuiTableColumnFlags_WidthFixed, 68.0F);
+            ImGui::TableHeadersRow();
+            for (std::size_t index = 0;
+                 index < livePath.keyframes.size(); ++index) {
+                const lumen::PersonPathKeyframe& keyframe =
+                    livePath.keyframes[index];
+                const lumen::Vec3 position =
+                    pathAnchor + keyframe.positionOffset;
+                double speed{};
+                if (index + 1 < livePath.keyframes.size()) {
+                    const auto& next = livePath.keyframes[index + 1];
+                    speed = lumen::distance(
+                        keyframe.positionOffset,
+                        next.positionOffset)
+                        / (static_cast<double>(
+                               next.atNs - keyframe.atNs)
+                           / 1.0e9);
+                } else if (index != 0) {
+                    const auto& previous =
+                        livePath.keyframes[index - 1];
+                    speed = lumen::distance(
+                        previous.positionOffset,
+                        keyframe.positionOffset)
+                        / (static_cast<double>(
+                               keyframe.atNs - previous.atNs)
+                           / 1.0e9);
+                }
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                const std::string keyLabel =
+                    "K" + std::to_string(index + 1)
+                    + "##path-key-" + std::to_string(index);
+                if (ImGui::Selectable(
+                        keyLabel.c_str(),
+                        selectedPathKeyframeIndex_ == index,
+                        ImGuiSelectableFlags_SpanAllColumns)) {
+                    selectedPathKeyframeIndex_ = index;
+                    pathEditDraft_.reset();
+                }
+                ImGui::TableSetColumnIndex(1);
+                ImGui::Text(
+                    "%.2fs",
+                    static_cast<double>(keyframe.atNs) / 1.0e9);
+                ImGui::TableSetColumnIndex(2);
+                ImGui::Text(
+                    "%.2f, %.2f, %.2f",
+                    position.x, position.y, position.z);
+                ImGui::TableSetColumnIndex(3);
+                ImGui::Text("%.2fm/s", speed);
+            }
+            ImGui::EndTable();
+        }
+        ImGui::TextDisabled(
+            "Viewport density marks are fixed-time samples: "
+            "closer, warmer marks mean slower movement.");
         if (ImGui::Button("Clear Path")) {
             application_.session().clearPersonPath(found->first);
             application_.invalidateRenderFrame();
             pathEditDraft_.reset();
+            selectedPathKeyframeIndex_ = 0;
             return;
         }
         ImGui::SameLine();
-        if (ImGui::Button("Delete Last Waypoint")) {
+        ImGui::BeginDisabled(selectedPathKeyframeIndex_ == 0);
+        if (ImGui::Button("Delete Selected Keyframe")) {
             lumen::PersonPath changed = livePath;
             if (changed.keyframes.size() <= 2) {
                 application_.session().clearPersonPath(found->first);
+                selectedPathKeyframeIndex_ = 0;
             } else {
-                changed.keyframes.pop_back();
+                changed.keyframes.erase(
+                    changed.keyframes.begin()
+                    + static_cast<std::ptrdiff_t>(
+                        selectedPathKeyframeIndex_));
+                selectedPathKeyframeIndex_ = std::min(
+                    selectedPathKeyframeIndex_,
+                    changed.keyframes.size() - 1);
                 application_.session().setPersonPath(
                     found->first, std::move(changed));
             }
             application_.invalidateRenderFrame();
             pathEditDraft_.reset();
+            ImGui::EndDisabled();
             return;
         }
+        ImGui::EndDisabled();
         if (!pathEditDraft_
             || pathEditDraft_->entityId != found->first
-            || pathEditDraft_->worldRevision != current.revision) {
+            || pathEditDraft_->worldRevision != current.revision
+            || pathEditDraft_->keyframeIndex
+                != selectedPathKeyframeIndex_) {
             const lumen::PersonPathKeyframe& keyframe =
-                livePath.keyframes.back();
-            const lumen::Aabb bounds =
-                found->second.currentBounds();
-            const lumen::Vec3 anchor{
-                bounds.center().x,
-                bounds.min.y,
-                bounds.center().z,
-            };
+                livePath.keyframes[selectedPathKeyframeIndex_];
             const lumen::Vec3 position =
-                anchor + keyframe.positionOffset;
+                pathAnchor + keyframe.positionOffset;
             pathEditDraft_ = PathEditDraft{
                 found->first,
                 current.revision,
+                selectedPathKeyframeIndex_,
                 keyframe.atNs / 1'000'000,
                 {position.x, position.y, position.z},
                 {
@@ -4163,7 +4252,11 @@ private:
             };
         }
         PathEditDraft& draft = *pathEditDraft_;
-        ImGui::SeparatorText("Last Waypoint");
+        const std::string keyframeHeading =
+            "Keyframe K"
+            + std::to_string(draft.keyframeIndex + 1);
+        ImGui::SeparatorText(keyframeHeading.c_str());
+        ImGui::BeginDisabled(draft.keyframeIndex == 0);
         ImGui::InputScalar(
             "Time (ms)", ImGuiDataType_S64, &draft.atMs);
         if (ImGui::Button("Apply Time")) {
@@ -4179,7 +4272,7 @@ private:
                         "Path time is outside the supported range");
                 }
                 lumen::PersonPath changed = livePath;
-                changed.keyframes.back().atNs =
+                changed.keyframes[draft.keyframeIndex].atNs =
                     draft.atMs * scale;
                 application_.session().setPersonPath(
                     found->first, std::move(changed));
@@ -4188,8 +4281,10 @@ private:
             } catch (const std::exception& error) {
                 notification_ = error.what();
             }
+            ImGui::EndDisabled();
             return;
         }
+        ImGui::EndDisabled();
         ImGui::InputScalarN(
             "World Position", ImGuiDataType_Double,
             draft.worldPosition.data(), 3);
@@ -4204,16 +4299,9 @@ private:
                     throw std::invalid_argument(
                         "Path position must be finite");
                 }
-                const lumen::Aabb bounds =
-                    found->second.currentBounds();
-                const lumen::Vec3 anchor{
-                    bounds.center().x,
-                    bounds.min.y,
-                    bounds.center().z,
-                };
                 lumen::PersonPath changed = livePath;
-                changed.keyframes.back().positionOffset =
-                    position - anchor;
+                changed.keyframes[draft.keyframeIndex].positionOffset =
+                    position - pathAnchor;
                 application_.session().setPersonPath(
                     found->first, std::move(changed));
                 application_.invalidateRenderFrame();
@@ -4239,7 +4327,7 @@ private:
                         "Path gaze must be finite and non-zero");
                 }
                 lumen::PersonPath changed = livePath;
-                changed.keyframes.back().gazeDirection =
+                changed.keyframes[draft.keyframeIndex].gazeDirection =
                     lumen::normalized(gaze);
                 application_.session().setPersonPath(
                     found->first, std::move(changed));
