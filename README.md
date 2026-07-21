@@ -502,11 +502,11 @@ the same iOS build is mandatory in macOS CI.
 The individual service checks are:
 
 ```text
-npm test --prefix edge
-npm test --prefix cloud-worker
-npm test --prefix guide-site
-npm test
-npm run test:e2e:rollout
+pnpm --dir edge test
+pnpm --dir cloud-worker test
+pnpm --dir guide-site test
+pnpm test
+pnpm run test:e2e:rollout
 ```
 
 Run `flutter analyze`, `flutter test`, and `flutter build apk --debug` from

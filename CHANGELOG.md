@@ -2,6 +2,9 @@
 
 ## 0.9.0
 
+- Replaced npm with pinned pnpm 11 workflows, frozen pnpm lockfiles, pnpm-aware
+  Docker builds, installer packaging, development scripts, CI caches, and an
+  explicit native-build-script dependency allowlist.
 - Added a Node 24/Fastify multi-home control plane with Argon2id password
   storage, mandatory Owner TOTP, rotating refresh tokens, single-use recovery
   codes and invitations, Owner/Manager/Viewer authorization, idempotency,
@@ -243,7 +246,7 @@
   reports; prerequisite guidance; and direct access to the best available
   editor. A complete run covers all 18 CTest cases, the static guide, and the
   Flutter app.
-- Added guided prerequisite installation to the console. Missing Node.js/npm
+- Added guided prerequisite installation to the console. Missing Node.js/pnpm
   and Flutter screens now list relevant package managers with installed status,
   can set up supported missing managers, show exact commands and sources, and
   require separate confirmation before installing a dependency.

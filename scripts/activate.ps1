@@ -292,48 +292,33 @@ function Sync-CliBuild {
     if (-not (Test-NodeVersion)) {
         throw "Node.js 24 LTS or newer is required to develop the Lumen CLI."
     }
-    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
-        throw "npm is required to develop the Lumen CLI."
+    if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
+        throw "pnpm 11 is required to develop the Lumen CLI."
     }
 
-    $nodeModules = Join-Path $Root "node_modules"
-    $lockFile = Join-Path $Root "package-lock.json"
-    $installMarker = Join-Path $nodeModules ".package-lock.json"
-    if (-not (Test-Path $nodeModules) -or
-        ((Test-Path $lockFile) -and
-         (-not (Test-Path $installMarker) -or
-          (Get-Item -LiteralPath $lockFile).LastWriteTimeUtc -gt
-              (Get-Item -LiteralPath $installMarker).LastWriteTimeUtc))) {
-        Write-LumenHeader "Installing" "Restoring source-only CLI dependencies"
-        Invoke-Checked { & npm ci --prefix $Root } "CLI dependency restore failed"
-    }
+    Write-LumenHeader "Installing" "Restoring source-only CLI dependencies"
+    Invoke-Checked {
+        & pnpm --dir $Root install --frozen-lockfile
+    } "CLI dependency restore failed"
 
     Write-LumenHeader "Building" "Compiling the Commander and Ink development CLI"
-    Invoke-Checked { & npm run build --prefix $Root } "CLI build failed"
+    Invoke-Checked { & pnpm --dir $Root run build } "CLI build failed"
 
     $guideRoot = Join-Path $Root "guide-site"
-    $guideModules = Join-Path $guideRoot "node_modules"
-    $guideLock = Join-Path $guideRoot "package-lock.json"
-    $guideMarker = Join-Path $guideModules ".package-lock.json"
-    if (-not (Test-Path $guideModules) -or
-        (-not (Test-Path $guideMarker)) -or
-        (Get-Item -LiteralPath $guideLock).LastWriteTimeUtc -gt
-            (Get-Item -LiteralPath $guideMarker).LastWriteTimeUtc) {
-        Write-LumenHeader "Installing" "Restoring source-only guide dependencies"
-        Invoke-Checked {
-            & npm ci --prefix $guideRoot
-        } "Guide dependency restore failed"
-    }
+    Write-LumenHeader "Installing" "Restoring source-only guide dependencies"
+    Invoke-Checked {
+        & pnpm --dir $guideRoot install --frozen-lockfile
+    } "Guide dependency restore failed"
     Write-LumenHeader "Building" "Preparing the packaged guide for the development CLI"
     Invoke-Checked {
-        & npm run build --prefix $guideRoot
+        & pnpm --dir $guideRoot run build
     } "Guide build failed"
 }
 
 try {
     Write-Warning (
         "activate.ps1 is a developer source-build helper. " +
-        "Installed Lumen packages never run CMake, vcpkg, or npm.")
+        "Installed Lumen packages never run CMake, vcpkg, or pnpm.")
     Ensure-Foundation
     Ensure-Vcpkg
     Sync-ManagedBuild
@@ -351,7 +336,7 @@ try {
         exit 0
     }
 
-    & npm run dev --prefix $Root -- @CliArguments
+    & pnpm --dir $Root run dev -- @CliArguments
     exit $LASTEXITCODE
 } catch {
     Write-LumenHeader "Needs attention" $_.Exception.Message

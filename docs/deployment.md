@@ -81,7 +81,7 @@ expose that stack directly to the internet.
 The release-level Docker test has a separate Compose project and one command:
 
 ```text
-npm run test:e2e:rollout
+pnpm run test:e2e:rollout
 ```
 
 It builds the real control plane with durable PostgreSQL, Redis, and MinIO,

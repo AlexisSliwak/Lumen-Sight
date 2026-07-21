@@ -13,5 +13,5 @@
   portable core. Put physical integrations in adapters.
 - Keep `guide-site/` as part of this root repository; do not initialize a nested
   Git repository inside it. Update this site to reflect the current version and its features.
-- When the operator guide changes, run `npm test` from `guide-site/`.
+- When the operator guide changes, run `pnpm test` from `guide-site/`.
 - Before handing off a core change, run `./scripts/verify.ps1`.

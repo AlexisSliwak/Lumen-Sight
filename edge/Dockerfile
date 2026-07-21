@@ -1,10 +1,11 @@
 # syntax=docker/dockerfile:1.7
 FROM node:24-bookworm-slim AS node-build
 WORKDIR /src/edge
-COPY edge/package.json edge/package-lock.json ./
-RUN npm ci
+RUN corepack enable && corepack prepare pnpm@11.5.1 --activate
+COPY edge/package.json edge/pnpm-lock.yaml edge/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
 COPY edge/ ./
-RUN npm run build && npm prune --omit=dev
+RUN pnpm run build && pnpm prune --prod
 
 FROM debian:bookworm-slim AS native-build
 RUN apt-get update \

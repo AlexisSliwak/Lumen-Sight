@@ -1366,25 +1366,26 @@ void SpatialEngine::applyPortalTransition(
 }
 
 void SpatialEngine::ageOccupancy(Millis timeMs) {
-    std::erase_if(
-        occupancyTokens_,
-        [&](auto& entry) {
-            OccupancyToken& token = entry.second;
-            const auto section = world_.sections.find(token.sectionId);
-            if (section == world_.sections.end()) return true;
-            if (section->second.kind
-                    == SectionKind::OutdoorProperty
-                && token.expiresAtMs > 0
-                && token.expiresAtMs <= timeMs) {
-                return true;
-            }
-            if (section->second.kind == SectionKind::Indoor
-                && timeMs - token.lastObservedAtMs
-                    >= config_.indoorUncertainAfterMs) {
-                token.uncertain = true;
-            }
-            return false;
-        });
+    for (auto token = occupancyTokens_.begin();
+         token != occupancyTokens_.end();) {
+        const auto section = world_.sections.find(token->second.sectionId);
+        const bool missingSection = section == world_.sections.end();
+        const bool outdoorExpired =
+            !missingSection
+            && section->second.kind == SectionKind::OutdoorProperty
+            && token->second.expiresAtMs > 0
+            && token->second.expiresAtMs <= timeMs;
+        if (missingSection || outdoorExpired) {
+            token = occupancyTokens_.erase(token);
+            continue;
+        }
+        if (section->second.kind == SectionKind::Indoor
+            && timeMs - token->second.lastObservedAtMs
+                >= config_.indoorUncertainAfterMs) {
+            token->second.uncertain = true;
+        }
+        ++token;
+    }
 }
 
 std::map<std::string, SectionOccupancy>

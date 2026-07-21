@@ -39,18 +39,18 @@ try {
         & ctest --test-dir $Build -C $Configuration --output-on-failure
     } "Native or scenario tests failed"
 
-    Invoke-Checked { & npm run typecheck --prefix $Root } "CLI typecheck failed"
-    Invoke-Checked { & npm test --prefix $Root } "CLI tests failed"
-    Invoke-Checked { & npm run typecheck --prefix $Edge } "Edge typecheck failed"
-    Invoke-Checked { & npm test --prefix $Edge } "Edge tests failed"
+    Invoke-Checked { & pnpm --dir $Root run typecheck } "CLI typecheck failed"
+    Invoke-Checked { & pnpm --dir $Root test } "CLI tests failed"
+    Invoke-Checked { & pnpm --dir $Edge run typecheck } "Edge typecheck failed"
+    Invoke-Checked { & pnpm --dir $Edge test } "Edge tests failed"
     Invoke-Checked {
-        & npm run typecheck --prefix $CloudWorker
+        & pnpm --dir $CloudWorker run typecheck
     } "Cloud inference worker typecheck failed"
     Invoke-Checked {
-        & npm test --prefix $CloudWorker
+        & pnpm --dir $CloudWorker test
     } "Cloud inference worker tests failed"
     Invoke-Checked {
-        & npm test --prefix (Join-Path $Root "guide-site")
+        & pnpm --dir (Join-Path $Root "guide-site") test
     } "Operator guide tests failed"
 
     $Docker = Get-Command docker -ErrorAction SilentlyContinue

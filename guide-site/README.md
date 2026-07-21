@@ -6,16 +6,16 @@ It is part of the root repository; do not create a nested Git repository.
 For guide development:
 
 ```powershell
-npm test
-npm run dev
+pnpm test
+pnpm run dev
 ```
 
-`npm test` builds the reviewed HTML, CSS, JavaScript, and image into `dist/`,
+`pnpm test` builds the reviewed HTML, CSS, JavaScript, and image into `dist/`,
 then validates content, accessibility hooks, local-only assets, private
 loopback serving, and automatic fallback from an occupied port. The build uses
 Node.js built-ins and makes no network request.
 
-Operators do not run these npm commands. The installed CLI action **Guide**
+Operators do not run these pnpm commands. The installed CLI action **Guide**
 serves the packaged `dist/` directory on `127.0.0.1`, opens the browser, and
 returns to the dashboard. The dashboard shows the active loopback address;
 **Stop Guide** ends the owned process. CLI shutdown stops only children it

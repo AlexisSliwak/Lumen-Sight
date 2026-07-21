@@ -27,7 +27,7 @@ function usage() {
     "Publish generated installers into the local LumenSight update feed.",
     "",
     "Usage:",
-    "  npm run publish:local-feed -- [options]",
+    "  pnpm run publish:local-feed -- [options]",
     "",
     "Options:",
     "  --input <directory>     Installer directory (default: outputs/releases/<version>)",

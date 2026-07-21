@@ -14,6 +14,7 @@ permissions:
 
 env:
   NODE_VERSION: 24.18.0
+  PNPM_VERSION: 11.5.1
   VCPKG_COMMIT: 0878b5224d4a4968940ee296a2e7fae2d3b62983
   VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
   VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite
@@ -73,13 +74,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
+          cache: pnpm
           cache-dependency-path: |
-            package-lock.json
-            guide-site/package-lock.json
+            pnpm-lock.yaml
+            guide-site/pnpm-lock.yaml
       - name: Install Linux build and package dependencies
         if: runner.os == 'Linux'
         run: |
@@ -114,17 +118,17 @@ jobs:
         shell: pwsh
         run: choco install wixtoolset --no-progress --yes
       - name: Install and verify CLI
-        run: npm ci
-      - run: npm test
-      - run: npm run typecheck
-      - run: npm run build
+        run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm run typecheck
+      - run: pnpm run build
       - name: Build and verify guide
         working-directory: guide-site
-        run: npm ci
+        run: pnpm install --frozen-lockfile
       - working-directory: guide-site
-        run: npm test
+        run: pnpm test
       - name: Retain production Node dependencies only
-        run: npm prune --omit=dev
+        run: pnpm prune --prod
       - name: Stage private Node runtime
         shell: pwsh
         run: |
@@ -340,22 +344,25 @@ jobs:
             xorg-x11-server-Xvfb \
             zip
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
+          cache: pnpm
           cache-dependency-path: |
-            package-lock.json
-            guide-site/package-lock.json
-      - run: npm ci
-      - run: npm test
-      - run: npm run typecheck
-      - run: npm run build
+            pnpm-lock.yaml
+            guide-site/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm run typecheck
+      - run: pnpm run build
       - working-directory: guide-site
-        run: npm ci
+        run: pnpm install --frozen-lockfile
       - working-directory: guide-site
-        run: npm test
-      - run: npm prune --omit=dev
+        run: pnpm test
+      - run: pnpm prune --prod
       - name: Stage private Node runtime
         run: |
           mkdir -p .runtime/node/bin .vcpkg-cache

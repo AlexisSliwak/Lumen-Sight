@@ -155,7 +155,7 @@ elif ! printf '%s' "$VCPKG_BINARY_SOURCES" | grep -F "$LOCAL_CACHE_SOURCE" >/dev
 fi
 
 printf '%s\n' \
-  "Warning: activate.sh is a developer source-build helper. Installed Lumen packages never run CMake, vcpkg, or npm." >&2
+  "Warning: activate.sh is a developer source-build helper. Installed Lumen packages never run CMake, vcpkg, or pnpm." >&2
 
 header checking "Resolving the managed $CONFIGURATION native build"
 if configure_needed "$BUILD"; then
@@ -190,26 +190,18 @@ command -v node >/dev/null 2>&1 ||
 NODE_MAJOR=$(node -p "Number(process.versions.node.split('.')[0])")
 [ "$NODE_MAJOR" -ge 24 ] ||
   { printf '%s\n' "Node.js 24 LTS or newer is required to develop the Lumen CLI." >&2; exit 2; }
-command -v npm >/dev/null 2>&1 ||
-  { printf '%s\n' "npm is required to develop the Lumen CLI." >&2; exit 2; }
+command -v pnpm >/dev/null 2>&1 ||
+  { printf '%s\n' "pnpm 11 is required to develop the Lumen CLI." >&2; exit 2; }
 
-if [ ! -d "$ROOT/node_modules" ] ||
-   [ ! -f "$ROOT/node_modules/.package-lock.json" ] ||
-   [ "$ROOT/package-lock.json" -nt "$ROOT/node_modules/.package-lock.json" ]; then
-  header installing "Restoring source-only CLI dependencies"
-  npm ci --prefix "$ROOT"
-fi
+header installing "Restoring source-only CLI dependencies"
+pnpm --dir "$ROOT" install --frozen-lockfile
 header building "Compiling the Commander and Ink development CLI"
-npm run build --prefix "$ROOT"
+pnpm --dir "$ROOT" run build
 
-if [ ! -d "$ROOT/guide-site/node_modules" ] ||
-   [ ! -f "$ROOT/guide-site/node_modules/.package-lock.json" ] ||
-   [ "$ROOT/guide-site/package-lock.json" -nt "$ROOT/guide-site/node_modules/.package-lock.json" ]; then
-  header installing "Restoring source-only guide dependencies"
-  npm ci --prefix "$ROOT/guide-site"
-fi
+header installing "Restoring source-only guide dependencies"
+pnpm --dir "$ROOT/guide-site" install --frozen-lockfile
 header building "Preparing the packaged guide for the development CLI"
-npm run build --prefix "$ROOT/guide-site"
+pnpm --dir "$ROOT/guide-site" run build
 
 export LUMEN_DEVELOPMENT=1
 export LUMEN_RUNTIME_ROOT="$BUILD"
@@ -221,4 +213,4 @@ if [ "$BUILD_ONLY" = 1 ]; then
   exit 0
 fi
 
-exec npm run dev --prefix "$ROOT" -- "$@"
+exec pnpm --dir "$ROOT" run dev -- "$@"

@@ -62,7 +62,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /DEB\/RPM/);
   assert.match(html, /x64 or ARM64/);
   assert.match(html, /private Node runtime/);
-  assert.match(html, /do not need npm, CMake, vcpkg, or a compiler/);
+  assert.match(html, /do not need pnpm, CMake, vcpkg, or a compiler/);
   assert.match(html, /lumen status \[--json\]/);
   assert.match(html, /lumen doctor \[--json\]/);
   assert.match(html, /never builds the source tree/);

@@ -182,7 +182,7 @@ install(
 install(
     FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/package.json"
-        "${CMAKE_CURRENT_SOURCE_DIR}/package-lock.json"
+        "${CMAKE_CURRENT_SOURCE_DIR}/pnpm-lock.yaml"
     DESTINATION "${LUMEN_APP_DESTINATION}"
     COMPONENT Runtime)
 install(

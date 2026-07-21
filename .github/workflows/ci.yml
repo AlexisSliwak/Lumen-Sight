@@ -4,18 +4,25 @@ on:
   push:
   pull_request:
 
+env:
+  PNPM_VERSION: 11.5.1
+
 jobs:
   control-plane:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: npm test
-      - run: npm audit --audit-level=high
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm audit --audit-level high
 
   edge-adapter:
     runs-on: ubuntu-latest
@@ -24,14 +31,17 @@ jobs:
         working-directory: edge
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: edge/package-lock.json
-      - run: npm ci
-      - run: npm test
-      - run: npm audit --audit-level=high
+          cache: pnpm
+          cache-dependency-path: edge/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm audit --audit-level high
 
   cloud-inference-worker:
     runs-on: ubuntu-latest
@@ -40,24 +50,30 @@ jobs:
         working-directory: cloud-worker
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: cloud-worker/package-lock.json
-      - run: npm ci
-      - run: npm test
-      - run: npm audit --audit-level=high
+          cache: pnpm
+          cache-dependency-path: cloud-worker/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm audit --audit-level high
 
   rollout-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm run test:e2e:rollout
+      - run: pnpm run test:e2e:rollout
 
   native:
     strategy:
@@ -183,10 +199,13 @@ jobs:
         working-directory: guide-site
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: guide-site/package-lock.json
-      - run: npm ci
-      - run: npm test
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: guide-site/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test

@@ -1,10 +1,11 @@
 # syntax=docker/dockerfile:1.7
 FROM node:24-bookworm-slim AS build
 WORKDIR /src
-COPY cloud-worker/package.json cloud-worker/package-lock.json ./
-RUN npm ci
+RUN corepack enable && corepack prepare pnpm@11.5.1 --activate
+COPY cloud-worker/package.json cloud-worker/pnpm-lock.yaml cloud-worker/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
 COPY cloud-worker/ ./
-RUN npm run build && npm prune --omit=dev
+RUN pnpm run build && pnpm prune --prod
 
 FROM node:24-bookworm-slim
 RUN groupadd --system --gid 1200 lumen \

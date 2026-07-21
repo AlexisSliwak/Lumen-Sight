@@ -19,17 +19,23 @@ permissions:
   packages: write
   id-token: write
 
+env:
+  PNPM_VERSION: 11.5.1
+
 jobs:
   model-golden:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: edge/package-lock.json
-      - run: npm ci --prefix edge
+          cache: pnpm
+          cache-dependency-path: edge/pnpm-lock.yaml
+      - run: pnpm --dir edge install --frozen-lockfile
       - name: Verify reviewed RTMO artifact and project-owned golden
         shell: bash
         run: |
@@ -43,7 +49,7 @@ jobs:
           echo "d0703d40d19f3921da51ae725402d5fdae4d2478c7442072d3101bd396f370d8  $RUNNER_TEMP/rtmo/model/end2end.onnx" \
             | sha256sum --check
           LUMEN_RTMO_GOLDEN_MODEL_PATH="$RUNNER_TEMP/rtmo/model/end2end.onnx" \
-            npm test --prefix edge
+            pnpm --dir edge test
 
   build-smoke-scan:
     strategy:

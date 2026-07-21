@@ -4,7 +4,7 @@ This is the deterministic release-level integration test for the managed-home
 stack. Run it from the repository root:
 
 ```text
-npm run test:e2e:rollout
+pnpm run test:e2e:rollout
 ```
 
 The command builds a separate Compose project. It does not use the development
