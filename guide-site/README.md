@@ -27,7 +27,10 @@ The 0.9 guide covers:
   control-plane backend, CLI, Linux edge, native editor, Flutter app, device
   commissioning, health checks, verification, and clean shutdown;
 - focused, keyboard-accessible Layout, Path, and Live State editor views that
-  demonstrate one coherent 3D workflow at a time;
+  demonstrate one coherent 3D workflow at a time using a locally bundled
+  Three.js WebGL model with orbit and zoom controls;
+- Three.js world and elevation diagrams that replace every perspective-styled
+  3D mockup in the guide with geometry rendered in a shared coordinate system;
 - multi-home account, CLI, edge, mobile, and editor operation;
 - stdin-only, property-local Home Assistant setup, explicit candidate
   selection, and actual-versus-desired state;

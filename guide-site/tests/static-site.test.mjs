@@ -8,10 +8,11 @@ import { fileURLToPath } from "node:url";
 const root = new URL("../", import.meta.url);
 
 test("builds a complete static Light Engine walkthrough", async () => {
-  const [html, css, script, packageText, appPackageText] = await Promise.all([
+  const [html, css, script, threeModule, packageText, appPackageText] = await Promise.all([
     readFile(new URL("dist/index.html", root), "utf8"),
     readFile(new URL("dist/styles.css", root), "utf8"),
     readFile(new URL("dist/app.js", root), "utf8"),
+    readFile(new URL("dist/vendor/three.module.min.js", root), "utf8"),
     readFile(new URL("package.json", root), "utf8"),
     readFile(new URL("../package.json", root), "utf8"),
   ]);
@@ -182,6 +183,10 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /data-editor-view-button="layout"/);
   assert.match(html, /data-editor-view-button="path"/);
   assert.match(html, /data-editor-view-button="runtime"/);
+  assert.match(html, /<canvas class="editor-webgl" data-editor-canvas/);
+  assert.match(html, /<canvas class="world-webgl" data-world-canvas/);
+  assert.match(html, /<canvas class="principle-webgl" data-principle-canvas/);
+  assert.match(html, /type="module" src="app\.js"/);
   assert.match(html, /Shape one selected object in a coherent room/);
   assert.match(html, /ACTUAL ON · DESIRED ON/);
   assert.match(html, /<code>TO − FROM<\/code>/);
@@ -275,6 +280,14 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(script, /lumensight-local-runbook-v1/);
   assert.match(script, /activateEditorView/);
   assert.match(script, /editorTourDescriptions/);
+  assert.match(script, /import \* as THREE from "\.\/vendor\/three\.module\.min\.js"/);
+  assert.match(script, /new THREE\.WebGLRenderer/);
+  assert.match(script, /new THREE\.PerspectiveCamera/);
+  assert.match(script, /new THREE\.BoxGeometry/);
+  assert.match(script, /new THREE\.CameraHelper/);
+  assert.match(script, /new THREE\.TubeGeometry/);
+  assert.match(script, /createStaticThreeScene/);
+  assert.ok(threeModule.length > 300_000, "bundled Three.js module must be present");
   assert.doesNotMatch(html + css + script, /codex-preview|database|Sign in/);
 });
 
@@ -284,6 +297,8 @@ test("contains only local static assets and no application backend", async () =>
   assert.doesNotMatch(html, /<script[^>]+type="module"[^>]+src="https:/);
   await access(new URL("dist/styles.css", root));
   await access(new URL("dist/app.js", root));
+  await access(new URL("dist/vendor/three.module.min.js", root));
+  await access(new URL("dist/vendor/three.core.min.js", root));
   await access(new URL("dist/og-v2.png", root));
   await access(new URL("dist/server/index.js", root));
   assert.ok((await stat(new URL("dist/index.html", root))).size > 20_000);
@@ -360,6 +375,12 @@ test("serves the guide privately and reports its actual address", async () => {
     const response = await fetch(url);
     assert.equal(response.status, 200);
     assert.match(await response.text(), /Light Engine/);
+    const threeModule = await fetch(`${url}/vendor/three.module.min.js`);
+    const threeCore = await fetch(`${url}/vendor/three.core.min.js`);
+    assert.equal(threeModule.status, 200);
+    assert.equal(threeCore.status, 200);
+    assert.match(threeModule.headers.get("content-type"), /text\/javascript/);
+    assert.match(threeCore.headers.get("content-type"), /text\/javascript/);
   } finally {
     await new Promise((resolve) => occupied.close(resolve));
     if (child.exitCode === null) child.kill("SIGTERM");

@@ -12,5 +12,8 @@
     "build": "node scripts/build.mjs",
     "start": "node scripts/serve.mjs dist",
     "test": "pnpm run build && node --test tests/static-site.test.mjs"
+  },
+  "dependencies": {
+    "three": "0.185.1"
   }
 }

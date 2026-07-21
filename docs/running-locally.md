@@ -56,7 +56,8 @@ pnpm --dir guide-site dev
 
 Open the exact `LUMEN_GUIDE_READY` URL printed by the server. It normally uses
 `http://127.0.0.1:4173` and automatically selects another loopback port if that
-port is busy.
+port is busy. The editor walkthrough uses a locally bundled Three.js module;
+its WebGL room can be orbited by dragging and zoomed with the mouse wheel.
 
 ## 2. Start the control-plane backend
 

@@ -13,7 +13,7 @@
     <meta name="twitter:image" content="https://lumensight-operator-guide.sliwakalexis.chatgpt.site/og-v2.png">
     <title>Light Engine — Complete Local Runbook</title>
     <link rel="stylesheet" href="styles.css">
-    <script src="app.js" defer></script>
+    <script type="module" src="app.js"></script>
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to the guide</a>
@@ -58,6 +58,7 @@
         <div class="world-visual" aria-label="Illustration of a continuous spatial model">
           <div class="world-hud hud-top"><span>WORLD REV 42</span><span>5.0 CM BASE</span></div>
           <div class="scene" id="hero-scene">
+            <canvas class="world-webgl" data-world-canvas aria-label="Three-dimensional property model with authored, reconstructed, and dynamic geometry"></canvas>
             <div class="grid-plane"></div>
             <div class="sheet-plane"><span>THIN SURFACE</span></div>
             <div class="room-block block-one"></div>
@@ -517,7 +518,8 @@ lumen home shadow --home &lt;home-id&gt;</code>
           </p>
         </div>
         <div class="world-principle">
-          <div class="principle-visual" aria-hidden="true">
+          <div class="principle-visual">
+            <canvas class="principle-webgl" data-principle-canvas aria-label="Three-dimensional Y-up coordinate system with surfaces at independent elevations"></canvas>
             <div class="axis y"><span>+Y</span></div>
             <div class="axis x"><span>+X</span></div>
             <div class="axis z"><span>+Z</span></div>
@@ -741,6 +743,18 @@ lumen home shadow --home &lt;home-id&gt;</code>
           </div>
           <div class="editor-body">
             <div class="editor-scene" id="editor-scene" role="tabpanel" aria-labelledby="editor-view-layout">
+              <canvas class="editor-webgl" data-editor-canvas aria-label="Interactive WebGL model of a calibrated room, camera, furniture, light zone, person path, and live occupancy state"></canvas>
+              <div class="webgl-fallback" data-webgl-fallback hidden>
+                <strong>3D VIEW UNAVAILABLE</strong>
+                <span>This browser could not start WebGL. The inspector remains usable.</span>
+              </div>
+              <div class="scene-chip camera-chip"><i></i><span>CAM 02</span><b>ONLINE</b></div>
+              <div class="scene-chip object-chip"><span>SELECTED</span><b>LOW TABLE</b></div>
+              <div class="scene-chip zone-chip"><span>ZONE</span><b>LIVING / ON</b></div>
+              <div class="scene-chip path-chip"><span>PATH</span><b>3 KEYFRAMES</b></div>
+              <div class="scene-chip track-chip"><span>TRACK 7</span><b>0.96 CONFIDENCE</b></div>
+              <div class="viewport-readout" data-viewport-readout>SELECT · LOW TABLE · 1.20 × 0.70 × 0.45 M</div>
+              <div class="viewport-controls">DRAG TO ORBIT · WHEEL TO ZOOM</div>
               <div class="editor-grid"></div>
               <div class="editor-sheet"></div>
               <div class="editor-wall a"></div>
@@ -806,7 +820,7 @@ lumen home shadow --home &lt;home-id&gt;</code>
                 <p>SELECTION DETAILS</p>
                 <div class="mock-keys">
                   <span>TYPE</span><b>FURNITURE / BOX</b>
-                  <span>POSITION</span><b>1.80 / 0.45 / 2.20 M</b>
+                  <span>POSITION</span><b>-0.25 / 0.00 / 0.45 M</b>
                   <span>SIZE</span><b>1.20 / 0.45 / 0.70 M</b>
                   <span>SNAP</span><b>XZ PLANE / 0.10 M</b>
                 </div>

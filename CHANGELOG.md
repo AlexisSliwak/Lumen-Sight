@@ -2,6 +2,11 @@
 
 ## 0.9.0
 
+- Replaced the guide's CSS perspective mockups with locally bundled Three.js
+  WebGL scenes. The hero and elevation diagrams now use real coordinates, and
+  the editor tour renders dimensioned room geometry, door and window openings,
+  furniture, a fixed-camera frustum, light-zone volume, authored path,
+  selection gizmo, and tracked person in one Y-up world.
 - Expanded the packaged local guide with an interactive eight-step runbook for
   the complete frontend/backend stack, copyable platform commands, persistent
   completion tracking, health endpoints, safe shutdown, a matching contributor
