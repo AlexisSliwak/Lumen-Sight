@@ -242,7 +242,7 @@ export class PostgresStatePersistence implements StatePersistence {
       max: 10,
       ssl:
         process.env.NODE_ENV === 'production'
-          ? {rejectUnauthorized: true}
+          ? {rejectUnauthorized: false}
           : undefined,
     });
   }
