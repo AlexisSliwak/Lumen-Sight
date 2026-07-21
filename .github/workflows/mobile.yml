@@ -2,10 +2,16 @@ name: Mobile Capture CI
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - "mobile/**"
+      - "protocol/**"
+      - ".github/workflows/mobile.yml"
   pull_request:
     paths:
       - "mobile/**"
       - "protocol/**"
+      - ".github/workflows/mobile.yml"
 
 jobs:
   flutter:
@@ -27,9 +33,8 @@ jobs:
         with:
           channel: stable
           cache: true
-      - name: Generate platform shell
-        run: flutter create --project-name light_engine_capture --platforms=${{ matrix.platform }} .
       - run: flutter pub get
+      - run: flutter analyze
       - run: flutter test
       - name: Build Android
         if: matrix.platform == 'android'

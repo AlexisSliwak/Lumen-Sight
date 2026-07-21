@@ -1,0 +1,110 @@
+# Blind-section counting runs only after validation and camera fusion. Two
+# people create two tokens even though one has duplicate camera evidence.
+world min=-1,0,-1 max=10,3,5
+config association_m=1.5 association_gap=1s portal_window=2s \
+    uncertain_after=2s
+camera id=cam-a pos=0,2,2
+camera id=cam-b pos=0,2.5,2
+section id=hall name=Hall \
+    polygon=0,0,0;4,0,0;4,0,4;0,0,4 max_y=3 \
+    kind=indoor coverage=covered occupancy=direct_visibility_only
+section id=blind-room name="Blind room" \
+    polygon=4,0,0;8,0,0;8,0,4;4,0,4 max_y=3 \
+    kind=indoor coverage=blind occupancy=infer_from_portals
+portal id=enter from=hall to=blind-room \
+    min=3.9,0,0 max=4.1,3,4 cameras=cam-a,cam-b
+portal id=leave from=blind-room to=hall \
+    min=3.9,0,0 max=4.1,3,4 cameras=cam-a,cam-b
+zone id=blind-zone min=6,0,1 max=7,2,3 category=task \
+    on_ms=0 off_ms=1s section=blind-room fixtures=room-light confirmed=true
+fixture id=room-light name="Room light" entity=light.room \
+    location=indoor zones=blind-zone inferred_occupancy=true managed=true
+obstacle id=mirror min=3.8,0,0 max=3.85,3,4 \
+    material=mirror dynamic=false active=false
+
+at 0 observe camera=cam-a actor=first pos=3.4,1.6,1 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 0 observe camera=cam-a actor=second pos=3.4,1.6,3 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 0 expect occupancy=blind-room:0
+
+at 100ms observe camera=cam-a actor=first-a pos=4.4,1.6,1 \
+    gaze=-1,0,0 confidence=0.8 posture=walking
+at 100ms observe camera=cam-b actor=first-b pos=4.45,1.6,1 \
+    gaze=-1,0,0 confidence=0.99 posture=walking
+at 100ms observe camera=cam-a actor=second pos=4.4,1.6,3 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 100ms expect tracks=2 occupancy=blind-room:2 \
+    occupied=blind-zone light=blind-zone:on \
+    reason=blind-zone:blind_occupancy fixture_desired=room-light:on
+
+at 300ms observe camera=cam-a actor=first pos=3.4,1.6,1 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 300ms observe camera=cam-a actor=second pos=4.4,1.6,3 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 300ms expect occupancy=blind-room:1 light=blind-zone:on
+
+at 500ms observe camera=cam-a actor=second pos=3.4,1.6,3 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 500ms expect occupancy=blind-room:0 light=blind-zone:pending_off
+
+# Lost indoor occupancy is uncertain but remains counted until reconciliation.
+at 2s observe camera=cam-a actor=third pos=3.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 2100ms observe camera=cam-a actor=third pos=4.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 4100ms frame
+at 4100ms expect occupancy=blind-room:1 uncertain=blind-room:1 \
+    light=blind-zone:on
+at 4200ms clear_occupancy section=blind-room
+at 4200ms expect occupancy=blind-room:0 light=blind-zone:pending_off
+
+# New occupancy arrives exactly at the 5200ms off deadline. advanceBefore is
+# exclusive, so portal demand cancels the transition before settleAt.
+at 5100ms observe camera=cam-a actor=deadline-entry pos=3.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 5200ms observe camera=cam-a actor=deadline-entry pos=4.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 5200ms expect occupancy=blind-room:1 light=blind-zone:on \
+    reason=blind-zone:blind_occupancy
+at 5300ms clear_occupancy section=blind-room
+
+# A reflected ghost never reaches association or portal counting.
+at 6s observe camera=cam-a actor=real pos=3.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 6s obstacle id=mirror active=true
+at 6100ms observe camera=cam-a actor=ghost pos=4.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.99 posture=walking
+at 6100ms expect rejected=1 occupancy=blind-room:0
+
+# A reverse crossing without a compatible token is safe and cannot underflow.
+at 7s obstacle id=mirror active=false
+at 7s observe camera=cam-a actor=untracked-exit pos=4.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 7100ms observe camera=cam-a actor=untracked-exit pos=3.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 7100ms expect occupancy=blind-room:0
+
+# After camera loss, reacquisition at the portal consumes the oldest compatible
+# token and records that the section needs operator reconciliation.
+at 8s observe camera=cam-a actor=lost-person pos=3.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 8100ms observe camera=cam-a actor=lost-person pos=4.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 10100ms frame
+at 10200ms observe camera=cam-a actor=reacquired pos=4.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 10300ms observe camera=cam-a actor=reacquired pos=3.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 10300ms expect occupancy=blind-room:0 \
+    occupancy_uncertain=blind-room:true
+at 10400ms clear_occupancy section=blind-room
+at 10400ms expect occupancy_uncertain=blind-room:false
+
+# Operator reconciliation replaces anonymous tokens with an exact confirmed
+# count and immediately reevaluates blind-section demand.
+at 10500ms reconcile_occupancy section=blind-room count=2
+at 10500ms expect occupancy=blind-room:2 uncertain=blind-room:0 \
+    light=blind-zone:on reason=blind-zone:blind_occupancy
+at 10600ms reconcile_occupancy section=blind-room count=0
+at 10600ms expect occupancy=blind-room:0 light=blind-zone:pending_off

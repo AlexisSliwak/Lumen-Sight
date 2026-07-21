@@ -1,0 +1,2 @@
+[rtsp @ synthetic] RTP: PT=60: bad cseq synthetic
+[h264 @ synthetic] Invalid NAL unit 0, skipping.

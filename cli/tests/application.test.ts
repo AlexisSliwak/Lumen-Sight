@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, test} from 'node:test';
 import {runCli, type CliDependencies} from '../application.js';
+import type {ManagedHomeClient} from '../services/control-plane.js';
 import type {DoctorReport} from '../services/diagnostics.js';
 import type {ApplicationProcesses} from '../services/processes.js';
 import type {UpdateService} from '../services/update-service.js';
@@ -30,7 +31,9 @@ function content(stream: NodeJS.ReadableStream): string {
   return (stream as PassThrough).read()?.toString() ?? '';
 }
 
-async function dependencies(): Promise<CliDependencies> {
+async function dependencies(
+  control?: ManagedHomeClient,
+): Promise<CliDependencies> {
   const root = await mkdtemp(join(tmpdir(), 'lumen-application-'));
   roots.push(root);
   const guide = join(root, 'guide');
@@ -82,6 +85,7 @@ async function dependencies(): Promise<CliDependencies> {
     stderr,
     environment: {},
     collectDoctor: async () => healthy,
+    ...(control ? {control} : {}),
   };
 }
 
@@ -89,7 +93,21 @@ test('Commander exposes production subcommands and rejects removed build flags',
   const helpDependencies = await dependencies();
   assert.equal(await runCli(['--help'], helpDependencies), 0);
   const help = content(helpDependencies.stdout);
-  for (const command of ['status', 'doctor', 'update', 'editor', 'guide']) {
+  for (const command of [
+    'login',
+    'whoami',
+    'homes',
+    'home',
+    'edge',
+    'cameras',
+    'lights',
+    'occupancy',
+    'status',
+    'doctor',
+    'update',
+    'editor',
+    'guide',
+  ]) {
     assert.match(help, new RegExp(`\\b${command}\\b`));
   }
 
@@ -103,7 +121,7 @@ test('non-TTY root prints one status summary and command guidance', async () => 
   assert.equal(await runCli([], deps), 0);
   const output = content(deps.stdout);
   assert.match(output, /LumenSight v0\.8\.0/);
-  assert.match(output, /Commands: status, doctor, update, editor, guide/);
+  assert.match(output, /Commands: login, whoami, homes, home, edge, cameras/);
   assert.doesNotMatch(output, /\u001B\[/);
 });
 
@@ -125,4 +143,594 @@ test('status and doctor JSON are stable and machine-readable', async () => {
   };
   assert.equal(doctor.healthy, true);
   assert.equal(doctor.updateFeed.ready, false);
+});
+
+test('managed-home commands emit stable snake-case JSON and clear light state', async () => {
+  const home = {
+    id: 'home-1',
+    householdId: 'household-1',
+    name: 'Main Property',
+    role: 'owner' as const,
+    lifecycle: 'shadow' as const,
+    worldRevision: 4,
+    configRevision: 7,
+    eventSequence: 11,
+    createdAt: '2026-07-20T00:00:00.000Z',
+    updatedAt: '2026-07-20T00:01:00.000Z',
+  };
+  const light = {
+    id: 'light-1',
+    homeId: home.id,
+    displayName: 'Kitchen',
+    entityId: 'light.kitchen',
+    classification: 'indoor' as const,
+    zoneIds: ['zone-kitchen'],
+    inferredOccupancyEligible: true,
+    managed: true,
+    desiredOn: true,
+    reportedState: 'off' as const,
+    connected: true,
+    overrideMode: 'auto' as const,
+    lastReason: 'blind_occupancy' as const,
+    observedAt: '2026-07-20T00:01:00.000Z',
+  };
+  const control = {
+    endpoint: 'https://control.example.test',
+    listHomes: async () => [home],
+    listLights: async () => [light],
+  } as unknown as ManagedHomeClient;
+
+  const homes = await dependencies(control);
+  assert.equal(await runCli(['homes', 'list', '--json'], homes), 0);
+  const parsed = JSON.parse(content(homes.stdout)) as {
+    homes: {world_revision: number; role: string}[];
+  };
+  assert.equal(parsed.homes[0]?.world_revision, 4);
+  assert.equal(parsed.homes[0]?.role, 'owner');
+
+  const lights = await dependencies(control);
+  assert.equal(await runCli(['lights', 'list', '--home', home.id], lights), 0);
+  assert.match(
+    content(lights.stdout),
+    /Kitchen\s+actual:off\s+desired:on\s+mode:auto\s+indoor/,
+  );
+});
+
+test('Owner lifecycle and cloud-inference controls are explicit CLI actions', async () => {
+  const lifecycleCalls: string[] = [];
+  const inferenceCalls: Array<{
+    cameraId: string;
+    enabled: boolean;
+    homeId?: string;
+  }> = [];
+  const home = {
+    id: 'home-1',
+    householdId: 'household-1',
+    name: 'Main Property',
+    role: 'owner' as const,
+    lifecycle: 'active' as const,
+    worldRevision: 4,
+    configRevision: 8,
+    eventSequence: 12,
+    createdAt: '2026-07-20T00:00:00.000Z',
+    updatedAt: '2026-07-20T00:01:00.000Z',
+  };
+  const control = {
+    endpoint: 'https://control.example.test',
+    setHomeLifecycle: async (lifecycle: 'shadow' | 'active') => {
+      lifecycleCalls.push(lifecycle);
+      return {...home, lifecycle};
+    },
+    setCameraCloudInference: async (
+      cameraId: string,
+      enabled: boolean,
+      homeId?: string,
+    ) => {
+      inferenceCalls.push({
+        cameraId,
+        enabled,
+        ...(homeId ? {homeId} : {}),
+      });
+      return {
+        id: cameraId,
+        homeId: home.id,
+        name: 'Backyard',
+        state: 'online' as const,
+        sourceKind: 'onvif' as const,
+        profile: 'T' as const,
+        calibrated: true,
+        reprojectionError: 0.4,
+        cloudInferenceEnabled: enabled,
+        inferenceFps: 5,
+        lastFrameAt: null,
+      };
+    },
+  } as unknown as ManagedHomeClient;
+
+  const activate = await dependencies(control);
+  assert.equal(
+    await runCli(['home', 'activate', '--home', home.id, '--json'], activate),
+    0,
+  );
+  assert.equal(
+    (JSON.parse(content(activate.stdout)) as {lifecycle: string}).lifecycle,
+    'active',
+  );
+
+  const shadow = await dependencies(control);
+  assert.equal(
+    await runCli(['home', 'shadow', '--home', home.id], shadow),
+    0,
+  );
+  assert.match(content(shadow.stdout), /shadow mode/u);
+
+  const inference = await dependencies(control);
+  assert.equal(
+    await runCli(
+      [
+        'cameras',
+        'cloud-inference',
+        'camera-1',
+        'on',
+        '--home',
+        home.id,
+        '--json',
+      ],
+      inference,
+    ),
+    0,
+  );
+  assert.equal(
+    (JSON.parse(content(inference.stdout)) as {
+      cloud_inference_enabled: boolean;
+    }).cloud_inference_enabled,
+    true,
+  );
+  assert.deepEqual(lifecycleCalls, ['active', 'shadow']);
+  assert.deepEqual(inferenceCalls, [
+    {cameraId: 'camera-1', enabled: true, homeId: home.id},
+  ]);
+});
+
+test('home creation immediately starts the required edge-pairing flow', async () => {
+  const selected: string[] = [];
+  const home = {
+    id: 'home-created',
+    householdId: 'household-1',
+    name: 'Lake House',
+    role: 'owner' as const,
+    lifecycle: 'draft' as const,
+    worldRevision: 0,
+    configRevision: 0,
+    eventSequence: 0,
+    createdAt: '2026-07-20T00:00:00.000Z',
+    updatedAt: '2026-07-20T00:00:00.000Z',
+  };
+  const control = {
+    endpoint: 'https://control.example.test',
+    createHome: async () => ({
+      homeId: home.id,
+      worldRevision: 0,
+      configRevision: 0,
+      eventSequence: 0,
+      lifecycle: 'draft' as const,
+      home,
+      edge: {
+        id: null,
+        homeId: home.id,
+        state: 'unpaired' as const,
+        lastSeenAt: null,
+        leaseExpiresAt: null,
+        version: null,
+        architecture: null,
+      },
+      cameras: [],
+      occupancy: [],
+      zones: [],
+      lights: [],
+    }),
+    selectHome: async (homeId: string) => {
+      selected.push(homeId);
+      return home;
+    },
+    pairEdge: async () => ({
+      pairingId: 'pairing-1',
+      pairingCode: 'ABCD-EFGH',
+      expiresAt: '2026-07-20T00:10:00.000Z',
+      home: {...home, configRevision: 1},
+    }),
+    homeStatus: async () => ({
+      homeId: home.id,
+      worldRevision: 0,
+      configRevision: 1,
+      eventSequence: 1,
+      lifecycle: 'draft' as const,
+      home: {...home, configRevision: 1, eventSequence: 1},
+      edge: {
+        id: null,
+        homeId: home.id,
+        state: 'pairing' as const,
+        lastSeenAt: null,
+        leaseExpiresAt: null,
+        version: null,
+        architecture: null,
+      },
+      cameras: [],
+      occupancy: [],
+      zones: [],
+      lights: [],
+    }),
+  } as unknown as ManagedHomeClient;
+  const deps = await dependencies(control);
+  assert.equal(
+    await runCli(
+      ['homes', 'create', '--name', 'Lake House', '--json'],
+      deps,
+    ),
+    0,
+  );
+  const output = JSON.parse(content(deps.stdout)) as {
+    home: {id: string};
+    edge_pairing: {pairing_code: string};
+  };
+  assert.equal(output.home.id, home.id);
+  assert.equal(output.edge_pairing.pairing_code, 'ABCD-EFGH');
+  assert.deepEqual(selected, [home.id]);
+});
+
+test('editor --home validates access and passes only home and endpoint arguments', async () => {
+  const launched: string[][] = [];
+  const control = {
+    endpoint: 'https://control.example.test',
+    homeStatus: async () => ({
+      home: {id: 'home-1'},
+    }),
+  } as unknown as ManagedHomeClient;
+  const deps = await dependencies(control);
+  deps.processes.launchEditor = async (args: readonly string[] = []) => {
+    launched.push([...args]);
+  };
+  assert.equal(await runCli(['editor', '--home', 'home-1'], deps), 0);
+  assert.deepEqual(launched, [
+    ['--home', 'home-1', '--endpoint', 'https://control.example.test'],
+  ]);
+  assert.doesNotMatch(launched.flat().join(' '), /token|credential|password/iu);
+});
+
+test('local edge binding accepts only environment or stdin tokens and emits no secret', async () => {
+  const calls: {
+    homeId?: string;
+    endpoint?: string;
+    token?: string;
+  } = {};
+  const control = {
+    endpoint: 'https://control.example.test',
+    connectLocalEdge: async (
+      homeId: string,
+      endpoint: string,
+      token: string,
+    ) => {
+      Object.assign(calls, {homeId, endpoint, token});
+      return {homeId, endpoint};
+    },
+  } as unknown as ManagedHomeClient;
+  const deps = await dependencies(control);
+  deps.environment.LUMEN_EDGE_LOCAL_TOKEN =
+    'edge-local-token-that-must-not-be-printed';
+  assert.equal(
+    await runCli(
+      [
+        'edge',
+        'connect-local',
+        '--home',
+        'home-1',
+        '--endpoint',
+        'https://edge.example.test:7341',
+        '--json',
+      ],
+      deps,
+    ),
+    0,
+  );
+  assert.deepEqual(calls, {
+    homeId: 'home-1',
+    endpoint: 'https://edge.example.test:7341',
+    token: 'edge-local-token-that-must-not-be-printed',
+  });
+  assert.deepEqual(JSON.parse(content(deps.stdout)), {
+    home_id: 'home-1',
+    endpoint: 'https://edge.example.test:7341',
+  });
+  assert.doesNotMatch(
+    content(deps.stdout) + content(deps.stderr),
+    /edge-local-token-that-must-not-be-printed/u,
+  );
+
+  const stdinCalls: string[] = [];
+  const stdinControl = {
+    endpoint: 'https://control.example.test',
+    connectLocalEdge: async (
+      homeId: string,
+      endpoint: string,
+      token: string,
+    ) => {
+      stdinCalls.push(token);
+      return {homeId, endpoint};
+    },
+  } as unknown as ManagedHomeClient;
+  const stdinDeps = await dependencies(stdinControl);
+  (
+    stdinDeps.stdin as unknown as PassThrough
+  ).end('stdin-edge-token-that-must-remain-private\n');
+  assert.equal(
+    await runCli(
+      [
+        'edge',
+        'connect-local',
+        '--home',
+        'home-1',
+        '--endpoint',
+        'https://edge.example.test:7341',
+        '--token-stdin',
+        '--json',
+      ],
+      stdinDeps,
+    ),
+    0,
+  );
+  assert.deepEqual(stdinCalls, [
+    'stdin-edge-token-that-must-remain-private',
+  ]);
+  assert.doesNotMatch(
+    content(stdinDeps.stdout) + content(stdinDeps.stderr),
+    /stdin-edge-token-that-must-remain-private/u,
+  );
+
+  const argvDeps = await dependencies(control);
+  assert.equal(
+    await runCli(
+      [
+        'edge',
+        'connect-local',
+        '--home',
+        'home-1',
+        '--endpoint',
+        'https://edge.example.test:7341',
+        '--token',
+        'argv-token-must-be-rejected',
+      ],
+      argvDeps,
+    ),
+    2,
+  );
+  const argvError = content(argvDeps.stderr);
+  assert.match(argvError, /unknown option '--token'/u);
+  assert.doesNotMatch(argvError, /argv-token-must-be-rejected/u);
+});
+
+test('Home Assistant setup accepts credentials only from stdin and emits redacted status', async () => {
+  const configured: {
+    input?: {baseUrl: string; accessToken: string};
+    homeId: string | undefined;
+  } = {homeId: undefined};
+  const control = {
+    endpoint: 'https://control.example.test',
+    configureHomeAssistant: async (
+      input: {baseUrl: string; accessToken: string},
+      homeId?: string,
+    ) => {
+      configured.input = input;
+      configured.homeId = homeId;
+      return {
+        configured: true,
+        connected: true,
+        state: 'online' as const,
+        reconnectAttempt: 0,
+      };
+    },
+  } as unknown as ManagedHomeClient;
+  const deps = await dependencies(control);
+  const secret = 'home-assistant-token-that-must-never-be-printed';
+  (deps.stdin as unknown as PassThrough).end(JSON.stringify({
+    base_url: 'http://homeassistant.local:8123',
+    access_token: secret,
+  }));
+  assert.equal(
+    await runCli(
+      [
+        'edge',
+        'home-assistant',
+        '--config-stdin',
+        '--home',
+        'home-1',
+        '--json',
+      ],
+      deps,
+    ),
+    0,
+  );
+  assert.deepEqual(configured, {
+    input: {
+      baseUrl: 'http://homeassistant.local:8123',
+      accessToken: secret,
+    },
+    homeId: 'home-1',
+  });
+  assert.deepEqual(JSON.parse(content(deps.stdout)), {
+    configured: true,
+    connected: true,
+    state: 'online',
+    reconnect_attempt: 0,
+  });
+  assert.doesNotMatch(
+    content(deps.stdout) + content(deps.stderr),
+    /home-assistant-token-that-must-never-be-printed/u,
+  );
+
+  const help = await dependencies(control);
+  assert.equal(
+    await runCli(['edge', 'home-assistant', '--help'], help),
+    0,
+  );
+  const helpText = content(help.stdout);
+  assert.match(helpText, /--config-stdin/u);
+  assert.doesNotMatch(helpText, /--(?:url|token|password)\b/u);
+});
+
+test('mobile pairing and camera source stdin produce stable redacted JSON', async () => {
+  const sourceCalls: unknown[] = [];
+  const camera = {
+    id: 'camera-authored-1',
+    homeId: 'home-1',
+    name: 'Backyard',
+    state: 'connecting' as const,
+    sourceKind: 'rtsp' as const,
+    profile: 'manual' as const,
+    calibrated: false,
+    reprojectionError: null,
+    cloudInferenceEnabled: false,
+    inferenceFps: 5,
+    lastFrameAt: null,
+  };
+  const control = {
+    endpoint: 'https://control.example.test',
+    createMobilePairing: async () => ({
+      homeId: 'home-1',
+      endpoint: 'https://edge.example.test:7341',
+      pairingId: 'pairing-1',
+      pairingCode: 'ABCD-EFGH',
+      expiresAt: '2026-07-20T01:05:00.000Z',
+      edgeFingerprint: 'a'.repeat(64),
+    }),
+    lightCandidates: async () => ({
+      lights: [
+        {
+          entityId: 'light.back_patio',
+          name: 'Back Patio',
+          reportedState: 'off' as const,
+          connected: true,
+          observedAt: 1_753_000_000_000,
+        },
+      ],
+      source: 'local_edge' as const,
+      edgeEndpoint: 'https://edge.example.test:7341',
+    }),
+    connectCamera: async (
+      cameraId: string,
+      source: unknown,
+      homeId?: string,
+    ) => {
+      sourceCalls.push({cameraId, source, homeId});
+      return {
+        camera,
+        localEdge: {
+          homeId: 'home-1',
+          endpoint: 'https://edge.example.test:7341',
+        },
+        edgeState: 'offline' as const,
+      };
+    },
+  } as unknown as ManagedHomeClient;
+
+  const mobile = await dependencies(control);
+  assert.equal(
+    await runCli(
+      ['edge', 'mobile-pair', '--home', 'home-1', '--json'],
+      mobile,
+    ),
+    0,
+  );
+  assert.deepEqual(JSON.parse(content(mobile.stdout)), {
+    home_id: 'home-1',
+    endpoint: 'https://edge.example.test:7341',
+    pairing_id: 'pairing-1',
+    pairing_code: 'ABCD-EFGH',
+    expires_at: '2026-07-20T01:05:00.000Z',
+    edge_fingerprint: 'a'.repeat(64),
+  });
+
+  const candidates = await dependencies(control);
+  assert.equal(
+    await runCli(
+      ['lights', 'candidates', '--home', 'home-1', '--json'],
+      candidates,
+    ),
+    0,
+  );
+  assert.deepEqual(JSON.parse(content(candidates.stdout)), {
+    lights: [
+      {
+        entity_id: 'light.back_patio',
+        name: 'Back Patio',
+        reported_state: 'off',
+        connected: true,
+        observed_at: 1_753_000_000_000,
+      },
+    ],
+    source: 'local_edge',
+    edge_endpoint: 'https://edge.example.test:7341',
+  });
+
+  const cameras = await dependencies(control);
+  const secretSource =
+    '{"source_address":"rtsp://camera.local/live","username":"operator","password":"very-secret-camera-password","profile_token":"low"}';
+  (cameras.stdin as unknown as PassThrough).end(secretSource);
+  assert.equal(
+    await runCli(
+      [
+        'cameras',
+        'connect',
+        'camera-authored-1',
+        '--source-stdin',
+        '--home',
+        'home-1',
+        '--json',
+      ],
+      cameras,
+    ),
+    0,
+  );
+  assert.deepEqual(sourceCalls, [
+    {
+      cameraId: 'camera-authored-1',
+      source: {
+        sourceAddress: 'rtsp://camera.local/live',
+        username: 'operator',
+        password: 'very-secret-camera-password',
+        profileToken: 'low',
+      },
+      homeId: 'home-1',
+    },
+  ]);
+  const output = content(cameras.stdout);
+  assert.deepEqual(JSON.parse(output), {
+    camera: {
+      id: 'camera-authored-1',
+      home_id: 'home-1',
+      name: 'Backyard',
+      state: 'connecting',
+      source_kind: 'rtsp',
+      profile: 'manual',
+      calibrated: false,
+      reprojection_error: null,
+      cloud_inference_enabled: false,
+      inference_fps: 5,
+      last_frame_at: null,
+    },
+    local_edge: {
+      home_id: 'home-1',
+      endpoint: 'https://edge.example.test:7341',
+    },
+    edge_state: 'offline',
+  });
+  assert.doesNotMatch(output + content(cameras.stderr), /camera\.local|operator|very-secret/u);
+
+  const help = await dependencies(control);
+  assert.equal(
+    await runCli(['cameras', 'connect', '--help'], help),
+    0,
+  );
+  const helpText = content(help.stdout);
+  assert.match(helpText, /<camera-id>.*--source-stdin/su);
+  assert.doesNotMatch(helpText, /--(?:url|username|password|token)\b/u);
 });

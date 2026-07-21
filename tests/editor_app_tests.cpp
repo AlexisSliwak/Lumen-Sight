@@ -4,7 +4,9 @@
 #include <cmath>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -359,6 +361,453 @@ void testWindowTitleUsesUtf8ProjectName() {
     std::filesystem::remove_all(projectPath);
 }
 
+void testManagedTargetRejectsSecretsAndIncompleteRouting() {
+    const lumen::EditorManagedTarget target =
+        lumen::validateEditorManagedTarget(
+            "home-123", "https://control.example.test/api/v2");
+    require(
+        target.homeId == "home-123"
+            && target.endpoint
+                == "https://control.example.test/api/v2",
+        "managed editor routing should preserve a credential-free target");
+
+    const auto rejects = [](const std::string& endpoint) {
+        try {
+            static_cast<void>(lumen::validateEditorManagedTarget(
+                "home-123", endpoint));
+            return false;
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+    };
+    require(
+        rejects("https://user:secret@control.example.test")
+            && rejects("https://control.example.test?token=secret")
+            && rejects("http://control.example.test")
+            && rejects("file:///tmp/runtime"),
+        "argv endpoint validation must reject credentials and "
+        "unencrypted remote or non-network schemes");
+    require(
+        lumen::validateEditorManagedTarget(
+            "home-123", "http://127.0.0.1:8787")
+                .endpoint
+            == "http://127.0.0.1:8787",
+        "loopback HTTP should remain available for local development");
+}
+
+void testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld() {
+    lumen::SpatialWorld world = lumen::defaultEditorHome();
+    lumen::Section section;
+    section.id = "blind-hall";
+    section.name = "Blind Hall";
+    section.polygon = {
+        {-1.0, 0.0, -1.0},
+        {1.0, 0.0, -1.0},
+        {1.0, 0.0, 1.0},
+        {-1.0, 0.0, 1.0},
+    };
+    section.minY = 0.0;
+    section.maxY = 2.5;
+    section.coverage = lumen::SectionCoverage::Blind;
+    section.confirmed = true;
+    world.sections.emplace(section.id, section);
+
+    lumen::CameraDefinition camera;
+    camera.id = "front-camera";
+    camera.position = {0.0, 2.2, -3.0};
+    camera.frustumBounds = {
+        {-2.0, 0.0, -2.0},
+        {2.0, 2.5, 3.0},
+    };
+    world.cameraDefinitions.emplace(camera.id, camera);
+
+    lumen::Zone zone;
+    zone.id = "hall-zone";
+    zone.bounds = {{-1.0, 0.0, -1.0}, {1.0, 2.5, 1.0}};
+    zone.sectionId = section.id;
+    world.lightZones.emplace(zone.id, zone);
+
+    lumen::EditorApplication application(std::move(world));
+    application.attachManagedHome({
+        "home-123", "https://control.example.test",
+    });
+    require(
+        application.readOnly(),
+        "a managed home must start read-only until a runtime is reachable");
+
+    const std::uint64_t authoredRevision =
+        application.snapshot().revision;
+    const std::size_t authoredEntityCount =
+        application.snapshot().world->entities.size();
+    auto initial =
+        std::make_shared<lumen::EditorLiveRuntimeSnapshot>();
+    initial->homeId = "home-123";
+    initial->worldRevision = 7;
+    initial->configRevision = 11;
+    initial->eventSequence = 20;
+    initial->lifecycle = "shadow";
+    initial->edgeReachable = true;
+    initial->tracks.push_back({
+        "track-1",
+        {0.2, 0.0, 0.3},
+        {1.0, 0.0, 0.0},
+        lumen::Posture::Walking,
+        0.94,
+        {"front-camera"},
+    });
+    initial->cameras.push_back({
+        "front-camera",
+        "Front Camera",
+        lumen::EditorCameraHealth::Online,
+        true,
+        0.42,
+        false,
+    });
+    initial->sections.push_back({
+        "blind-hall",
+        "Blind Hall",
+        lumen::SectionKind::Indoor,
+        lumen::SectionCoverage::Blind,
+        2,
+        1,
+        true,
+    });
+    initial->zones.push_back({
+        "hall-zone",
+        lumen::LightState::On,
+        true,
+        {lumen::ActivationReason::BlindOccupancy},
+    });
+    initial->lights.push_back({
+        "hall-light",
+        "Hall Light",
+        true,
+        lumen::ReportedLightState::Off,
+        true,
+        lumen::AutomationMode::Auto,
+        lumen::ActivationReason::BlindOccupancy,
+        "2026-07-19T12:00:00Z",
+    });
+
+    require(
+        application.ingestRuntimeSnapshot(initial)
+            == lumen::EditorRuntimeIngestResult::Applied,
+        "the first complete live snapshot should be accepted");
+    require(
+        !application.readOnly(),
+        "a reachable edge should enable managed editing");
+    initial->tracks.front().id = "mutated-by-caller";
+    require(
+        application.liveRuntime()->tracks.front().id == "track-1",
+        "runtime ingestion must retain an immutable owned copy");
+    require(
+        application.snapshot().revision == authoredRevision
+            && application.snapshot().world->entities.size()
+                == authoredEntityCount
+            && !application.dirty(),
+        "live tracks and telemetry must not mutate or dirty authored state");
+
+    const lumen::EditorSceneFrame& frame = application.renderFrame();
+    require(
+        frame.liveRuntime
+            && frame.liveRuntime->eventSequence == 20
+            && !frame.managedReadOnly,
+        "render frames should expose the immutable live snapshot");
+    require(
+        frame.liveRuntime->lights.front().desiredOn
+            && frame.liveRuntime->lights.front().reported
+                == lumen::ReportedLightState::Off,
+        "the editor must preserve desired and reported light state "
+        "independently");
+    require(
+        std::any_of(
+            frame.overlays.begin(), frame.overlays.end(),
+            [](const lumen::EditorOverlayCommand& overlay) {
+                return overlay.text.find("PEOPLE 2")
+                           != std::string::npos
+                    || overlay.text.find("TRACK track-1")
+                           != std::string::npos
+                    || overlay.text.find("blind_occupancy")
+                           != std::string::npos;
+            }),
+        "live occupancy, tracks, and activation reasons should be "
+        "viewport-visible");
+
+    auto wrongHome =
+        std::make_shared<lumen::EditorLiveRuntimeSnapshot>(*initial);
+    wrongHome->homeId = "another-home";
+    wrongHome->eventSequence = 21;
+    require(
+        application.ingestRuntimeSnapshot(wrongHome)
+            == lumen::EditorRuntimeIngestResult::WrongHome
+            && application.liveRuntime()->eventSequence == 20,
+        "home-scoped runtime state must never cross home boundaries");
+
+    auto gap =
+        std::make_shared<lumen::EditorLiveRuntimeSnapshot>(
+            *application.liveRuntime());
+    gap->eventSequence = 22;
+    require(
+        application.ingestRuntimeEvent({
+            "home-123", 22, gap,
+        }) == lumen::EditorRuntimeIngestResult::NeedsResync,
+        "an event sequence gap must force a full resync");
+    require(
+        application.runtimeResyncRequired()
+            && application.readOnly(),
+        "a sequence gap must make optimistic editing read-only");
+    require(
+        application.ingestRuntimeSnapshot(gap)
+            == lumen::EditorRuntimeIngestResult::Applied
+            && !application.runtimeResyncRequired(),
+        "a complete snapshot should clear the sequence-gap latch");
+
+    const std::filesystem::path cached =
+        std::filesystem::temp_directory_path()
+        / "managed-editor-cache-test.lumenworld";
+    application.acceptManagedSave(cached);
+    require(
+        !application.dirty()
+            && application.projectPath() == cached,
+        "a confirmed managed upload should acknowledge the current "
+        "snapshot and cache path");
+    application.requireManagedWorldReload();
+    require(
+        application.runtimeResyncRequired()
+            && application.readOnly(),
+        "an optimistic save conflict must latch managed editing read-only");
+    require(
+        application.ingestRuntimeSnapshot(gap)
+            == lumen::EditorRuntimeIngestResult::Applied
+            && application.readOnly(),
+        "runtime metadata alone must not clear a stale authored-world "
+        "save conflict");
+
+    auto offline =
+        std::make_shared<lumen::EditorLiveRuntimeSnapshot>(*gap);
+    offline->eventSequence = 23;
+    offline->edgeReachable = false;
+    offline->cloudReachable = false;
+    require(
+        application.ingestRuntimeEvent({
+            "home-123", 23, offline,
+        }) == lumen::EditorRuntimeIngestResult::Applied
+            && application.readOnly(),
+        "a managed home must become read-only when cloud and edge are "
+        "both unreachable");
+}
+
+void testManagedSchemaRecordsAreFirstClassEditorTransactions() {
+    lumen::SpatialWorld empty;
+    empty.id = "empty-managed-home";
+    lumen::EditorApplication application(std::move(empty));
+    lumen::EditorSession& editor = application.session();
+
+    lumen::PropertyBoundary boundary;
+    boundary.polygon = {
+        {-6.0, 0.0, -5.0},
+        {6.0, 0.0, -5.0},
+        {6.0, 0.0, 5.0},
+        {-6.0, 0.0, 5.0},
+    };
+    boundary.minY = 0.0;
+    boundary.maxY = 4.0;
+    boundary.offPropertyBufferM = 2.0;
+    editor.setPropertyBoundary(boundary);
+
+    lumen::Section section;
+    section.id = "house";
+    section.name = "House";
+    section.polygon = {
+        {-5.0, 0.0, -4.0},
+        {5.0, 0.0, -4.0},
+        {5.0, 0.0, 4.0},
+        {-5.0, 0.0, 4.0},
+    };
+    section.minY = 0.0;
+    section.maxY = 3.0;
+    section.coverage = lumen::SectionCoverage::Blind;
+    section.occupancyPolicy =
+        lumen::OccupancyPolicy::InferFromPortals;
+    editor.setSection(section);
+
+    lumen::CameraDefinition camera;
+    camera.id = "camera-front";
+    camera.position = {0.0, 2.5, -4.5};
+    camera.frustumBounds =
+        {{-4.0, 0.0, -4.0}, {4.0, 3.0, 4.0}};
+    camera.coveredSectionIds = {"house"};
+    editor.setCameraDefinition(camera);
+
+    lumen::Portal portal;
+    portal.id = "front-exit";
+    portal.fromSectionId = "house";
+    portal.bounds =
+        {{-0.6, 0.0, -4.1}, {0.6, 2.4, -3.9}};
+    portal.expectedCameraIds = {"camera-front"};
+    editor.setPortal(portal);
+
+    lumen::LightFixture fixture;
+    fixture.id = "light-entry";
+    fixture.displayName = "Entry Light";
+    fixture.entityBindingId = "ha-light-entry";
+    editor.setLightFixture(fixture);
+
+    lumen::Zone zone;
+    zone.id = "zone-entry";
+    zone.bounds =
+        {{-2.0, 0.0, -4.0}, {2.0, 2.8, 0.0}};
+    zone.sectionId = "house";
+    editor.setLightZone(zone);
+    editor.setLightAssignment(
+        "zone-entry", "light-entry", true);
+
+    fixture =
+        application.snapshot().world->lightFixtures.at(
+            "light-entry");
+    fixture.managed = true;
+    editor.setLightFixture(fixture);
+
+    const lumen::WorldSnapshot authored =
+        application.snapshot();
+    require(
+        authored.revision == 8
+            && authored.world->propertyBoundary.has_value()
+            && authored.world->sections.contains("house")
+            && authored.world->portals.contains("front-exit")
+            && authored.world->cameraDefinitions.contains(
+                "camera-front")
+            && authored.world->lightZones.at("zone-entry")
+                .fixtureIds
+                == std::vector<std::string>{"light-entry"}
+            && authored.world->lightFixtures.at("light-entry")
+                .zoneIds
+                == std::vector<std::string>{"zone-entry"},
+        "an empty v3 project should author every managed record "
+        "as undoable world transactions");
+    const lumen::EditorSceneFrame& authoredFrame =
+        application.renderFrame();
+    require(
+        std::any_of(
+            authoredFrame.overlays.begin(),
+            authoredFrame.overlays.end(),
+            [](const lumen::EditorOverlayCommand& overlay) {
+                return overlay.text.find("AUTHORED CAMERA")
+                           != std::string::npos
+                    || overlay.text.find("PORTAL")
+                           != std::string::npos;
+            }),
+        "authored managed records should be visible before live "
+        "runtime state exists");
+
+    section =
+        authored.world->sections.at("house");
+    section.name = "Main House";
+    section.confirmed = true;
+    editor.setSection(section);
+    require(
+        application.snapshot().world->sections.at("house").name
+                == "Main House"
+            && application.store().canUndo(),
+        "managed records should be editable and undoable");
+    application.undo();
+    require(
+        application.snapshot().world->sections.at("house").name
+            == "House",
+        "undo should restore a managed record edit");
+    application.redo();
+
+    editor.removeCameraDefinition("camera-front");
+    require(
+        !application.snapshot().world->cameraDefinitions.contains(
+            "camera-front")
+            && application.snapshot().world->portals.at(
+                "front-exit").expectedCameraIds.empty()
+            && !application.snapshot().world->portals.at(
+                "front-exit").confirmed,
+        "removing a camera should atomically clear portal coverage");
+    editor.removeLightFixture("light-entry");
+    require(
+        application.snapshot().world->lightZones.at("zone-entry")
+                .fixtureIds.empty()
+            && !application.snapshot().world->lightZones.at(
+                "zone-entry").confirmed,
+        "removing a fixture should atomically clear zone mappings");
+}
+
+void testOpeningLegacyProjectImportsSeparateV3Copy() {
+    const std::filesystem::path source =
+        std::filesystem::temp_directory_path()
+        / "lumen_editor_legacy_open.lumenworld";
+    const std::filesystem::path expectedCopy =
+        std::filesystem::temp_directory_path()
+        / "lumen_editor_legacy_open-v3.lumenworld";
+    const std::filesystem::path collisionCopy =
+        std::filesystem::temp_directory_path()
+        / "lumen_editor_legacy_open-v3-2.lumenworld";
+    std::error_code ignored;
+    std::filesystem::remove_all(source, ignored);
+    std::filesystem::remove_all(expectedCopy, ignored);
+    std::filesystem::remove_all(collisionCopy, ignored);
+
+    lumen::InMemoryWorldStore sourceStore(
+        lumen::defaultEditorHome());
+    lumen::WorldProjectStore::save(
+        source, sourceStore.snapshot());
+    const std::filesystem::path manifestPath =
+        source / "manifest.json";
+    std::ifstream input(manifestPath, std::ios::binary);
+    std::ostringstream buffer;
+    buffer << input.rdbuf();
+    std::string legacyManifest = buffer.str();
+    const std::size_t schema =
+        legacyManifest.find("\"schema_version\": 3");
+    require(
+        schema != std::string::npos,
+        "test source should start as schema v3");
+    legacyManifest.replace(
+        schema, std::string("\"schema_version\": 3").size(),
+        "\"schema_version\": 2");
+    {
+        std::ofstream output(
+            manifestPath,
+            std::ios::binary | std::ios::trunc);
+        output << legacyManifest;
+    }
+
+    lumen::EditorApplication application;
+    require(
+        application.openProject(source),
+        "the editor should import a legacy project");
+    require(
+        application.projectPath() == expectedCopy
+            && application.legacyImportSource()
+            && *application.legacyImportSource() == source
+            && lumen::WorldProjectStore::schemaVersion(
+                expectedCopy) == 3,
+        "legacy open should switch editing to a separate v3 sibling");
+    std::ifstream preservedInput(
+        manifestPath, std::ios::binary);
+    std::ostringstream preserved;
+    preserved << preservedInput.rdbuf();
+    require(
+        preserved.str() == legacyManifest
+            && lumen::WorldProjectStore::schemaVersion(source) == 2,
+        "legacy import must preserve the original source byte-for-byte");
+    lumen::EditorApplication secondApplication;
+    require(
+        secondApplication.openProject(source)
+            && secondApplication.projectPath() == collisionCopy
+            && lumen::WorldProjectStore::schemaVersion(
+                collisionCopy) == 3,
+        "legacy import should allocate a numeric suffix without "
+        "overwriting an existing v3 copy");
+
+    std::filesystem::remove_all(source, ignored);
+    std::filesystem::remove_all(expectedCopy, ignored);
+    std::filesystem::remove_all(collisionCopy, ignored);
+}
+
 } // namespace
 
 int main() {
@@ -371,6 +820,10 @@ int main() {
         testComponentHighlightsAreDerivedFromSelectedVertices();
         testLightZonesAndDensityPathsAreExplicitlyVisualized();
         testWindowTitleUsesUtf8ProjectName();
+        testManagedTargetRejectsSecretsAndIncompleteRouting();
+        testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld();
+        testManagedSchemaRecordsAreFirstClassEditorTransactions();
+        testOpeningLegacyProjectImportsSeparateV3Copy();
         std::cout << "editor app tests passed\n";
         return 0;
     } catch (const std::exception& error) {

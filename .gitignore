@@ -6,6 +6,8 @@
 /.cache/
 /node_modules/
 /dist/
+**/node_modules/
+**/dist/
 *.trace.jsonl
 *.lumenworld/cache/
 *.lumenworld/captures/
@@ -42,3 +44,4 @@ Thumbs.db
 *.pem
 *.key
 credentials.json
+/e2e/rollout/.runtime/

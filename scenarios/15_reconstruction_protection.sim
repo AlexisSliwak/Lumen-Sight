@@ -1,0 +1,50 @@
+# Automatic reconstruction may change only reconstructed voxels and structural
+# surfaces. Authored topology, cameras, zones, fixtures, bindings, and policy
+# edits reject the entire patch.
+world min=0,0,0 max=5,5,5
+camera id=cam pos=0,1,0
+zone id=zone min=3,0,0 max=4,2,1 category=task on_ms=0 off_ms=2s
+
+at 0 patch id=camera-edit confidence=0.99 frames=30 span=3s \
+    viewpoints=2 metric_depth=false pose_stable=true edit_kind=camera
+at 0 expect patch=rejected revision=0
+
+at 500ms patch id=zone-edit confidence=0.99 frames=30 span=3s \
+    viewpoints=2 metric_depth=false pose_stable=true edit_kind=zone
+at 500ms expect patch=rejected revision=0
+
+at 1s patch id=fixture-edit confidence=0.99 frames=30 span=3s \
+    viewpoints=2 metric_depth=false pose_stable=true edit_kind=fixture
+at 1s expect patch=rejected revision=0
+
+at 1500ms patch id=topology-edit confidence=0.99 frames=30 span=3s \
+    viewpoints=2 metric_depth=false pose_stable=true edit_kind=section
+at 1500ms expect patch=rejected revision=0
+
+at 2s patch id=portal-edit confidence=0.99 frames=30 span=3s \
+    viewpoints=2 metric_depth=false pose_stable=true edit_kind=portal
+at 2s expect patch=rejected revision=0
+
+# Generic authored entities carry protected device bindings, while labels
+# represent authored automation policy. Neither may enter an automatic patch.
+at 2500ms patch id=device-binding-edit confidence=0.99 frames=30 span=3s \
+    viewpoints=2 metric_depth=false pose_stable=true edit_kind=entity
+at 2500ms expect patch=rejected revision=0
+
+at 3s patch id=policy-edit confidence=0.99 frames=30 span=3s \
+    viewpoints=2 metric_depth=false pose_stable=true edit_kind=label
+at 3s expect patch=rejected revision=0
+
+at 3500ms patch id=rgb-single-view confidence=0.99 frames=30 span=3s \
+    viewpoints=1 metric_depth=false pose_stable=true edit_kind=voxel edits=2
+at 3500ms expect patch=pending revision=0
+
+at 4s patch id=rgb-unstable-pose confidence=0.99 frames=30 span=3s \
+    viewpoints=2 metric_depth=false pose_stable=false edit_kind=voxel edits=2
+at 4s expect patch=pending revision=0
+
+# The edge adapter supplies relative RGB depth here only after its independent
+# pose, baseline, photometric-consistency, and metric-scale gates have passed.
+at 4500ms patch id=valid-voxels confidence=0.99 frames=30 span=3s \
+    viewpoints=2 metric_depth=false pose_stable=true edit_kind=voxel edits=2
+at 4500ms expect patch=committed revision=1

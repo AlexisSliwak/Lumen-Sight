@@ -1,0 +1,420 @@
+syntax = "proto3";
+
+package lumen.protocol.v2;
+
+// Protocol v2 is transport framing, not a dependency of lumen_core. Generated
+// clients are linked only by the cloud, edge, editor-client, and mobile
+// adapters.
+
+message Vec3 {
+  double x = 1;
+  double y = 2;
+  double z = 3;
+}
+
+message Pose {
+  Vec3 position = 1;
+  Vec3 rotation_euler_degrees = 2;
+}
+
+message CameraIntrinsics {
+  uint32 width = 1;
+  uint32 height = 2;
+  double focal_x = 3;
+  double focal_y = 4;
+  double principal_x = 5;
+  double principal_y = 6;
+  double near_m = 7;
+  double far_m = 8;
+}
+
+enum HomeLifecycle {
+  HOME_LIFECYCLE_UNSPECIFIED = 0;
+  HOME_LIFECYCLE_DRAFT = 1;
+  HOME_LIFECYCLE_SHADOW = 2;
+  HOME_LIFECYCLE_ACTIVE = 3;
+  HOME_LIFECYCLE_DEGRADED = 4;
+}
+
+enum CameraConnectionState {
+  CAMERA_CONNECTION_STATE_UNSPECIFIED = 0;
+  CAMERA_CONNECTION_STATE_DISCOVERING = 1;
+  CAMERA_CONNECTION_STATE_CONNECTING = 2;
+  CAMERA_CONNECTION_STATE_ONLINE = 3;
+  CAMERA_CONNECTION_STATE_DEGRADED = 4;
+  CAMERA_CONNECTION_STATE_OFFLINE = 5;
+  CAMERA_CONNECTION_STATE_AUTH_ERROR = 6;
+}
+
+enum ReportedLightState {
+  REPORTED_LIGHT_STATE_UNSPECIFIED = 0;
+  REPORTED_LIGHT_STATE_OFF = 1;
+  REPORTED_LIGHT_STATE_ON = 2;
+  REPORTED_LIGHT_STATE_UNKNOWN = 3;
+  REPORTED_LIGHT_STATE_UNAVAILABLE = 4;
+}
+
+enum LightOverrideMode {
+  LIGHT_OVERRIDE_MODE_UNSPECIFIED = 0;
+  LIGHT_OVERRIDE_MODE_AUTO = 1;
+  LIGHT_OVERRIDE_MODE_FORCED_ON = 2;
+  LIGHT_OVERRIDE_MODE_FORCED_OFF = 3;
+  LIGHT_OVERRIDE_MODE_EXTERNAL = 4;
+}
+
+enum ZoneTransitionState {
+  ZONE_TRANSITION_STATE_UNSPECIFIED = 0;
+  ZONE_TRANSITION_STATE_OFF = 1;
+  ZONE_TRANSITION_STATE_PENDING_ON = 2;
+  ZONE_TRANSITION_STATE_ON = 3;
+  ZONE_TRANSITION_STATE_PENDING_OFF = 4;
+}
+
+enum SectionOccupancyConfidence {
+  SECTION_OCCUPANCY_CONFIDENCE_UNSPECIFIED = 0;
+  SECTION_OCCUPANCY_CONFIDENCE_CONFIRMED = 1;
+  SECTION_OCCUPANCY_CONFIDENCE_UNCERTAIN = 2;
+}
+
+enum HouseholdRole {
+  HOUSEHOLD_ROLE_UNSPECIFIED = 0;
+  HOUSEHOLD_ROLE_OWNER = 1;
+  HOUSEHOLD_ROLE_MANAGER = 2;
+  HOUSEHOLD_ROLE_VIEWER = 3;
+}
+
+enum SectionClassification {
+  SECTION_CLASSIFICATION_UNSPECIFIED = 0;
+  SECTION_CLASSIFICATION_INDOOR = 1;
+  SECTION_CLASSIFICATION_OUTDOOR_PROPERTY = 2;
+}
+
+enum CaptureSessionState {
+  CAPTURE_SESSION_STATE_UNSPECIFIED = 0;
+  CAPTURE_SESSION_STATE_OPEN = 1;
+  CAPTURE_SESSION_STATE_FINISHED = 2;
+  CAPTURE_SESSION_STATE_CANCELLED = 3;
+}
+
+message HomeSummary {
+  string home_id = 1;
+  string household_id = 2;
+  string name = 3;
+  HomeLifecycle lifecycle = 4;
+  uint64 world_revision = 5;
+  uint64 config_revision = 6;
+  uint64 event_sequence = 7;
+  HouseholdRole role = 8;
+}
+
+message EdgeStatus {
+  string home_id = 1;
+  string edge_id = 2;
+  bool connected = 3;
+  bool active_lease = 4;
+  string version = 5;
+  sint64 observed_at_unix_ms = 6;
+  string diagnostic = 7;
+}
+
+message CameraStatus {
+  string home_id = 1;
+  string camera_id = 2;
+  string name = 3;
+  CameraConnectionState connection = 4;
+  bool calibrated = 5;
+  bool cloud_inference_enabled = 6;
+  bool cloud_inference_active = 7;
+  sint64 observed_at_unix_ms = 8;
+  string diagnostic = 9;
+}
+
+message SectionOccupancy {
+  string home_id = 1;
+  string section_id = 2;
+  string name = 3;
+  uint32 count = 4;
+  SectionOccupancyConfidence confidence = 5;
+  sint64 last_evidence_monotonic_ms = 6;
+  sint64 outdoor_expiry_monotonic_ms = 7;
+  SectionClassification classification = 8;
+  bool inferred_occupancy_enabled = 9;
+}
+
+message ZoneRuntimeState {
+  string home_id = 1;
+  string zone_id = 2;
+  ZoneTransitionState transition = 3;
+  repeated string activation_reasons = 4;
+}
+
+message LightRuntimeState {
+  string home_id = 1;
+  string light_id = 2;
+  string name = 3;
+  bool desired_on = 4;
+  ReportedLightState reported = 5;
+  LightOverrideMode override_mode = 6;
+  bool connected = 7;
+  string last_reason = 8;
+  sint64 observed_at_unix_ms = 9;
+  repeated string zone_ids = 10;
+  bool outside = 11;
+  bool inferred_occupancy_eligible = 12;
+}
+
+message RuntimeSnapshot {
+  string home_id = 1;
+  uint64 world_revision = 2;
+  uint64 config_revision = 3;
+  uint64 event_sequence = 4;
+  HomeLifecycle lifecycle = 5;
+  EdgeStatus edge = 6;
+  repeated CameraStatus cameras = 7;
+  repeated SectionOccupancy occupancy = 8;
+  repeated ZoneRuntimeState zones = 9;
+  repeated LightRuntimeState lights = 10;
+}
+
+message RuntimeEvent {
+  string home_id = 1;
+  uint64 sequence = 2;
+  uint64 world_revision = 3;
+  uint64 config_revision = 4;
+  sint64 emitted_at_unix_ms = 5;
+  string kind = 6;
+  oneof payload {
+    EdgeStatus edge = 10;
+    CameraStatus camera = 11;
+    SectionOccupancy occupancy = 12;
+    ZoneRuntimeState zone = 13;
+    LightRuntimeState light = 14;
+    WorldSnapshotAvailable world = 15;
+    PreviewBatch preview = 16;
+    RuntimeSnapshot snapshot = 17;
+    bytes adapter_payload_json = 18;
+  }
+}
+
+message StreamReady {
+  string home_id = 1;
+  uint64 latest_sequence = 2;
+  uint32 reconnect_after_seconds = 3;
+}
+
+message ResyncRequired {
+  string home_id = 1;
+  uint64 expected_sequence = 2;
+  uint64 latest_sequence = 3;
+  string reason = 4;
+}
+
+message LiveEnvelope {
+  string home_id = 1;
+  uint64 sequence = 2;
+  oneof payload {
+    RuntimeSnapshot runtime_snapshot = 10;
+    RuntimeEvent runtime_event = 11;
+    StreamReady ready = 12;
+    ResyncRequired resync_required = 13;
+  }
+}
+
+message WorldSnapshotAvailable {
+  string home_id = 1;
+  uint64 world_revision = 2;
+  string content_sha256 = 3;
+  string download_url = 4;
+}
+
+message PreviewVertex {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+  fixed32 rgba = 4;
+}
+
+message ChunkKey {
+  sint64 x = 1;
+  sint64 y = 2;
+  sint64 z = 3;
+  uint32 precision = 4;
+}
+
+message PreviewChunk {
+  uint64 world_revision = 1;
+  ChunkKey chunk = 2;
+  uint32 lod = 3;
+  repeated PreviewVertex vertices = 4;
+  repeated uint32 indices = 5;
+}
+
+message PreviewBatch {
+  string home_id = 1;
+  uint64 world_revision = 2;
+  string batch_id = 3;
+  bool begin = 4;
+  repeated PreviewChunk chunks = 5;
+  bool complete = 6;
+}
+
+message OpenCaptureRequest {
+  string home_id = 1;
+  string capture_id = 2;
+  string device_id = 3;
+  uint64 expected_world_revision = 4;
+}
+
+message CaptureSession {
+  string home_id = 1;
+  string capture_id = 2;
+  CaptureSessionState state = 3;
+  uint64 next_sequence = 4;
+  uint32 maximum_pending_frames = 5;
+  uint32 maximum_chunk_bytes = 6;
+}
+
+message CaptureFrameMetadata {
+  string home_id = 1;
+  string capture_id = 2;
+  string frame_id = 3;
+  uint64 sequence = 4;
+  sint64 monotonic_timestamp_ns = 5;
+  CameraIntrinsics intrinsics = 6;
+  optional Pose world_pose = 7;
+  bool metric_depth = 8;
+  uint64 rgb_bytes = 9;
+  uint64 depth_bytes = 10;
+  string rgb_sha256 = 11;
+  string depth_sha256 = 12;
+}
+
+message CaptureFrameChunk {
+  string home_id = 1;
+  string capture_id = 2;
+  string frame_id = 3;
+  uint64 frame_sequence = 4;
+  uint32 chunk_index = 5;
+  bytes payload = 6;
+  string sha256 = 7;
+  bool final_chunk = 8;
+}
+
+message CaptureFrameAck {
+  string home_id = 1;
+  string capture_id = 2;
+  string frame_id = 3;
+  uint64 frame_sequence = 4;
+  bool accepted = 5;
+  string diagnostic = 6;
+  repeated string chunk_sha256 = 7;
+}
+
+message FinishCaptureRequest {
+  string home_id = 1;
+  string capture_id = 2;
+  uint64 final_sequence = 3;
+  bool cancel = 4;
+}
+
+message EdgeHello {
+  string edge_id = 1;
+  string version = 2;
+  bytes challenge_signature = 3;
+  repeated string cached_home_ids = 4;
+  uint64 resume_after_sequence = 5;
+  repeated EdgeHomeResume homes = 6;
+  uint32 protocol_version = 7;
+}
+
+message EdgeHomeResume {
+  string home_id = 1;
+  uint64 event_sequence = 2;
+  uint64 world_revision = 3;
+  uint64 config_revision = 4;
+}
+
+message EdgeHomeExpectation {
+  string home_id = 1;
+  uint64 expected_sequence = 2;
+  uint64 world_revision = 3;
+  uint64 config_revision = 4;
+}
+
+message EdgeReady {
+  string edge_id = 1;
+  uint32 lease_seconds = 2;
+  repeated EdgeHomeExpectation homes = 3;
+}
+
+message EdgeCommand {
+  string home_id = 1;
+  string idempotency_key = 2;
+  uint64 expected_config_revision = 3;
+  string action = 4;
+  bytes payload_json = 5;
+}
+
+message EdgeCommandResult {
+  string home_id = 1;
+  string idempotency_key = 2;
+  bool ok = 3;
+  bytes result_json = 4;
+  string error_code = 5;
+  string error_message = 6;
+  uint64 config_revision = 7;
+  uint64 event_sequence = 8;
+}
+
+message EdgeOutboxAck {
+  repeated uint64 outbox_ids = 1;
+}
+
+message EdgeResyncRequired {
+  string home_id = 1;
+  uint64 expected_sequence = 2;
+  uint64 world_revision = 3;
+  uint64 config_revision = 4;
+  string reason = 5;
+}
+
+message EdgeLeaseRevoked {
+  string home_id = 1;
+  string reason = 2;
+}
+
+message EdgeError {
+  string code = 1;
+  string message = 2;
+  bool retryable = 3;
+  string home_id = 4;
+  uint64 expected_sequence = 5;
+}
+
+message RuntimeSnapshotAck {
+  string home_id = 1;
+  uint64 event_sequence = 2;
+}
+
+message EdgeEnvelope {
+  string home_id = 1;
+  string edge_id = 2;
+  uint64 sequence = 3;
+  string idempotency_key = 4;
+  uint64 outbox_id = 5;
+  oneof payload {
+    EdgeHello hello = 10;
+    RuntimeSnapshot runtime_snapshot = 11;
+    RuntimeEvent runtime_event = 12;
+    CaptureFrameAck frame_ack = 13;
+    WorldSnapshotAvailable world_snapshot = 14;
+    EdgeReady ready = 15;
+    EdgeCommand command = 16;
+    EdgeCommandResult command_result = 17;
+    EdgeOutboxAck outbox_ack = 18;
+    EdgeResyncRequired resync_required = 19;
+    EdgeLeaseRevoked lease_revoked = 20;
+    EdgeError error = 21;
+    RuntimeSnapshotAck runtime_snapshot_ack = 22;
+  }
+}

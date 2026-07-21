@@ -144,6 +144,11 @@ add_library(lumen_editor_app src/editor_app.cpp)
 target_link_libraries(lumen_editor_app PUBLIC lumen_editor_model)
 lumen_target(lumen_editor_app)
 
+# Archive and transport helpers live in the managed editor adapter, never in
+# the deterministic core.
+add_library(lumen_managed_world src/managed_world.cpp)
+lumen_target(lumen_managed_world)
+
 add_library(lumen_visibility INTERFACE)
 target_link_libraries(lumen_visibility INTERFACE lumen_core lumen_world)
 
@@ -156,6 +161,10 @@ lumen_target(lumen_sim_support)
 add_executable(lumen_sim src/main.cpp)
 target_link_libraries(lumen_sim PRIVATE lumen_sim_support)
 lumen_target(lumen_sim)
+
+add_executable(lumen_edge_oracle src/edge_oracle_main.cpp)
+target_link_libraries(lumen_edge_oracle PRIVATE lumen_world lumen_core)
+lumen_target(lumen_edge_oracle)
 
 add_executable(lumen_editor src/editor_main.cpp)
 target_link_libraries(lumen_editor PRIVATE lumen_editor_model)
@@ -172,6 +181,10 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
     find_package(imgui CONFIG QUIET)
     find_package(volk CONFIG QUIET)
     find_package(VulkanMemoryAllocator CONFIG QUIET)
+    # Binary WebSockets and generated Protobuf remain native editor adapter
+    # dependencies. They are intentionally absent from lumen_core.
+    find_package(CURL 7.86 CONFIG QUIET)
+    find_package(Protobuf CONFIG QUIET)
 
     set(LUMEN_PORTABLE_GRAPHICS_MISSING "")
     if(NOT TARGET SDL3::SDL3)
@@ -179,6 +192,13 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
     endif()
     if(NOT TARGET imgui::imgui)
         list(APPEND LUMEN_PORTABLE_GRAPHICS_MISSING "Dear ImGui")
+    endif()
+    if(NOT TARGET CURL::libcurl)
+        list(APPEND LUMEN_PORTABLE_GRAPHICS_MISSING "libcurl 7.86+")
+    endif()
+    if(NOT TARGET protobuf::libprotobuf
+       OR NOT TARGET protobuf::protoc)
+        list(APPEND LUMEN_PORTABLE_GRAPHICS_MISSING "Protobuf")
     endif()
 
     set(LUMEN_VULKAN_GRAPHICS_MISSING "")
@@ -192,6 +212,58 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
         list(APPEND LUMEN_VULKAN_GRAPHICS_MISSING VMA)
     endif()
     if(NOT LUMEN_PORTABLE_GRAPHICS_MISSING)
+        set(
+            LUMEN_EDITOR_PROTO_GENERATED_DIR
+            "${CMAKE_CURRENT_BINARY_DIR}/generated/editor-protocol")
+        file(MAKE_DIRECTORY "${LUMEN_EDITOR_PROTO_GENERATED_DIR}")
+        set(
+            LUMEN_EDITOR_PROTO_SOURCE
+            "${CMAKE_CURRENT_SOURCE_DIR}/protocol/lumen_v2.proto")
+        set(
+            LUMEN_EDITOR_PROTO_GENERATED_HEADER
+            "${LUMEN_EDITOR_PROTO_GENERATED_DIR}/lumen_v2.pb.h")
+        set(
+            LUMEN_EDITOR_PROTO_GENERATED_SOURCE
+            "${LUMEN_EDITOR_PROTO_GENERATED_DIR}/lumen_v2.pb.cc")
+        add_custom_command(
+            OUTPUT
+                "${LUMEN_EDITOR_PROTO_GENERATED_HEADER}"
+                "${LUMEN_EDITOR_PROTO_GENERATED_SOURCE}"
+            COMMAND
+                "$<TARGET_FILE:protobuf::protoc>"
+                "--proto_path=${CMAKE_CURRENT_SOURCE_DIR}/protocol"
+                "--cpp_out=${LUMEN_EDITOR_PROTO_GENERATED_DIR}"
+                "${LUMEN_EDITOR_PROTO_SOURCE}"
+            DEPENDS
+                "${LUMEN_EDITOR_PROTO_SOURCE}"
+                protobuf::protoc
+            COMMENT
+                "Generating protocol-v2 C++ messages for the editor adapter"
+            VERBATIM)
+        add_library(
+            lumen_editor_protocol_v2_generated STATIC
+            "${LUMEN_EDITOR_PROTO_GENERATED_SOURCE}"
+            "${LUMEN_EDITOR_PROTO_GENERATED_HEADER}")
+        target_include_directories(
+            lumen_editor_protocol_v2_generated
+            SYSTEM PUBLIC "${LUMEN_EDITOR_PROTO_GENERATED_DIR}")
+        target_link_libraries(
+            lumen_editor_protocol_v2_generated
+            PUBLIC protobuf::libprotobuf)
+        target_compile_features(
+            lumen_editor_protocol_v2_generated PUBLIC cxx_std_20)
+
+        add_library(
+            lumen_editor_live_transport
+            src/editor_live_transport.cpp)
+        target_link_libraries(
+            lumen_editor_live_transport
+            PUBLIC lumen_editor_app
+            PRIVATE
+                CURL::libcurl
+                lumen_editor_protocol_v2_generated)
+        lumen_target(lumen_editor_live_transport)
+
         if(NOT LUMEN_VULKAN_GRAPHICS_MISSING)
             target_link_libraries(
                 lumen_editor_renderer PRIVATE
@@ -228,6 +300,8 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
         target_link_libraries(
             lumen_editor_native PRIVATE
                 lumen_editor_app
+                lumen_editor_live_transport
+                lumen_managed_world
                 lumen_editor_graphics
                 lumen_editor_renderer
                 SDL3::SDL3
@@ -247,12 +321,29 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
                 lumen_editor_native PRIVATE
                 LUMEN_SDL_VULKAN_AVAILABLE=0)
         endif()
+        if(WIN32)
+            target_link_libraries(lumen_editor_native PRIVATE crypt32)
+        endif()
         lumen_target(
             lumen_editor_native DYNAMIC_MINGW_RUNTIME)
         if(WIN32)
             set(LUMEN_EDITOR_RUNTIME_DLLS
                 "$<TARGET_RUNTIME_DLLS:lumen_editor_native>")
             if(MINGW)
+                # CMake's TARGET_RUNTIME_DLLS does not currently follow the
+                # indirect zlib dependency of the MinGW libcurl import target.
+                # Keep the editor/tests self-contained instead of relying on a
+                # developer's PATH to provide an ABI-compatible libz.dll.
+                find_file(
+                    LUMEN_ZLIB_RUNTIME_PATH
+                    NAMES libz.dll
+                    PATHS
+                        "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin"
+                    NO_DEFAULT_PATH
+                    REQUIRED)
+                list(APPEND
+                    LUMEN_EDITOR_RUNTIME_DLLS
+                    "${LUMEN_ZLIB_RUNTIME_PATH}")
                 get_filename_component(
                     LUMEN_MINGW_RUNTIME_DIRECTORY
                     "${CMAKE_CXX_COMPILER}"
@@ -375,6 +466,20 @@ if(BUILD_TESTING)
         DISPLAY "World and editor behavior"
         COMMAND lumen_world_tests)
 
+    add_executable(
+        lumen_reconstruct_cli_tests
+        tests/reconstruct_cli_tests.cpp)
+    target_link_libraries(
+        lumen_reconstruct_cli_tests PRIVATE lumen_world)
+    lumen_target(lumen_reconstruct_cli_tests)
+    lumen_register_test(
+        NAME reconstruction_cli_smoke
+        SUITE smoke
+        DISPLAY "Real reconstruction adapter process"
+        COMMAND
+            lumen_reconstruct_cli_tests
+            "$<TARGET_FILE:lumen_reconstruct>")
+
     add_executable(lumen_editor_app_tests tests/editor_app_tests.cpp)
     target_link_libraries(lumen_editor_app_tests PRIVATE lumen_editor_app)
     lumen_target(lumen_editor_app_tests)
@@ -383,6 +488,17 @@ if(BUILD_TESTING)
         SUITE editor
         DISPLAY "Portable graphical editor application"
         COMMAND lumen_editor_app_tests)
+
+    add_executable(
+        lumen_managed_world_tests tests/managed_world_tests.cpp)
+    target_link_libraries(
+        lumen_managed_world_tests PRIVATE lumen_managed_world)
+    lumen_target(lumen_managed_world_tests)
+    lumen_register_test(
+        NAME managed_world
+        SUITE editor
+        DISPLAY "Managed editor world bundle adapter"
+        COMMAND lumen_managed_world_tests)
 
     add_executable(
         lumen_editor_graphics_tests tests/editor_graphics_tests.cpp)
@@ -406,6 +522,61 @@ if(BUILD_TESTING)
         DISPLAY "Renderer batching and unavailable-backend contract"
         COMMAND lumen_editor_renderer_tests)
 
+    if(TARGET lumen_editor_live_transport)
+        add_executable(
+            lumen_editor_live_transport_tests
+            tests/editor_live_transport_tests.cpp)
+        target_link_libraries(
+            lumen_editor_live_transport_tests
+            PRIVATE
+                lumen_editor_live_transport
+                lumen_editor_protocol_v2_generated)
+        lumen_target(lumen_editor_live_transport_tests)
+        lumen_register_test(
+            NAME editor_live_transport
+            SUITE editor
+            DISPLAY "Binary managed editor live transport"
+            COMMAND lumen_editor_live_transport_tests)
+        find_program(LUMEN_NODE_EXECUTABLE NAMES node node.exe)
+        if(LUMEN_NODE_EXECUTABLE)
+            lumen_register_test(
+                NAME editor_live_websocket
+                SUITE editor
+                DISPLAY "Authenticated native editor WebSocket"
+                COMMAND
+                    "${LUMEN_NODE_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_live_websocket_integration.mjs"
+                    "$<TARGET_FILE:lumen_editor_live_transport_tests>")
+            set_tests_properties(
+                editor_live_websocket PROPERTIES TIMEOUT 15)
+            if(WIN32 AND TARGET lumen_editor_native)
+                find_program(
+                    LUMEN_OPENSSL_EXECUTABLE
+                    NAMES openssl openssl.exe)
+                find_program(
+                    LUMEN_TAR_EXECUTABLE
+                    NAMES tar tar.exe)
+                if(LUMEN_OPENSSL_EXECUTABLE
+                   AND LUMEN_TAR_EXECUTABLE)
+                    lumen_register_test(
+                        NAME native_editor_local_world
+                        SUITE editor
+                        DISPLAY "Active-edge native editor world writer"
+                        COMMAND
+                            "${LUMEN_NODE_EXECUTABLE}"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_editor_local_world_integration.mjs"
+                            "$<TARGET_FILE:lumen_editor_native>"
+                            "$<TARGET_FILE:lumen_editor>"
+                            "${LUMEN_OPENSSL_EXECUTABLE}"
+                            "${LUMEN_TAR_EXECUTABLE}")
+                    set_tests_properties(
+                        native_editor_local_world
+                        PROPERTIES TIMEOUT 45)
+                endif()
+            endif()
+        endif()
+    endif()
+
     lumen_register_test(
         NAME editor_smoke
         SUITE smoke
@@ -427,11 +598,6 @@ if(BUILD_TESTING)
                 TIMEOUT 30)
     endif()
     lumen_register_test(
-        NAME reconstruction_smoke
-        SUITE smoke
-        DISPLAY "Room reconstruction"
-        COMMAND lumen_reconstruct 30)
-    lumen_register_test(
         NAME mobile_capture_smoke
         SUITE smoke
         DISPLAY "Mobile capture"
@@ -449,7 +615,11 @@ if(BUILD_TESTING)
         "09_person_path_transport|Person path playback"
         "10_person_path_visibility|Moving-person visibility"
         "11_console_test_contract|Production CLI adapter boundary"
-        "12_editor_graphics_preferences|Editor graphics preferences")
+        "12_editor_graphics_preferences|Editor graphics preferences"
+        "13_blind_occupancy|Blind-section occupancy counting"
+        "14_outdoor_property|Outdoor property lighting policy"
+        "15_reconstruction_protection|Protected reconstruction edits"
+        "16_managed_editor_authoring|Managed editor schema authoring")
     foreach(scenario_entry IN LISTS LUMEN_SCENARIOS)
         string(REPLACE "|" ";" scenario_fields "${scenario_entry}")
         list(GET scenario_fields 0 scenario)
@@ -468,10 +638,16 @@ if(BUILD_TESTING)
         DEPENDS
             lumen_ready
             lumen_editor_app_tests
+            lumen_managed_world_tests
             lumen_editor_graphics_tests
             lumen_editor_renderer_tests
+            lumen_reconstruct_cli_tests
             lumen_unit_tests
             lumen_world_tests)
+    if(TARGET lumen_editor_live_transport_tests)
+        add_dependencies(
+            lumen_checks lumen_editor_live_transport_tests)
+    endif()
 
     file(
         GENERATE

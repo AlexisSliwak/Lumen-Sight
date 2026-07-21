@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace lumen {
 namespace {
@@ -95,6 +96,15 @@ PatchAssessment assessPatch(const WorldPatchPacket& patch, const PatchPolicy& po
         result.reasons.push_back("invalid_base_revision");
         reject = true;
     }
+    if (std::any_of(
+            patch.edits.begin(), patch.edits.end(),
+            [](const WorldEdit& edit) {
+                return !std::holds_alternative<SetVoxelEdit>(edit)
+                    && !std::holds_alternative<SetSurfaceEdit>(edit);
+            })) {
+        result.reasons.push_back("protected_world_edit");
+        reject = true;
+    }
 
     if (reject) {
         result.decision = PatchDecision::Reject;
@@ -104,6 +114,76 @@ PatchAssessment assessPatch(const WorldPatchPacket& patch, const PatchPolicy& po
         result.decision = PatchDecision::Pending;
     }
     return result;
+}
+
+bool reconstructionEditAllowed(
+    const WorldEdit& edit,
+    const SpatialWorld& current,
+    std::string& reason) {
+    return std::visit(
+        [&](const auto& typed) {
+            using Edit = std::decay_t<decltype(typed)>;
+            if constexpr (std::is_same_v<Edit, SetVoxelEdit>) {
+                if (typed.value) {
+                    if (typed.value->provenance
+                            != Provenance::Reconstructed
+                        || typed.value->locked) {
+                        reason = "protected_voxel";
+                        return false;
+                    }
+                    reason.clear();
+                    return true;
+                }
+                const auto existing =
+                    current.voxels.find(typed.key);
+                if (existing == current.voxels.end()
+                    || existing->second.provenance
+                        != Provenance::Reconstructed
+                    || existing->second.locked) {
+                    reason = "protected_voxel";
+                    return false;
+                }
+                reason.clear();
+                return true;
+            } else if constexpr (
+                std::is_same_v<Edit, SetSurfaceEdit>) {
+                if (typed.value) {
+                    std::string surfaceReason;
+                    if (typed.id != typed.value->id
+                        || typed.value->provenance
+                            != Provenance::Reconstructed
+                        || typed.value->semantic
+                            != SemanticClass::Structure
+                        || typed.value->locked
+                        || typed.value->dynamic
+                        || !validateSurface(
+                            *typed.value, surfaceReason)) {
+                        reason = "protected_or_invalid_surface";
+                        return false;
+                    }
+                    reason.clear();
+                    return true;
+                }
+                const auto existing =
+                    current.surfaces.find(typed.id);
+                if (existing == current.surfaces.end()
+                    || existing->second.provenance
+                        != Provenance::Reconstructed
+                    || existing->second.semantic
+                        != SemanticClass::Structure
+                    || existing->second.locked
+                    || existing->second.dynamic) {
+                    reason = "protected_surface";
+                    return false;
+                }
+                reason.clear();
+                return true;
+            } else {
+                reason = "protected_world_edit";
+                return false;
+            }
+        },
+        edit);
 }
 
 bool suppressAsClutter(const DetectedObject& object) {
@@ -182,22 +262,175 @@ SyntheticFrame SyntheticRenderer::render(
     return frame;
 }
 
+SparseTsdfFusion::SparseTsdfFusion(
+    double truncationDistanceM,
+    PrecisionLevel precision)
+    : truncationDistanceM_(truncationDistanceM),
+      precision_(precision) {
+    if (!std::isfinite(truncationDistanceM_)
+        || truncationDistanceM_ <= 0.0) {
+        throw std::invalid_argument(
+            "TSDF truncation distance must be positive");
+    }
+}
+
+void SparseTsdfFusion::integrate(
+    const SyntheticFrame& frame,
+    const Pose& camera,
+    const CameraIntrinsics& intrinsics,
+    std::uint64_t observedRevision) {
+    const std::size_t pixelCount =
+        static_cast<std::size_t>(frame.width) * frame.height;
+    if (frame.width == 0U || frame.height == 0U
+        || frame.depthM.size() != pixelCount) {
+        throw std::invalid_argument(
+            "TSDF depth dimensions do not match the frame");
+    }
+    if (!finite(camera.position)
+        || !finite(camera.rotationEulerDegrees)) {
+        throw std::invalid_argument(
+            "TSDF camera pose must be finite");
+    }
+
+    const bool calibrated =
+        std::isfinite(intrinsics.focalX)
+        && std::isfinite(intrinsics.focalY)
+        && intrinsics.focalX > 0.0
+        && intrinsics.focalY > 0.0;
+    const double principalX =
+        calibrated ? intrinsics.principalX
+                   : static_cast<double>(frame.width) * 0.5;
+    const double principalY =
+        calibrated ? intrinsics.principalY
+                   : static_cast<double>(frame.height) * 0.5;
+    const double fallbackFocal =
+        static_cast<double>(frame.height)
+        / (2.0 * std::tan(
+            60.0 * 0.5 * 3.14159265358979323846 / 180.0));
+    const double focalX =
+        calibrated ? intrinsics.focalX : fallbackFocal;
+    const double focalY =
+        calibrated ? intrinsics.focalY : fallbackFocal;
+    const double nearM =
+        intrinsics.nearM > 0.0 ? intrinsics.nearM : 0.05;
+    const double farM =
+        intrinsics.farM > nearM ? intrinsics.farM : 30.0;
+    const double stepM = voxelSize(precision_);
+    const EulerRotation rotation =
+        eulerRotation(camera.rotationEulerDegrees);
+    const std::uint32_t stepX =
+        std::max<std::uint32_t>(1U, frame.width / 160U);
+    const std::uint32_t stepY =
+        std::max<std::uint32_t>(1U, frame.height / 90U);
+
+    for (std::uint32_t y = 0; y < frame.height; y += stepY) {
+        for (std::uint32_t x = 0; x < frame.width; x += stepX) {
+            const float measured =
+                frame.depthM[static_cast<std::size_t>(y) * frame.width + x];
+            const double depth = static_cast<double>(measured);
+            if (!std::isfinite(depth)
+                || depth < nearM || depth > farM) {
+                continue;
+            }
+            const Vec3 direction = normalized(rotateEuler({
+                (static_cast<double>(x) + 0.5 - principalX) / focalX,
+                (principalY - static_cast<double>(y) - 0.5) / focalY,
+                1.0,
+            }, rotation));
+            const double first =
+                std::max(nearM, depth - truncationDistanceM_);
+            const double last =
+                std::min(farM, depth + truncationDistanceM_);
+            for (double distanceM = first;
+                 distanceM <= last + stepM * 0.25;
+                 distanceM += stepM) {
+                const VoxelKey key = addressFor(
+                    camera.position + direction * distanceM,
+                    precision_).key;
+                Accumulator& accumulator = accumulators_[key];
+                accumulator.tsdfSum += std::clamp(
+                    (depth - distanceM) / truncationDistanceM_,
+                    -1.0, 1.0);
+                ++accumulator.samples;
+                accumulator.lastObservedRevision =
+                    std::max(
+                        accumulator.lastObservedRevision,
+                        observedRevision);
+                if (std::abs(depth - distanceM)
+                    <= stepM * 0.75) {
+                    accumulator.surfaceObserved = true;
+                }
+            }
+        }
+    }
+}
+
+void SparseTsdfFusion::clear() {
+    accumulators_.clear();
+}
+
+std::map<VoxelKey, VoxelCell> SparseTsdfFusion::voxels() const {
+    std::map<VoxelKey, VoxelCell> result;
+    for (const auto& [key, accumulator] : accumulators_) {
+        if (accumulator.samples == 0U) continue;
+        VoxelCell cell;
+        cell.tsdf = static_cast<float>(
+            accumulator.tsdfSum
+            / static_cast<double>(accumulator.samples));
+        cell.occupancy =
+            accumulator.surfaceObserved ? 0.98F : 0.0F;
+        cell.confidence = static_cast<float>(std::min(
+            1.0,
+            static_cast<double>(accumulator.samples) / 30.0));
+        cell.semantic = accumulator.surfaceObserved
+            ? SemanticClass::Structure
+            : SemanticClass::Unknown;
+        cell.lastObservedRevision =
+            accumulator.lastObservedRevision;
+        cell.provenance = Provenance::Reconstructed;
+        result.emplace(key, cell);
+    }
+    return result;
+}
+
+std::vector<WorldEdit> SparseTsdfFusion::edits() const {
+    const std::map<VoxelKey, VoxelCell> fused = voxels();
+    std::vector<WorldEdit> result;
+    result.reserve(fused.size());
+    for (const auto& [key, cell] : fused) {
+        result.emplace_back(SetVoxelEdit{key, cell});
+    }
+    return result;
+}
+
 ReconstructionCoordinator::ReconstructionCoordinator(
     IWorldStore& store, PatchPolicy policy)
     : store_(store), policy_(policy) {}
 
 PatchAssessment ReconstructionCoordinator::submit(const WorldPatchPacket& patch) {
-    if (patch.baseRevision != store_.snapshot().revision) {
+    const WorldSnapshot snapshot = store_.snapshot();
+    if (patch.baseRevision != snapshot.revision) {
         return {PatchDecision::Reject, {"stale_base_revision"}};
+    }
+    for (const WorldEdit& edit : patch.edits) {
+        std::string reason;
+        if (!reconstructionEditAllowed(
+                edit, *snapshot.world, reason)) {
+            return {
+                PatchDecision::Reject,
+                {"protected_world_edit", std::move(reason)},
+            };
+        }
     }
     PatchAssessment assessment = assessPatch(patch, policy_);
     if (assessment.decision == PatchDecision::Commit) {
-        store_.apply({
+        const WorldSnapshot committed = store_.apply({
             patch.transactionId,
             "reconstruction",
             0,
             patch.edits,
         });
+        automaticRevisions_.push_back(committed.revision);
         pending_.erase(patch.transactionId);
     } else if (assessment.decision == PatchDecision::Pending) {
         pending_[patch.transactionId] = patch;
@@ -206,7 +439,13 @@ PatchAssessment ReconstructionCoordinator::submit(const WorldPatchPacket& patch)
 }
 
 std::optional<WorldSnapshot> ReconstructionCoordinator::undoAutomaticPatch() {
-    if (!store_.canUndo()) return std::nullopt;
+    if (automaticRevisions_.empty()
+        || !store_.canUndo()
+        || store_.snapshot().revision
+            != automaticRevisions_.back()) {
+        return std::nullopt;
+    }
+    automaticRevisions_.pop_back();
     return store_.undo();
 }
 
@@ -221,6 +460,7 @@ void SimulatedReconstructionWorker::submit(FramePacket frame) {
 
     PreviewChunk preview;
     preview.worldRevision = baseRevision_;
+    preview.previewRevision = nextPreviewRevision_++;
     preview.chunk = addressFor({0.0, 0.0, 0.0}).key.chunk;
     preview.lod = 2;
     preview.vertices = {

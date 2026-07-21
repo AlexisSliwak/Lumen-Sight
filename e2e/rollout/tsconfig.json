@@ -1,0 +1,23 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "../..",
+    "outDir": "../../e2e-dist",
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": true
+  },
+  "include": [
+    "runner.ts",
+    "../../cli/services/control-plane.ts",
+    "../../cli/services/processes.ts",
+    "../../cli/services/session-store.ts",
+    "../../server/security.ts",
+    "../../shared/**/*.ts"
+  ],
+  "exclude": [
+    "../../dist",
+    "../../e2e-dist",
+    "../../node_modules"
+  ]
+}

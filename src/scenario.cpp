@@ -163,6 +163,21 @@ struct ParsedScenario {
     return {components[0], components[1], components[2]};
 }
 
+[[nodiscard]] std::vector<Vec3> parsePolygon(
+    const std::string& value) {
+    std::vector<Vec3> result;
+    std::istringstream input(value);
+    std::string point;
+    while (std::getline(input, point, ';')) {
+        result.push_back(parseVec3(trim(point)));
+    }
+    if (result.size() < 3U) {
+        throw std::runtime_error(
+            "A polygon requires at least three points");
+    }
+    return result;
+}
+
 [[nodiscard]] std::set<std::string> parseSet(const std::string& value) {
     std::set<std::string> result;
     if (value == "-" || value.empty()) {
@@ -172,6 +187,18 @@ struct ParsedScenario {
     std::string part;
     while (std::getline(input, part, ',')) {
         result.insert(trim(part));
+    }
+    return result;
+}
+
+[[nodiscard]] std::vector<std::string> split(
+    const std::string& value,
+    char delimiter) {
+    std::vector<std::string> result;
+    std::istringstream input(value);
+    std::string part;
+    while (std::getline(input, part, delimiter)) {
+        result.push_back(trim(part));
     }
     return result;
 }
@@ -440,15 +467,31 @@ struct NamedVector {
 
 void applyConfig(EngineConfig& config, const Fields& fields) {
     for (const auto& [key, value] : fields) {
-        const double number = parseDouble(value);
-        if (key == "dedup_m") config.dedupRadiusM = number;
-        else if (key == "carve_m") config.carveRadiusM = number;
-        else if (key == "min_depth_m") config.minDepthM = number;
-        else if (key == "max_view_m") config.maxViewDistanceM = number;
-        else if (key == "walking_fov") config.walkingFovDeg = number;
-        else if (key == "standing_fov") config.standingFovDeg = number;
-        else if (key == "sitting_fov") config.sittingFovDeg = number;
-        else if (key == "lying_fov") config.lyingFovDeg = number;
+        if (key == "association_gap") {
+            config.temporalAssociationGapMs = parseDuration(value);
+        } else if (key == "portal_window") {
+            config.portalCrossingWindowMs = parseDuration(value);
+        } else if (key == "uncertain_after") {
+            config.indoorUncertainAfterMs = parseDuration(value);
+        } else if (key == "dedup_m") {
+            config.dedupRadiusM = parseDouble(value);
+        } else if (key == "carve_m") {
+            config.carveRadiusM = parseDouble(value);
+        } else if (key == "min_depth_m") {
+            config.minDepthM = parseDouble(value);
+        } else if (key == "max_view_m") {
+            config.maxViewDistanceM = parseDouble(value);
+        } else if (key == "walking_fov") {
+            config.walkingFovDeg = parseDouble(value);
+        } else if (key == "standing_fov") {
+            config.standingFovDeg = parseDouble(value);
+        } else if (key == "sitting_fov") {
+            config.sittingFovDeg = parseDouble(value);
+        } else if (key == "lying_fov") {
+            config.lyingFovDeg = parseDouble(value);
+        } else if (key == "association_m") {
+            config.temporalAssociationRadiusM = parseDouble(value);
+        }
         else throw std::runtime_error("Unknown config field '" + key + "'");
     }
 }
@@ -520,11 +563,71 @@ void applyConfig(EngineConfig& config, const Fields& fields) {
                     parseVec3(required(fields, "min")),
                     parseVec3(required(fields, "max")),
                 };
+            } else if (tokens[0] == "property") {
+                PropertyBoundary boundary;
+                boundary.polygon =
+                    parsePolygon(required(fields, "polygon"));
+                boundary.minY = parseDouble(
+                    optional(fields, "min_y", "0"));
+                boundary.maxY = parseDouble(
+                    required(fields, "max_y"));
+                boundary.offPropertyBufferM = parseDouble(
+                    optional(fields, "buffer_m", "2"));
+                boundary.confirmed = parseBool(
+                    optional(fields, "confirmed", "true"));
+                scenario.world.propertyBoundary =
+                    std::move(boundary);
             } else if (tokens[0] == "config") {
                 applyConfig(scenario.config, fields);
             } else if (tokens[0] == "camera") {
                 Camera camera{required(fields, "id"), parseVec3(required(fields, "pos"))};
                 scenario.world.cameras[camera.id] = camera;
+            } else if (tokens[0] == "section") {
+                Section section;
+                section.id = required(fields, "id");
+                section.name =
+                    optional(fields, "name", section.id);
+                section.polygon =
+                    parsePolygon(required(fields, "polygon"));
+                section.minY = parseDouble(
+                    optional(fields, "min_y", "0"));
+                section.maxY = parseDouble(
+                    required(fields, "max_y"));
+                section.kind = parseSectionKind(
+                    optional(fields, "kind", "indoor"));
+                section.coverage = parseSectionCoverage(
+                    optional(fields, "coverage", "covered"));
+                section.occupancyPolicy = parseOccupancyPolicy(
+                    optional(
+                        fields, "occupancy",
+                        "direct_visibility_only"));
+                section.floorId =
+                    optional(fields, "floor", "");
+                section.confirmed = parseBool(
+                    optional(fields, "confirmed", "true"));
+                section.outdoorExpiryMs = parseDuration(
+                    optional(fields, "outdoor_expiry", "600s"));
+                scenario.world.sections[section.id] =
+                    std::move(section);
+            } else if (tokens[0] == "portal") {
+                Portal portal;
+                portal.id = required(fields, "id");
+                portal.fromSectionId =
+                    required(fields, "from");
+                portal.toSectionId =
+                    optional(fields, "to", "");
+                portal.bounds = {
+                    parseVec3(required(fields, "min")),
+                    parseVec3(required(fields, "max")),
+                };
+                const std::set<std::string> cameras =
+                    parseSet(optional(fields, "cameras", "-"));
+                portal.expectedCameraIds.assign(
+                    cameras.begin(), cameras.end());
+                portal.confirmed = parseBool(
+                    optional(fields, "confirmed", "true"));
+                scenario.world.portals[portal.id] =
+                    std::move(portal);
             } else if (tokens[0] == "zone") {
                 Zone zone;
                 zone.id = required(fields, "id");
@@ -535,7 +638,37 @@ void applyConfig(EngineConfig& config, const Fields& fields) {
                 zone.category = parseZoneCategory(optional(fields, "category", "task"));
                 zone.onDelayMs = parseDuration(optional(fields, "on_ms", "0"));
                 zone.offDelayMs = parseDuration(optional(fields, "off_ms", "3000"));
+                zone.sectionId =
+                    optional(fields, "section", "");
+                const std::set<std::string> fixtures =
+                    parseSet(optional(fields, "fixtures", "-"));
+                zone.fixtureIds.assign(
+                    fixtures.begin(), fixtures.end());
+                zone.confirmed = parseBool(
+                    optional(fields, "confirmed", "false"));
                 scenario.world.zones[zone.id] = zone;
+            } else if (tokens[0] == "fixture") {
+                LightFixture fixture;
+                fixture.id = required(fields, "id");
+                fixture.displayName =
+                    optional(fields, "name", fixture.id);
+                fixture.entityBindingId =
+                    optional(fields, "entity", "");
+                fixture.location = parseFixtureLocation(
+                    optional(fields, "location", "indoor"));
+                const std::set<std::string> zones =
+                    parseSet(optional(fields, "zones", "-"));
+                fixture.zoneIds.assign(
+                    zones.begin(), zones.end());
+                fixture.inferredOccupancyEligible = parseBool(
+                    optional(
+                        fields, "inferred_occupancy", "false"));
+                fixture.managed = parseBool(
+                    optional(fields, "managed", "true"));
+                fixture.automationMode = parseAutomationMode(
+                    optional(fields, "mode", "auto"));
+                scenario.world.fixtures[fixture.id] =
+                    std::move(fixture);
             } else if (tokens[0] == "obstacle") {
                 Obstacle obstacle;
                 obstacle.id = required(fields, "id");
@@ -735,16 +868,62 @@ void writeTrace(
     patch.metricDepth = parseBool(optional(fields, "metric_depth", "false"));
     patch.poseStable = parseBool(optional(fields, "pose_stable", "true"));
     const int editCount = parseInt(optional(fields, "edits", "1"));
-    for (int index = 0; index < editCount; ++index) {
-        VoxelCell cell;
-        cell.occupancy = 0.98F;
-        cell.confidence = static_cast<float>(patch.confidence);
-        cell.semantic = SemanticClass::Structure;
-        cell.lastObservedRevision = baseRevision;
-        patch.edits.emplace_back(SetVoxelEdit{
-            addressFor({static_cast<double>(index) * kBaseVoxelSizeM, 0.0, 0.0}).key,
-            cell,
-        });
+    const std::string editKind =
+        optional(fields, "edit_kind", "voxel");
+    if (editKind == "voxel") {
+        for (int index = 0; index < editCount; ++index) {
+            VoxelCell cell;
+            cell.occupancy = 0.98F;
+            cell.confidence = static_cast<float>(patch.confidence);
+            cell.semantic = SemanticClass::Structure;
+            cell.lastObservedRevision = baseRevision;
+            patch.edits.emplace_back(SetVoxelEdit{
+                addressFor({
+                    static_cast<double>(index) * kBaseVoxelSizeM,
+                    0.0, 0.0,
+                }).key,
+                cell,
+            });
+        }
+    } else if (editKind == "camera") {
+        CameraDefinition camera;
+        camera.id = "protected-camera";
+        patch.edits.emplace_back(
+            SetCameraDefinitionEdit{camera.id, camera});
+    } else if (editKind == "section") {
+        Section section;
+        section.id = "protected-section";
+        patch.edits.emplace_back(
+            SetSectionEdit{section.id, section});
+    } else if (editKind == "portal") {
+        Portal portal;
+        portal.id = "protected-portal";
+        patch.edits.emplace_back(
+            SetPortalEdit{portal.id, portal});
+    } else if (editKind == "zone") {
+        Zone zone;
+        zone.id = "protected-zone";
+        patch.edits.emplace_back(
+            SetLightZoneEdit{zone.id, zone});
+    } else if (editKind == "fixture") {
+        LightFixture fixture;
+        fixture.id = "protected-fixture";
+        patch.edits.emplace_back(
+            SetLightFixtureEdit{fixture.id, fixture});
+    } else if (editKind == "entity") {
+        SpatialEntity entity;
+        entity.id = "protected-entity";
+        entity.kind = EntityKind::Camera;
+        entity.closedBounds =
+            {{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}};
+        patch.edits.emplace_back(
+            SetEntityEdit{entity.id, entity});
+    } else if (editKind == "label") {
+        patch.edits.emplace_back(
+            SetLabelEdit{"protected-policy", "changed"});
+    } else {
+        throw std::runtime_error(
+            "Unknown patch edit_kind '" + editKind + "'");
     }
     return patch;
 }
@@ -971,6 +1150,39 @@ ScenarioRunResult runScenario(
                         required(event.fields, "id"),
                         parseBool(required(event.fields, "active")));
                     worldChanged = true;
+                } else if (event.action == "fixture_state") {
+                    engine.setFixtureReportedState(
+                        required(event.fields, "id"),
+                        parseReportedLightState(
+                            required(event.fields, "reported")),
+                        timeMs,
+                        parseBool(optional(
+                            event.fields,
+                            "caused_by_lumen",
+                            "true")));
+                    worldChanged = true;
+                } else if (event.action == "fixture_mode") {
+                    engine.setFixtureAutomationMode(
+                        required(event.fields, "id"),
+                        parseAutomationMode(
+                            required(event.fields, "mode")));
+                    worldChanged = true;
+                } else if (event.action == "clear_occupancy") {
+                    engine.clearOccupancy(
+                        required(event.fields, "section"));
+                    worldChanged = true;
+                } else if (event.action == "reconcile_occupancy") {
+                    const int count =
+                        parseInt(required(event.fields, "count"));
+                    if (count < 0) {
+                        throw std::runtime_error(
+                            "Occupancy reconciliation count may not be negative");
+                    }
+                    engine.reconcileOccupancy(
+                        required(event.fields, "section"),
+                        static_cast<std::size_t>(count),
+                        timeMs);
+                    worldChanged = true;
                 } else if (event.action == "patch") {
                     const WorldPatchPacket patch =
                         parsePatch(event.fields, patchStore.snapshot().revision);
@@ -1078,6 +1290,97 @@ ScenarioRunResult runScenario(
                             event.fields, "force_portable", "false")));
                 } else if (event.action == "editor_entity") {
                     editor.placeComponent(parseEditorEntity(event.fields));
+                } else if (
+                    event.action == "editor_managed_seed") {
+                    PropertyBoundary boundary;
+                    boundary.polygon = {
+                        {-5.0, 0.0, -5.0},
+                        {5.0, 0.0, -5.0},
+                        {5.0, 0.0, 5.0},
+                        {-5.0, 0.0, 5.0},
+                    };
+                    boundary.minY = 0.0;
+                    boundary.maxY = 4.0;
+                    boundary.offPropertyBufferM = 2.0;
+                    editor.setPropertyBoundary(boundary);
+
+                    Section section;
+                    section.id = optional(
+                        event.fields, "section", "house");
+                    section.name = "House";
+                    section.polygon = {
+                        {-4.0, 0.0, -4.0},
+                        {4.0, 0.0, -4.0},
+                        {4.0, 0.0, 4.0},
+                        {-4.0, 0.0, 4.0},
+                    };
+                    section.minY = 0.0;
+                    section.maxY = 3.0;
+                    section.coverage = SectionCoverage::Blind;
+                    section.occupancyPolicy =
+                        OccupancyPolicy::InferFromPortals;
+                    editor.setSection(section);
+
+                    CameraDefinition camera;
+                    camera.id = optional(
+                        event.fields, "camera", "front-camera");
+                    camera.position = {0.0, 2.5, -4.5};
+                    camera.frustumBounds =
+                        {{-4.0, 0.0, -4.0},
+                         {4.0, 3.0, 4.0}};
+                    camera.coveredSectionIds = {section.id};
+                    editor.setCameraDefinition(camera);
+
+                    Portal portal;
+                    portal.id = optional(
+                        event.fields, "portal", "front-exit");
+                    portal.fromSectionId = section.id;
+                    portal.bounds =
+                        {{-0.6, 0.0, -4.1},
+                         {0.6, 2.4, -3.9}};
+                    portal.expectedCameraIds = {camera.id};
+                    editor.setPortal(portal);
+
+                    LightFixture fixture;
+                    fixture.id = optional(
+                        event.fields, "fixture", "entry-light");
+                    fixture.displayName = "Entry Light";
+                    fixture.entityBindingId = "ha-entry-light";
+                    editor.setLightFixture(fixture);
+
+                    Zone zone;
+                    zone.id = optional(
+                        event.fields, "zone", "entry-zone");
+                    zone.bounds =
+                        {{-2.0, 0.0, -4.0},
+                         {2.0, 2.8, 0.0}};
+                    zone.sectionId = section.id;
+                    editor.setLightZone(zone);
+                    editor.setLightAssignment(
+                        zone.id, fixture.id, true);
+                } else if (
+                    event.action == "editor_managed_remove") {
+                    const std::string kind =
+                        required(event.fields, "kind");
+                    const std::string id =
+                        optional(event.fields, "id", "");
+                    if (kind == "property") {
+                        editor.setPropertyBoundary(std::nullopt);
+                    } else if (kind == "section") {
+                        editor.removeSection(id);
+                    } else if (kind == "portal") {
+                        editor.removePortal(id);
+                    } else if (kind == "camera") {
+                        editor.removeCameraDefinition(id);
+                    } else if (kind == "zone") {
+                        editor.removeLightZone(id);
+                    } else if (kind == "fixture") {
+                        editor.removeLightFixture(id);
+                    } else {
+                        throw std::invalid_argument(
+                            "Unknown managed editor record kind: "
+                            + kind);
+                    }
                 } else if (event.action == "editor_extrude") {
                     editor.extrudeEntityFace(
                         required(event.fields, "id"),
@@ -1376,6 +1679,109 @@ ScenarioRunResult runScenario(
                     const LightState found = engine.lightState(zone);
                     passed = found == wanted;
                     actual = zone + ':' + toString(found);
+                } else if (key == "reason") {
+                    const std::size_t colon = value.find(':');
+                    if (colon == std::string::npos) {
+                        throw std::runtime_error(
+                            path.string() + ':'
+                            + std::to_string(expectation->line)
+                            + ": reason expectation must be "
+                              "zone:activation_reason");
+                    }
+                    const std::string zone =
+                        value.substr(0, colon);
+                    const ActivationReason wanted =
+                        parseActivationReason(
+                            value.substr(colon + 1));
+                    const ActivationReason found =
+                        engine.activationReason(zone);
+                    passed = found == wanted;
+                    actual = zone + ':' + toString(found);
+                } else if (key == "occupancy"
+                           || key == "uncertain") {
+                    const NamedCount wanted =
+                        parseNamedCount(value);
+                    const auto occupancy =
+                        engine.sectionOccupancy();
+                    const auto found =
+                        occupancy.find(wanted.id);
+                    std::size_t count{};
+                    if (found != occupancy.end()) {
+                        count = key == "occupancy"
+                            ? found->second.count
+                            : found->second.uncertainCount;
+                    }
+                    passed = found != occupancy.end()
+                        && static_cast<int>(count)
+                            == wanted.count;
+                    actual =
+                        wanted.id + ':' + std::to_string(count);
+                } else if (key == "occupancy_uncertain") {
+                    const std::size_t colon = value.find(':');
+                    if (colon == std::string::npos) {
+                        throw std::runtime_error(
+                            path.string() + ':'
+                            + std::to_string(expectation->line)
+                            + ": occupancy_uncertain expectation "
+                              "must be section:true|false");
+                    }
+                    const std::string sectionId =
+                        value.substr(0, colon);
+                    const bool wanted =
+                        parseBool(value.substr(colon + 1));
+                    const auto occupancy =
+                        engine.sectionOccupancy();
+                    const auto found =
+                        occupancy.find(sectionId);
+                    passed = found != occupancy.end()
+                        && found->second.uncertain == wanted;
+                    actual = sectionId + ':'
+                        + (found != occupancy.end()
+                               && found->second.uncertain
+                            ? "true" : "false");
+                } else if (key == "occupied") {
+                    const std::set<std::string> wanted =
+                        parseSet(value);
+                    passed = engine.occupiedZones() == wanted;
+                    actual = joinSet(engine.occupiedZones());
+                } else if (key == "fixture_desired"
+                           || key == "fixture_reported"
+                           || key == "fixture_mode") {
+                    const std::size_t colon = value.find(':');
+                    if (colon == std::string::npos) {
+                        throw std::runtime_error(
+                            path.string() + ':'
+                            + std::to_string(expectation->line)
+                            + ": fixture expectation must be id:value");
+                    }
+                    const std::string fixtureId =
+                        value.substr(0, colon);
+                    const std::string wanted =
+                        value.substr(colon + 1);
+                    const auto found =
+                        engine.fixtureStates().find(fixtureId);
+                    if (found != engine.fixtureStates().end()) {
+                        if (key == "fixture_desired") {
+                            actual = fixtureId + ':'
+                                + (found->second.desiredOn
+                                    ? "on" : "off");
+                            passed = found->second.desiredOn
+                                == parseBool(wanted);
+                        } else if (key == "fixture_reported") {
+                            actual = fixtureId + ':'
+                                + toString(found->second.reported);
+                            passed = found->second.reported
+                                == parseReportedLightState(wanted);
+                        } else {
+                            actual = fixtureId + ':'
+                                + toString(
+                                    found->second.automationMode);
+                            passed = found->second.automationMode
+                                == parseAutomationMode(wanted);
+                        }
+                    } else {
+                        actual = fixtureId + ":missing";
+                    }
                 } else if (key == "zone_visual") {
                     const std::size_t colon = value.find(':');
                     if (colon == std::string::npos) {
@@ -1469,6 +1875,96 @@ ScenarioRunResult runScenario(
                         patchStore.snapshot().world->entities.size()) == wanted;
                     actual = std::to_string(
                         patchStore.snapshot().world->entities.size());
+                } else if (key == "editor_managed_records") {
+                    const auto values = split(value, ',');
+                    if (values.size() != 6) {
+                        throw std::runtime_error(
+                            path.string() + ':'
+                            + std::to_string(expectation->line)
+                            + ": editor_managed_records expects "
+                              "property,sections,portals,cameras,zones,"
+                              "fixtures");
+                    }
+                    const auto managed = patchStore.snapshot().world;
+                    const std::array<std::size_t, 6> counts{
+                        managed->propertyBoundary ? 1U : 0U,
+                        managed->sections.size(),
+                        managed->portals.size(),
+                        managed->cameraDefinitions.size(),
+                        managed->lightZones.size(),
+                        managed->lightFixtures.size(),
+                    };
+                    std::ostringstream formatted;
+                    passed = true;
+                    for (std::size_t index = 0;
+                         index < counts.size(); ++index) {
+                        if (index != 0) formatted << ',';
+                        formatted << counts[index];
+                        passed = passed
+                            && counts[index]
+                                == static_cast<std::size_t>(
+                                    parseInt(values[index]));
+                    }
+                    actual = formatted.str();
+                } else if (key == "editor_light_mapping") {
+                    const auto values = split(value, ':');
+                    if (values.size() != 3) {
+                        throw std::runtime_error(
+                            path.string() + ':'
+                            + std::to_string(expectation->line)
+                            + ": editor_light_mapping expects "
+                              "zone:fixture:true|false");
+                    }
+                    const auto managed = patchStore.snapshot().world;
+                    const auto zone =
+                        managed->lightZones.find(values[0]);
+                    const auto fixture =
+                        managed->lightFixtures.find(values[1]);
+                    const bool mapped =
+                        zone != managed->lightZones.end()
+                        && fixture
+                            != managed->lightFixtures.end()
+                        && std::find(
+                               zone->second.fixtureIds.begin(),
+                               zone->second.fixtureIds.end(),
+                               values[1])
+                            != zone->second.fixtureIds.end()
+                        && std::find(
+                               fixture->second.zoneIds.begin(),
+                               fixture->second.zoneIds.end(),
+                               values[0])
+                            != fixture->second.zoneIds.end();
+                    const bool wanted = parseBool(values[2]);
+                    passed = mapped == wanted;
+                    actual = values[0] + ':' + values[1] + ':'
+                        + (mapped ? "true" : "false");
+                } else if (key == "editor_portal_cameras") {
+                    const NamedCount wanted = parseNamedCount(value);
+                    const auto managed = patchStore.snapshot().world;
+                    const auto portal =
+                        managed->portals.find(wanted.id);
+                    const std::size_t count =
+                        portal == managed->portals.end()
+                        ? 0U
+                        : portal->second.expectedCameraIds.size();
+                    passed =
+                        portal != managed->portals.end()
+                        && static_cast<int>(count) == wanted.count;
+                    actual = wanted.id + ':'
+                        + std::to_string(count);
+                } else if (key == "editor_zone_fixtures") {
+                    const NamedCount wanted = parseNamedCount(value);
+                    const auto managed = patchStore.snapshot().world;
+                    const auto zone =
+                        managed->lightZones.find(wanted.id);
+                    const std::size_t count =
+                        zone == managed->lightZones.end()
+                        ? 0U : zone->second.fixtureIds.size();
+                    passed =
+                        zone != managed->lightZones.end()
+                        && static_cast<int>(count) == wanted.count;
+                    actual = wanted.id + ':'
+                        + std::to_string(count);
                 } else if (key == "editor_voxels") {
                     const int wanted = parseInt(value);
                     passed = static_cast<int>(

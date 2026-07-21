@@ -1,0 +1,52 @@
+# A backyard is inside the property but outside the home. Its occupancy is
+# counted, while each outdoor fixture must opt in before blind occupancy may
+# create light demand. Missed exits expire deterministically.
+world min=-1,0,-1 max=10,3,5
+camera id=cam pos=0,2,2
+section id=house name=House \
+    polygon=0,0,0;4,0,0;4,0,4;0,0,4 max_y=3 \
+    kind=indoor coverage=covered occupancy=direct_visibility_only
+section id=backyard name=Backyard \
+    polygon=4,0,0;8,0,0;8,0,4;4,0,4 max_y=3 \
+    kind=outdoor_property coverage=blind occupancy=infer_from_portals \
+    outdoor_expiry=1s
+portal id=yard-entry from=house to=backyard \
+    min=3.9,0,0 max=4.1,3,4 cameras=cam
+portal id=property-exit from=backyard \
+    min=7.9,0,0 max=8.1,3,4 cameras=cam
+zone id=disabled-zone min=5,0,0.2 max=6,2,1 category=transit \
+    on_ms=0 off_ms=500ms section=backyard fixtures=disabled-light confirmed=true
+zone id=enabled-zone min=6,0,2 max=7,2,3 category=transit \
+    on_ms=0 off_ms=500ms section=backyard fixtures=enabled-light confirmed=true
+fixture id=disabled-light name="Outside light without opt-in" \
+    entity=light.disabled location=outdoor zones=disabled-zone \
+    inferred_occupancy=false managed=true
+fixture id=enabled-light name="Outside light with opt-in" \
+    entity=light.enabled location=outdoor zones=enabled-zone \
+    inferred_occupancy=true managed=true
+
+at 0 observe camera=cam actor=person pos=3.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 100ms observe camera=cam actor=person pos=4.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 100ms expect occupancy=backyard:1 occupied=enabled-zone \
+    fixture_desired=disabled-light:off fixture_desired=enabled-light:on
+
+at 1100ms frame
+at 1100ms expect occupancy=backyard:0 light=enabled-zone:pending_off
+at 1600ms expect light=enabled-zone:off command=enabled-zone:off
+
+# A later observed crossing out of the property clears immediately.
+at 2s observe camera=cam actor=person pos=3.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 2100ms observe camera=cam actor=person pos=4.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 2300ms observe camera=cam actor=person pos=5.6,1.6,2 \
+    gaze=1,0,0 confidence=0.9 posture=walking
+at 2500ms observe camera=cam actor=person pos=6.8,1.6,2 \
+    gaze=1,0,0 confidence=0.9 posture=walking
+at 2700ms observe camera=cam actor=person pos=7.6,1.6,2 \
+    gaze=1,0,0 confidence=0.9 posture=walking
+at 2900ms observe camera=cam actor=person pos=8.4,1.6,2 \
+    gaze=1,0,0 confidence=0.9 posture=walking
+at 2900ms expect occupancy=backyard:0 light=enabled-zone:pending_off

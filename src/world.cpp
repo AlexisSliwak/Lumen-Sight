@@ -694,6 +694,155 @@ bool validateSurface(const SurfacePrimitive& surface, std::string& reason) {
     return true;
 }
 
+bool validateManagedConfiguration(
+    const SpatialWorld& spatial, std::string& reason) {
+    World world;
+    world.propertyBoundary = spatial.propertyBoundary;
+    world.sections = spatial.sections;
+    world.portals = spatial.portals;
+    world.cameraDefinitions = spatial.cameraDefinitions;
+    world.zones = spatial.lightZones;
+    world.fixtures = spatial.lightFixtures;
+    for (const auto& [id, definition] : spatial.cameraDefinitions) {
+        world.cameras.emplace(
+            id, Camera{id, definition.position});
+    }
+
+    if (spatial.propertyBoundary
+        && !validatePropertyBoundary(
+            *spatial.propertyBoundary, reason)) {
+        return false;
+    }
+    for (const auto& [id, section] : spatial.sections) {
+        if (id != section.id) {
+            reason = "section_id_mismatch";
+            return false;
+        }
+        if (!validateSection(section, reason)) return false;
+    }
+    for (const auto& [id, camera] : spatial.cameraDefinitions) {
+        if (id != camera.id) {
+            reason = "camera_id_mismatch";
+            return false;
+        }
+        if (!validateCameraDefinition(camera, reason)) return false;
+        for (const std::string& sectionId :
+             camera.coveredSectionIds) {
+            if (!spatial.sections.contains(sectionId)) {
+                reason = "unknown_camera_covered_section";
+                return false;
+            }
+        }
+    }
+    for (const auto& [id, portal] : spatial.portals) {
+        if (id != portal.id) {
+            reason = "portal_id_mismatch";
+            return false;
+        }
+        if (!validatePortal(portal, world, reason)) return false;
+    }
+    for (const auto& [id, zone] : spatial.lightZones) {
+        if (id != zone.id) {
+            reason = "zone_id_mismatch";
+            return false;
+        }
+        if (!validateZone(zone, world, reason)) return false;
+    }
+    for (const auto& [id, fixture] : spatial.lightFixtures) {
+        if (id != fixture.id) {
+            reason = "fixture_id_mismatch";
+            return false;
+        }
+        if (!validateLightFixture(fixture, world, reason)) {
+            return false;
+        }
+    }
+    reason.clear();
+    return true;
+}
+
+World runtimeWorldForManagedConfiguration(
+    const SpatialWorld& spatial) {
+    std::string reason;
+    if (!validateManagedConfiguration(spatial, reason)) {
+        throw std::invalid_argument(
+            "Invalid managed-home configuration: " + reason);
+    }
+    World result;
+    result.propertyBoundary = spatial.propertyBoundary;
+    result.sections = spatial.sections;
+    result.portals = spatial.portals;
+    result.cameraDefinitions = spatial.cameraDefinitions;
+    result.zones = spatial.lightZones;
+    result.fixtures = spatial.lightFixtures;
+    for (const auto& [id, camera] :
+         spatial.cameraDefinitions) {
+        result.cameras.emplace(
+            id, Camera{id, camera.position});
+    }
+
+    Vec3 minimum{
+        std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity(),
+    };
+    Vec3 maximum{
+        -std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+    };
+    const auto includePoint = [&](const Vec3& point) {
+        minimum.x = std::min(minimum.x, point.x);
+        minimum.y = std::min(minimum.y, point.y);
+        minimum.z = std::min(minimum.z, point.z);
+        maximum.x = std::max(maximum.x, point.x);
+        maximum.y = std::max(maximum.y, point.y);
+        maximum.z = std::max(maximum.z, point.z);
+    };
+    double buffer{};
+    if (spatial.propertyBoundary) {
+        buffer = spatial.propertyBoundary->offPropertyBufferM;
+        for (const Vec3& point :
+             spatial.propertyBoundary->polygon) {
+            includePoint({
+                point.x,
+                spatial.propertyBoundary->minY,
+                point.z,
+            });
+            includePoint({
+                point.x,
+                spatial.propertyBoundary->maxY,
+                point.z,
+            });
+        }
+    } else {
+        for (const auto& [id, section] : spatial.sections) {
+            static_cast<void>(id);
+            for (const Vec3& point : section.polygon) {
+                includePoint({
+                    point.x, section.minY, point.z});
+                includePoint({
+                    point.x, section.maxY, point.z});
+            }
+        }
+    }
+    if (finite(minimum) && finite(maximum)) {
+        result.bounds = {
+            {
+                minimum.x - buffer,
+                minimum.y,
+                minimum.z - buffer,
+            },
+            {
+                maximum.x + buffer,
+                maximum.y,
+                maximum.z + buffer,
+            },
+        };
+    }
+    return result;
+}
+
 InMemoryWorldStore::InMemoryWorldStore(SpatialWorld initial) {
     auto world = std::make_shared<SpatialWorld>(std::move(initial));
     history_.push_back({{0, std::move(world)}, {"initial", "system", 0, {}}});
@@ -741,11 +890,45 @@ WorldSnapshot InMemoryWorldStore::apply(const WorldTransaction& transaction) {
                     }
                     next->entities[typed.id] = *typed.value;
                 } else next->entities.erase(typed.id);
-            } else {
+            } else if constexpr (std::is_same_v<Edit, SetLabelEdit>) {
                 if (typed.value) next->labels[typed.key] = *typed.value;
                 else next->labels.erase(typed.key);
+            } else if constexpr (
+                std::is_same_v<Edit, SetPropertyBoundaryEdit>) {
+                next->propertyBoundary = typed.value;
+            } else if constexpr (
+                std::is_same_v<Edit, SetSectionEdit>) {
+                if (typed.value) next->sections[typed.id] = *typed.value;
+                else next->sections.erase(typed.id);
+            } else if constexpr (
+                std::is_same_v<Edit, SetPortalEdit>) {
+                if (typed.value) next->portals[typed.id] = *typed.value;
+                else next->portals.erase(typed.id);
+            } else if constexpr (
+                std::is_same_v<Edit, SetCameraDefinitionEdit>) {
+                if (typed.value) {
+                    next->cameraDefinitions[typed.id] = *typed.value;
+                } else {
+                    next->cameraDefinitions.erase(typed.id);
+                }
+            } else if constexpr (
+                std::is_same_v<Edit, SetLightZoneEdit>) {
+                if (typed.value) next->lightZones[typed.id] = *typed.value;
+                else next->lightZones.erase(typed.id);
+            } else if constexpr (
+                std::is_same_v<Edit, SetLightFixtureEdit>) {
+                if (typed.value) {
+                    next->lightFixtures[typed.id] = *typed.value;
+                } else {
+                    next->lightFixtures.erase(typed.id);
+                }
             }
         }, edit);
+    }
+    std::string managedReason;
+    if (!validateManagedConfiguration(*next, managedReason)) {
+        throw std::invalid_argument(
+            "Invalid managed-home configuration: " + managedReason);
     }
     history_.erase(history_.begin() + static_cast<std::ptrdiff_t>(cursor_ + 1),
                    history_.end());
@@ -897,6 +1080,26 @@ bool SpatialQuery::occupied(const Vec3& point) const {
     return false;
 }
 
+std::uint32_t WorldProjectStore::schemaVersion(
+    const std::filesystem::path& projectDirectory) {
+    const std::string manifest =
+        readText(projectDirectory / "manifest.json");
+    if (manifest.find("\"schema_version\": 3")
+        != std::string::npos) {
+        return 3;
+    }
+    if (manifest.find("\"schema_version\": 2")
+        != std::string::npos) {
+        return 2;
+    }
+    if (manifest.find("\"schema_version\": 1")
+        != std::string::npos) {
+        return 1;
+    }
+    throw std::runtime_error(
+        "Unsupported or missing world schema version");
+}
+
 void WorldProjectStore::save(
     const std::filesystem::path& projectDirectory, const WorldSnapshot& snapshot) {
     if (!snapshot.world) {
@@ -1024,16 +1227,143 @@ void WorldProjectStore::save(
         paths << '\n';
     }
 
+    std::string managedReason;
+    if (!validateManagedConfiguration(
+            *snapshot.world, managedReason)) {
+        throw std::invalid_argument(
+            "Invalid managed-home configuration: " + managedReason);
+    }
+    std::ostringstream managed;
+    managed << std::setprecision(17);
+    if (snapshot.world->propertyBoundary) {
+        const PropertyBoundary& boundary =
+            *snapshot.world->propertyBoundary;
+        managed << "property "
+                << boundary.confirmed << ' '
+                << boundary.minY << ' '
+                << boundary.maxY << ' '
+                << boundary.offPropertyBufferM << ' '
+                << boundary.polygon.size();
+        for (const Vec3& point : boundary.polygon) {
+            managed << ' ' << point.x << ' '
+                    << point.y << ' ' << point.z;
+        }
+        managed << '\n';
+    }
+    for (const auto& [id, section] : snapshot.world->sections) {
+        managed << "section " << std::quoted(id) << ' '
+                << std::quoted(section.name) << ' '
+                << section.minY << ' ' << section.maxY << ' '
+                << toString(section.kind) << ' '
+                << toString(section.coverage) << ' '
+                << toString(section.occupancyPolicy) << ' '
+                << std::quoted(section.floorId) << ' '
+                << section.confirmed << ' '
+                << section.outdoorExpiryMs << ' '
+                << section.polygon.size();
+        for (const Vec3& point : section.polygon) {
+            managed << ' ' << point.x << ' '
+                    << point.y << ' ' << point.z;
+        }
+        managed << '\n';
+    }
+    for (const auto& [id, portal] : snapshot.world->portals) {
+        managed << "portal " << std::quoted(id) << ' '
+                << std::quoted(portal.fromSectionId) << ' '
+                << std::quoted(portal.toSectionId) << ' '
+                << portal.bounds.min.x << ' '
+                << portal.bounds.min.y << ' '
+                << portal.bounds.min.z << ' '
+                << portal.bounds.max.x << ' '
+                << portal.bounds.max.y << ' '
+                << portal.bounds.max.z << ' '
+                << portal.confirmed << ' '
+                << portal.expectedCameraIds.size();
+        for (const std::string& cameraId :
+             portal.expectedCameraIds) {
+            managed << ' ' << std::quoted(cameraId);
+        }
+        managed << '\n';
+    }
+    for (const auto& [id, camera] :
+         snapshot.world->cameraDefinitions) {
+        managed << "camera " << std::quoted(id) << ' '
+                << camera.position.x << ' '
+                << camera.position.y << ' '
+                << camera.position.z << ' '
+                << camera.rotationEulerDegrees.x << ' '
+                << camera.rotationEulerDegrees.y << ' '
+                << camera.rotationEulerDegrees.z << ' '
+                << camera.imageWidth << ' '
+                << camera.imageHeight << ' '
+                << camera.focalX << ' '
+                << camera.focalY << ' '
+                << camera.principalX << ' '
+                << camera.principalY << ' '
+                << std::quoted(camera.sourceBindingId) << ' '
+                << toString(camera.calibration) << ' '
+                << camera.frustumBounds.min.x << ' '
+                << camera.frustumBounds.min.y << ' '
+                << camera.frustumBounds.min.z << ' '
+                << camera.frustumBounds.max.x << ' '
+                << camera.frustumBounds.max.y << ' '
+                << camera.frustumBounds.max.z << ' '
+                << camera.cloudFallbackEnabled << ' '
+                << camera.coveredSectionIds.size();
+        for (const std::string& sectionId :
+             camera.coveredSectionIds) {
+            managed << ' ' << std::quoted(sectionId);
+        }
+        managed << '\n';
+    }
+    for (const auto& [id, zone] :
+         snapshot.world->lightZones) {
+        managed << "zone " << std::quoted(id) << ' '
+                << zone.bounds.min.x << ' '
+                << zone.bounds.min.y << ' '
+                << zone.bounds.min.z << ' '
+                << zone.bounds.max.x << ' '
+                << zone.bounds.max.y << ' '
+                << zone.bounds.max.z << ' '
+                << toString(zone.category) << ' '
+                << zone.onDelayMs << ' '
+                << zone.offDelayMs << ' '
+                << std::quoted(zone.sectionId) << ' '
+                << zone.confirmed << ' '
+                << zone.fixtureIds.size();
+        for (const std::string& fixtureId : zone.fixtureIds) {
+            managed << ' ' << std::quoted(fixtureId);
+        }
+        managed << '\n';
+    }
+    for (const auto& [id, fixture] :
+         snapshot.world->lightFixtures) {
+        managed << "fixture " << std::quoted(id) << ' '
+                << std::quoted(fixture.displayName) << ' '
+                << std::quoted(fixture.entityBindingId) << ' '
+                << toString(fixture.location) << ' '
+                << fixture.inferredOccupancyEligible << ' '
+                << fixture.managed << ' '
+                << toString(fixture.automationMode) << ' '
+                << fixture.zoneIds.size();
+        for (const std::string& zoneId : fixture.zoneIds) {
+            managed << ' ' << std::quoted(zoneId);
+        }
+        managed << '\n';
+    }
+
     const std::string voxelText = voxels.str();
     const std::string surfaceText = surfaces.str();
     const std::string entityText = entities.str();
     const std::string labelText = labels.str();
     const std::string pathText = paths.str();
+    const std::string managedText = managed.str();
     atomicWrite(projectDirectory / "chunks" / "voxels.lvx", voxelText);
     atomicWrite(projectDirectory / "surfaces.lvs", surfaceText);
     atomicWrite(projectDirectory / "entities.lve", entityText);
     atomicWrite(projectDirectory / "labels.lvl", labelText);
     atomicWrite(projectDirectory / "paths.lvp", pathText);
+    atomicWrite(projectDirectory / "managed.lmc", managedText);
     if (!std::filesystem::exists(projectDirectory / "captures" / "manifest.json")) {
         atomicWrite(projectDirectory / "captures" / "manifest.json",
                     "{\n  \"schema_version\": 1,\n  \"captures\": []\n}\n");
@@ -1041,7 +1371,7 @@ void WorldProjectStore::save(
 
     std::ostringstream manifest;
     manifest << "{\n"
-             << "  \"schema_version\": 2,\n"
+             << "  \"schema_version\": 3,\n"
              << "  \"world_id\": " << std::quoted(snapshot.world->id) << ",\n"
              << "  \"coordinate_system\": \"right-handed-y-up-meters\",\n"
              << "  \"revision\": " << snapshot.revision << ",\n"
@@ -1051,7 +1381,8 @@ void WorldProjectStore::save(
              << "    \"surfaces.lvs\": \"" << fnv1a(surfaceText) << "\",\n"
              << "    \"entities.lve\": \"" << fnv1a(entityText) << "\",\n"
              << "    \"labels.lvl\": \"" << fnv1a(labelText) << "\",\n"
-             << "    \"paths.lvp\": \"" << fnv1a(pathText) << "\"\n"
+             << "    \"paths.lvp\": \"" << fnv1a(pathText) << "\",\n"
+             << "    \"managed.lmc\": \"" << fnv1a(managedText) << "\"\n"
              << "  }\n"
              << "}\n";
     atomicWrite(projectDirectory / "manifest.json", manifest.str());
@@ -1066,7 +1397,9 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
         manifest.find("\"schema_version\": 1") != std::string::npos;
     const bool schemaV2 =
         manifest.find("\"schema_version\": 2") != std::string::npos;
-    if (!schemaV1 && !schemaV2) {
+    const bool schemaV3 =
+        manifest.find("\"schema_version\": 3") != std::string::npos;
+    if (!schemaV1 && !schemaV2 && !schemaV3) {
         throw std::runtime_error("Unsupported or missing world schema version");
     }
     SpatialWorld world;
@@ -1084,13 +1417,22 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
     const std::string entityText = readText(projectDirectory / "entities.lve");
     const std::string labelText = readText(projectDirectory / "labels.lvl");
     const std::string pathText =
-        schemaV2 ? readText(projectDirectory / "paths.lvp") : std::string{};
+        (schemaV2 || schemaV3)
+        ? readText(projectDirectory / "paths.lvp")
+        : std::string{};
+    const std::string managedText =
+        schemaV3
+        ? readText(projectDirectory / "managed.lmc")
+        : std::string{};
     verifyChecksum(manifest, "chunks/voxels.lvx", voxelText);
     verifyChecksum(manifest, "surfaces.lvs", surfaceText);
     verifyChecksum(manifest, "entities.lve", entityText);
     verifyChecksum(manifest, "labels.lvl", labelText);
-    if (schemaV2) {
+    if (schemaV2 || schemaV3) {
         verifyChecksum(manifest, "paths.lvp", pathText);
+    }
+    if (schemaV3) {
+        verifyChecksum(manifest, "managed.lmc", managedText);
     }
 
     std::istringstream voxels(voxelText);
@@ -1227,7 +1569,7 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
         world.entities[entity.id] = entity;
     }
 
-    if (schemaV2) {
+    if (schemaV2 || schemaV3) {
         std::istringstream paths(pathText);
         while (paths) {
             std::string entityId;
@@ -1276,6 +1618,238 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
         }
     }
 
+    if (schemaV3) {
+        std::istringstream records(managedText);
+        std::string line;
+        std::size_t lineNumber{};
+        while (std::getline(records, line)) {
+            ++lineNumber;
+            if (line.empty()) continue;
+            std::istringstream record(line);
+            std::string kind;
+            record >> kind;
+            constexpr std::size_t maximumElements = 1'000'000;
+            const auto readCount = [&]() {
+                std::size_t count{};
+                if (!(record >> count)) {
+                    throw std::runtime_error(
+                        "Truncated managed record count");
+                }
+                if (count > maximumElements) {
+                    throw std::runtime_error(
+                        "Managed record count exceeds format limit");
+                }
+                return count;
+            };
+            const auto readPoints = [&](std::size_t count) {
+                std::vector<Vec3> points(count);
+                for (Vec3& point : points) {
+                    if (!(record >> point.x >> point.y >> point.z)) {
+                        throw std::runtime_error(
+                            "Truncated managed polygon");
+                    }
+                }
+                return points;
+            };
+            try {
+                if (kind == "property") {
+                    if (world.propertyBoundary) {
+                        throw std::runtime_error(
+                            "Duplicate property boundary");
+                    }
+                    PropertyBoundary boundary;
+                    if (!(record >> boundary.confirmed
+                          >> boundary.minY
+                          >> boundary.maxY
+                          >> boundary.offPropertyBufferM)) {
+                        throw std::runtime_error(
+                            "Truncated property boundary");
+                    }
+                    boundary.polygon =
+                        readPoints(readCount());
+                    world.propertyBoundary = std::move(boundary);
+                } else if (kind == "section") {
+                    Section section;
+                    std::string sectionKind;
+                    std::string coverage;
+                    std::string policy;
+                    if (!(record >> std::quoted(section.id)
+                          >> std::quoted(section.name)
+                          >> section.minY >> section.maxY
+                          >> sectionKind >> coverage >> policy
+                          >> std::quoted(section.floorId)
+                          >> section.confirmed
+                          >> section.outdoorExpiryMs)) {
+                        throw std::runtime_error(
+                            "Truncated section record");
+                    }
+                    section.kind =
+                        parseSectionKind(sectionKind);
+                    section.coverage =
+                        parseSectionCoverage(coverage);
+                    section.occupancyPolicy =
+                        parseOccupancyPolicy(policy);
+                    section.polygon = readPoints(readCount());
+                    if (!world.sections.emplace(
+                            section.id, std::move(section)).second) {
+                        throw std::runtime_error(
+                            "Duplicate section record");
+                    }
+                } else if (kind == "portal") {
+                    Portal portal;
+                    if (!(record >> std::quoted(portal.id)
+                          >> std::quoted(portal.fromSectionId)
+                          >> std::quoted(portal.toSectionId)
+                          >> portal.bounds.min.x
+                          >> portal.bounds.min.y
+                          >> portal.bounds.min.z
+                          >> portal.bounds.max.x
+                          >> portal.bounds.max.y
+                          >> portal.bounds.max.z
+                          >> portal.confirmed)) {
+                        throw std::runtime_error(
+                            "Truncated portal record");
+                    }
+                    portal.expectedCameraIds.resize(readCount());
+                    for (std::string& cameraId :
+                         portal.expectedCameraIds) {
+                        if (!(record >> std::quoted(cameraId))) {
+                            throw std::runtime_error(
+                                "Truncated portal camera list");
+                        }
+                    }
+                    if (!world.portals.emplace(
+                            portal.id, std::move(portal)).second) {
+                        throw std::runtime_error(
+                            "Duplicate portal record");
+                    }
+                } else if (kind == "camera") {
+                    CameraDefinition camera;
+                    std::string calibration;
+                    if (!(record >> std::quoted(camera.id)
+                          >> camera.position.x
+                          >> camera.position.y
+                          >> camera.position.z
+                          >> camera.rotationEulerDegrees.x
+                          >> camera.rotationEulerDegrees.y
+                          >> camera.rotationEulerDegrees.z
+                          >> camera.imageWidth
+                          >> camera.imageHeight
+                          >> camera.focalX
+                          >> camera.focalY
+                          >> camera.principalX
+                          >> camera.principalY
+                          >> std::quoted(camera.sourceBindingId)
+                          >> calibration
+                          >> camera.frustumBounds.min.x
+                          >> camera.frustumBounds.min.y
+                          >> camera.frustumBounds.min.z
+                          >> camera.frustumBounds.max.x
+                          >> camera.frustumBounds.max.y
+                          >> camera.frustumBounds.max.z
+                          >> camera.cloudFallbackEnabled)) {
+                        throw std::runtime_error(
+                            "Truncated camera record");
+                    }
+                    camera.calibration =
+                        parseCameraCalibrationState(calibration);
+                    camera.coveredSectionIds.resize(readCount());
+                    for (std::string& sectionId :
+                         camera.coveredSectionIds) {
+                        if (!(record >> std::quoted(sectionId))) {
+                            throw std::runtime_error(
+                                "Truncated camera section list");
+                        }
+                    }
+                    if (!world.cameraDefinitions.emplace(
+                            camera.id, std::move(camera)).second) {
+                        throw std::runtime_error(
+                            "Duplicate camera record");
+                    }
+                } else if (kind == "zone") {
+                    Zone zone;
+                    std::string category;
+                    if (!(record >> std::quoted(zone.id)
+                          >> zone.bounds.min.x
+                          >> zone.bounds.min.y
+                          >> zone.bounds.min.z
+                          >> zone.bounds.max.x
+                          >> zone.bounds.max.y
+                          >> zone.bounds.max.z
+                          >> category
+                          >> zone.onDelayMs
+                          >> zone.offDelayMs
+                          >> std::quoted(zone.sectionId)
+                          >> zone.confirmed)) {
+                        throw std::runtime_error(
+                            "Truncated light zone record");
+                    }
+                    zone.category = parseZoneCategory(category);
+                    zone.fixtureIds.resize(readCount());
+                    for (std::string& fixtureId :
+                         zone.fixtureIds) {
+                        if (!(record >> std::quoted(fixtureId))) {
+                            throw std::runtime_error(
+                                "Truncated zone fixture list");
+                        }
+                    }
+                    if (!world.lightZones.emplace(
+                            zone.id, std::move(zone)).second) {
+                        throw std::runtime_error(
+                            "Duplicate light zone record");
+                    }
+                } else if (kind == "fixture") {
+                    LightFixture fixture;
+                    std::string location;
+                    std::string mode;
+                    if (!(record >> std::quoted(fixture.id)
+                          >> std::quoted(fixture.displayName)
+                          >> std::quoted(fixture.entityBindingId)
+                          >> location
+                          >> fixture.inferredOccupancyEligible
+                          >> fixture.managed
+                          >> mode)) {
+                        throw std::runtime_error(
+                            "Truncated light fixture record");
+                    }
+                    fixture.location =
+                        parseFixtureLocation(location);
+                    fixture.automationMode =
+                        parseAutomationMode(mode);
+                    fixture.zoneIds.resize(readCount());
+                    for (std::string& zoneId : fixture.zoneIds) {
+                        if (!(record >> std::quoted(zoneId))) {
+                            throw std::runtime_error(
+                                "Truncated fixture zone list");
+                        }
+                    }
+                    if (!world.lightFixtures.emplace(
+                            fixture.id, std::move(fixture)).second) {
+                        throw std::runtime_error(
+                            "Duplicate light fixture record");
+                    }
+                } else {
+                    throw std::runtime_error(
+                        "Unknown managed record kind: " + kind);
+                }
+                record >> std::ws;
+                if (!record.eof()) {
+                    throw std::runtime_error(
+                        "Unexpected trailing managed record data");
+                }
+            } catch (const std::exception& error) {
+                throw std::runtime_error(
+                    "managed.lmc:" + std::to_string(lineNumber)
+                    + ": " + error.what());
+            }
+        }
+        std::string reason;
+        if (!validateManagedConfiguration(world, reason)) {
+            throw std::runtime_error(
+                "Invalid managed-home configuration: " + reason);
+        }
+    }
+
     std::istringstream labels(labelText);
     std::string labelKey;
     std::string labelValue;
@@ -1283,6 +1857,51 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
         world.labels[labelKey] = labelValue;
     }
     return world;
+}
+
+void WorldProjectStore::importAsV3(
+    const std::filesystem::path& sourceProjectDirectory,
+    const std::filesystem::path& destinationProjectDirectory) {
+    const std::filesystem::path source =
+        std::filesystem::absolute(
+            sourceProjectDirectory).lexically_normal();
+    const std::filesystem::path destination =
+        std::filesystem::absolute(
+            destinationProjectDirectory).lexically_normal();
+    if (source == destination) {
+        throw std::invalid_argument(
+            "World import destination must differ from the source");
+    }
+    if (std::filesystem::exists(destination)) {
+        throw std::invalid_argument(
+            "World import destination already exists");
+    }
+    SpatialWorld imported = load(source);
+    const std::filesystem::path staging =
+        destination.string() + ".importing";
+    if (std::filesystem::exists(staging)) {
+        throw std::invalid_argument(
+            "World import staging destination already exists");
+    }
+    try {
+        WorldSnapshot snapshot;
+        snapshot.world =
+            std::make_shared<const SpatialWorld>(
+                std::move(imported));
+        save(staging, snapshot);
+        std::error_code error;
+        std::filesystem::rename(staging, destination, error);
+        if (error) {
+            throw std::runtime_error(
+                "Could not publish imported world: "
+                + error.message());
+        }
+    } catch (...) {
+        std::error_code ignoredError;
+        std::filesystem::remove_all(
+            staging, ignoredError);
+        throw;
+    }
 }
 
 } // namespace lumen

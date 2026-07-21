@@ -1,200 +1,483 @@
-# Light Engine
+# LumenSight
 
-Light Engine is a local-first continuous spatial twin and deterministic
-visibility simulator for self-hosted lighting. Lumen 0.8.0 combines a
-Commander/Ink operator CLI with packaged C++ native tools. Modeling,
-reconstruction, simulation, visibility, and home visualization stay on the
-operator's machine; there is no hosted service or required background daemon.
+LumenSight 0.9.0 is a local-first, multi-property camera and lighting system.
+Each property runs one Linux edge agent for camera decoding, pose inference,
+occupancy, and Home Assistant control. A TypeScript control plane synchronizes
+accounts, households, home catalogs, world revisions, commands, and live state
+for the CLI, native editor, and Android/iOS app.
 
-The repository provides a hardware-free vertical slice:
+The edge continues deterministic lighting operation when its internet
+connection is unavailable. Raw fixed-camera video stays on the property by
+default. An Owner may enable application-encrypted, memory-only cloud inference
+for an individual camera; it is never the default.
 
-- sparse 5 cm voxels with 2.5 and 1.25 cm localized precision;
-- signed 64-bit chunk coordinates and camera-relative rendering;
-- zero-thickness polygonal surfaces for thin dividers;
-- immutable world snapshots, transactional edits, undo/redo, and project saves;
-- dynamic components, deterministic people paths, gaze, posture, and timeline;
-- input filtering before camera fusion, mirror filtering, and hysteresis;
-- quality-gated reconstruction and synthetic RGB/depth simulation;
-- an SDL3/Dear ImGui graphical editor with Vulkan and portable renderers;
-- mobile capture guidance, offline spool, and preview revision recovery;
-- transport-neutral C++ interfaces and Protobuf wire contracts;
-- mock light output and a local mock Home Assistant adapter; and
-- the prebuilt static operator guide in `guide-site/`.
+## What 0.9.0 includes
 
-External camera, ML, and physical-light integrations remain adapters. The
-portable deterministic core does not read wall time, open network connections,
-or use device APIs.
+- A Node 24/Fastify control plane backed by PostgreSQL, Redis, and
+  S3-compatible snapshot storage, with local Docker Compose and Railway
+  deployment files.
+- One Linux x64 or ARM64 Docker edge per property, with ONVIF Profile T
+  discovery, Profile S fallback, manual RTSP, FFmpeg decoding, pinned RTMO-s
+  inference, SQLite recovery, and Home Assistant WebSocket control.
+- A home-scoped CLI and dashboard that show edge/camera health, section
+  occupancy, a property-local Home Assistant candidate picker, and every
+  light's desired and reported state.
+- Android and iOS Flutter clients for account/TOTP login, home selection,
+  camera and light status, overrides, outside-light classification, occupancy
+  reconciliation, and guided mapping.
+- A managed editor mode with immutable runtime overlays for tracks, camera
+  frustums, sections, occupancy, zones, and fixtures.
+- Checksummed `.lumenworld` schema v3 projects and protocol v2 contracts.
+- Deterministic blind-section occupancy, including multi-person counting,
+  uncertain indoor tokens, bounded outdoor expiry, property-exit portals, and
+  an explicit outdoor-fixture opt-in.
 
-## Install and run Lumen
+LumenSight does not perform facial recognition or permanent phone-camera
+monitoring. Cameras and reconstruction never create lights or light zones.
 
-Lumen is distributed as a system package with a private Node 24 LTS runtime, the
-compiled TypeScript CLI, native executables and runtime libraries, the prebuilt
-guide, models/resources, and examples. Operators do not need Node, npm, CMake,
-vcpkg, Git, or a compiler.
-
-Choose the package that matches the host:
-
-| Platform | x64 and ARM64 package | Installed application |
-| --- | --- | --- |
-| Windows | MSI | `C:\Program Files\LumenSight\Lumen` plus a system `lumen` launcher |
-| macOS | PKG | `/Applications/LumenSight Editor.app`, shared runtime under `/Library/Application Support/LumenSight/Lumen`, and `/usr/local/bin/lumen` |
-| Linux | DEB or RPM | `/opt/lumensight` and `/usr/bin/lumen` |
-
-The current repository does not host public releases. Its installers and update
-manifest are generated under `outputs/` and published into an app-managed local
-directory to emulate the future release service. These local-emulation packages
-are intentionally unsigned; use them only on machines where you control the
-feed. A public update source must require a signed manifest and signed or
-notarized platform packages.
-
-After installing:
+## System shape
 
 ```text
-lumen
+CLI / mobile / editor
+          |
+          | home-scoped HTTPS + resumable WebSocket state
+          v
+control plane ---- PostgreSQL / Redis / private snapshot bucket
+          |
+          | one active lease and one world writer per property
+          v
+Linux edge ---- ONVIF/RTSP cameras
+     |     \---- Home Assistant
+     \---------- deterministic native core + SQLite cache/outbox
 ```
 
-The compact dashboard uses arrow keys and Enter and keeps a stable,
-screen-reader-friendly layout:
+The deterministic C++ core accepts explicit observations and adapter-supplied
+monotonic time. It does not open sockets, read wall time, decode cameras, or
+contact devices. FFmpeg, ONNX Runtime, ONVIF, Home Assistant, SQLite, and cloud
+links live in the edge adapter.
 
-1. **Open Home Model** launches the packaged native editor.
-2. **Guide** starts or reopens the packaged walkthrough on `127.0.0.1`.
-3. **Stop Guide** appears while the guide is running and stops its local site.
-4. **Diagnostics** checks the installed payload and local update source.
-5. **Update** is enabled only for a compatible newer release.
-6. **Exit** stops owned children and restores the terminal.
+See [Architecture](docs/architecture.md), [Protocol v2](docs/protocol.md),
+[Mobile](docs/mobile.md), and [Deployment](docs/deployment.md).
 
-While the site is active, a persistent green `● Guide running · <address>`
-indicator appears at the top of the dashboard. Windows development and packaged
-builds place the editor's matching runtime DLLs beside the executable, so editor
-startup does not depend on an unrelated DLL found through `PATH`.
+## Operator quick start
 
-`NO_COLOR` disables styling without removing focus markers. In a non-interactive
-terminal, `lumen` prints one plain status summary and command guidance.
+### 1. Start the control plane
 
-### Commands
+For a local deployment:
 
 ```text
+docker compose -f server/docker-compose.yml up --build
+```
+
+This starts the control plane on `http://localhost:8787` with PostgreSQL,
+Redis, MinIO, migrations, liveness at `/healthz`, and readiness at `/readyz`.
+The bundled values are development-only. Production deployment requires unique
+secrets, TLS, persistent services, and a private bucket; see
+[Deployment](docs/deployment.md).
+
+Create the first Owner account through `POST /api/v2/auth/register` using a
+trusted HTTPS client, save the single-use recovery codes, add the returned TOTP
+secret to an authenticator, and verify it through
+`POST /api/v2/auth/totp/verify`. Do not place passwords, TOTP secrets, recovery
+codes, or tokens in command-line arguments.
+
+### 2. Sign in and select a home
+
+Point the CLI at the control plane, then use browser-based device authorization:
+
+```text
+lumen login
+lumen whoami
+lumen homes list
+lumen homes create --name "Main property"
+lumen homes select <home-id>
+lumen home status
+```
+
+`lumen login` puts no password on the command line. `homes select` is only a
+local convenience; every server request still carries an explicit `home_id`.
+Use `--home <id>` on managed commands in scripts, and add `--json` for stable
+machine-readable output.
+
+Home creation never accepts fixtures. It creates an empty draft so no
+unverified entity ID can be smuggled into a property:
+
+```text
+lumen homes create --name "Main property"
+```
+
+The create command also returns a short-lived edge pairing code. After the edge
+claims it, bind the local HTTPS endpoint and explicitly review the initial Home
+Assistant candidates. A home cannot enter active automation merely because it
+was created.
+
+The control plane gives every new home the same deterministic, checksummed
+schema-v3 snapshot at `world_revision=0`. Its voxel, surface, entity, path,
+managed-record, and capture collections are empty: there are no sample
+cameras, people, light zones, or fixtures. The furnished sample home remains
+available only to local demos and scenarios; it is never a managed-home seed.
+
+Pair and locally bind the edge before selecting lights in step 5. Each
+selection must carry the edge's short-lived signature over the current Home
+Assistant entity and reported state. Selected fixtures remain unassigned and
+unmanaged until their section and zones are confirmed. There is no import-all
+operation, and cameras cannot propose fixtures.
+
+### 3. Pair the property edge
+
+Create a short-lived, single-use claim as an Owner:
+
+```text
+lumen edge pair --home <home-id>
+```
+
+Configure the Linux edge with the returned code through its protected
+environment file, together with `LUMEN_CONTROL_PLANE_URL`,
+`LUMEN_EDGE_SECRET_KEY`, `LUMEN_EDGE_LOCAL_TOKEN`, the pinned RTMO model path,
+and local TLS paths. Then start:
+
+```text
+docker compose -f edge/compose.yaml up --build -d
+lumen edge status --home <home-id>
+```
+
+The edge creates an Ed25519 identity, proves possession while claiming the
+code, and stores the resulting cloud credential in its encrypted local secret
+store. Remove the pairing code from the environment after a successful claim.
+The normal Compose path does not assume a seeded
+`/var/lib/lumensight/world`; after pairing, the edge obtains the new home's
+schema-v3 snapshot through its cloud synchronization link and keeps
+content-addressed copies in the persistent edge data volume. Set both
+`LUMEN_EDGE_HOME_ID` and `LUMEN_WORLD_PATH` only when deliberately starting
+from an operator-supplied seed, such as a standalone development deployment.
+Never put camera URLs, camera passwords, Home Assistant tokens, edge
+credentials, or device private keys in a `.lumenworld` project or CLI
+argument.
+
+Replacing an edge is deliberately fenced. Run `lumen edge release --home
+<home-id>` while the old edge is reachable; it first persists
+`active_lease=false` locally, obtains a signed release attestation, and only
+then revokes the cloud credential. A new pairing is rejected until that
+release succeeds.
+
+For RGB-only guided mapping, the optional Depth Anything V2 Small adapter is
+enabled only by installing the exact `depth_anything_v2_vits.onnx` artifact
+pinned in `models/manifest.json` and setting
+`LUMEN_DEPTH_ANYTHING_MODEL_PATH`. The edge verifies its exact byte size and
+SHA-256 and never downloads it. Relative model output reaches reconstruction
+only after real pose/intrinsics, translated multi-view, photometric, and metric
+scale gates pass.
+
+Bind this CLI installation to the edge's trusted local HTTPS API. Load
+`LUMEN_EDGE_LOCAL_TOKEN` from the same protected secret source used by the
+edge, then run:
+
+```text
+lumen edge connect-local --home <home-id> \
+  --endpoint https://edge.home.arpa:7341
+```
+
+Alternatively, pipe the token from a secret manager and add `--token-stdin`.
+There is deliberately no token argument. The CLI verifies that the edge owns
+the requested home and stores the per-home binding in its permission-restricted
+session; `--json` never returns the token.
+
+Configure Home Assistant only after the Owner's CLI is bound to the local
+edge. Pipe one JSON object from a secret manager; neither the URL nor token has
+an argv option:
+
+```text
+secure-ha-config | lumen edge home-assistant \
+  --config-stdin --home <home-id>
+```
+
+The object contains only `base_url` and `access_token`. The edge validates the
+WebSocket authentication and state API before replacing its working
+credential, then encrypts it in the permission-restricted edge secret store.
+Transport loss reconnects with bounded exponential backoff; rejected
+credentials remain `auth_error` until an Owner supplies a replacement. The
+control plane and command result receive only redacted connection status. For
+unattended bootstrap, the edge also accepts the paired
+`LUMEN_HOME_ASSISTANT_URL` and `LUMEN_HOME_ASSISTANT_TOKEN_FILE` settings; the
+token file must be mounted read-only and never placed in an environment value.
+
+### 4. Connect and calibrate fixed cameras
+
+Author the camera pose and source kind in the editor first, then discover and
+bind the physical source:
+
+```text
+lumen cameras discover --home <home-id>
+lumen cameras list --home <home-id>
+secure-camera-source-command | lumen cameras connect <camera-id> \
+  --home <home-id> --name "Back patio" --profile T --source-stdin
+lumen cameras calibrate <camera-id> --home <home-id> \
+  --point 120,430,0,0 --point 510,425,4,0 \
+  --point 505,180,4,5 --point 125,182,0,5 \
+  --floor-y 0 --forward 0,-0.15,1
+lumen cameras cloud-inference <camera-id> on --home <home-id>
+```
+
+Discovery happens on the property and reports sanitized device information.
+Profile T is preferred; Profile S and a manual RTSP source are fallbacks.
+`secure-camera-source-command` must write one JSON object to stdout with
+`source_address` and optional `username`, `password`, and `profile_token`.
+The CLI accepts the object only through piped stdin and sends it directly to
+the bound edge; neither the command line, control plane, nor JSON result
+contains the source or credentials. If the authored world camera ID is not yet
+in the cloud catalog, this command registers its ID, display name, inferred
+source kind, and T/S/manual profile first; only that sanitized metadata reaches
+the control plane. Later binding retries preserve the existing catalog record
+and cloud-inference consent.
+
+Calibration needs at least four phone-assisted image/floor correspondences.
+Confirm reprojection error, frustum, and coverage in the editor. The edge
+samples the low-resolution stream at 5 fps and reports `degraded` rather than
+inventing observations when inference is unavailable.
+
+`cloud-inference on|off` is an Owner-only, per-camera consent change. It uses
+the current `config_revision`; the CLI refreshes that revision and supplies the
+idempotency key automatically. Enabling it does not store fallback frames.
+
+### 5. Add, classify, and assign lights
+
+Only explicitly chosen Home Assistant `light.*` entities become fixtures:
+
+```text
+lumen lights candidates --home <home-id>
+lumen lights add --home <home-id> \
+  --entity light.hall --name "Hall sconces"
+lumen lights classify <light-id> indoor --home <home-id>
+lumen lights assign <light-id> --zone hall-zone --home <home-id>
+lumen lights list --home <home-id>
+```
+
+Assignments are checked against the active checksummed schema-v3 project. The
+named zone must be a confirmed authored `LightZone`, and the `LightFixture`
+and zone must contain the same bidirectional mapping; an invented nonempty
+zone ID is rejected.
+
+For a bounded in-property outdoor section such as a backyard, classification
+and inferred-occupancy permission are separate:
+
+```text
+lumen lights classify <light-id> outdoor_property \
+  --inferred-occupancy --home <home-id>
+```
+
+Without `--inferred-occupancy`, a blind outdoor section never turns that
+fixture on. This prevents an outdoor light from remaining demanded merely
+because someone left the building or property.
+
+Classification and its inferred-occupancy eligibility are one optimistic
+configuration mutation. The CLI/mobile client supplies
+`expected_config_revision`; stale edits fail with a conflict.
+
+Manual control persists until Resume Auto:
+
+```text
+lumen lights set <light-id> on --home <home-id>
+lumen lights set <light-id> off --home <home-id>
+lumen lights resume-auto <light-id> --home <home-id>
+```
+
+The CLI and app always distinguish `desired_on` from the Home Assistant
+`reported_state`. An unacknowledged command is not shown as actual state. A
+physical or third-party Home Assistant change becomes `external_override`
+instead of starting a control fight.
+
+### 6. Confirm the world and enable automation
+
+Open a managed home:
+
+```text
+lumen editor --home <home-id>
+```
+
+The CLI passes only the home ID and credential-free endpoint. The editor reads
+the account credential and this home's `connect-local` binding from
+platform-secure storage. Confirm the property boundary, indoor and
+outdoor-property sections, directed portals, fixed-camera coverage, and
+fixture/zone assignments. The editor uses the protected per-home local-edge
+binding for its authoritative read and every save. A cloud snapshot is only a
+read-only fallback when that edge cannot be reached.
+
+For a new empty home, open **Inspector → Managed Home Schema**. Its add and
+edit controls create first-class `PropertyBoundary`, `Section`, `Portal`,
+`CameraDefinition`, `LightFixture`, and `LightZone` records. Fixture mappings
+update both the zone and fixture atomically; relationship-aware deletes clear
+dependent references in the same undoable transaction. Camera URLs and
+credentials are rejected, and the editor never discovers or creates lights
+from camera observations.
+
+On save, the editor sends the staged bundle, its expected world revision, and
+an idempotency key to the local edge. The edge first verifies its active lease
+and the optimistic revision, validates and activates the bundle, records the
+next revision with a durable offline outbox entry, and then commits through the
+edge-scoped control-plane endpoint. The receipt distinguishes
+`cloud_sync=complete` from `cloud_sync=queued`; a queued revision remains
+active locally and is retried after reconnection. An authorized user or editor
+write attempt against the cloud home-world endpoint is rejected with
+`409 active_edge_required`, so it cannot create a second writer.
+
+New homes begin in `draft`, then run in `shadow`. Physical automation may enter
+`active` only after an Owner review. Readiness is derived from the active
+checksummed world and current edge catalog—not request flags—and requires that
+all managed fixtures are assigned, every inferred-occupancy section has
+camera-observed portals, and all required cameras are calibrated. Returning
+to `shadow` cancels pending edge command retries immediately; an edge-side
+activation rejection also rolls the cloud lifecycle back to shadow and queues
+a full safety sync.
+
+```text
+lumen home activate --home <home-id>
+lumen home shadow --home <home-id>
+```
+
+Both lifecycle changes carry the current `config_revision`; a stale client
+receives a conflict instead of overwriting newer configuration. Activation is
+Owner-only and readiness-gated. `shadow` is the immediate rollback.
+
+Without the bound active local edge, a managed home is read-only even if a
+cloud snapshot can still be viewed. Transient tracks and runtime state appear
+as overlays and do not dirty or save the project on every frame.
+
+Opening a schema-v1 or schema-v2 local layout in either editor automatically
+creates an available `-v3.lumenworld` sibling, switches editing to that copy,
+and leaves the original untouched.
+
+## Blind-section behavior
+
+The runtime order is fixed:
+
+```text
+decode/infer -> transform -> validate/reject -> fuse -> associate
+-> portal crossing -> occupancy demand -> direct visibility -> hysteresis
+```
+
+Mirror ghosts, static-occluded detections, late frames, and malformed
+observations are rejected before fusion and can never increment occupancy.
+A valid fused crossing into a confirmed blind section creates one anonymous
+token per person. Two people produce two tokens; duplicate multi-camera
+evidence does not.
+
+Indoor tokens become uncertain after two seconds without compatible evidence
+but remain counted until a valid exit or operator reconciliation:
+
+```text
+lumen occupancy list --home <home-id>
+lumen occupancy clear <section-id> --home <home-id>
+```
+
+A confirmed property-exit crossing clears an outdoor token immediately. A
+missed outdoor exit expires after ten minutes by default, after which the
+zone's normal off-delay applies. Demand arriving exactly at an off deadline
+cancels the pending-off transition.
+
+## Mobile app
+
+Build or install the Flutter app, set its control-plane URL at build time, log
+in with the same account/TOTP, and choose a home. The app exposes the complete
+camera, light, and occupancy state for that home and supports forced on/off,
+Resume Auto, outside-light classification, and reconciliation.
+
+Guided mapping is local-only. Pair the phone with that property's HTTPS edge
+endpoint so the endpoint and bearer token are stored in Android
+Keystore-backed or iOS Keychain-backed storage:
+
+```text
+lumen edge mobile-pair --home <home-id>
+```
+
+In **Map -> Pair Local Edge**, enter the returned endpoint and one-time code,
+then compare the displayed SHA-256 edge fingerprint before accepting. The app
+encrypts its durable frame spool, resumes after restart, and deletes a frame
+only after the edge acknowledges its exact capture ID, frame ID, sequence, and
+ordered chunk hashes. Phone cameras are for mapping passes, not ongoing
+occupancy.
+
+The capture-only local session expires 30 days after it is claimed. A local
+administrator can inventory or revoke phone access immediately without
+exposing tokens:
+
+```text
+GET    /api/v2/homes/{home_id}/mobile-sessions
+DELETE /api/v2/homes/{home_id}/mobile-sessions/{session_id}
+```
+
+These are local-edge HTTPS routes authenticated with the administrator bearer
+token. The list returns session ID, device-key fingerprint, created/expiry
+times, optional revocation time, and `active`; it never returns a bearer token
+or device public key.
+
+See [Mobile](docs/mobile.md) for platform requirements and the precise capture
+flow.
+
+## CLI command map
+
+```text
+lumen login|logout|whoami
+lumen homes list|create|select
+lumen home status|activate|shadow [--home <id>] [--json]
+lumen edge pair|release|status [--home <id>] [--json]
+lumen edge connect-local --home <id> --endpoint <https-origin> [--token-stdin]
+lumen edge home-assistant --config-stdin --home <id> [--json]
+lumen edge mobile-pair --home <id> [--json]
+lumen cameras list|discover|connect|calibrate|remove|cloud-inference
+lumen lights candidates|list|add|assign|classify|set|resume-auto
+lumen occupancy list|clear
+lumen editor [--home <id>]
 lumen status [--json]
 lumen doctor [--json]
 lumen update [--yes]
-lumen editor
 lumen guide [--no-open]
-lumen --help
-lumen --version
 ```
 
-The old `--status`, `--doctor`, `--build`, and `--verify` forms are removed.
-The installed application never invokes a source build, test compilation,
-dependency restore, or package-manager setup. Successful/current/no-update
-commands exit `0`, operational failures exit `1`, and invalid usage exits `2`.
+Managed subcommands accept `--home`; list/status mutations also expose
+`--json` where shown by `lumen <command> --help`. Success/current/no-update
+returns `0`, operational failure returns `1`, and invalid usage returns `2`.
+`NO_COLOR` preserves plain focus markers. A non-TTY invocation of bare `lumen`
+prints a plain status summary.
 
-## Local update emulator
+In the interactive selected-home screen, `C` discovers cameras, `L` reviews
+Home Assistant candidates, `M` starts phone mapping pairing, `O` reconciles the
+oldest displayed uncertain section, `A` activates or rolls back to shadow,
+and `E` opens the live editor. Server role checks and readiness validation
+still apply to every action.
 
-The dashboard checks immediately and every 60 seconds. Checks never overlap,
-polling pauses during staging/installation, and unchanged state does not repaint
-the terminal. A current installation shows a disabled grey **Update** action
-with:
+## Projects and protocol
 
-```text
-Already at the latest version · v0.8.0
-```
+Schema v3 adds checksummed structured records for:
 
-A compatible newer stable version adds a banner and enables
-`Update to vX.Y.Z`. An absent or invalid feed is reported as
-`Update status unavailable`; it is never described as current.
+- `PropertyBoundary`
+- `Section`
+- `Portal`
+- `CameraDefinition`
+- `LightZone`
+- `LightFixture`
 
-The fixed emulator feed directories are:
+Credentials, live tracks, actual light telemetry, occupancy tokens, pairing
+material, and raw frames never enter the project. A zone can drive multiple
+fixtures and a fixture can belong to multiple zones; Auto demand is the logical
+OR of all mapped active zones. Schema-v1/v2 projects are loaded into a new v3
+copy so the source remains unchanged.
 
-- Windows: `%ProgramData%\LumenSight\UpdateFeed`
-- macOS: `/Library/Application Support/LumenSight/UpdateFeed`
-- Linux: `/var/lib/lumensight/update-feed`
+Protocol v2 uses home-scoped JSON/OpenAPI over HTTPS for authentication, CRUD,
+and commands. Generated Protobuf `LiveEnvelope` and `EdgeEnvelope` messages
+carry snapshots, runtime events, edge synchronization, preview batches, and
+capture acknowledgements over authenticated binary WebSockets. JSON framing is
+compatibility-only; managed clients negotiate a protocol-v2 subprotocol.
+Connections rotate after 12 minutes with sequence resumption. Independent
+`world_revision`, `config_revision`, and `event_sequence` values prevent one
+kind of change from impersonating another. CLI, mobile, and editor streams
+resume from the last fully validated sequence; authentication expiry triggers
+secure refresh and reconnect. A sequence gap, inconsistent revision, explicit
+resync request, or malformed non-snapshot event stops incremental application,
+fetches a full home runtime snapshot, and resumes from that snapshot.
 
-`manifest.json` is schema-versioned and lists SemVer releases plus each
-artifact's platform, architecture, kind, relative path, byte size, and SHA-256.
-Lumen selects only the highest newer stable release for the current OS and CPU.
-It rejects malformed or oversized metadata, traversal outside the feed,
-symlinks, missing files, and size/hash mismatches.
+## Build and verify
 
-On update, Lumen rechecks the manifest, obtains a single-update lock, copies the
-artifact into the OS-standard per-user cache, verifies it again, and asks for
-confirmation unless `--yes` was supplied. It then stops its guide, restores the
-terminal, and hands off with argument arrays:
-
-- Windows: `msiexec /i … /passive /norestart`
-- macOS: open the PKG in Installer
-- Linux: invoke the matching DEB or RPM package manager with visible privilege
-  prompts
-
-Lumen exits after successful handoff. It does not replace or relaunch itself in
-process, and rollback remains the platform package manager's responsibility.
-Developers can assemble and atomically publish the emulated feed with:
-
-```text
-npm run publish:local-feed
-```
-
-`LUMEN_UPDATE_SOURCE` is a test/development override only.
-
-## Graphical editor
-
-The editor opens an editable home with floor, ceiling, walls, a hinged door,
-camera, detected person, light zone, and fixed-step timeline. It supports
-Add/Erase/Component/Zone/Select/Knife/Path tools; vertex-derived component
-selection where edges require both endpoints and faces require every boundary
-vertex; move/rotate/scale gizmos; constrained vertex snapping; primitive
-boxes, walls, slabs, spheres, cylinders, and cones; nested collections; and
-checksummed `*.lumenworld` layout folders. Its versioned default workspace uses
-a Blender-inspired central 3D viewport, a split Object Explorer/Inspector
-column, and a bottom Timeline. Light zones use explicit `LIGHT ON`/`LIGHT OFF`
-labels, warm active-volume fills, and bright active outlines. Selected person
-paths show exact keyframe markers plus fixed-time density marks: closely spaced,
-warmer marks identify slower motion. Graphics Options stays out of the
-workspace until requested, and View > Reset Workspace restores the default
-arrangement.
-
-Vulkan 1.1 is preferred through SDL3, volk, VMA, and Dear ImGui. The portable
-SDL/software renderer remains available when Vulkan cannot present. The
-renderer uses camera-relative floats, depth-tested batches, bounded frames in
-flight, retained batch capacity, GPU frustum clipping, bounded portable
-rasterization, and configurable render scale/MSAA. Opaque geometry, sorted
-translucent references, and depth-tested lines use explicit depth policies.
-Graphics preferences are per-user and never mutate a project.
-
-Advanced developer diagnostics:
-
-```text
-lumen_editor_native --graphics-info
-lumen_editor_native --smoke-test --renderer=portable|vulkan
-```
-
-The Vulkan smoke path also samples the generated ImGui geometry and fails when
-an opaque UI layer covers the 3D viewport, guarding the compositor ordering
-that presentation-only checks cannot observe.
-
-The command-line editor remains a deterministic low-level voxel and transaction
-shell. Its `step` command advances virtual time and never reads a wall clock.
-
-## Deterministic behavior
-
-`lumen_core` preserves these product invariants:
-
-- observations are filtered before camera fusion;
-- mirror ghosts never participate in confidence election;
-- ties resolve deterministically;
-- mirrors allow at most one bounce and never recursively reflect;
-- carving is frame-local and affects only `dynamic=true` obstacles;
-- one clear camera path is enough for logical-union visibility; and
-- visibility at an off deadline cancels the off transition.
-
-Scenario files in `scenarios/` are executable product requirements. Scenario 11
-also fixes the adapter boundary: update polling, local feed I/O, filesystem
-staging, installer handoff, guide/editor process ownership, terminal access, and
-wall-clock use stay outside deterministic core state.
-
-## Build from source
-
-Source builds are for contributors, not operators. The helpers may download
-developer dependencies and run CMake, vcpkg, npm, and tests:
+Source builds are for contributors:
 
 ```powershell
 # Windows
@@ -204,51 +487,60 @@ developer dependencies and run CMake, vcpkg, npm, and tests:
 bash ./scripts/activate.sh
 ```
 
-Activation prepares the managed native build and root Commander/Ink package,
-then launches the development CLI with paths to those source-tree payloads.
-It does not represent installed application behavior. `bootstrap.ps1` and
-`run-demo.ps1` are compatibility helpers for this developer workflow.
-
-Before handing off a core change:
+Before handing off core behavior:
 
 ```powershell
 ./scripts/verify.ps1
 ```
 
-Verification builds and runs native/CTest scenario coverage, typechecks/tests/
-builds the CLI, and runs `npm test` in `guide-site/`. The installed CLI has no
-command that invokes this script.
+That verification builds and tests the native libraries and executable
+scenarios, typechecks and tests the control plane, CLI, edge, and cloud worker,
+tests the static guide, validates all Compose definitions, runs Flutter analysis and
+tests, and builds Android. On macOS it also performs an unsigned iOS build;
+the same iOS build is mandatory in macOS CI.
 
-## Architecture and repository
+The individual service checks are:
 
-| Target or directory | Responsibility |
+```text
+npm test --prefix edge
+npm test --prefix cloud-worker
+npm test --prefix guide-site
+npm test
+npm run test:e2e:rollout
+```
+
+Run `flutter analyze`, `flutter test`, and `flutter build apk --debug` from
+`mobile/` when iterating on the app alone.
+
+## Repository map
+
+| Path | Responsibility |
 | --- | --- |
-| `lumen_core` | deterministic filtering, fusion, visibility, mirrors, hysteresis |
-| `lumen_world` | sparse precision, surfaces, entities, queries, persistence |
-| `lumen_protocol` | versioned packet types and serialization |
-| `lumen_reconstruction` | evidence policy, clutter filtering, synthetic RGB-D |
-| `lumen_adapters` | frame sources, output mocks, pairing, mobile spool |
-| `lumen_editor_model` | tools, camera/FOV, timeline, transactional editing |
-| `lumen_editor_graphics` | graphics preferences and capability normalization |
-| `lumen_editor_app` | platform-neutral editor controller and batching |
-| `lumen_sim_support` | scenario parsing, virtual time, assertions, traces |
-| `cli/` | Commander commands, Ink dashboard, updates, installers, processes |
-| `guide-site/` | backend-free packaged operator walkthrough |
-| `mobile/` | Flutter capture UI |
-| `packaging/` | platform launcher/package inputs |
+| `include/lumen`, `src/` | deterministic core, world, reconstruction, editor, native edge oracle |
+| `scenarios/` | executable product requirements |
+| `protocol/` | protocol v1 compatibility and protocol v2 contracts |
+| `shared/` | TypeScript client/server runtime contracts |
+| `server/` | Fastify control plane, migrations, Compose, Railway config |
+| `edge/` | Linux property edge and physical integrations |
+| `cloud-worker/` | opt-in memory-only encrypted inference worker |
+| `e2e/rollout/` | durable Docker rollout, interruption, and cross-client parity test |
+| `cli/` | Commander/Ink multi-home operator client |
+| `mobile/` | Android/iOS Flutter app and capture bridges |
+| `guide-site/` | packaged backend-free operator guide |
+| `models/` | pinned hashes, provenance, and third-party notices |
+| `packaging/` | desktop installer inputs |
 
-The version in the root `package.json` is authoritative. Native build metadata,
-editor titles, guide metadata, packaging, and release manifests must match it.
-Generated release artifacts stay under `outputs/releases/<version>/` and
-`outputs/update-feed/`; only small fake feeds belong in test fixtures.
+## Supported and excluded boundaries
 
-See [docs/architecture.md](docs/architecture.md) for component and update-flow
-details and [CHANGELOG.md](CHANGELOG.md) for version history.
+In scope for 0.9.0: ONVIF Profile T/S IP cameras, RTSP, guided phone mapping,
+Home Assistant lights, Android/iOS management, one Linux Docker edge per
+property, multi-user households, Railway-compatible control plane deployment,
+live 3D editor overlays, and per-camera opt-in cloud inference.
 
-## Honest boundary
+Out of scope: USB cameras, vendor-cloud camera APIs, direct Matter/Zigbee
+commissioning, facial recognition, permanent phone-camera monitoring, raw
+video recording, and automatically discovered or camera-created lights.
 
-The repository implements deterministic modeling, simulated reconstruction,
-editor workflows, mobile capture contracts, and mock outputs. It does not ship
-a production person detector, depth model, cryptographic pairing authority, or
-physical Home Assistant/Matter/Zigbee control. Those integrations must remain
-adapters and preserve the deterministic contracts above.
+The package/update feed in this repository remains a local unsigned emulator.
+Do not treat it as a public production trust channel; public distribution
+requires signed manifests and signed/notarized platform packages.

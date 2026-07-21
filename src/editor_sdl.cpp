@@ -1,5 +1,7 @@
 #include "lumen/editor_app.hpp"
 #include "lumen/editor_graphics.hpp"
+#include "lumen/editor_live_transport.hpp"
+#include "lumen/managed_world.hpp"
 
 #if !defined(LUMEN_ENABLE_CROSS_PLATFORM_EDITOR)
 
@@ -49,10 +51,15 @@ int main() {
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cctype>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <map>
@@ -60,13 +67,25 @@ int main() {
 #include <mutex>
 #include <numbers>
 #include <optional>
+#include <random>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincrypt.h>
+#endif
 
 namespace {
 
@@ -864,27 +883,2489 @@ void SDLCALL dialogCallback(
 struct CommandLine {
     bool graphicsInfo{};
     bool smokeTest{};
+    bool runtimeSmokeTest{};
+    bool managedSaveSmokeTest{};
     std::optional<lumen::GraphicsBackend> backendOverride;
+    std::optional<std::filesystem::path> worldPath;
+    std::optional<lumen::EditorManagedTarget> managedTarget;
 };
 
 CommandLine parseCommandLine(int argc, char** argv) {
     CommandLine result;
+    std::optional<std::string> homeId;
+    std::optional<std::string> endpoint;
+    const auto nextValue = [&](int& index, std::string_view option) {
+        if (index + 1 >= argc) {
+            throw std::invalid_argument(
+                std::string(option) + " requires a value");
+        }
+        const std::string value(argv[++index]);
+        if (value.empty() || value.starts_with("--")) {
+            throw std::invalid_argument(
+                std::string(option) + " requires a value");
+        }
+        return value;
+    };
+    const auto assignOnce = [](
+        std::optional<std::string>& destination,
+        std::string value,
+        std::string_view option) {
+        if (destination) {
+            throw std::invalid_argument(
+                std::string(option) + " may be specified only once");
+        }
+        destination = std::move(value);
+    };
     for (int index = 1; index < argc; ++index) {
         const std::string_view argument(argv[index]);
         if (argument == "--graphics-info") {
             result.graphicsInfo = true;
         } else if (argument == "--smoke-test") {
             result.smokeTest = true;
+        } else if (argument == "--runtime-smoke-test") {
+            result.runtimeSmokeTest = true;
+        } else if (argument == "--managed-save-smoke-test") {
+            result.managedSaveSmokeTest = true;
         } else if (argument == "--renderer=portable") {
             result.backendOverride = lumen::GraphicsBackend::Portable;
         } else if (argument == "--renderer=vulkan") {
             result.backendOverride = lumen::GraphicsBackend::Vulkan;
         } else if (argument == "--renderer=auto") {
             result.backendOverride = lumen::GraphicsBackend::Auto;
+        } else if (argument == "--home") {
+            assignOnce(
+                homeId, nextValue(index, "--home"), "--home");
+        } else if (argument.starts_with("--home=")) {
+            assignOnce(
+                homeId,
+                std::string(argument.substr(
+                    std::string_view("--home=").size())),
+                "--home");
+        } else if (argument == "--endpoint") {
+            assignOnce(
+                endpoint, nextValue(index, "--endpoint"), "--endpoint");
+        } else if (argument.starts_with("--endpoint=")) {
+            assignOnce(
+                endpoint,
+                std::string(argument.substr(
+                    std::string_view("--endpoint=").size())),
+                "--endpoint");
+        } else if (argument == "--world") {
+            if (result.worldPath) {
+                throw std::invalid_argument(
+                    "--world may be specified only once");
+            }
+            result.worldPath =
+                std::filesystem::path(nextValue(index, "--world"));
+        } else if (
+            argument.starts_with("--token")
+            || argument.starts_with("--password")
+            || argument.starts_with("--credential")) {
+            throw std::invalid_argument(
+                "Credentials must come from secure storage, never argv");
+        } else {
+            throw std::invalid_argument(
+                "Unknown editor option: " + std::string(argument));
+        }
+    }
+    if (homeId.has_value() != endpoint.has_value()) {
+        throw std::invalid_argument(
+            "--home and --endpoint must be provided together");
+    }
+    if (homeId) {
+        result.managedTarget = lumen::validateEditorManagedTarget(
+            std::move(*homeId), std::move(*endpoint));
+    }
+    if (result.managedTarget && result.worldPath) {
+        throw std::invalid_argument(
+            "--world cannot be combined with managed --home routing");
+    }
+    if ((result.runtimeSmokeTest || result.managedSaveSmokeTest)
+        && !result.managedTarget) {
+        throw std::invalid_argument(
+            "managed smoke tests require --home and --endpoint");
+    }
+    return result;
+}
+
+struct JsonValue {
+    using Array = std::vector<JsonValue>;
+    using Object = std::map<std::string, JsonValue>;
+    std::variant<
+        std::nullptr_t,
+        bool,
+        double,
+        std::string,
+        Array,
+        Object> value{nullptr};
+
+    [[nodiscard]] const Object* object() const {
+        return std::get_if<Object>(&value);
+    }
+    [[nodiscard]] Object* object() {
+        return std::get_if<Object>(&value);
+    }
+    [[nodiscard]] const Array* array() const {
+        return std::get_if<Array>(&value);
+    }
+};
+
+class JsonParser {
+public:
+    explicit JsonParser(std::string_view input)
+        : input_(input) {}
+
+    [[nodiscard]] JsonValue parse() {
+        JsonValue result = parseValue();
+        skipWhitespace();
+        if (offset_ != input_.size()) {
+            throw std::runtime_error("Unexpected trailing JSON data");
+        }
+        return result;
+    }
+
+private:
+    std::string_view input_;
+    std::size_t offset_{};
+
+    void skipWhitespace() {
+        while (offset_ < input_.size()
+               && std::isspace(
+                   static_cast<unsigned char>(input_[offset_])) != 0) {
+            ++offset_;
+        }
+    }
+
+    [[nodiscard]] char take() {
+        if (offset_ >= input_.size()) {
+            throw std::runtime_error("Unexpected end of JSON");
+        }
+        return input_[offset_++];
+    }
+
+    void expect(char expected) {
+        if (take() != expected) {
+            throw std::runtime_error("Malformed JSON");
+        }
+    }
+
+    [[nodiscard]] JsonValue parseValue() {
+        skipWhitespace();
+        if (offset_ >= input_.size()) {
+            throw std::runtime_error("Missing JSON value");
+        }
+        switch (input_[offset_]) {
+        case '{': return JsonValue{parseObject()};
+        case '[': return JsonValue{parseArray()};
+        case '"': return JsonValue{parseString()};
+        case 't':
+            consumeLiteral("true");
+            return JsonValue{true};
+        case 'f':
+            consumeLiteral("false");
+            return JsonValue{false};
+        case 'n':
+            consumeLiteral("null");
+            return {};
+        default:
+            return JsonValue{parseNumber()};
+        }
+    }
+
+    void consumeLiteral(std::string_view literal) {
+        if (input_.substr(offset_, literal.size()) != literal) {
+            throw std::runtime_error("Malformed JSON literal");
+        }
+        offset_ += literal.size();
+    }
+
+    [[nodiscard]] JsonValue::Object parseObject() {
+        expect('{');
+        JsonValue::Object result;
+        skipWhitespace();
+        if (offset_ < input_.size() && input_[offset_] == '}') {
+            ++offset_;
+            return result;
+        }
+        for (;;) {
+            skipWhitespace();
+            if (offset_ >= input_.size() || input_[offset_] != '"') {
+                throw std::runtime_error(
+                    "JSON object key must be a string");
+            }
+            std::string key = parseString();
+            skipWhitespace();
+            expect(':');
+            result.insert_or_assign(std::move(key), parseValue());
+            skipWhitespace();
+            const char delimiter = take();
+            if (delimiter == '}') break;
+            if (delimiter != ',') {
+                throw std::runtime_error("Malformed JSON object");
+            }
+        }
+        return result;
+    }
+
+    [[nodiscard]] JsonValue::Array parseArray() {
+        expect('[');
+        JsonValue::Array result;
+        skipWhitespace();
+        if (offset_ < input_.size() && input_[offset_] == ']') {
+            ++offset_;
+            return result;
+        }
+        for (;;) {
+            result.push_back(parseValue());
+            skipWhitespace();
+            const char delimiter = take();
+            if (delimiter == ']') break;
+            if (delimiter != ',') {
+                throw std::runtime_error("Malformed JSON array");
+            }
+        }
+        return result;
+    }
+
+    [[nodiscard]] static unsigned hexDigit(char value) {
+        if (value >= '0' && value <= '9') {
+            return static_cast<unsigned>(value - '0');
+        }
+        if (value >= 'a' && value <= 'f') {
+            return 10U + static_cast<unsigned>(value - 'a');
+        }
+        if (value >= 'A' && value <= 'F') {
+            return 10U + static_cast<unsigned>(value - 'A');
+        }
+        throw std::runtime_error("Malformed JSON Unicode escape");
+    }
+
+    [[nodiscard]] std::uint32_t parseHexCodepoint() {
+        std::uint32_t value{};
+        for (int index = 0; index < 4; ++index) {
+            value = value * 16U + hexDigit(take());
+        }
+        return value;
+    }
+
+    static void appendUtf8(std::string& output, std::uint32_t codepoint) {
+        if (codepoint <= 0x7FU) {
+            output.push_back(static_cast<char>(codepoint));
+        } else if (codepoint <= 0x7FFU) {
+            output.push_back(static_cast<char>(
+                0xC0U | (codepoint >> 6U)));
+            output.push_back(static_cast<char>(
+                0x80U | (codepoint & 0x3FU)));
+        } else if (codepoint <= 0xFFFFU) {
+            output.push_back(static_cast<char>(
+                0xE0U | (codepoint >> 12U)));
+            output.push_back(static_cast<char>(
+                0x80U | ((codepoint >> 6U) & 0x3FU)));
+            output.push_back(static_cast<char>(
+                0x80U | (codepoint & 0x3FU)));
+        } else if (codepoint <= 0x10FFFFU) {
+            output.push_back(static_cast<char>(
+                0xF0U | (codepoint >> 18U)));
+            output.push_back(static_cast<char>(
+                0x80U | ((codepoint >> 12U) & 0x3FU)));
+            output.push_back(static_cast<char>(
+                0x80U | ((codepoint >> 6U) & 0x3FU)));
+            output.push_back(static_cast<char>(
+                0x80U | (codepoint & 0x3FU)));
+        } else {
+            throw std::runtime_error("Invalid JSON Unicode codepoint");
+        }
+    }
+
+    [[nodiscard]] std::string parseString() {
+        expect('"');
+        std::string result;
+        while (offset_ < input_.size()) {
+            const char value = take();
+            if (value == '"') return result;
+            if (static_cast<unsigned char>(value) < 0x20U) {
+                throw std::runtime_error(
+                    "Control character in JSON string");
+            }
+            if (value != '\\') {
+                result.push_back(value);
+                continue;
+            }
+            switch (take()) {
+            case '"': result.push_back('"'); break;
+            case '\\': result.push_back('\\'); break;
+            case '/': result.push_back('/'); break;
+            case 'b': result.push_back('\b'); break;
+            case 'f': result.push_back('\f'); break;
+            case 'n': result.push_back('\n'); break;
+            case 'r': result.push_back('\r'); break;
+            case 't': result.push_back('\t'); break;
+            case 'u': {
+                std::uint32_t codepoint = parseHexCodepoint();
+                if (codepoint >= 0xD800U && codepoint <= 0xDBFFU) {
+                    if (take() != '\\' || take() != 'u') {
+                        throw std::runtime_error(
+                            "Incomplete JSON surrogate pair");
+                    }
+                    const std::uint32_t low = parseHexCodepoint();
+                    if (low < 0xDC00U || low > 0xDFFFU) {
+                        throw std::runtime_error(
+                            "Invalid JSON surrogate pair");
+                    }
+                    codepoint = 0x10000U
+                        + ((codepoint - 0xD800U) << 10U)
+                        + (low - 0xDC00U);
+                }
+                appendUtf8(result, codepoint);
+                break;
+            }
+            default:
+                throw std::runtime_error(
+                    "Unknown JSON string escape");
+            }
+        }
+        throw std::runtime_error("Unterminated JSON string");
+    }
+
+    [[nodiscard]] double parseNumber() {
+        const std::size_t begin = offset_;
+        if (input_[offset_] == '-') ++offset_;
+        if (offset_ >= input_.size()) {
+            throw std::runtime_error("Malformed JSON number");
+        }
+        if (input_[offset_] == '0') {
+            ++offset_;
+        } else {
+            if (std::isdigit(
+                    static_cast<unsigned char>(input_[offset_])) == 0) {
+                throw std::runtime_error("Malformed JSON number");
+            }
+            while (offset_ < input_.size()
+                   && std::isdigit(static_cast<unsigned char>(
+                       input_[offset_])) != 0) {
+                ++offset_;
+            }
+        }
+        if (offset_ < input_.size() && input_[offset_] == '.') {
+            ++offset_;
+            while (offset_ < input_.size()
+                   && std::isdigit(static_cast<unsigned char>(
+                       input_[offset_])) != 0) {
+                ++offset_;
+            }
+        }
+        if (offset_ < input_.size()
+            && (input_[offset_] == 'e' || input_[offset_] == 'E')) {
+            ++offset_;
+            if (offset_ < input_.size()
+                && (input_[offset_] == '+'
+                    || input_[offset_] == '-')) {
+                ++offset_;
+            }
+            while (offset_ < input_.size()
+                   && std::isdigit(static_cast<unsigned char>(
+                       input_[offset_])) != 0) {
+                ++offset_;
+            }
+        }
+        const std::string text(input_.substr(begin, offset_ - begin));
+        char* end{};
+        const double result = std::strtod(text.c_str(), &end);
+        if (!end || end != text.c_str() + text.size()
+            || !std::isfinite(result)) {
+            throw std::runtime_error("Malformed JSON number");
+        }
+        return result;
+    }
+};
+
+const JsonValue* jsonField(
+    const JsonValue& value,
+    std::initializer_list<std::string_view> names) {
+    const JsonValue::Object* object = value.object();
+    if (!object) return nullptr;
+    for (const std::string_view name : names) {
+        const auto found = object->find(std::string(name));
+        if (found != object->end()) return &found->second;
+    }
+    return nullptr;
+}
+
+JsonValue* jsonField(
+    JsonValue& value,
+    std::initializer_list<std::string_view> names) {
+    JsonValue::Object* object = value.object();
+    if (!object) return nullptr;
+    for (const std::string_view name : names) {
+        const auto found = object->find(std::string(name));
+        if (found != object->end()) return &found->second;
+    }
+    return nullptr;
+}
+
+std::string jsonString(
+    const JsonValue& value,
+    std::initializer_list<std::string_view> names,
+    std::string fallback = {}) {
+    const JsonValue* field = jsonField(value, names);
+    if (!field) return fallback;
+    if (const auto* text = std::get_if<std::string>(&field->value)) {
+        return *text;
+    }
+    return fallback;
+}
+
+bool jsonBool(
+    const JsonValue& value,
+    std::initializer_list<std::string_view> names,
+    bool fallback = false) {
+    const JsonValue* field = jsonField(value, names);
+    if (!field) return fallback;
+    if (const auto* result = std::get_if<bool>(&field->value)) {
+        return *result;
+    }
+    return fallback;
+}
+
+double jsonNumber(
+    const JsonValue& value,
+    std::initializer_list<std::string_view> names,
+    double fallback = 0.0) {
+    const JsonValue* field = jsonField(value, names);
+    if (!field) return fallback;
+    if (const auto* result = std::get_if<double>(&field->value)) {
+        return *result;
+    }
+    return fallback;
+}
+
+const JsonValue::Array& jsonArray(
+    const JsonValue& value,
+    std::initializer_list<std::string_view> names) {
+    static const JsonValue::Array empty;
+    const JsonValue* field = jsonField(value, names);
+    if (!field) return empty;
+    const JsonValue::Array* result = field->array();
+    return result ? *result : empty;
+}
+
+void appendJsonString(std::ostringstream& output, std::string_view value) {
+    constexpr char digits[] = "0123456789ABCDEF";
+    output << '"';
+    for (const unsigned char character : value) {
+        switch (character) {
+        case '"': output << "\\\""; break;
+        case '\\': output << "\\\\"; break;
+        case '\b': output << "\\b"; break;
+        case '\f': output << "\\f"; break;
+        case '\n': output << "\\n"; break;
+        case '\r': output << "\\r"; break;
+        case '\t': output << "\\t"; break;
+        default:
+            if (character < 0x20U) {
+                output << "\\u00"
+                       << digits[character >> 4U]
+                       << digits[character & 0x0FU];
+            } else {
+                output << static_cast<char>(character);
+            }
+        }
+    }
+    output << '"';
+}
+
+void appendJson(std::ostringstream& output, const JsonValue& value) {
+    std::visit(
+        [&](const auto& typed) {
+            using Value = std::decay_t<decltype(typed)>;
+            if constexpr (std::is_same_v<Value, std::nullptr_t>) {
+                output << "null";
+            } else if constexpr (std::is_same_v<Value, bool>) {
+                output << (typed ? "true" : "false");
+            } else if constexpr (std::is_same_v<Value, double>) {
+                output << std::setprecision(17) << typed;
+            } else if constexpr (std::is_same_v<Value, std::string>) {
+                appendJsonString(output, typed);
+            } else if constexpr (
+                std::is_same_v<Value, JsonValue::Array>) {
+                output << '[';
+                for (std::size_t index = 0;
+                     index < typed.size(); ++index) {
+                    if (index != 0) output << ',';
+                    appendJson(output, typed[index]);
+                }
+                output << ']';
+            } else {
+                output << '{';
+                std::size_t index{};
+                for (const auto& [key, member] : typed) {
+                    if (index++ != 0) output << ',';
+                    appendJsonString(output, key);
+                    output << ':';
+                    appendJson(output, member);
+                }
+                output << '}';
+            }
+        },
+        value.value);
+}
+
+lumen::EditorCameraHealth decodeCameraHealth(std::string_view value) {
+    if (value == "discovering") {
+        return lumen::EditorCameraHealth::Discovering;
+    }
+    if (value == "connecting") {
+        return lumen::EditorCameraHealth::Connecting;
+    }
+    if (value == "online") {
+        return lumen::EditorCameraHealth::Online;
+    }
+    if (value == "degraded") {
+        return lumen::EditorCameraHealth::Degraded;
+    }
+    if (value == "auth_error") {
+        return lumen::EditorCameraHealth::AuthenticationError;
+    }
+    return lumen::EditorCameraHealth::Offline;
+}
+
+lumen::Posture decodePosture(std::string_view value) {
+    if (value == "walking") return lumen::Posture::Walking;
+    if (value == "sitting") return lumen::Posture::Sitting;
+    if (value == "lying") return lumen::Posture::Lying;
+    return lumen::Posture::Standing;
+}
+
+lumen::LightState decodeZoneTransition(std::string_view value) {
+    if (value == "turning_on" || value == "pending_on") {
+        return lumen::LightState::PendingOn;
+    }
+    if (value == "on") return lumen::LightState::On;
+    if (value == "pending_off") return lumen::LightState::PendingOff;
+    return lumen::LightState::Off;
+}
+
+lumen::ActivationReason decodeActivationReason(std::string_view value) {
+    if (value == "direct_visibility") {
+        return lumen::ActivationReason::DirectVisibility;
+    }
+    if (value == "blind_occupancy") {
+        return lumen::ActivationReason::BlindOccupancy;
+    }
+    if (value == "manual_override") {
+        return lumen::ActivationReason::ManualOverride;
+    }
+    return lumen::ActivationReason::None;
+}
+
+lumen::ReportedLightState decodeReportedLight(std::string_view value) {
+    if (value == "on") return lumen::ReportedLightState::On;
+    if (value == "off") return lumen::ReportedLightState::Off;
+    if (value == "unavailable") {
+        return lumen::ReportedLightState::Unavailable;
+    }
+    return lumen::ReportedLightState::Unknown;
+}
+
+lumen::AutomationMode decodeAutomationMode(std::string_view value) {
+    if (value == "forced_on") return lumen::AutomationMode::ForcedOn;
+    if (value == "forced_off") return lumen::AutomationMode::ForcedOff;
+    if (value == "external_override") {
+        return lumen::AutomationMode::ExternalOverride;
+    }
+    return lumen::AutomationMode::Auto;
+}
+
+std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
+decodeRuntimeSnapshot(
+    std::string_view payload,
+    const std::string& expectedHomeId) {
+    const JsonValue envelope = JsonParser(payload).parse();
+    const JsonValue* snapshot = jsonField(envelope, {"snapshot"});
+    if (!snapshot) snapshot = &envelope;
+    const JsonValue* home = jsonField(*snapshot, {"home"});
+    auto result =
+        std::make_shared<lumen::EditorLiveRuntimeSnapshot>();
+    result->homeId = jsonString(
+        *snapshot, {"home_id", "homeId"});
+    if (result->homeId.empty() && home) {
+        result->homeId =
+            jsonString(*home, {"id", "home_id", "homeId"});
+    }
+    if (result->homeId.empty()) result->homeId = expectedHomeId;
+    if (result->homeId != expectedHomeId) {
+        throw std::runtime_error(
+            "Runtime snapshot belongs to a different home");
+    }
+    const auto revision = [&](std::initializer_list<std::string_view>
+                                  names) {
+        double value = jsonNumber(*snapshot, names, -1.0);
+        if (value < 0.0 && home) {
+            value = jsonNumber(*home, names, 0.0);
+        }
+        return static_cast<std::uint64_t>(std::max(0.0, value));
+    };
+    result->worldRevision =
+        revision({"world_revision", "worldRevision"});
+    result->configRevision =
+        revision({"config_revision", "configRevision"});
+    result->eventSequence =
+        revision({"event_sequence", "eventSequence"});
+    result->lifecycle = jsonString(*snapshot, {"lifecycle"});
+    if (result->lifecycle.empty() && home) {
+        result->lifecycle =
+            jsonString(*home, {"lifecycle"}, "draft");
+    }
+    if (result->lifecycle.empty()) result->lifecycle = "draft";
+    result->cloudReachable = true;
+    if (const JsonValue* edge = jsonField(*snapshot, {"edge"})) {
+        const std::string state =
+            jsonString(*edge, {"state"});
+        result->edgeReachable =
+            state == "online" || jsonBool(*edge, {"online"});
+    } else {
+        result->cloudReachable = jsonBool(
+            *snapshot,
+            {"connected_to_cloud", "connectedToCloud"});
+        result->edgeReachable = jsonBool(
+            *snapshot, {"active_lease", "activeLease"});
+    }
+
+    for (const JsonValue& value :
+         jsonArray(*snapshot, {"cameras"})) {
+        lumen::EditorLiveCameraState camera;
+        camera.id = jsonString(value, {"id"});
+        if (camera.id.empty()) continue;
+        camera.displayName =
+            jsonString(value, {"name", "display_name", "displayName"});
+        camera.health = decodeCameraHealth(
+            jsonString(value, {"state"}, "offline"));
+        camera.calibrated =
+            jsonBool(value, {"calibrated"});
+        if (const JsonValue* error = jsonField(
+                value,
+                {"reprojection_error", "reprojectionError"})) {
+            if (const auto* number =
+                    std::get_if<double>(&error->value)) {
+                camera.reprojectionErrorPixels = *number;
+            }
+        }
+        camera.cloudInferenceEnabled = jsonBool(
+            value,
+            {"cloud_inference_enabled", "cloudInferenceEnabled"});
+        result->cameras.push_back(std::move(camera));
+    }
+
+    for (const JsonValue& value :
+         jsonArray(*snapshot, {"occupancy", "sections"})) {
+        lumen::EditorLiveSectionState section;
+        section.id = jsonString(
+            value, {"section_id", "sectionId", "id"});
+        if (section.id.empty()) continue;
+        section.displayName =
+            jsonString(value, {"name", "display_name", "displayName"});
+        section.kind =
+            jsonString(value, {"kind", "classification"})
+                    == "outdoor_property"
+                ? lumen::SectionKind::OutdoorProperty
+                : lumen::SectionKind::Indoor;
+        const bool inferred = jsonBool(
+            value,
+            {"inferred_occupancy_enabled",
+             "inferredOccupancyEnabled"});
+        const std::string coverage =
+            jsonString(value, {"coverage"});
+        section.coverage =
+            inferred || coverage == "blind"
+                ? lumen::SectionCoverage::Blind
+                : coverage == "partial"
+                    ? lumen::SectionCoverage::Partial
+                    : lumen::SectionCoverage::Covered;
+        section.occupancyCount = static_cast<std::size_t>(std::max(
+            0.0, jsonNumber(
+                value, {"count", "occupancy_count", "occupancyCount"})));
+        section.uncertainCount =
+            static_cast<std::size_t>(std::max(
+                0.0, jsonNumber(
+                    value,
+                    {"uncertain_count", "uncertainCount"})));
+        const std::string confidence =
+            jsonString(value, {"confidence"}, "confirmed");
+        if (confidence == "uncertain"
+            && section.uncertainCount == 0
+            && section.occupancyCount != 0) {
+            section.uncertainCount = section.occupancyCount;
+        }
+        section.confirmed =
+            confidence != "unconfirmed"
+            && jsonBool(value, {"confirmed"}, true);
+        result->sections.push_back(std::move(section));
+    }
+
+    for (const JsonValue& value :
+         jsonArray(*snapshot, {"zones"})) {
+        lumen::EditorLiveZoneState zone;
+        zone.id = jsonString(value, {"id"});
+        if (zone.id.empty()) continue;
+        zone.transition = decodeZoneTransition(
+            jsonString(value, {"transition"}, "off"));
+        zone.active = jsonBool(value, {"active"});
+        for (const JsonValue& reason :
+             jsonArray(value, {"reasons"})) {
+            if (const auto* text =
+                    std::get_if<std::string>(&reason.value)) {
+                const lumen::ActivationReason decoded =
+                    decodeActivationReason(*text);
+                if (decoded != lumen::ActivationReason::None) {
+                    zone.reasons.push_back(decoded);
+                }
+            }
+        }
+        result->zones.push_back(std::move(zone));
+    }
+
+    for (const JsonValue& value :
+         jsonArray(*snapshot, {"lights"})) {
+        lumen::EditorLiveLightState light;
+        light.id = jsonString(value, {"id"});
+        if (light.id.empty()) continue;
+        light.displayName =
+            jsonString(value, {"display_name", "displayName", "name"});
+        light.desiredOn =
+            jsonBool(value, {"desired_on", "desiredOn"});
+        light.reported = decodeReportedLight(jsonString(
+            value,
+            {"reported_state", "reportedState", "reported"},
+            "unknown"));
+        light.connected = jsonBool(value, {"connected"});
+        light.overrideMode = decodeAutomationMode(jsonString(
+            value,
+            {"override_mode", "overrideMode", "automation_mode",
+             "automationMode"},
+            "auto"));
+        light.lastReason = decodeActivationReason(jsonString(
+            value, {"last_reason", "lastReason"}));
+        light.observedAt = jsonString(
+            value, {"observed_at", "observedAt"});
+        result->lights.push_back(std::move(light));
+    }
+
+    for (const JsonValue& value :
+         jsonArray(*snapshot, {"tracks"})) {
+        lumen::EditorLiveTrack track;
+        track.id = jsonString(value, {"id"});
+        if (track.id.empty()) continue;
+        const JsonValue* position = jsonField(value, {"position"});
+        const JsonValue& coordinates =
+            position ? *position : value;
+        track.position = {
+            jsonNumber(coordinates, {"x"}),
+            jsonNumber(coordinates, {"y"}),
+            jsonNumber(coordinates, {"z"}),
+        };
+        const JsonValue* gaze = jsonField(value, {"gaze"});
+        if (gaze) {
+            track.gaze = {
+                jsonNumber(*gaze, {"x"}),
+                jsonNumber(*gaze, {"y"}),
+                jsonNumber(*gaze, {"z"}, 1.0),
+            };
+        }
+        track.posture = decodePosture(
+            jsonString(value, {"posture"}, "standing"));
+        track.confidence =
+            jsonNumber(value, {"confidence"});
+        for (const JsonValue& camera :
+             jsonArray(
+                 value, {"source_camera_ids", "sourceCameraIds"})) {
+            if (const auto* text =
+                    std::get_if<std::string>(&camera.value)) {
+                track.sourceCameraIds.push_back(*text);
+            }
+        }
+        result->tracks.push_back(std::move(track));
+    }
+    return result;
+}
+
+std::filesystem::path cliSessionPath() {
+    const auto environment = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value ? std::string(value) : std::string{};
+    };
+    const std::string overridePath =
+        environment("LUMEN_SESSION_FILE");
+    if (!overridePath.empty()) {
+        return std::filesystem::path(overridePath);
+    }
+#if defined(_WIN32)
+    std::string root = environment("APPDATA");
+    if (root.empty()) {
+        root = environment("USERPROFILE");
+        if (!root.empty()) root += "\\AppData\\Roaming";
+    }
+    return std::filesystem::path(root)
+        / "LumenSight" / "Lumen" / "session.json";
+#elif defined(__APPLE__)
+    return std::filesystem::path(environment("HOME"))
+        / "Library" / "Application Support"
+        / "io.lumensight.lumen" / "session.json";
+#else
+    std::string root = environment("XDG_CONFIG_HOME");
+    if (root.empty()) {
+        root = environment("HOME");
+        if (!root.empty()) root += "/.config";
+    }
+    return std::filesystem::path(root)
+        / "lumensight" / "session.json";
+#endif
+}
+
+struct RuntimeCredential {
+    std::string accessToken;
+    std::string refreshToken;
+    JsonValue session;
+    std::filesystem::path sessionPath;
+    std::string protection;
+    std::string reference;
+};
+
+struct LocalEdgeCredential {
+    std::string endpoint;
+    std::string token;
+};
+
+std::string platformSessionProtection();
+std::string newSessionReference();
+std::string unprotectRuntimeSession(
+    const std::string& protection,
+    const std::string& reference,
+    const std::string& protectedPayload);
+std::optional<std::string> protectRuntimeSession(
+    const std::string& protection,
+    const std::string& reference,
+    std::string_view plaintext);
+void saveRuntimeCredential(const RuntimeCredential& credential);
+std::string curlQuoted(std::string_view value);
+
+std::optional<LocalEdgeCredential> localEdgeCredential(
+    const RuntimeCredential& credential,
+    const std::string& homeId) {
+    const JsonValue* localEdges =
+        jsonField(credential.session, {"localEdges", "local_edges"});
+    const JsonValue::Object* bindings =
+        localEdges ? localEdges->object() : nullptr;
+    if (!bindings) return std::nullopt;
+    const auto found = bindings->find(homeId);
+    if (found == bindings->end()) return std::nullopt;
+    const std::string endpoint =
+        jsonString(found->second, {"endpoint"});
+    const std::string token =
+        jsonString(found->second, {"token"});
+    lumen::EditorManagedTarget validated;
+    try {
+        validated = lumen::validateEditorManagedTarget(
+            homeId, endpoint);
+    } catch (const std::exception&) {
+        throw std::runtime_error(
+            "The selected home's protected local-edge binding has "
+            "an invalid endpoint; run lumen edge connect-local again");
+    }
+    while (!validated.endpoint.empty()
+           && validated.endpoint.back() == '/') {
+        validated.endpoint.pop_back();
+    }
+    if (!validated.endpoint.starts_with("https://")
+        || validated.endpoint.find('/', 8) != std::string::npos) {
+        throw std::runtime_error(
+            "The selected home's protected local-edge binding must "
+            "be an HTTPS origin; run lumen edge connect-local again");
+    }
+    if (token.size() < 16 || token.size() > 4'096
+        || std::any_of(
+            token.begin(), token.end(),
+            [](unsigned char value) {
+                return std::iscntrl(value) != 0
+                    || std::isspace(value) != 0;
+            })) {
+        throw std::runtime_error(
+            "The selected home's protected local-edge token is "
+            "invalid; run lumen edge connect-local again");
+    }
+    return LocalEdgeCredential{
+        std::move(validated.endpoint), token};
+}
+
+
+RuntimeCredential loadRuntimeCredential() {
+    const std::filesystem::path path = cliSessionPath();
+    if (path.empty() || !std::filesystem::exists(path)) {
+        throw std::runtime_error(
+            "No CLI session is available; run lumen login");
+    }
+    if (std::filesystem::file_size(path) > 8U * 1024U * 1024U) {
+        throw std::runtime_error(
+            "The protected CLI session metadata is too large");
+    }
+#if !defined(_WIN32)
+    const std::filesystem::perms permissions =
+        std::filesystem::status(path).permissions();
+    constexpr std::filesystem::perms exposed =
+        std::filesystem::perms::group_read
+        | std::filesystem::perms::group_write
+        | std::filesystem::perms::group_exec
+        | std::filesystem::perms::others_read
+        | std::filesystem::perms::others_write
+        | std::filesystem::perms::others_exec;
+    if ((permissions & exposed) != std::filesystem::perms::none) {
+        throw std::runtime_error(
+            "CLI session permissions are too broad; run lumen login");
+    }
+#endif
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) {
+        throw std::runtime_error(
+            "No CLI session is available; run lumen login");
+    }
+    std::ostringstream contents;
+    contents << stream.rdbuf();
+    stream.close();
+    if (!stream) {
+        throw std::runtime_error(
+            "Could not read the protected CLI session");
+    }
+    JsonValue stored = JsonParser(contents.str()).parse();
+    const bool protectedEnvelope =
+        jsonNumber(stored, {"version"}, 0.0) == 2.0;
+    std::string protection;
+    std::string reference;
+    JsonValue session;
+    if (protectedEnvelope) {
+        protection = jsonString(stored, {"protection"});
+        reference = jsonString(stored, {"reference"});
+        const std::string protectedPayload =
+            jsonString(
+                stored,
+                {"protected_payload", "protectedPayload"});
+        if (protection != platformSessionProtection()) {
+            throw std::runtime_error(
+                "The CLI session is protected for another operating "
+                "system; run lumen login on this device");
+        }
+        if (reference.size() < 16 || reference.size() > 128
+            || !std::all_of(
+                reference.begin(), reference.end(),
+                [](unsigned char value) {
+                    return std::isxdigit(value) != 0
+                        || value == '-';
+                })) {
+            throw std::runtime_error(
+                "The protected CLI session reference is malformed");
+        }
+        const std::string plaintext =
+            unprotectRuntimeSession(
+                protection, reference, protectedPayload);
+        session = JsonParser(plaintext).parse();
+    } else {
+        // Match the CLI's one-time migration behavior. The old plaintext is
+        // replaced only after the platform provider successfully seals it.
+        session = std::move(stored);
+        protection = platformSessionProtection();
+        reference = newSessionReference();
+    }
+    const JsonValue* tokens = jsonField(session, {"tokens"});
+    if (!tokens) {
+        throw std::runtime_error(
+            "The CLI is signed out; run lumen login");
+    }
+    RuntimeCredential result{
+        jsonString(*tokens, {"accessToken", "access_token"}),
+        jsonString(*tokens, {"refreshToken", "refresh_token"}),
+        std::move(session),
+        path,
+        std::move(protection),
+        std::move(reference),
+    };
+    const bool safeToken =
+        !result.accessToken.empty()
+        && std::all_of(
+            result.accessToken.begin(), result.accessToken.end(),
+            [](unsigned char value) {
+                return std::isalnum(value) != 0
+                    || value == '-' || value == '_'
+                    || value == '.' || value == '~'
+                    || value == '=';
+            });
+    if (!safeToken) {
+        throw std::runtime_error(
+            "CLI session access token is missing or malformed");
+    }
+    const bool safeRefreshToken =
+        !result.refreshToken.empty()
+        && std::all_of(
+            result.refreshToken.begin(), result.refreshToken.end(),
+            [](unsigned char value) {
+                return std::isalnum(value) != 0
+                    || value == '-' || value == '_'
+                    || value == '.' || value == '~'
+                    || value == '=';
+            });
+    if (!safeRefreshToken) {
+        throw std::runtime_error(
+            "CLI session refresh token is missing or malformed");
+    }
+    if (!protectedEnvelope) {
+        saveRuntimeCredential(result);
+    }
+    return result;
+}
+
+std::string bearerCurlConfiguration(
+    std::string_view bearerToken,
+    int maximumSeconds) {
+    std::ostringstream config;
+    config
+        << "header = "
+        << curlQuoted(
+            "Authorization: Bearer " + std::string(bearerToken))
+        << '\n'
+        << "connect-timeout = 5\n"
+        << "max-time = " << maximumSeconds << "\n"
+        << "fail-with-body\n";
+    if (const char* certificateBundle =
+            std::getenv("CURL_CA_BUNDLE");
+        certificateBundle && *certificateBundle != '\0') {
+        config << "cacert = "
+               << curlQuoted(certificateBundle) << '\n';
+    }
+    return config.str();
+}
+
+std::string curlConfiguration(
+    const RuntimeCredential& credential,
+    int maximumSeconds) {
+    return bearerCurlConfiguration(
+        credential.accessToken, maximumSeconds);
+}
+
+struct ProcessResult {
+    int exitCode{-1};
+    std::string output;
+};
+
+class RunningProcess {
+public:
+    explicit RunningProcess(SDL_Process* process)
+        : process_(process) {}
+    RunningProcess(const RunningProcess&) = delete;
+    RunningProcess& operator=(const RunningProcess&) = delete;
+    ~RunningProcess() {
+        if (!process_) return;
+        SDL_KillProcess(process_, true);
+        int exitCode{};
+        SDL_WaitProcess(process_, true, &exitCode);
+        SDL_DestroyProcess(process_);
+    }
+
+    [[nodiscard]] SDL_Process* get() const {
+        return process_;
+    }
+
+    void finish(bool force, int& exitCode) {
+        if (!process_) return;
+        SDL_KillProcess(process_, force);
+        SDL_WaitProcess(process_, true, &exitCode);
+        SDL_DestroyProcess(process_);
+        process_ = nullptr;
+    }
+
+private:
+    SDL_Process* process_{};
+};
+
+SDL_Process* startCurl(
+    const std::vector<std::string>& arguments,
+    const std::string& configuration) {
+    std::vector<const char*> processArguments;
+    processArguments.reserve(arguments.size() + 2);
+    processArguments.push_back("curl");
+    for (const std::string& argument : arguments) {
+        processArguments.push_back(argument.c_str());
+    }
+    processArguments.push_back(nullptr);
+    SDL_Process* process =
+        SDL_CreateProcess(processArguments.data(), true);
+    if (!process) {
+        throw std::runtime_error(
+            std::string("Could not launch HTTPS client: ")
+            + SDL_GetError());
+    }
+    SDL_IOStream* input = SDL_GetProcessInput(process);
+    if (!input) {
+        SDL_KillProcess(process, true);
+        SDL_DestroyProcess(process);
+        throw std::runtime_error(
+            "Could not securely pass authentication to HTTPS client");
+    }
+    std::size_t written{};
+    while (written < configuration.size()) {
+        const std::size_t count = SDL_WriteIO(
+            input,
+            configuration.data() + written,
+            configuration.size() - written);
+        if (count == 0) {
+            SDL_CloseIO(input);
+            SDL_KillProcess(process, true);
+            SDL_DestroyProcess(process);
+            throw std::runtime_error(
+                "Could not securely pass authentication to HTTPS client");
+        }
+        written += count;
+    }
+    SDL_CloseIO(input);
+    return process;
+}
+
+ProcessResult runCurl(
+    const std::vector<std::string>& arguments,
+    const std::string& configuration) {
+    SDL_Process* process = startCurl(arguments, configuration);
+    std::size_t size{};
+    int exitCode{-1};
+    void* bytes = SDL_ReadProcess(process, &size, &exitCode);
+    ProcessResult result;
+    result.exitCode = exitCode;
+    if (bytes) {
+        result.output.assign(
+            static_cast<const char*>(bytes), size);
+        SDL_free(bytes);
+    }
+    SDL_DestroyProcess(process);
+    return result;
+}
+
+#if !defined(_WIN32)
+ProcessResult runSecretProvider(
+    const std::string& executable,
+    const std::vector<std::string>& arguments,
+    const std::string& input) {
+    std::vector<const char*> processArguments;
+    processArguments.reserve(arguments.size() + 2);
+    processArguments.push_back(executable.c_str());
+    for (const std::string& argument : arguments) {
+        processArguments.push_back(argument.c_str());
+    }
+    processArguments.push_back(nullptr);
+    SDL_Process* process =
+        SDL_CreateProcess(processArguments.data(), true);
+    if (!process) {
+        throw std::runtime_error(
+            "The operating-system credential provider could not be "
+            "started");
+    }
+    SDL_IOStream* processInput = SDL_GetProcessInput(process);
+    if (!processInput) {
+        SDL_KillProcess(process, true);
+        SDL_DestroyProcess(process);
+        throw std::runtime_error(
+            "Could not open a private credential-provider pipe");
+    }
+    std::size_t written{};
+    while (written < input.size()) {
+        const std::size_t count = SDL_WriteIO(
+            processInput, input.data() + written,
+            input.size() - written);
+        if (count == 0) {
+            SDL_CloseIO(processInput);
+            SDL_KillProcess(process, true);
+            SDL_DestroyProcess(process);
+            throw std::runtime_error(
+                "Could not pipe the protected session to its "
+                "credential provider");
+        }
+        written += count;
+    }
+    SDL_CloseIO(processInput);
+    std::size_t size{};
+    int exitCode{-1};
+    void* bytes = SDL_ReadProcess(process, &size, &exitCode);
+    ProcessResult result;
+    result.exitCode = exitCode;
+    if (size > 8U * 1024U * 1024U) {
+        if (bytes) SDL_free(bytes);
+        SDL_DestroyProcess(process);
+        throw std::runtime_error(
+            "The credential provider returned too much data");
+    }
+    if (bytes) {
+        result.output.assign(
+            static_cast<const char*>(bytes), size);
+        SDL_free(bytes);
+    }
+    SDL_DestroyProcess(process);
+    return result;
+}
+#endif
+
+std::string platformSessionProtection() {
+#if defined(_WIN32)
+    return "windows-dpapi-current-user";
+#elif defined(__APPLE__)
+    return "macos-keychain";
+#elif defined(__linux__)
+    return "linux-secret-service";
+#else
+    throw std::runtime_error(
+        "No secure CLI session provider exists for this platform");
+#endif
+}
+
+std::string newSessionReference() {
+    std::array<unsigned char, 16> bytes{};
+    std::random_device random;
+    for (unsigned char& value : bytes) {
+        value = static_cast<unsigned char>(random());
+    }
+    bytes[6] = static_cast<unsigned char>(
+        (bytes[6] & 0x0fU) | 0x40U);
+    bytes[8] = static_cast<unsigned char>(
+        (bytes[8] & 0x3fU) | 0x80U);
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(36);
+    for (std::size_t index = 0; index < bytes.size(); ++index) {
+        if (index == 4 || index == 6 || index == 8 || index == 10) {
+            result.push_back('-');
+        }
+        result.push_back(digits[bytes[index] >> 4U]);
+        result.push_back(digits[bytes[index] & 0x0fU]);
+    }
+    return result;
+}
+
+#if defined(_WIN32)
+std::vector<unsigned char> decodeSessionBase64(
+    std::string_view encoded) {
+    if (encoded.empty() || encoded.size() % 4 != 0) {
+        throw std::runtime_error(
+            "The DPAPI session payload is malformed");
+    }
+    const auto value = [](unsigned char character) -> int {
+        if (character >= 'A' && character <= 'Z') {
+            return character - 'A';
+        }
+        if (character >= 'a' && character <= 'z') {
+            return character - 'a' + 26;
+        }
+        if (character >= '0' && character <= '9') {
+            return character - '0' + 52;
+        }
+        if (character == '+') return 62;
+        if (character == '/') return 63;
+        return -1;
+    };
+    std::vector<unsigned char> result;
+    result.reserve(encoded.size() / 4 * 3);
+    for (std::size_t offset = 0; offset < encoded.size();
+         offset += 4) {
+        const bool final = offset + 4 == encoded.size();
+        const int first = value(
+            static_cast<unsigned char>(encoded[offset]));
+        const int second = value(
+            static_cast<unsigned char>(encoded[offset + 1]));
+        const bool thirdPadding = encoded[offset + 2] == '=';
+        const bool fourthPadding = encoded[offset + 3] == '=';
+        const int third = thirdPadding
+            ? 0 : value(static_cast<unsigned char>(
+                encoded[offset + 2]));
+        const int fourth = fourthPadding
+            ? 0 : value(static_cast<unsigned char>(
+                encoded[offset + 3]));
+        if (first < 0 || second < 0 || third < 0 || fourth < 0
+            || (!final && (thirdPadding || fourthPadding))
+            || (thirdPadding && !fourthPadding)) {
+            throw std::runtime_error(
+                "The DPAPI session payload is malformed");
+        }
+        const std::uint32_t combined =
+            static_cast<std::uint32_t>(first) << 18U
+            | static_cast<std::uint32_t>(second) << 12U
+            | static_cast<std::uint32_t>(third) << 6U
+            | static_cast<std::uint32_t>(fourth);
+        result.push_back(
+            static_cast<unsigned char>(combined >> 16U));
+        if (!thirdPadding) {
+            result.push_back(
+                static_cast<unsigned char>(combined >> 8U));
+        }
+        if (!fourthPadding) {
+            result.push_back(
+                static_cast<unsigned char>(combined));
         }
     }
     return result;
 }
+#endif
+
+std::string unprotectRuntimeSession(
+    const std::string& protection,
+    const std::string& reference,
+    const std::string& protectedPayload) {
+#if defined(_WIN32)
+    static_cast<void>(reference);
+    if (protection != "windows-dpapi-current-user") {
+        throw std::runtime_error(
+            "The protected CLI session provider does not match Windows");
+    }
+    std::vector<unsigned char> sealed =
+        decodeSessionBase64(protectedPayload);
+    if (sealed.size() > std::numeric_limits<DWORD>::max()) {
+        throw std::runtime_error(
+            "The DPAPI session payload is too large");
+    }
+    DATA_BLOB input{
+        static_cast<DWORD>(sealed.size()), sealed.data()};
+    DATA_BLOB output{};
+    if (!CryptUnprotectData(
+            &input, nullptr, nullptr, nullptr, nullptr,
+            CRYPTPROTECT_UI_FORBIDDEN, &output)) {
+        throw std::runtime_error(
+            "Windows DPAPI could not unlock the CLI session; run "
+            "lumen login in this Windows profile");
+    }
+    std::string plaintext(
+        reinterpret_cast<const char*>(output.pbData),
+        output.cbData);
+    SecureZeroMemory(output.pbData, output.cbData);
+    LocalFree(output.pbData);
+    return plaintext;
+#elif defined(__APPLE__)
+    if (protection != "macos-keychain"
+        || !protectedPayload.empty()) {
+        throw std::runtime_error(
+            "The protected CLI session provider does not match macOS");
+    }
+    ProcessResult result = runSecretProvider(
+        "/usr/bin/security",
+        {
+            "find-generic-password",
+            "-a", reference,
+            "-s", "io.lumensight.lumen.cli-session",
+            "-w",
+        },
+        "");
+    if (result.exitCode != 0) {
+        throw std::runtime_error(
+            "macOS Keychain could not unlock the CLI session; unlock "
+            "the login keychain and retry");
+    }
+    while (!result.output.empty()
+           && (result.output.back() == '\r'
+               || result.output.back() == '\n')) {
+        result.output.pop_back();
+    }
+    return result.output;
+#elif defined(__linux__)
+    if (protection != "linux-secret-service"
+        || !protectedPayload.empty()) {
+        throw std::runtime_error(
+            "The protected CLI session provider does not match Linux");
+    }
+    ProcessResult result = runSecretProvider(
+        "secret-tool",
+        {
+            "lookup",
+            "application", "lumensight",
+            "kind", "cli-session",
+            "reference", reference,
+        },
+        "");
+    if (result.exitCode != 0) {
+        throw std::runtime_error(
+            "Secret Service could not unlock the CLI session; install "
+            "secret-tool/libsecret and unlock the desktop keyring");
+    }
+    while (!result.output.empty()
+           && (result.output.back() == '\r'
+               || result.output.back() == '\n')) {
+        result.output.pop_back();
+    }
+    return result.output;
+#else
+    static_cast<void>(protection);
+    static_cast<void>(reference);
+    static_cast<void>(protectedPayload);
+    throw std::runtime_error(
+        "No secure CLI session provider exists for this platform");
+#endif
+}
+
+std::optional<std::string> protectRuntimeSession(
+    const std::string& protection,
+    const std::string& reference,
+    std::string_view plaintext) {
+#if defined(_WIN32)
+    static_cast<void>(reference);
+    if (protection != "windows-dpapi-current-user") {
+        throw std::runtime_error(
+            "The protected CLI session provider does not match Windows");
+    }
+    if (plaintext.size() > std::numeric_limits<DWORD>::max()) {
+        throw std::runtime_error(
+            "The CLI session is too large for Windows DPAPI");
+    }
+    DATA_BLOB input{
+        static_cast<DWORD>(plaintext.size()),
+        reinterpret_cast<BYTE*>(
+            const_cast<char*>(plaintext.data()))};
+    DATA_BLOB output{};
+    if (!CryptProtectData(
+            &input, L"LumenSight CLI session", nullptr, nullptr,
+            nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output)) {
+        throw std::runtime_error(
+            "Windows DPAPI could not protect the CLI session");
+    }
+    const auto protectedBytes =
+        std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(output.pbData),
+            output.cbData);
+    std::string encoded =
+        lumen::managedWorldBase64(protectedBytes);
+    LocalFree(output.pbData);
+    return encoded;
+#elif defined(__APPLE__)
+    if (protection != "macos-keychain") {
+        throw std::runtime_error(
+            "The protected CLI session provider does not match macOS");
+    }
+    const std::string secret(plaintext);
+    ProcessResult result = runSecretProvider(
+        "/usr/bin/security",
+        {
+            "add-generic-password",
+            "-U",
+            "-a", reference,
+            "-s", "io.lumensight.lumen.cli-session",
+            "-w",
+        },
+        secret + '\n' + secret + '\n');
+    if (result.exitCode != 0) {
+        throw std::runtime_error(
+            "macOS Keychain could not protect the CLI session; unlock "
+            "the login keychain and retry");
+    }
+    return std::nullopt;
+#elif defined(__linux__)
+    if (protection != "linux-secret-service") {
+        throw std::runtime_error(
+            "The protected CLI session provider does not match Linux");
+    }
+    ProcessResult result = runSecretProvider(
+        "secret-tool",
+        {
+            "store",
+            "--label=LumenSight CLI session",
+            "application", "lumensight",
+            "kind", "cli-session",
+            "reference", reference,
+        },
+        std::string(plaintext));
+    if (result.exitCode != 0) {
+        throw std::runtime_error(
+            "Secret Service could not protect the CLI session; install "
+            "secret-tool/libsecret and unlock the desktop keyring");
+    }
+    return std::nullopt;
+#else
+    static_cast<void>(protection);
+    static_cast<void>(reference);
+    static_cast<void>(plaintext);
+    throw std::runtime_error(
+        "No secure CLI session provider exists for this platform");
+#endif
+}
+
+std::string endpointApiBase(std::string endpoint);
+
+void saveRuntimeCredential(const RuntimeCredential& credential) {
+    std::ostringstream plaintextStream;
+    appendJson(plaintextStream, credential.session);
+    const std::string plaintext = plaintextStream.str();
+    const std::optional<std::string> protectedPayload =
+        protectRuntimeSession(
+            credential.protection,
+            credential.reference,
+            plaintext);
+    std::ostringstream serialized;
+    serialized
+        << "{\n  \"version\": 2,\n"
+        << "  \"protection\": \""
+        << credential.protection << "\",\n"
+        << "  \"reference\": \""
+        << credential.reference << "\"";
+    if (protectedPayload) {
+        serialized << ",\n  \"protected_payload\": \""
+                   << *protectedPayload << "\"";
+    }
+    serialized << "\n}\n";
+    const std::string suffix =
+        ".editor-"
+        + std::to_string(std::hash<std::thread::id>{}(
+            std::this_thread::get_id()))
+        + ".tmp";
+    const std::filesystem::path temporary =
+        credential.sessionPath.string() + suffix;
+    {
+        std::ofstream stream(
+            temporary,
+            std::ios::binary | std::ios::trunc);
+        if (!stream) {
+            throw std::runtime_error(
+                "Could not update the protected CLI session");
+        }
+        std::error_code permissionError;
+        std::filesystem::permissions(
+            temporary,
+            std::filesystem::perms::owner_read
+                | std::filesystem::perms::owner_write,
+            std::filesystem::perm_options::replace,
+            permissionError);
+#if !defined(_WIN32)
+        if (permissionError) {
+            stream.close();
+            std::filesystem::remove(temporary);
+            throw std::runtime_error(
+                "Could not protect the refreshed CLI session");
+        }
+#endif
+        stream << serialized.str();
+        stream.close();
+        if (!stream) {
+            std::filesystem::remove(temporary);
+            throw std::runtime_error(
+                "Could not write the refreshed CLI session");
+        }
+    }
+#if defined(_WIN32)
+    const bool replaced = MoveFileExW(
+        temporary.c_str(),
+        credential.sessionPath.c_str(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+        != 0;
+#else
+    std::error_code renameError;
+    std::filesystem::rename(
+        temporary, credential.sessionPath, renameError);
+    const bool replaced = !renameError;
+#endif
+    if (!replaced) {
+        std::filesystem::remove(temporary);
+        throw std::runtime_error(
+            "Could not atomically rotate the CLI session");
+    }
+}
+
+RuntimeCredential refreshRuntimeCredential(
+    RuntimeCredential credential,
+    const std::string& endpoint) {
+    std::ostringstream config;
+    config << curlConfiguration(credential, 20)
+           << "header = \"Content-Type: application/json\"\n"
+           << "request = \"POST\"\n"
+           << "data = \"{\\\"refresh_token\\\":\\\""
+           << credential.refreshToken
+           << "\\\"}\"\n";
+    const ProcessResult refreshed = runCurl(
+        {
+            "--silent",
+            "--show-error",
+            "--config",
+            "-",
+            endpointApiBase(endpoint) + "/auth/refresh",
+        },
+        config.str());
+    if (refreshed.exitCode != 0) {
+        throw std::runtime_error(
+            "Editor session refresh failed; run lumen login");
+    }
+    const JsonValue response =
+        JsonParser(refreshed.output).parse();
+    const std::string accessToken = jsonString(
+        response, {"access_token", "accessToken"});
+    const std::string accessExpires = jsonString(
+        response,
+        {"access_token_expires_at", "accessTokenExpiresAt"});
+    const std::string refreshToken = jsonString(
+        response, {"refresh_token", "refreshToken"});
+    const std::string refreshExpires = jsonString(
+        response,
+        {"refresh_token_expires_at", "refreshTokenExpiresAt"});
+    if (accessToken.empty() || accessExpires.empty()
+        || refreshToken.empty() || refreshExpires.empty()) {
+        throw std::runtime_error(
+            "Editor session refresh returned incomplete credentials");
+    }
+    JsonValue* tokens = jsonField(credential.session, {"tokens"});
+    JsonValue::Object* tokenObject =
+        tokens ? tokens->object() : nullptr;
+    if (!tokenObject) {
+        throw std::runtime_error(
+            "The protected CLI session is malformed");
+    }
+    tokenObject->insert_or_assign(
+        "accessToken", JsonValue{accessToken});
+    tokenObject->insert_or_assign(
+        "accessTokenExpiresAt", JsonValue{accessExpires});
+    tokenObject->insert_or_assign(
+        "refreshToken", JsonValue{refreshToken});
+    tokenObject->insert_or_assign(
+        "refreshTokenExpiresAt", JsonValue{refreshExpires});
+    credential.accessToken = accessToken;
+    credential.refreshToken = refreshToken;
+    saveRuntimeCredential(credential);
+    return credential;
+}
+
+std::string endpointApiBase(std::string endpoint) {
+    if (endpoint.starts_with("wss://")) {
+        endpoint.replace(0, 6, "https://");
+    } else if (endpoint.starts_with("ws://")) {
+        endpoint.replace(0, 5, "http://");
+    }
+    while (!endpoint.empty() && endpoint.back() == '/') {
+        endpoint.pop_back();
+    }
+    if (!endpoint.ends_with("/api/v2")) endpoint += "/api/v2";
+    return endpoint;
+}
+
+std::string websocketApiBase(std::string endpoint) {
+    endpoint = endpointApiBase(std::move(endpoint));
+    if (endpoint.starts_with("https://")) {
+        endpoint.replace(0, 8, "wss://");
+    } else if (endpoint.starts_with("http://")) {
+        endpoint.replace(0, 7, "ws://");
+    }
+    return endpoint;
+}
+
+std::string percentEncodePath(std::string_view value) {
+    constexpr char digits[] = "0123456789ABCDEF";
+    std::string result;
+    for (const unsigned char character : value) {
+        if (std::isalnum(character) != 0
+            || character == '-' || character == '_'
+            || character == '.' || character == '~') {
+            result.push_back(static_cast<char>(character));
+        } else {
+            result.push_back('%');
+            result.push_back(digits[character >> 4U]);
+            result.push_back(digits[character & 0x0FU]);
+        }
+    }
+    return result;
+}
+
+std::filesystem::path managedWorldCacheRoot() {
+    const auto environment = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value ? std::string(value) : std::string{};
+    };
+#if defined(_WIN32)
+    std::string root = environment("LOCALAPPDATA");
+    if (root.empty()) {
+        root = environment("USERPROFILE");
+        if (!root.empty()) root += "\\AppData\\Local";
+    }
+    if (root.empty()) {
+        throw std::runtime_error(
+            "Could not locate the per-user managed editor cache");
+    }
+    return std::filesystem::path(root)
+        / "LumenSight" / "Lumen" / "editor-cache";
+#elif defined(__APPLE__)
+    const std::string home = environment("HOME");
+    if (home.empty()) {
+        throw std::runtime_error(
+            "Could not locate the per-user managed editor cache");
+    }
+    return std::filesystem::path(home)
+        / "Library" / "Caches" / "io.lumensight.lumen"
+        / "editor";
+#else
+    std::string root = environment("XDG_CACHE_HOME");
+    if (root.empty()) {
+        root = environment("HOME");
+        if (!root.empty()) root += "/.cache";
+    }
+    if (root.empty()) {
+        throw std::runtime_error(
+            "Could not locate the per-user managed editor cache");
+    }
+    return std::filesystem::path(root)
+        / "lumensight" / "editor";
+#endif
+}
+
+void protectManagedDirectory(const std::filesystem::path& path) {
+    std::filesystem::create_directories(path);
+    std::error_code error;
+    std::filesystem::permissions(
+        path,
+        std::filesystem::perms::owner_all,
+        std::filesystem::perm_options::replace,
+        error);
+#if !defined(_WIN32)
+    if (error) {
+        throw std::runtime_error(
+            "Could not restrict managed editor cache permissions");
+    }
+#endif
+}
+
+void protectManagedFile(const std::filesystem::path& path) {
+    std::error_code error;
+    std::filesystem::permissions(
+        path,
+        std::filesystem::perms::owner_read
+            | std::filesystem::perms::owner_write,
+        std::filesystem::perm_options::replace,
+        error);
+#if !defined(_WIN32)
+    if (error) {
+        throw std::runtime_error(
+            "Could not restrict managed editor cache file permissions");
+    }
+#endif
+}
+
+std::filesystem::path createManagedTransferDirectory(
+    const std::filesystem::path& homeCache) {
+    protectManagedDirectory(homeCache);
+    const auto tick =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto thread =
+        std::hash<std::thread::id>{}(std::this_thread::get_id());
+    for (std::uint32_t attempt = 0; attempt < 128; ++attempt) {
+        const std::filesystem::path candidate =
+            homeCache
+            / (".transfer-"
+               + std::to_string(tick) + '-'
+               + std::to_string(thread) + '-'
+               + std::to_string(attempt));
+        std::error_code error;
+        if (std::filesystem::create_directory(candidate, error)) {
+            protectManagedDirectory(candidate);
+            return candidate;
+        }
+        if (error
+            && error != std::errc::file_exists) {
+            throw std::runtime_error(
+                "Could not create the managed editor transfer cache");
+        }
+    }
+    throw std::runtime_error(
+        "Could not allocate a unique managed editor transfer cache");
+}
+
+std::string curlQuoted(std::string_view value) {
+    if (std::any_of(
+            value.begin(), value.end(),
+            [](unsigned char character) {
+                return character == 0 || character == '\r'
+                    || character == '\n';
+            })) {
+        throw std::runtime_error(
+            "Managed editor transport value contains unsafe characters");
+    }
+    std::string result{"\""};
+    result.reserve(value.size() + 2);
+    for (const char character : value) {
+        if (character == '\\' || character == '"') {
+            result.push_back('\\');
+        }
+        result.push_back(character);
+    }
+    result.push_back('"');
+    return result;
+}
+
+std::vector<std::byte> readManagedBytes(
+    const std::filesystem::path& path,
+    std::uint64_t maximumBytes) {
+    const std::uintmax_t size = std::filesystem::file_size(path);
+    if (size == 0 || size > maximumBytes
+        || size > static_cast<std::uintmax_t>(
+            std::numeric_limits<std::size_t>::max())) {
+        throw std::runtime_error(
+            "Managed world snapshot size is invalid");
+    }
+    std::vector<std::byte> result(
+        static_cast<std::size_t>(size));
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) {
+        throw std::runtime_error(
+            "Could not read the managed world snapshot");
+    }
+    stream.read(
+        reinterpret_cast<char*>(result.data()),
+        static_cast<std::streamsize>(result.size()));
+    if (stream.gcount()
+        != static_cast<std::streamsize>(result.size())) {
+        throw std::runtime_error(
+            "Managed world snapshot download is incomplete");
+    }
+    return result;
+}
+
+std::string readManagedText(
+    const std::filesystem::path& path,
+    std::uint64_t maximumBytes = 1024ULL * 1024ULL) {
+    const std::vector<std::byte> bytes =
+        readManagedBytes(path, maximumBytes);
+    return {
+        reinterpret_cast<const char*>(bytes.data()),
+        bytes.size(),
+    };
+}
+
+std::string responseEtagDigest(std::string_view headers) {
+    std::optional<std::string> result;
+    std::size_t start{};
+    while (start <= headers.size()) {
+        const std::size_t newline = headers.find('\n', start);
+        const std::size_t end =
+            newline == std::string_view::npos
+            ? headers.size() : newline;
+        std::string line(headers.substr(start, end - start));
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string lower = line;
+        std::transform(
+            lower.begin(), lower.end(), lower.begin(),
+            [](unsigned char value) {
+                return static_cast<char>(std::tolower(value));
+            });
+        if (lower.starts_with("etag:")) {
+            std::string value = line.substr(5);
+            const std::size_t first =
+                value.find_first_not_of(" \t");
+            const std::size_t last =
+                value.find_last_not_of(" \t");
+            if (first != std::string::npos) {
+                value = value.substr(first, last - first + 1);
+                if (value.size() == 66 && value.front() == '"'
+                    && value.back() == '"') {
+                    value = value.substr(1, 64);
+                }
+                std::transform(
+                    value.begin(), value.end(), value.begin(),
+                    [](unsigned char character) {
+                        return static_cast<char>(
+                            std::tolower(character));
+                    });
+                if (value.size() == 64
+                    && std::all_of(
+                        value.begin(), value.end(),
+                        [](unsigned char character) {
+                            return std::isdigit(character) != 0
+                                || (character >= 'a'
+                                    && character <= 'f');
+                        })) {
+                    result = std::move(value);
+                }
+            }
+        }
+        if (newline == std::string_view::npos) break;
+        start = newline + 1;
+    }
+    if (!result) {
+        throw std::runtime_error(
+            "Managed world response is missing its SHA-256 ETag");
+    }
+    return *result;
+}
+
+struct ManagedWorldSession {
+    std::filesystem::path projectPath;
+    std::uint64_t worldRevision{};
+    std::string digest;
+    std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
+        runtimeSnapshot;
+};
+
+std::filesystem::path managedHomeCache(
+    const lumen::EditorManagedTarget& target) {
+    const std::filesystem::path root = managedWorldCacheRoot();
+    protectManagedDirectory(root);
+    const std::filesystem::path home =
+        root / percentEncodePath(target.homeId);
+    protectManagedDirectory(home);
+    return home;
+}
+
+std::filesystem::path installManagedProject(
+    const std::filesystem::path& homeCache,
+    const std::string& digest,
+    const std::filesystem::path& stagedProject) {
+    const std::filesystem::path target =
+        homeCache / (digest + ".lumenworld");
+    if (target.parent_path() != homeCache) {
+        throw std::runtime_error(
+            "Managed editor cache target escaped its home");
+    }
+    if (std::filesystem::exists(target)) {
+        try {
+            static_cast<void>(
+                lumen::WorldProjectStore::load(target));
+            std::filesystem::remove_all(stagedProject);
+            return target;
+        } catch (const std::exception&) {
+            std::filesystem::remove_all(target);
+        }
+    }
+    std::error_code error;
+    std::filesystem::rename(stagedProject, target, error);
+    if (error) {
+        if (std::filesystem::exists(target)) {
+            static_cast<void>(
+                lumen::WorldProjectStore::load(target));
+            std::filesystem::remove_all(stagedProject);
+            return target;
+        }
+        throw std::runtime_error(
+            "Could not atomically install the managed world cache");
+    }
+    return target;
+}
+
+std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
+fetchCloudRuntimeSnapshot(
+    const lumen::EditorManagedTarget& target,
+    RuntimeCredential& credential) {
+    const std::string runtimeUrl =
+        endpointApiBase(target.endpoint)
+        + "/homes/" + percentEncodePath(target.homeId)
+        + "/runtime";
+    const auto request = [&]() {
+        return runCurl(
+            {
+                "--silent",
+                "--show-error",
+                "--config",
+                "-",
+                runtimeUrl,
+            },
+            curlConfiguration(credential, 20));
+    };
+    ProcessResult response = request();
+    if (response.exitCode != 0) {
+        credential = refreshRuntimeCredential(
+            std::move(credential), target.endpoint);
+        response = request();
+    }
+    if (response.exitCode != 0) {
+        throw std::runtime_error(
+            "Could not fetch the selected home's runtime state");
+    }
+    return decodeRuntimeSnapshot(response.output, target.homeId);
+}
+
+std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
+fetchLocalRuntimeSnapshot(
+    const lumen::EditorManagedTarget& target,
+    const LocalEdgeCredential& credential) {
+    const std::string runtimeUrl =
+        endpointApiBase(credential.endpoint)
+        + "/homes/" + percentEncodePath(target.homeId)
+        + "/runtime";
+    const ProcessResult response = runCurl(
+        {
+            "--silent",
+            "--show-error",
+            "--config",
+            "-",
+            runtimeUrl,
+        },
+        bearerCurlConfiguration(credential.token, 20));
+    if (response.exitCode != 0) {
+        throw std::runtime_error(
+            "Could not fetch runtime state from the bound local edge");
+    }
+    auto snapshot =
+        std::make_shared<lumen::EditorLiveRuntimeSnapshot>(
+            *decodeRuntimeSnapshot(response.output, target.homeId));
+    snapshot->cloudReachable = false;
+    if (!snapshot->edgeReachable) {
+        throw std::runtime_error(
+            "The bound local edge does not hold the active home lease");
+    }
+    return snapshot;
+}
+
+struct ManagedRuntimeFetch {
+    std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot> snapshot;
+    bool localEdgeReachable{};
+};
+
+ManagedRuntimeFetch fetchPreferredRuntimeSnapshot(
+    const lumen::EditorManagedTarget& target,
+    RuntimeCredential& credential) {
+    const std::optional<LocalEdgeCredential> local =
+        localEdgeCredential(credential, target.homeId);
+    if (local) {
+        try {
+            return {
+                fetchLocalRuntimeSnapshot(target, *local), true};
+        } catch (const std::exception&) {
+            // Cloud runtime remains a read-only/load fallback. Mutating a
+            // world never uses the cloud writer route.
+        }
+    }
+    return {
+        fetchCloudRuntimeSnapshot(target, credential), false};
+}
+
+ManagedWorldSession loadManagedWorld(
+    const lumen::EditorManagedTarget& target) {
+    RuntimeCredential credential = loadRuntimeCredential();
+    const std::optional<LocalEdgeCredential> local =
+        localEdgeCredential(credential, target.homeId);
+    const std::filesystem::path homeCache =
+        managedHomeCache(target);
+    const std::filesystem::path transfer =
+        createManagedTransferDirectory(homeCache);
+    const std::filesystem::path bundle =
+        transfer / "snapshot.bundle";
+    const std::filesystem::path headers =
+        transfer / "response.headers";
+    const std::filesystem::path extracted =
+        transfer / "snapshot.lumenworld";
+    try {
+        std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
+            runtime;
+        bool downloadedFromLocal{};
+        ProcessResult response;
+        const auto requestWorld = [&](
+                                      const std::string& endpoint,
+                                      std::string configuration) {
+            std::error_code ignored;
+            std::filesystem::remove(bundle, ignored);
+            std::filesystem::remove(headers, ignored);
+            std::ostringstream config;
+            config << configuration
+                   << "output = "
+                   << curlQuoted(pathToUtf8(bundle)) << '\n'
+                   << "dump-header = "
+                   << curlQuoted(pathToUtf8(headers)) << '\n';
+            return runCurl(
+                {
+                    "--silent",
+                    "--show-error",
+                    "--config",
+                    "-",
+                    endpointApiBase(endpoint)
+                        + "/homes/"
+                        + percentEncodePath(target.homeId)
+                        + "/world",
+                },
+                config.str());
+        };
+        if (local) {
+            try {
+                runtime =
+                    fetchLocalRuntimeSnapshot(target, *local);
+                response = requestWorld(
+                    local->endpoint,
+                    bearerCurlConfiguration(local->token, 60));
+                downloadedFromLocal = response.exitCode == 0;
+            } catch (const std::exception&) {
+                downloadedFromLocal = false;
+            }
+        }
+        if (!downloadedFromLocal) {
+            runtime =
+                fetchCloudRuntimeSnapshot(target, credential);
+            const auto cloudRequest = [&]() {
+                return requestWorld(
+                    target.endpoint,
+                    curlConfiguration(credential, 60));
+            };
+            response = cloudRequest();
+            if (response.exitCode != 0) {
+                credential = refreshRuntimeCredential(
+                    std::move(credential), target.endpoint);
+                response = cloudRequest();
+            }
+            if (response.exitCode != 0) {
+                throw std::runtime_error(
+                    "Could not download the selected home's world "
+                    "snapshot from its edge or control plane");
+            }
+        }
+        protectManagedFile(bundle);
+        protectManagedFile(headers);
+        const std::string expectedDigest =
+            responseEtagDigest(readManagedText(headers));
+        const std::vector<std::byte> content =
+            readManagedBytes(bundle, 64ULL * 1024ULL * 1024ULL);
+        const std::string actualDigest =
+            lumen::managedWorldSha256(content);
+        if (actualDigest != expectedDigest) {
+            throw std::runtime_error(
+                "Managed world snapshot failed content-addressed "
+                "integrity verification");
+        }
+        lumen::ManagedWorldBundle::extractTar(
+            content, extracted);
+        static_cast<void>(
+            lumen::WorldProjectStore::load(extracted));
+        auto confirmedRuntime =
+            downloadedFromLocal
+                ? fetchLocalRuntimeSnapshot(target, *local)
+                : fetchCloudRuntimeSnapshot(target, credential);
+        if (confirmedRuntime->worldRevision
+            != runtime->worldRevision) {
+            throw std::runtime_error(
+                "The selected home changed while its world was "
+                "downloading; launch the editor again");
+        }
+        const std::filesystem::path project =
+            installManagedProject(
+                homeCache, actualDigest, extracted);
+        std::filesystem::remove_all(transfer);
+        return {
+            project,
+            confirmedRuntime->worldRevision,
+            actualDigest,
+            std::move(confirmedRuntime),
+        };
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove_all(transfer, ignored);
+        throw;
+    }
+}
+
+std::uint64_t publishManagedWorld(
+    const lumen::EditorManagedTarget& target,
+    const lumen::WorldSnapshot& snapshot,
+    std::uint64_t expectedWorldRevision,
+    std::filesystem::path& installedProject,
+    bool& revisionConflict,
+    std::string& cloudSync) {
+    revisionConflict = false;
+    cloudSync.clear();
+    const std::filesystem::path homeCache =
+        managedHomeCache(target);
+    const std::filesystem::path transfer =
+        createManagedTransferDirectory(homeCache);
+    const std::filesystem::path stagedProject =
+        transfer / "snapshot.lumenworld";
+    const std::filesystem::path payload =
+        transfer / "request.json";
+    try {
+        lumen::WorldProjectStore::save(
+            stagedProject, snapshot);
+        const std::vector<std::byte> bundle =
+            lumen::ManagedWorldBundle::packTar(stagedProject);
+        const std::string digest =
+            lumen::managedWorldSha256(bundle);
+        {
+            std::ofstream stream(
+                payload, std::ios::binary | std::ios::trunc);
+            if (!stream) {
+                throw std::runtime_error(
+                    "Could not stage the managed world upload");
+            }
+            stream << "{\"content_base64\":\""
+                   << lumen::managedWorldBase64(bundle)
+                   << "\",\"expected_world_revision\":"
+                   << expectedWorldRevision << "}\n";
+            stream.close();
+            if (!stream) {
+                throw std::runtime_error(
+                    "Could not stage the managed world upload");
+            }
+            protectManagedFile(payload);
+        }
+
+        RuntimeCredential credential = loadRuntimeCredential();
+        const std::optional<LocalEdgeCredential> local =
+            localEdgeCredential(credential, target.homeId);
+        if (!local) {
+            throw std::runtime_error(
+                "This home has no protected local-edge binding. Run "
+                "lumen edge connect-local --home "
+                + target.homeId
+                + " --endpoint <https-origin> before publishing.");
+        }
+        const std::string worldUrl =
+            endpointApiBase(local->endpoint)
+            + "/homes/" + percentEncodePath(target.homeId)
+            + "/world";
+        const std::string idempotencyKey =
+            "editor-world-"
+            + std::to_string(expectedWorldRevision)
+            + '-' + digest;
+        const auto request = [&]() {
+            std::ostringstream config;
+            config << bearerCurlConfiguration(local->token, 90)
+                   << "header = "
+                   << curlQuoted("Content-Type: application/json")
+                   << '\n'
+                   << "header = "
+                   << curlQuoted(
+                       "Idempotency-Key: " + idempotencyKey)
+                   << '\n'
+                   << "request = \"PUT\"\n"
+                   << "data-binary = "
+                   << curlQuoted(
+                       "@" + pathToUtf8(payload))
+                   << '\n';
+            return runCurl(
+                {
+                    "--silent",
+                    "--show-error",
+                    "--config",
+                    "-",
+                    worldUrl,
+                },
+                config.str());
+        };
+        ProcessResult response = request();
+        revisionConflict =
+            response.output.find("revision_conflict")
+            != std::string::npos;
+        const bool inactiveLease =
+            response.output.find("inactive_edge_lease")
+            != std::string::npos;
+        if (response.exitCode != 0) {
+            throw std::runtime_error(
+                revisionConflict
+                ? "The home changed after this editor loaded it; "
+                  "reopen the managed home before saving"
+                : inactiveLease
+                    ? "The bound edge no longer holds this home's "
+                      "active writer lease; pair or select the active "
+                      "edge before saving"
+                    : "Could not publish the managed world snapshot "
+                      "through the bound local edge");
+        }
+        const JsonValue result =
+            JsonParser(response.output).parse();
+        const std::string storedDigest =
+            jsonString(result, {"digest"});
+        const double revisionValue =
+            jsonNumber(
+                result,
+                {"world_revision", "worldRevision"},
+                -1.0);
+        cloudSync = jsonString(
+            result, {"cloud_sync", "cloudSync"});
+        if (storedDigest != digest
+            || (cloudSync != "complete" && cloudSync != "queued")
+            || revisionValue < 0.0
+            || revisionValue > 9'007'199'254'740'991.0
+            || std::floor(revisionValue) != revisionValue) {
+            throw std::runtime_error(
+                "Managed world upload returned an invalid commit receipt");
+        }
+        const auto revision =
+            static_cast<std::uint64_t>(revisionValue);
+        if (revision <= expectedWorldRevision) {
+            throw std::runtime_error(
+                "Managed world upload did not advance the world revision");
+        }
+        installedProject = installManagedProject(
+            homeCache, digest, stagedProject);
+        std::filesystem::remove_all(transfer);
+        return revision;
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove_all(transfer, ignored);
+        throw;
+    }
+}
+
+struct RuntimeMailbox {
+    struct Connectivity {
+        bool cloudReachable{};
+        bool edgeReachable{};
+    };
+    std::mutex mutex;
+    std::deque<
+        std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>>
+        snapshots;
+    std::optional<std::string> error;
+    std::optional<Connectivity> connectivity;
+};
+
+void publishRuntimeSnapshot(
+    RuntimeMailbox& mailbox,
+    std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot> snapshot) {
+    std::lock_guard lock(mailbox.mutex);
+    mailbox.connectivity = RuntimeMailbox::Connectivity{
+        snapshot->cloudReachable,
+        snapshot->edgeReachable,
+    };
+    mailbox.snapshots.push_back(std::move(snapshot));
+    while (mailbox.snapshots.size() > 32) {
+        mailbox.snapshots.pop_front();
+    }
+    mailbox.error.reset();
+}
+
+void publishRuntimeError(
+    RuntimeMailbox& mailbox,
+    std::string error,
+    bool localEdgeReachable = false) {
+    std::lock_guard lock(mailbox.mutex);
+    mailbox.connectivity = RuntimeMailbox::Connectivity{
+        false, localEdgeReachable};
+    mailbox.error = std::move(error);
+}
+
+class ManagedRuntimeClient {
+public:
+    ManagedRuntimeClient(
+        lumen::EditorManagedTarget target,
+        RuntimeMailbox& mailbox)
+        : target_(std::move(target)),
+          mailbox_(mailbox),
+          worker_([this](std::stop_token stop) {
+              run(stop);
+          }) {}
+
+    ~ManagedRuntimeClient() = default;
+
+private:
+    lumen::EditorManagedTarget target_;
+    RuntimeMailbox& mailbox_;
+    std::jthread worker_;
+
+    static void retryDelay(std::stop_token stop) {
+        for (int attempt = 0; attempt < 20 && !stop.stop_requested();
+             ++attempt) {
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(50));
+        }
+    }
+
+    void run(std::stop_token stop) {
+        std::uint64_t latestSequence{};
+        bool haveSnapshot = false;
+        bool localEdgeReachable{};
+        std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
+            currentSnapshot;
+        lumen::EditorLiveProtocolState protocol(target_.homeId);
+        while (!stop.stop_requested()) {
+            try {
+                RuntimeCredential credential =
+                    loadRuntimeCredential();
+                if (!haveSnapshot) {
+                    localEdgeReachable = false;
+                    ManagedRuntimeFetch fetched =
+                        fetchPreferredRuntimeSnapshot(
+                            target_, credential);
+                    auto snapshot = std::move(fetched.snapshot);
+                    localEdgeReachable =
+                        fetched.localEdgeReachable;
+                    latestSequence = snapshot->eventSequence;
+                    protocol.replaceWith(*snapshot);
+                    currentSnapshot = snapshot;
+                    publishRuntimeSnapshot(mailbox_, snapshot);
+                    haveSnapshot = true;
+                }
+
+                const std::string eventsUrl =
+                    websocketApiBase(target_.endpoint)
+                    + "/homes/"
+                    + percentEncodePath(target_.homeId)
+                    + "/events?after_sequence="
+                    + std::to_string(latestSequence);
+                const auto streamStarted =
+                    std::chrono::steady_clock::now();
+                // Rotate thirty seconds before the server's 12-minute
+                // deadline and well before Railway's 15-minute limit.
+                const auto rotationDeadline =
+                    streamStarted + std::chrono::seconds(690);
+                lumen::EditorLiveWebSocket socket(
+                    eventsUrl, credential.accessToken);
+                // A successful authenticated upgrade restores connectivity
+                // immediately even when there are no newer events.
+                if (currentSnapshot) {
+                    auto connectedSnapshot = std::make_shared<
+                        lumen::EditorLiveRuntimeSnapshot>(
+                            *currentSnapshot);
+                    connectedSnapshot->cloudReachable = true;
+                    currentSnapshot = connectedSnapshot;
+                    publishRuntimeSnapshot(
+                        mailbox_, currentSnapshot);
+                }
+                bool resyncRequired{};
+                lumen::EditorLiveReceiveDisposition terminal =
+                    lumen::EditorLiveReceiveDisposition::RotationDue;
+                while (!stop.stop_requested()) {
+                    lumen::EditorLiveReceiveResult received =
+                        socket.receive(stop, rotationDeadline);
+                    if (received.disposition
+                        != lumen::EditorLiveReceiveDisposition::
+                            BinaryMessage) {
+                        terminal = received.disposition;
+                        break;
+                    }
+                    lumen::EditorLiveDecodedFrame decoded =
+                        protocol.accept(received.message);
+                    if (decoded.disposition
+                        == lumen::EditorLiveFrameDisposition::
+                            ResyncRequired) {
+                        resyncRequired = true;
+                        haveSnapshot = false;
+                        publishRuntimeError(
+                            mailbox_,
+                            "Live event sequence gap detected; "
+                            "fetching a complete runtime snapshot",
+                            localEdgeReachable);
+                        break;
+                    }
+                    if (decoded.snapshot) {
+                        latestSequence =
+                            decoded.snapshot->eventSequence;
+                        currentSnapshot = decoded.snapshot;
+                        publishRuntimeSnapshot(
+                            mailbox_,
+                            decoded.snapshot);
+                    }
+                    if (decoded.disposition
+                        == lumen::EditorLiveFrameDisposition::Ignored) {
+                        continue;
+                    }
+                }
+                const auto streamDuration =
+                    std::chrono::steady_clock::now() - streamStarted;
+                if (!stop.stop_requested()
+                    && streamDuration >= std::chrono::minutes(10)) {
+                    credential = refreshRuntimeCredential(
+                        std::move(credential), target_.endpoint);
+                }
+                if (!stop.stop_requested() && !resyncRequired
+                    && terminal
+                        == lumen::EditorLiveReceiveDisposition::Closed) {
+                    publishRuntimeError(
+                        mailbox_,
+                        "Live event stream disconnected; reconnecting "
+                        "with sequence resumption",
+                        localEdgeReachable);
+                }
+            } catch (const std::exception& error) {
+                publishRuntimeError(
+                    mailbox_, error.what(), localEdgeReachable);
+                haveSnapshot = false;
+            }
+            if (!stop.stop_requested()) retryDelay(stop);
+        }
+    }
+};
 
 enum class ViewportInteraction {
     None,
@@ -970,9 +3451,55 @@ public:
     }
 
     [[nodiscard]] bool initialize() {
+        if (commandLine_.worldPath
+            && !application_.openProject(*commandLine_.worldPath)) {
+            std::fprintf(
+                stderr, "Could not open editor world: %s\n",
+                application_.lastError().c_str());
+            return false;
+        }
+        if (application_.legacyImportSource()) {
+            notification_ =
+                "Legacy layout imported into "
+                + pathToUtf8(application_.projectPath())
+                + ". The original was preserved.";
+        }
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
             std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
             return false;
+        }
+        if (commandLine_.managedTarget) {
+            try {
+                ManagedWorldSession session =
+                    loadManagedWorld(*commandLine_.managedTarget);
+                if (!application_.openProject(session.projectPath)) {
+                    throw std::runtime_error(
+                        application_.lastError());
+                }
+                application_.attachManagedHome(
+                    *commandLine_.managedTarget);
+                if (application_.ingestRuntimeSnapshot(
+                        session.runtimeSnapshot)
+                    != lumen::EditorRuntimeIngestResult::Applied) {
+                    throw std::runtime_error(
+                        "Could not initialize the selected home's "
+                        "runtime state");
+                }
+                managedWorld_ = std::move(session);
+                notification_ =
+                    "Managed home world verified and loaded. "
+                    "Authentication came from protected CLI storage.";
+            } catch (const std::exception& error) {
+                std::fprintf(
+                    stderr,
+                    "Could not initialize managed home: %s\n",
+                    error.what());
+                return false;
+            }
+        }
+        if (commandLine_.managedTarget) {
+            runtimeClient_ = std::make_unique<ManagedRuntimeClient>(
+                *commandLine_.managedTarget, runtimeMailbox_);
         }
         SDL_SetAppMetadata(
             "LumenSight Editor", LUMEN_VERSION,
@@ -1018,6 +3545,12 @@ public:
         if (commandLine_.smokeTest) {
             return runSmokeTest() ? 0 : 3;
         }
+        if (commandLine_.runtimeSmokeTest) {
+            return runRuntimeSmokeTest() ? 0 : 4;
+        }
+        if (commandLine_.managedSaveSmokeTest) {
+            return runManagedSaveSmokeTest() ? 0 : 5;
+        }
         while (running_) {
             pumpEvents();
             if (!running_) break;
@@ -1035,6 +3568,9 @@ public:
 private:
     lumen::EditorApplication application_;
     CommandLine commandLine_;
+    RuntimeMailbox runtimeMailbox_;
+    std::unique_ptr<ManagedRuntimeClient> runtimeClient_;
+    std::optional<ManagedWorldSession> managedWorld_;
     SDL_Window* window_{};
     SDL_Renderer* sdlRenderer_{};
     std::unique_ptr<PortableViewportRenderer> portableViewport_;
@@ -1057,6 +3593,7 @@ private:
     bool showOptions_{};
     bool showOutliner_{true};
     bool showInspector_{true};
+    bool showLiveState_{true};
     bool showDemo_{};
     bool openViewportContextMenu_{};
     bool resetWorkspaceLayout_{};
@@ -1413,6 +3950,7 @@ private:
 #endif
 
     void shutdown() {
+        runtimeClient_.reset();
 #if LUMEN_SDL_HAS_VULKAN
         shutdownImGuiVulkan();
         if (gpuRenderer_) {
@@ -1442,6 +3980,7 @@ private:
     }
 
     void pumpEvents() {
+        pollRuntimeMailbox();
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             ImGui_ImplSDL3_ProcessEvent(&event);
@@ -1481,6 +4020,36 @@ private:
                 running_ = false;
             }
         }
+    }
+
+    void pollRuntimeMailbox() {
+        std::deque<
+            std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>>
+            snapshots;
+        std::optional<std::string> error;
+        std::optional<RuntimeMailbox::Connectivity> connectivity;
+        {
+            std::lock_guard lock(runtimeMailbox_.mutex);
+            snapshots.swap(runtimeMailbox_.snapshots);
+            error = std::move(runtimeMailbox_.error);
+            runtimeMailbox_.error.reset();
+            connectivity = runtimeMailbox_.connectivity;
+            runtimeMailbox_.connectivity.reset();
+        }
+        for (const auto& snapshot : snapshots) {
+            const lumen::EditorRuntimeIngestResult result =
+                application_.ingestRuntimeSnapshot(snapshot);
+            if (result == lumen::EditorRuntimeIngestResult::WrongHome) {
+                notification_ =
+                    "Ignored a runtime snapshot for another home.";
+            }
+        }
+        if (connectivity) {
+            application_.setRuntimeConnectivity(
+                connectivity->cloudReachable,
+                connectivity->edgeReachable);
+        }
+        if (error) notification_ = *error;
     }
 
     void handleShortcut(SDL_Keycode key, SDL_Keymod modifiers) {
@@ -1533,6 +4102,25 @@ private:
         if (commandKey && key != SDLK_ESCAPE) {
             if (snapStage_ != SnapStage::Inactive) cancelSnap();
             cancelViewportInteraction();
+        }
+        const bool authoredShortcut =
+            (primary
+             && (key == SDLK_N || key == SDLK_O
+                 || key == SDLK_Z || key == SDLK_Y))
+            || (alternate && key == SDLK_H)
+            || key == SDLK_H || key == SDLK_DELETE
+            || key == SDLK_X;
+        if (application_.readOnly() && authoredShortcut) {
+            notification_ =
+                "Managed home is read-only while cloud and edge are "
+                "unreachable.";
+            return;
+        }
+        if (application_.managed() && primary
+            && (key == SDLK_N || key == SDLK_O)) {
+            notification_ =
+                "A managed editor is pinned to its selected home.";
+            return;
         }
         if (primary && key == SDLK_S) {
             requestSave(false);
@@ -1777,6 +4365,7 @@ private:
         drawViewport();
         if (showOutliner_) drawOutliner();
         if (showInspector_) drawInspector();
+        if (showLiveState_ && application_.managed()) drawLiveState();
         if (showOptions_) drawOptions();
         drawTimeline();
         drawNotifications();
@@ -1786,21 +4375,35 @@ private:
 
     void drawMainMenu() {
         if (!ImGui::BeginMainMenuBar()) return;
+        const bool canAuthor = !application_.readOnly();
+        const bool localFileActions =
+            canAuthor && !application_.managed();
         if (ImGui::BeginMenu("File")) {
-            if (ImGui::MenuItem("New Default Home", kNewShortcut)
+            if (ImGui::MenuItem(
+                    "New Default Home", kNewShortcut, false,
+                    localFileActions)
                 && confirmDiscardOrSave(
                     "creating a new layout",
                     DeferredFileAction::NewLayout)) {
                 application_.newDefaultHome();
             }
-            if (ImGui::MenuItem("Open Layout...", kOpenShortcut)) {
+            if (ImGui::MenuItem(
+                    "Open Layout...", kOpenShortcut, false,
+                    localFileActions)) {
                 requestOpen();
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("Save", kSaveShortcut)) {
+            if (ImGui::MenuItem(
+                    application_.managed()
+                        ? "Publish Home" : "Save",
+                    kSaveShortcut, false,
+                    !application_.managed() || canAuthor)) {
                 requestSave(false);
             }
-            if (ImGui::MenuItem("Save As...")) requestSave(true);
+            if (!application_.managed()
+                && ImGui::MenuItem("Save As...")) {
+                requestSave(true);
+            }
             ImGui::Separator();
             if (ImGui::MenuItem("Exit")) requestClose_ = true;
             ImGui::EndMenu();
@@ -1808,12 +4411,12 @@ private:
         if (ImGui::BeginMenu("Edit")) {
             if (ImGui::MenuItem(
                     "Undo", kUndoShortcut, false,
-                    application_.store().canUndo())) {
+                    canAuthor && application_.store().canUndo())) {
                 application_.undo();
             }
             if (ImGui::MenuItem(
                     "Redo", kRedoShortcut, false,
-                    application_.store().canRedo())) {
+                    canAuthor && application_.store().canRedo())) {
                 application_.redo();
             }
             ImGui::EndMenu();
@@ -1821,6 +4424,10 @@ private:
         if (ImGui::BeginMenu("View")) {
             ImGui::MenuItem("Object Explorer", nullptr, &showOutliner_);
             ImGui::MenuItem("Inspector", nullptr, &showInspector_);
+            if (application_.managed()) {
+                ImGui::MenuItem(
+                    "Live Home State", nullptr, &showLiveState_);
+            }
             ImGui::MenuItem("Graphics Options", nullptr, &showOptions_);
             if (ImGui::MenuItem(
                     "Show Framerate", nullptr,
@@ -1839,10 +4446,13 @@ private:
         if (ImGui::BeginMenu("Object")) {
             if (ImGui::MenuItem(
                     "Hide Selected", "H", false,
-                    application_.session().status().selection.has_value())) {
+                    canAuthor
+                        && application_.session()
+                            .status().selection.has_value())) {
                 application_.hideSelection();
             }
-            if (ImGui::MenuItem("Show All Hidden", "Alt+H")) {
+            if (ImGui::MenuItem(
+                    "Show All Hidden", "Alt+H", false, canAuthor)) {
                 application_.showAllHidden();
             }
             ImGui::EndMenu();
@@ -2053,6 +4663,7 @@ private:
         if (!ImGui::BeginPopup("Viewport Context")) return;
         lumen::EditorSession& editor = application_.session();
         const lumen::EditorStatus& status = editor.status();
+        const bool canAuthor = !application_.readOnly();
         if (ImGui::BeginMenu("Selection mode")) {
             constexpr std::array<const char*, 4> labels{
                 "Object", "Vertex", "Edge", "Face",
@@ -2072,7 +4683,7 @@ private:
 
         const bool hasEditableVertices =
             !status.selectedVertexRefs.empty();
-        if (hasEditableVertices) {
+        if (hasEditableVertices && canAuthor) {
             ImGui::Separator();
             if (ImGui::MenuItem(
                     "Move gizmo", "G",
@@ -2121,7 +4732,8 @@ private:
             if (door
                 && ImGui::MenuItem(
                     entity->second.parameter < 0.5
-                        ? "Open door" : "Close door")) {
+                        ? "Open door" : "Close door",
+                    nullptr, false, canAuthor)) {
                 editor.setComponentParameter(
                     entity->first,
                     entity->second.parameter < 0.5 ? 1.0 : 0.0);
@@ -2129,7 +4741,8 @@ private:
             }
             if (ImGui::MenuItem(
                     "Delete object", "Delete", false,
-                    status.selectionMode
+                    canAuthor
+                        && status.selectionMode
                             == lumen::EditorSelectionMode::Object
                         && !locked)) {
                 editor.deleteSelection();
@@ -2701,13 +5314,21 @@ private:
     void beginViewportInteraction(lumen::EditorPoint mouse) {
         lumen::EditorSession& editor = application_.session();
         const lumen::EditorTool tool = editor.status().tool;
+        const bool canAuthor = !application_.readOnly();
         if (snapStage_ != SnapStage::Inactive) {
+            if (!canAuthor) {
+                cancelSnap();
+                notification_ =
+                    "Managed home is read-only while cloud and edge are "
+                    "unreachable.";
+                return;
+            }
             handleSnapVertex(mouse);
             return;
         }
         if (tool == lumen::EditorTool::Select) {
             const bool selectThrough = ImGui::GetIO().KeyAlt;
-            if (!selectThrough) {
+            if (canAuthor && !selectThrough) {
                 if (const auto pivot = selectedPivot()) {
                     if (const auto axis = pickGizmo(mouse, *pivot)) {
                         viewportInteraction_ =
@@ -2766,7 +5387,8 @@ private:
                 }
             }
             lastSelectMouse_ = mouse;
-            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)
+            if (canAuthor
+                && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)
                 && picked
                 && picked->kind == SceneHitKind::Entity) {
                 const lumen::WorldSnapshot current =
@@ -2786,6 +5408,12 @@ private:
                 }
             }
             selectAt(mouse, ImGui::GetIO().KeyCtrl, picked);
+            return;
+        }
+        if (!canAuthor) {
+            notification_ =
+                "Managed home is read-only while cloud and edge are "
+                "unreachable.";
             return;
         }
         if (tool == lumen::EditorTool::Erase) {
@@ -3922,6 +6550,8 @@ private:
             ImGui::End();
             return;
         }
+        const bool readOnly = application_.readOnly();
+        if (readOnly) ImGui::BeginDisabled();
         const lumen::WorldSnapshot current = application_.snapshot();
         const std::size_t objectCount =
             current.world->entities.size()
@@ -4070,6 +6700,7 @@ private:
             ImGui::TreePop();
         }
         drawCollectionPrompt();
+        if (readOnly) ImGui::EndDisabled();
         ImGui::End();
     }
 
@@ -4339,6 +6970,775 @@ private:
         }
     }
 
+    [[nodiscard]] static bool inputManagedText(
+        const char* label,
+        std::string& value,
+        std::size_t maximum = 512) {
+        const std::size_t capacity =
+            std::max(maximum + 1, value.size() + 2);
+        std::vector<char> buffer(capacity, '\0');
+        std::copy(value.begin(), value.end(), buffer.begin());
+        if (!ImGui::InputText(
+                label, buffer.data(), buffer.size())) {
+            return false;
+        }
+        value.assign(buffer.data());
+        return true;
+    }
+
+    template <typename Values>
+    [[nodiscard]] static std::string nextManagedId(
+        const std::string& prefix,
+        const Values& values) {
+        for (std::size_t suffix = 1;; ++suffix) {
+            const std::string candidate =
+                prefix + '-' + std::to_string(suffix);
+            if (!values.contains(candidate)) return candidate;
+        }
+    }
+
+    template <typename Action>
+    void applyManagedSchemaEdit(Action&& action) {
+        try {
+            std::forward<Action>(action)();
+            application_.invalidateRenderFrame();
+        } catch (const std::exception& error) {
+            notification_ = error.what();
+        }
+    }
+
+    void drawManagedPolygon(
+        const char* label,
+        std::vector<lumen::Vec3>& polygon,
+        const std::function<void()>& commit) {
+        if (!ImGui::TreeNode(label)) return;
+        for (std::size_t index = 0; index < polygon.size(); ++index) {
+            ImGui::PushID(static_cast<int>(index));
+            std::array<double, 2> coordinates{
+                polygon[index].x, polygon[index].z,
+            };
+            if (ImGui::DragScalarN(
+                    "XZ", ImGuiDataType_Double,
+                    coordinates.data(), 2, 0.1F)) {
+                polygon[index].x = coordinates[0];
+                polygon[index].z = coordinates[1];
+                commit();
+            }
+            if (polygon.size() > 3) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Remove")) {
+                    polygon.erase(
+                        polygon.begin()
+                        + static_cast<std::ptrdiff_t>(index));
+                    commit();
+                    ImGui::PopID();
+                    ImGui::TreePop();
+                    return;
+                }
+            }
+            ImGui::PopID();
+        }
+        if (ImGui::SmallButton("+ Polygon vertex")
+            && polygon.size() >= 2) {
+            const lumen::Vec3 midpoint =
+                (polygon.back() + polygon.front()) * 0.5;
+            polygon.push_back(midpoint);
+            commit();
+        }
+        ImGui::TreePop();
+    }
+
+    void drawManagedBounds(
+        lumen::Aabb& bounds,
+        const std::function<void()>& commit) {
+        std::array<double, 3> minimum{
+            bounds.min.x, bounds.min.y, bounds.min.z,
+        };
+        std::array<double, 3> maximum{
+            bounds.max.x, bounds.max.y, bounds.max.z,
+        };
+        if (ImGui::DragScalarN(
+                "Minimum", ImGuiDataType_Double,
+                minimum.data(), 3, 0.05F)) {
+            bounds.min = {
+                minimum[0], minimum[1], minimum[2],
+            };
+            commit();
+        }
+        if (ImGui::DragScalarN(
+                "Maximum", ImGuiDataType_Double,
+                maximum.data(), 3, 0.05F)) {
+            bounds.max = {
+                maximum[0], maximum[1], maximum[2],
+            };
+            commit();
+        }
+    }
+
+    void drawManagedHomeSchema() {
+        const lumen::WorldSnapshot snapshot =
+            application_.snapshot();
+        const bool empty =
+            !snapshot.world->propertyBoundary
+            && snapshot.world->sections.empty()
+            && snapshot.world->portals.empty()
+            && snapshot.world->cameraDefinitions.empty()
+            && snapshot.world->lightZones.empty()
+            && snapshot.world->lightFixtures.empty();
+        const ImGuiTreeNodeFlags flags =
+            (application_.managed() || empty)
+            ? ImGuiTreeNodeFlags_DefaultOpen
+            : ImGuiTreeNodeFlags_None;
+        if (!ImGui::CollapsingHeader(
+                "Managed Home Schema", flags)) {
+            return;
+        }
+        ImGui::TextDisabled(
+            "Author property topology, camera coverage, and explicit "
+            "Home Assistant light assignments.");
+
+        if (!snapshot.world->propertyBoundary) {
+            if (ImGui::Button("Create Property Boundary")) {
+                lumen::PropertyBoundary boundary;
+                boundary.polygon = {
+                    {-5.0, 0.0, -5.0},
+                    {5.0, 0.0, -5.0},
+                    {5.0, 0.0, 5.0},
+                    {-5.0, 0.0, 5.0},
+                };
+                applyManagedSchemaEdit([&] {
+                    application_.session()
+                        .setPropertyBoundary(boundary);
+                });
+            }
+        } else if (ImGui::TreeNodeEx(
+                       "Property Boundary",
+                       ImGuiTreeNodeFlags_DefaultOpen)) {
+            lumen::PropertyBoundary boundary =
+                *snapshot.world->propertyBoundary;
+            const auto commit = [&] {
+                applyManagedSchemaEdit([&] {
+                    application_.session()
+                        .setPropertyBoundary(boundary);
+                });
+            };
+            if (ImGui::InputDouble("Minimum Y", &boundary.minY)) {
+                commit();
+            }
+            if (ImGui::InputDouble("Maximum Y", &boundary.maxY)) {
+                commit();
+            }
+            if (ImGui::InputDouble(
+                    "Off-property buffer (m)",
+                    &boundary.offPropertyBufferM)) {
+                commit();
+            }
+            if (ImGui::Checkbox("Confirmed", &boundary.confirmed)) {
+                commit();
+            }
+            drawManagedPolygon(
+                "Property polygon", boundary.polygon, commit);
+            if (ImGui::Button("Remove Property Boundary")) {
+                applyManagedSchemaEdit([&] {
+                    application_.session()
+                        .setPropertyBoundary(std::nullopt);
+                });
+            }
+            ImGui::TreePop();
+        }
+
+        ImGui::SeparatorText("Sections");
+        if (ImGui::Button("+ Section")) {
+            lumen::Section section;
+            section.id = nextManagedId(
+                "section", snapshot.world->sections);
+            section.name = "New Section";
+            section.polygon = {
+                {-2.0, 0.0, -2.0},
+                {2.0, 0.0, -2.0},
+                {2.0, 0.0, 2.0},
+                {-2.0, 0.0, 2.0},
+            };
+            applyManagedSchemaEdit([&] {
+                application_.session().setSection(section);
+            });
+        }
+        for (const auto& [id, stored] :
+             snapshot.world->sections) {
+            ImGui::PushID(("section-" + id).c_str());
+            if (ImGui::TreeNode(id.c_str())) {
+                lumen::Section section = stored;
+                const auto commit = [&] {
+                    applyManagedSchemaEdit([&] {
+                        application_.session()
+                            .setSection(section);
+                    });
+                };
+                ImGui::TextDisabled(
+                    "ID %s (immutable)", id.c_str());
+                if (inputManagedText("Name", section.name)) {
+                    commit();
+                }
+                int kind = static_cast<int>(section.kind);
+                constexpr std::array<const char*, 2> kinds{
+                    "Indoor", "Outdoor property",
+                };
+                if (ImGui::Combo(
+                        "Classification", &kind,
+                        kinds.data(),
+                        static_cast<int>(kinds.size()))) {
+                    section.kind =
+                        static_cast<lumen::SectionKind>(kind);
+                    commit();
+                }
+                int coverage =
+                    static_cast<int>(section.coverage);
+                constexpr std::array<const char*, 3> coverages{
+                    "Covered", "Partial", "Blind",
+                };
+                if (ImGui::Combo(
+                        "Camera coverage", &coverage,
+                        coverages.data(),
+                        static_cast<int>(coverages.size()))) {
+                    section.coverage =
+                        static_cast<lumen::SectionCoverage>(
+                            coverage);
+                    commit();
+                }
+                int policy =
+                    static_cast<int>(section.occupancyPolicy);
+                constexpr std::array<const char*, 2> policies{
+                    "Direct visibility only",
+                    "Infer from portals",
+                };
+                if (ImGui::Combo(
+                        "Occupancy policy", &policy,
+                        policies.data(),
+                        static_cast<int>(policies.size()))) {
+                    section.occupancyPolicy =
+                        static_cast<lumen::OccupancyPolicy>(
+                            policy);
+                    commit();
+                }
+                if (inputManagedText("Floor ID", section.floorId)) {
+                    commit();
+                }
+                if (ImGui::InputDouble(
+                        "Minimum Y", &section.minY)) {
+                    commit();
+                }
+                if (ImGui::InputDouble(
+                        "Maximum Y", &section.maxY)) {
+                    commit();
+                }
+                if (ImGui::InputScalar(
+                        "Outdoor expiry (ms)",
+                        ImGuiDataType_S64,
+                        &section.outdoorExpiryMs)) {
+                    commit();
+                }
+                if (ImGui::Checkbox(
+                        "Confirmed", &section.confirmed)) {
+                    commit();
+                }
+                drawManagedPolygon(
+                    "Section polygon", section.polygon, commit);
+                if (ImGui::Button(
+                        "Delete Section + Clear References")) {
+                    applyManagedSchemaEdit([&] {
+                        application_.session()
+                            .removeSection(id);
+                    });
+                    ImGui::TreePop();
+                    ImGui::PopID();
+                    return;
+                }
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+
+        ImGui::SeparatorText("Portals");
+        ImGui::BeginDisabled(snapshot.world->sections.empty());
+        if (ImGui::Button("+ Portal")) {
+            lumen::Portal portal;
+            portal.id = nextManagedId(
+                "portal", snapshot.world->portals);
+            portal.fromSectionId =
+                snapshot.world->sections.begin()->first;
+            portal.bounds =
+                {{-0.5, 0.0, -0.1}, {0.5, 2.2, 0.1}};
+            applyManagedSchemaEdit([&] {
+                application_.session().setPortal(portal);
+            });
+        }
+        ImGui::EndDisabled();
+        for (const auto& [id, stored] :
+             snapshot.world->portals) {
+            ImGui::PushID(("portal-" + id).c_str());
+            if (ImGui::TreeNode(id.c_str())) {
+                lumen::Portal portal = stored;
+                const auto commit = [&] {
+                    applyManagedSchemaEdit([&] {
+                        application_.session().setPortal(portal);
+                    });
+                };
+                ImGui::TextDisabled(
+                    "Directed transition; empty destination is "
+                    "off-property.");
+                if (ImGui::BeginCombo(
+                        "From section",
+                        portal.fromSectionId.c_str())) {
+                    for (const auto& [sectionId, section] :
+                         snapshot.world->sections) {
+                        static_cast<void>(section);
+                        if (ImGui::Selectable(
+                                sectionId.c_str(),
+                                portal.fromSectionId
+                                    == sectionId)) {
+                            portal.fromSectionId = sectionId;
+                            commit();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                const std::string destinationLabel =
+                    portal.toSectionId.empty()
+                    ? "Off-property"
+                    : portal.toSectionId;
+                if (ImGui::BeginCombo(
+                        "To section",
+                        destinationLabel.c_str())) {
+                    if (ImGui::Selectable(
+                            "Off-property",
+                            portal.toSectionId.empty())) {
+                        portal.toSectionId.clear();
+                        commit();
+                    }
+                    for (const auto& [sectionId, section] :
+                         snapshot.world->sections) {
+                        static_cast<void>(section);
+                        if (sectionId == portal.fromSectionId) {
+                            continue;
+                        }
+                        if (ImGui::Selectable(
+                                sectionId.c_str(),
+                                portal.toSectionId
+                                    == sectionId)) {
+                            portal.toSectionId = sectionId;
+                            commit();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                drawManagedBounds(portal.bounds, commit);
+                if (ImGui::Checkbox(
+                        "Confirmed", &portal.confirmed)) {
+                    commit();
+                }
+                if (!snapshot.world->cameraDefinitions.empty()
+                    && ImGui::TreeNode("Expected cameras")) {
+                    for (const auto& [cameraId, camera] :
+                         snapshot.world->cameraDefinitions) {
+                        static_cast<void>(camera);
+                        bool assigned =
+                            std::find(
+                                portal.expectedCameraIds.begin(),
+                                portal.expectedCameraIds.end(),
+                                cameraId)
+                            != portal.expectedCameraIds.end();
+                        if (ImGui::Checkbox(
+                                cameraId.c_str(), &assigned)) {
+                            if (assigned) {
+                                portal.expectedCameraIds
+                                    .push_back(cameraId);
+                                std::sort(
+                                    portal.expectedCameraIds.begin(),
+                                    portal.expectedCameraIds.end());
+                            } else {
+                                std::erase(
+                                    portal.expectedCameraIds,
+                                    cameraId);
+                            }
+                            commit();
+                        }
+                    }
+                    ImGui::TreePop();
+                }
+                if (ImGui::Button("Delete Portal")) {
+                    applyManagedSchemaEdit([&] {
+                        application_.session()
+                            .removePortal(id);
+                    });
+                    ImGui::TreePop();
+                    ImGui::PopID();
+                    return;
+                }
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+
+        ImGui::SeparatorText("Authored Cameras");
+        if (ImGui::Button("+ Camera Definition")) {
+            lumen::CameraDefinition camera;
+            camera.id = nextManagedId(
+                "camera",
+                snapshot.world->cameraDefinitions);
+            camera.position = {0.0, 2.5, -3.0};
+            camera.frustumBounds =
+                {{-3.0, 0.0, -3.0}, {3.0, 3.0, 3.0}};
+            applyManagedSchemaEdit([&] {
+                application_.session()
+                    .setCameraDefinition(camera);
+            });
+        }
+        for (const auto& [id, stored] :
+             snapshot.world->cameraDefinitions) {
+            ImGui::PushID(("camera-" + id).c_str());
+            if (ImGui::TreeNode(id.c_str())) {
+                lumen::CameraDefinition camera = stored;
+                const auto commit = [&] {
+                    applyManagedSchemaEdit([&] {
+                        application_.session()
+                            .setCameraDefinition(camera);
+                    });
+                };
+                std::array<double, 3> position{
+                    camera.position.x,
+                    camera.position.y,
+                    camera.position.z,
+                };
+                if (ImGui::DragScalarN(
+                        "World position",
+                        ImGuiDataType_Double,
+                        position.data(), 3, 0.05F)) {
+                    camera.position = {
+                        position[0], position[1], position[2],
+                    };
+                    commit();
+                }
+                std::array<double, 3> rotation{
+                    camera.rotationEulerDegrees.x,
+                    camera.rotationEulerDegrees.y,
+                    camera.rotationEulerDegrees.z,
+                };
+                if (ImGui::DragScalarN(
+                        "Rotation (degrees)",
+                        ImGuiDataType_Double,
+                        rotation.data(), 3, 0.2F)) {
+                    camera.rotationEulerDegrees = {
+                        rotation[0], rotation[1], rotation[2],
+                    };
+                    commit();
+                }
+                if (inputManagedText(
+                        "Source binding ID",
+                        camera.sourceBindingId)) {
+                    commit();
+                }
+                ImGui::TextDisabled(
+                    "Opaque edge binding only; URLs and credentials "
+                    "are rejected.");
+                if (ImGui::InputScalar(
+                        "Image width", ImGuiDataType_U32,
+                        &camera.imageWidth)) {
+                    commit();
+                }
+                if (ImGui::InputScalar(
+                        "Image height", ImGuiDataType_U32,
+                        &camera.imageHeight)) {
+                    commit();
+                }
+                bool intrinsicsChanged = false;
+                intrinsicsChanged |= ImGui::InputDouble(
+                    "Focal X", &camera.focalX);
+                intrinsicsChanged |= ImGui::InputDouble(
+                    "Focal Y", &camera.focalY);
+                intrinsicsChanged |= ImGui::InputDouble(
+                    "Principal X", &camera.principalX);
+                intrinsicsChanged |= ImGui::InputDouble(
+                    "Principal Y", &camera.principalY);
+                if (intrinsicsChanged) {
+                    commit();
+                }
+                int calibration =
+                    static_cast<int>(camera.calibration);
+                constexpr std::array<const char*, 4> calibrations{
+                    "Uncalibrated", "Calibrating",
+                    "Calibrated", "Invalid",
+                };
+                if (ImGui::Combo(
+                        "Calibration", &calibration,
+                        calibrations.data(),
+                        static_cast<int>(
+                            calibrations.size()))) {
+                    camera.calibration =
+                        static_cast<
+                            lumen::CameraCalibrationState>(
+                            calibration);
+                    commit();
+                }
+                drawManagedBounds(camera.frustumBounds, commit);
+                if (ImGui::Checkbox(
+                        "Owner cloud fallback opt-in",
+                        &camera.cloudFallbackEnabled)) {
+                    commit();
+                }
+                if (!snapshot.world->sections.empty()
+                    && ImGui::TreeNode("Covered sections")) {
+                    for (const auto& [sectionId, section] :
+                         snapshot.world->sections) {
+                        static_cast<void>(section);
+                        bool covered =
+                            std::find(
+                                camera.coveredSectionIds.begin(),
+                                camera.coveredSectionIds.end(),
+                                sectionId)
+                            != camera.coveredSectionIds.end();
+                        if (ImGui::Checkbox(
+                                sectionId.c_str(), &covered)) {
+                            if (covered) {
+                                camera.coveredSectionIds
+                                    .push_back(sectionId);
+                                std::sort(
+                                    camera.coveredSectionIds.begin(),
+                                    camera.coveredSectionIds.end());
+                            } else {
+                                std::erase(
+                                    camera.coveredSectionIds,
+                                    sectionId);
+                            }
+                            commit();
+                        }
+                    }
+                    ImGui::TreePop();
+                }
+                if (ImGui::Button(
+                        "Delete Camera + Clear Portal Coverage")) {
+                    applyManagedSchemaEdit([&] {
+                        application_.session()
+                            .removeCameraDefinition(id);
+                    });
+                    ImGui::TreePop();
+                    ImGui::PopID();
+                    return;
+                }
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+
+        ImGui::SeparatorText("Explicit Lights");
+        ImGui::TextDisabled(
+            "Fixtures are created only from a Home Assistant picker "
+            "binding. Cameras never create lights or zones.");
+        if (ImGui::Button("+ Light Fixture Record")) {
+            lumen::LightFixture fixture;
+            fixture.id = nextManagedId(
+                "fixture", snapshot.world->lightFixtures);
+            fixture.displayName = "Unassigned Light";
+            applyManagedSchemaEdit([&] {
+                application_.session()
+                    .setLightFixture(fixture);
+            });
+        }
+        for (const auto& [id, stored] :
+             snapshot.world->lightFixtures) {
+            ImGui::PushID(("fixture-" + id).c_str());
+            if (ImGui::TreeNode(id.c_str())) {
+                lumen::LightFixture fixture = stored;
+                const auto commit = [&] {
+                    applyManagedSchemaEdit([&] {
+                        application_.session()
+                            .setLightFixture(fixture);
+                    });
+                };
+                if (inputManagedText(
+                        "Display name",
+                        fixture.displayName)) {
+                    commit();
+                }
+                if (inputManagedText(
+                        "HA entity binding ID",
+                        fixture.entityBindingId)) {
+                    commit();
+                }
+                int location =
+                    static_cast<int>(fixture.location);
+                constexpr std::array<const char*, 2> locations{
+                    "Indoor", "Outdoor",
+                };
+                if (ImGui::Combo(
+                        "Location", &location,
+                        locations.data(),
+                        static_cast<int>(locations.size()))) {
+                    fixture.location =
+                        static_cast<lumen::FixtureLocation>(
+                            location);
+                    if (fixture.location
+                        == lumen::FixtureLocation::Indoor) {
+                        fixture.inferredOccupancyEligible = false;
+                    }
+                    commit();
+                }
+                ImGui::BeginDisabled(
+                    fixture.location
+                    != lumen::FixtureLocation::Outdoor);
+                if (ImGui::Checkbox(
+                        "Outdoor inferred occupancy eligible",
+                        &fixture.inferredOccupancyEligible)) {
+                    commit();
+                }
+                ImGui::EndDisabled();
+                if (ImGui::Checkbox(
+                        "Managed", &fixture.managed)) {
+                    commit();
+                }
+                int mode =
+                    static_cast<int>(fixture.automationMode);
+                constexpr std::array<const char*, 4> modes{
+                    "Auto", "Forced on", "Forced off",
+                    "External override",
+                };
+                if (ImGui::Combo(
+                        "Automation mode", &mode,
+                        modes.data(),
+                        static_cast<int>(modes.size()))) {
+                    fixture.automationMode =
+                        static_cast<lumen::AutomationMode>(mode);
+                    commit();
+                }
+                if (ImGui::Button(
+                        "Delete Fixture + Clear Zone Mappings")) {
+                    applyManagedSchemaEdit([&] {
+                        application_.session()
+                            .removeLightFixture(id);
+                    });
+                    ImGui::TreePop();
+                    ImGui::PopID();
+                    return;
+                }
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+
+        ImGui::SeparatorText("Light Zones");
+        if (ImGui::Button("+ Light Zone")) {
+            lumen::Zone zone;
+            zone.id = nextManagedId(
+                "zone", snapshot.world->lightZones);
+            zone.bounds =
+                {{-1.5, 0.0, -1.5}, {1.5, 2.7, 1.5}};
+            applyManagedSchemaEdit([&] {
+                application_.session().setLightZone(zone);
+            });
+        }
+        for (const auto& [id, stored] :
+             snapshot.world->lightZones) {
+            ImGui::PushID(("zone-" + id).c_str());
+            if (ImGui::TreeNode(id.c_str())) {
+                lumen::Zone zone = stored;
+                const auto commit = [&] {
+                    applyManagedSchemaEdit([&] {
+                        application_.session()
+                            .setLightZone(zone);
+                    });
+                };
+                drawManagedBounds(zone.bounds, commit);
+                int category =
+                    static_cast<int>(zone.category);
+                constexpr std::array<const char*, 3> categories{
+                    "Transit", "Task", "Rest",
+                };
+                if (ImGui::Combo(
+                        "Category", &category,
+                        categories.data(),
+                        static_cast<int>(categories.size()))) {
+                    zone.category =
+                        static_cast<lumen::ZoneCategory>(category);
+                    commit();
+                }
+                bool delayChanged = false;
+                delayChanged |= ImGui::InputScalar(
+                    "On delay (ms)",
+                    ImGuiDataType_S64,
+                    &zone.onDelayMs);
+                delayChanged |= ImGui::InputScalar(
+                    "Off delay (ms)",
+                    ImGuiDataType_S64,
+                    &zone.offDelayMs);
+                if (delayChanged) {
+                    commit();
+                }
+                const std::string sectionLabel =
+                    zone.sectionId.empty()
+                    ? "Unassigned"
+                    : zone.sectionId;
+                if (ImGui::BeginCombo(
+                        "Section", sectionLabel.c_str())) {
+                    if (ImGui::Selectable(
+                            "Unassigned",
+                            zone.sectionId.empty())) {
+                        zone.sectionId.clear();
+                        zone.confirmed = false;
+                        commit();
+                    }
+                    for (const auto& [sectionId, section] :
+                         snapshot.world->sections) {
+                        static_cast<void>(section);
+                        if (ImGui::Selectable(
+                                sectionId.c_str(),
+                                zone.sectionId == sectionId)) {
+                            zone.sectionId = sectionId;
+                            commit();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                if (ImGui::Checkbox(
+                        "Confirmed", &zone.confirmed)) {
+                    commit();
+                }
+                if (!snapshot.world->lightFixtures.empty()
+                    && ImGui::TreeNode("Fixture mappings")) {
+                    for (const auto& [fixtureId, fixture] :
+                         snapshot.world->lightFixtures) {
+                        static_cast<void>(fixture);
+                        bool assigned =
+                            std::find(
+                                zone.fixtureIds.begin(),
+                                zone.fixtureIds.end(),
+                                fixtureId)
+                            != zone.fixtureIds.end();
+                        if (ImGui::Checkbox(
+                                fixtureId.c_str(), &assigned)) {
+                            applyManagedSchemaEdit([&] {
+                                application_.session()
+                                    .setLightAssignment(
+                                        id, fixtureId, assigned);
+                            });
+                        }
+                    }
+                    ImGui::TreePop();
+                }
+                if (ImGui::Button(
+                        "Delete Zone + Clear Fixture Mappings")) {
+                    applyManagedSchemaEdit([&] {
+                        application_.session()
+                            .removeLightZone(id);
+                    });
+                    ImGui::TreePop();
+                    ImGui::PopID();
+                    return;
+                }
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+    }
+
     void drawContextualLegend() const {
         ImGui::SeparatorText("Context");
         const auto line = [](const char* text) {
@@ -4431,6 +7831,8 @@ private:
             "Selection: %s",
             status.selection ? status.selection->c_str() : "-");
         ImGui::TextDisabled("%s", status.message.c_str());
+        const bool readOnly = application_.readOnly();
+        if (readOnly) ImGui::BeginDisabled();
         ImGui::SeparatorText("Tools");
         constexpr std::array<const char*, 8> toolLabels{
             "Select", "Add", "Erase", "Paint",
@@ -4580,7 +7982,9 @@ private:
         } else if (status.tool == lumen::EditorTool::Path) {
             drawPersonPathControls();
         }
+        drawManagedHomeSchema();
         drawContextualLegend();
+        if (readOnly) ImGui::EndDisabled();
         ImGui::SeparatorText("Camera");
         lumen::EditorCamera camera = editor.camera();
         float position[3]{
@@ -4600,7 +8004,11 @@ private:
             editor.setCameraFov(fov);
             application_.invalidateRenderFrame();
         }
-        if (status.selection) drawSelectedObject(*status.selection);
+        if (status.selection) {
+            if (readOnly) ImGui::BeginDisabled();
+            drawSelectedObject(*status.selection);
+            if (readOnly) ImGui::EndDisabled();
+        }
         ImGui::End();
     }
 
@@ -4971,6 +8379,198 @@ private:
         }
     }
 
+    void drawLiveState() {
+        ImGui::SetNextWindowSize(
+            ImVec2(410.0F * dpiScale_, 620.0F * dpiScale_),
+            ImGuiCond_FirstUseEver);
+        if (!ImGui::Begin("Live Home", &showLiveState_)) {
+            ImGui::End();
+            return;
+        }
+        const auto& target = application_.managedTarget();
+        if (target) {
+            ImGui::Text("Home: %s", target->homeId.c_str());
+        }
+        if (application_.runtimeResyncRequired()) {
+            ImGui::TextColored(
+                ImVec4(1.0F, 0.42F, 0.45F, 1.0F),
+                "Event sequence gap. Full resync required.");
+        }
+        if (application_.readOnly()) {
+            ImGui::TextColored(
+                ImVec4(1.0F, 0.68F, 0.37F, 1.0F),
+                "READ ONLY - cloud and local edge are unreachable");
+        }
+
+        const std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
+            runtime = application_.liveRuntime();
+        if (!runtime) {
+            ImGui::TextDisabled(
+                "Waiting for an authenticated runtime snapshot...");
+            ImGui::TextWrapped(
+                "The runtime adapter reads the account credential from "
+                "platform secure storage. No token is accepted through argv.");
+            ImGui::End();
+            return;
+        }
+
+        ImGui::TextDisabled(
+            "event %llu  |  world %llu  |  config %llu",
+            static_cast<unsigned long long>(runtime->eventSequence),
+            static_cast<unsigned long long>(runtime->worldRevision),
+            static_cast<unsigned long long>(runtime->configRevision));
+        ImGui::Text(
+            "Edge %s  |  Cloud %s  |  %s",
+            runtime->edgeReachable ? "online" : "offline",
+            runtime->cloudReachable ? "online" : "offline",
+            runtime->lifecycle.c_str());
+
+        if (ImGui::CollapsingHeader(
+                "Cameras", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (runtime->cameras.empty()) {
+                ImGui::TextDisabled("No fixed cameras configured");
+            }
+            const auto health = [](lumen::EditorCameraHealth value) {
+                switch (value) {
+                case lumen::EditorCameraHealth::Discovering:
+                    return "discovering";
+                case lumen::EditorCameraHealth::Connecting:
+                    return "connecting";
+                case lumen::EditorCameraHealth::Online:
+                    return "online";
+                case lumen::EditorCameraHealth::Degraded:
+                    return "degraded";
+                case lumen::EditorCameraHealth::Offline:
+                    return "offline";
+                case lumen::EditorCameraHealth::AuthenticationError:
+                    return "auth error";
+                }
+                return "offline";
+            };
+            for (const auto& camera : runtime->cameras) {
+                ImGui::BulletText(
+                    "%s  |  %s  |  %s",
+                    camera.displayName.empty()
+                        ? camera.id.c_str()
+                        : camera.displayName.c_str(),
+                    health(camera.health),
+                    camera.calibrated
+                        ? "calibrated" : "uncalibrated");
+                if (camera.reprojectionErrorPixels) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled(
+                        "%.2f px", *camera.reprojectionErrorPixels);
+                }
+                if (camera.cloudInferenceEnabled) {
+                    ImGui::Indent();
+                    ImGui::TextColored(
+                        ImVec4(1.0F, 0.68F, 0.37F, 1.0F),
+                        "Encrypted cloud inference fallback enabled");
+                    ImGui::Unindent();
+                }
+            }
+        }
+
+        if (ImGui::CollapsingHeader(
+                "Sections & occupancy",
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (runtime->sections.empty()) {
+                ImGui::TextDisabled("No confirmed sections");
+            }
+            for (const auto& section : runtime->sections) {
+                ImGui::BulletText(
+                    "%s  |  %s  |  %zu people%s",
+                    section.displayName.empty()
+                        ? section.id.c_str()
+                        : section.displayName.c_str(),
+                    section.coverage == lumen::SectionCoverage::Blind
+                        ? "blind" : lumen::toString(
+                            section.coverage).c_str(),
+                    section.occupancyCount,
+                    section.confirmed ? "" : "  |  unconfirmed");
+                if (section.uncertainCount != 0) {
+                    ImGui::Indent();
+                    ImGui::TextColored(
+                        ImVec4(1.0F, 0.68F, 0.37F, 1.0F),
+                        "%zu uncertain token%s",
+                        section.uncertainCount,
+                        section.uncertainCount == 1 ? "" : "s");
+                    ImGui::Unindent();
+                }
+            }
+        }
+
+        if (ImGui::CollapsingHeader(
+                "Light zones", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (runtime->zones.empty()) {
+                ImGui::TextDisabled("No assigned light zones");
+            }
+            for (const auto& zone : runtime->zones) {
+                std::ostringstream reasons;
+                for (std::size_t index = 0;
+                     index < zone.reasons.size(); ++index) {
+                    if (index != 0) reasons << ", ";
+                    reasons << lumen::toString(zone.reasons[index]);
+                }
+                ImGui::BulletText(
+                    "%s  |  %s  |  %s",
+                    zone.id.c_str(),
+                    lumen::toString(zone.transition).c_str(),
+                    reasons.str().empty()
+                        ? "no demand" : reasons.str().c_str());
+            }
+        }
+
+        if (ImGui::CollapsingHeader(
+                "All lights", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (runtime->lights.empty()) {
+                ImGui::TextDisabled(
+                    "No explicitly selected Home Assistant lights");
+            }
+            for (const auto& light : runtime->lights) {
+                ImGui::PushID(light.id.c_str());
+                ImGui::BulletText(
+                    "%s", light.displayName.empty()
+                        ? light.id.c_str() : light.displayName.c_str());
+                ImGui::Indent();
+                ImGui::Text(
+                    "desired %s  |  reported %s",
+                    light.desiredOn ? "on" : "off",
+                    lumen::toString(light.reported).c_str());
+                ImGui::Text(
+                    "mode %s  |  %s",
+                    lumen::toString(light.overrideMode).c_str(),
+                    light.connected ? "connected" : "disconnected");
+                if (light.lastReason
+                    != lumen::ActivationReason::None) {
+                    ImGui::TextDisabled(
+                        "reason %s",
+                        lumen::toString(light.lastReason).c_str());
+                }
+                if (!light.observedAt.empty()) {
+                    ImGui::TextDisabled(
+                        "observed %s", light.observedAt.c_str());
+                }
+                ImGui::Unindent();
+                ImGui::PopID();
+            }
+        }
+
+        if (ImGui::CollapsingHeader("Anonymous live tracks")) {
+            if (runtime->tracks.empty()) {
+                ImGui::TextDisabled("No current tracks");
+            }
+            for (const auto& track : runtime->tracks) {
+                ImGui::BulletText(
+                    "%s  |  %s  |  %.0f%%",
+                    track.id.c_str(),
+                    lumen::toString(track.posture).c_str(),
+                    track.confidence * 100.0);
+            }
+        }
+        ImGui::End();
+    }
+
     void drawTimeline() {
         ImGui::SetNextWindowSize(
             ImVec2(800.0F * dpiScale_, 110.0F * dpiScale_),
@@ -5268,6 +8868,11 @@ private:
 #endif
 
     void requestOpen() {
+        if (application_.managed()) {
+            notification_ =
+                "A managed editor is pinned to its selected home.";
+            return;
+        }
         const char* defaultLocation{};
         {
             std::lock_guard lock(dialog_.mutex);
@@ -5286,7 +8891,59 @@ private:
             defaultLocation, false);
     }
 
+    [[nodiscard]] bool saveManagedWorld() {
+        const auto& target = application_.managedTarget();
+        if (!target || !managedWorld_) {
+            showError(
+                "Could not publish home",
+                "The managed world session is not initialized.");
+            return false;
+        }
+        if (application_.readOnly()) {
+            showError(
+                "Could not publish home",
+                "The managed home is read-only until a complete "
+                "cloud or local-edge runtime is reachable.");
+            return false;
+        }
+        bool revisionConflict = false;
+        std::string cloudSync;
+        std::filesystem::path installedProject;
+        try {
+            const std::uint64_t revision =
+                publishManagedWorld(
+                    *target,
+                    application_.snapshot(),
+                    managedWorld_->worldRevision,
+                    installedProject,
+                    revisionConflict,
+                    cloudSync);
+            managedWorld_->projectPath = installedProject;
+            managedWorld_->worldRevision = revision;
+            managedWorld_->digest =
+                installedProject.stem().string();
+            application_.acceptManagedSave(installedProject);
+            notification_ = cloudSync == "queued"
+                ? "Managed home saved locally at world revision "
+                    + std::to_string(revision)
+                    + "; cloud synchronization is queued."
+                : "Managed home published at world revision "
+                    + std::to_string(revision) + '.';
+            return true;
+        } catch (const std::exception& error) {
+            if (revisionConflict) {
+                application_.requireManagedWorldReload();
+            }
+            showError("Could not publish home", error.what());
+            return false;
+        }
+    }
+
     void requestSave(bool choosePath) {
+        if (application_.managed()) {
+            static_cast<void>(saveManagedWorld());
+            return;
+        }
         if (!choosePath && !application_.projectPath().empty()) {
             if (!application_.saveProject()) {
                 showError(
@@ -5354,6 +9011,11 @@ private:
             if (!application_.openProject(*path)) {
                 showError(
                     "Could not open layout", application_.lastError());
+            } else if (application_.legacyImportSource()) {
+                notification_ =
+                    "Legacy layout imported into "
+                    + pathToUtf8(application_.projectPath())
+                    + ". The original was preserved.";
             }
         } else if (operation == DialogOperation::SaveAs) {
             if (path->extension() != ".lumenworld") {
@@ -5396,6 +9058,9 @@ private:
         if (!SDL_ShowMessageBox(&data, &selected)) return false;
         if (selected == 0 || selected == -1) return false;
         if (selected == 1) return true;
+        if (application_.managed()) {
+            return saveManagedWorld();
+        }
         if (application_.projectPath().empty()) {
             deferredFileAction_ = deferredAction;
             deferredOpenPath_ = std::move(deferredOpenPath);
@@ -5434,6 +9099,11 @@ private:
                     openPath
                         ? application_.lastError()
                         : "The selected layout path was lost");
+            } else if (application_.legacyImportSource()) {
+                notification_ =
+                    "Legacy layout imported into "
+                    + pathToUtf8(application_.projectPath())
+                    + ". The original was preserved.";
             }
             break;
         case DeferredFileAction::CloseEditor:
@@ -5481,6 +9151,47 @@ private:
         std::puts("Renderer: Portable SDL\nGPU: not required");
     }
 
+    [[nodiscard]] bool runRuntimeSmokeTest() {
+        const auto deadline =
+            std::chrono::steady_clock::now()
+            + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            pollRuntimeMailbox();
+            const auto runtime = application_.liveRuntime();
+            if (runtime && runtime->cloudReachable) {
+                std::printf(
+                    "Managed runtime smoke test passed "
+                    "(home=%s event=%llu world=%llu config=%llu)\n",
+                    runtime->homeId.c_str(),
+                    static_cast<unsigned long long>(
+                        runtime->eventSequence),
+                    static_cast<unsigned long long>(
+                        runtime->worldRevision),
+                    static_cast<unsigned long long>(
+                        runtime->configRevision));
+                return true;
+            }
+            SDL_PumpEvents();
+            SDL_Delay(10);
+        }
+        std::fputs(
+            "Managed runtime smoke test failed: no authenticated "
+            "snapshot arrived within 10 seconds\n",
+            stderr);
+        return false;
+    }
+
+    [[nodiscard]] bool runManagedSaveSmokeTest() {
+        if (!saveManagedWorld()) return false;
+        std::printf(
+            "Managed world save smoke test passed "
+            "(home=%s revision=%llu)\n",
+            application_.managedTarget()->homeId.c_str(),
+            static_cast<unsigned long long>(
+                managedWorld_->worldRevision));
+        return true;
+    }
+
     [[nodiscard]] bool runSmokeTest() {
 #if LUMEN_SDL_HAS_VULKAN
         if (gpuRenderer_) {
@@ -5514,9 +9225,14 @@ private:
 } // namespace
 
 int main(int argc, char** argv) {
-    EditorShell shell(parseCommandLine(argc, argv));
-    if (!shell.initialize()) return 2;
-    return shell.run();
+    try {
+        EditorShell shell(parseCommandLine(argc, argv));
+        if (!shell.initialize()) return 2;
+        return shell.run();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "lumen_editor_native: %s\n", error.what());
+        return 2;
+    }
 }
 
 #endif

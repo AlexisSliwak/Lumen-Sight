@@ -1,0 +1,19 @@
+{
+  "model_id": "rtmo-s-body7-640",
+  "model_sha256": "d0703d40d19f3921da51ae725402d5fdae4d2478c7442072d3101bd396f370d8",
+  "fixture_sha256": "ae9f2d87ddcdfc4e1d693ef3cd2c60fb3dc9cdb3510f1239e0734052e2639917",
+  "minimum_score": 0.05,
+  "detections": [
+    {
+      "score": 0.993506,
+      "bounds": [220.1, 11.9, 409.6, 610.4],
+      "left_ankle": [357.5, 562.9, 0.9869],
+      "right_ankle": [260.5, 564.9, 0.9933]
+    }
+  ],
+  "tolerance": {
+    "score": 0.01,
+    "pixels": 2.0,
+    "keypoint_confidence": 0.02
+  }
+}

@@ -65,10 +65,18 @@ std::size_t CaptureSpool::pendingCount() const {
 }
 
 void CaptureSpool::acceptPreview(PreviewChunk chunk) {
-    if (chunk.worldRevision < previewRevision_) return;
-    if (chunk.worldRevision > previewRevision_) {
+    if (chunk.worldRevision < previewWorldRevision_) return;
+    if (chunk.worldRevision == previewWorldRevision_
+        && chunk.previewRevision < previewRevision_) {
+        return;
+    }
+    if (chunk.worldRevision > previewWorldRevision_
+        || chunk.previewRevision > previewRevision_) {
         previewChunks_.clear();
-        previewRevision_ = chunk.worldRevision;
+        previewWorldRevision_ = chunk.worldRevision;
+        previewRevision_ = chunk.previewRevision;
+    } else {
+        previewWorldRevision_ = chunk.worldRevision;
     }
     previewChunks_[chunk.chunk] = std::move(chunk);
 }

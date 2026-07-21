@@ -55,6 +55,106 @@ struct EditorSceneTriangle {
     std::array<EditorSceneVertex, 3> vertices;
 };
 
+enum class EditorCameraHealth {
+    Discovering,
+    Connecting,
+    Online,
+    Degraded,
+    Offline,
+    AuthenticationError,
+};
+
+struct EditorLiveTrack {
+    std::string id;
+    Vec3 position;
+    Vec3 gaze{0.0, 0.0, 1.0};
+    Posture posture{Posture::Standing};
+    double confidence{};
+    std::vector<std::string> sourceCameraIds;
+};
+
+struct EditorLiveCameraState {
+    std::string id;
+    std::string displayName;
+    EditorCameraHealth health{EditorCameraHealth::Offline};
+    bool calibrated{};
+    std::optional<double> reprojectionErrorPixels;
+    bool cloudInferenceEnabled{};
+};
+
+struct EditorLiveSectionState {
+    std::string id;
+    std::string displayName;
+    SectionKind kind{SectionKind::Indoor};
+    SectionCoverage coverage{SectionCoverage::Covered};
+    std::size_t occupancyCount{};
+    std::size_t uncertainCount{};
+    bool confirmed{};
+};
+
+struct EditorLiveZoneState {
+    std::string id;
+    LightState transition{LightState::Off};
+    bool active{};
+    std::vector<ActivationReason> reasons;
+};
+
+struct EditorLiveLightState {
+    std::string id;
+    std::string displayName;
+    bool desiredOn{};
+    ReportedLightState reported{ReportedLightState::Unknown};
+    bool connected{};
+    AutomationMode overrideMode{AutomationMode::Auto};
+    ActivationReason lastReason{ActivationReason::None};
+    // Transport supplied display value. The editor never reads wall-clock time.
+    std::string observedAt;
+};
+
+// Runtime state is intentionally separate from SpatialWorld. Instances are
+// replaced as whole immutable values on the editor event thread, so transient
+// tracks, device telemetry, and occupancy never dirty an authored project.
+struct EditorLiveRuntimeSnapshot {
+    std::string homeId;
+    std::uint64_t worldRevision{};
+    std::uint64_t configRevision{};
+    std::uint64_t eventSequence{};
+    std::string lifecycle{"draft"};
+    bool cloudReachable{};
+    bool edgeReachable{};
+    std::vector<EditorLiveTrack> tracks;
+    std::vector<EditorLiveCameraState> cameras;
+    std::vector<EditorLiveSectionState> sections;
+    std::vector<EditorLiveZoneState> zones;
+    std::vector<EditorLiveLightState> lights;
+};
+
+struct EditorRuntimeEvent {
+    std::string homeId;
+    std::uint64_t sequence{};
+    // Protocol-v2 events are immutable replacement views. A sequence gap is
+    // rejected and requires a complete snapshot before more events are used.
+    std::shared_ptr<const EditorLiveRuntimeSnapshot> state;
+};
+
+enum class EditorRuntimeIngestResult {
+    Applied,
+    IgnoredStale,
+    WrongHome,
+    NeedsResync,
+};
+
+struct EditorManagedTarget {
+    std::string homeId;
+    std::string endpoint;
+};
+
+// Validates non-secret launch routing. Userinfo, query parameters, fragments,
+// and unsupported schemes are rejected so credentials cannot leak via argv.
+[[nodiscard]] EditorManagedTarget validateEditorManagedTarget(
+    std::string homeId,
+    std::string endpoint);
+
 enum class EditorOverlayKind {
     Line,
     Rectangle,
@@ -84,6 +184,9 @@ struct EditorSceneFrame {
     std::vector<EditorSceneLine> lines;
     std::vector<EditorOverlayCommand> overlays;
     std::map<std::string, LightState> lightZoneStates;
+    std::shared_ptr<const EditorLiveRuntimeSnapshot> liveRuntime;
+    bool managedReadOnly{};
+    bool runtimeResyncRequired{};
 };
 
 struct EditorMovementInput {
@@ -114,14 +217,41 @@ public:
     [[nodiscard]] WorldSnapshot snapshot() const;
 
     [[nodiscard]] const std::filesystem::path& projectPath() const;
+    // Set only when openProject imported a legacy source into a separate v3
+    // sibling. The source project is never modified.
+    [[nodiscard]] const std::optional<std::filesystem::path>&
+        legacyImportSource() const;
     [[nodiscard]] bool dirty() const;
     [[nodiscard]] std::string windowTitle() const;
     [[nodiscard]] const std::string& lastError() const;
+
+    void attachManagedHome(EditorManagedTarget target);
+    void detachManagedHome();
+    [[nodiscard]] bool managed() const;
+    [[nodiscard]] const std::optional<EditorManagedTarget>&
+        managedTarget() const;
+    [[nodiscard]] bool readOnly() const;
+    [[nodiscard]] bool runtimeResyncRequired() const;
+    [[nodiscard]] std::shared_ptr<const EditorLiveRuntimeSnapshot>
+        liveRuntime() const;
+    // Transport adapters enqueue decoded protocol-v2 messages onto the editor
+    // event thread before calling these methods. No network or credential API
+    // crosses into the portable editor model.
+    EditorRuntimeIngestResult ingestRuntimeSnapshot(
+        std::shared_ptr<const EditorLiveRuntimeSnapshot> snapshot);
+    EditorRuntimeIngestResult ingestRuntimeEvent(
+        const EditorRuntimeEvent& event);
+    void setRuntimeConnectivity(bool cloudReachable, bool edgeReachable);
 
     void newDefaultHome();
     [[nodiscard]] bool openProject(const std::filesystem::path& path);
     [[nodiscard]] bool saveProject();
     [[nodiscard]] bool saveProjectAs(const std::filesystem::path& path);
+    // The managed transport first exports, uploads, and receives an
+    // authoritative world revision. Only then may it acknowledge the local
+    // snapshot as saved; failed uploads must leave the editor dirty.
+    void acceptManagedSave(const std::filesystem::path& cachedProjectPath);
+    void requireManagedWorldReload();
 
     void undo();
     void redo();
@@ -149,6 +279,7 @@ private:
     InMemoryWorldStore store_;
     EditorSession editor_;
     std::filesystem::path projectPath_;
+    std::optional<std::filesystem::path> legacyImportSource_;
     std::uint64_t savedRevision_{};
     std::string lastError_;
     EditorMovementInput movement_;
@@ -166,6 +297,10 @@ private:
         std::numeric_limits<std::uint64_t>::max()};
     std::int64_t lightingTimeNs_{-1};
     std::map<std::string, LightState> lightingStates_;
+    std::optional<EditorManagedTarget> managedTarget_;
+    std::shared_ptr<const EditorLiveRuntimeSnapshot> liveRuntime_;
+    bool runtimeResyncRequired_{};
+    bool managedWorldReloadRequired_{};
 
     [[nodiscard]] std::uint64_t cameraHash() const;
     [[nodiscard]] std::pair<Vec3, Vec3> viewportRay(

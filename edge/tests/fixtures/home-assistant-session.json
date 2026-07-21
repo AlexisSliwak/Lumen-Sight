@@ -1,0 +1,48 @@
+{
+  "malformed_message": "{synthetic malformed json",
+  "accepted_token": "synthetic-valid-token-for-tests",
+  "states": [
+    {
+      "entity_id": "light.kitchen",
+      "state": "off",
+      "attributes": {
+        "friendly_name": "Kitchen"
+      },
+      "last_updated": "2026-07-20T08:00:00.000Z"
+    },
+    {
+      "entity_id": "light.garage",
+      "state": "unavailable",
+      "attributes": {
+        "friendly_name": "Garage"
+      },
+      "last_updated": "2026-07-20T08:00:01.000Z"
+    }
+  ],
+  "external_event": {
+    "event_type": "state_changed",
+    "time_fired": "2026-07-20T08:00:02.000Z",
+    "data": {
+      "entity_id": "light.kitchen",
+      "old_state": {
+        "entity_id": "light.kitchen",
+        "state": "off",
+        "attributes": {
+          "friendly_name": "Kitchen"
+        }
+      },
+      "new_state": {
+        "entity_id": "light.kitchen",
+        "state": "on",
+        "attributes": {
+          "friendly_name": "Kitchen"
+        },
+        "last_updated": "2026-07-20T08:00:02.000Z"
+      }
+    }
+  },
+  "service_error": {
+    "code": "synthetic_service_failure",
+    "message": "Synthetic Home Assistant service failure."
+  }
+}

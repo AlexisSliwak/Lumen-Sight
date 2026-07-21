@@ -1,0 +1,2 @@
+[rtsp @ synthetic] method DESCRIBE failed: 401 Unauthorized
+rtsp://operator:synthetic-password@192.0.2.44/private-stream: Server returned 401 Unauthorized

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope"
+ xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"
+ xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing">
+  <e:Body>
+    <d:ProbeMatches>
+      <d:ProbeMatch>
+        <w:EndpointReference>
+          <w:Address>urn:uuid:synthetic-camera-1</w:Address>
+        </w:EndpointReference>
+        <d:Scopes>onvif://www.onvif.org/Profile/Streaming onvif://www.onvif.org/name/Synthetic_Patio</d:Scopes>
+        <d:XAddrs>http://192.0.2.10/onvif/device_service</d:XAddrs>
+      </d:ProbeMatch>
+    </d:ProbeMatches>
+  </e:Body>
+</e:Envelope>

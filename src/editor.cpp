@@ -730,6 +730,7 @@ World visibilityWorldForSpatial(const SpatialWorld& spatial) {
         } else if (entity.kind == EntityKind::LightZone) {
             world.zones.emplace(id, Zone{
                 id, bounds, ZoneCategory::Task, 0, 8000,
+                {}, {}, false,
             });
         } else if (entity.kind != EntityKind::Person
                    && entity.kind != EntityKind::Window) {
@@ -2566,6 +2567,273 @@ void EditorSession::setPersonPathLoop(
     PersonPath path = *found->second.personPath;
     path.loop = loop;
     setPersonPath(id, std::move(path));
+}
+
+void EditorSession::setPropertyBoundary(
+    std::optional<PropertyBoundary> boundary) {
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetPropertyBoundaryEdit{std::move(boundary)}},
+    });
+    status_.message = store_.snapshot().world->propertyBoundary
+        ? "Property boundary updated"
+        : "Property boundary removed";
+    refreshRevision();
+}
+
+void EditorSession::setSection(Section section) {
+    if (section.id.empty()) {
+        throw std::invalid_argument("A section ID is required");
+    }
+    const std::string id = section.id;
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetSectionEdit{id, std::move(section)}},
+    });
+    status_.message = "Section updated: " + id;
+    refreshRevision();
+}
+
+void EditorSession::removeSection(const std::string& id) {
+    const WorldSnapshot snapshot = store_.snapshot();
+    if (!snapshot.world->sections.contains(id)) {
+        throw std::out_of_range("Unknown section: " + id);
+    }
+    std::vector<WorldEdit> edits;
+    edits.emplace_back(SetSectionEdit{id, std::nullopt});
+    for (const auto& [portalId, portal] : snapshot.world->portals) {
+        if (portal.fromSectionId == id || portal.toSectionId == id) {
+            edits.emplace_back(SetPortalEdit{portalId, std::nullopt});
+        }
+    }
+    for (const auto& [cameraId, camera] :
+         snapshot.world->cameraDefinitions) {
+        if (std::find(
+                camera.coveredSectionIds.begin(),
+                camera.coveredSectionIds.end(), id)
+            == camera.coveredSectionIds.end()) {
+            continue;
+        }
+        CameraDefinition changed = camera;
+        std::erase(changed.coveredSectionIds, id);
+        edits.emplace_back(SetCameraDefinitionEdit{
+            cameraId, std::move(changed)});
+    }
+    for (const auto& [zoneId, zone] : snapshot.world->lightZones) {
+        if (zone.sectionId != id) continue;
+        Zone changed = zone;
+        changed.sectionId.clear();
+        changed.confirmed = false;
+        edits.emplace_back(SetLightZoneEdit{zoneId, std::move(changed)});
+    }
+    store_.apply({
+        transactionId(), "editor", 0, std::move(edits),
+    });
+    status_.message =
+        "Section removed with dependent portal assignments: " + id;
+    refreshRevision();
+}
+
+void EditorSession::setPortal(Portal portal) {
+    if (portal.id.empty()) {
+        throw std::invalid_argument("A portal ID is required");
+    }
+    const std::string id = portal.id;
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetPortalEdit{id, std::move(portal)}},
+    });
+    status_.message = "Portal updated: " + id;
+    refreshRevision();
+}
+
+void EditorSession::removePortal(const std::string& id) {
+    if (!store_.snapshot().world->portals.contains(id)) {
+        throw std::out_of_range("Unknown portal: " + id);
+    }
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetPortalEdit{id, std::nullopt}},
+    });
+    status_.message = "Portal removed: " + id;
+    refreshRevision();
+}
+
+void EditorSession::setCameraDefinition(CameraDefinition camera) {
+    if (camera.id.empty()) {
+        throw std::invalid_argument("A camera ID is required");
+    }
+    const std::string id = camera.id;
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetCameraDefinitionEdit{id, std::move(camera)}},
+    });
+    status_.message = "Authored camera updated: " + id;
+    refreshRevision();
+}
+
+void EditorSession::removeCameraDefinition(const std::string& id) {
+    const WorldSnapshot snapshot = store_.snapshot();
+    if (!snapshot.world->cameraDefinitions.contains(id)) {
+        throw std::out_of_range("Unknown camera: " + id);
+    }
+    std::vector<WorldEdit> edits{
+        SetCameraDefinitionEdit{id, std::nullopt},
+    };
+    for (const auto& [portalId, portal] : snapshot.world->portals) {
+        if (std::find(
+                portal.expectedCameraIds.begin(),
+                portal.expectedCameraIds.end(), id)
+            == portal.expectedCameraIds.end()) {
+            continue;
+        }
+        Portal changed = portal;
+        std::erase(changed.expectedCameraIds, id);
+        changed.confirmed = false;
+        edits.emplace_back(
+            SetPortalEdit{portalId, std::move(changed)});
+    }
+    store_.apply({
+        transactionId(), "editor", 0, std::move(edits),
+    });
+    status_.message =
+        "Camera removed from authored coverage: " + id;
+    refreshRevision();
+}
+
+void EditorSession::setLightZone(Zone zone) {
+    if (zone.id.empty()) {
+        throw std::invalid_argument("A light-zone ID is required");
+    }
+    const std::string id = zone.id;
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetLightZoneEdit{id, std::move(zone)}},
+    });
+    status_.message = "Light zone updated: " + id;
+    refreshRevision();
+}
+
+void EditorSession::removeLightZone(const std::string& id) {
+    const WorldSnapshot snapshot = store_.snapshot();
+    if (!snapshot.world->lightZones.contains(id)) {
+        throw std::out_of_range("Unknown light zone: " + id);
+    }
+    std::vector<WorldEdit> edits{
+        SetLightZoneEdit{id, std::nullopt},
+    };
+    for (const auto& [fixtureId, fixture] :
+         snapshot.world->lightFixtures) {
+        if (std::find(
+                fixture.zoneIds.begin(), fixture.zoneIds.end(), id)
+            == fixture.zoneIds.end()) {
+            continue;
+        }
+        LightFixture changed = fixture;
+        std::erase(changed.zoneIds, id);
+        if (changed.zoneIds.empty()) {
+            changed.managed = false;
+        }
+        edits.emplace_back(
+            SetLightFixtureEdit{fixtureId, std::move(changed)});
+    }
+    store_.apply({
+        transactionId(), "editor", 0, std::move(edits),
+    });
+    status_.message =
+        "Light zone removed and fixture assignments cleared: " + id;
+    refreshRevision();
+}
+
+void EditorSession::setLightFixture(LightFixture fixture) {
+    if (fixture.id.empty()) {
+        throw std::invalid_argument("A light-fixture ID is required");
+    }
+    const std::string id = fixture.id;
+    store_.apply({
+        transactionId(), "editor", 0,
+        {SetLightFixtureEdit{id, std::move(fixture)}},
+    });
+    status_.message = "Light fixture updated: " + id;
+    refreshRevision();
+}
+
+void EditorSession::removeLightFixture(const std::string& id) {
+    const WorldSnapshot snapshot = store_.snapshot();
+    if (!snapshot.world->lightFixtures.contains(id)) {
+        throw std::out_of_range("Unknown light fixture: " + id);
+    }
+    std::vector<WorldEdit> edits{
+        SetLightFixtureEdit{id, std::nullopt},
+    };
+    for (const auto& [zoneId, zone] : snapshot.world->lightZones) {
+        if (std::find(
+                zone.fixtureIds.begin(), zone.fixtureIds.end(), id)
+            == zone.fixtureIds.end()) {
+            continue;
+        }
+        Zone changed = zone;
+        std::erase(changed.fixtureIds, id);
+        changed.confirmed = false;
+        edits.emplace_back(SetLightZoneEdit{zoneId, std::move(changed)});
+    }
+    store_.apply({
+        transactionId(), "editor", 0, std::move(edits),
+    });
+    status_.message =
+        "Light fixture removed from mapped zones: " + id;
+    refreshRevision();
+}
+
+void EditorSession::setLightAssignment(
+    const std::string& zoneId,
+    const std::string& fixtureId,
+    bool assigned) {
+    const WorldSnapshot snapshot = store_.snapshot();
+    const auto zone = snapshot.world->lightZones.find(zoneId);
+    const auto fixture =
+        snapshot.world->lightFixtures.find(fixtureId);
+    if (zone == snapshot.world->lightZones.end()) {
+        throw std::out_of_range("Unknown light zone: " + zoneId);
+    }
+    if (fixture == snapshot.world->lightFixtures.end()) {
+        throw std::out_of_range(
+            "Unknown light fixture: " + fixtureId);
+    }
+    Zone changedZone = zone->second;
+    LightFixture changedFixture = fixture->second;
+    const auto update = [assigned](std::vector<std::string>& values,
+                                   const std::string& value) {
+        if (assigned) {
+            if (std::find(values.begin(), values.end(), value)
+                == values.end()) {
+                values.push_back(value);
+                std::sort(values.begin(), values.end());
+            }
+        } else {
+            std::erase(values, value);
+        }
+    };
+    update(changedZone.fixtureIds, fixtureId);
+    update(changedFixture.zoneIds, zoneId);
+    if (!assigned) {
+        changedZone.confirmed = false;
+        if (changedFixture.zoneIds.empty()) {
+            changedFixture.managed = false;
+        }
+    }
+    store_.apply({
+        transactionId(), "editor", 0,
+        {
+            SetLightZoneEdit{zoneId, std::move(changedZone)},
+            SetLightFixtureEdit{
+                fixtureId, std::move(changedFixture)},
+        },
+    });
+    status_.message = assigned
+        ? "Fixture assigned to light zone"
+        : "Fixture removed from light zone";
+    refreshRevision();
 }
 
 void EditorSession::playSimulation() {

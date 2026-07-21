@@ -186,6 +186,24 @@ public:
         const Vec3& worldPosition,
         const Vec3& gazeDirection);
     void setPersonPathLoop(const std::string& id, bool loop);
+    // Managed-home records are authored as first-class world transactions.
+    // Relationship-aware removals keep the remaining configuration valid,
+    // while zone/fixture assignment updates both sides atomically.
+    void setPropertyBoundary(std::optional<PropertyBoundary> boundary);
+    void setSection(Section section);
+    void removeSection(const std::string& id);
+    void setPortal(Portal portal);
+    void removePortal(const std::string& id);
+    void setCameraDefinition(CameraDefinition camera);
+    void removeCameraDefinition(const std::string& id);
+    void setLightZone(Zone zone);
+    void removeLightZone(const std::string& id);
+    void setLightFixture(LightFixture fixture);
+    void removeLightFixture(const std::string& id);
+    void setLightAssignment(
+        const std::string& zoneId,
+        const std::string& fixtureId,
+        bool assigned);
     void playSimulation();
     void pauseSimulation();
     void resumeSimulation();

@@ -1,0 +1,4 @@
+{
+  "accepted_token": "synthetic-reconnect-token",
+  "disconnect_after_first_subscription": true
+}

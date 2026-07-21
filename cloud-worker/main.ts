@@ -1,0 +1,294 @@
+import {
+  createHash,
+  createPrivateKey,
+} from 'node:crypto';
+import {createReadStream} from 'node:fs';
+import {createServer, type IncomingMessage, type ServerResponse} from 'node:http';
+import {InferenceSession, Tensor} from 'onnxruntime-node';
+import {decryptFrame} from './frame-crypto.js';
+import {AdmissionError, WorkerAdmission} from './admission.js';
+import {
+  decodeRtmoOutputs,
+  prepareRtmoInput,
+  RTMO_INPUT_EXTENT,
+} from './rtmo.js';
+
+interface EncryptedFrame {
+  readonly home_id: string;
+  readonly camera_id: string;
+  readonly frame_sequence: number;
+  readonly width: number;
+  readonly height: number;
+  readonly ephemeral_public_key: string;
+  readonly salt: string;
+  readonly nonce: string;
+  readonly tag: string;
+  readonly ciphertext: string;
+}
+
+const modelHash =
+  'd0703d40d19f3921da51ae725402d5fdae4d2478c7442072d3101bd396f370d8';
+
+async function main(): Promise<void> {
+  const modelPath = required('LUMEN_RTMO_MODEL_PATH');
+  const actualHash = await sha256File(modelPath);
+  if (actualHash !== modelHash) {
+    throw new Error(`RTMO model SHA-256 mismatch (expected ${modelHash}, got ${actualHash}).`);
+  }
+  const privateKey = createPrivateKey(required('LUMEN_WORKER_X25519_PRIVATE_KEY'));
+  if (privateKey.asymmetricKeyType !== 'x25519') {
+    throw new Error('LUMEN_WORKER_X25519_PRIVATE_KEY must be an X25519 private key.');
+  }
+  const session = await InferenceSession.create(modelPath, {
+    executionProviders: ['cpu'],
+    graphOptimizationLevel: 'all',
+  });
+  const inputName = session.inputNames[0];
+  if (!inputName) throw new Error('RTMO model exposes no input tensor.');
+  const authorizationUrl = new URL(required('LUMEN_CONTROL_PLANE_AUTHORIZE_URL'));
+  if (authorizationUrl.protocol !== 'https:' && process.env.NODE_ENV === 'production') {
+    throw new Error('Inference authorization endpoint must use HTTPS in production.');
+  }
+  const internalSecret = required('LUMEN_INFERENCE_WORKER_SECRET');
+  const maximumBody = positiveInteger(
+    'LUMEN_WORKER_MAX_BODY_BYTES',
+    20 * 1024 * 1024,
+  );
+  const authorizationTimeout = positiveInteger(
+    'LUMEN_WORKER_AUTHORIZATION_TIMEOUT_MS',
+    5_000,
+  );
+  const admission = new WorkerAdmission(
+    positiveInteger('LUMEN_WORKER_MAX_CONCURRENT', 2),
+    positiveInteger('LUMEN_WORKER_MAX_REQUESTS_PER_EDGE_MINUTE', 600),
+  );
+  const server = createServer((request, response) => {
+    void handle(
+      request,
+      response,
+      session,
+      inputName,
+      privateKey,
+      authorizationUrl,
+      internalSecret,
+      maximumBody,
+      authorizationTimeout,
+      admission,
+    );
+  });
+  server.requestTimeout = positiveInteger('LUMEN_WORKER_REQUEST_TIMEOUT_MS', 20_000);
+  server.headersTimeout = positiveInteger('LUMEN_WORKER_HEADERS_TIMEOUT_MS', 10_000);
+  server.keepAliveTimeout = 5_000;
+  server.maxRequestsPerSocket = 100;
+  const host = process.env.LUMEN_WORKER_HOST ?? '0.0.0.0';
+  const port = Number(process.env.PORT ?? process.env.LUMEN_WORKER_PORT ?? 8080);
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => resolve());
+  });
+  process.stdout.write(`LumenSight memory-only inference worker listening on ${host}:${port}.\n`);
+}
+
+async function handle(
+  request: IncomingMessage,
+  response: ServerResponse,
+  session: InferenceSession,
+  inputName: string,
+  privateKey: ReturnType<typeof createPrivateKey>,
+  authorizationUrl: URL,
+  internalSecret: string,
+  maximumBody: number,
+  authorizationTimeout: number,
+  admission: WorkerAdmission,
+): Promise<void> {
+  response.setHeader('content-type', 'application/json; charset=utf-8');
+  response.setHeader('cache-control', 'no-store');
+  response.setHeader('pragma', 'no-cache');
+  let release: (() => void) | undefined;
+  try {
+    if (request.url === '/health/live') return send(response, 200, {status: 'ok'});
+    if (request.method !== 'POST' || request.url !== '/api/v2/infer') {
+      return send(response, 404, {error: 'not_found'});
+    }
+    release = admission.acquire();
+    const edgeCredential = bearer(request);
+    const edgeId = header(request, 'x-lumen-edge-id');
+    const encodedBody = await body(request, maximumBody);
+    let encrypted: EncryptedFrame;
+    try {
+      encrypted = JSON.parse(encodedBody.toString('utf8')) as EncryptedFrame;
+    } finally {
+      encodedBody.fill(0);
+    }
+    validateFrame(encrypted);
+    await authorize(
+      authorizationUrl,
+      internalSecret,
+      edgeCredential,
+      edgeId,
+      encrypted.home_id,
+      encrypted.camera_id,
+      authorizationTimeout,
+    );
+    admission.chargeAuthorizedEdge(edgeId);
+    const rgb = decryptFrame(encrypted, privateKey);
+    try {
+      if (rgb.length !== encrypted.width * encrypted.height * 3) {
+        throw new Error('Decrypted RGB frame size does not match dimensions.');
+      }
+      const input = prepareRtmoInput(
+        rgb,
+        encrypted.width,
+        encrypted.height,
+      );
+      try {
+        const outputs = await session.run({
+          [inputName]: new Tensor(
+            'float32',
+            input,
+            [1, 3, encrypted.height, encrypted.width],
+          ),
+        });
+        const detections = decodeRtmoOutputs(
+          outputs,
+          encrypted.width,
+          encrypted.height,
+        );
+        return send(response, 200, {detections});
+      } finally {
+        input.fill(0);
+      }
+    } finally {
+      rgb.fill(0);
+    }
+  } catch (error) {
+    if (error instanceof AdmissionError) {
+      response.setHeader('retry-after', error.status === 429 ? '60' : '1');
+      return send(response, error.status, {
+        error: error.code,
+        message: error.message,
+      });
+    }
+    const unauthorized =
+      error instanceof Error && error.message === 'not_authorized';
+    return send(response, unauthorized ? 403 : 400, {
+      error: unauthorized ? 'not_authorized' : 'inference_failed',
+      message: unauthorized
+        ? 'Cloud inference is not authorized for this camera.'
+        : error instanceof Error
+          ? error.message
+          : 'Inference failed.',
+    });
+  } finally {
+    release?.();
+  }
+}
+
+async function authorize(
+  url: URL,
+  internalSecret: string,
+  edgeCredential: string,
+  edgeId: string,
+  homeId: string,
+  cameraId: string,
+  timeoutMs: number,
+): Promise<void> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${internalSecret}`,
+      'content-type': 'application/json',
+      'x-lumen-edge-id': edgeId,
+      'x-lumen-edge-credential': edgeCredential,
+      'cache-control': 'no-store',
+    },
+    body: JSON.stringify({homeId, cameraId, edgeId}),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) throw new Error('not_authorized');
+  const result = await response.json() as {readonly allowed?: boolean};
+  if (result.allowed !== true) throw new Error('not_authorized');
+}
+
+function validateFrame(frame: EncryptedFrame): void {
+  if (
+    !frame ||
+    typeof frame.home_id !== 'string' ||
+    typeof frame.camera_id !== 'string' ||
+    !Number.isSafeInteger(frame.frame_sequence) ||
+    !Number.isInteger(frame.width) ||
+    !Number.isInteger(frame.height) ||
+    frame.width < 1 ||
+    frame.height < 1 ||
+    frame.width !== RTMO_INPUT_EXTENT ||
+    frame.height !== RTMO_INPUT_EXTENT
+  ) {
+    throw new Error('Encrypted frame metadata must describe one 640x640 RTMO input.');
+  }
+}
+
+function bearer(request: IncomingMessage): string {
+  const value = request.headers.authorization;
+  if (!value?.startsWith('Bearer ') || value.length <= 7) {
+    throw new Error('not_authorized');
+  }
+  return value.slice(7);
+}
+
+function header(request: IncomingMessage, name: string): string {
+  const value = request.headers[name];
+  if (typeof value !== 'string' || !value) throw new Error('not_authorized');
+  return value;
+}
+
+async function body(request: IncomingMessage, maximum: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let length = 0;
+  try {
+    for await (const chunk of request) {
+      const value = Buffer.from(chunk);
+      length += value.length;
+      if (length > maximum) {
+        value.fill(0);
+        throw new Error('Encrypted frame exceeds the worker limit.');
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks, length);
+  } finally {
+    for (const chunk of chunks) chunk.fill(0);
+  }
+}
+
+function send(response: ServerResponse, status: number, value: unknown): void {
+  response.statusCode = status;
+  response.end(JSON.stringify(value));
+}
+
+async function sha256File(path: string): Promise<string> {
+  const digest = createHash('sha256');
+  for await (const chunk of createReadStream(path)) digest.update(chunk);
+  return digest.digest('hex');
+}
+
+function required(name: string): string {
+  const value = process.env[name];
+  if (!value) throw new Error(`${name} is required.`);
+  return value;
+}
+
+function positiveInteger(name: string, fallback: number): number {
+  const raw = process.env[name];
+  const value = raw === undefined ? fallback : Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${name} must be a positive integer.`);
+  }
+  return value;
+}
+
+main().catch((error: unknown) => {
+  process.stderr.write(
+    `LumenSight inference worker failed: ${error instanceof Error ? error.message : String(error)}\n`,
+  );
+  process.exitCode = 1;
+});

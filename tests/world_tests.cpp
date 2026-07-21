@@ -353,7 +353,7 @@ void testPersonPathProjectRoundTripAndV1Compatibility() {
     require(loaded.entities.at("walker").personPath.has_value()
             && loaded.entities.at("walker").personPath->loop
             && loaded.entities.at("walker").personPath->keyframes.size() == 2,
-            "schema-v2 projects should round-trip entity-owned paths");
+            "schema-v3 projects should round-trip entity-owned paths");
 
     {
         const std::filesystem::path pathFile = path / "paths.lvp";
@@ -367,7 +367,7 @@ void testPersonPathProjectRoundTripAndV1Compatibility() {
         checksumRejected = true;
     }
     require(checksumRejected,
-            "schema-v2 projects should checksum the person path payload");
+            "schema-v3 projects should checksum the person path payload");
 
     lumen::WorldProjectStore::save(path, store.snapshot());
     const std::filesystem::path manifestPath = path / "manifest.json";
@@ -375,10 +375,50 @@ void testPersonPathProjectRoundTripAndV1Compatibility() {
     std::ostringstream manifestBuffer;
     manifestBuffer << manifestInput.rdbuf();
     std::string manifest = manifestBuffer.str();
-    const std::size_t schema = manifest.find("\"schema_version\": 2");
-    require(schema != std::string::npos, "new saves should use schema v2");
-    manifest.replace(schema, std::string("\"schema_version\": 2").size(),
-                     "\"schema_version\": 1");
+    const std::size_t schema = manifest.find("\"schema_version\": 3");
+    require(schema != std::string::npos, "new saves should use schema v3");
+    manifest.replace(schema, std::string("\"schema_version\": 3").size(),
+                     "\"schema_version\": 2");
+    {
+        std::ofstream manifestOutput(
+            manifestPath, std::ios::binary | std::ios::trunc);
+        manifestOutput << manifest;
+    }
+    const lumen::SpatialWorld v2Loaded =
+        lumen::WorldProjectStore::load(path);
+    require(v2Loaded.entities.at("walker").personPath.has_value()
+            && v2Loaded.sections.empty()
+            && v2Loaded.lightFixtures.empty(),
+            "schema-v2 projects should load paths with empty managed-home data");
+    const std::filesystem::path importedPath =
+        std::filesystem::temp_directory_path()
+        / "lumen_person_path_imported_v3.lumenworld";
+    std::filesystem::remove_all(importedPath, error);
+    lumen::WorldProjectStore::importAsV3(path, importedPath);
+    const lumen::SpatialWorld imported =
+        lumen::WorldProjectStore::load(importedPath);
+    require(imported.entities.at("walker").personPath.has_value(),
+            "v2 import should publish a loadable schema-v3 copy");
+    std::ifstream importedManifestInput(
+        importedPath / "manifest.json", std::ios::binary);
+    std::ostringstream importedManifestBuffer;
+    importedManifestBuffer << importedManifestInput.rdbuf();
+    require(importedManifestBuffer.str().find(
+                "\"schema_version\": 3") != std::string::npos,
+            "imported copies should be saved using schema v3");
+    std::ifstream sourceManifestInput(
+        manifestPath, std::ios::binary);
+    std::ostringstream sourceManifestBuffer;
+    sourceManifestBuffer << sourceManifestInput.rdbuf();
+    require(sourceManifestBuffer.str() == manifest,
+            "schema import must preserve the original project");
+    std::filesystem::remove_all(importedPath, error);
+    const std::size_t schemaV2 =
+        manifest.find("\"schema_version\": 2");
+    manifest.replace(
+        schemaV2,
+        std::string("\"schema_version\": 2").size(),
+        "\"schema_version\": 1");
     {
         std::ofstream manifestOutput(
             manifestPath, std::ios::binary | std::ios::trunc);
@@ -387,6 +427,165 @@ void testPersonPathProjectRoundTripAndV1Compatibility() {
     const lumen::SpatialWorld v1Loaded = lumen::WorldProjectStore::load(path);
     require(!v1Loaded.entities.at("walker").personPath,
             "schema-v1 projects should load successfully without paths");
+    std::filesystem::remove_all(path, error);
+}
+
+void testManagedHomeSchemaV3RoundTrip() {
+    lumen::SpatialWorld world;
+    world.id = "managed-home";
+    world.propertyBoundary = lumen::PropertyBoundary{
+        {
+            {0.0, 0.0, 0.0},
+            {12.0, 0.0, 0.0},
+            {12.0, 0.0, 8.0},
+            {0.0, 0.0, 8.0},
+        },
+        0.0,
+        4.0,
+        3.0,
+        true,
+    };
+    lumen::Section house;
+    house.id = "house";
+    house.name = "House";
+    house.polygon = {
+        {0.0, 0.0, 0.0},
+        {8.0, 0.0, 0.0},
+        {8.0, 0.0, 8.0},
+        {0.0, 0.0, 8.0},
+    };
+    house.minY = 0.0;
+    house.maxY = 4.0;
+    house.coverage = lumen::SectionCoverage::Covered;
+    house.confirmed = true;
+    world.sections.emplace(house.id, house);
+    lumen::Section backyard;
+    backyard.id = "backyard";
+    backyard.name = "Backyard";
+    backyard.polygon = {
+        {8.0, 0.0, 0.0},
+        {12.0, 0.0, 0.0},
+        {12.0, 0.0, 8.0},
+        {8.0, 0.0, 8.0},
+    };
+    backyard.minY = 0.0;
+    backyard.maxY = 4.0;
+    backyard.kind = lumen::SectionKind::OutdoorProperty;
+    backyard.coverage = lumen::SectionCoverage::Blind;
+    backyard.occupancyPolicy =
+        lumen::OccupancyPolicy::InferFromPortals;
+    backyard.floorId = "ground";
+    backyard.confirmed = true;
+    backyard.outdoorExpiryMs = 600'000;
+    world.sections.emplace(backyard.id, backyard);
+
+    lumen::CameraDefinition camera;
+    camera.id = "patio-camera";
+    camera.position = {7.0, 2.5, 4.0};
+    camera.rotationEulerDegrees = {0.0, 90.0, 0.0};
+    camera.imageWidth = 640;
+    camera.imageHeight = 360;
+    camera.focalX = 420.0;
+    camera.focalY = 420.0;
+    camera.principalX = 320.0;
+    camera.principalY = 180.0;
+    camera.sourceBindingId = "onvif-device-1";
+    camera.calibration =
+        lumen::CameraCalibrationState::Calibrated;
+    camera.frustumBounds =
+        {{7.0, 0.0, 0.0}, {12.0, 4.0, 8.0}};
+    camera.coveredSectionIds = {"house", "backyard"};
+    world.cameraDefinitions.emplace(camera.id, camera);
+
+    world.portals.emplace("patio-door", lumen::Portal{
+        "patio-door",
+        "house",
+        "backyard",
+        {{7.9, 0.0, 3.0}, {8.1, 3.0, 5.0}},
+        {"patio-camera"},
+        true,
+    });
+
+    lumen::Zone zone;
+    zone.id = "patio-zone";
+    zone.bounds = {{8.0, 0.0, 2.0}, {12.0, 3.0, 6.0}};
+    zone.category = lumen::ZoneCategory::Transit;
+    zone.onDelayMs = 0;
+    zone.offDelayMs = 3000;
+    zone.sectionId = "backyard";
+    zone.fixtureIds = {"patio-light"};
+    zone.confirmed = true;
+    world.lightZones.emplace(zone.id, zone);
+    lumen::LightFixture fixture;
+    fixture.id = "patio-light";
+    fixture.displayName = "Patio light";
+    fixture.entityBindingId = "light.patio";
+    fixture.location = lumen::FixtureLocation::Outdoor;
+    fixture.zoneIds = {"patio-zone"};
+    fixture.inferredOccupancyEligible = true;
+    fixture.managed = true;
+    fixture.automationMode = lumen::AutomationMode::Auto;
+    world.lightFixtures.emplace(fixture.id, fixture);
+
+    std::string reason;
+    require(lumen::validateManagedConfiguration(world, reason),
+            "complete managed-home configuration should validate");
+    lumen::InMemoryWorldStore store(world);
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path()
+        / "lumen_managed_v3_round_trip.lumenworld";
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+    lumen::WorldProjectStore::save(path, store.snapshot());
+    const lumen::SpatialWorld loaded =
+        lumen::WorldProjectStore::load(path);
+    require(loaded.propertyBoundary
+                && loaded.propertyBoundary->confirmed
+                && loaded.sections.at("backyard").kind
+                    == lumen::SectionKind::OutdoorProperty
+                && loaded.portals.at("patio-door")
+                    .expectedCameraIds
+                    == std::vector<std::string>{"patio-camera"},
+            "property, sections, and directed portals should round-trip");
+    require(loaded.cameraDefinitions.at("patio-camera").calibration
+                == lumen::CameraCalibrationState::Calibrated
+                && loaded.lightZones.at("patio-zone").fixtureIds
+                    == std::vector<std::string>{"patio-light"}
+                && loaded.lightFixtures.at("patio-light")
+                    .inferredOccupancyEligible,
+            "camera, zone, and fixture configuration should round-trip");
+    const lumen::World runtime =
+        lumen::runtimeWorldForManagedConfiguration(loaded);
+    require(runtime.cameras.contains("patio-camera")
+                && runtime.zones.contains("patio-zone")
+                && runtime.fixtures.contains("patio-light")
+                && runtime.bounds.contains({-3.0, 0.0, -3.0})
+                && runtime.bounds.contains({15.0, 4.0, 11.0}),
+            "schema-v3 configuration should project into a runtime world "
+            "including its observable off-property buffer");
+    lumen::SpatialWorld secretBearing = loaded;
+    secretBearing.cameraDefinitions.at("patio-camera")
+        .sourceBindingId =
+        "rtsp://user:password@camera.local/stream";
+    require(!lumen::validateManagedConfiguration(
+                secretBearing, reason)
+                && reason
+                    == "camera_source_binding_must_be_opaque_id",
+            "camera URLs and credentials must not enter project records");
+
+    {
+        std::ofstream managed(
+            path / "managed.lmc", std::ios::app);
+        managed << "corrupt";
+    }
+    bool rejected = false;
+    try {
+        static_cast<void>(lumen::WorldProjectStore::load(path));
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected,
+            "schema-v3 managed records must be checksummed");
     std::filesystem::remove_all(path, error);
 }
 
@@ -426,6 +625,117 @@ void testPatchPolicyAndUndo() {
                     invalid.reasons.begin(), invalid.reasons.end(),
                     "invalid_confidence") != invalid.reasons.end(),
             "non-finite patch confidence should be rejected");
+}
+
+void testReconstructionProtectedEditAllowlist() {
+    lumen::InMemoryWorldStore store;
+    lumen::ReconstructionCoordinator coordinator(store);
+    lumen::VoxelCell cell;
+    cell.occupancy = 0.98F;
+    cell.provenance = lumen::Provenance::Reconstructed;
+
+    lumen::SpatialEntity cameraEntity;
+    cameraEntity.id = "camera";
+    cameraEntity.kind = lumen::EntityKind::Camera;
+    cameraEntity.closedBounds =
+        {{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}};
+    lumen::SpatialEntity zoneEntity = cameraEntity;
+    zoneEntity.id = "zone";
+    zoneEntity.kind = lumen::EntityKind::LightZone;
+
+    lumen::Section section;
+    section.id = "section";
+    lumen::Portal portal;
+    portal.id = "portal";
+    lumen::CameraDefinition camera;
+    camera.id = "fixed-camera";
+    lumen::Zone zone;
+    zone.id = "managed-zone";
+    lumen::LightFixture fixture;
+    fixture.id = "fixture";
+    fixture.entityBindingId = "light.fixture";
+
+    const std::vector<lumen::WorldEdit> protectedEdits{
+        lumen::SetEntityEdit{"camera", cameraEntity},
+        lumen::SetEntityEdit{"zone", zoneEntity},
+        lumen::SetLabelEdit{"occupancy.policy", "changed"},
+        lumen::SetSectionEdit{"section", section},
+        lumen::SetPortalEdit{"portal", portal},
+        lumen::SetCameraDefinitionEdit{"fixed-camera", camera},
+        lumen::SetLightZoneEdit{"managed-zone", zone},
+        lumen::SetLightFixtureEdit{"fixture", fixture},
+    };
+    std::size_t index{};
+    for (const lumen::WorldEdit& edit : protectedEdits) {
+        lumen::WorldPatchPacket patch;
+        patch.transactionId =
+            "protected-" + std::to_string(index++);
+        patch.baseRevision = 0;
+        patch.confidence = 0.99;
+        patch.qualifiedFrames = 30;
+        patch.evidenceSpanNs = 3'000'000'000LL;
+        patch.distinctViewpoints = 2;
+        patch.poseStable = true;
+        patch.edits = {
+            lumen::SetVoxelEdit{
+                lumen::addressFor({1.0, 1.0, 1.0}).key,
+                cell,
+            },
+            edit,
+        };
+        const lumen::PatchAssessment assessment =
+            coordinator.submit(patch);
+        require(assessment.decision
+                    == lumen::PatchDecision::Reject
+                    && store.snapshot().revision == 0
+                    && store.snapshot().world->voxels.empty(),
+                "a protected reconstruction edit should reject "
+                "the complete patch atomically");
+    }
+
+    lumen::SurfacePrimitive authored = thinSheet();
+    authored.id = "authored-wall";
+    authored.provenance = lumen::Provenance::Authored;
+    lumen::WorldPatchPacket authoredPatch;
+    authoredPatch.transactionId = "authored-surface";
+    authoredPatch.baseRevision = 0;
+    authoredPatch.confidence = 0.99;
+    authoredPatch.qualifiedFrames = 30;
+    authoredPatch.evidenceSpanNs = 3'000'000'000LL;
+    authoredPatch.distinctViewpoints = 2;
+    authoredPatch.poseStable = true;
+    authoredPatch.edits = {
+        lumen::SetSurfaceEdit{authored.id, authored},
+    };
+    require(coordinator.submit(authoredPatch).decision
+                == lumen::PatchDecision::Reject,
+            "reconstruction must not replace authored surfaces");
+
+    lumen::SurfacePrimitive reconstructed = authored;
+    reconstructed.id = "reconstructed-wall";
+    reconstructed.provenance =
+        lumen::Provenance::Reconstructed;
+    reconstructed.locked = false;
+    lumen::WorldPatchPacket allowed = authoredPatch;
+    allowed.transactionId = "reconstructed-surface";
+    allowed.edits = {
+        lumen::SetSurfaceEdit{
+            reconstructed.id, reconstructed},
+    };
+    require(coordinator.submit(allowed).decision
+                == lumen::PatchDecision::Commit
+                && store.snapshot().world->surfaces.contains(
+                    "reconstructed-wall"),
+            "unlocked reconstructed structural surfaces should remain "
+            "inside the automatic patch allowlist");
+    static_cast<void>(store.apply({
+        "manual-after-reconstruction",
+        "manual",
+        0,
+        {lumen::SetLabelEdit{"operator-note", "keep"}},
+    }));
+    require(!coordinator.undoAutomaticPatch(),
+            "automatic undo must never roll back a newer manual edit");
 }
 
 void testClutterPolicy() {
@@ -478,6 +788,47 @@ void testSyntheticRenderer() {
             && lumen::distance(recording.rays.front().second, {8.0, 2.0, 3.0})
                 < 1e-12,
         "camera rotation should be applied once to the calibrated center ray");
+}
+
+void testSparseTsdfFusion() {
+    lumen::SyntheticFrame frame;
+    frame.width = 4;
+    frame.height = 4;
+    frame.depthM.assign(16, 2.0F);
+    lumen::CameraIntrinsics intrinsics;
+    intrinsics.width = 4;
+    intrinsics.height = 4;
+    intrinsics.focalX = 4.0;
+    intrinsics.focalY = 4.0;
+    intrinsics.principalX = 2.0;
+    intrinsics.principalY = 2.0;
+    intrinsics.nearM = 0.05;
+    intrinsics.farM = 5.0;
+    lumen::SparseTsdfFusion fusion(0.10);
+    fusion.integrate(
+        frame, {{0.0, 1.0, 0.0}, {}}, intrinsics, 7);
+    fusion.integrate(
+        frame, {{0.05, 1.0, 0.0}, {}}, intrinsics, 8);
+    const std::map<lumen::VoxelKey, lumen::VoxelCell> voxels =
+        fusion.voxels();
+    require(!voxels.empty(),
+            "depth integration should produce sparse TSDF voxels");
+    require(std::any_of(
+                voxels.begin(), voxels.end(),
+                [](const auto& entry) {
+                    return entry.second.occupancy >= 0.5F
+                        && entry.second.semantic
+                            == lumen::SemanticClass::Structure
+                        && entry.second.provenance
+                            == lumen::Provenance::Reconstructed
+                        && entry.second.lastObservedRevision == 8;
+                }),
+            "surface samples should produce reconstructed structural cells");
+    require(fusion.edits().size() == voxels.size(),
+            "TSDF output should become a voxel-only reconstruction patch");
+    fusion.clear();
+    require(fusion.voxels().empty(),
+            "clearing fusion should remove all accumulated state");
 }
 
 void testEntityTransformBoundsAgreement() {
@@ -1509,12 +1860,15 @@ void testMobileSpoolAndPreviewRecovery() {
             "repeated acknowledgment should not change the pending count");
     lumen::PreviewChunk revisionOne;
     revisionOne.worldRevision = 1;
+    revisionOne.previewRevision = 1;
     revisionOne.chunk = {0, 0, 0, lumen::PrecisionLevel::Base};
     spool.acceptPreview(revisionOne);
     lumen::PreviewChunk stale = revisionOne;
-    stale.worldRevision = 0;
+    stale.previewRevision = 0;
     spool.acceptPreview(stale);
     require(spool.previewRevision() == 1, "stale preview should be ignored");
+    require(spool.previewWorldRevision() == 1,
+            "preview world and preview revisions should be independent");
 }
 
 void testPairingAndIdempotentOutput() {
@@ -1548,9 +1902,14 @@ int main() {
         {"timeline_transport", testTimelineTransport},
         {"person_path_project_round_trip_and_v1_compatibility",
          testPersonPathProjectRoundTripAndV1Compatibility},
+        {"managed_home_schema_v3_round_trip",
+         testManagedHomeSchemaV3RoundTrip},
         {"patch_policy_and_undo", testPatchPolicyAndUndo},
+        {"reconstruction_protected_edit_allowlist",
+         testReconstructionProtectedEditAllowlist},
         {"clutter_policy", testClutterPolicy},
         {"synthetic_renderer", testSyntheticRenderer},
+        {"sparse_tsdf_fusion", testSparseTsdfFusion},
         {"entity_transform_bounds_agreement",
          testEntityTransformBoundsAgreement},
         {"compiled_spatial_query_hit_semantics",

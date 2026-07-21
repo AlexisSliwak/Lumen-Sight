@@ -27,6 +27,10 @@ struct PatchAssessment {
 
 [[nodiscard]] PatchAssessment assessPatch(
     const WorldPatchPacket& patch, const PatchPolicy& policy = {});
+[[nodiscard]] bool reconstructionEditAllowed(
+    const WorldEdit& edit,
+    const SpatialWorld& current,
+    std::string& reason);
 
 struct DetectedObject {
     std::string id;
@@ -56,6 +60,34 @@ public:
         std::uint32_t sampleHeight = 90);
 };
 
+class SparseTsdfFusion {
+public:
+    explicit SparseTsdfFusion(
+        double truncationDistanceM = 0.10,
+        PrecisionLevel precision = PrecisionLevel::Base);
+
+    void integrate(
+        const SyntheticFrame& frame,
+        const Pose& camera,
+        const CameraIntrinsics& intrinsics,
+        std::uint64_t observedRevision);
+    void clear();
+    [[nodiscard]] std::map<VoxelKey, VoxelCell> voxels() const;
+    [[nodiscard]] std::vector<WorldEdit> edits() const;
+
+private:
+    struct Accumulator {
+        double tsdfSum{};
+        std::uint32_t samples{};
+        std::uint64_t lastObservedRevision{};
+        bool surfaceObserved{};
+    };
+
+    double truncationDistanceM_{};
+    PrecisionLevel precision_{PrecisionLevel::Base};
+    std::map<VoxelKey, Accumulator> accumulators_;
+};
+
 class ReconstructionCoordinator {
 public:
     ReconstructionCoordinator(IWorldStore& store, PatchPolicy policy = {});
@@ -70,6 +102,7 @@ private:
     IWorldStore& store_;
     PatchPolicy policy_;
     std::map<std::string, WorldPatchPacket> pending_;
+    std::vector<std::uint64_t> automaticRevisions_;
 };
 
 class SimulatedReconstructionWorker final : public IReconstructionWorker {
@@ -82,6 +115,7 @@ public:
 
 private:
     std::uint64_t baseRevision_{};
+    std::uint64_t nextPreviewRevision_{1};
     std::size_t submittedFrames_{};
     std::int64_t firstTimestampNs_{};
     std::deque<WorldPatchPacket> patches_;

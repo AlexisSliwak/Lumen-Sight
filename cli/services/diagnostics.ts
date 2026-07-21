@@ -153,7 +153,7 @@ export function renderStatus(status: LumenStatus): string {
     `Update: ${updateStatusText(status.update)}`,
     '',
     'Run `lumen` in an interactive terminal to open the dashboard.',
-    'Commands: status, doctor, update, editor, guide',
+    'Commands: login, whoami, homes, home, edge, cameras, lights, occupancy, status, doctor, update, editor, guide',
   ].join('\n');
 }
 

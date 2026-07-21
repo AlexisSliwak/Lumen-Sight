@@ -5,6 +5,7 @@
 *.sim text eol=lf
 *.ps1 text eol=crlf
 *.png binary
+*.ppm binary
 *.jpg binary
 *.heic binary
 *.onnx binary

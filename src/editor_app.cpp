@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cmath>
 #include <iomanip>
 #include <limits>
@@ -9,6 +10,7 @@
 #include <numbers>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace lumen {
@@ -36,6 +38,13 @@ constexpr EditorRgba kAxisZ{90, 150, 255, 255};
 constexpr EditorRgba kPathFast{82, 184, 218, 220};
 constexpr EditorRgba kPathSlow{255, 174, 94, 255};
 constexpr EditorRgba kPathKeyframe{238, 244, 250, 255};
+constexpr EditorRgba kLiveTrack{103, 232, 174, 255};
+constexpr EditorRgba kLiveCameraOnline{99, 216, 255, 255};
+constexpr EditorRgba kLiveCameraDegraded{255, 174, 94, 255};
+constexpr EditorRgba kLiveCameraOffline{244, 104, 116, 220};
+constexpr EditorRgba kBlindSection{187, 125, 255, 210};
+constexpr EditorRgba kCoveredSection{82, 184, 218, 175};
+constexpr EditorRgba kUnconfirmedSection{155, 165, 178, 145};
 
 EditorSceneVertex sceneVertex(
     const Vec3& world,
@@ -130,6 +139,44 @@ EditorRgba lightZoneColor(LightState state) {
     return kZoneOff;
 }
 
+std::string cameraHealthLabel(EditorCameraHealth health) {
+    switch (health) {
+    case EditorCameraHealth::Discovering: return "DISCOVERING";
+    case EditorCameraHealth::Connecting: return "CONNECTING";
+    case EditorCameraHealth::Online: return "ONLINE";
+    case EditorCameraHealth::Degraded: return "DEGRADED";
+    case EditorCameraHealth::Offline: return "OFFLINE";
+    case EditorCameraHealth::AuthenticationError: return "AUTH ERROR";
+    }
+    return "OFFLINE";
+}
+
+EditorRgba cameraHealthColor(EditorCameraHealth health) {
+    switch (health) {
+    case EditorCameraHealth::Online:
+        return kLiveCameraOnline;
+    case EditorCameraHealth::Discovering:
+    case EditorCameraHealth::Connecting:
+    case EditorCameraHealth::Degraded:
+        return kLiveCameraDegraded;
+    case EditorCameraHealth::Offline:
+    case EditorCameraHealth::AuthenticationError:
+        return kLiveCameraOffline;
+    }
+    return kLiveCameraOffline;
+}
+
+std::string activationReasonsLabel(
+    const std::vector<ActivationReason>& reasons) {
+    if (reasons.empty()) return "none";
+    std::ostringstream result;
+    for (std::size_t index = 0; index < reasons.size(); ++index) {
+        if (index != 0) result << " + ";
+        result << toString(reasons[index]);
+    }
+    return result.str();
+}
+
 bool lightOutputActive(LightState state) {
     return state == LightState::On
         || state == LightState::PendingOff;
@@ -173,6 +220,42 @@ void appendBoxOutline(
             mesh.vertices[edge[1]],
             color);
     }
+}
+
+void appendSectionPrism(
+    EditorSceneFrame& frame,
+    const Section& section,
+    EditorRgba color) {
+    if (section.polygon.size() < 3) return;
+    for (std::size_t index = 0; index < section.polygon.size(); ++index) {
+        const Vec3& authoredFirst = section.polygon[index];
+        const Vec3& authoredSecond =
+            section.polygon[(index + 1) % section.polygon.size()];
+        const Vec3 lowerFirst{
+            authoredFirst.x, section.minY, authoredFirst.z,
+        };
+        const Vec3 lowerSecond{
+            authoredSecond.x, section.minY, authoredSecond.z,
+        };
+        const Vec3 upperFirst{
+            authoredFirst.x, section.maxY, authoredFirst.z,
+        };
+        const Vec3 upperSecond{
+            authoredSecond.x, section.maxY, authoredSecond.z,
+        };
+        appendSceneLine(frame, lowerFirst, lowerSecond, color);
+        appendSceneLine(frame, upperFirst, upperSecond, color);
+        appendSceneLine(frame, lowerFirst, upperFirst, color);
+    }
+}
+
+Vec3 polygonCenter(const Section& section) {
+    Vec3 center;
+    if (section.polygon.empty()) return center;
+    for (const Vec3& point : section.polygon) center = center + point;
+    center = center / static_cast<double>(section.polygon.size());
+    center.y = section.maxY;
+    return center;
 }
 
 void appendHorizontalDiamond(
@@ -574,6 +657,85 @@ SpatialEntity componentAt(
 
 } // namespace
 
+EditorManagedTarget validateEditorManagedTarget(
+    std::string homeId,
+    std::string endpoint) {
+    if (homeId.empty() || homeId.size() > 128) {
+        throw std::invalid_argument(
+            "--home requires a non-empty home identifier");
+    }
+    if (!std::all_of(
+            homeId.begin(), homeId.end(),
+            [](unsigned char value) {
+                return std::isalnum(value) != 0
+                    || value == '-' || value == '_'
+                    || value == '.' || value == ':';
+            })) {
+        throw std::invalid_argument(
+            "--home contains unsupported characters");
+    }
+    if (endpoint.empty() || endpoint.size() > 2048) {
+        throw std::invalid_argument(
+            "--endpoint requires a control-plane URL");
+    }
+    if (std::any_of(
+            endpoint.begin(), endpoint.end(),
+            [](unsigned char value) {
+                return std::iscntrl(value) != 0
+                    || std::isspace(value) != 0;
+            })) {
+        throw std::invalid_argument(
+            "--endpoint must not contain whitespace");
+    }
+    constexpr std::array<std::string_view, 4> schemes{
+        "https://", "http://", "wss://", "ws://",
+    };
+    const auto scheme = std::find_if(
+        schemes.begin(), schemes.end(),
+        [&](std::string_view candidate) {
+            return endpoint.starts_with(candidate);
+        });
+    if (scheme == schemes.end()) {
+        throw std::invalid_argument(
+            "--endpoint must use https, http, wss, or ws");
+    }
+    const std::size_t authorityStart = scheme->size();
+    const std::size_t authorityEnd =
+        endpoint.find('/', authorityStart);
+    const std::string_view authority(
+        endpoint.data() + authorityStart,
+        (authorityEnd == std::string::npos
+             ? endpoint.size() : authorityEnd)
+            - authorityStart);
+    if (authority.empty()) {
+        throw std::invalid_argument(
+            "--endpoint requires a host");
+    }
+    if (authority.find('@') != std::string_view::npos) {
+        throw std::invalid_argument(
+            "--endpoint must not contain credentials");
+    }
+    const bool encrypted =
+        endpoint.starts_with("https://")
+        || endpoint.starts_with("wss://");
+    const bool loopback =
+        authority == "localhost"
+        || authority.starts_with("localhost:")
+        || authority == "127.0.0.1"
+        || authority.starts_with("127.0.0.1:")
+        || authority == "[::1]"
+        || authority.starts_with("[::1]:");
+    if (!encrypted && !loopback) {
+        throw std::invalid_argument(
+            "--endpoint requires HTTPS except for loopback development");
+    }
+    if (endpoint.find_first_of("?#\\") != std::string::npos) {
+        throw std::invalid_argument(
+            "--endpoint must not contain query credentials or fragments");
+    }
+    return {std::move(homeId), std::move(endpoint)};
+}
+
 bool EditorRect::contains(EditorPoint point) const {
     return point.x >= x && point.y >= y
         && point.x < x + width && point.y < y + height;
@@ -618,6 +780,11 @@ const std::filesystem::path& EditorApplication::projectPath() const {
     return projectPath_;
 }
 
+const std::optional<std::filesystem::path>&
+EditorApplication::legacyImportSource() const {
+    return legacyImportSource_;
+}
+
 bool EditorApplication::dirty() const {
     return store_.snapshot().revision != savedRevision_;
 }
@@ -625,7 +792,9 @@ bool EditorApplication::dirty() const {
 std::string EditorApplication::windowTitle() const {
     std::ostringstream title;
     title << "Light Engine - Spatial Twin Editor - ";
-    if (projectPath_.empty()) {
+    if (managedTarget_) {
+        title << managedTarget_->homeId;
+    } else if (projectPath_.empty()) {
         title << "Default Home";
     } else {
         try {
@@ -639,11 +808,136 @@ std::string EditorApplication::windowTitle() const {
         }
     }
     if (dirty()) title << " *";
+    if (readOnly()) title << " [READ ONLY]";
     return title.str();
 }
 
 const std::string& EditorApplication::lastError() const {
     return lastError_;
+}
+
+void EditorApplication::attachManagedHome(EditorManagedTarget target) {
+    managedTarget_ = validateEditorManagedTarget(
+        std::move(target.homeId), std::move(target.endpoint));
+    liveRuntime_.reset();
+    runtimeResyncRequired_ = false;
+    managedWorldReloadRequired_ = false;
+    invalidateRenderFrame();
+}
+
+void EditorApplication::detachManagedHome() {
+    managedTarget_.reset();
+    liveRuntime_.reset();
+    runtimeResyncRequired_ = false;
+    managedWorldReloadRequired_ = false;
+    invalidateRenderFrame();
+}
+
+bool EditorApplication::managed() const {
+    return managedTarget_.has_value();
+}
+
+const std::optional<EditorManagedTarget>&
+EditorApplication::managedTarget() const {
+    return managedTarget_;
+}
+
+bool EditorApplication::readOnly() const {
+    return managedTarget_.has_value()
+        && (runtimeResyncRequired_
+            || managedWorldReloadRequired_
+            || !liveRuntime_
+            || (!liveRuntime_->cloudReachable
+                && !liveRuntime_->edgeReachable));
+}
+
+bool EditorApplication::runtimeResyncRequired() const {
+    return runtimeResyncRequired_;
+}
+
+std::shared_ptr<const EditorLiveRuntimeSnapshot>
+EditorApplication::liveRuntime() const {
+    return liveRuntime_;
+}
+
+EditorRuntimeIngestResult EditorApplication::ingestRuntimeSnapshot(
+    std::shared_ptr<const EditorLiveRuntimeSnapshot> snapshot) {
+    if (!snapshot || !managedTarget_
+        || snapshot->homeId != managedTarget_->homeId) {
+        return EditorRuntimeIngestResult::WrongHome;
+    }
+    if (liveRuntime_
+        && snapshot->eventSequence <= liveRuntime_->eventSequence
+        && !runtimeResyncRequired_) {
+        return EditorRuntimeIngestResult::IgnoredStale;
+    }
+    if (liveRuntime_
+        && (snapshot->worldRevision < liveRuntime_->worldRevision
+            || snapshot->configRevision
+                < liveRuntime_->configRevision)) {
+        runtimeResyncRequired_ = true;
+        invalidateRenderFrame();
+        return EditorRuntimeIngestResult::NeedsResync;
+    }
+    liveRuntime_ =
+        std::make_shared<const EditorLiveRuntimeSnapshot>(*snapshot);
+    runtimeResyncRequired_ = false;
+    invalidateRenderFrame();
+    return EditorRuntimeIngestResult::Applied;
+}
+
+EditorRuntimeIngestResult EditorApplication::ingestRuntimeEvent(
+    const EditorRuntimeEvent& event) {
+    if (!managedTarget_
+        || event.homeId != managedTarget_->homeId
+        || !event.state
+        || event.state->homeId != managedTarget_->homeId) {
+        return EditorRuntimeIngestResult::WrongHome;
+    }
+    if (event.state->eventSequence != event.sequence) {
+        runtimeResyncRequired_ = true;
+        invalidateRenderFrame();
+        return EditorRuntimeIngestResult::NeedsResync;
+    }
+    if (!liveRuntime_ || runtimeResyncRequired_) {
+        runtimeResyncRequired_ = true;
+        invalidateRenderFrame();
+        return EditorRuntimeIngestResult::NeedsResync;
+    }
+    if (event.sequence <= liveRuntime_->eventSequence) {
+        return EditorRuntimeIngestResult::IgnoredStale;
+    }
+    if (event.sequence != liveRuntime_->eventSequence + 1
+        || event.state->worldRevision < liveRuntime_->worldRevision
+        || event.state->configRevision < liveRuntime_->configRevision) {
+        runtimeResyncRequired_ = true;
+        invalidateRenderFrame();
+        return EditorRuntimeIngestResult::NeedsResync;
+    }
+    liveRuntime_ =
+        std::make_shared<const EditorLiveRuntimeSnapshot>(*event.state);
+    invalidateRenderFrame();
+    return EditorRuntimeIngestResult::Applied;
+}
+
+void EditorApplication::setRuntimeConnectivity(
+    bool cloudReachable,
+    bool edgeReachable) {
+    if (!managedTarget_) return;
+    EditorLiveRuntimeSnapshot updated;
+    if (liveRuntime_) updated = *liveRuntime_;
+    else updated.homeId = managedTarget_->homeId;
+    if (updated.cloudReachable == cloudReachable
+        && updated.edgeReachable == edgeReachable
+        && liveRuntime_) {
+        return;
+    }
+    updated.cloudReachable = cloudReachable;
+    updated.edgeReachable = edgeReachable;
+    liveRuntime_ =
+        std::make_shared<const EditorLiveRuntimeSnapshot>(
+            std::move(updated));
+    invalidateRenderFrame();
 }
 
 void EditorApplication::newDefaultHome() {
@@ -655,6 +949,7 @@ void EditorApplication::newDefaultHome() {
     lightingTimeNs_ = -1;
     lightingStates_.clear();
     projectPath_.clear();
+    legacyImportSource_.reset();
     savedRevision_ = store_.snapshot().revision;
     lastError_.clear();
     clearInput();
@@ -663,7 +958,35 @@ void EditorApplication::newDefaultHome() {
 
 bool EditorApplication::openProject(const std::filesystem::path& path) {
     try {
-        SpatialWorld world = WorldProjectStore::load(path);
+        std::filesystem::path openedPath = path;
+        std::optional<std::filesystem::path> importedFrom;
+        const std::uint32_t schema =
+            WorldProjectStore::schemaVersion(path);
+        if (schema < 3U) {
+            const std::filesystem::path parent =
+                path.parent_path();
+            const std::string extension =
+                path.extension().string();
+            const std::string base = extension.empty()
+                ? path.filename().string()
+                : path.stem().string();
+            std::size_t suffix = 1;
+            do {
+                const std::string discriminator =
+                    suffix == 1
+                    ? "-v3"
+                    : "-v3-" + std::to_string(suffix);
+                openedPath = parent
+                    / (base + discriminator + extension);
+                ++suffix;
+            } while (
+                std::filesystem::exists(openedPath)
+                || std::filesystem::exists(
+                    openedPath.string() + ".importing"));
+            WorldProjectStore::importAsV3(path, openedPath);
+            importedFrom = path;
+        }
+        SpatialWorld world = WorldProjectStore::load(openedPath);
         store_.reset(std::move(world));
         editor_.worldReloaded();
         lightingEngine_.reset();
@@ -671,7 +994,8 @@ bool EditorApplication::openProject(const std::filesystem::path& path) {
             std::numeric_limits<std::uint64_t>::max();
         lightingTimeNs_ = -1;
         lightingStates_.clear();
-        projectPath_ = path;
+        projectPath_ = std::move(openedPath);
+        legacyImportSource_ = std::move(importedFrom);
         savedRevision_ = store_.snapshot().revision;
         lastError_.clear();
         clearInput();
@@ -696,6 +1020,7 @@ bool EditorApplication::saveProjectAs(
     try {
         WorldProjectStore::save(path, store_.snapshot());
         projectPath_ = path;
+        legacyImportSource_.reset();
         savedRevision_ = store_.snapshot().revision;
         lastError_.clear();
         return true;
@@ -703,6 +1028,29 @@ bool EditorApplication::saveProjectAs(
         lastError_ = error.what();
         return false;
     }
+}
+
+void EditorApplication::acceptManagedSave(
+    const std::filesystem::path& cachedProjectPath) {
+    if (!managedTarget_) {
+        throw std::logic_error(
+            "Only a managed editor session can accept a remote save");
+    }
+    if (cachedProjectPath.empty()) {
+        throw std::invalid_argument(
+            "Managed editor cache path must not be empty");
+    }
+    projectPath_ = cachedProjectPath;
+    savedRevision_ = store_.snapshot().revision;
+    managedWorldReloadRequired_ = false;
+    lastError_.clear();
+}
+
+void EditorApplication::requireManagedWorldReload() {
+    if (!managedTarget_) return;
+    runtimeResyncRequired_ = true;
+    managedWorldReloadRequired_ = true;
+    invalidateRenderFrame();
 }
 
 void EditorApplication::undo() {
@@ -1122,6 +1470,9 @@ void EditorApplication::rebuildRenderFrame() {
     frame.lines.clear();
     frame.overlays.clear();
     frame.lightZoneStates = lightingStates_;
+    frame.liveRuntime = liveRuntime_;
+    frame.managedReadOnly = readOnly();
+    frame.runtimeResyncRequired = runtimeResyncRequired_;
 
     constexpr int gridRadius = 20;
     for (int offset = -gridRadius; offset <= gridRadius; ++offset) {
@@ -1294,6 +1645,290 @@ void EditorApplication::rebuildRenderFrame() {
         }
     }
 
+    if (current.world->propertyBoundary) {
+        const PropertyBoundary& boundary =
+            *current.world->propertyBoundary;
+        Section outline;
+        outline.polygon = boundary.polygon;
+        outline.minY = boundary.minY;
+        outline.maxY = boundary.maxY;
+        appendSectionPrism(
+            frame, outline,
+            boundary.confirmed
+                ? EditorRgba{231, 238, 246, 155}
+                : kUnconfirmedSection);
+    }
+    for (const auto& [id, portal] : current.world->portals) {
+        const EditorRgba color = portal.confirmed
+            ? EditorRgba{103, 232, 174, 220}
+            : kUnconfirmedSection;
+        appendBoxOutline(frame, portal.bounds, color);
+        const Vec3 center = portal.bounds.center();
+        appendHorizontalDiamond(frame, center, 0.12, color);
+        if (const auto label = projectOverlayPoint(
+                frame, center + Vec3{0.0, 0.22, 0.0})) {
+            frame.overlays.push_back({
+                EditorOverlayKind::Text,
+                *label,
+                {},
+                0.0F,
+                1.0F,
+                color,
+                "PORTAL " + id + "  |  "
+                    + portal.fromSectionId + " -> "
+                    + (portal.toSectionId.empty()
+                           ? "OFF-PROPERTY"
+                           : portal.toSectionId),
+            });
+        }
+    }
+    for (const auto& [id, zone] : current.world->lightZones) {
+        const bool hasLiveZone =
+            liveRuntime_
+            && std::any_of(
+                liveRuntime_->zones.begin(),
+                liveRuntime_->zones.end(),
+                [&](const EditorLiveZoneState& state) {
+                    return state.id == id;
+                });
+        if (hasLiveZone) continue;
+        const EditorRgba color = zone.confirmed
+            ? EditorRgba{75, 151, 174, 205}
+            : kUnconfirmedSection;
+        appendBoxOutline(frame, zone.bounds, color);
+        if (const auto label = projectOverlayPoint(
+                frame,
+                zone.bounds.center()
+                    + Vec3{
+                        0.0,
+                        zone.bounds.max.y
+                            - zone.bounds.center().y + 0.2,
+                        0.0,
+                    })) {
+            frame.overlays.push_back({
+                EditorOverlayKind::Text,
+                *label,
+                {},
+                0.0F,
+                1.0F,
+                color,
+                "AUTHORED ZONE " + id,
+            });
+        }
+    }
+    if (!liveRuntime_) {
+        for (const auto& [id, section] : current.world->sections) {
+            const EditorRgba color = !section.confirmed
+                ? kUnconfirmedSection
+                : section.coverage == SectionCoverage::Blind
+                    ? kBlindSection : kCoveredSection;
+            appendSectionPrism(frame, section, color);
+            Vec3 labelWorld = polygonCenter(section);
+            labelWorld.y += 0.16;
+            if (const auto label =
+                    projectOverlayPoint(frame, labelWorld)) {
+                frame.overlays.push_back({
+                    EditorOverlayKind::Text,
+                    *label,
+                    {},
+                    0.0F,
+                    1.0F,
+                    color,
+                    (section.name.empty() ? id : section.name)
+                        + "  |  " + toString(section.coverage),
+                });
+            }
+        }
+        for (const auto& [id, camera] :
+             current.world->cameraDefinitions) {
+            appendBoxOutline(frame, camera.frustumBounds, kCamera);
+            const EditorMesh bounds = boxMesh(camera.frustumBounds);
+            for (const Vec3& corner : bounds.vertices) {
+                appendSceneLine(
+                    frame, camera.position, corner, kCamera);
+            }
+            appendHorizontalDiamond(
+                frame, camera.position, 0.16, kCamera);
+            if (const auto label = projectOverlayPoint(
+                    frame,
+                    camera.position + Vec3{0.0, 0.25, 0.0})) {
+                frame.overlays.push_back({
+                    EditorOverlayKind::Text,
+                    *label,
+                    {},
+                    0.0F,
+                    1.0F,
+                    kCamera,
+                    "AUTHORED CAMERA " + id + "  |  "
+                        + toString(camera.calibration),
+                });
+            }
+        }
+    }
+
+    if (liveRuntime_) {
+        const EditorLiveRuntimeSnapshot& live = *liveRuntime_;
+        std::map<std::string, const EditorLiveSectionState*>
+            liveSections;
+        for (const EditorLiveSectionState& section : live.sections) {
+            liveSections[section.id] = &section;
+        }
+        for (const auto& [id, section] : current.world->sections) {
+            const auto runtime = liveSections.find(id);
+            const EditorLiveSectionState* state =
+                runtime == liveSections.end() ? nullptr : runtime->second;
+            const SectionCoverage coverage =
+                state ? state->coverage : section.coverage;
+            const bool confirmed =
+                state ? state->confirmed : section.confirmed;
+            EditorRgba color = !confirmed
+                ? kUnconfirmedSection
+                : coverage == SectionCoverage::Blind
+                    ? kBlindSection : kCoveredSection;
+            appendSectionPrism(frame, section, color);
+            Vec3 labelWorld = polygonCenter(section);
+            labelWorld.y += 0.16;
+            if (const auto label =
+                    projectOverlayPoint(frame, labelWorld)) {
+                std::ostringstream text;
+                text << (state && !state->displayName.empty()
+                             ? state->displayName : section.name)
+                     << "  |  "
+                     << (coverage == SectionCoverage::Blind
+                             ? "BLIND" : toString(coverage));
+                if (!confirmed) text << "  |  UNCONFIRMED";
+                if (state) {
+                    text << "  |  PEOPLE " << state->occupancyCount;
+                    if (state->uncertainCount != 0) {
+                        text << " (" << state->uncertainCount
+                             << " UNCERTAIN)";
+                    }
+                }
+                frame.overlays.push_back({
+                    EditorOverlayKind::Text,
+                    *label,
+                    {},
+                    0.0F,
+                    1.0F,
+                    color,
+                    text.str(),
+                });
+            }
+        }
+
+        std::map<std::string, const EditorLiveCameraState*> liveCameras;
+        for (const EditorLiveCameraState& camera : live.cameras) {
+            liveCameras[camera.id] = &camera;
+        }
+        for (const auto& [id, camera] :
+             current.world->cameraDefinitions) {
+            const auto runtime = liveCameras.find(id);
+            const EditorLiveCameraState* state =
+                runtime == liveCameras.end() ? nullptr : runtime->second;
+            const EditorCameraHealth health = state
+                ? state->health : EditorCameraHealth::Offline;
+            const EditorRgba color = cameraHealthColor(health);
+            appendBoxOutline(frame, camera.frustumBounds, color);
+            const EditorMesh bounds = boxMesh(camera.frustumBounds);
+            for (const Vec3& corner : bounds.vertices) {
+                appendSceneLine(frame, camera.position, corner, color);
+            }
+            appendHorizontalDiamond(
+                frame, camera.position, 0.16, color);
+            if (const auto label = projectOverlayPoint(
+                    frame, camera.position + Vec3{0.0, 0.25, 0.0})) {
+                std::ostringstream text;
+                text << (state && !state->displayName.empty()
+                             ? state->displayName : id)
+                     << "  |  " << cameraHealthLabel(health)
+                     << "  |  "
+                     << (state && state->calibrated
+                             ? "CALIBRATED" : "UNCALIBRATED");
+                if (state && state->reprojectionErrorPixels) {
+                    text << "  |  " << std::fixed
+                         << std::setprecision(2)
+                         << *state->reprojectionErrorPixels << " px";
+                }
+                if (state && state->cloudInferenceEnabled) {
+                    text << "  |  CLOUD FALLBACK";
+                }
+                frame.overlays.push_back({
+                    EditorOverlayKind::Text,
+                    *label,
+                    {},
+                    0.0F,
+                    1.0F,
+                    color,
+                    text.str(),
+                });
+            }
+        }
+
+        for (const EditorLiveTrack& track : live.tracks) {
+            appendHorizontalDiamond(
+                frame, track.position, 0.18, kLiveTrack);
+            appendSceneLine(
+                frame,
+                track.position,
+                track.position + Vec3{0.0, 1.7, 0.0},
+                kLiveTrack);
+            appendSceneLine(
+                frame,
+                track.position + Vec3{0.0, 1.45, 0.0},
+                track.position + Vec3{0.0, 1.45, 0.0}
+                    + normalized(track.gaze) * 0.65,
+                kLiveTrack);
+            if (const auto label = projectOverlayPoint(
+                    frame,
+                    track.position + Vec3{0.0, 1.9, 0.0})) {
+                std::ostringstream text;
+                text << "TRACK " << track.id
+                     << "  |  " << toString(track.posture)
+                     << "  |  " << std::fixed << std::setprecision(0)
+                     << track.confidence * 100.0 << "%";
+                frame.overlays.push_back({
+                    EditorOverlayKind::Text,
+                    *label,
+                    {},
+                    0.0F,
+                    1.0F,
+                    kLiveTrack,
+                    text.str(),
+                });
+            }
+        }
+
+        for (const EditorLiveZoneState& zone : live.zones) {
+            const auto authored = current.world->lightZones.find(zone.id);
+            if (authored == current.world->lightZones.end()) continue;
+            const EditorRgba color =
+                zone.active ? kZoneOnEdge : lightZoneColor(zone.transition);
+            appendBoxOutline(frame, authored->second.bounds, color);
+            const Vec3 labelWorld =
+                authored->second.bounds.center()
+                + Vec3{0.0,
+                       (authored->second.bounds.max.y
+                        - authored->second.bounds.center().y)
+                           + 0.2,
+                       0.0};
+            if (const auto label =
+                    projectOverlayPoint(frame, labelWorld)) {
+                frame.overlays.push_back({
+                    EditorOverlayKind::Text,
+                    *label,
+                    {},
+                    0.0F,
+                    1.0F,
+                    color,
+                    std::string(zone.active ? "ZONE ACTIVE" : "ZONE IDLE")
+                        + "  |  " + zone.id
+                        + "  |  "
+                        + activationReasonsLabel(zone.reasons),
+                });
+            }
+        }
+    }
+
     bool drewPathPlot = false;
     for (const auto& [id, entity] : current.world->entities) {
         if (!entity.active
@@ -1336,6 +1971,35 @@ void EditorApplication::rebuildRenderFrame() {
         {132, 151, 171, 255},
         "WASD + QE fly  |  MMB look  |  wheel FOV",
     });
+    if (managedTarget_) {
+        std::ostringstream status;
+        status << "HOME " << managedTarget_->homeId << "  |  ";
+        if (runtimeResyncRequired_) {
+            status << "SEQUENCE GAP - RESYNC REQUIRED";
+        } else if (!liveRuntime_) {
+            status << "WAITING FOR LIVE STATE";
+        } else {
+            status << "EVENT " << liveRuntime_->eventSequence
+                   << "  |  WORLD " << liveRuntime_->worldRevision
+                   << "  |  CONFIG " << liveRuntime_->configRevision
+                   << "  |  "
+                   << (liveRuntime_->edgeReachable
+                           ? "EDGE ONLINE"
+                           : liveRuntime_->cloudReachable
+                               ? "CLOUD ONLINE" : "OFFLINE");
+        }
+        if (readOnly()) status << "  |  READ ONLY";
+        frame.overlays.push_back({
+            EditorOverlayKind::Text,
+            {16.0F, 38.0F},
+            {},
+            0.0F,
+            1.0F,
+            readOnly()
+                ? kLiveCameraOffline : kLiveCameraOnline,
+            status.str(),
+        });
+    }
     renderFrameDirty_ = false;
 }
 

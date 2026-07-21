@@ -20,10 +20,11 @@
     <header class="topbar">
       <a class="brand" href="#top" aria-label="Light Engine guide home">
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span><strong>LIGHT ENGINE</strong><small>SPATIAL TWIN / v0.8.0</small></span>
+        <span><strong>LIGHT ENGINE</strong><small>SPATIAL TWIN / v0.9.0</small></span>
       </a>
       <nav class="desktop-nav" aria-label="Guide sections">
         <a href="#quickstart">Start</a>
+        <a href="#managed">Homes</a>
         <a href="#world-model">World</a>
         <a href="#capture">Capture</a>
         <a href="#mobile">Mobile</a>
@@ -35,7 +36,7 @@
 
     <aside class="progress-rail" aria-label="Reading progress">
       <span class="rail-line"><i id="reading-progress"></i></span>
-      <span>01</span><span>09</span>
+      <span>01</span><span>10</span>
     </aside>
 
     <main id="main">
@@ -123,7 +124,7 @@
         <div class="success-strip">
           <span class="pulse"></span>
           <div>
-            <p><strong>Expected:</strong> the disabled grey Update row says <code>Already at the latest version · v0.8.0</code>. When a compatible newer package appears, Lumen shows an update banner within one minute and enables <code>Update to vX.Y.Z</code>.</p>
+            <p><strong>Expected:</strong> the disabled grey Update row says <code>Already at the latest version · v0.9.0</code>. When a compatible newer package appears, Lumen shows an update banner within one minute and enables <code>Update to vX.Y.Z</code>.</p>
             <details>
               <summary>Update and installer behavior</summary>
               <p>Lumen checks immediately and every 60 seconds without overlapping requests or repainting unchanged state. The emulator reads <code>%ProgramData%\LumenSight\UpdateFeed</code>, <code>/Library/Application Support/LumenSight/UpdateFeed</code>, or <code>/var/lib/lumensight/update-feed</code>.</p>
@@ -135,8 +136,152 @@
         </div>
       </section>
 
+      <section class="section dark" id="managed">
+        <div class="section-number inverse">02 / MANAGED HOMES</div>
+        <div class="section-intro inverse">
+          <h2>One account.<br>Every property explicit.</h2>
+          <p>
+            LumenSight 0.9 adds a shared control plane and one Linux edge per
+            property. The CLI, mobile app, and editor consume the same
+            home-scoped state while camera inference and Home Assistant
+            decisions remain on the property.
+          </p>
+        </div>
+        <div class="architecture-flow" aria-label="Managed property architecture">
+          <article>
+            <span>CHOOSE</span>
+            <h3>Clients</h3>
+            <p>CLI, Android/iOS app, and native editor select an authorized home.</p>
+            <code>home_id</code>
+          </article>
+          <i aria-hidden="true">&rarr;</i>
+          <article>
+            <span>SYNC</span>
+            <h3>Control plane</h3>
+            <p>Accounts, roles, revisions, snapshots, commands, and live events.</p>
+            <code>HTTPS + BINARY WS v2</code>
+          </article>
+          <i aria-hidden="true">&rarr;</i>
+          <article class="featured">
+            <span>OPERATE</span>
+            <h3>Property edge</h3>
+            <p>ONVIF/RTSP, RTMO pose, occupancy, SQLite recovery, and outbox.</p>
+            <code>LINUX x64 / ARM64</code>
+          </article>
+          <i aria-hidden="true">&rarr;</i>
+          <article>
+            <span>CONTROL</span>
+            <h3>Home Assistant</h3>
+            <p>Actual light telemetry, idempotent commands, and external overrides.</p>
+            <code>WS + REST</code>
+          </article>
+        </div>
+        <div class="steps">
+          <article class="step-card paper-card">
+            <span class="step-index">01</span>
+            <p class="card-label">AUTHENTICATE + SELECT</p>
+            <h3>Start from the home catalog.</h3>
+            <div class="code-block">
+              <button class="copy" data-copy="lumen login&#10;lumen homes list" aria-label="Copy login and home-list commands">COPY</button>
+              <code>lumen login
+lumen homes list</code>
+            </div>
+            <p>Browser device authorization keeps the password and TOTP out of argv. Use <code>lumen homes select &lt;home-id&gt;</code> for interactive convenience or pass strict <code>--home &lt;id&gt;</code> in scripts. Every server request remains explicitly home-scoped.</p>
+          </article>
+          <article class="step-card cyan-card">
+            <span class="step-index">02</span>
+            <p class="card-label">CREATE + PAIR</p>
+            <h3>Claim one edge for the property.</h3>
+            <div class="code-block pale">
+              <button class="copy" data-copy="lumen homes create --name &quot;Main property&quot;&#10;lumen edge pair --home &lt;home-id&gt;&#10;lumen edge connect-local --home &lt;home-id&gt; --endpoint https://edge.home.arpa:7341&#10;secure-ha-config | lumen edge home-assistant --config-stdin --home &lt;home-id&gt;" aria-label="Copy create and edge-pair commands">COPY</button>
+              <code>lumen homes create --name "Main property"
+lumen edge pair --home &lt;home-id&gt;
+lumen edge connect-local --home &lt;home-id&gt; \
+  --endpoint https://edge.home.arpa:7341
+secure-ha-config | lumen edge home-assistant \
+  --config-stdin --home &lt;home-id&gt;</code>
+            </div>
+            <p>Home creation is intentionally empty: it installs the same deterministic empty schema-v3 snapshot at world revision zero. No sample camera, person, light zone, or fixture is present, and no light entity can be supplied until the property edge verifies it. The Owner places the short-lived claim code in the edge's protected environment. Compose does not assume a seeded <code>/var/lib/lumensight/world</code>; the claimed edge synchronizes and caches the managed snapshot. After startup, load <code>LUMEN_EDGE_LOCAL_TOKEN</code> from its secret source before <code>connect-local</code>, or pipe it with <code>--token-stdin</code>; it never belongs in argv. Pipe exactly <code>{base_url, access_token}</code> to <code>home-assistant</code>; the edge validates before encrypted replacement and returns redacted status only. The edge proves possession of its Ed25519 key and maintains the property's world cache, occupancy checkpoint, command ledger, and offline outbox. Before replacement, <code>lumen edge release --home &lt;home-id&gt;</code> fences the old edge locally and submits its signed release proof; pairing a second writer is rejected until that succeeds.</p>
+          </article>
+          <article class="step-card dark-card">
+            <span class="step-index">03</span>
+            <p class="card-label">REVIEW + ACTIVATE</p>
+            <h3>Begin in shadow mode.</h3>
+            <div class="code-block">
+              <button class="copy" data-copy="lumen editor --home &lt;home-id&gt;&#10;lumen home activate --home &lt;home-id&gt;&#10;lumen home shadow --home &lt;home-id&gt;" aria-label="Copy managed editor and lifecycle commands">COPY</button>
+              <code>lumen editor --home &lt;home-id&gt;
+lumen home activate --home &lt;home-id&gt;
+lumen home shadow --home &lt;home-id&gt;</code>
+            </div>
+            <p>Open <b>Inspector → Managed Home Schema</b> to create and edit the property boundary, indoor/outdoor sections, directed portals, authored camera coverage, explicit Home Assistant fixture records, and light zones. Fixture mappings update both records atomically, and deleting a referenced record clears its dependent links in the same undoable transaction. Cameras never create fixtures or zones. Physical automation remains shadowed until an Owner confirms all managed fixtures, observed portals, and calibrated cameras.</p>
+            <p>Activation is Owner-only and readiness-gated; <code>shadow</code> is the immediate physical-command rollback.</p>
+          </article>
+        </div>
+        <div class="target-map">
+          <div class="target-heading">
+            <span>FIXED CAMERAS</span>
+            <p>Credentials stay local. Health and geometry synchronize.</p>
+          </div>
+          <div class="target-list">
+            <div><code>lumen cameras discover</code><span>property-local ONVIF discovery; Profile T first, Profile S fallback</span></div>
+            <div><code>lumen cameras connect &lt;camera-id&gt; --source-stdin</code><span>register a missing authored ID with sanitized metadata, then pipe private source JSON only to the bound local edge</span></div>
+            <div><code>lumen cameras calibrate</code><span>submit four or more phone-assisted image/floor correspondences</span></div>
+            <div><code>lumen cameras cloud-inference &lt;camera-id&gt; on|off</code><span>Owner-only, per-camera encrypted memory-only fallback consent</span></div>
+            <div><code>lumen cameras list</code><span>human rows show health, source/profile, and calibration; <code>--json</code> adds frame age and inference rate</span></div>
+          </div>
+        </div>
+        <div class="target-map">
+          <div class="target-heading">
+            <span>LIGHTS</span>
+            <p>Cameras and reconstruction never create fixtures or zones.</p>
+          </div>
+          <div class="target-list">
+            <div><code>lumen lights candidates</code><span>list selectable Home Assistant entities and actual state from the bound local edge; adds nothing and exposes no internal signature</span></div>
+            <div><code>lumen lights add</code><span>choose one candidate explicitly; its short-lived edge signature is verified by the control plane; no import-all</span></div>
+            <div><code>lumen lights assign</code><span>map the fixture to one or more confirmed authored zones</span></div>
+            <div><code>lumen lights classify</code><span>mark indoor or outdoor_property; outside inferred occupancy is a separate Owner opt-in</span></div>
+            <div><code>lumen lights list</code><span>human rows separate Actual, Desired, mode, and classification; <code>--json</code> adds zones, reason, and timestamp</span></div>
+            <div><code>set / resume-auto</code><span>Forced On or Forced Off persists until Resume Auto; external changes remain explicit</span></div>
+          </div>
+        </div>
+        <div class="success-strip">
+          <span class="pulse"></span>
+          <div>
+            <p><strong>Blind sections count crossings, not guesses.</strong> A valid fused track crossing a confirmed portal creates one anonymous token. Duplicate cameras collapse to one crossing, counts never underflow, and mirror/static-occluded detections are rejected before they can count.</p>
+            <details>
+              <summary>Indoor, backyard, and property-exit behavior</summary>
+              <p>A blind indoor token becomes uncertain after two seconds without evidence but stays counted until a valid exit or <code>lumen occupancy clear &lt;section-id&gt;</code>. Eligible zones stay demanded.</p>
+              <p>A backyard is <code>outdoor_property</code>, not off-property. It may activate only fixtures whose outside inferred-occupancy option the Owner enabled explicitly. Other outside lights remain unaffected.</p>
+              <p>A confirmed property-exit portal clears the token immediately. A missed outdoor exit expires after ten minutes by default, then normal zone off-delay applies. New demand at the exact off deadline cancels that transition.</p>
+            </details>
+          </div>
+        </div>
+        <div class="operations-grid">
+          <article>
+            <span>CONTROL PLANE</span>
+            <h3>Railway or local Compose.</h3>
+            <p>Fastify on Node 24 uses PostgreSQL, Redis, and a private S3-compatible snapshot bucket. Health is <code>/healthz</code>; readiness is <code>/readyz</code>.</p>
+          </article>
+          <article>
+            <span>PRIVACY</span>
+            <h3>Raw video remains home.</h3>
+            <p>Optional cloud inference is per-camera Owner consent, application-encrypted, memory-only, bandwidth-limited, and visibly degraded on failure.</p>
+          </article>
+          <article>
+            <span>ROLES</span>
+            <h3>Owner, Manager, Viewer.</h3>
+            <p>Owners manage members, edges, cloud consent, and activation. Managers configure and control. Viewers see state without mutation.</p>
+          </article>
+          <article>
+            <span>LIVE STATE</span>
+            <h3>Revisions never blur.</h3>
+            <p>World, configuration, and event counters are independent. Lifecycle, outside classification, and cloud consent carry <code>expected_config_revision</code>. Clients reconnect before the 12-minute rotation, securely refresh authentication, resume the last validated sequence, and fetch a complete runtime snapshot on a gap, inconsistent revision, or explicit resync.</p>
+          </article>
+        </div>
+      </section>
+
       <section class="section dark" id="structure">
-        <div class="section-number inverse">02 / STRUCTURE</div>
+        <div class="section-number inverse">03 / STRUCTURE</div>
         <div class="section-intro inverse">
           <h2>Small cores.<br>Hard boundaries.</h2>
           <p>
@@ -177,7 +322,7 @@
           <article>
             <span>OUTPUT</span>
             <h3>Adapters</h3>
-            <p>Shadow log, mock output, future Home Assistant and Matter.</p>
+            <p>Shadow mode, Home Assistant telemetry/commands, and deterministic mocks.</p>
             <code>IOutputAdapter</code>
           </article>
         </div>
@@ -190,15 +335,15 @@
             <div><code>lumen_core</code><span>deterministic gaze, fusion, visibility, hysteresis</span></div>
             <div><code>lumen_world</code><span>precision, snapshots, surfaces, entities, persistence</span></div>
             <div><code>lumen_protocol</code><span>transport-neutral packets plus Protobuf contract</span></div>
-            <div><code>lumen_reconstruction</code><span>evidence policy, clutter filter, synthetic rendering</span></div>
-            <div><code>lumen_adapters</code><span>mock I/O, pairing, mobile capture spool</span></div>
+            <div><code>lumen_reconstruction</code><span>sparse fusion, evidence policy, protected-patch filter, plus test-only synthetic rendering</span></div>
+            <div><code>lumen_adapters</code><span>edge-owned camera, light, pairing, mobile, and deterministic fixture adapters</span></div>
             <div><code>lumen_editor_model</code><span>tools, camera, key bindings, undo/redo</span></div>
           </div>
         </div>
       </section>
 
       <section class="section warm" id="world-model">
-        <div class="section-number">03 / WORLD MODEL</div>
+        <div class="section-number">04 / WORLD MODEL</div>
         <div class="section-intro">
           <h2>A world without floors.</h2>
           <p>
@@ -241,7 +386,7 @@
           <div>
             <p class="kicker">ON DISK</p>
             <h3>One inspectable <code>*.lumenworld</code> directory.</h3>
-            <p>Schema v2 atomic saves, revision history, checksums, and disposable caches keep the important data obvious. Schema-v1 projects still open without paths.</p>
+            <p>Schema v3 atomic saves add checksummed property boundaries, indoor/outdoor sections, directed portals, authored camera calibration, light zones, and explicit fixtures. Schema v2 introduced <code>paths.lvp</code>; schema-v1 projects and schema-v2 projects import into a new v3 copy without rewriting the source.</p>
           </div>
           <pre><code>studio.lumenworld/
 ├── manifest.json          coordinate system + schema
@@ -257,15 +402,16 @@
       </section>
 
       <section class="section light" id="capture">
-        <div class="section-number">04 / CAPTURE + RECONSTRUCTION</div>
+        <div class="section-number">05 / CAPTURE + RECONSTRUCTION</div>
         <div class="section-intro">
           <h2>Images become evidence,<br>not unquestioned truth.</h2>
           <p>
             A quality-first walkthrough produces previews while it works, but only
             commits geometry after pose, time, confidence, and viewpoint evidence
-            agree. RGB-only scans need a real scale anchor. This is the production
-            adapter contract: today's built-in demo uses synthetic geometry and
-            metadata fixtures; it does not run a person model on camera pixels.
+            agree. RGB-only scans need pose and multi-view quality gates. The
+            desktop demo still uses synthetic geometry and metadata fixtures, so
+            it does not run a person model on camera pixels; the property edge
+            runs the hash-pinned RTMO-s pose model for calibrated fixed cameras.
           </p>
         </div>
         <div class="capture-sources">
@@ -277,7 +423,7 @@
         <ol class="pipeline-list">
           <li><span>01</span><div><strong>Qualify frames</strong><p>Reject blur, darkness, duplicates, wild motion, and weak overlap.</p></div><b>LOCAL</b></li>
           <li><span>02</span><div><strong>Recover pose + scale</strong><p>Use calibration, multi-view geometry, optional AR hints, and metric anchors.</p></div><b>QUALITY FIRST</b></li>
-          <li><span>03</span><div><strong>Infer depth + semantics</strong><p>Sensor depth wins; future model output stays confidence-weighted and replaceable.</p></div><b>ADAPTER CONTRACT</b></li>
+          <li><span>03</span><div><strong>Infer depth + semantics</strong><p>Sensor depth wins; optional Depth Anything V2 Small remains hash-pinned, confidence-weighted, and replaceable.</p></div><b>ADAPTER CONTRACT</b></li>
           <li><span>04</span><div><strong>Fuse sparse volume</strong><p>TSDF, occupancy, provenance, surfaces, and major dynamic entities.</p></div><b>C++</b></li>
           <li><span>05</span><div><strong>Publish a patch</strong><p>Preview immediately; commit only after evidence crosses the policy.</p></div><b>UNDOABLE</b></li>
         </ol>
@@ -310,14 +456,15 @@
       </section>
 
       <section class="section mobile-section" id="mobile">
-        <div class="section-number inverse">05 / MOBILE CAPTURE</div>
+        <div class="section-number inverse">06 / MOBILE CAPTURE</div>
         <div class="section-intro inverse">
           <h2>Walk the room.<br>Keep every frame.</h2>
           <p>
-            The capture app guides a slow pass around the space, shows coarse
-            reconstruction progress, and keeps full-quality frames on the phone
-            until the worker acknowledges them. Use the working demo below to
-            learn the two controls that matter during a capture.
+            The app authenticates to the selected home, pairs directly with its
+            HTTPS edge, guides a slow pass, and keeps encrypted full-quality
+            frames on the phone until the edge acknowledges exact frame and
+            chunk identity. Use the working preview below to learn capture and
+            offline behavior.
           </p>
         </div>
         <div class="mobile-guide">
@@ -362,28 +509,28 @@
             <ol>
               <li>
                 <span>01</span>
-                <div><h3>Launch the capture screen</h3><p>Developers can run <code>flutter pub get</code> once and then <code>flutter run</code> from <code>mobile/</code>. This is a source workflow; the installed Lumen dashboard does not build or test Flutter.</p></div>
+                <div><h3>Authenticate and choose a home</h3><p>Use the same account and TOTP as the control plane, then select a property. Developers can run <code>flutter pub get</code> once and <code>flutter run --dart-define=LUMEN_API_ENDPOINT=https://control.example.com</code> from <code>mobile/</code>.</p></div>
               </li>
               <li>
                 <span>02</span>
-                <div><h3>Check the worker state</h3><p>A green <b>Paired</b> control means previews can sync. If it turns orange and says <b>Offline</b>, keep scanning—the phone continues spooling full-quality frames locally.</p></div>
+                <div><h3>Pair the local edge</h3><p>Run <code>lumen edge mobile-pair --home &lt;home-id&gt;</code>. In Map, enter its exact trusted HTTPS endpoint and one-time code, then compare the fingerprint. The phone proves possession of a device Ed25519 key and stores only a home-scoped capture token in Keystore or Keychain. That token expires after 30 days; a local administrator lists or revokes devices at <code>GET /api/v2/homes/{home_id}/mobile-sessions</code> and <code>DELETE /api/v2/homes/{home_id}/mobile-sessions/{session_id}</code>.</p></div>
               </li>
               <li>
                 <span>03</span>
-                <div><h3>Start a walkthrough</h3><p>Tap <b>Start Walkthrough</b>, then move slowly around the room. Keep previously seen surfaces in view and follow the guidance card instead of chasing frame count.</p></div>
+                <div><h3>Start a walkthrough</h3><p>Tap <b>Start Walkthrough</b>, then move slowly around the room. CameraX supplies Android frames; ARKit scene depth is used when available on iOS, with AVFoundation RGB fallback. Keep previously seen surfaces in view.</p></div>
               </li>
               <li>
                 <span>04</span>
-                <div><h3>Finish the pass</h3><p>Watch overlap, frame, and upload or spool counts. Tap <b>Finish This Pass</b> when coverage is complete. Acknowledged frames leave the spool; newer preview revisions replace stale coarse geometry.</p></div>
+                <div><h3>Finish or resume</h3><p>Tap <b>Finish This Pass</b> when coverage is complete. A frame leaves the encrypted durable spool only after exact capture, frame, sequence, and ordered chunk-hash acknowledgement. If the edge is offline, close and resume later.</p></div>
               </li>
             </ol>
-            <p class="implementation-note"><strong>Current scope:</strong> the Flutter screen, quality guidance, offline state, spool, and preview recovery are implemented and simulator-driven. Camera pixels, production pairing credentials, ARKit/ARCore bindings, and person detection remain platform-adapter work.</p>
+            <p class="implementation-note"><strong>Current scope:</strong> Camera pixels, production pairing credentials, CameraX, ARKit scene depth, AVFoundation fallback, device-secure tokens, restart recovery, exact acknowledgements, and real guided mapping are implemented. The phone is mapping-only; fixed cameras, never a permanent phone feed, provide occupancy.</p>
           </div>
         </div>
       </section>
 
       <section class="section editor-section" id="editor">
-        <div class="section-number inverse">06 / CREATIVE EDITOR</div>
+        <div class="section-number inverse">07 / CREATIVE EDITOR</div>
         <div class="section-intro inverse">
           <h2>Advanced creative mode,<br>with engineering memory.</h2>
           <p>
@@ -392,6 +539,25 @@
             edits, component changes, and ML patches are transactions. Camera flight
             and FOV remain responsive view state. SDL3 and Dear ImGui provide the
             same graphical shell on Windows, Linux, and macOS.
+          </p>
+          <p>
+            With <code>lumen editor --home &lt;id&gt;</code>, credentials come from
+            platform-secure storage rather than argv. Live anonymous tracks,
+            camera frustums and health, confirmed or blind sections, occupancy
+            counts, activation reasons, and fixture Actual/Desired state are
+            immutable overlays. They never dirty the world. The protected
+            per-home local-edge binding is the authoritative read/save path;
+            a cloud snapshot is a read-only fallback, and the home is read-only
+            whenever that active edge is unavailable.
+          </p>
+          <p>
+            A save carries the expected world revision and an idempotency key
+            to the local edge. The edge validates and activates the bundle,
+            advances the optimistic revision, persists its offline outbox, and
+            commits through the edge-scoped cloud endpoint. Offline commits
+            report <code>cloud_sync=queued</code> and retry on reconnect. A
+            direct authorized user cloud PUT is fenced with
+            <code>409 active_edge_required</code>.
           </p>
         </div>
         <div class="editor-window" role="img" aria-label="Mockup of the native Light Engine spatial editor with an active light zone, four implied vertices selected, the PATH tool, numbered person keyframes, speed-density marks, gaze arrows, exact keyframe controls, and a deterministic bottom timeline.">
@@ -543,7 +709,7 @@
               <li>Hidden objects are translucent references ignored by viewport picking. Use each object's visibility action, <b>SHOW ALL HIDDEN</b>, or <kbd>Alt+H</kbd>. Click anywhere on nested folders to reliably expand or collapse them.</li>
               <li>Open <b>View → Graphics Options</b> to choose the <b>Auto</b>, <b>Vulkan</b>, or <b>Portable</b> backend, automatic or explicit <b>GPU Device</b>, VSync/Low Latency/Uncapped <b>Presentation</b>, display/fixed/custom/unlimited <b>Frame Cap</b>, one to three <b>Frames in Flight</b>, 50–200% <b>Render Scale</b>, Off/2x/4x/8x <b>MSAA</b>, and automatic or 75–200% <b>UI Scale</b>. Performance, Balanced, and Quality presets provide starting points; <b>Apply</b>/<b>Revert</b> makes reconfiguration transactional.</li>
               <li>Enable <b>SHOW FRAMERATE</b> and choose <b>TOP LEFT</b>, <b>TOP RIGHT</b>, <b>BOTTOM LEFT</b>, or <b>BOTTOM RIGHT</b>. Live telemetry reports effective backend/GPU, fallback reason, CPU/GPU frame time, current scene vertices and draw count, and explicitly labeled lifetime uploads. Per-user settings live in versioned <code>editor-preferences.ini</code>, never in a <code>*.lumenworld</code> project.</li>
-              <li>Use <b>File → Save</b>, <b>Save As</b>, or <b>Open Layout</b> for checksummed <code>*.lumenworld</code> folders. <b>New Default Home</b> restores the floor, ceiling, four wall assemblies, teal door, camera, person, and light zone.</li>
+              <li>Use <b>File → Save</b>, <b>Save As</b>, or <b>Open Layout</b> for checksummed <code>*.lumenworld</code> folders. Opening a schema-v1 or schema-v2 layout creates an available <code>-v3.lumenworld</code> sibling and edits that copy; the source remains untouched. <b>New Default Home</b> restores the floor, ceiling, four wall assemblies, teal door, camera, person, and light zone only for the local creative demo; newly created managed homes always use the empty schema-v3 template.</li>
             </ol>
           </article>
           <article>
@@ -561,7 +727,7 @@
       </section>
 
       <section class="section warm" id="commands">
-        <div class="section-number">07 / COMMAND MAP</div>
+        <div class="section-number">08 / COMMAND MAP</div>
         <div class="section-intro">
           <h2>Fast hands.<br>Clear intent.</h2>
           <p>The default bindings favor familiar 3D-editor muscle memory. Movement keys are reconciled after menu and toolbar interactions, preventing latched camera velocity. Horizontal FOV remains constant as the window widens, reducing vertical coverage without stretching the world. Filled objects and camera-following XY, XZ, and YZ grids are clipped against the complete camera frustum; a surface touching the camera uses a clipped translucent overlay.</p>
@@ -592,14 +758,15 @@
       </section>
 
       <section class="section light" id="simulation">
-        <div class="section-number">08 / HARDWARE-FREE SIMULATION</div>
+        <div class="section-number">09 / HARDWARE-FREE SIMULATION</div>
         <div class="section-intro">
           <h2>Inject the event<br>where it matters.</h2>
           <p>
             Test a raw frame, an inference result, a reconstruction proposal, a
             camera move, a door state, a programmable person's position and gaze,
-            timeline transport, a partially exposed zone, a mirror ghost, or a
-            failing light adapter. The physical system is just one future source.
+            timeline transport, a partially exposed zone, a mirror ghost, blind
+            portal occupancy, property exit, or a failing Home Assistant adapter.
+            Physical and simulated sources obey the same deterministic core.
           </p>
         </div>
         <div class="simulation-layers">
@@ -644,7 +811,7 @@ at 100ms expect visible=above light=above:pending_on
 at 175ms expect light=above:on command=above:on</code></pre>
           </div>
         </div>
-        <p class="context-note"><strong>Graphics policy is executable too.</strong> <code>scenarios/12_editor_graphics_preferences.sim</code> supplies mocked integrated and discrete GPUs, verifies deterministic high-performance selection and unsupported-setting fallback, exercises the Performance preset and portable renderer, and proves that presentation settings cannot change the editor world revision.</p>
+        <p class="context-note"><strong>Managed behavior is executable too.</strong> <code>scenarios/13_blind_occupancy.sim</code> covers multi-person counting, duplicate-camera collapse, mirror rejection, uncertainty, reconciliation, reacquisition, and exact-deadline cancellation. <code>scenarios/14_outdoor_property.sim</code> covers the backyard, outside-fixture opt-in, expiry, and property exit. <code>scenarios/15_reconstruction_protection.sim</code> rejects protected camera, topology, zone, and fixture edits atomically. Graphics policy remains covered by <code>scenarios/12_editor_graphics_preferences.sim</code>, which proves presentation settings cannot change the editor world revision.</p>
         <div class="scenario-run">
           <div><p class="kicker">RUN IT</p><h3>Every <code>.sim</code> file is a CTest case.</h3></div>
           <div class="code-block">
@@ -655,42 +822,43 @@ at 175ms expect light=above:on command=above:on</code></pre>
       </section>
 
       <section class="section dark" id="operations">
-        <div class="section-number inverse">09 / OPERATIONS</div>
+        <div class="section-number inverse">10 / OPERATIONS</div>
         <div class="section-intro inverse">
           <h2>Local by default.<br>Explicit at every boundary.</h2>
           <p>
-            Captures stay local unless a paired worker is selected. Remote workers
-            use the same contract as the local process. Model licenses and hashes
-            belong in manifests, not tribal knowledge.
+            Raw camera video stays on the property. A phone maps directly to its
+            paired local edge. Only an Owner-enabled camera may use
+            application-encrypted, bandwidth-limited, memory-only cloud inference.
+            Model licenses and hashes belong in manifests, not tribal knowledge.
           </p>
         </div>
         <div class="operations-grid">
           <article>
             <span>LOCAL FIRST</span>
             <h3>Frames do not wander.</h3>
-            <p>Capture directories, credentials, generated meshes, model weights, and traces are ignored by Git. Remote upload needs a paired worker and an explicit job.</p>
+            <p>Camera URLs, passwords, Home Assistant tokens, raw frames, device private keys, occupancy tokens, and actual telemetry never enter a project, command line, cloud log, or trace.</p>
           </article>
           <article>
             <span>RESUMABLE</span>
             <h3>A network failure is boring.</h3>
-            <p>The phone keeps full-quality frames until acknowledgment. Preview loss never stops recording, and stale chunk revisions are discarded.</p>
+            <p>The phone keeps encrypted frames until exact frame/sequence/chunk acknowledgement. The edge stores checkpoints, a command ledger, and an offline outbox, then resumes without replaying stale manual commands.</p>
           </article>
           <article>
             <span>LICENSED</span>
             <h3>Models are replaceable packages.</h3>
-            <p>The manifest records reviewed candidates, but no production person detector is installed. The synthetic inference fixture never reads pixels, keeping tests independent without pretending the image-to-light bridge is complete.</p>
+            <p>The desktop simulator's historical boundary still reads “no production person detector is installed”: its synthetic fixture never reads pixels and does not pretend the image-to-light bridge is complete. The 0.9 property edge separately runs the pinned RTMO-s pose artifact after hash verification.</p>
           </article>
           <article>
             <span>OBSERVABLE</span>
             <h3>Every decision has a reason.</h3>
-            <p>Rejected observations, pending patches, camera election, visible observers, light commands, and adapter retries can be traced and replayed.</p>
+            <p>Rejected observations, camera health, confirmed/uncertain counts, activation reasons, desired/reported lights, revisions, commands, and adapter retries remain inspectable without storing images.</p>
           </article>
         </div>
         <div class="finish-card">
           <div>
             <p class="kicker">THE DAILY LOOP</p>
             <h2>Edit. Simulate. Verify. Commit.</h2>
-            <p>Keep behavior executable and the spatial model revisioned. Hardware can arrive when the software already knows how it should behave.</p>
+            <p>Keep behavior executable and the spatial model revisioned. Physical adapters may fail or disconnect without weakening the deterministic contract.</p>
           </div>
           <ol>
             <li><span>1</span>Make one world or behavior change.</li>

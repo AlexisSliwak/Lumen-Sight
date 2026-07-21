@@ -7,6 +7,9 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $Build = Join-Path $Root "build\managed\$($Configuration.ToLowerInvariant())"
+$Edge = Join-Path $Root "edge"
+$CloudWorker = Join-Path $Root "cloud-worker"
+$Mobile = Join-Path $Root "mobile"
 
 function Invoke-Checked {
     param([scriptblock]$Command, [string]$Failure)
@@ -38,10 +41,105 @@ try {
 
     Invoke-Checked { & npm run typecheck --prefix $Root } "CLI typecheck failed"
     Invoke-Checked { & npm test --prefix $Root } "CLI tests failed"
-    Invoke-Checked { & npm run build --prefix $Root } "CLI build failed"
+    Invoke-Checked { & npm run typecheck --prefix $Edge } "Edge typecheck failed"
+    Invoke-Checked { & npm test --prefix $Edge } "Edge tests failed"
+    Invoke-Checked {
+        & npm run typecheck --prefix $CloudWorker
+    } "Cloud inference worker typecheck failed"
+    Invoke-Checked {
+        & npm test --prefix $CloudWorker
+    } "Cloud inference worker tests failed"
     Invoke-Checked {
         & npm test --prefix (Join-Path $Root "guide-site")
     } "Operator guide tests failed"
+
+    $Docker = Get-Command docker -ErrorAction SilentlyContinue
+    if ($null -ne $Docker) {
+        Invoke-Checked {
+            & $Docker.Source compose `
+                -f (Join-Path $Root "server\docker-compose.yml") `
+                config --quiet
+        } "Control-plane Docker Compose configuration is invalid"
+        Invoke-Checked {
+            & $Docker.Source compose `
+                -f (Join-Path $Root "edge\compose.yaml") `
+                config --quiet --no-interpolate
+        } "Edge Docker Compose configuration is invalid"
+        Invoke-Checked {
+            & $Docker.Source compose `
+                -f (Join-Path $Root "e2e\rollout\compose.yml") `
+                config --quiet
+        } "Rollout E2E Docker Compose configuration is invalid"
+    } else {
+        Write-Warning "Docker CLI is unavailable; Compose validation was skipped."
+    }
+
+    $Flutter = Get-Command flutter -ErrorAction SilentlyContinue
+    if ($null -eq $Flutter -and $env:FLUTTER_ROOT) {
+        $FlutterCandidate = Join-Path $env:FLUTTER_ROOT "bin\flutter.bat"
+        if (Test-Path -LiteralPath $FlutterCandidate) {
+            $Flutter = Get-Item -LiteralPath $FlutterCandidate
+        }
+    }
+    if ($null -eq $Flutter -and (Test-Path -LiteralPath "C:\tools\flutter\bin\flutter.bat")) {
+        $Flutter = Get-Item -LiteralPath "C:\tools\flutter\bin\flutter.bat"
+    }
+    if ($null -eq $Flutter) {
+        throw "Flutter is required for the LumenSight release verification gate."
+    }
+    $FlutterPath = if ($Flutter.PSObject.Properties.Name -contains "Source") {
+        $Flutter.Source
+    } else {
+        $Flutter.FullName
+    }
+    Invoke-Checked {
+        Push-Location $Mobile
+        try {
+            & $FlutterPath pub get
+        } finally {
+            Pop-Location
+        }
+    } "Flutter dependency restore failed"
+    Invoke-Checked {
+        Push-Location $Mobile
+        try {
+            & $FlutterPath analyze
+        } finally {
+            Pop-Location
+        }
+    } "Flutter analysis failed"
+    Invoke-Checked {
+        Push-Location $Mobile
+        try {
+            & $FlutterPath test
+        } finally {
+            Pop-Location
+        }
+    } "Flutter tests failed"
+    Invoke-Checked {
+        Push-Location $Mobile
+        try {
+            & $FlutterPath build apk --debug
+        } finally {
+            Pop-Location
+        }
+    } "Android debug build failed"
+    if (
+        [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
+            [System.Runtime.InteropServices.OSPlatform]::OSX
+        )
+    ) {
+        Invoke-Checked {
+            Push-Location $Mobile
+            try {
+                & $FlutterPath build ios --debug --no-codesign
+            } finally {
+                Pop-Location
+            }
+        } "iOS debug build failed"
+    } else {
+        Write-Host "iOS build is exercised by the macOS CI release gate."
+    }
     exit 0
 } catch {
     Write-Error $_.Exception.Message

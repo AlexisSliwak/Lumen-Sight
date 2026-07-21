@@ -1,0 +1,132 @@
+name: Edge images
+
+on:
+  pull_request:
+    paths:
+      - "edge/**"
+      - "include/**"
+      - "src/**"
+      - "models/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/edge-images.yml"
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  model-golden:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: edge/package-lock.json
+      - run: npm ci --prefix edge
+      - name: Verify reviewed RTMO artifact and project-owned golden
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/rtmo"
+          curl --fail --location --retry 3 \
+            --output "$RUNNER_TEMP/rtmo/rtmo.zip" \
+            https://download.openmmlab.com/mmpose/v1/projects/rtmo/onnx_sdk/rtmo-s_8xb32-600e_body7-640x640-dac2bf74_20231211.zip
+          echo "3da7ad88b209f9da8be87ba5c325610639af04de3b5c8a96649b98cd9e2848a2  $RUNNER_TEMP/rtmo/rtmo.zip" \
+            | sha256sum --check
+          unzip -q "$RUNNER_TEMP/rtmo/rtmo.zip" -d "$RUNNER_TEMP/rtmo/model"
+          echo "d0703d40d19f3921da51ae725402d5fdae4d2478c7442072d3101bd396f370d8  $RUNNER_TEMP/rtmo/model/end2end.onnx" \
+            | sha256sum --check
+          LUMEN_RTMO_GOLDEN_MODEL_PATH="$RUNNER_TEMP/rtmo/model/end2end.onnx" \
+            npm test --prefix edge
+
+  build-smoke-scan:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            platform: linux/amd64
+          - architecture: arm64
+            platform: linux/arm64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: edge/Dockerfile
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: lumensight-edge-smoke:${{ matrix.architecture }}
+      - name: Smoke test local API
+        shell: bash
+        run: |
+          docker run --detach --name lumen-edge-smoke \
+            --publish 7341:7341 \
+            --env LUMEN_EDGE_SIMULATION=true \
+            --env LUMEN_EDGE_SECRET_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
+            --env LUMEN_EDGE_LOCAL_TOKEN=workflow-smoke-token \
+            lumensight-edge-smoke:${{ matrix.architecture }}
+          for attempt in $(seq 1 24); do
+            status="$(docker inspect --format '{{.State.Health.Status}}' lumen-edge-smoke)"
+            if [ "$status" = healthy ]; then exit 0; fi
+            if [ "$status" = unhealthy ]; then
+              docker logs lumen-edge-smoke
+              exit 1
+            fi
+            sleep 5
+          done
+          docker logs lumen-edge-smoke
+          exit 1
+      - uses: anchore/sbom-action@v0
+        with:
+          image: lumensight-edge-smoke:${{ matrix.architecture }}
+          artifact-name: lumensight-edge-${{ matrix.architecture }}.spdx.json
+          output-file: /tmp/lumensight-edge-${{ matrix.architecture }}.spdx.json
+      - uses: aquasecurity/trivy-action@0.30.0
+        with:
+          image-ref: lumensight-edge-smoke:${{ matrix.architecture }}
+          format: sarif
+          output: trivy-${{ matrix.architecture }}.sarif
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [model-golden, build-smoke-scan]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: metadata
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/lumensight-edge
+          tags: |
+            type=ref,event=tag
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: edge/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
+          provenance: mode=max
+          sbom: true

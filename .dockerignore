@@ -1,0 +1,12 @@
+.git
+.github
+**/node_modules
+**/dist
+build*
+artifacts
+coverage
+mobile/.dart_tool
+mobile/build
+e2e/rollout/.runtime
+*.onnx
+*.zip

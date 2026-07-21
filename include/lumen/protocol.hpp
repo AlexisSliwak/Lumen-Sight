@@ -79,6 +79,7 @@ struct PreviewVertex {
 
 struct PreviewChunk {
     std::uint64_t worldRevision{};
+    std::uint64_t previewRevision{};
     ChunkKey chunk;
     std::uint8_t lod{};
     std::vector<PreviewVertex> vertices;

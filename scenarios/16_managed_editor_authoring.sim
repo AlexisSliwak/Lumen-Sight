@@ -1,0 +1,37 @@
+# A newly created managed home starts with an empty schema-v3 project. The
+# editor authors topology, cameras, and explicit Home Assistant light records
+# as first-class, undoable transactions; no generic camera/light entity stands
+# in for these records.
+world min=-10,-2,-10 max=10,6,10
+camera id=scenario-camera pos=0,2,-8
+zone id=scenario-zone min=8,0,8 max=9,2,9 category=task \
+    on_ms=0 off_ms=1s
+
+at 0 editor_managed_seed section=house portal=front-exit \
+    camera=front-camera zone=entry-zone fixture=entry-light
+at 0 expect editor_revision=7 editor_managed_records=1,1,1,1,1,1 \
+    editor_light_mapping=entry-zone:entry-light:true \
+    editor_portal_cameras=front-exit:1 \
+    editor_zone_fixtures=entry-zone:1
+
+# Relationship-aware deletion removes the authored camera from every portal
+# without deleting the portal itself.
+at 10ms editor_managed_remove kind=camera id=front-camera
+at 10ms expect editor_revision=8 \
+    editor_managed_records=1,1,1,0,1,1 \
+    editor_portal_cameras=front-exit:0
+
+# A removed fixture is atomically detached from both sides of its zone mapping.
+at 20ms editor_managed_remove kind=fixture id=entry-light
+at 20ms expect editor_revision=9 \
+    editor_managed_records=1,1,1,0,1,0 \
+    editor_zone_fixtures=entry-zone:0
+
+# Removing a section cascades only its dependent portal and clears the zone's
+# section assignment. Undo restores the complete managed record graph.
+at 30ms editor_managed_remove kind=section id=house
+at 30ms expect editor_revision=10 \
+    editor_managed_records=1,0,0,0,1,0
+at 40ms editor_undo
+at 40ms expect editor_revision=9 \
+    editor_managed_records=1,1,1,0,1,0

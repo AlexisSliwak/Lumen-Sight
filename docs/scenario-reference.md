@@ -3,6 +3,8 @@
 Scenario files are UTF-8, line-oriented, and deterministic. Blank lines and
 comments beginning with `#` are ignored. Declarations must precede events.
 Vectors are `x,y,z` in meters. Times accept integer milliseconds, `ms`, or `s`.
+They are executable product requirements: a behavior change must add or update
+a `.sim` case.
 
 ## Declarations
 
@@ -10,7 +12,9 @@ Vectors are `x,y,z` in meters. Times accept integer milliseconds, `ms`, or `s`.
 world min=0,0,0 max=10,3,10
 
 config dedup_m=0.4 carve_m=0.35 min_depth_m=0.2 max_view_m=20 \
-       walking_fov=50 standing_fov=60 sitting_fov=120 lying_fov=140
+       walking_fov=50 standing_fov=60 sitting_fov=120 lying_fov=140 \
+       association_m=1.5 association_gap=1s portal_window=2s \
+       uncertain_after=2s
 
 camera id=hall pos=1,2.5,4
 
@@ -34,6 +38,55 @@ strictly increasing times, beginning at zero. Waypoint positions are
 world-space bottom centers; gaze vectors are normalized by the parser.
 Non-looping paths hold their final pose, while `loop=true` paths wrap
 independently.
+
+### Managed property declarations
+
+Schema-v3 occupancy behavior can be expressed directly:
+
+```text
+property polygon=0,0,0;12,0,0;12,0,8;0,0,8 \
+         min_y=0 max_y=3 buffer_m=2 confirmed=true
+
+section id=hall name=Hall \
+        polygon=0,0,0;5,0,0;5,0,4;0,0,4 \
+        min_y=0 max_y=3 kind=indoor coverage=covered \
+        occupancy=direct_visibility_only confirmed=true
+
+section id=backyard name=Backyard \
+        polygon=5,0,0;12,0,0;12,0,8;5,0,8 \
+        min_y=0 max_y=3 kind=outdoor_property coverage=blind \
+        occupancy=infer_from_portals outdoor_expiry=600s confirmed=true
+
+portal id=yard-door from=hall to=backyard \
+       min=4.9,0,1 max=5.1,2.2,2 cameras=hall-camera confirmed=true
+
+portal id=property-exit from=backyard \
+       min=11.9,0,3 max=12.1,2.2,4 cameras=yard-camera confirmed=true
+
+zone id=yard-zone min=7,0,2 max=10,2.5,6 \
+     category=transit on_ms=0 off_ms=3s section=backyard \
+     fixtures=yard-light confirmed=true
+
+fixture id=yard-light name="Yard light" entity=light.yard \
+        location=outdoor zones=yard-zone inferred_occupancy=false \
+        managed=true mode=auto
+```
+
+`property.polygon` and `section.polygon` are semicolon-separated world points.
+The horizontal polygon combines with `min_y`/`max_y` to form a prism.
+`kind` is `indoor` or `outdoor_property`; `coverage` is `covered`, `partial`,
+or `blind`; `occupancy` is `direct_visibility_only` or
+`infer_from_portals`. A portal with no `to` section exits the confirmed
+property into its observable buffer.
+
+Outdoor expiry defaults to `600s`. A fixture `location` is `indoor` or
+`outdoor`. `inferred_occupancy` defaults to `false`, which is especially
+important for outdoor fixtures. Fixture `mode` accepts `auto`, `forced_on`,
+`forced_off`, or `external_override`.
+
+Managed references are validated: sections and portals must be confirmed and
+geometrically valid, zone/fixture links must agree, expected cameras must
+exist, and inferred occupancy cannot silently drive an ineligible fixture.
 
 ## Events
 
@@ -59,6 +112,38 @@ An obstacle change:
 ```text
 at 400ms obstacle id=door active=false
 ```
+
+Report a physical fixture state without treating desired state as actual:
+
+```text
+at 450ms fixture_state id=yard-light reported=on caused_by_lumen=true
+```
+
+`reported` is `on`, `off`, `unknown`, or `unavailable`.
+`caused_by_lumen=false` creates an `external_override`.
+
+Set a persistent manual mode:
+
+```text
+at 500ms fixture_mode id=yard-light mode=forced_off
+at 750ms fixture_mode id=yard-light mode=auto
+```
+
+Clear an uncertain section after operator review:
+
+```text
+at 1s clear_occupancy section=backyard
+```
+
+Or replace its token count exactly:
+
+```text
+at 1s reconcile_occupancy section=backyard count=2
+```
+
+`count` must be non-negative. Reconciliation replaces the section's tokens
+deterministically at that timestamp, clears uncertainty, and immediately
+reevaluates blind-occupancy fixture demand.
 
 An event time can be relative to the previous event:
 
@@ -102,6 +187,11 @@ at 1s patch id=strong confidence=0.97 frames=30 span=3s \
 The patch uses the current simulated world revision as its base. It is
 `committed` only when it meets the configured high-confidence policy; otherwise
 it remains `pending` or is `rejected`.
+
+To verify the protected reconstruction allowlist, set `edit_kind` to `camera`,
+`section`, `portal`, `zone`, `fixture`, `entity`, or `label`; each must reject
+the complete patch. `edit_kind=voxel` represents an allowed reconstructed
+voxel patch.
 
 Undo the last committed reconstruction transaction:
 
@@ -152,6 +242,21 @@ at 0 editor_entity id=workbench kind=furniture \
 `light_zone`, `mirror`, `furniture`, `articulated`, or `person`. Setting `locked=true`
 makes deletion
 and topology edits deterministic no-ops.
+
+Seed the native editor's first-class managed schema from an empty project:
+
+```text
+at 0 editor_managed_seed section=house portal=front-exit \
+     camera=front-camera zone=entry-zone fixture=entry-light
+at 10ms editor_managed_remove kind=camera id=front-camera
+```
+
+`editor_managed_seed` authors a property boundary, section, directed
+off-property portal, camera definition, light fixture, and light zone, then
+atomically establishes the two-sided zone/fixture mapping.
+`editor_managed_remove` accepts `property`, `section`, `portal`, `camera`,
+`zone`, or `fixture`. Deletion clears dependent references in the same
+transaction so the remaining schema stays valid.
 
 Select a whole entity for a later delete:
 
@@ -256,11 +361,19 @@ Supported keys:
 | --- | --- |
 | `light` | `zone:off`, `zone:pending_on`, `zone:on`, or `zone:pending_off` |
 | `visible` | comma-separated exact set of zones, or `-` for none |
+| `occupied` | comma-separated exact set of zones demanded by blind occupancy, or `-` |
 | `tracks` | fused target count |
 | `source` | at least one winning camera ID |
 | `corridors` | frame-local carve corridor count |
 | `rejected` | rejected observation count in this frame |
 | `command` | `zone:on` or `zone:off` emitted at this timestamp |
+| `reason` | `zone:direct_visibility`, `zone:blind_occupancy`, `zone:manual_override`, or `zone:none` |
+| `occupancy` | exact section token count, `section:count` |
+| `uncertain` | exact uncertain-token count, `section:count` |
+| `occupancy_uncertain` | section reconciliation flag, `section:true|false` |
+| `fixture_desired` | `fixture:on|off` |
+| `fixture_reported` | `fixture:on|off|unknown|unavailable` |
+| `fixture_mode` | `fixture:auto|forced_on|forced_off|external_override` |
 | `playback` | `paused`, `playing`, or `completed` |
 | `playhead` | Exact timeline position, such as `750ms` or `2s` |
 | `playback_rate` | `0.25x`, `0.5x`, `1x`, `2x`, or `4x` |
@@ -279,6 +392,10 @@ Supported keys:
 | `graphics_fallback` | Whether any requested graphics field was normalized or fell back: `true` or `false` |
 | `editor_revision` | Current editor world revision |
 | `editor_entities` | Exact entity count |
+| `editor_managed_records` | Exact `property,sections,portals,cameras,zones,fixtures` counts |
+| `editor_light_mapping` | Whether both sides of a mapping agree: `zone:fixture:true|false` |
+| `editor_portal_cameras` | Exact expected-camera count: `portal:count` |
+| `editor_zone_fixtures` | Exact mapped-fixture count: `zone:count` |
 | `editor_voxels` | Exact occupied voxel count |
 | `editor_entity` | Whether an entity exists: `id:present` or `id:absent` |
 | `editor_voxel` | Semantic at a point: `x,y,z:semantic` or `x,y,z:absent` |
@@ -304,6 +421,15 @@ Use separate `expect` lines to assert two lights at the same timestamp.
 - Multiple people: emit observations far enough apart to exceed `dedup_m`.
 - Duplicate cameras: emit close positions at one timestamp with different
   confidence values.
+- Blind-room crossing: declare covered and blind sections plus paired directed
+  portals, then emit fused samples on opposite sides within `portal_window`.
+- Outdoor property: use `kind=outdoor_property`, a portal without `to` for the
+  property exit, and opt in only the intended fixtures.
+- Indoor uncertainty: allow a blind indoor token to pass
+  `uncertain_after`, assert that it remains counted, then
+  `clear_occupancy` or `reconcile_occupancy`.
+- Restart/expiry behavior: native unit tests serialize checkpoints; scenario
+  14 exercises deterministic outdoor expiry with a short configured duration.
 - Stale door map: keep a dynamic door active and observe through it.
 - Confirmed open door: set the obstacle inactive.
 - Mirror ghost: report a person whose camera-to-person segment crosses a mirror.
@@ -341,3 +467,20 @@ Use separate `expect` lines to assert two lights at the same timestamp.
   integrated and discrete adapters to verify deterministic ranking, stale UUID
   fallback, presentation/MSAA/frame normalization, the Performance preset, and
   an unchanged editor revision.
+- Blind occupancy: `scenarios/13_blind_occupancy.sim` covers two people,
+  duplicate multi-camera evidence, one and final exit, uncertainty,
+  reconciliation, exact-deadline cancellation, mirror rejection,
+  reacquisition, and underflow protection.
+- Property outdoor behavior: `scenarios/14_outdoor_property.sim` covers
+  house-to-backyard transitions, per-fixture outdoor opt-in, missed-exit
+  expiry, normal off-delay, and confirmed property exit.
+- Reconstruction protection:
+  `scenarios/15_reconstruction_protection.sim` proves that protected camera,
+  zone, fixture, section, portal, device-binding/entity, and policy/label edits
+  reject atomically, RGB-only evidence still requires multiple viewpoints and
+  stable pose after the edge scale gates, and reconstructed voxels remain
+  allowed.
+- Managed editor authoring:
+  `scenarios/16_managed_editor_authoring.sim` proves that an empty v3 project
+  can author every managed record, maintain two-sided light mappings, cascade
+  camera/fixture/section references, and undo the result deterministically.

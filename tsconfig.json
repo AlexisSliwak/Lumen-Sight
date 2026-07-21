@@ -18,6 +18,11 @@
     "resolveJsonModule": true,
     "types": ["node"]
   },
-  "include": ["cli/**/*.ts", "cli/**/*.tsx"],
+  "include": [
+    "cli/**/*.ts",
+    "cli/**/*.tsx",
+    "server/**/*.ts",
+    "shared/**/*.ts"
+  ],
   "exclude": ["dist", "node_modules"]
 }

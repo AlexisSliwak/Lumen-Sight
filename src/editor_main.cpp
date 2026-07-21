@@ -1,11 +1,16 @@
 #include "lumen/editor.hpp"
 #include "lumen/world.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <exception>
 #include <filesystem>
 #include <iostream>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace {
 
@@ -23,13 +28,114 @@ void printHelp() {
         << "          step, quit\n";
 }
 
+struct ConsoleOptions {
+    bool snapshot{};
+    std::optional<std::filesystem::path> worldPath;
+    std::optional<std::string> homeId;
+    std::optional<std::string> endpoint;
+};
+
+void validateManagedTarget(
+    const std::string& homeId,
+    const std::string& endpoint) {
+    if (homeId.empty()
+        || !std::all_of(
+            homeId.begin(), homeId.end(),
+            [](unsigned char value) {
+                return std::isalnum(value) != 0
+                    || value == '-' || value == '_'
+                    || value == '.' || value == ':';
+            })) {
+        throw std::invalid_argument(
+            "--home requires a valid home identifier");
+    }
+    const bool validScheme =
+        endpoint.starts_with("https://")
+        || endpoint.starts_with("http://")
+        || endpoint.starts_with("wss://")
+        || endpoint.starts_with("ws://");
+    const std::size_t schemeEnd = endpoint.find("://");
+    const std::size_t authorityEnd =
+        schemeEnd == std::string::npos
+        ? std::string::npos : endpoint.find('/', schemeEnd + 3);
+    const std::string_view authority =
+        schemeEnd == std::string::npos
+        ? std::string_view{}
+        : std::string_view(endpoint).substr(
+            schemeEnd + 3,
+            (authorityEnd == std::string::npos
+                 ? endpoint.size() : authorityEnd)
+                - (schemeEnd + 3));
+    if (!validScheme || authority.empty()
+        || authority.find('@') != std::string_view::npos
+        || endpoint.find_first_of("?#\\") != std::string::npos) {
+        throw std::invalid_argument(
+            "--endpoint must be a credential-free HTTP or WebSocket URL");
+    }
+}
+
+ConsoleOptions parseOptions(int argc, char** argv) {
+    ConsoleOptions options;
+    const auto valueAfter = [&](int& index, std::string_view option) {
+        if (++index >= argc
+            || std::string_view(argv[index]).starts_with("--")) {
+            throw std::invalid_argument(
+                std::string(option) + " requires a value");
+        }
+        return std::string(argv[index]);
+    };
+    for (int index = 1; index < argc; ++index) {
+        const std::string_view argument(argv[index]);
+        if (argument == "--snapshot") {
+            options.snapshot = true;
+        } else if (argument == "--world") {
+            if (options.worldPath) {
+                throw std::invalid_argument(
+                    "--world may be specified only once");
+            }
+            options.worldPath =
+                std::filesystem::path(valueAfter(index, "--world"));
+        } else if (argument == "--home") {
+            if (options.homeId) {
+                throw std::invalid_argument(
+                    "--home may be specified only once");
+            }
+            options.homeId = valueAfter(index, "--home");
+        } else if (argument == "--endpoint") {
+            if (options.endpoint) {
+                throw std::invalid_argument(
+                    "--endpoint may be specified only once");
+            }
+            options.endpoint = valueAfter(index, "--endpoint");
+        } else if (
+            argument.starts_with("--token")
+            || argument.starts_with("--password")
+            || argument.starts_with("--credential")) {
+            throw std::invalid_argument(
+                "Credentials must come from secure storage, never argv");
+        } else {
+            throw std::invalid_argument(
+                "Unknown editor option: " + std::string(argument));
+        }
+    }
+    if (options.homeId.has_value() != options.endpoint.has_value()) {
+        throw std::invalid_argument(
+            "--home and --endpoint must be provided together");
+    }
+    if (options.homeId) {
+        validateManagedTarget(*options.homeId, *options.endpoint);
+    }
+    return options;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
+        const ConsoleOptions options = parseOptions(argc, argv);
         lumen::SpatialWorld initial = demoWorld();
-        if (argc == 3 && std::string(argv[1]) == "--world") {
-            initial = lumen::WorldProjectStore::load(argv[2]);
+        if (options.worldPath) {
+            initial = lumen::WorldProjectStore::load(*options.worldPath);
         }
         lumen::InMemoryWorldStore store(std::move(initial));
         lumen::EditorSession editor(store);
@@ -37,8 +143,15 @@ int main(int argc, char** argv) {
         lumen::PersonPath draftPath;
 
         std::cout << editor.renderStatus();
+        if (options.homeId) {
+            std::cout
+                << "Managed home: " << *options.homeId << '\n'
+                << "Mode: read-only until an authenticated cloud or local "
+                   "edge runtime adapter is reachable\n"
+                << "Credentials: platform secure storage (never argv)\n";
+        }
         printHelp();
-        if (argc > 1 && std::string(argv[1]) == "--snapshot") {
+        if (options.snapshot) {
             return 0;
         }
 
@@ -52,15 +165,34 @@ int main(int argc, char** argv) {
             } else if (command == "key") {
                 std::string key;
                 std::cin >> key;
+                if (options.homeId) {
+                    std::cout
+                        << "Managed home is read-only while offline.\n";
+                    continue;
+                }
                 editor.handleKey(key);
                 std::cout << editor.renderStatus();
             } else if (command == "add" || command == "erase") {
+                if (options.homeId) {
+                    std::cout
+                        << "Managed home is read-only while offline.\n";
+                    std::string ignored;
+                    std::getline(std::cin, ignored);
+                    continue;
+                }
                 lumen::Vec3 point;
                 std::cin >> point.x >> point.y >> point.z;
                 if (command == "add") editor.addVoxel(point);
                 else editor.eraseVoxel(point);
                 std::cout << editor.renderStatus();
             } else if (command == "door") {
+                if (options.homeId) {
+                    std::cout
+                        << "Managed home is read-only while offline.\n";
+                    std::string ignored;
+                    std::getline(std::cin, ignored);
+                    continue;
+                }
                 double parameter{};
                 std::cin >> parameter;
                 editor.setComponentParameter("front-door", parameter);
@@ -71,6 +203,13 @@ int main(int argc, char** argv) {
                 editor.setCameraFov(value);
                 std::cout << editor.renderStatus();
             } else if (command == "path") {
+                if (options.homeId) {
+                    std::cout
+                        << "Managed home is read-only while offline.\n";
+                    std::string ignored;
+                    std::getline(std::cin, ignored);
+                    continue;
+                }
                 std::string action;
                 std::cin >> action;
                 if (action == "begin") {
@@ -172,6 +311,13 @@ int main(int argc, char** argv) {
                 editor.stepSimulation(1'000'000'000LL / 120LL);
                 std::cout << editor.renderStatus();
             } else if (command == "save") {
+                if (options.homeId) {
+                    std::cout
+                        << "Managed home is read-only while offline.\n";
+                    std::string ignored;
+                    std::getline(std::cin, ignored);
+                    continue;
+                }
                 std::filesystem::path path;
                 std::cin >> path;
                 lumen::WorldProjectStore::save(path, store.snapshot());

@@ -9,6 +9,17 @@
   ],
   "models": [
     {
+      "id": "rtmo-s-body7-640",
+      "task": "multi-person-pose",
+      "builtin": false,
+      "license": "Apache-2.0 implementation; upstream dataset terms documented in THIRD_PARTY_NOTICES.md",
+      "file": "rtmo-s-body7-640.onnx",
+      "sha256": "d0703d40d19f3921da51ae725402d5fdae4d2478c7442072d3101bd396f370d8",
+      "source": "https://download.openmmlab.com/mmpose/v1/projects/rtmo/onnx_sdk/rtmo-s_8xb32-600e_body7-640x640-dac2bf74_20231211.zip",
+      "source_archive_sha256": "3da7ad88b209f9da8be87ba5c325610639af04de3b5c8a96649b98cd9e2848a2",
+      "notes": "Pinned official MMPose v1.3.0 ONNX SDK artifact. The edge verifies the extracted end2end.onnx hash before loading and does not silently download it."
+    },
+    {
       "id": "synthetic-depth-v1",
       "task": "depth",
       "builtin": true,
@@ -22,9 +33,12 @@
       "task": "monocular-depth",
       "builtin": false,
       "license": "Apache-2.0",
-      "file": "depth_anything_v2_small.onnx",
-      "sha256": "RECORD_THE_EXACT_EXPORTED_ARTIFACT_HASH_BEFORE_INSTALL",
-      "notes": "Optional production model. The project does not silently download weights."
+      "file": "depth_anything_v2_vits.onnx",
+      "byte_size": 99373606,
+      "sha256": "d2b11a11c1d4a12b47608fa65a17ee9a4c605b55ee1730c8e3b526304f2562be",
+      "source": "https://github.com/fabio-sim/Depth-Anything-ONNX/releases/download/v2.0.0/depth_anything_v2_vits.onnx",
+      "source_release": "https://github.com/fabio-sim/Depth-Anything-ONNX/releases/tag/v2.0.0",
+      "notes": "Pinned static 1x3x518x518 to 1x518x518 ONNX release artifact. Output is relative inverse depth, never metric by itself. The edge verifies byte size and SHA-256 and requires gated multi-view metric scale estimation. It never silently downloads weights."
     },
     {
       "id": "mask2former-r50-indoor",

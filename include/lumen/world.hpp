@@ -194,6 +194,12 @@ struct SpatialWorld {
     std::map<std::string, SurfacePrimitive> surfaces;
     std::map<std::string, SpatialEntity> entities;
     std::map<std::string, std::string> labels;
+    std::optional<PropertyBoundary> propertyBoundary;
+    std::map<std::string, Section> sections;
+    std::map<std::string, Portal> portals;
+    std::map<std::string, CameraDefinition> cameraDefinitions;
+    std::map<std::string, Zone> lightZones;
+    std::map<std::string, LightFixture> lightFixtures;
 };
 
 struct WorldSnapshot {
@@ -217,8 +223,40 @@ struct SetLabelEdit {
     std::string key;
     std::optional<std::string> value;
 };
+struct SetPropertyBoundaryEdit {
+    std::optional<PropertyBoundary> value;
+};
+struct SetSectionEdit {
+    std::string id;
+    std::optional<Section> value;
+};
+struct SetPortalEdit {
+    std::string id;
+    std::optional<Portal> value;
+};
+struct SetCameraDefinitionEdit {
+    std::string id;
+    std::optional<CameraDefinition> value;
+};
+struct SetLightZoneEdit {
+    std::string id;
+    std::optional<Zone> value;
+};
+struct SetLightFixtureEdit {
+    std::string id;
+    std::optional<LightFixture> value;
+};
 using WorldEdit = std::variant<
-    SetVoxelEdit, SetSurfaceEdit, SetEntityEdit, SetLabelEdit>;
+    SetVoxelEdit,
+    SetSurfaceEdit,
+    SetEntityEdit,
+    SetLabelEdit,
+    SetPropertyBoundaryEdit,
+    SetSectionEdit,
+    SetPortalEdit,
+    SetCameraDefinitionEdit,
+    SetLightZoneEdit,
+    SetLightFixtureEdit>;
 
 struct WorldTransaction {
     std::string id;
@@ -311,12 +349,21 @@ private:
     const Vec3& point, PrecisionLevel precision = PrecisionLevel::Base);
 [[nodiscard]] Aabb voxelBounds(const VoxelKey& key);
 [[nodiscard]] bool validateSurface(const SurfacePrimitive& surface, std::string& reason);
+[[nodiscard]] bool validateManagedConfiguration(
+    const SpatialWorld& world, std::string& reason);
+[[nodiscard]] World runtimeWorldForManagedConfiguration(
+    const SpatialWorld& world);
 
 class WorldProjectStore {
 public:
+    [[nodiscard]] static std::uint32_t schemaVersion(
+        const std::filesystem::path& projectDirectory);
     static void save(const std::filesystem::path& projectDirectory,
                      const WorldSnapshot& snapshot);
     [[nodiscard]] static SpatialWorld load(const std::filesystem::path& projectDirectory);
+    static void importAsV3(
+        const std::filesystem::path& sourceProjectDirectory,
+        const std::filesystem::path& destinationProjectDirectory);
 };
 
 } // namespace lumen

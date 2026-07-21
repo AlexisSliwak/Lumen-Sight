@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import {afterEach, test} from 'node:test';
 import {cleanup, render} from 'ink-testing-library';
 import {Dashboard} from '../dashboard.js';
+import type {RuntimeSnapshot} from '../../shared/contracts.js';
+import type {ManagedHomeClient} from '../services/control-plane.js';
 import type {DoctorReport} from '../services/diagnostics.js';
+import type {HomeLiveStreamHandlers} from '../services/home-live-stream.js';
 import type {ApplicationProcesses} from '../services/processes.js';
 import type {
   InstallUpdateOptions,
@@ -285,4 +288,205 @@ test('available update is announced and requires dashboard confirmation', async 
   assert.equal(installed, false);
   assert.match(instance.lastFrame() ?? '', /Update cancelled/);
   instance.unmount();
+});
+
+test('signed-in dashboard flows from the home list to a complete live snapshot', async () => {
+  const actions: string[] = [];
+  let liveHandlers: HomeLiveStreamHandlers | undefined;
+  let streamStops = 0;
+  const home = {
+    id: 'home-1',
+    householdId: 'household-1',
+    name: 'Main Property',
+    role: 'owner' as const,
+    lifecycle: 'shadow' as const,
+    worldRevision: 1,
+    configRevision: 2,
+    eventSequence: 3,
+    createdAt: '2026-07-20T00:00:00.000Z',
+    updatedAt: '2026-07-20T00:00:01.000Z',
+  };
+  const control = {
+    endpoint: 'https://control.example.test',
+    authenticated: async () => true,
+    listHomes: async () => [home],
+    selectHome: async () => home,
+    discoverCameras: async () => {
+      actions.push('cameras');
+      return {
+        cameras: [],
+        discoveryState: 'complete',
+        source: 'local_edge' as const,
+      };
+    },
+    lightCandidates: async () => {
+      actions.push('lights');
+      return {
+        lights: [],
+        source: 'local_edge' as const,
+        edgeEndpoint: 'https://edge.example.test:7341',
+      };
+    },
+    createMobilePairing: async () => {
+      actions.push('mapping');
+      return {
+        homeId: home.id,
+        endpoint: 'https://edge.example.test:7341',
+        pairingId: 'pairing-1',
+        pairingCode: 'ABCD-EFGH',
+        expiresAt: '2026-07-20T00:10:00.000Z',
+        edgeFingerprint: 'a'.repeat(64),
+      };
+    },
+    clearOccupancy: async (sectionId: string) => {
+      actions.push(`occupancy:${sectionId}`);
+      return {
+        sectionId,
+        homeId: home.id,
+        name: 'Hall',
+        kind: 'indoor' as const,
+        classification: 'indoor' as const,
+        count: 0,
+        confidence: 'confirmed' as const,
+        inferredOccupancyEnabled: true,
+        updatedAt: home.updatedAt,
+      };
+    },
+    setHomeLifecycle: async (lifecycle: 'shadow' | 'active') => {
+      actions.push(`lifecycle:${lifecycle}`);
+      return {...home, lifecycle};
+    },
+    streamHome: (
+      homeId: string,
+      _initialSnapshot: RuntimeSnapshot,
+      handlers: HomeLiveStreamHandlers,
+    ) => {
+      actions.push(`stream:${homeId}`);
+      liveHandlers = handlers;
+      handlers.onState?.('live');
+      return {
+        stop: () => {
+          streamStops += 1;
+        },
+      };
+    },
+    homeStatus: async () => ({
+      homeId: home.id,
+      worldRevision: home.worldRevision,
+      configRevision: home.configRevision,
+      eventSequence: home.eventSequence,
+      lifecycle: home.lifecycle,
+      home,
+      edge: {
+        id: 'edge-1',
+        homeId: home.id,
+        state: 'online',
+        lastSeenAt: home.updatedAt,
+        leaseExpiresAt: home.updatedAt,
+        version: '0.9.0',
+        architecture: 'linux-arm64',
+      },
+      cameras: [],
+      occupancy: [
+        {
+          sectionId: 'section-hall',
+          homeId: home.id,
+          name: 'Hall',
+          kind: 'indoor',
+          classification: 'indoor',
+          count: 1,
+          confidence: 'uncertain',
+          inferredOccupancyEnabled: true,
+          updatedAt: home.updatedAt,
+        },
+      ],
+      zones: [],
+      lights: [
+        {
+          id: 'light-1',
+          homeId: home.id,
+          displayName: 'Kitchen',
+          entityId: 'light.kitchen',
+          classification: 'indoor',
+          zoneIds: [],
+          inferredOccupancyEligible: false,
+          managed: false,
+          desiredOn: true,
+          reportedState: 'off',
+          connected: true,
+          overrideMode: 'auto',
+          lastReason: null,
+          observedAt: home.updatedAt,
+        },
+      ],
+    }),
+  } as unknown as ManagedHomeClient;
+  const instance = render(
+    <Dashboard
+      version="0.9.0"
+      updates={updates({status: 'current', version: '0.9.0'})}
+      processes={processes()}
+      diagnostics={async () => healthyDoctor}
+      control={control}
+      noColor
+    />,
+  );
+  await tick();
+  await tick();
+  assert.match(instance.lastFrame() ?? '', /Homes/);
+  assert.match(instance.lastFrame() ?? '', /Main Property · shadow/);
+  instance.stdin.write('\r');
+  await tick();
+  await tick();
+  await tick();
+  await tick();
+  assert.match(instance.lastFrame() ?? '', /edge online/);
+  assert.match(
+    instance.lastFrame() ?? '',
+    /Kitchen · actual off · desired on · auto/,
+  );
+  assert.match(instance.lastFrame() ?? '', /live live/);
+  const streamed = await control.homeStatus(home.id);
+  liveHandlers?.onSnapshot({
+    ...streamed,
+    lights: streamed.lights.map((light) => ({
+      ...light,
+      reportedState: 'on' as const,
+    })),
+  });
+  await tick();
+  await tick();
+  await tick();
+  assert.match(
+    instance.lastFrame() ?? '',
+    /Kitchen · actual on · desired on · auto/,
+  );
+  assert.match(
+    instance.lastFrame() ?? '',
+    /C cameras · L lights · M map · O reconcile · A active\/shadow/,
+  );
+
+  for (const key of ['c', 'l', 'm', 'o', 'a', 'y']) {
+    instance.stdin.write(key);
+    await tick();
+    await tick();
+  }
+  assert.deepEqual(actions, [
+    'stream:home-1',
+    'cameras',
+    'lights',
+    'mapping',
+    'occupancy:section-hall',
+    'lifecycle:active',
+  ]);
+  instance.stdin.write('s');
+  await tick();
+  assert.equal(streamStops, 1);
+  instance.stdin.write('\r');
+  await tick();
+  await tick();
+  await tick();
+  await tick();
+  instance.unmount();
+  assert.equal(streamStops, 2);
 });

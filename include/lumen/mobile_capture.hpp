@@ -34,6 +34,9 @@ public:
     [[nodiscard]] std::size_t pendingCount() const;
     void acceptPreview(PreviewChunk chunk);
     [[nodiscard]] std::uint64_t previewRevision() const { return previewRevision_; }
+    [[nodiscard]] std::uint64_t previewWorldRevision() const {
+        return previewWorldRevision_;
+    }
     [[nodiscard]] const std::map<ChunkKey, PreviewChunk>& previewChunks() const {
         return previewChunks_;
     }
@@ -45,6 +48,7 @@ private:
     };
     std::deque<Entry> entries_;
     std::size_t pendingCount_{};
+    std::uint64_t previewWorldRevision_{};
     std::uint64_t previewRevision_{};
     std::map<ChunkKey, PreviewChunk> previewChunks_;
 };

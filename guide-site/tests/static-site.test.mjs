@@ -31,6 +31,27 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /A world without floors/);
   assert.match(html, /Build it\. Scan it\.<br><em>Simulate everything\.<\/em>/);
   assert.match(html, /id="quickstart"/);
+  assert.match(html, /Home creation is intentionally empty/);
+  assert.match(html, /lumen edge release --home/);
+  assert.match(html, /lumen edge home-assistant/);
+  assert.match(html, /\{base_url, access_token\}/);
+  assert.match(html, /lumen home activate --home/);
+  assert.match(html, /lumen home shadow --home/);
+  assert.match(html, /lumen cameras cloud-inference/);
+  assert.match(html, /expected_config_revision/);
+  assert.match(html, /expires after 30 days/);
+  assert.match(html, /\/mobile-sessions/);
+  assert.ok(
+    [...html.matchAll(/&rarr;/g)].length >= 3,
+    "managed architecture arrows must be encoding-safe entities",
+  );
+  assert.doesNotMatch(
+    html,
+    new RegExp(String.fromCodePoint(0xe2, 0x2020, 0x2019), "u"),
+    "managed architecture must not contain a mojibake arrow",
+  );
+  assert.match(html, /short-lived edge signature is verified/);
+  assert.match(html, /BINARY WS v2/);
   assert.match(html, /id="world-model"/);
   assert.match(html, /id="mobile"/);
   assert.match(html, /id="editor"/);
@@ -183,6 +204,14 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /uploads? camera-relative.*only when they change/is);
   assert.match(html, /scenarios\/12_editor_graphics_preferences\.sim/);
   assert.match(html, /presentation settings cannot change the editor world revision/);
+  assert.match(html, /deterministic empty schema-v3 snapshot/);
+  assert.match(html, /no sample camera, person, light zone, or fixture/i);
+  assert.match(html, /does not assume a seeded <code>\/var\/lib\/lumensight\/world<\/code>/);
+  assert.match(html, /protected\s+per-home local-edge binding is the authoritative read\/save path/);
+  assert.match(html, /cloud snapshot is a read-only fallback/);
+  assert.match(html, /cloud_sync=queued/);
+  assert.match(html, /409 active_edge_required/);
+  assert.match(html, /local creative demo/);
   assert.match(html, /does not run a person model on camera pixels/);
   assert.match(html, /no production person detector is installed/);
   assert.match(html, /image-to-light bridge is complete/);

@@ -1,14 +1,17 @@
 name: light_engine_capture
-description: Guided mobile capture and live spatial-twin preview for Light Engine.
+description: Secure home management and guided mobile mapping for LumenSight.
 publish_to: "none"
-version: 0.3.0+7
+version: 0.9.0+9
 
 environment:
   sdk: ">=3.4.0 <4.0.0"
 
 dependencies:
+  cryptography: ^2.7.0
+  fixnum: 1.1.1
   flutter:
     sdk: flutter
+  protobuf: 5.1.0
 
 dev_dependencies:
   flutter_test:
