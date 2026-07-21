@@ -7,11 +7,12 @@
   the editor tour renders dimensioned room geometry, door and window openings,
   furniture, a fixed-camera frustum, light-zone volume, authored path,
   selection gizmo, and tracked person in one Y-up world.
-- Expanded the packaged local guide with an interactive eight-step runbook for
-  the complete frontend/backend stack, copyable platform commands, persistent
-  completion tracking, health endpoints, safe shutdown, a matching contributor
-  document, and focused Layout, Path, and Live State editor illustrations that
-  replace the previous all-tools-at-once scene.
+- Expanded the packaged local guide with an interactive ten-gate runbook for
+  the complete frontend/backend stack, source-versus-installed CLI forms,
+  per-step environment meanings and success gates, copyable platform commands,
+  persistent completion tracking, health endpoints, and safe shutdown. Added
+  an interactive first-Owner/TOTP helper, a tracked edge environment template,
+  and explicit HTTP-desktop versus trusted-HTTPS property boundaries.
 - Replaced npm with pinned pnpm 11 workflows, frozen pnpm lockfiles, pnpm-aware
   Docker builds, installer packaging, development scripts, CI caches, and an
   explicit native-build-script dependency allowlist.

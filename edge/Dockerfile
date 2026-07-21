@@ -45,5 +45,5 @@ ENV NODE_ENV=production \
 EXPOSE 7341
 USER lumen
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-  CMD NODE_TLS_REJECT_UNAUTHORIZED=0 node -e "fetch((process.env.LUMEN_EDGE_TLS_CERT_PATH?'https':'http')+'://127.0.0.1:7341/health/live').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
+  CMD NODE_TLS_REJECT_UNAUTHORIZED=0 node -e "fetch((process.env.LUMEN_EDGE_TLS_CERT_PATH?'https':'http')+'://127.0.0.1:'+(process.env.LUMEN_EDGE_PORT||'7341')+'/health/live').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
 CMD ["node", "edge/dist/main.js"]

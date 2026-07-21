@@ -8,17 +8,25 @@ import { fileURLToPath } from "node:url";
 const root = new URL("../", import.meta.url);
 
 test("builds a complete static Light Engine walkthrough", async () => {
-  const [html, css, script, threeModule, packageText, appPackageText] = await Promise.all([
+  const [html, css, script, threeModule, packageText, appPackageText, edgeEnv, ownerSetup] = await Promise.all([
     readFile(new URL("dist/index.html", root), "utf8"),
     readFile(new URL("dist/styles.css", root), "utf8"),
     readFile(new URL("dist/app.js", root), "utf8"),
     readFile(new URL("dist/vendor/three.module.min.js", root), "utf8"),
     readFile(new URL("package.json", root), "utf8"),
     readFile(new URL("../package.json", root), "utf8"),
+    readFile(new URL("../edge/.env.example", root), "utf8"),
+    readFile(new URL("../scripts/setup-owner.mjs", root), "utf8"),
   ]);
   const guideVersion = JSON.parse(packageText).version;
-  const packageVersion = JSON.parse(appPackageText).version;
+  const appPackage = JSON.parse(appPackageText);
+  const packageVersion = appPackage.version;
   assert.equal(guideVersion, packageVersion, "guide version must match Lumen");
+  assert.equal(appPackage.scripts["owner:setup"], "node scripts/setup-owner.mjs");
+  assert.match(edgeEnv, /LUMEN_CONTROL_PLANE_URL=https:\/\/CHANGE_ME_/);
+  assert.match(edgeEnv, /LUMEN_EDGE_HOST=0\.0\.0\.0/);
+  assert.match(edgeEnv, /LUMEN_EDGE_TLS_CERT_PATH=\/CHANGE_ME\//);
+  assert.match(ownerSetup, /Owner created and TOTP verified/);
 
   assert.match(html, /<title>Light Engine — Complete Local Runbook<\/title>/);
   assert.match(
@@ -32,15 +40,34 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /A world without floors/);
   assert.match(html, /Build it\. Scan it\.<br><em>Simulate everything\.<\/em>/);
   assert.match(html, /id="run-local"/);
-  assert.match(html, /Eight clear moves/);
+  assert.match(html, /Ten explicit gates/);
+  assert.match(html, /pnpm dev -- &lt;command&gt;/);
+  assert.match(html, /A clone does not put <code>lumen<\/code> on PATH/);
   assert.match(html, /pnpm@11\.5\.1/);
   assert.match(html, /docker compose -f server\/docker-compose\.yml up --build -d/);
-  assert.match(html, /POST \/api\/v2\/auth\/register/);
+  assert.match(html, /pnpm run owner:setup/);
+  assert.match(html, /Owner created and TOTP verified/);
+  assert.match(html, /homes create --name &quot;Main property&quot; --json/);
+  assert.match(html, /\$created = pnpm dev -- homes create/);
+  assert.match(html, /ConvertFrom-Json/);
+  assert.match(html, /already selects the home and creates its initial pairing code/);
+  assert.match(html, /lifecycle is <code>draft<\/code>/);
+  assert.match(html, /pnpm dev -- home shadow --home/);
+  assert.match(html, /trusted HTTPS\/WSS/);
   assert.match(html, /pnpm dev -- editor --home/);
   assert.match(html, /flutter run --dart-define=LUMEN_API_ENDPOINT/);
   assert.match(html, /docker compose --env-file edge\/\.env -f edge\/compose\.yaml/);
   assert.match(html, /pnpm run test:e2e:rollout/);
-  assert.match(html, /data-run-check="8"/);
+  assert.match(html, /LUMEN_SIGNING_SECRET/);
+  assert.match(html, /S3_SECRET_ACCESS_KEY/);
+  assert.match(html, /Desktop-only route/);
+  assert.match(html, /data-run-check="10"/);
+  const canonicalRunbook = html.slice(
+    html.indexOf('id="run-local"'),
+    html.indexOf('id="quickstart"'),
+  );
+  assert.doesNotMatch(canonicalRunbook, /&lt;home-id&gt;/);
+  assert.doesNotMatch(canonicalRunbook, /control\.example\.com|edge\.home\.arpa/);
   assert.match(html, /id="quickstart"/);
   assert.match(html, /Home creation is intentionally empty/);
   assert.match(html, /lumen edge release --home/);
@@ -277,7 +304,8 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(script, /mobileDemo\.offline/);
   assert.match(script, /FINISH THIS PASS/);
   assert.match(script, /activateRunStage/);
-  assert.match(script, /lumensight-local-runbook-v1/);
+  assert.match(script, /lumensight-local-runbook-v2/);
+  assert.match(script, /const total = runChecks\.length/);
   assert.match(script, /activateEditorView/);
   assert.match(script, /editorTourDescriptions/);
   assert.match(script, /import \* as THREE from "\.\/vendor\/three\.module\.min\.js"/);

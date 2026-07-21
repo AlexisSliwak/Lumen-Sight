@@ -20,6 +20,7 @@
     "server:dev": "tsx server/main.ts",
     "server:start": "node dist/server/entrypoint.js",
     "server:migrate": "tsx server/migrate.ts",
+    "owner:setup": "node scripts/setup-owner.mjs",
     "test:e2e:rollout": "node e2e/rollout/orchestrate.mjs",
     "publish:local-feed": "node scripts/publish-local-feed.mjs"
   },

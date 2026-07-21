@@ -23,9 +23,10 @@ owns.
 
 The 0.9 guide covers:
 
-- an eight-step local source runbook for prerequisites, pnpm restore, the
+- a ten-gate ordered local source runbook for prerequisites, pnpm restore, the
   control-plane backend, CLI, Linux edge, native editor, Flutter app, device
-  commissioning, health checks, verification, and clean shutdown;
+  commissioning, per-step environment values and success criteria, health
+  checks, verification, and clean shutdown;
 - focused, keyboard-accessible Layout, Path, and Live State editor views that
   demonstrate one coherent 3D workflow at a time using a locally bundled
   Three.js WebGL model with orbit and zoom controls;

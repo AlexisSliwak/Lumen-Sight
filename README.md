@@ -62,6 +62,11 @@ See [Run locally](docs/running-locally.md), [Architecture](docs/architecture.md)
 
 ## Operator quick start
 
+The examples in this section use the installed-package form, `lumen`. From a
+source checkout, replace that prefix with `pnpm dev --`; for example,
+`pnpm dev -- homes list`. Bare `pnpm dev` opens the blocking dashboard and
+should be started in a separate terminal only after login and home creation.
+
 ### 1. Start the control plane
 
 For a local deployment:
@@ -76,11 +81,11 @@ The bundled values are development-only. Production deployment requires unique
 secrets, TLS, persistent services, and a private bucket; see
 [Deployment](docs/deployment.md).
 
-Create the first Owner account through `POST /api/v2/auth/register` using a
-trusted HTTPS client, save the single-use recovery codes, add the returned TOTP
-secret to an authenticator, and verify it through
-`POST /api/v2/auth/totp/verify`. Do not place passwords, TOTP secrets, recovery
-codes, or tokens in command-line arguments.
+For a source checkout, set `LUMEN_CONTROL_URL` and run the interactive
+`pnpm run owner:setup` helper. It creates the first Owner through the
+registration API, displays the TOTP enrollment and recovery codes once, and
+verifies the current TOTP without putting secrets in argv. Save the recovery
+codes offline.
 
 ### 2. Sign in and select a home
 
@@ -90,15 +95,15 @@ Point the CLI at the control plane, then use browser-based device authorization:
 lumen login
 lumen whoami
 lumen homes list
-lumen homes create --name "Main property"
-lumen homes select <home-id>
-lumen home status
+lumen homes create --name "Main property" --json
+lumen home status --home <home-id>
 ```
 
-`lumen login` puts no password on the command line. `homes select` is only a
-local convenience; every server request still carries an explicit `home_id`.
-Use `--home <id>` on managed commands in scripts, and add `--json` for stable
-machine-readable output.
+`lumen login` puts no password on the command line. `homes create` already
+selects the new home and returns its first short-lived edge pairing code; do
+not immediately run `homes select` or `edge pair`. Home selection is only a
+local convenience, and every server request still carries an explicit
+`home_id`. Use strict `--home <id>` and stable `--json` in scripts.
 
 Home creation never accepts fixtures. It creates an empty draft so no
 unverified entity ID can be smuggled into a property:
@@ -118,7 +123,7 @@ managed-record, and capture collections are empty: there are no sample
 cameras, people, light zones, or fixtures. The furnished sample home remains
 available only to local demos and scenarios; it is never a managed-home seed.
 
-Pair and locally bind the edge before selecting lights in step 5. Each
+Pair and locally bind the edge before selecting the initial lights below. Each
 selection must carry the edge's short-lived signature over the current Home
 Assistant entity and reported state. Selected fixtures remain unassigned and
 unmanaged until their section and zones are confirmed. There is no import-all
@@ -126,7 +131,10 @@ operation, and cameras cannot propose fixtures.
 
 ### 3. Pair the property edge
 
-Create a short-lived, single-use claim as an Owner:
+Use the short-lived claim printed by `homes create`. Only mint a replacement
+when that code expired or was lost:
+
+**Recovery only (expired or lost initial code):**
 
 ```text
 lumen edge pair --home <home-id>
@@ -138,9 +146,16 @@ environment file, together with `LUMEN_CONTROL_PLANE_URL`,
 and local TLS paths. Then start:
 
 ```text
-docker compose -f edge/compose.yaml up --build -d
+cp edge/.env.example edge/.env
+chmod 600 edge/.env
+docker compose --env-file edge/.env -f edge/compose.yaml up --build -d --wait
 lumen edge status --home <home-id>
 ```
+
+The production edge requires a reachable HTTPS/WSS control plane and rejects
+the bundled HTTP-only local server Compose stack. `connect-local` also requires
+a trusted HTTPS edge endpoint even on loopback. Use Railway or an equivalent
+trusted TLS deployment for a real property.
 
 The edge creates an Ed25519 identity, proves possession while claiming the
 code, and stores the resulting cloud credential in its encrypted local secret
@@ -169,16 +184,21 @@ SHA-256 and never downloads it. Relative model output reaches reconstruction
 only after real pose/intrinsics, translated multi-view, photometric, and metric
 scale gates pass.
 
-Bind this CLI installation to the edge's trusted local HTTPS API. Load
-`LUMEN_EDGE_LOCAL_TOKEN` from the same protected secret source used by the
-edge, then run:
+Bind this CLI installation to the edge's trusted local HTTPS API. Pipe the
+local token from its protected file or secret manager. PowerShell:
 
-```text
-lumen edge connect-local --home <home-id> \
-  --endpoint https://edge.home.arpa:7341
+```powershell
+$homeId = "PASTE_HOME_ID"
+$edgeEndpoint = "https://CHANGE_ME_EDGE_HOST:7341"
+Get-Content C:\secure\edge-admin-token.txt -Raw | lumen edge connect-local --token-stdin --home $homeId --endpoint $edgeEndpoint
 ```
 
-Alternatively, pipe the token from a secret manager and add `--token-stdin`.
+macOS/Linux:
+
+```sh
+lumen edge connect-local --token-stdin --home "$HOME_ID" --endpoint "$EDGE_ENDPOINT" < /secure/edge-admin-token
+```
+
 There is deliberately no token argument. The CLI verifies that the edge owns
 the requested home and stores the per-home binding in its permission-restricted
 session; `--json` never returns the token.
@@ -187,12 +207,16 @@ Configure Home Assistant only after the Owner's CLI is bound to the local
 edge. Pipe one JSON object from a secret manager; neither the URL nor token has
 an argv option:
 
-```text
-secure-ha-config | lumen edge home-assistant \
-  --config-stdin --home <home-id>
+```powershell
+Get-Content C:\secure\ha.json -Raw | lumen edge home-assistant --config-stdin --home $homeId
 ```
 
-The object contains only `base_url` and `access_token`. The edge validates the
+```sh
+lumen edge home-assistant --config-stdin --home "$HOME_ID" < /secure/ha.json
+```
+
+The protected file contains exactly a JSON object with `base_url` and
+`access_token`. The edge validates the
 WebSocket authentication and state API before replacing its working
 credential, then encrypts it in the permission-restricted edge secret store.
 Transport loss reconnects with bounded exponential backoff; rejected
@@ -202,26 +226,46 @@ unattended bootstrap, the edge also accepts the paired
 `LUMEN_HOME_ASSISTANT_URL` and `LUMEN_HOME_ASSISTANT_TOKEN_FILE` settings; the
 token file must be mounted read-only and never placed in an environment value.
 
-### 4. Connect and calibrate fixed cameras
+Select each initial Home Assistant light now so its generated light ID and
+entity binding are available while authoring the world. Selection preserves
+reported state but remains unassigned and unmanaged:
+
+```text
+lumen lights candidates --home <home-id>
+lumen lights add --home <home-id> --entity light.hall --name "Hall sconces" --json
+```
+
+### 4. Author the initial managed world
+
+Open the managed editor before commissioning a camera:
+
+```text
+lumen editor --home <home-id>
+```
+
+Create and confirm records in dependency order: property boundary, indoor and
+bounded outdoor-property sections, directed portals (including property
+exits), camera definitions and expected portal coverage, fixtures using the
+selected Home Assistant IDs/entities, then zones with matching two-way fixture
+mappings. Save and confirm `world_revision` advances. The edge is the
+authoritative writer; camera credentials never enter the project.
+
+### 5. Connect and calibrate fixed cameras
 
 Author the camera pose and source kind in the editor first, then discover and
 bind the physical source:
 
-```text
-lumen cameras discover --home <home-id>
-lumen cameras list --home <home-id>
-secure-camera-source-command | lumen cameras connect <camera-id> \
-  --home <home-id> --name "Back patio" --profile T --source-stdin
-lumen cameras calibrate <camera-id> --home <home-id> \
-  --point 120,430,0,0 --point 510,425,4,0 \
-  --point 505,180,4,5 --point 125,182,0,5 \
-  --floor-y 0 --forward 0,-0.15,1
-lumen cameras cloud-inference <camera-id> on --home <home-id>
+```powershell
+lumen cameras discover --home $homeId
+lumen cameras list --home $homeId
+Get-Content C:\secure\camera.json -Raw | lumen cameras connect front-camera --home $homeId --name "Back patio" --profile T --source-stdin
+lumen cameras calibrate front-camera --home $homeId --point 120,430,0,0 --point 510,425,4,0 --point 505,180,4,5 --point 125,182,0,5 --floor-y 0 --forward 0,-0.15,1
+lumen cameras cloud-inference front-camera on --home $homeId
 ```
 
 Discovery happens on the property and reports sanitized device information.
 Profile T is preferred; Profile S and a manual RTSP source are fallbacks.
-`secure-camera-source-command` must write one JSON object to stdout with
+The permission-restricted camera file contains one JSON object with
 `source_address` and optional `username`, `password`, and `profile_token`.
 The CLI accepts the object only through piped stdin and sends it directly to
 the bound edge; neither the command line, control plane, nor JSON result
@@ -240,14 +284,12 @@ inventing observations when inference is unavailable.
 the current `config_revision`; the CLI refreshes that revision and supplies the
 idempotency key automatically. Enabling it does not store fallback frames.
 
-### 5. Add, classify, and assign lights
+### 6. Classify and assign the selected lights
 
-Only explicitly chosen Home Assistant `light.*` entities become fixtures:
+After authoring matching fixture and zone records, classify and assign only
+the explicitly selected Home Assistant lights:
 
 ```text
-lumen lights candidates --home <home-id>
-lumen lights add --home <home-id> \
-  --entity light.hall --name "Hall sconces"
 lumen lights classify <light-id> indoor --home <home-id>
 lumen lights assign <light-id> --zone hall-zone --home <home-id>
 lumen lights list --home <home-id>
@@ -262,8 +304,7 @@ For a bounded in-property outdoor section such as a backyard, classification
 and inferred-occupancy permission are separate:
 
 ```text
-lumen lights classify <light-id> outdoor_property \
-  --inferred-occupancy --home <home-id>
+lumen lights classify <light-id> outdoor_property --inferred-occupancy --home <home-id>
 ```
 
 Without `--inferred-occupancy`, a blind outdoor section never turns that
@@ -287,9 +328,9 @@ The CLI and app always distinguish `desired_on` from the Home Assistant
 physical or third-party Home Assistant change becomes `external_override`
 instead of starting a control fight.
 
-### 6. Confirm the world and enable automation
+### 7. Review the world and enable automation
 
-Open a managed home:
+Reopen the managed home for final review:
 
 ```text
 lumen editor --home <home-id>
@@ -331,6 +372,7 @@ activation rejection also rolls the cloud lifecycle back to shadow and queues
 a full safety sync.
 
 ```text
+lumen home shadow --home <home-id>
 lumen home activate --home <home-id>
 lumen home shadow --home <home-id>
 ```

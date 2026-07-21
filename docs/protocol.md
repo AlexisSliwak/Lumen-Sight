@@ -176,8 +176,8 @@ mapping frames. An Owner's CLI installation establishes a separate local
 binding:
 
 ```text
-lumen edge connect-local --home <home_id> \
-  --endpoint https://edge.home.arpa:7341
+lumen edge connect-local --token-stdin --home <home_id> \
+  --endpoint https://edge.home.arpa:7341 < /secure/edge-admin-token
 ```
 
 The edge administrator bearer token is read from `LUMEN_EDGE_LOCAL_TOKEN` or
@@ -193,8 +193,8 @@ projects, or diagnostics.
 Home Assistant onboarding uses that same local administrator binding:
 
 ```text
-secure-ha-config | lumen edge home-assistant \
-  --config-stdin --home <home_id>
+lumen edge home-assistant --config-stdin --home <home_id> \
+  < /secure/ha.json
 ```
 
 The stdin object contains exactly `base_url` and `access_token`. The CLI sends

@@ -10,6 +10,11 @@ The control plane may run on Railway or any Node/Docker platform. The edge must
 run on the property's trusted network so it can reach ONVIF/RTSP cameras and
 Home Assistant.
 
+Shell snippets in this deployment reference use POSIX syntax unless a block is
+explicitly labeled PowerShell. Windows operators should use the tested
+PowerShell/stdin forms in [Running locally](running-locally.md); do not copy
+POSIX `\` continuations or `< file` redirection into PowerShell.
+
 ## Control plane configuration
 
 The production image is built by `server/Dockerfile` and starts
@@ -150,12 +155,21 @@ Use a trusted HTTPS client that can supply JSON without exposing the password
 or TOTP secret in argv. Save the returned recovery codes once, offline. The
 registered user becomes Owner of the new household.
 
+From a source checkout, the interactive equivalent is:
+
+```text
+LUMEN_CONTROL_URL=https://control.example.com pnpm run owner:setup
+```
+
 After verification, configure the CLI:
 
 ```text
 LUMEN_CONTROL_URL=https://control.example.com
-lumen login
+pnpm dev -- login
 ```
+
+The remaining examples use the installed `lumen` form. In a source checkout,
+replace that prefix with `pnpm dev --`.
 
 On Windows set the equivalent user environment value. The browser device
 authorization page accepts the password and current TOTP/recovery code; the CLI
@@ -172,7 +186,8 @@ never receives them.
 - a reviewed RTMO-s ONNX artifact;
 - optionally, the reviewed Depth Anything V2 Small ONNX artifact for guided
   RGB-only mapping; and
-- for phone mapping, a device-trusted TLS certificate for the local edge name.
+- a device-trusted TLS certificate for the local edge name. The CLI
+  `connect-local` command and phone mapping both require HTTPS.
 
 `edge/Dockerfile` runs as UID/GID 1200 and includes the native deterministic
 oracle. It verifies the model before starting.
@@ -208,7 +223,7 @@ the fallback disabled.
 | `LUMEN_EDGE_SECRET_KEY` | yes | base64-encoded 32-byte local secret-store key |
 | `LUMEN_EDGE_LOCAL_TOKEN` | yes | administrator token for the local API |
 | `LUMEN_CONTROL_PLANE_URL` | managed edge | HTTPS cloud origin |
-| `LUMEN_EDGE_PAIRING_CODE` | first claim only | one-time code from `lumen edge pair` |
+| `LUMEN_EDGE_PAIRING_CODE` | first claim only | initial code from `homes create`, or a renewed code from `edge pair` |
 | `LUMEN_EDGE_HOME_ID` | explicit seed only | home ID paired with an operator-supplied `LUMEN_WORLD_PATH`; normally restored by claim/sync |
 | `LUMEN_WORLD_PATH` | no | explicit schema-v3 seed directory for standalone/development startup; unset in the normal managed Compose flow |
 | `LUMEN_RTMO_MODEL_PATH` | yes | host ONNX artifact path; Compose defaults to `models/rtmo-s-body7-640.onnx` |
@@ -232,6 +247,7 @@ Optional:
 | `LUMEN_DEPTH_ANYTHING_MODEL_HOST_PATH` | unset | Compose-only host path mounted read-only at the preceding container path |
 | `LUMEN_FFMPEG_PATH` | `ffmpeg` | alternate executable |
 | `LUMEN_EDGE_ORACLE_PATH` | `lumen_edge_oracle` | alternate native oracle |
+| `LUMEN_RECONSTRUCT_PATH` | `lumen_reconstruct` | alternate native reconstruction executable |
 | `LUMEN_EDGE_SIMULATION` | `false` | test-only model bypass |
 | `LUMEN_CAPTURE_MAX_BYTES` | `4294967296` | maximum indexed payload bytes in one mapping capture |
 | `LUMEN_CAPTURE_TOTAL_MAX_BYTES` | `17179869184` | maximum indexed payload bytes across the capture spool |
@@ -241,15 +257,24 @@ Optional:
 | `LUMEN_WORLD_MAX_EXPANDED_BYTES` | `536870912` | maximum uncompressed bytes in a downloaded world bundle |
 
 TLS certificate and key must be configured together. The key and all `.env`
-files should be readable only by the edge administrator/container.
+files should be readable only by the edge administrator/container. Start from
+the tracked `edge/.env.example`; the production image rejects an HTTP control
+plane, and a loopback control-plane URL on a separate Linux host points to the
+edge itself.
+
+The Compose file forwards the variables shown in `edge/.env.example` and its
+own declared environment list. Advanced runtime-only overrides such as
+unattended HA bootstrap, custom binary paths, data/model-manifest paths, or
+simulation require an explicit Compose override; setting an undeclared host
+variable alone does not inject it into the container.
 
 The normal Compose flow leaves both Home Assistant bootstrap variables unset.
 After binding an Owner CLI to the local edge, configure HA without placing its
 URL or token in argv, environment values, cloud traffic, or output:
 
 ```text
-secure-ha-config | lumen edge home-assistant \
-  --config-stdin --home <home-id>
+lumen edge home-assistant --config-stdin --home <home-id> \
+  < /secure/ha.json
 ```
 
 The piped object contains only `base_url` and `access_token`. The local edge
@@ -268,19 +293,25 @@ rejected without replacing the active world.
 
 ### Claim and start
 
-As an Owner:
+`homes create` already returns the first claim and selects the home. Mint a
+replacement only if that code expired or was lost:
 
 ```text
-lumen homes select <home-id>
 lumen edge pair --home <home-id>
 ```
 
 Place the returned code in the edge's protected environment file, then:
 
 ```text
-docker compose -f edge/compose.yaml up --build -d
+cp edge/.env.example edge/.env
+chmod 600 edge/.env
+docker compose --env-file edge/.env -f edge/compose.yaml up --build -d --wait
 lumen edge status --home <home-id>
 ```
+
+The production edge requires a reachable HTTPS/WSS control plane. The bundled
+server Compose stack is HTTP-only and is therefore suitable for desktop
+development, not direct production-edge claiming.
 
 The edge generates an Ed25519 identity, signs the one-time claim, and encrypts
 the returned credential locally. Remove `LUMEN_EDGE_PAIRING_CODE` after the
@@ -332,16 +363,15 @@ the same host and port. Use either:
 The certificate must contain the DNS name or IP used by the phone and be
 trusted by Android/iOS. Never disable certificate verification in the app.
 
-First bind the signed-in CLI to that edge. Load `LUMEN_EDGE_LOCAL_TOKEN` from
-the edge's protected secret source, then run:
+First bind the signed-in CLI to that edge. Pipe `LUMEN_EDGE_LOCAL_TOKEN` from
+the edge's protected secret source:
 
 ```text
-lumen edge connect-local --home <home-id> \
-  --endpoint https://edge.home.arpa:7341
+lumen edge connect-local --token-stdin --home <home-id> \
+  --endpoint https://edge.home.arpa:7341 < /secure/edge-admin-token
 ```
 
-Use `--token-stdin` to pipe the token from a secret manager instead of loading
-the environment. There is no token argv option. The command validates both the
+There is no token argv option. The command validates both the
 cloud home and authenticated edge home before storing the per-home binding in
 the CLI's permission-restricted session. Its JSON response contains only
 `home_id` and `endpoint`.
@@ -384,8 +414,8 @@ Author the camera in the editor, then pipe exactly one private source object
 to the CLI:
 
 ```text
-secure-camera-source-command | lumen cameras connect <camera-id> \
-  --home <home-id> --name "Back patio" --profile T --source-stdin
+lumen cameras connect <camera-id> --home <home-id> \
+  --name "Back patio" --profile T --source-stdin < /secure/camera.json
 ```
 
 The JSON object has `source_address` plus optional `username`, `password`, and

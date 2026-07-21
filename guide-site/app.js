@@ -672,7 +672,7 @@ const runPanels = [...document.querySelectorAll("[data-run-panel]")];
 const runChecks = [...document.querySelectorAll("[data-run-check]")];
 const runProgress = document.querySelector("[data-run-progress]");
 const runProgressLabel = document.querySelector("[data-run-progress-label]");
-const runStorageKey = "lumensight-local-runbook-v1";
+const runStorageKey = "lumensight-local-runbook-v2";
 
 const activateRunStage = (tab, moveFocus = false) => {
   const stage = tab.dataset.runStage;
@@ -735,8 +735,9 @@ const renderRunProgress = () => {
     );
   });
   const count = completedRunStages.size;
-  if (runProgress) runProgress.style.width = `${(count / 8) * 100}%`;
-  if (runProgressLabel) runProgressLabel.textContent = `${count} / 8 complete`;
+  const total = runChecks.length;
+  if (runProgress) runProgress.style.width = `${total ? (count / total) * 100 : 0}%`;
+  if (runProgressLabel) runProgressLabel.textContent = `${count} / ${total} complete`;
 };
 
 runChecks.forEach((checkbox) => {
