@@ -195,3 +195,144 @@ mobileCapture?.addEventListener("click", () => {
 });
 
 renderMobileDemo();
+
+const editorWindow = document.querySelector(".editor-window");
+const editorScene = document.querySelector("#editor-scene");
+const editorViewButtons = [
+  ...document.querySelectorAll("[data-editor-view-button]"),
+];
+const editorInspectors = [
+  ...document.querySelectorAll("[data-editor-inspector]"),
+];
+const editorTourCopy = document.querySelector("[data-editor-tour-copy]");
+const editorTourDescriptions = {
+  layout: "Shape one selected object in a coherent room.",
+  path: "Author position, gaze, timing, and path density without edit overlays.",
+  runtime: "Inspect live tracks, occupancy, and actual-versus-desired light state.",
+};
+
+const activateEditorView = (button, moveFocus = false) => {
+  if (!editorWindow || !editorScene) return;
+  const view = button.dataset.editorViewButton;
+  editorWindow.dataset.editorView = view;
+  editorScene.setAttribute("aria-labelledby", button.id);
+  editorViewButtons.forEach((candidate) => {
+    const active = candidate === button;
+    candidate.setAttribute("aria-selected", String(active));
+    candidate.tabIndex = active ? 0 : -1;
+  });
+  editorInspectors.forEach((inspector) => {
+    inspector.hidden = inspector.dataset.editorInspector !== view;
+  });
+  document.querySelectorAll("[data-editor-tool]").forEach((tool) => {
+    tool.classList.toggle(
+      "active-tool",
+      tool.dataset.editorTool === (view === "path" ? "path" : "select"),
+    );
+  });
+  if (editorTourCopy) editorTourCopy.textContent = editorTourDescriptions[view];
+  if (moveFocus) button.focus();
+};
+
+editorViewButtons.forEach((button, index) => {
+  button.addEventListener("click", () => activateEditorView(button));
+  button.addEventListener("keydown", (event) => {
+    let next = index;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      next = (index + 1) % editorViewButtons.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      next = (index - 1 + editorViewButtons.length) % editorViewButtons.length;
+    } else if (event.key === "Home") {
+      next = 0;
+    } else if (event.key === "End") {
+      next = editorViewButtons.length - 1;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    activateEditorView(editorViewButtons[next], true);
+  });
+});
+
+const runTabs = [...document.querySelectorAll("[data-run-stage]")];
+const runPanels = [...document.querySelectorAll("[data-run-panel]")];
+const runChecks = [...document.querySelectorAll("[data-run-check]")];
+const runProgress = document.querySelector("[data-run-progress]");
+const runProgressLabel = document.querySelector("[data-run-progress-label]");
+const runStorageKey = "lumensight-local-runbook-v1";
+
+const activateRunStage = (tab, moveFocus = false) => {
+  const stage = tab.dataset.runStage;
+  runTabs.forEach((candidate) => {
+    const active = candidate === tab;
+    candidate.setAttribute("aria-selected", String(active));
+    candidate.tabIndex = active ? 0 : -1;
+  });
+  runPanels.forEach((panel) => {
+    panel.hidden = panel.dataset.runPanel !== stage;
+  });
+  if (moveFocus) tab.focus();
+};
+
+runTabs.forEach((tab, index) => {
+  tab.addEventListener("click", () => activateRunStage(tab));
+  tab.addEventListener("keydown", (event) => {
+    let next = index;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      next = (index + 1) % runTabs.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      next = (index - 1 + runTabs.length) % runTabs.length;
+    } else if (event.key === "Home") {
+      next = 0;
+    } else if (event.key === "End") {
+      next = runTabs.length - 1;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    activateRunStage(runTabs[next], true);
+  });
+});
+
+const readRunProgress = () => {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(runStorageKey) ?? "[]"));
+  } catch {
+    return new Set();
+  }
+};
+
+const writeRunProgress = (completed) => {
+  try {
+    localStorage.setItem(runStorageKey, JSON.stringify([...completed]));
+  } catch {
+    // Progress remains useful for this visit when storage is unavailable.
+  }
+};
+
+const completedRunStages = readRunProgress();
+const renderRunProgress = () => {
+  runChecks.forEach((checkbox) => {
+    checkbox.checked = completedRunStages.has(checkbox.dataset.runCheck);
+  });
+  runTabs.forEach((tab) => {
+    tab.classList.toggle(
+      "is-complete",
+      completedRunStages.has(tab.dataset.runStage),
+    );
+  });
+  const count = completedRunStages.size;
+  if (runProgress) runProgress.style.width = `${(count / 8) * 100}%`;
+  if (runProgressLabel) runProgressLabel.textContent = `${count} / 8 complete`;
+};
+
+runChecks.forEach((checkbox) => {
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) completedRunStages.add(checkbox.dataset.runCheck);
+    else completedRunStages.delete(checkbox.dataset.runCheck);
+    writeRunProgress(completedRunStages);
+    renderRunProgress();
+  });
+});
+
+renderRunProgress();

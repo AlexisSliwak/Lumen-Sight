@@ -19,7 +19,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   const packageVersion = JSON.parse(appPackageText).version;
   assert.equal(guideVersion, packageVersion, "guide version must match Lumen");
 
-  assert.match(html, /<title>Light Engine — Spatial Twin Guide<\/title>/);
+  assert.match(html, /<title>Light Engine — Complete Local Runbook<\/title>/);
   assert.match(
     html,
     /property="og:image" content="https:\/\/lumensight-operator-guide\.sliwakalexis\.chatgpt\.site\/og-v2\.png"/,
@@ -30,6 +30,16 @@ test("builds a complete static Light Engine walkthrough", async () => {
   );
   assert.match(html, /A world without floors/);
   assert.match(html, /Build it\. Scan it\.<br><em>Simulate everything\.<\/em>/);
+  assert.match(html, /id="run-local"/);
+  assert.match(html, /Eight clear moves/);
+  assert.match(html, /pnpm@11\.5\.1/);
+  assert.match(html, /docker compose -f server\/docker-compose\.yml up --build -d/);
+  assert.match(html, /POST \/api\/v2\/auth\/register/);
+  assert.match(html, /pnpm dev -- editor --home/);
+  assert.match(html, /flutter run --dart-define=LUMEN_API_ENDPOINT/);
+  assert.match(html, /docker compose --env-file edge\/\.env -f edge\/compose\.yaml/);
+  assert.match(html, /pnpm run test:e2e:rollout/);
+  assert.match(html, /data-run-check="8"/);
   assert.match(html, /id="quickstart"/);
   assert.match(html, /Home creation is intentionally empty/);
   assert.match(html, /lumen edge release --home/);
@@ -169,7 +179,11 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /fine control at 0\.1 sensitivity/);
   assert.doesNotMatch(html, /quantiz(?:e|ed|ation)|0\.1 increments/i);
   assert.match(html, /freezes the selected vertices/);
-  assert.match(html, /FROM → TO/);
+  assert.match(html, /data-editor-view-button="layout"/);
+  assert.match(html, /data-editor-view-button="path"/);
+  assert.match(html, /data-editor-view-button="runtime"/);
+  assert.match(html, /Shape one selected object in a coherent room/);
+  assert.match(html, /ACTUAL ON · DESIRED ON/);
   assert.match(html, /<code>TO − FROM<\/code>/);
   assert.match(html, /X AXIS/);
   assert.match(html, /Y AXIS/);
@@ -221,7 +235,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /data-axis="X"/);
   assert.match(html, /data-axis="Y"/);
   assert.match(html, /data-axis="Z"/);
-  assert.match(html, /four implied vertices selected/);
+  assert.match(html, /LOW TABLE/);
   assert.doesNotMatch(html, /Shift<\/kbd> while dragging to move it vertically/);
   assert.doesNotMatch(html, /Door open 64%|CALIBRATION|fake-slider/);
   assert.doesNotMatch(html, /camera edit, and ML patch is a\s+transaction/);
@@ -245,6 +259,9 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(css, /\.person-path/);
   assert.match(css, /\.timeline/);
   assert.match(css, /\.phone-shell/);
+  assert.match(css, /\.mobile-guide > \*, \.mobile-steps \{ min-width: 0; \}/);
+  assert.match(css, /\.runbook-shell/);
+  assert.match(css, /\.stack-map/);
   assert.match(css, /grid-template-columns: repeat\(3, minmax\(0, 1fr\)\)/);
   assert.match(script, /navigator\.clipboard/);
   assert.match(script, /aria-live/);
@@ -254,12 +271,16 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(script, /renderMobileDemo/);
   assert.match(script, /mobileDemo\.offline/);
   assert.match(script, /FINISH THIS PASS/);
+  assert.match(script, /activateRunStage/);
+  assert.match(script, /lumensight-local-runbook-v1/);
+  assert.match(script, /activateEditorView/);
+  assert.match(script, /editorTourDescriptions/);
   assert.doesNotMatch(html + css + script, /codex-preview|database|Sign in/);
 });
 
 test("contains only local static assets and no application backend", async () => {
   const html = await readFile(new URL("dist/index.html", root), "utf8");
-  assert.doesNotMatch(html, /https?:\/\/[^"]+\.(js|css)/);
+  assert.doesNotMatch(html, /https?:\/\/[^"]+\.(?:js|css)(?:["?#])/);
   assert.doesNotMatch(html, /<script[^>]+type="module"[^>]+src="https:/);
   await access(new URL("dist/styles.css", root));
   await access(new URL("dist/app.js", root));

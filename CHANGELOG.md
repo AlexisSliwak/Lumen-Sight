@@ -2,6 +2,11 @@
 
 ## 0.9.0
 
+- Expanded the packaged local guide with an interactive eight-step runbook for
+  the complete frontend/backend stack, copyable platform commands, persistent
+  completion tracking, health endpoints, safe shutdown, a matching contributor
+  document, and focused Layout, Path, and Live State editor illustrations that
+  replace the previous all-tools-at-once scene.
 - Replaced npm with pinned pnpm 11 workflows, frozen pnpm lockfiles, pnpm-aware
   Docker builds, installer packaging, development scripts, CI caches, and an
   explicit native-build-script dependency allowlist.

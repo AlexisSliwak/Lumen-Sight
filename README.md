@@ -56,8 +56,9 @@ monotonic time. It does not open sockets, read wall time, decode cameras, or
 contact devices. FFmpeg, ONNX Runtime, ONVIF, Home Assistant, SQLite, and cloud
 links live in the edge adapter.
 
-See [Architecture](docs/architecture.md), [Protocol v2](docs/protocol.md),
-[Mobile](docs/mobile.md), and [Deployment](docs/deployment.md).
+See [Run locally](docs/running-locally.md), [Architecture](docs/architecture.md),
+[Protocol v2](docs/protocol.md), [Mobile](docs/mobile.md), and
+[Deployment](docs/deployment.md).
 
 ## Operator quick start
 

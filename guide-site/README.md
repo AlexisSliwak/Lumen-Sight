@@ -23,6 +23,11 @@ owns.
 
 The 0.9 guide covers:
 
+- an eight-step local source runbook for prerequisites, pnpm restore, the
+  control-plane backend, CLI, Linux edge, native editor, Flutter app, device
+  commissioning, health checks, verification, and clean shutdown;
+- focused, keyboard-accessible Layout, Path, and Live State editor views that
+  demonstrate one coherent 3D workflow at a time;
 - multi-home account, CLI, edge, mobile, and editor operation;
 - stdin-only, property-local Home Assistant setup, explicit candidate
   selection, and actual-versus-desired state;
