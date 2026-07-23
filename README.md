@@ -538,9 +538,10 @@ Before handing off core behavior:
 
 That verification builds and tests the native libraries and executable
 scenarios, typechecks and tests the control plane, CLI, edge, and cloud worker,
-tests the static guide, validates all Compose definitions, runs Flutter analysis and
-tests, and builds Android. On macOS it also performs an unsigned iOS build;
-the same iOS build is mandatory in macOS CI.
+tests the static guide, validates all Compose definitions, runs Flutter analysis
+and tests from clean generated state, builds Android, and runs the Android JVM
+adapter tests. On macOS it also performs an unsigned iOS build; the same iOS
+build is mandatory in macOS CI.
 
 The individual service checks are:
 

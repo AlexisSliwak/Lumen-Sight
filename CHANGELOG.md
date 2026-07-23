@@ -2,6 +2,13 @@
 
 ## 0.9.0
 
+- Fixed frame-local dynamic-obstacle carving so a world-only reevaluation
+  cannot reuse proof from an earlier camera frame.
+- Serialized CLI access-token refreshes and hardened edge cloud-link restarts
+  so concurrent requests and stale socket callbacks cannot race newer state.
+- Pinned Flutter 3.44.7, enforced non-debug Android release signing, added the
+  native Android adapter tests to CI and the contributor verification gate,
+  and removed an unused packaged guide image.
 - Replaced the guide's CSS perspective mockups with locally bundled Three.js
   WebGL scenes. The hero and elevation diagrams now use real coordinates, and
   the editor tour renders dimensioned room geometry, door and window openings,

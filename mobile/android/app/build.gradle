@@ -4,6 +4,25 @@ plugins {
     id "dev.flutter.flutter-gradle-plugin"
 }
 
+def releaseSigning = [
+    storeFile: System.getenv("LUMEN_ANDROID_KEYSTORE_PATH"),
+    storePassword: System.getenv("LUMEN_ANDROID_KEYSTORE_PASSWORD"),
+    keyAlias: System.getenv("LUMEN_ANDROID_KEY_ALIAS"),
+    keyPassword: System.getenv("LUMEN_ANDROID_KEY_PASSWORD"),
+]
+def releaseSigningValues = releaseSigning.values()
+def hasReleaseSigning = releaseSigningValues.every { value ->
+    value != null && !value.trim().isEmpty()
+}
+if (!hasReleaseSigning && releaseSigningValues.any { value ->
+    value != null && !value.trim().isEmpty()
+}) {
+    throw new GradleException(
+        "Android release signing is only partially configured. Set all " +
+        "LUMEN_ANDROID_KEYSTORE_* variables."
+    )
+}
+
 android {
     namespace = "dev.lumensight.mobile"
     compileSdk = flutter.compileSdkVersion
@@ -41,10 +60,35 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile = file(releaseSigning.storeFile)
+                storePassword = releaseSigning.storePassword
+                keyAlias = releaseSigning.keyAlias
+                keyPassword = releaseSigning.keyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            signingConfig = signingConfigs.debug
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.release
+            }
         }
+    }
+}
+
+gradle.taskGraph.whenReady { graph ->
+    def releaseRequested = graph.allTasks.any { task ->
+        task.name.toLowerCase().contains("release")
+    }
+    if (releaseRequested && !hasReleaseSigning) {
+        throw new GradleException(
+            "Android release signing is required. The packaging environment " +
+            "must set all LUMEN_ANDROID_KEYSTORE_* variables."
+        )
     }
 }
 

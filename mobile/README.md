@@ -105,7 +105,7 @@ The phone camera is not a permanent occupancy camera.
 
 ## Build and test
 
-Use Flutter 3.41 or newer with an Android SDK. iOS builds require macOS and
+Use Flutter 3.44.7 with an Android SDK. iOS builds require macOS and
 Xcode.
 
 ```text
@@ -113,7 +113,16 @@ flutter pub get
 flutter analyze
 flutter test
 flutter build apk --debug
+# Windows: .\android\gradlew.bat -p android testDebugUnitTest
+# macOS/Linux: ./android/gradlew -p android testDebugUnitTest
 ```
+
+Android release packages are never signed with the shared debug key. A release
+build must run in a protected packaging environment that sets
+`LUMEN_ANDROID_KEYSTORE_PATH`, `LUMEN_ANDROID_KEYSTORE_PASSWORD`,
+`LUMEN_ANDROID_KEY_ALIAS`, and `LUMEN_ANDROID_KEY_PASSWORD`. Release tasks fail
+when those values are absent or only partially configured; do not store them in
+the repository.
 
 Select the control-plane endpoint at build time:
 

@@ -32,6 +32,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: "3.44.7"
           cache: true
       - run: flutter pub get
       - run: flutter analyze
@@ -39,6 +40,9 @@ jobs:
       - name: Build Android
         if: matrix.platform == 'android'
         run: flutter build apk --debug
+      - name: Test Android JVM adapters
+        if: matrix.platform == 'android'
+        run: ./android/gradlew -p android testDebugUnitTest
       - name: Build iOS without signing
         if: matrix.platform == 'ios'
         run: flutter build ios --debug --no-codesign

@@ -318,6 +318,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   readonly #fetch: typeof fetch;
   readonly #liveSocketFactory: HomeLiveSocketFactory | undefined;
   readonly #liveReconnectDelayMilliseconds: number | undefined;
+  #refreshInFlight: Promise<CliSession> | undefined;
 
   constructor(options: {
     readonly endpoint: string;
@@ -339,6 +340,28 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   }
 
   async #refresh(session: CliSession): Promise<CliSession> {
+    if (this.#refreshInFlight) return this.#refreshInFlight;
+    const current = await this.#session();
+    if (this.#refreshInFlight) return this.#refreshInFlight;
+    if (
+      session.tokens &&
+      current.tokens &&
+      current.tokens.refreshToken !== session.tokens.refreshToken
+    ) {
+      return current;
+    }
+    const refresh = this.#performRefresh(current);
+    this.#refreshInFlight = refresh;
+    try {
+      return await refresh;
+    } finally {
+      if (this.#refreshInFlight === refresh) {
+        this.#refreshInFlight = undefined;
+      }
+    }
+  }
+
+  async #performRefresh(session: CliSession): Promise<CliSession> {
     if (!session.tokens) {
       throw new ControlPlaneError(401, 'signed_out', 'Run `lumen login` first.');
     }

@@ -11,6 +11,11 @@ obstacle id=door min=4,0,4.4 max=4.2,2.6,5.6 material=solid dynamic=true active=
 at 0 observe camera=left_cam actor=alex pos=6,1.5,5 gaze=-1,0,0 confidence=0.9 posture=walking
 at 0 expect tracks=1 corridors=1 visible=left_room light=left_room:on
 
+# A world-only reevaluation has no current camera proof. It must discard the
+# previous frame's corridor and let the still-active dynamic door block gaze.
+at 50 obstacle id=door active=true
+at 50 expect tracks=1 corridors=0 visible=- light=left_room:pending_off
+
 # A same-side camera has no through-door proof, so the active door blocks gaze.
 at 100 observe camera=right_cam actor=alex pos=6,1.5,5 gaze=-1,0,0 confidence=0.9 posture=walking
 at 100 expect tracks=1 corridors=0 visible=- light=left_room:pending_off
@@ -19,4 +24,3 @@ at 100 expect tracks=1 corridors=0 visible=- light=left_room:pending_off
 at 200 obstacle id=door active=false
 at 200 observe camera=right_cam actor=alex pos=6,1.5,5 gaze=-1,0,0 confidence=0.9 posture=walking
 at 200 expect corridors=0 visible=left_room light=left_room:on
-

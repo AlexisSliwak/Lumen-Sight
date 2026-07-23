@@ -46,6 +46,70 @@ function jsonResponse(value: unknown, status = 200): Response {
   });
 }
 
+test('concurrent expired-token requests share one rotating refresh', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-refresh-client-'));
+  roots.push(root);
+  const sessions = new SessionStore(
+    join(root, 'session.json'),
+    new TestSessionProtector(),
+  );
+  await sessions.save({
+    endpoint: 'https://control.example.test',
+    tokens: {
+      accessToken: 'expired-access-token',
+      accessTokenExpiresAt: '2000-01-01T00:00:00.000Z',
+      refreshToken: 'single-use-refresh-token',
+      refreshTokenExpiresAt: '2099-01-01T00:00:00.000Z',
+    },
+  });
+  let refreshRequests = 0;
+  let identityRequests = 0;
+  const fakeFetch = (async (
+    input: string | URL | Request,
+    init: RequestInit = {},
+  ): Promise<Response> => {
+    const url = String(input);
+    if (url.endsWith('/api/v2/auth/refresh')) {
+      refreshRequests += 1;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return jsonResponse({
+        access_token: 'rotated-access-token',
+        access_token_expires_at: '2099-01-01T00:00:00.000Z',
+        refresh_token: 'rotated-refresh-token',
+        refresh_token_expires_at: '2099-02-01T00:00:00.000Z',
+      });
+    }
+    assert.equal(
+      new Headers(init.headers).get('authorization'),
+      'Bearer rotated-access-token',
+    );
+    identityRequests += 1;
+    return jsonResponse({
+      id: 'user-1',
+      email: 'owner@example.test',
+      memberships: [],
+    });
+  }) as typeof fetch;
+  const client = new HttpControlPlaneClient({
+    endpoint: 'https://control.example.test',
+    sessionStore: sessions,
+    fetchImplementation: fakeFetch,
+  });
+
+  const identities = await Promise.all([client.whoami(), client.whoami()]);
+
+  assert.equal(refreshRequests, 1);
+  assert.equal(identityRequests, 2);
+  assert.deepEqual(
+    identities.map((identity) => identity.id),
+    ['user-1', 'user-1'],
+  );
+  assert.equal(
+    (await sessions.load('https://control.example.test')).tokens?.refreshToken,
+    'rotated-refresh-token',
+  );
+});
+
 test('local edge binding is home-scoped, persisted privately, and preferred for physical operations', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lumen-local-edge-client-'));
   roots.push(root);

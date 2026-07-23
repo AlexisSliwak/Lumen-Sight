@@ -24,7 +24,7 @@ A source checkout does **not** install a `lumen` executable on `PATH`.
 | Standalone editor demo | Steps 1-2, then `pnpm dev -- editor` | Git, CMake 3.22+, C++20, graphics dependencies |
 | Managed editor | Real-property Steps 1-8 | Trusted control plane and bound property edge |
 | Real property | All ten | Trusted HTTPS control plane, Linux edge, RTMO, edge TLS, cameras, HA |
-| Android/iOS | Add mobile in 8 | Flutter 3.41+ and platform toolchain |
+| Android/iOS | Add mobile in 8 | Flutter 3.44.7 and platform toolchain |
 
 > The production edge and physical phone cannot use the bundled HTTP control
 > plane. Both require a reachable, trusted HTTPS/WSS origin. Use Railway or an

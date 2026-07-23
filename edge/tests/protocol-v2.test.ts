@@ -267,6 +267,54 @@ test('cloud link negotiates protobuf and sends edge outbox records as binary fra
   }
 });
 
+test('cloud link ignores a stale close when restarted before shutdown completes', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-restarted-link-'));
+  const store = new EdgeStore(join(directory, 'edge.sqlite'));
+  const server = new WebSocketServer({
+    port: 0,
+    handleProtocols(protocols) {
+      return protocols.has(EDGE_PROTOBUF_SUBPROTOCOL)
+        ? EDGE_PROTOBUF_SUBPROTOCOL
+        : false;
+    },
+  });
+  await once(server, 'listening');
+  const address = server.address() as AddressInfo;
+  let connections = 0;
+  let resolveFirstClose!: () => void;
+  const firstClosed = new Promise<void>((resolve) => {
+    resolveFirstClose = resolve;
+  });
+  server.on('connection', (socket) => {
+    connections += 1;
+    if (connections === 1) socket.once('close', resolveFirstClose);
+  });
+  const link = new CloudLink(store, {
+    endpoint: `ws://127.0.0.1:${address.port}/api/v2/events`,
+    edgeId: 'edge-restarted',
+    sessionToken: 'test-edge-session',
+    reconnectDelayMs: 10_000,
+  });
+  try {
+    link.start();
+    await once(link, 'connected');
+
+    const restarted = once(link, 'connected');
+    link.stop();
+    link.start();
+    await Promise.all([restarted, firstClosed]);
+
+    assert.equal(connections, 2);
+    assert.equal(link.connected, true);
+  } finally {
+    link.stop();
+    for (const client of server.clients) client.terminate();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    store.close();
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
 test('cloud link renews an idle edge lease well before the control-plane deadline', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'lumen-heartbeat-link-'));
   const store = new EdgeStore(join(directory, 'edge.sqlite'));

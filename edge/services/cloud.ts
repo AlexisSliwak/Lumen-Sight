@@ -94,8 +94,9 @@ export class CloudLink extends EventEmitter {
     clearTimeout(this.#reconnectTimer);
     clearTimeout(this.#rotationTimer);
     clearTimeout(this.#heartbeatTimer);
-    this.#socket?.close(1000, 'edge shutdown');
+    const socket = this.#socket;
     this.#socket = undefined;
+    socket?.close(1000, 'edge shutdown');
   }
 
   notifyOutbox(): void {
@@ -237,6 +238,7 @@ export class CloudLink extends EventEmitter {
     );
     this.#socket = socket;
     socket.on('open', () => {
+      if (socket !== this.#socket || this.#stopped) return;
       this.emit('connected');
       if (socket.protocol === EDGE_PROTOBUF_SUBPROTOCOL) {
         socket.send(
@@ -257,12 +259,15 @@ export class CloudLink extends EventEmitter {
         }));
       }
       this.#rotationTimer = setTimeout(() => {
-        socket.close(1000, 'scheduled sequence-resumable reconnect');
+        if (socket === this.#socket && !this.#stopped) {
+          socket.close(1000, 'scheduled sequence-resumable reconnect');
+        }
       }, this.#options.reconnectBeforeMs);
       this.#scheduleHeartbeat(socket);
       void this.#flush();
     });
     socket.on('message', (data, binary) => {
+      if (socket !== this.#socket || this.#stopped) return;
       let message: CloudMessage;
       if (binary) {
         if (socket.protocol !== EDGE_PROTOBUF_SUBPROTOCOL) {
@@ -308,8 +313,13 @@ export class CloudLink extends EventEmitter {
         this.emit('runtime-snapshot-ack', message.home_id);
       }
     });
-    socket.on('error', (error) => this.emit('diagnostic', error.message));
+    socket.on('error', (error) => {
+      if (socket === this.#socket && !this.#stopped) {
+        this.emit('diagnostic', error.message);
+      }
+    });
     socket.on('close', () => {
+      if (socket !== this.#socket) return;
       clearTimeout(this.#rotationTimer);
       clearTimeout(this.#heartbeatTimer);
       this.#socket = undefined;
