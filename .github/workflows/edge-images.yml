@@ -5,6 +5,8 @@ on:
   pull_request:
     paths:
       - "edge/**"
+      - "cloud-worker/**"
+      - "scripts/ci/smoke-worker.sh"
       - "scripts/stage-inference-runtime.sh"
       - "packaging/patches/onnxruntime-node*.patch"
       - "include/**"
@@ -55,6 +57,11 @@ jobs:
             | sha256sum --check
           LUMEN_RTMO_GOLDEN_MODEL_PATH="$RUNNER_TEMP/rtmo/model/end2end.onnx" \
             pnpm --dir edge test
+
+      - name: Verify inference worker startup, restart and shutdown
+        run: |
+          docker build -t lumensight-worker-smoke -f cloud-worker/Dockerfile .
+          bash scripts/ci/smoke-worker.sh lumensight-worker-smoke "$RUNNER_TEMP/rtmo/model/end2end.onnx"
 
   build-smoke-scan:
     strategy:

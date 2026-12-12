@@ -46,7 +46,8 @@
   across interruptions and resume from acknowledged progress.
 - Keep fixed-camera video local by default. An Owner can allow encrypted,
   memory-only inference per camera. The workspace shows when fallback is
-  actually processing frames.
+  actually processing frames. Stopping the worker lets active model calls
+  finish and clear frame buffers before the process exits.
 - Scope persistence to the changed property, bound reconnect payloads and
   recover missed events without overwriting newer configuration or models.
   The rollout suite exercises two properties, a coordinator interruption

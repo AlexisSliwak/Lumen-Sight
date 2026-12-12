@@ -537,6 +537,13 @@ persistence in front of it. Upgrade the worker before the edge. The edge
 requires matching home, camera and frame identifiers in the response, limits
 it to 512 KiB and rejects malformed poses and redirects.
 
+On a normal stop or restart the worker stops accepting new frames. It allows
+five seconds for outstanding requests, then cancels pending authorization
+and closes remaining connections. Allow additional time for an active native
+inference call to finish and clear its buffers before the model is released.
+On Linux, use `bash scripts/ci/smoke-worker.sh IMAGE /path/to/end2end.onnx`
+to check startup, shutdown and restart in a container with networking disabled.
+
 ## Backup, update, and recovery
 
 Back up:

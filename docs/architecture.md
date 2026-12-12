@@ -196,6 +196,10 @@ and 17 validated keypoints. Redirects, malformed replies, stale camera runs or
 revoked consent cannot supply observations. The controller reports degraded
 health after inference failure.
 
+On shutdown, the worker drains HTTP requests and waits for model calls even
+when a client has disconnected. Only then does it release the ONNX session.
+See [worker operations](deployment.md#optional-cloud-inference-worker).
+
 ## Home and configuration ownership
 
 A home progresses through:
