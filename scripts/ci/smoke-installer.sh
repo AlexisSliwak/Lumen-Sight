@@ -50,7 +50,13 @@ printf %s smoke-test | secret-tool store --label=LumenSight service lumen-instal
 [[ $(secret-tool lookup service lumen-installer-test) == smoke-test ]]
 /opt/lumensight/native/lumen_editor_native --workspace-smoke-test --renderer=portable
 KEYRING
-xvfb-run -a /opt/lumensight/native/lumen_editor_native --smoke-test --renderer=portable
+# A different user may already own the former shared smoke path.
+mkdir -m 755 "$profile/tmp"
+printf 'untouched\n' >"$profile/tmp/lumensight-renderer-smoke"
+xvfb-run -a env TMPDIR="$profile/tmp" /opt/lumensight/native/lumen_editor_native --smoke-test --renderer=portable
+[[ $(stat -c %a "$profile/tmp") == 755 ]]
+[[ $(cat "$profile/tmp/lumensight-renderer-smoke") == untouched ]]
+[[ -z $(find "$profile/tmp" -maxdepth 1 -name 'lumensight-renderer-smoke-*' -print -quit) ]]
 DESKTOP
     )
     ;;

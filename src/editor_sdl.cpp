@@ -2521,16 +2521,17 @@ void protectManagedFile(const std::filesystem::path& path) {
 #endif
 }
 
-std::filesystem::path createManagedTransferDirectory(
-    const std::filesystem::path& homeCache, std::string_view prefix = ".transfer-") {
-    protectManagedDirectory(homeCache);
+// Only the newly allocated child belongs to us. The parent can be a
+// system temporary directory whose permissions must remain untouched.
+std::filesystem::path createPrivateChildDirectory(
+    const std::filesystem::path& parent, std::string_view prefix) {
     const auto tick =
         std::chrono::steady_clock::now().time_since_epoch().count();
     const auto thread =
         std::hash<std::thread::id>{}(std::this_thread::get_id());
     for (std::uint32_t attempt = 0; attempt < 128; ++attempt) {
         const std::filesystem::path candidate =
-            homeCache
+            parent
             / (std::string(prefix)
                + std::to_string(tick) + '-'
                + std::to_string(thread) + '-'
@@ -2548,6 +2549,17 @@ std::filesystem::path createManagedTransferDirectory(
     }
     throw std::runtime_error(
         "Could not allocate a unique managed editor transfer cache");
+}
+
+std::filesystem::path createManagedTransferDirectory(
+    const std::filesystem::path& homeCache, std::string_view prefix = ".transfer-") {
+    protectManagedDirectory(homeCache);
+    return createPrivateChildDirectory(homeCache, prefix);
+}
+
+std::filesystem::path createRendererSmokeDirectory() {
+    return createPrivateChildDirectory(
+        std::filesystem::temp_directory_path(), "lumensight-renderer-smoke-");
 }
 
 std::string curlQuoted(std::string_view value) {
@@ -10094,8 +10106,7 @@ private:
         }
         outlinerCache_ = {};
         if (!application_.managed()) {
-            recoveryRoot_ = createManagedTransferDirectory(
-                std::filesystem::temp_directory_path() / "lumensight-renderer-smoke");
+            recoveryRoot_ = createRendererSmokeDirectory();
             static_cast<void>(application_.store().apply({
                 "draft", "test", 0, {lumen::SetLabelEdit{"draft-test", "preserved"}},
             }));
@@ -10107,7 +10118,7 @@ private:
             const auto draft = saved / "draft.lumenworld";
             auto outside = recoveryRoot_;
             outside += ".lumenworld";
-            otherRecoveryRoot_ = createManagedTransferDirectory(recoveryRoot_.parent_path(), "Other-");
+            otherRecoveryRoot_ = createRendererSmokeDirectory();
             if (!inRecovery(draft) || !inRecovery(saved / "new.lumenworld")
                 || !inRecovery(otherRecoveryRoot_ / "draft.lumenworld")
                 || inRecovery(outside) || !confirmLayoutDestination(outside, false)) {
@@ -10195,8 +10206,7 @@ private:
                     "smoke", "editor", 0, {lumen::SetLabelEdit{"test", "preserved"}},
                 }));
                 const auto snapshot = application_.snapshot();
-                const auto folder = createManagedTransferDirectory(
-                    std::filesystem::temp_directory_path() / "lumensight-renderer-smoke");
+                const auto folder = createRendererSmokeDirectory();
                 recoveryDraft_ = folder / "draft.lumenworld";
                 switchToPortable("Injected rendering failure.");
                 lumen::EditorApplication reopened;
