@@ -7,13 +7,16 @@ import {fetchBoundedText, MAXIMUM_HTTP_RESPONSE_BYTES} from '../services/bounded
 
 for (const phase of ['headers', 'body'] as const) {
   test(`HTTP deadline cancels stalled ${phase} and allows the next request`, async (context) => {
-    let requests = 0;
-    const server = createServer((_request, response) => {
-      requests += 1;
-      if (requests === 1) {
+    const stalled = Promise.withResolvers<void>();
+    const disconnected = Promise.withResolvers<void>();
+    const server = createServer((request, response) => {
+      if (request.url === '/stall') {
+        response.once('close', () => disconnected.resolve());
         if (phase === 'body') {
           response.writeHead(200, {'content-type': 'application/json'});
           response.write('{');
+        } else {
+          stalled.resolve();
         }
         return;
       }
@@ -23,8 +26,26 @@ for (const phase of ['headers', 'body'] as const) {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    await assert.rejects(fetchBoundedText(fetch, endpoint, {}, 100), /timed out/);
-    const result = await fetchBoundedText(fetch, endpoint, {}, 1000);
+    // A cold fetch can use the entire deadline before a request reaches the
+    // server. Advance the clock only once the intended phase is in flight.
+    context.mock.timers.enable({apis: ['setTimeout']});
+    let signal: AbortSignal | null | undefined;
+    const observe: typeof fetch = async (url, options) => {
+      signal = options?.signal;
+      const response = await fetch(url, options);
+      if (phase === 'body') setImmediate(() => stalled.resolve());
+      return response;
+    };
+    const rejected = assert.rejects(fetchBoundedText(observe, endpoint + '/stall', {}, 100), /timed out/);
+    await stalled.promise;
+    context.mock.timers.tick(99);
+    assert.equal(signal?.aborted, false);
+    context.mock.timers.tick(1);
+    await rejected;
+    assert.equal(signal?.aborted, true);
+    await disconnected.promise;
+    context.mock.timers.reset();
+    const result = await fetchBoundedText(fetch, endpoint + '/retry', {}, 1000);
     assert.equal(result.text, '{"ok":true}');
   });
 }
