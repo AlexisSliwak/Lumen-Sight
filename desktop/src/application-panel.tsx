@@ -1,0 +1,197 @@
+import {useEffect, useRef, useState} from 'react';
+import {
+  Activity, ArrowDownToLine, ArrowUpRight, Bell, BookOpen, Bug, Check, CheckCircle2,
+  Download, FolderCheck, Layers3, Lightbulb, Map, Moon, PanelLeft, RefreshCw, RotateCcw,
+  Settings2, Sun, Upload, X,
+} from 'lucide-react';
+import {channelName, defaults, deviceNotice, type Preferences} from '../../shared/preferences';
+import {feedbackDraft, runningChannel} from '../../shared/releases';
+import type {
+  Action, HomeLiveConnectionState, RuntimeSnapshot, SettingsAction, SettingsState, SupportLink,
+} from './contracts';
+import {message} from './forms';
+
+export function useSettings() {
+  const [state, update] = useState<SettingsState>({
+    value: defaults, phase: 'idle', progress: 0, warning: '', checkedAt: null, info: null,
+    status: '', notification: '', failure: false,
+  });
+  const [problem, report] = useState('');
+  const [saving, setSaving] = useState(false);
+  const pending = useRef(false);
+  useEffect(() => {
+    const stop = window.lumen.watchSettings(update);
+    void window.lumen.settings('read').then(update, error => report(message(error)));
+    return stop;
+  }, []);
+  async function perform(action: SettingsAction, value?: Partial<Preferences>) {
+    if (pending.current) return;
+    pending.current = true;
+    setSaving(true);
+    report('');
+    try { update(await window.lumen.settings(action, value)); }
+    catch (error) { report(message(error)); }
+    finally { pending.current = false; setSaving(false); }
+  }
+  async function support(kind: SupportLink) {
+    report('');
+    try { await window.lumen.support(kind); } catch (error) { report(message(error)); }
+  }
+  const change = (value: Partial<Preferences>) => void perform('change', value);
+  return {state, problem, saving, perform, support, change};
+}
+
+export function StudioNotice({settings, snapshot, connection, showSettings, dismiss}: {
+  settings: SettingsState; snapshot: RuntimeSnapshot | undefined; connection: HomeLiveConnectionState;
+  showSettings: () => void; dismiss: () => void;
+}) {
+  const [notice, set] = useState('');
+  const home = snapshot?.homeId;
+  const online = connection === 'live' && snapshot?.edge.state === 'online';
+  const applied = snapshot?.home.appliedLifecycle;
+  const rejected = snapshot?.home.lifecycleStatus === 'rejected';
+  const prior = useRef({home, online, applied, rejected});
+  useEffect(() => {
+    const next = {home, online, applied, rejected};
+    set(deviceNotice(prior.current, next, settings.value));
+    prior.current = next;
+  }, [home, online, applied, rejected, settings.value.connectionNotifications, settings.value.automationNotifications]);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => set(''), 7000);
+    return () => clearTimeout(timer);
+  }, [notice]);
+  const release = settings.value.updateNotifications ? settings.notification : '';
+  if (!notice && !release) return null;
+  return <div className="studio-notice" role="status">
+    <Bell size={15}/><span>{notice || release}</span>
+    {!notice && <button className="plain" onClick={() => { dismiss(); showSettings(); }}>Review</button>}
+    <button className="icon" aria-label="Dismiss notification" onClick={() => notice ? set('') : dismiss()}><X size={15}/></button>
+  </div>;
+}
+
+function Toggle({title, detail, checked, disabled, onChange}: {
+  title: string; detail: string; checked: boolean; disabled: boolean; onChange: (value: boolean) => void;
+}) {
+  return <label className="preference-row">
+    <span>{title}<small>{detail}</small></span>
+    <input type="checkbox" role="switch" aria-label={title} checked={checked} disabled={disabled}
+      onChange={e => onChange(e.currentTarget.checked)}/>
+  </label>;
+}
+
+export function ApplicationPanel({version, settings, act}: {
+  version: string; settings: ReturnType<typeof useSettings>; act: (action: Action) => void;
+}) {
+  const {state, perform, support, change, problem, saving} = settings;
+  const {value, info, phase, checkedAt} = state;
+  const channel = runningChannel(version);
+  const busy = saving || phase !== 'idle';
+  const lockSettings = saving || phase === 'verifying' || phase === 'installing';
+  const pending = value.channel !== channel;
+  return <section className="content settings-page">
+    <div className="row spread wrap">
+      <div><span className="eyebrow">This device</span><h1>Application</h1></div>
+      <button className="ghost" onClick={() => act({key:'guide', label:'Operator guide'})}><BookOpen size={16}/> Operator guide</button>
+    </div>
+    {(problem || state.warning) && <div className="error" role="alert">{problem || state.warning}</div>}
+    <div className="settings-grid">
+      <div className="settings-column">
+        <section className="card release-panel">
+          <div className={channel === 'nightly' ? 'build-art preview' : 'build-art'}>
+            <div className="build-emblem"><img src="mark.svg" width="46" height="46" alt=""/></div>
+            <div className="grow"><h2>LumenSight</h2>
+              <small>Running {channelName(channel)} · v{version}</small></div>
+          </div>
+          <div className="release-content">
+            <h3>Release channel</h3>
+            <div className="segmented channel-choice" role="group" aria-label="Release channel">
+              {(['stable','nightly'] as const).map(key => <button key={key} disabled={lockSettings}
+                aria-pressed={value.channel === key} onClick={() => change({channel:key})}>
+                {key === 'stable' ? <Sun size={16}/> : <Moon size={16}/>}{channelName(key)}
+                {value.channel === key && <Check size={14}/>}</button>)}
+            </div>
+            <small>{value.channel === 'stable' ? 'Recommended for everyday lighting.' :
+              'Preview changes in a separate profile. Use a test property in Shadow.'}</small>
+            {pending && <div className="switch-note">Switch pending · Open a {channelName(value.channel)} build to finish.</div>}
+            <div className="version-state" aria-live="polite">
+              {phase === 'checking' ? 'Checking GitHub Releases…' :
+                phase === 'verifying' ? 'Verifying the local archive…' :
+                phase === 'installing' ? <><progress value={state.progress} max={100} aria-label="Update progress"/>
+                  {state.progress < 100 ? 'Downloading · ' + state.progress + '%' : 'Verifying and unpacking…'}</> :
+                state.status ? <div className={state.failure ? 'error' : 'mint'}>{state.status}</div> :
+                info?.state === 'available' ? <span className="mint">Available · v{info.version} · {Math.ceil(info.bytes / 1048576)} MB</span> :
+                info ? <span className="row mint"><CheckCircle2 size={15}/>{info.state === 'current'
+                  ? 'You’re up to date.' : 'You’re ahead of the latest release.'}</span> :
+                'Check for the newest ' + channelName(value.channel) + ' build.'}
+              {checkedAt !== null && <small>Last successful check · {new Date(checkedAt).toLocaleString()}</small>}
+            </div>
+            <div className="row wrap">
+              {phase === 'installing' ? <button disabled={saving} onClick={() => void perform('cancel')}>Cancel update</button> : <>
+                {info?.state === 'available' && <button className="primary" disabled={busy} onClick={() => void perform('install')}>
+                  <Download size={16}/> Install {channelName(info.channel)}</button>}
+                <button className={info?.state === 'available' ? 'ghost' : 'primary'} disabled={busy} onClick={() => void perform('check')}>
+                  <RefreshCw size={15}/> Check for updates</button>
+                <button className="plain" onClick={() => void support('releases')}>Releases <ArrowUpRight size={14}/></button>
+              </>}
+            </div>
+            <Toggle title="Automatic checks" detail="Contact GitHub on launch and once a day while open."
+              checked={value.automaticChecks} disabled={lockSettings} onChange={automaticChecks => change({automaticChecks})}/>
+            <button className="plain" disabled={busy} onClick={() => void perform('verify')}>
+              <FolderCheck size={16}/> Verify a local release</button>
+            <small>For private or offline downloads, keep the archive, build.json and SHA256SUMS together.</small>
+          </div>
+        </section>
+        <section className="card settings-card">
+          <h2><Settings2 size={18}/> Preferences</h2>
+          <p>Save your choices to a file. Accounts, service credentials and property data stay separate.</p>
+          <div className="row wrap">
+            <button disabled={busy} onClick={() => void perform('export')}><ArrowDownToLine size={15}/>Export</button>
+            <button disabled={busy} onClick={() => void perform('import')}><Upload size={15}/>Import</button>
+            <button className="plain" disabled={busy} onClick={() => void perform('reset')}><RotateCcw size={15}/>Restore defaults</button>
+          </div>
+        </section>
+      </div>
+      <div className="settings-column">
+        <section className="card settings-card">
+          <h2><Bell size={18}/> In-app notifications</h2>
+          <Toggle title="Software updates" detail="A new build is available after an automatic check."
+            checked={value.updateNotifications} disabled={lockSettings} onChange={updateNotifications => change({updateNotifications})}/>
+          <Toggle title="Connection changes" detail="Live updates stop or resume."
+            checked={value.connectionNotifications} disabled={lockSettings} onChange={connectionNotifications => change({connectionNotifications})}/>
+          <Toggle title="Automation" detail="The controller applies or rejects a mode change."
+            checked={value.automationNotifications} disabled={lockSettings} onChange={automationNotifications => change({automationNotifications})}/>
+          <small>Device state, action confirmations and errors always remain visible.</small>
+        </section>
+        <section className="card settings-card">
+          <h2><PanelLeft size={18}/> Workspace</h2>
+          <Toggle title="Compact sidebar" detail="Show navigation icons only."
+            checked={value.collapsedSidebar} disabled={lockSettings} onChange={collapsedSidebar => change({collapsedSidebar})}/>
+          <div className="row spread wrap"><h3>Room view</h3>
+            <div className="segmented">
+              <button aria-pressed={!value.elevation} disabled={lockSettings} onClick={() => change({elevation:false})}><Map size={14}/>Plan</button>
+              <button aria-pressed={value.elevation} disabled={lockSettings} onClick={() => change({elevation:true})}><Layers3 size={14}/>Elevation</button>
+            </div>
+          </div>
+        </section>
+        <section className="card settings-card support-card">
+          <h2><Lightbulb size={18}/> Help & feedback</h2>
+          <button className="plain" onClick={() => act({key:'doctor',label:'Installation diagnostics'})}>
+            <Activity size={16}/> Installation diagnostics</button>
+          <div className="row wrap">
+            <button onClick={() => void support('bug')}><Bug size={15}/> Report a bug <ArrowUpRight size={14}/></button>
+            <button onClick={() => void support('idea')}>Suggest an improvement <ArrowUpRight size={14}/></button>
+          </div>
+          <small>Review the draft on GitHub before sending. Only your version and platform are included. Repository access is required.</small>
+          <details className="support-template">
+            <summary>Get help from your Owner</summary>
+            <small>Copy this template into a message to the person who runs your installation. Nothing is sent automatically.</small>
+            <textarea aria-label="Support template" rows={7} readOnly onFocus={e => e.currentTarget.select()}
+              value={feedbackDraft('support', version, 'Desktop')}/>
+          </details>
+          <button className="plain" onClick={() => act({key:'guide-stop',label:'Stop guide'})}>Stop local guide</button>
+        </section>
+      </div>
+    </div>
+  </section>;
+}

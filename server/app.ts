@@ -35,6 +35,8 @@ import {
   encodeLiveRuntimeEvent,
   encodeLiveSnapshot,
 } from '../shared/protocol-v2.js';
+import {deletionBlocked, sessionClient, type SessionClient} from '../shared/account.js';
+import {accountOverview, activityPage, removeAccount} from './account.js';
 import {fromWire, toWire} from '../shared/wire.js';
 import {EdgeEnvelope} from '../shared/generated/lumen_v2.js';
 import {EDGE_MESSAGE_BYTES, EdgeSnapshotAssembler} from './edge-snapshot.js';
@@ -1168,6 +1170,7 @@ function issueSession(
   state: ControlState,
   userId: string,
   signingSecret: string,
+  client: SessionClient,
 ): AuthTokens {
   const user = state.users.find((candidate) => candidate.id === userId);
   if (!user || user.disabled || !user.totpVerified) {
@@ -1177,6 +1180,7 @@ function issueSession(
   const issued = issueTokens(userId, sessionId, signingSecret);
   const session: RefreshSessionRecord = {
     id: sessionId,
+    client,
     userId,
     refreshHash: issued.refreshHash,
     expiresAt: issued.tokens.refreshTokenExpiresAt,
@@ -1427,7 +1431,7 @@ function devicePage(publicUrl: string): string {
 <style>body{font:16px system-ui;max-width:32rem;margin:4rem auto;padding:1rem}label{display:block;margin:.8rem 0}input,button{font:inherit;padding:.65rem;width:100%;box-sizing:border-box}#result{margin-top:1rem}</style>
 <h1>Sign in to LumenSight</h1>
 <form id="login"><label>Device code<input name="user_code" required></label><label>Email<input name="email" type="email" required></label><label>Password<input name="password" type="password" required></label><label>Authenticator or recovery code<input name="totp_code" required></label><button>Authorize device</button></form><p id="result"></p>
-<script>login.onsubmit=async(e)=>{e.preventDefault();const v=Object.fromEntries(new FormData(login));const r=await fetch('${api}/auth/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(v)});const j=await r.json();if(!r.ok){result.textContent=j.error?.message||'Sign-in failed';return}const a=await fetch('${api}/auth/device/approve',{method:'POST',headers:{'content-type':'application/json','authorization':'Bearer '+j.access_token},body:JSON.stringify({user_code:v.user_code})});result.textContent=a.ok?'Device authorized. You may close this window.':'Unable to authorize device.'}</script>`;
+<script>login.onsubmit=async(e)=>{e.preventDefault();const v=Object.fromEntries(new FormData(login));const r=await fetch('${api}/auth/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...v,client:'browser'})});const j=await r.json();if(!r.ok){result.textContent=j.error?.message||'Sign-in failed';return}const a=await fetch('${api}/auth/device/approve',{method:'POST',headers:{'content-type':'application/json','authorization':'Bearer '+j.access_token},body:JSON.stringify({user_code:v.user_code})});result.textContent=a.ok?'Device authorized. You may close this window.':'Unable to authorize device.'}</script>`;
 }
 
 export async function createControlPlane(
@@ -2247,7 +2251,7 @@ export async function createControlPlane(
       }
       state.users[index] = {...user, totpVerified: true};
       audit(state, user.id, 'account.totp_verified', {}, undefined);
-      return issueSession(state, user.id, config.signingSecret);
+      return issueSession(state, user.id, config.signingSecret, sessionClient(body.client));
     });
   });
 
@@ -2298,7 +2302,7 @@ export async function createControlPlane(
       }
       consumeSecondFactor(state, user, code, config.signingSecret);
       audit(state, user.id, 'account.login', {}, undefined);
-      return issueSession(state, user.id, config.signingSecret);
+      return issueSession(state, user.id, config.signingSecret, sessionClient(body.client));
     });
   });
 
@@ -2331,7 +2335,7 @@ export async function createControlPlane(
         consumedAt: new Date().toISOString(),
       };
       audit(state, user.id, 'account.login', {flow: 'mobile_totp'});
-      return issueSession(state, user.id, config.signingSecret);
+      return issueSession(state, user.id, config.signingSecret, sessionClient(body.client));
     });
   });
 
@@ -2456,7 +2460,78 @@ export async function createControlPlane(
         ...record,
         consumedAt: new Date().toISOString(),
       };
-      return issueSession(state, record.userId, config.signingSecret);
+      return issueSession(state, record.userId, config.signingSecret, 'cli');
+    });
+  });
+
+  function signedInAccount(request: FastifyRequest, state: ControlState) {
+    const actor = actorFor(request, state, config.signingSecret);
+    const user = state.users.find(u => u.id === actor.userId);
+    if (!user) throw new HttpError(401, 'account_disabled', 'The account is unavailable.');
+    return {user, sessionId: actor.sessionId};
+  }
+
+  app.get(`${API_PREFIX}/auth/account`, async request =>
+    repository.readCommand(undefined, state => {
+      const {user, sessionId} = signedInAccount(request, state);
+      return accountOverview(state, user, sessionId, Date.now());
+    }));
+
+  app.get(`${API_PREFIX}/auth/export`, async request => {
+    const before = stringField(recordValue(request.query) ?? {}, 'before', {optional: true});
+    return repository.readCommand(undefined, state => {
+      const {user, sessionId} = signedInAccount(request, state);
+      const page = activityPage(state, user.id, before);
+      if (!page) throw new HttpError(409, 'export_changed', 'Activity changed. Start a new export.');
+      const {id, review} = accountOverview(state, user, sessionId, Date.now());
+      return {id, review, ...page};
+    });
+  });
+
+  app.post(`${API_PREFIX}/auth/sessions/revoke`, async request => {
+    const id = stringField(objectBody(request), 'sessionId')!;
+    return repository.mutateCommand(undefined, state => {
+      const actor = actorFor(request, state, config.signingSecret);
+      if (id === actor.sessionId) {
+        throw new HttpError(409, 'current_session', 'Use Sign out on this device instead.');
+      }
+      const index = state.refreshSessions.findIndex(s => s.userId === actor.userId && s.id === id);
+      const session = state.refreshSessions[index];
+      if (!session) throw new HttpError(404, 'session_missing', 'Refresh your list of active sessions.');
+      if (!session.revokedAt) {
+        state.refreshSessions[index] = {...session, revokedAt: new Date().toISOString()};
+        audit(state, actor.userId, 'account.session_revoked', {});
+      }
+      return {revoked: true};
+    });
+  });
+
+  app.post(`${API_PREFIX}/auth/account/delete`, async request => {
+    await limitAuthentication(request);
+    const body = objectBody(request);
+    const email = stringField(body, 'email')!.toLowerCase();
+    const password = stringField(body, 'password', {trim: false})!;
+    const code = stringField(body, 'code')!;
+    const review = stringField(body, 'review')!;
+    const prepared = repository.readCommand(undefined, state => signedInAccount(request, state));
+    const denied = new HttpError(403, 'confirmation_failed', 'Check the email, password and authenticator or recovery code.');
+    if (prepared.user.email !== email || !(await passwords.verify(password, prepared.user.password))) throw denied;
+    return repository.mutateCommand(undefined, state => {
+      const {user, sessionId} = signedInAccount(request, state);
+      if (user.id !== prepared.user.id || user.email !== email || sessionId !== prepared.sessionId ||
+          !samePasswordHash(user.password, prepared.user.password)) throw denied;
+      const account = accountOverview(state, user, sessionId, Date.now());
+      if (review !== account.review) {
+        throw new HttpError(409, 'account_changed', 'Your properties changed. Reopen Account and review the impact.');
+      }
+      if (deletionBlocked(account)) {
+        throw new HttpError(409, 'owner_required', 'Release controllers or arrange another Owner as shown in Account.');
+      }
+      if (!verifyTotp(openSecret(user.totpSecretCiphertext, config.signingSecret), code) &&
+          !user.recoveryCodeHashes.includes(sha256(code))) throw denied;
+      removeAccount(state, account, value => openIdempotencyResponse<unknown>(value, config.signingSecret),
+        value => sealIdempotencyResponse(value, config.signingSecret));
+      return {deleted: true};
     });
   });
 
@@ -2554,8 +2629,14 @@ export async function createControlPlane(
             candidate.userId === actor.userId &&
             candidate.householdId === invitation.householdId,
         );
-        const role = membership?.role ?? invitation.role;
-        if (!membership) {
+        // Existing members explicitly accept an Owner promotion. Ordinary
+        // repeat invitations retain the membership already in effect.
+        const promote = membership && membership.role !== 'owner' &&
+          invitation.role === 'owner' && body.acceptOwnership === true;
+        const role = promote ? 'owner' : membership?.role ?? invitation.role;
+        if (membership && promote) {
+          state.memberships[state.memberships.indexOf(membership)] = {...membership, role};
+        } else if (!membership) {
           state.memberships.push({
             userId: actor.userId,
             householdId: invitation.householdId,

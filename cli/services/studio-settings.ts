@@ -1,0 +1,97 @@
+import {randomUUID} from 'node:crypto';
+import {closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
+import {dirname, join} from 'node:path';
+import {
+  defaults, exportPreferences, importPreferences, maximumPreferenceBytes, type Preferences,
+} from '../../shared/preferences.js';
+
+export interface Bounds {x: number; y: number; width: number; height: number}
+export interface Placement extends Bounds {maximized: boolean}
+
+export function readSmallFile(path: string): string {
+  if (!lstatSync(path).isFile()) throw new Error('Choose a regular preferences file.');
+  const fd = openSync(path, 'r');
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > maximumPreferenceBytes) throw new Error('File too large.');
+    const buffer = Buffer.alloc(maximumPreferenceBytes + 1);
+    if (readSync(fd, buffer) !== stat.size) throw new Error('File changed.');
+    return buffer.toString('utf8', 0, stat.size);
+  } finally { closeSync(fd); }
+}
+
+function write(path: string, contents: string): void {
+  const temp = path + '.' + randomUUID() + '.tmp';
+  try {
+    mkdirSync(dirname(path), {recursive: true, mode: 0o700});
+    writeFileSync(temp, contents, {flag: 'wx', mode: 0o600});
+    renameSync(temp, path);
+  } catch {
+    try { unlinkSync(temp); } catch { /* No unfinished file. */ }
+    throw new Error('Could not save preferences. Check free space and access to your settings folder, then retry.');
+  }
+}
+
+/** Only nonsecret preferences cross channels. Credentials and controller state stay in their profiles. */
+export function loadPreferences(directory: string) {
+  try { return {value: importPreferences(readSmallFile(join(directory, 'preferences.json'))), warning: ''}; }
+  catch (error) {
+    const missing = error instanceof Error && 'code' in error && error.code === 'ENOENT';
+    return {value: defaults, warning: missing ? '' :
+      'Could not load preferences. Defaults are in use. Import a saved copy or restore defaults.'};
+  }
+}
+
+export function savePreferences(directory: string, value: Preferences): void {
+  write(join(directory, 'preferences.json'), exportPreferences(value));
+}
+
+type WindowName = 'studio' | 'study';
+/** A closed Light study still has its own placement. Only forget these two files. */
+export function clearPlacements(directory: string): void {
+  for (const name of ['studio-window.json', 'study-window.json']) {
+    try { unlinkSync(join(directory, name)); }
+    catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
+        throw new Error('Could not reset window positions. Check access to your profile and retry.');
+      }
+    }
+  }
+}
+
+export function savePlacement(directory: string, name: WindowName, placement: Placement): void {
+  write(join(directory, name + '-window.json'), JSON.stringify(placement));
+}
+
+export function loadPlacement(directory: string, name: WindowName): Placement | undefined {
+  try {
+    const p: unknown = JSON.parse(readSmallFile(join(directory, name + '-window.json')));
+    if (!p || typeof p !== 'object' || !('maximized' in p) || typeof p.maximized !== 'boolean' ||
+        !('x' in p) || typeof p.x !== 'number' || !('y' in p) || typeof p.y !== 'number' ||
+        !('width' in p) || typeof p.width !== 'number' || !('height' in p) || typeof p.height !== 'number' ||
+        ![p.x, p.y, p.width, p.height].every(Number.isSafeInteger) || p.width <= 0 || p.height <= 0) return;
+    return {x: p.x, y: p.y, width: p.width, height: p.height, maximized: p.maximized};
+  } catch { return undefined; }
+}
+
+export function restorePlacement(saved: Placement | undefined, primary: Bounds, areas: readonly Bounds[]) {
+  let screen = primary;
+  let coverage = 0;
+  if (saved) {
+    for (const area of areas) {
+      const dx = Math.min(area.x + area.width, saved.x + saved.width) - Math.max(area.x, saved.x);
+      const dy = Math.min(area.y + area.height, saved.y + saved.height) - Math.max(area.y, saved.y);
+      if (dx > 0 && dy > 0 && dx * dy > coverage) {
+        screen = area;
+        coverage = dx * dy;
+      }
+    }
+  }
+  const width = Math.min(screen.width, Math.max(800, saved?.width ?? 1440));
+  const height = Math.min(screen.height, Math.max(560, saved?.height ?? 938));
+  const x = saved && coverage ? Math.max(screen.x, Math.min(saved.x, screen.x + screen.width - width))
+    : screen.x + Math.floor((screen.width - width) / 2);
+  const y = saved && coverage ? Math.max(screen.y, Math.min(saved.y, screen.y + screen.height - height))
+    : screen.y + Math.floor((screen.height - height) / 2);
+  return {x, y, width, height, minWidth: Math.min(800, screen.width), minHeight: Math.min(560, screen.height)};
+}

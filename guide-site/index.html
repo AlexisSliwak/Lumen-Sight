@@ -225,7 +225,7 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
             </article>
 
             <article id="run-panel-10" role="tabpanel" aria-labelledby="run-tab-10" data-run-panel="10" hidden>
-              <div class="panel-heading"><h3>Review and operate</h3><p>In Overview, select Request Shadow. Wait for the applied mode. Check the plan, rays, occupancy and each light’s reported and desired states. An Owner can choose Activate when all readiness checks pass. During a coordinator outage, select Pause locally on the bound Owner desktop. Wait for Local Shadow and the confirmed configuration number. Check the reported state of each light after sync. Pausing automation does not switch off every light. Desktop-only route: leave an unpaired home in draft. Check Application → Installation diagnostics. Stop the private stack in Services or the development stack with <code>docker compose -f server/docker-compose.yml down</code>. The controller runs separately.</p></div>
+              <div class="panel-heading"><h3>Review and operate</h3><p>Use Go to (Ctrl+K or ⌘K) to find a property, or search the open property for a light, activation zone, camera or occupancy section by name or ID. Searching and selecting a match never switches a light. In Overview, select Request Shadow. Wait for the applied mode. Check the plan, rays, occupancy and each light’s reported and desired states. An Owner can choose Activate when all readiness checks pass. During a coordinator outage, select Pause locally on the bound Owner desktop. Wait for Local Shadow and the confirmed configuration number. Check the reported state of each light after sync. Pausing automation does not switch off every light. Desktop-only route: leave an unpaired home in draft. Check Application → Installation diagnostics. Stop the private stack in Services or the development stack with <code>docker compose -f server/docker-compose.yml down</code>. The controller runs separately.</p></div>
               <label class="run-done"><input type="checkbox" data-run-check="10"><span>Verify the edge’s applied mode before leaving the property.</span></label>
             </article>
           </div>
@@ -246,13 +246,17 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
         </div>
         <div class="steps">
           <article class="step-card dark-card"><h3>Open LumenSight</h3><p>Extract the entire x64 or ARM64 desktop archive and launch LumenSight. For the native editor alone, use the MSI on Windows, PKG on macOS, or DEB/RPM on Linux. Open LumenSight Editor from your applications menu.</p></article>
-          <article class="step-card cyan-card"><h3>Open operator guide</h3><p>Choose Application → Open operator guide. The guide opens on 127.0.0.1 in your browser. Stop guide closes that local server.</p></article>
-          <article class="step-card paper-card"><h3>Installation diagnostics</h3><p>Under Application inspect the editor, guide, private runtime, and update feed. The installed app never builds the source tree.</p></article>
+          <article class="step-card cyan-card"><h3>Open operator guide</h3><p>Choose Application → Operator guide in Studio or Open operator guide in the native workspace. The guide opens on 127.0.0.1 in your browser. Stop local guide or Stop guide closes that server.</p></article>
+          <article class="step-card paper-card"><h3>Installation diagnostics</h3><p>Under Application inspect the editor, guide, private runtime, and update feed. The installed app never builds the source tree. Open Get help from your Owner to copy a support template without a GitHub account. On a phone, choose Share support template in Settings.</p></article>
         </div>
         <div class="success-strip"><div>
-            <p>For Electron, use GitHub Releases and verify the new archive. For the separate editor, choose Check for updates to inspect the local feed. Open update installer asks for confirmation. These packages are intentionally unsigned or ad hoc signed.</p>
+            <p>In Studio, choose Application → Stable or Nightly → Check for updates. Confirm Install and select a new folder. Close the old copy, open the new one and check the running version. A pending switch still runs the original build. These packages are intentionally unsigned or ad hoc signed.</p>
             <details>
-              <summary>Update and installer behavior</summary>
+              <summary>Channels, settings and installer behavior</summary>
+              <p>Stable is the default. Automatic checks contact GitHub only after you opt in. Choose separate alerts for versions, connectivity and automation. Export, import or restore preferences without changing accounts, saved passes or property data. Use Report a bug or Suggest an improvement to review a draft before sending.</p>
+              <p>For a private release, sign in to GitHub in a browser. Keep the archive, <code>build.json</code> and <code>SHA256SUMS</code> together. Choose Verify a local release, compare the commit independently and extract the complete archive to a fresh folder.</p>
+              <p>On the phone, open Settings to check either channel. Download phone source gives you the matching source archive. Verify it and follow <code>docs/mobile.md</code> on a computer. A signed store build requires a configured distribution track.</p>
+              <p>In the separate native editor, choose Check for updates to inspect the local feed. Open update installer asks for confirmation.</p>
               <p>Check for updates reads the current feed on demand. The native updater reads <code>%ProgramData%\LumenSight\UpdateFeed</code>, <code>/Library/Application Support/LumenSight/UpdateFeed</code>, or <code>/var/lib/lumensight/update-feed</code>.</p>
               <p>Before handoff, Lumen rechecks the manifest, takes a single-update lock, copies the selected package to the OS-standard user cache, and verifies its size and SHA-256. Wrong-platform, wrong-architecture, missing, corrupt, older, malformed, symlinked, and path-traversing artifacts are rejected.</p>
               <p>After confirmation, Windows uses MSI, macOS opens the PKG in Installer, and Linux invokes the matching DEB or RPM package manager with its visible privilege prompt. Save your layouts before completing installation.</p>
@@ -307,6 +311,14 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
           <article class="step-card cyan-card"><h3>Claim one edge</h3><p>Home creation is intentionally empty. The control plane creates a deterministic empty schema-v3 snapshot with no sample camera, person, light zone, or fixture. The edge does not assume a seeded <code>/var/lib/lumensight/world</code>. Generate edge code issues a short-lived claim. Before replacing a writer, choose Release edge while the old edge is reachable.</p></article>
           <article class="step-card dark-card"><h3>Review in Shadow</h3><p>In the native editor Workspace, choose Open property model. Publish the confirmed records from Inspector → Managed Home Schema. Choose Use shadow mode before Activate automation. In Electron, use Request Shadow and Activate. Wait for the controller to apply the request.</p></article>
         </div>
+        <div class="success-strip"><div>
+          <details>
+            <summary>Manage your account and devices</summary>
+            <p>In Studio, open Account → Account details. On the phone, open Settings → Load account details. Active sessions shows your sign-ins. Confirm before signing out another device. Export personal data to a trusted destination.</p>
+            <p>To hand over a property, use Invite Owner. The recipient must sign in with the matching email and choose Accept invitation. Refresh the account before you continue.</p>
+            <p>Review account deletion lists every affected household and property. A sole Owner must arrange a successor for shared households. Release paired controllers before deleting a private household. Deletion ends all sessions. Device files, local passes and backups stay on their devices.</p>
+          </details>
+        </div></div>
         <div class="target-map">
           <div class="target-heading">
             <span>FIXED CAMERAS</span>
@@ -876,6 +888,8 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
               <li>Hidden objects are translucent references ignored by viewport picking. Use each object's visibility action, <b>SHOW ALL HIDDEN</b>, or <kbd>Alt+H</kbd>. Click anywhere on nested folders to reliably expand or collapse them.</li>
               <li>Open <b>View → Graphics Options</b> to choose the <b>Auto</b>, <b>Vulkan</b>, or <b>Portable</b> backend, automatic or explicit <b>GPU Device</b>, VSync/Low Latency/Uncapped <b>Presentation</b>, display/fixed/custom/unlimited <b>Frame Cap</b>, one to three <b>Frames in Flight</b>, 50–200% <b>Render Scale</b>, Off/2x/4x/8x <b>MSAA</b>, and automatic or 75–200% <b>UI Scale</b>. Performance, Balanced, and Quality presets provide starting points; <b>Apply</b>/<b>Revert</b> makes reconfiguration transactional.</li>
               <li>Enable <b>SHOW FRAMERATE</b> and choose <b>TOP LEFT</b>, <b>TOP RIGHT</b>, <b>BOTTOM LEFT</b>, or <b>BOTTOM RIGHT</b>. Live telemetry reports effective backend/GPU, fallback reason, CPU/GPU frame time, current scene vertices and draw count, and explicitly labeled lifetime uploads. Per-user settings live in versioned <code>editor-preferences.ini</code>, never in a <code>*.lumenworld</code> project.</li>
+              <li>Use <b>View → Find Object</b> to search names, types and collections. Press Enter to focus a match. Open <b>File → Recent layouts</b> to return to a local project. Clearing the list keeps your files.</li>
+              <li>After an interruption, choose <b>Open local editor → File → Recover draft</b>. Save the unsaved copy under a new name. This leaves the installed property untouched.</li>
               <li>Use <b>File → Save</b>, <b>Save As</b>, or <b>Open Layout</b> for checksummed <code>*.lumenworld</code> folders. Opening a schema-v1 or schema-v2 layout creates an available <code>-v3.lumenworld</code> sibling and edits that copy; the source remains untouched. <b>New Default Home</b> restores the floor, ceiling, four wall assemblies, teal door, camera, person, and light zone only for the local creative demo; newly created managed homes always use the empty schema-v3 template.</li>
             </ol>
           </article>

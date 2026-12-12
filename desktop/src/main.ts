@@ -1,8 +1,11 @@
-import {app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, session, shell, type Session} from 'electron';
+import {app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, screen, session, shell, type Session} from 'electron';
 import {mkdtempSync} from 'node:fs';
-import {readFile, readdir} from 'node:fs/promises';
+import {readFile, readdir, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname, join} from 'node:path';
+import {clearPlacements, loadPlacement, restorePlacement, savePlacement} from '../../dist/cli/services/studio-settings.js';
+import {feedbackUrl, releasesUrl} from '../../shared/releases';
+import {SettingsDesk} from './settings-desk';
 import type {Feed, HomeLiveConnectionState, RuntimeSnapshot, StudioReply, StudioSnapshot, StudioState} from './contracts';
 import {ServiceDesk} from './services';
 
@@ -60,12 +63,26 @@ async function serve(partition: Session, studyOnly: boolean) {
   });
 }
 
+function geometry(saved?: ReturnType<typeof loadPlacement>) {
+  return restorePlacement(saved, screen.getPrimaryDisplay().workArea, screen.getAllDisplays().map(d => d.workArea));
+}
+
+function resetWindow(win: BrowserWindow | undefined) {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMaximized()) win.unmaximize();
+  const {x, y, width, height} = geometry();
+  win.setBounds({x, y, width, height});
+}
+
 function windowFor(studyOnly: boolean): BrowserWindow {
+  const directory = app.getPath('userData');
+  const name = studyOnly ? 'study' : 'studio';
+  const saved = loadPlacement(directory, name);
   const win = new BrowserWindow({
     title: studyOnly ? productName + ' · Light study' : productName,
     icon,
-    width: 1440, height: 938, useContentSize: true, backgroundColor: '#101617',
-    show: false, minWidth: testing ? 320 : 800, minHeight: 560,
+    ...geometry(saved), ...(testing ? {minWidth: 320} : {}),
+    backgroundColor: '#101617', show: false,
     webPreferences: {
       partition: studyOnly ? 'study' : 'studio',
       ...(studyOnly ? {} : {preload: join(__dirname, 'preload.cjs')}),
@@ -74,6 +91,20 @@ function windowFor(studyOnly: boolean): BrowserWindow {
     },
   });
   win.setMenu(null);
+  if (saved?.maximized) win.maximize();
+  let timer: NodeJS.Timeout | undefined;
+  const remember = () => {
+    clearTimeout(timer);
+    if (win.isDestroyed()) return;
+    try { savePlacement(directory, name, {...win.getNormalBounds(), maximized: win.isMaximized()}); }
+    catch { /* A read-only profile must still be able to close the window. */ }
+  };
+  const schedule = () => { clearTimeout(timer); timer = setTimeout(remember, 350); };
+  win.on('resize', schedule);
+  win.on('move', schedule);
+  win.on('maximize', schedule);
+  win.on('unmaximize', schedule);
+  win.on('close', remember);
   // Both channels share the static HTML title. Keep the native channel label.
   win.on('page-title-updated', event => event.preventDefault());
   win.webContents.setWindowOpenHandler(() => ({action: 'deny'}));
@@ -110,17 +141,34 @@ function string(value: unknown): string {
   return value;
 }
 
+async function saveJson(win: BrowserWindow, name: string, contents: string): Promise<string | undefined> {
+  const selection = await dialog.showSaveDialog(win, {
+    title: 'Save a private copy', defaultPath: name + '.json', filters: [{name: 'JSON', extensions: ['json']}],
+  });
+  if (selection.canceled || !selection.filePath) return;
+  if (!selection.filePath.toLowerCase().endsWith('.json')) throw new Error('Choose a file name ending in .json.');
+  try {
+    await writeFile(selection.filePath, contents, {mode: 0o600, flag: 'wx'});
+  } catch {
+    throw new Error('Choose a new file name in a folder you can write to. Existing files are kept.');
+  }
+  return selection.filePath;
+}
+
 async function start() {
   if (process.platform === 'darwin') app.dock?.setIcon(icon);
   const {createDesktopRuntime, decodeDesktopRequest} = await import('../../dist/cli/desktop-service.js');
   await Promise.all([serve(session.fromPartition('study'), true), serve(session.fromPartition('studio'), false)]);
-  const runtime = await createDesktopRuntime(undefined, async () => {
-    await shell.openExternal('https://github.com/AlexisSliwak/Lumen-Sight/releases' + (nightly ? '' : '/latest'));
-    return 'The download page opened in your browser. Verify SHA256SUMS before replacing the desktop application.';
-  });
+  const runtime = await createDesktopRuntime(undefined, archive => saveJson(win, 'LumenSight-Account', archive));
   if (version.split('-')[0] !== runtime.version) throw new Error('Desktop and engine versions disagree.');
   const {workspace} = runtime;
   const win = windowFor(false);
+  const settings = new SettingsDesk(win, nightly ? dirname(runtime.paths.config) : runtime.paths.config,
+    version, (name, contents) => saveJson(win, name, contents), () => {
+      clearPlacements(app.getPath('userData'));
+      resetWindow(win);
+      resetWindow(study);
+    });
   const desk = new ServiceDesk(win, runtime.paths.config, version);
   let subscription: {stop(): void} | undefined;
   let activeHome = '';
@@ -182,10 +230,18 @@ async function start() {
       finally { pending = false; }
     });
   }
+  handle('settings', (action, value) => settings.request(action, value));
+  handle('support', async kind => {
+    if (kind !== 'bug' && kind !== 'idea' && kind !== 'releases') throw new Error('Choose a support destination.');
+    const url = kind === 'releases' ? releasesUrl : feedbackUrl(kind, version, process.platform);
+    try { await shell.openExternal(url); }
+    catch { throw new Error('Could not open a browser. Check your default browser and try again.'); }
+  });
   handle('workspace', async (input): Promise<StudioState> => {
     const {key, home, target, fields} = decodeDesktopRequest(JSON.stringify(input));
+    if (key === 'install' || key === 'check') throw new Error('Select Application to manage desktop updates.');
     const prior = workspace.lastSnapshot;
-    if (key === 'logout' || key === 'server') desk.forgetRailway();
+    if (key === 'logout' || key === 'server' || key === 'deleteAccount') desk.forgetRailway();
     try {
       const page = await workspace.request(key, home, target, fields);
       const snapshot = workspace.lastSnapshot;

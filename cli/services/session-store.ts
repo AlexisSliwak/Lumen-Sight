@@ -517,6 +517,15 @@ export class SessionStore {
     }
   }
 
+  /** A delayed deletion receipt must never sign out a newer login or another server. */
+  async clearIfCurrent(expected: Pick<CliSession, 'endpoint' | 'authGeneration'>): Promise<void> {
+    await this.#locked(async () => {
+      const current = await this.#load(expected.endpoint);
+      if (current.endpoint !== expected.endpoint || current.authGeneration !== expected.authGeneration) return;
+      await this.#save({endpoint: expected.endpoint, authGeneration: randomUUID()});
+    });
+  }
+
   async clear(defaultEndpoint: string): Promise<void> {
     await this.save({endpoint: defaultEndpoint, authGeneration: randomUUID()});
   }

@@ -23,6 +23,8 @@ async function artifacts(t,tag) {
   const feed = join(input,'feed');
   const {version,nightly} = releaseVersion(base,tag);
   await mkdir(desktop,{recursive:true});
+  const phone = `LumenSight-Mobile-${version}-source.tar.gz`;
+  await writeFile(join(input,phone),phone);
   for (const platform of targets) {
     for (const arch of cpus) {
       const name = desktopArchive(version,platform,arch);
@@ -47,7 +49,7 @@ async function artifacts(t,tag) {
     await writeFile(join(dir,'CHANGELOG.md'),'## ' + base + '\n\n- Fixture\n');
     execFileSync(process.execPath,[join(dir,'scripts','publish.mjs'),'--input',files,'--feed',feed,'--require-complete']);
   }
-  return {input,output,desktop,feed,run:() => collectAssets({base,tag,sha,input,output})};
+  return {input,output,desktop,feed,run:() => collectAssets({base,tag,sha,input,output,mobile:input})};
 }
 
 test('channel derives only from the exact package version and a valid immutable tag', () => {
@@ -65,13 +67,14 @@ for (const tag of ['v'+base,preview]) {
     const {run,output} = await artifacts(t,tag);
     await run();
     const list = (await readFile(join(output,'SHA256SUMS'),'utf8')).trim().split('\n');
-    assert.equal(list.length,tag === preview ? 7 : 16);
+    assert.equal(list.length,tag === preview ? 8 : 17);
     for (const line of list) {
       const [expected,name] = line.split('  ');
       assert.equal(digest(await readFile(join(output,name))), expected);
     }
     const files = await readdir(output);
     assert.equal(files.length,list.length+1);
+    assert.ok(files.includes('LumenSight-Mobile-' + tag.slice(1) + '-source.tar.gz'));
     assert.equal(files.includes('manifest.json'),tag !== preview);
     assert.equal(files.filter(file => file.startsWith('LumenSight-Desktop-')).length,6);
     const info = JSON.parse(await readFile(join(output,'build.json'),'utf8'));

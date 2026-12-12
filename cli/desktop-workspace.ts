@@ -1,7 +1,9 @@
+import {deletionBlocked, householdImpact} from '../shared/account.js';
 import type {HomeSummary, LightRuntimeState, RuntimeSnapshot} from '../shared/contracts.js';
 import type {HttpControlPlaneClient, ManagedHomeClient} from './services/control-plane.js';
 
-export type DesktopClient = ManagedHomeClient & Pick<HttpControlPlaneClient, 'registerOwner' | 'signInFromDesktop'>;
+export type DesktopClient = ManagedHomeClient & Pick<HttpControlPlaneClient, 'registerOwner' | 'signInFromDesktop' |
+  'account' | 'exportAccount' | 'revokeSession' | 'deleteAccount' | 'inviteOwner' | 'acceptInvitation'>;
 type Fields = Readonly<Record<string, string>>;
 export interface Input {
   key: string;
@@ -18,10 +20,11 @@ export interface Action {
   target?: string;
   confirm?: string;
 }
-interface Row {title: string; detail?: string; actions?: Action[]}
+interface Row {id?: string; title: string; detail?: string; actions?: Action[]}
 export interface Page {title: string; description?: string; rows?: Row[]; actions?: Action[]; healthy?: boolean}
 interface Services {
   connect(endpoint: string): DesktopClient;
+  saveAccount?(archive: string): Promise<string | undefined>;
   guide(): Promise<string>;
   stopGuide(): Promise<void>;
   diagnostics(): Promise<{description: string; healthy: boolean}>;
@@ -142,8 +145,66 @@ export class DesktopWorkspace {
         return this.#signedIn ? this.#properties() : this.#account();
       case 'account': return this.#account();
       case 'identity': {
-        const user = await client.whoami();
-        return view(user.email, user.memberships.map(m => `${m.householdName} · ${m.role} · ${m.householdId}`).join('\n'));
+        const user = await client.account();
+        return {title: user.email, description: 'Review your households, download a private copy of your activity or manage sign-ins.',
+          actions: [action('sessions', 'Active sessions'), action('exportAccount', 'Export personal data', {
+            target: user.review, confirm: 'Save your email, memberships, session dates and retained activity as a private JSON file? Store it somewhere safe.',
+          }), action('acceptInvite', 'Accept invitation', {fields: [secret('invitation', 'One-time invitation')],
+            confirm: 'Accept this household invitation, including Owner responsibilities if offered?'}),
+          action('reviewDeletion', 'Review account deletion')],
+          rows: user.households.map(h => ({title: h.name + ' · ' + h.role,
+            detail: [h.id, ...h.properties.map(p => p.name)].join('\n'),
+            actions: h.role === 'owner' ? [action('inviteOwner', 'Invite Owner', {target: h.id, fields: [email],
+              confirm: 'Give another person full Owner control of ' + h.name + ' when they accept the invitation?'})] : []}))};
+      }
+      case 'sessions': {
+        const user = await client.account();
+        return {title: 'Active sessions', description: user.email + ' · Session types are reported by the client.',
+          actions: [action('sessions', 'Refresh sessions'), action('identity', 'Account details')],
+          rows: user.sessions.map(s => ({title: (s.current ? 'This device · ' : '') + s.client,
+            detail: 'Signed in ' + new Date(s.createdAt).toLocaleString() + '\nExpires ' + new Date(s.expiresAt).toLocaleString(),
+            actions: s.current ? [] : [action('revokeSession', 'Sign out device', {target: s.id,
+              confirm: 'End this ' + s.client + ' session started ' + new Date(s.createdAt).toLocaleString() + '?'})]}))};
+      }
+      case 'revokeSession':
+        await client.revokeSession(target);
+        return view('Device signed out', 'The coordinator revoked this session.', [action('sessions', 'Active sessions')]);
+      case 'exportAccount': {
+        if (!this.services.saveAccount) throw new Error('Open the desktop application to save an export.');
+        const saved = await this.services.saveAccount(await client.exportAccount(target));
+        return view(saved ? 'Personal data saved' : 'Export cancelled', saved ?? 'No file was written.', [action('identity', 'Account details')]);
+      }
+      case 'inviteOwner':
+        return view('Private Owner invitation', (await client.inviteOwner(target, required(input, 'email'))) +
+          '\nShare this one-time code privately. It expires in seven days. The recipient must accept it in Account details.',
+          [action('identity', 'Account details')]);
+      case 'acceptInvite':
+        await client.acceptInvitation(required(input, 'invitation'));
+        return view('Invitation accepted', 'Your household access has been updated.', [action('identity', 'Account details'), homesNav]);
+      case 'reviewDeletion': {
+        const user = await client.account();
+        const removed = user.households.filter(h => h.outcome === 'remove');
+        const names = removed.map(h => [h.name, ...h.properties.map(p => p.name)].join(' · '));
+        const actions = [action('identity', 'Back to account')];
+        if (!deletionBlocked(user)) actions.push(action('deleteAccount', 'Delete account permanently', {
+          target: user.review, fields: [field('email', 'Type your account email'), password, code],
+          confirm: ['Permanently delete ' + user.email + ' and sign out every session?',
+            ...(names.length ? ['These households and properties will also be removed', ...names] : [])].join('\n'),
+        }));
+        return {title: 'Review account deletion', actions,
+          description: 'All sessions and invitations end. Export your data first. Shared properties stay with their other Owners. Local files and controller data remain on their devices.',
+          rows: user.households.map(h => ({title: h.name, detail: [householdImpact(h),
+            ...h.properties.map(p => p.name + (p.paired ? ' · controller paired' : ''))].join('\n')}))};
+      }
+      case 'deleteAccount': {
+        const {cleanupPending} = await client.deleteAccount(target, required(input, 'email'), required(input, 'password'), required(input, 'code'));
+        this.#pauses.clear();
+        this.#home = undefined;
+        this.#snapshot = undefined;
+        this.#signedIn = false;
+        return view('Account deleted', cleanupPending
+          ? 'All sessions ended. Unlock the credential store and reopen Account to remove local credentials.'
+          : 'All coordinator sessions have ended.', [accountNav]);
       }
       case 'server': {
         const endpoint = desktopEndpoint(required(input, 'endpoint'));
@@ -276,7 +337,7 @@ export class DesktopWorkspace {
             field('camera', 'Authored camera ID'), field('name', 'Display name', {optional: true}), secret('source', 'ONVIF or RTSP address'),
             field('user', 'Username', {optional: true}), field('password', 'Camera password', {kind: 'secret', optional: true}),
             choice('profile', 'Profile', ['Automatic', 'T', 'S', 'manual']), field('profileToken', 'Profile token', {optional: true, kind: 'secret'})]})] : [],
-          rows: cameras.map(c => ({title: c.name, detail: `${c.id} · ${c.sourceKind}/${c.profile} · ${c.inferenceFps} fps · Last frame: ${c.lastFrameAt ?? 'never'}\n${c.state} · ${c.eyeCalibrated ? 'eye height calibrated' : c.calibrated ? 'floor only' : 'uncalibrated'} · ${c.calibrationStatus ?? 'no receipt'}${c.calibrationError ? ' · ' + c.calibrationError : ''}\nCloud permission ${c.cloudInferenceEnabled ? 'on' : 'off'} · Processing ${c.cloudInferenceActive == null ? 'unknown' : c.cloudInferenceActive ? 'in cloud' : 'local'}`,
+          rows: cameras.map(c => ({id: c.id, title: c.name, detail: `${c.id} · ${c.sourceKind}/${c.profile} · ${c.inferenceFps} fps · Last frame: ${c.lastFrameAt ?? 'never'}\n${c.state} · ${c.eyeCalibrated ? 'eye height calibrated' : c.calibrated ? 'floor only' : 'uncalibrated'} · ${c.calibrationStatus ?? 'no receipt'}${c.calibrationError ? ' · ' + c.calibrationError : ''}\nCloud permission ${c.cloudInferenceEnabled ? 'on' : 'off'} · Processing ${c.cloudInferenceActive == null ? 'unknown' : c.cloudInferenceActive ? 'in cloud' : 'local'}`,
             actions: manage ? [action('calibrate', 'Calibrate', {target: c.id, fields: [field('points', '640 px image X, Y, world X, Z, optional height Y in metres (one row per marker)', {kind: 'multiline'}), field('floor', 'Floor height (m)'), field('forward', 'Camera forward (X, Y, Z)'), choice('policy', 'Visibility', ['reachable', 'in_view'])]}),
               ...(owner ? [action(c.cloudInferenceEnabled ? 'cloud-off' : 'cloud-on', c.cloudInferenceEnabled ? 'Disable cloud inference' : 'Allow cloud inference', {target: c.id, confirm: 'Change encrypted cloud inference consent for this camera?'})] : []),
               action('remove', 'Remove binding', {target: c.id, confirm: 'Remove this camera binding?'})] : []}))};
@@ -314,7 +375,7 @@ export class DesktopWorkspace {
       case 'occupancy': {
         const sections = await client.listOccupancy(id);
         return {title: 'Occupancy', description: sections.length ? '' : 'No sections reported.', rows: sections.map(s => ({
-          title: s.name, detail: `${s.count} people · ${s.confidence} · ${s.kind}` +
+          id: s.sectionId, title: s.name, detail: `${s.count} people · ${s.confidence} · ${s.kind}` +
             `\n${s.uncertainCount ?? 'Unknown'} uncertain · ${s.coverage ?? 'unknown'} coverage` +
             (s.coverageUncertain ? ' · Coverage uncertain' : ''),
           actions: manage ? [action('clear', 'Clear count', {target: s.sectionId, confirm: 'Queue a correction to zero for this section?'})] : []}))};

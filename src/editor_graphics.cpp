@@ -8,6 +8,7 @@
 #include <cctype>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -589,9 +590,10 @@ GraphicsPreferencesLoadResult loadGraphicsPreferences(
     return parseGraphicsPreferences(content.str(), std::move(defaults));
 }
 
-void saveGraphicsPreferences(
-    const std::filesystem::path& path,
-    const GraphicsPreferences& preferences) {
+namespace {
+
+void savePreferenceText(
+    const std::filesystem::path& path, const std::string& content) {
     const std::filesystem::path parent = path.parent_path();
     if (!parent.empty()) {
         std::error_code error;
@@ -602,14 +604,17 @@ void saveGraphicsPreferences(
                 + ": " + error.message());
         }
     }
-    const std::filesystem::path temporary = detail::withSuffix(path, ".tmp");
+    // Different properties may have editors open in the same profile.
+    std::random_device random;
+    std::ostringstream suffix;
+    suffix << '.' << random() << '.' << random() << ".tmp";
+    const auto temporary = detail::withSuffix(path, suffix.str());
     {
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         if (!output) {
             throw std::runtime_error(
                 "Could not write preferences to " + detail::pathToUtf8(temporary));
         }
-        const std::string content = serializeGraphicsPreferences(preferences);
         output.write(content.data(), static_cast<std::streamsize>(content.size()));
         output.flush();
         if (!output) {
@@ -626,6 +631,109 @@ void saveGraphicsPreferences(
         std::filesystem::remove(temporary, ignored);
         throw;
     }
+}
+
+} // namespace
+
+void saveGraphicsPreferences(
+    const std::filesystem::path& path,
+    const GraphicsPreferences& preferences) {
+    savePreferenceText(path, serializeGraphicsPreferences(preferences));
+}
+
+EditorBounds fitEditorWindow(
+    const std::optional<EditorBounds>& saved,
+    const std::vector<EditorBounds>& areas) {
+    using Wide = std::int64_t;
+    const EditorBounds bounds = saved.value_or(EditorBounds{});
+    const EditorBounds* screen = nullptr;
+    Wide coverage{};
+    for (const auto& area : areas) {
+        if (area.width <= 0 || area.height <= 0
+            || Wide{area.x} + area.width > std::numeric_limits<int>::max()
+            || Wide{area.y} + area.height > std::numeric_limits<int>::max()) continue;
+        if (!screen) screen = &area;
+        if (!saved) continue;
+        const Wide dx = std::min(Wide{bounds.x} + bounds.width, Wide{area.x} + area.width)
+            - std::max(bounds.x, area.x);
+        const Wide dy = std::min(Wide{bounds.y} + bounds.height, Wide{area.y} + area.height)
+            - std::max(bounds.y, area.y);
+        if (dx > 0 && dy > 0 && dx * dy > coverage) {
+            coverage = dx * dy;
+            screen = &area;
+        }
+    }
+    if (!screen) return {};
+    const int width = std::min(screen->width, std::max(1000, bounds.width));
+    const int height = std::min(screen->height, std::max(650, bounds.height));
+    return {
+        coverage > 0 ? std::clamp(bounds.x, screen->x, screen->x + screen->width - width)
+                     : screen->x + (screen->width - width) / 2,
+        coverage > 0 ? std::clamp(bounds.y, screen->y, screen->y + screen->height - height)
+                     : screen->y + (screen->height - height) / 2,
+        width, height,
+    };
+}
+
+std::optional<EditorLayout> loadEditorLayout(const std::filesystem::path& path) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(path, error)
+        || std::filesystem::file_size(path, error) > 512 || error) return {};
+    std::ifstream input(path, std::ios::binary);
+    EditorLayout result;
+    auto& bounds = result.normal;
+    std::string header;
+    if (!(input >> header >> bounds.x >> bounds.y >> bounds.width >> bounds.height
+            >> result.maximized >> result.outliner >> result.inspector >> result.timeline
+            >> result.liveState >> result.options)
+        || header != "LumenSight-window-v1" || bounds.width <= 0 || bounds.height <= 0
+        || !(input >> std::ws).eof()) return {};
+    return result;
+}
+
+void saveEditorLayout(const std::filesystem::path& path, const EditorLayout& layout) {
+    std::ostringstream text;
+    const auto& bounds = layout.normal;
+    text << "LumenSight-window-v1 " << bounds.x << ' ' << bounds.y << ' '
+         << bounds.width << ' ' << bounds.height << ' ' << layout.maximized << ' '
+         << layout.outliner << ' ' << layout.inspector << ' ' << layout.timeline << ' '
+         << layout.liveState << ' ' << layout.options << '\n';
+    savePreferenceText(path, text.str());
+}
+
+std::vector<std::filesystem::path> recentLayouts(const std::filesystem::path& list) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(list, error)
+        || std::filesystem::file_size(list, error) > 64 * 1024 || error) return {};
+    std::ifstream input(list, std::ios::binary);
+    std::vector<std::filesystem::path> result;
+    for (std::string line; result.size() < 10 && std::getline(input, line);) {
+        if (line.size() > 4096 || line.find_first_of("\r\0", 0, 2) != std::string::npos) continue;
+        try {
+            const auto* first = reinterpret_cast<const char8_t*>(line.data());
+            const std::filesystem::path path{std::u8string(first, line.size())};
+            if (path.is_absolute() && path.extension() == ".lumenworld"
+                && std::find(result.begin(), result.end(), path) == result.end()) result.push_back(path);
+        } catch (const std::filesystem::filesystem_error&) {
+            // Ignore a path that cannot be represented on this device.
+        }
+    }
+    return result;
+}
+
+void rememberLayout(const std::filesystem::path& list, const std::filesystem::path& layout) {
+    const auto path = std::filesystem::absolute(layout).lexically_normal();
+    auto text = detail::pathToUtf8(path);
+    if (path.extension() != ".lumenworld" || text.size() > 4096
+        || text.find_first_of("\r\n\0", 0, 3) != std::string::npos) return;
+    text += '\n';
+    std::size_t count = 1;
+    for (const auto& previous : recentLayouts(list)) {
+        if (previous == path) continue;
+        text += detail::pathToUtf8(previous) + '\n';
+        if (++count == 10) break;
+    }
+    savePreferenceText(list, text);
 }
 
 std::string toString(GraphicsBackend value) {

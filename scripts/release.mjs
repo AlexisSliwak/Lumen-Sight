@@ -27,7 +27,7 @@ async function fingerprint(file) {
 }
 
 const platforms = {linux:['deb','rpm'], darwin:['pkg'], win32:['msi']};
-export async function collectAssets({base, tag, input, output, sha}) {
+export async function collectAssets({base, tag, input, output, sha, mobile}) {
   if (!/^[a-f0-9]{40}$/u.test(sha)) throw new Error('A full commit SHA is required.');
   const {version, nightly} = releaseVersion(base, tag);
   const desktop = join(input,'desktop');
@@ -42,7 +42,8 @@ export async function collectAssets({base, tag, input, output, sha}) {
     }
     for (const item of release.artifacts) installers.set(item.path,item);
   }
-  const files = [];
+  const phone = `LumenSight-Mobile-${version}-source.tar.gz`;
+  const files = [{name: phone, source: join(mobile, phone)}];
   for (const [platform, kinds] of Object.entries(platforms)) {
     for (const arch of ['x64','arm64']) {
       const name = desktopArchive(version,platform,arch);

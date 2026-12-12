@@ -384,6 +384,25 @@ void testVoxelPickingPreservesPrecision() {
             "a read-only managed primary action must not mutate a picked voxel");
 }
 
+void testDraftSchedule() {
+    lumen::DraftSchedule schedule;
+    const lumen::WorldSnapshot first{5, std::make_shared<const lumen::SpatialWorld>()};
+    const lumen::WorldSnapshot branch{5, std::make_shared<const lumen::SpatialWorld>()};
+    require(!schedule.due(first, 0) && !schedule.due(first, 2999) && schedule.due(first, 3000),
+        "recovery should wait until edits settle");
+    require(!schedule.due(first, 40000), "unchanged worlds must not be written again");
+    require(!schedule.due(branch, 40001) && schedule.due(branch, 43001),
+        "a different world with the same revision needs its own checkpoint");
+    for (std::uint64_t i = 0; i <= 30; ++i) {
+        const lumen::WorldSnapshot next{i, std::make_shared<const lumen::SpatialWorld>()};
+        require(schedule.due(next, 44000 + 1000 * i) == (i == 30),
+            "continuous editing should still get a checkpoint every thirty seconds");
+    }
+    require(!schedule.due(first, 90000) && !schedule.due(first, 10)
+            && !schedule.due(first, 3009) && schedule.due(first, 3010),
+        "a reset clock must not turn a debounce into an immediate write");
+}
+
 void testSavedStateSurvivesUndoBranches() {
     lumen::EditorApplication application(lumen::SpatialWorld{});
     const auto edit = [&](const std::string& value) {
@@ -419,6 +438,19 @@ void testSavedStateSurvivesUndoBranches() {
                 && lumen::WorldProjectStore::load(draft).labels.at("note") == "unpublished"
                 && application.dirty() && application.readOnly() && application.projectPath() == path,
             "a conflicted draft must be recoverable without granting write access or clearing unsaved edits");
+    require(!application.recoverDraft(draft) && application.managed() && application.readOnly(),
+        "a recovery must not replace a managed editor's bound world");
+    lumen::EditorApplication recovered(lumen::SpatialWorld{});
+    require(recovered.recoverDraft(draft) && recovered.dirty() && recovered.projectPath().empty()
+        && !recovered.managed() && !recovered.saveProject()
+        && recovered.snapshot().world->labels.at("note") == "unpublished",
+        "a recovered draft should reopen as an unsaved local copy");
+    const auto copy = path.parent_path() / "lumen-editor-recovered.lumenworld";
+    require(recovered.saveProjectAs(copy) && !recovered.dirty()
+        && lumen::WorldProjectStore::load(copy).labels.at("note") == "unpublished"
+        && lumen::WorldProjectStore::load(path).labels.at("note") == "saved",
+        "Save As must preserve the original world and all recovered edits");
+    std::filesystem::remove_all(copy);
     require(!application.saveDraft(draft / "manifest.json" / "invalid")
                 && application.dirty() && application.projectPath() == path,
             "a failed recovery must preserve both dirty status and active project");
@@ -1687,6 +1719,7 @@ int main() {
         testPaintingRejectsClippedVoxels();
         testOffAxisPickingUsesCameraDepth();
         testVoxelPickingPreservesPrecision();
+        testDraftSchedule();
         testSavedStateSurvivesUndoBranches();
         testRenderingSurvivesUndoBranches();
         testDefaultCameraFramesTheHome();

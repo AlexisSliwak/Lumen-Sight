@@ -63,9 +63,12 @@ They do not include compilers, CMake, vcpkg, source trees, or development
 dependencies.
 
 The [release workflow](../docs/releases.md) produces separate stable and
-nightly Electron archives. Verify `SHA256SUMS` and `build.json` from the
-same GitHub release. The separate native editor uses an unsigned local feed.
+nightly Electron archives and a matching phone source archive. Studio
+checks a chosen channel on demand and can verify and unpack a new copy
+after confirmation. Automatic checks require opt-in. For private or
+offline downloads verify `SHA256SUMS` and `build.json` from the same
+GitHub release. The separate native editor uses an unsigned local feed.
 Before installer handoff, the app rechecks its schema-versioned manifest,
 takes a single-update lock, stages into the OS-standard user cache, and
-verifies declared size and SHA-256. Public updates require signed manifests
+verifies declared size and SHA-256. Public unattended updates require signed manifests
 and signed/notarized packages.

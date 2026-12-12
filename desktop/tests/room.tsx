@@ -2,14 +2,16 @@
 // renderer transport. No account, controller or physical services are used.
 import {createRoot} from 'react-dom/client';
 import type {Dashboard, Feed, RoomPlan, RuntimeSnapshot, SightReport} from '../src/contracts';
+import {defaults} from '../../shared/preferences';
 import {Room} from '../src/room';
 
 type Trial = 'live' | 'empty' | 'no-eye' | 'legacy' | 'offline' | 'old-sight' | 'stale-plan' | 'lost-feedback' | 'missing-credential' | 'viewer';
 declare global {
   interface Window {
-    roomProbe: Pick<Dashboard, 'readiness' | 'plan' | 'sight' | 'watch' | 'request' | 'pause'>;
+    roomProbe: Pick<Dashboard, 'readiness' | 'plan' | 'sight' | 'watch' | 'request' | 'pause' | 'settings' | 'watchSettings'>;
     openOfflineRoom: () => Promise<void>;
     syncPause: (confirmed: boolean) => void;
+    removeLamp: () => void;
     tryRoom: (trial: Trial) => void;
   }
 }
@@ -39,8 +41,13 @@ function active(): RuntimeSnapshot {
     appliedLifecycle:'active', appliedConfigRevision:revision.configRevision}};
 }
 window.roomProbe = {
+  watchSettings() { return () => {}; },
+  async settings() {
+    return {value: defaults, phase: 'idle', progress: 0, info: null, warning: '', status: '',
+      checkedAt: null, failure: false, notification: ''};
+  },
   watch(listener) { stream = listener; return () => { stream = undefined; }; },
-  async request({key}) {
+  async request({key, home, target}) {
     const room = active();
     const page = {home:homeId, title:'Studio', signedIn:true, role:room.home.role,
       revision:room.configRevision, endpoint:'https://test.invalid', homeName:room.home.name, navigation:[]};
@@ -48,6 +55,11 @@ window.roomProbe = {
     if (key === 'start') return {...state, connection:'stopped',
       page:{...page, home:'', rows:[{title:page.homeName, actions:[{key:'select', label:'Open', target:homeId}]}]}};
     if (key === 'select') return {...state, connection:'reconnecting'};
+    if (key === 'cameras' || key === 'occupancy') {
+      if (home !== homeId || target !== (key === 'cameras' ? 'C1' : 'room')) throw new Error('Invalid result');
+      return {...state, connection:'reconnecting', page:{...page,
+        rows:[{id:'other', title:'Other item'}, {id:target, title:key === 'cameras' ? 'Wall' : 'Reading area'}]}};
+    }
     return {...state, connection:'reconnecting', localPause:paused ? 8 : null,
       page:{...page, failed:true, description:'Coordinator unavailable'}};
   },
@@ -102,7 +114,8 @@ function roomSnapshot(): RuntimeSnapshot {
     })),
     zones:zoneIds.map((id,i) => ({id,homeId,name:id,sectionId:'room',active:!i,
       transition:i ? 'off' : 'on',reasons:i ? [] : ['direct_visibility']})),
-    occupancy:[],
+    occupancy:[{homeId, sectionId:'room', name:'Reading area', count:0, updatedAt:stamp,
+      kind:'indoor', classification:'indoor', confidence:'confirmed', inferredOccupancyEnabled:false}],
   };
 }
 
@@ -122,6 +135,10 @@ window.openOfflineRoom = async () => {
   app.id = 'app';
   document.body.replaceChildren(app);
   await import('../src/renderer');
+};
+window.removeLamp = () => {
+  const snapshot = active();
+  stream?.({type: 'snapshot', home: homeId, localPause: null, snapshot: {...snapshot, lights:snapshot.lights.slice(0,1)}});
 };
 window.syncPause = confirmed => {
   stream?.({type:'state', home:homeId, state:'live'});

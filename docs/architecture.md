@@ -170,7 +170,8 @@ All clients use the same home-scoped authorization and runtime model:
 - `cli/` serves both the Electron workspace and the native editor. The latter
   uses a bounded private process pipe. The command harness is source-only.
   Stable and nightly sessions, service credentials, caches and editor recovery
-  directories are separate. The controller remains the only live world writer.
+  directories are separate. Window placement, panels and editor preferences
+  also use the running channel's profile. The controller remains the only live world writer.
 - The Services view uses Docker Compose with a fixed manifest or a project
   token restricted to one Railway environment. A local confirmation names
   the action and target. The app inspects the service again before acting.
@@ -181,6 +182,20 @@ All clients use the same home-scoped authorization and runtime model:
   under the New Architecture.
 - `lumen_editor_native --home <id> --endpoint <url>` shows the world plus
   immutable runtime overlays.
+
+Both clients use [the public account contract](../shared/account.ts).
+Session lists, revocation and personal export are scoped to the authenticated
+user. The coordinator computes household impact from the current directory.
+Deletion must verify fresh proof and the reviewed impact in a serialized
+operation. [Protocol v2](protocol.md#account-management) describes the checks.
+
+The native model editor remembers local file paths and normal window bounds
+in the device profile. Its single background writer checkpoints immutable
+edits after three quiet seconds or thirty seconds of continuous changes.
+A clean save, undo back to the saved world or confirmed discard retires
+the current automatic copy. The user can reopen an interrupted session as an
+unsaved local layout. This never writes to the installed world, publishes a
+revision or restores a server session.
 
 Home selection is local client state only. A request without an explicit
 server-side `home_id` is never authorized by a selected-home shortcut.
@@ -832,8 +847,10 @@ The editor verifies the local HEAD digest and revision before publishing.
 A stale base opens a three-way review of the original, the draft and the
 latest world. Resolve overlapping edits or export the draft. Missing writer
 proof makes the managed model read-only. A failed renderer reconfiguration
-preserves the current draft for portable recovery. Undo and redo remain
-available in the running editor. A restart recovers the saved model only.
+preserves the current draft for portable recovery. The editor checkpoints
+dirty snapshots after three quiet seconds or after 30 seconds of continuous
+editing, with at most one write in flight. Recovery opens a separate unsaved
+local copy and never publishes it. Undo and redo stay in the running editor.
 
 Dirty state and rendering/lighting caches compare immutable world snapshots,
 not revision numbers that can recur after undo and branching. A saved snapshot
@@ -950,7 +967,15 @@ Not implemented in 0.9:
 - raw-video recording; or
 - camera/reconstruction-created lights.
 
-Electron links to GitHub Releases for manual download and verification.
+Studio and the phone use [one release contract](../shared/releases.ts).
+New profiles select Stable. Automatic GitHub checks require opt-in.
+The selected channel is independent of the running version and of the
+notification categories. Studio validates the release metadata, checksum
+list, archive and contained app version before revealing a separate copy.
+A manually chosen folder gets an offline integrity check only. The phone
+locates the exact mobile source archive for its selected channel. See
+[Release operations](releases.md) for distribution limits and recovery.
+
 The native editor can consume an administrator-controlled local installer
 directory. The manifest is unsigned. Keep the source and its write access
 under operator control. Nightly archives never enter that feed.

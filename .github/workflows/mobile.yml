@@ -6,12 +6,14 @@ on:
   push:
     paths:
       - "mobile/**"
+      - "shared/**"
       - "scripts/ci/test-android-release.sh"
       - "protocol/**"
       - ".github/workflows/mobile.yml"
   pull_request:
     paths:
       - "mobile/**"
+      - "shared/**"
       - "scripts/ci/test-android-release.sh"
       - "protocol/**"
       - ".github/workflows/mobile.yml"

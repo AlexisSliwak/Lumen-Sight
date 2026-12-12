@@ -9,7 +9,10 @@ jest.mock("react-native-safe-area-context", () => ({
 }));
 import React from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
-import { Text, TextInput, StatusBar } from "react-native";
+import { Alert, Linking, Share, Switch, Text, TextInput, StatusBar } from "react-native";
+import { defaults, exportPreferences } from "../../shared/preferences";
+import type { AccountOverview } from "../../shared/account";
+import { mobileVersion } from "../src/preferences";
 import type { Runtime, Home } from "../src/models";
 import { Application } from "../src/App";
 import { Controller } from "../src/controller";
@@ -479,4 +482,128 @@ test("the current pass can be cancelled before native tracking supplies a frame"
   expect(c.mapping.passes("a")).toEqual([]);
   expect(button()?.props.disabled).toBe(true);
   await act(async () => { renderer?.unmount(); });
+});
+
+async function settingsFixture() {
+  const saved = new Map<string, string>();
+  const controller = new Controller({
+    async invoke(op, args = {}) {
+      if (op === 'credentials.read') return saved.get(String(args.key)) ?? null;
+      if (op === 'credentials.write') saved.set(String(args.key), String(args.value));
+      return null;
+    },
+    subscribe: () => () => undefined,
+  }, 'https://example.test');
+  const render = async () => {
+    let instance: ReactTestRenderer | undefined;
+    await act(async () => { instance = create(<Application controller={controller}/>); });
+    if (!instance) throw new Error('Missing renderer');
+    return instance;
+  };
+  const renderer = await render();
+  const press = async (accessibilityLabel: string) => {
+    const button = renderer.root.findByProps({accessibilityRole: 'button', accessibilityLabel});
+    expect(button.props.disabled).not.toBe(true);
+    await act(async () => { button.props.onPress(); });
+  };
+  const text = () => renderer.root.findAllByType(Text).map(c => c.props.children).flat().join(' ');
+  return {controller, renderer, saved, press, text};
+}
+
+test('signed-out Settings shows the running build, restores portable choices with consent and opens help', async () => {
+  const {renderer, saved, press, text} = await settingsFixture();
+  const share = jest.spyOn(Share, 'share').mockResolvedValue({action: Share.sharedAction, activityType: undefined});
+  const open = jest.spyOn(Linking, 'openURL').mockResolvedValue();
+  const dialog = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => buttons?.[1]?.onPress?.());
+  try {
+    await press('Settings');
+    expect(text()).toContain(mobileVersion);
+    expect(renderer.root.findAllByType(Switch)).toHaveLength(4);
+    expect(renderer.root.findByProps({accessibilityLabel: 'Stable', accessibilityRole: 'button'})
+      .props.accessibilityState.selected).toBe(true);
+    await press('Nightly');
+    expect(saved.get('lumen_preferences_v1')).toBe(exportPreferences({...defaults, channel: 'nightly'}));
+    await press('Export preferences');
+    expect(share).toHaveBeenLastCalledWith({message: exportPreferences({...defaults, channel: 'nightly'})});
+    const imported = exportPreferences({...defaults, automaticChecks: true, updateNotifications: false});
+    await press('Import preferences');
+    const paste = () => renderer.root.findByProps({accessibilityLabel: 'Preferences JSON'});
+    await act(async () => paste().props.onChangeText('private data'));
+    await press('Review import');
+    expect(text()).toMatch(/unedited JSON/);
+    expect(dialog).not.toHaveBeenCalled();
+    await act(async () => paste().props.onChangeText(imported));
+    await press('Review import');
+    expect(dialog.mock.calls[0]?.[1]).toMatch(/GitHub checks on/);
+    expect(saved.get('lumen_preferences_v1')).toBe(imported);
+    dialog.mockImplementationOnce((_title, _message, buttons) => buttons?.[0]?.onPress?.());
+    await press('Restore default preferences');
+    expect(saved.get('lumen_preferences_v1')).toBe(imported);
+    await press('Restore default preferences');
+    expect(saved.get('lumen_preferences_v1')).toBe(exportPreferences(defaults));
+    expect(saved.get('lumen_original_coordinator')).toBe('https://example.test');
+    await press('Open quick guide');
+    expect(text()).toContain('Shadow mode never switches a light');
+    await press('Share support template');
+    const template = share.mock.calls.at(-1)?.[0].message;
+    expect(template).toContain(mobileVersion);
+    expect(template).toContain('What happened?');
+    expect(template).not.toMatch(/example.test|https?:|@/);
+    expect(open).not.toHaveBeenCalled();
+    await press('Report a bug');
+    await press('Suggest an improvement');
+    await press('GitHub Releases');
+    expect(open.mock.calls.map(([url]) => decodeURIComponent(url))).toEqual([
+      expect.stringContaining('/issues/new?title=Bug'),
+      expect.stringContaining('/issues/new?title=Suggestion'),
+      expect.stringMatching(/Lumen-Sight\/releases$/),
+    ]);
+    expect(open.mock.calls.flat().join()).not.toContain('example.test');
+    await press('Close settings');
+    expect(text()).toContain('Sign in');
+  } finally {
+    await act(async () => { renderer.unmount(); });
+    jest.restoreAllMocks();
+  }
+});
+
+test('account review shows the current session and blocks deletion for a paired sole Owner', async () => {
+  const {controller: c, renderer, press, text} = await settingsFixture();
+  const date = '2026-12-12T00:00:00.000Z';
+  const account: AccountOverview = {
+    id: 'user', email: 'owner@test.invalid', createdAt: date, review: 'receipt',
+    sessions: [{id: 'ours', current: true, client: 'mobile', createdAt: date, expiresAt: date},
+      {id: 'other', current: false, client: 'desktop', createdAt: date, expiresAt: date}],
+    households: [{id: 'a', name: 'Home', role: 'owner', outcome: 'release',
+      properties: [{id: 'first', name: 'Cabin', paired: true}]}],
+  };
+  jest.spyOn(c.api, 'login').mockResolvedValue(null);
+  jest.spyOn(c.api, 'homes').mockResolvedValue([]);
+  jest.spyOn(c.api, 'account').mockResolvedValueOnce(account)
+    .mockResolvedValue({...account, sessions: account.sessions.filter(s => s.current)});
+  const revoke = jest.spyOn(c.api, 'revokeSession').mockResolvedValue();
+  const remove = jest.spyOn(c.api, 'deleteAccount');
+  jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => buttons?.[1]?.onPress?.())
+    .mockImplementationOnce((_title, _message, buttons) => buttons?.[0]?.onPress?.());
+  try {
+    await act(async () => { await c.login('owner', 'test'); });
+    await press('Settings');
+    await press('Load account details');
+    await press('Active sessions (2)');
+    expect(text()).toContain('This phone');
+    expect(text()).not.toContain('Sign out mobile session');
+    await press('Sign out desktop session');
+    expect(revoke).not.toHaveBeenCalled();
+    await press('Sign out desktop session');
+    expect(revoke).toHaveBeenCalledWith('other');
+    expect(text()).not.toContain('Sign out desktop session');
+    await press('Back to account');
+    await press('Review account deletion');
+    expect(text()).toContain('Release each paired controller');
+    expect(text()).not.toContain('Delete account permanently');
+    expect(remove).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => { renderer.unmount(); });
+    jest.restoreAllMocks();
+  }
 });

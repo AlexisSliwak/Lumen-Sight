@@ -1,3 +1,5 @@
+import {mkdir, writeFile} from 'node:fs/promises';
+import {randomUUID} from 'node:crypto';
 import {homedir} from 'node:os';
 import {basename, dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -32,7 +34,8 @@ export function decodeDesktopRequest(line: string) {
 export type FormRequest = ReturnType<typeof decodeDesktopRequest>;
 
 /** Shared construction for the packaged native editor and Electron's main process. */
-export async function createDesktopRuntime(editor?: string, openReleases?: () => Promise<string>) {
+export async function createDesktopRuntime(editor?: string,
+  saveAccount?: (archive: string) => Promise<string | undefined>) {
   const platform = supportedPlatform();
   const arch = supportedArch();
   const root = basename(packageRoot) === 'app' ? dirname(packageRoot) : packageRoot;
@@ -51,17 +54,24 @@ export async function createDesktopRuntime(editor?: string, openReleases?: () =>
       client = new HttpControlPlaneClient({endpoint: address, sessionStore: session});
       return client;
     },
+    saveAccount: saveAccount ?? (async archive => {
+      const directory = join(paths.config, 'exports');
+      await mkdir(directory, {recursive: true, mode: 0o700});
+      const file = join(directory, 'LumenSight-Account-' + randomUUID() + '.json');
+      await writeFile(file, archive, {mode: 0o600, flag: 'wx'});
+      return file;
+    }),
     guide: () => guide.start(), stopGuide: () => guide.stop(),
     diagnostics: async () => {
       const report = await collectDoctor({version: lumenVersion, platform, arch, paths: {...paths, editor: native}, updates});
       return {description: renderDoctor(report), healthy: report.healthy};
     },
-    update: openReleases ?? (async install => {
+    update: async install => {
       if (process.env.LUMEN_RELEASE_CHANNEL === 'nightly') {
         return 'Download a nightly desktop archive from GitHub Releases to update this build.';
       }
       return updateStatusText(install ? await updates.install({confirm: () => true}) : await updates.check());
-    }),
+    },
     openModel: (home, address) => models.launchEditor(['--home', home, '--endpoint', address]),
   });
   return {

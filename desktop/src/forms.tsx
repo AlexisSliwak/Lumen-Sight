@@ -151,7 +151,7 @@ export function ReviewForm({review, owner, submit, close, error, busy}: {
       </div>
       <div className="dialog-end">
         <button type="button" className="ghost" disabled={busy} onClick={close}>Cancel</button>
-        <button type="submit" className="primary" disabled={busy}><Check size={16}/>{busy ? 'Working…' : action.label}</button>
+        <button type="submit" className={action.key === 'deleteAccount' ? 'danger' : 'primary'} disabled={busy}><Check size={16}/>{busy ? 'Working…' : action.label}</button>
       </div>
     </form>
   </Dialog>;

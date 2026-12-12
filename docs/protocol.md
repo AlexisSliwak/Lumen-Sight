@@ -31,9 +31,37 @@ CMake when the editor protocol adapter is enabled. Changes to the schema also
 require reviewing all transport consumers; the TypeScript check does not
 validate C++ outputs.
 
+## Account management
+
+These endpoints use the authenticated session under `/api/v2`. Supplying
+a user ID cannot select another account. Enrollment and login may include
+a `client` label such as `desktop` or `mobile`. It is informational and
+never grants authority.
+
+| Request | Contract |
+| --- | --- |
+| `GET /auth/account` | Returns account identity, memberships, properties, active sessions, the current session marker and a review digest. |
+| `GET /auth/export` | Returns up to 500 retained activity records for this user. Pass the returned `before` cursor until it is null. Restart if the review, account or cursor changes unexpectedly. |
+| `POST /auth/sessions/revoke` | Pass `session_id` for another session of this user. Repeats are safe. Use logout for the current session. |
+| `POST /auth/account/delete` | Pass the exact `review`, account `email`, current `password` and authenticator or recovery `code`. A changed review or blocked handoff returns 409. |
+
+The review binds the account, session, household disposition, property list
+and revisions of worlds to be removed. A final Owner with other members
+needs a verified successor. An otherwise private household with paired
+controllers needs local release or another Owner. An existing member
+accepts an Owner promotion with `accept_ownership: true` and a matching
+Owner invitation. Ordinary invitations do not change an existing role.
+
+The server removes personal sign-in material and active account records,
+revokes invitations and keeps shared operational history without the
+departing identity. Retrying another Owner’s canceled invitation with
+the same idempotency key returns 410. It cannot generate a replacement
+code. Personal exports omit credentials, review digests, other users’
+details, event payloads and property models.
+
 ## Versioning and home scope
 
-All managed paths use `/api/v2`. Every request, event, command, capture frame,
+All managed paths use `/api/v2`. Every property request, event, command, capture frame,
 and world notification identifies a `home_id`. Client-local home selection
 never creates ambient server scope.
 
@@ -64,7 +92,7 @@ cloud consent, and activation require Owner access. Returning to `shadow` is
 also an Owner lifecycle mutation. CLI/mobile clients obtain the revision from
 the current home snapshot; direct API clients must do the same.
 
-Every mutation carries a cryptographically random `Idempotency-Key`. Reusing a
+Property and invitation mutations use a cryptographically random `Idempotency-Key`. Reusing a
 key with the same request returns the recorded result. Reusing it for different
 content is rejected.
 Keys forwarded to a property edge also identify one command across operations;

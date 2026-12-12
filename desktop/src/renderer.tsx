@@ -7,6 +7,7 @@ import {
   UserRound, Users, X, type LucideIcon,
 } from 'lucide-react';
 import type {Action, HomeLiveConnectionState, RuntimeSnapshot, StudioSnapshot, StudioState, WorkspacePage} from './contracts';
+import {ApplicationPanel, StudioNotice, useSettings} from './application-panel';
 import {Atelier} from './atelier';
 import {Dialog, message, ReviewForm, type Review} from './forms';
 import {Room} from './room';
@@ -25,10 +26,12 @@ const tools = nav('tools','Application');
 const icons = new globalThis.Map<string, LucideIcon>([
   ['welcome', LayoutDashboard], ['start', House], ['homes', Building2], ['overview', Map], ['edge', Cpu],
   ['lights', Lightbulb], ['cameras', Camera], ['occupancy', Users], ['services', Server], ['account', UserRound],
+  ['identity', Building2], ['sessions', ShieldCheck], ['reviewDeletion', Building2],
   ['tools', Settings2], ['guide', BookOpen], ['editor', Box], ['study', Eye], ['model', Box], ['create', Plus],
   ['pair', Radio], ['doctor', Activity], ['check', RefreshCw], ['install', Hammer], ['phone', Radio],
 ]);
 const pages = new Set(['overview','homes','lights','cameras','occupancy','edge','account','tools']);
+const accountPages = new Set(['identity','sessions','reviewDeletion','inviteOwner','acceptInvite','exportAccount','revokeSession','deleteAccount']);
 const revisionActions = new Set(['active','shadow','classify','assign','on','off','auto','cloud-on','cloud-off','remove',
   'calibrate','pair','release','pause','restore']);
 const backToRoom = new Set(['on','off','auto','assign','classify','model','active','shadow']);
@@ -78,18 +81,20 @@ function Welcome({page, act}: {page: WorkspacePage; act: Act}) {
 function Buttons({items = [], act, primary = false}: {items: Action[] | undefined; act: Act; primary?: boolean}) {
   return <div className="row wrap">
     {items.map((a,i) => <button onClick={() => act(a)} data-action={a.key} key={a.key + (a.target ?? '')}
-      className={primary && !i ? 'primary' : a.key === 'remove' || a.key === 'release' ? 'danger' : 'ghost'}>
+      className={primary && !i ? 'primary' : ['remove','release','deleteAccount','revokeSession'].includes(a.key) ? 'danger' : 'ghost'}>
       {icons.has(a.key) && icon(a.key,15)}{a.label}
     </button>)}
   </div>;
 }
 
-function Workspace({page, screen, act, snapshot}: {
+function Workspace({page, screen, act, snapshot, focused, showAll}: {
+  focused: string; showAll: () => void;
   page: WorkspacePage; screen: string; act: Act; snapshot: RuntimeSnapshot | undefined;
 }) {
   const [find, filter] = useState('');
   const query = find.trim().toLowerCase();
-  const rows = (page.rows ?? []).filter(row => !query || (row.title + ' ' + row.detail).toLowerCase().includes(query));
+  const rows = (page.rows ?? []).filter(row => (!focused || row.id === focused) &&
+    (!query || (row.title + ' ' + row.detail).toLowerCase().includes(query)));
   const owner = page.role === 'owner';
   const setup: Action = {key: 'setupEdge', label: 'Set up this computer', fields: [
     {key:'endpoint',label:'Local HTTPS address',initial:'https://127.0.0.1:7341'},
@@ -97,10 +102,10 @@ function Workspace({page, screen, act, snapshot}: {
       {initial:page.description.split('\n')[0] ?? ''} : {})},
   ]};
   const accountPage = screen === 'account' && !page.signedIn;
-  const empty = !rows.length && !query && ['homes','cameras','occupancy','lights'].includes(screen);
-  const fallback = page.home ? nav('overview','Room') : page.signedIn ? nav('homes','Properties') : welcome;
+  const empty = !rows.length && !focused && !query && ['homes','cameras','occupancy','lights'].includes(screen);
+  const fallback = accountPages.has(screen) ? account : page.home ? nav('overview','Room') : page.signedIn ? nav('homes','Properties') : welcome;
   const detailPage = !pages.has(screen);
-  const sensitive = ['register','pair','phone'].includes(screen);
+  const sensitive = ['register','pair','phone','inviteOwner'].includes(screen);
   const compact = !['edge','tools','account','fixture'].includes(screen) && (page.actions?.length ?? 0) <= 2;
   const body = <>
     {page.description && <p className={sensitive ? 'sensitive' : 'description'}>{page.description}</p>}
@@ -136,7 +141,9 @@ function Workspace({page, screen, act, snapshot}: {
       {screen === 'fixture' && <small>Actions use the configuration reviewed here. Reopen this fixture after a conflict.</small>}
     </div>)}
     {accountPage && <button className="plain" onClick={() => act(services)}>Manage hosting and services <ArrowRight size={16}/></button>}
-    {(page.rows?.length ?? 0) > 4 && <label className="search"><Search size={16}/><input type="search"
+    {focused && <div className="row"><small>{rows.length ? 'Search result' : 'This item is no longer listed.'}</small>
+      <button className="plain" onClick={showAll}>Show all</button></div>}
+    {!focused && (page.rows?.length ?? 0) > 4 && <label className="search"><Search size={16}/><input type="search"
       value={find} onChange={e=>filter(e.currentTarget.value)} aria-label="Filter list" placeholder={`Filter ${page.title.toLowerCase()}`}/></label>}
     {query && !rows.length && <p>No matching items.</p>}
     {rows.length > 0 && <div className="list">
@@ -152,28 +159,82 @@ function Workspace({page, screen, act, snapshot}: {
   </section>;
 }
 
-function CommandMenu({items, close, act}: {items: Action[]; close: () => void; act: Act}) {
+type ObjectLink = {kind: 'light' | 'zone' | 'camera' | 'section'; home: string; id: string};
+type Destination = {kind: 'view'; action: Action} | ObjectLink;
+type Result = {label: string; detail: string; iconKey: string; destination: Destination};
+
+function destinations(items: Action[], page?: WorkspacePage, snapshot?: RuntimeSnapshot): Result[] {
+  const list = items.map((action): Result => ({
+    label: action.label, detail: '', iconKey: action.key, destination: {kind: 'view', action},
+  }));
+  if (!page?.signedIn) return list;
+  if (!page.home) {
+    for (const row of page.rows ?? []) {
+      const action = row.actions?.find(a => a.key === 'select' && a.target);
+      if (action) list.push({label: row.title, detail: 'Property', iconKey: 'homes', destination: {kind:'view', action}});
+    }
+    return list;
+  }
+  if (snapshot?.homeId !== page.home) return list;
+  const add = (kind: ObjectLink['kind'], home: string, id: string, label: string, iconKey: string, detail: string) => {
+    if (home === page.home) list.push({label, detail, iconKey, destination: {kind, home, id}});
+  };
+  for (const l of snapshot.lights) add('light', l.homeId, l.id, l.displayName, 'lights', 'Fixture · ' + l.entityId);
+  for (const z of snapshot.zones) add('zone', z.homeId, z.id, z.name, 'overview', 'Zone · ' + z.id);
+  for (const c of snapshot.cameras) add('camera', c.homeId, c.id, c.name, 'cameras', 'Camera · ' + c.id);
+  for (const s of snapshot.occupancy) add('section', s.homeId, s.sectionId, s.name, 'occupancy', 'Section · ' + s.sectionId);
+  return list;
+}
+
+function CommandMenu({items, page, snapshot, close, go}: {
+  items: Action[]; page: WorkspacePage | undefined; snapshot: RuntimeSnapshot | undefined;
+  close: () => void; go: (destination: Destination) => void;
+}) {
+  // Keep the keyboard selection stable across live updates. Recheck the target on navigation.
+  const [list] = useState(() => destinations(items, page, snapshot));
   const [query, update] = useState('');
   const [index, select] = useState(0);
-  const matches = items.filter(item=>item.label.toLowerCase().includes(query.trim().toLowerCase()));
+  const input = useRef<HTMLInputElement>(null);
+  const selected = useRef<HTMLButtonElement>(null);
+  useEffect(() => { input.current?.focus(); }, []);
+  useEffect(() => { selected.current?.scrollIntoView({block: 'nearest'}); }, [index, query]);
+  const terms = query.trim().toLowerCase().split(/\s+/u);
+  const matches: Result[] = [];
+  for (const item of list) {
+    const id = item.destination.kind === 'view' ? '' : item.destination.id;
+    const text = (item.label + ' ' + item.detail + ' ' + id).toLowerCase();
+    if (terms.every(term => text.includes(term))) matches.push(item);
+    if (matches.length > 40) break;
+  }
+  const truncated = matches.length > 40;
+  if (truncated) matches.pop();
   return <Dialog title="Go to" close={close}>
-    <div className="palette" onKeyDown={event => {
-      if (!matches.length) return;
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-        event.preventDefault();
-        select(value => (value+(event.key === 'ArrowDown' ? 1 : -1)+matches.length)%matches.length);
-      }
-    }}>
-      <label className="search"><Search size={17}/><input type="search" aria-label="Find a command"
-        placeholder="Search tools and views" value={query} onChange={e => {update(e.target.value); select(0);}}
-        onKeyDown={e => {const a = matches[index]; if (a && e.key === 'Enter') {e.preventDefault();act(a);} }}/>
+    <div className="palette">
+      <label className="search"><Search size={17}/><input ref={input} type="search" aria-label="Find a command or object"
+        placeholder={page?.home ? 'Search views, lights, zones, cameras and sections' : 'Search tools and views'}
+        value={query} onChange={e => {update(e.target.value); select(0);}}
+        role="combobox" aria-expanded="true" aria-controls="destinations" aria-autocomplete="list"
+        aria-activedescendant={matches.length ? 'destination-' + index : undefined}
+        onKeyDown={e => {
+          if (!matches.length || e.nativeEvent.isComposing) return;
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            select(value => (value + (e.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length);
+          } else if (e.key === 'Enter' && matches[index]) {
+            e.preventDefault();
+            go(matches[index].destination);
+          }
+        }}/>
       </label>
-      <div className="results">{matches.map((a,i) =>
-        <button key={a.key} className={index === i ? 'current' : ''} onClick={() => act(a)}>{icon(a.key)}
-          <span>{a.label}</span><ChevronRight size={14}/>
+      <div id="destinations" className="results" role="listbox" aria-label="Destinations">
+        {matches.map((item, i) => <button key={i} id={'destination-' + i} role="option" aria-selected={index === i}
+          ref={index === i ? selected : undefined} tabIndex={-1} className={index === i ? 'current' : ''}
+          onClick={() => go(item.destination)}>{icon(item.iconKey)}
+          <span>{item.label}{item.detail && <small>{item.detail}</small>}</span><ChevronRight size={14}/>
         </button>)}
-        {!matches.length && <p>No matching views.</p>}
       </div>
+      {!matches.length && <small role="status">No matches. Try a different name or ID.</small>}
+      {truncated && <small role="status">Showing the first 40 results. Type more to narrow the list.</small>}
     </div>
   </Dialog>;
 }
@@ -183,7 +244,10 @@ function App() {
   const [screen, show] = useState('start');
   const [review, ask] = useState<Review>();
   const [palette, search] = useState(false);
-  const [collapsed, collapse] = useState(false);
+  const [rowId, focusRow] = useState('');
+  const [selection, selectObject] = useState<{fixture: string | null; zone: string}>();
+  const settings = useSettings();
+  const collapsed = settings.state.value.collapsedSidebar;
   const [connection, setConnection] = useState<HomeLiveConnectionState>('stopped');
   const [error, fail] = useState('');
   const [notice, inform] = useState('');
@@ -202,6 +266,24 @@ function App() {
     set(prior => prior && prior.page.home === snapshot.homeId &&
       (!prior.snapshot || prior.snapshot.eventSequence <= snapshot.eventSequence)
       ? {...prior, snapshot, localPause} : prior);
+  }
+
+  function navigate(destination: Destination) {
+    if (lock.current) return;
+    search(false);
+    if (destination.kind === 'view') return act(destination.action);
+    const {kind, id} = destination;
+    const stale = () => fail('This item changed. Refresh the property and search again.');
+    if (!signed || !home || home !== destination.home || home !== snapshot?.homeId) return stale();
+    if (kind === 'camera' || kind === 'section') {
+      return act({key:kind === 'camera' ? 'cameras' : 'occupancy', label:'Open search result', target:id});
+    }
+    const fixture = snapshot.lights.find(l => l.homeId === home && (kind === 'light' ? l.id === id : l.zoneIds.includes(id)));
+    if (kind === 'light' ? !fixture : !snapshot.zones.some(z => z.homeId === home && z.id === id)) return stale();
+    fail(''); inform('');
+    selectObject({fixture:fixture?.id ?? null, zone:kind === 'zone' ? id : ''});
+    show('overview');
+    view.current?.scrollTo({top:0});
   }
 
   function act(action: Action) {
@@ -226,7 +308,7 @@ function App() {
       if (review?.revision !== undefined && snapshot && snapshot.configRevision !== review.revision) {
         throw new Error('Configuration changed while reviewing. Reopen this view before continuing.');
       }
-      if (key === 'services') {show(key); return;}
+      if (key === 'services' || key === 'tools') {show(key); view.current?.scrollTo({top: 0}); return;}
       if (key === 'study' || key === 'editor' || key === 'guide' || key === 'railway') {
         await window.lumen.open(key);
         return;
@@ -273,12 +355,6 @@ function App() {
           set(result); show('failure'); ask(undefined);
           return undefined;
         }
-        if (name === 'tools') {
-          return {...result, page:{...result.page, actions:[
-            ...(result.page.actions ?? []).filter(item => !['check','install'].includes(item.key)),
-            nav('check','Open GitHub Releases'),
-          ]}};
-        }
         return result;
       };
       const route = key === 'welcome' ? 'account' : localAction ? 'overview' : key;
@@ -296,6 +372,8 @@ function App() {
       else if (key === 'start') next = result.page.signedIn ? 'homes' : 'welcome';
       else if (key === 'logout' || key === 'server') next = 'account';
       if (!result) return;
+      focusRow(key === 'cameras' || key === 'occupancy' ? target : '');
+      if (next !== 'overview') selectObject(undefined);
       set(result);
       show(next);
       ask(undefined);
@@ -333,26 +411,29 @@ function App() {
   const utilities = [services, editor, study, guide];
   const footer = [tools, account];
   const sidebar = [...navItems,...utilities,...footer];
+  const currentSection = accountPages.has(screen) ? 'account' : screen;
   const shortcuts = (items: Action[]) => items.map(a => <button className="nav-item" title={a.label}
-    aria-label={a.label} key={a.key} aria-current={screen === a.key ? 'page' : undefined} onClick={() => act(a)}>
+    aria-label={a.label} key={a.key} aria-current={currentSection === a.key ? 'page' : undefined} onClick={() => act(a)}>
     {icon(a.key,18)}<span>{a.label}</span>
   </button>);
 
   let content: ReactNode = <div className="empty-state"><img width="48" src="mark.svg" alt="LumenSight"/>
     {error ? <button onClick={() => act(nav('start','Start'))}>Try again</button> : 'Opening studio…'}</div>;
   if (screen === 'services') content = <Services home={home} owner={owner} act={act}/>;
+  else if (screen === 'tools' && state) content = <ApplicationPanel version={state.version} settings={settings} act={act}/>;
   else if (page && screen === 'welcome' && !signed) content = <Welcome page={page} act={act}/>;
-  else if (snapshot && screen === 'overview') content = <Room key={home} snapshot={snapshot} connection={connection} localPause={localPause} act={act}/>;
-  else if (page) content = <Workspace key={screen} page={page} screen={screen} act={act} snapshot={snapshot}/>;
+  else if (snapshot && screen === 'overview') content = <Room key={home} selection={selection} snapshot={snapshot} connection={connection}
+    localPause={localPause} act={act} initialElevation={settings.state.value.elevation} saveElevation={elevation => settings.change({elevation})}/>;
+  else if (page) content = <Workspace key={screen + '/' + rowId} focused={rowId} showAll={() => focusRow('')} page={page} screen={screen} act={act} snapshot={snapshot}/>;
   return <div className={collapsed ? 'shell condensed' : 'shell'}>
     <header>
       <div className="logo"><img src="mark.svg" alt="" width="32" height="32"/>LumenSight</div>
-      <button className="icon sidebar-button" aria-label="Toggle sidebar" onClick={() => collapse(!collapsed)}><PanelLeft size={16}/></button>
+      <button className="icon sidebar-button" aria-label="Toggle sidebar" aria-pressed={collapsed} onClick={() => settings.change({collapsedSidebar:!collapsed})}><PanelLeft size={16}/></button>
       <button className="context" onClick={() => act(signed ? nav('homes','Properties') : account)}>
         <House size={16}/><span>{page?.homeName || (signed ? 'Properties' : 'This workspace')}</span><ChevronsUpDown size={14}/>
       </button>
       <div className="spacer"/>
-      <button className="jump" aria-label="Search commands" onClick={() => search(true)}>
+      <button className="jump" aria-label="Search commands" disabled={busy} onClick={() => search(true)}>
         <Search size={15}/><span>Go to…</span><kbd>{navigator.platform.includes('Mac') ? <Command size={11}/> : 'Ctrl'} K</kbd>
       </button>
       {snapshot ? <div className="connection" title={`Event stream · ${connection}`}>
@@ -373,6 +454,7 @@ function App() {
         : <>LumenSight <span>v{state?.version}</span></>}</div>
     </nav>
     <div className="scroll" ref={view} aria-busy={busy}>
+      {settings.problem && screen !== 'tools' && <div className="banner alert" role="alert">{settings.problem}</div>}
       {busy && <div role="progressbar" aria-label="Working" className="progress"/>}
       {localPause !== null && <div className="banner" role="status">
         <ShieldCheck className="mint" size={17}/>
@@ -385,11 +467,19 @@ function App() {
       </div>}
       {content}
     </div>
+    {screen !== 'tools' && !review && <StudioNotice settings={settings.state} snapshot={snapshot}
+      connection={connection} showSettings={() => act(tools)} dismiss={() => void settings.perform('dismiss')}/>}
     {review && <ReviewForm review={review} owner={owner} error={error} busy={busy}
       close={() => {if (!busy) {ask(undefined); fail('');}}} submit={fields => void run(review.action,fields)}/>}
-    {palette && <CommandMenu items={sidebar} act={act} close={() => search(false)}/>}
+    {palette && <CommandMenu key={home} items={sidebar} page={page} snapshot={snapshot} go={navigate} close={() => search(false)}/>}
   </div>;
 }
 
-const root = document.getElementById('app');
-if (root) createRoot(root).render(<App/>);
+const container = document.getElementById('app');
+if (container) {
+  const root = createRoot(container);
+  root.render(<App/>);
+  window.addEventListener('pagehide', event => {
+    if (!event.persisted) root.unmount();
+  });
+}

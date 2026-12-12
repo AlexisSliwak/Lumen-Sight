@@ -16,6 +16,7 @@ import type {
   SectionOccupancy,
   OccupancyReconciliationReceipt,
 } from '../../shared/contracts.js';
+import {parseAccount, personalExport, type AccountOverview} from '../../shared/account.js';
 import {observeFreshness} from './live-freshness.js';
 import {decodePlan, decodeSight, type RoomPlan, type SightReport} from './room-plan.js';
 import {performance} from 'node:perf_hooks';
@@ -354,6 +355,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   #refreshInFlight: Promise<CliSession> | undefined;
   #sessionChanges: Promise<void> = Promise.resolve();
   #authGeneration = 0;
+  #deletedSession: Pick<CliSession, 'endpoint' | 'authGeneration'> | undefined;
 
   constructor(options: {
     readonly endpoint: string;
@@ -372,7 +374,19 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       options.liveReconnectDelayMilliseconds;
   }
 
+  async #clearDeletedSession(): Promise<void> {
+    const deleted = this.#deletedSession;
+    if (!deleted) return;
+    try {
+      await this.#sessions.clearIfCurrent(deleted);
+      if (this.#deletedSession === deleted) this.#deletedSession = undefined;
+    } catch {
+      throw new Error('Account deleted. Unlock the credential store and reopen Account to remove local credentials.');
+    }
+  }
+
   async #session(): Promise<CliSession> {
+    await this.#clearDeletedSession();
     const session = await this.#sessions.load(this.endpoint);
     try {
       if (normalizedEndpoint(session.endpoint) === this.endpoint) return session;
@@ -511,7 +525,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
           ? error.message
           : `Control plane request failed (${response.status}).`;
       if (
-        response.status === 401 &&
+        response.status === 401 && code !== 'invalid_invitation' &&
         authenticated &&
         options.retry !== false &&
         session.tokens
@@ -673,7 +687,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     if (starting.tokens) throw new Error('Sign out before signing in to another account.');
     await this.#sessions.verifyProtection();
     const tokens = await this.#request<AuthTokens>(enroll ? '/auth/totp/verify' : '/auth/login', {
-      method: 'POST', authenticated: false, body: enroll ? {email, password, code} : {email, password, totpCode: code},
+      method: 'POST', authenticated: false, body: {email, password, client: 'desktop', ...(enroll ? {code} : {totpCode: code})},
     });
     if (!tokens?.accessToken || !tokens.refreshToken) throw new Error('Sign-in did not return a session.');
     await this.#updateSession((current) => {
@@ -744,6 +758,64 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         headers: {Authorization: `Bearer ${accessToken}`, 'Idempotency-Key': randomUUID()},
       }, this.#requestTimeoutMilliseconds);
       if (!response.ok) throw new ControlPlaneError(response.status, 'logout_failed', 'Local credentials were removed, but server logout failed.');
+    }
+  }
+
+  async account(): Promise<AccountOverview> {
+    return parseAccount(await this.#request('/auth/account'));
+  }
+
+  async exportAccount(review: string): Promise<string> {
+    const session = await this.#session();
+    const account = parseAccount(await this.#request('/auth/account', {}, session));
+    if (account.review !== review) throw new Error('Reopen Account to review the current properties.');
+    const archive = await personalExport(account, path => this.#request(path, {}, session));
+    assertSessionIdentity(await this.#session(), session);
+    return archive;
+  }
+
+  async revokeSession(sessionId: string): Promise<void> {
+    const result = await this.#request<unknown>('/auth/sessions/revoke', {method: 'POST', body: {sessionId}});
+    if (!result || typeof result !== 'object' || !('revoked' in result) || result.revoked !== true) {
+      throw new Error('Sign-out was not confirmed. Refresh active sessions.');
+    }
+  }
+
+  async inviteOwner(householdId: string, email: string): Promise<string> {
+    const invitation = await this.#request<unknown>('/households/' + encodeURIComponent(householdId) + '/invitations',
+      {method: 'POST', mutation: true, body: {email, role: 'owner'}});
+    if (!invitation || typeof invitation !== 'object' || !('invitationCode' in invitation) ||
+        typeof invitation.invitationCode !== 'string' || !invitation.invitationCode) {
+      throw new Error('The invitation was not confirmed. Review the household before retrying.');
+    }
+    return invitation.invitationCode;
+  }
+
+  async acceptInvitation(invitationCode: string): Promise<void> {
+    const result = await this.#request<unknown>('/invitations/accept', {
+      method: 'POST', mutation: true, body: {invitationCode, acceptOwnership: true},
+    });
+    if (!result || typeof result !== 'object' || !('householdId' in result) || typeof result.householdId !== 'string') {
+      throw new Error('Refresh your account to check whether the invitation was accepted.');
+    }
+  }
+
+  async deleteAccount(review: string, email: string, password: string, code: string): Promise<{cleanupPending: boolean}> {
+    const session = await this.#session();
+    const result = await this.#request<unknown>('/auth/account/delete', {
+      method: 'POST', body: {review, email, password, code},
+    }, session);
+    if (!result || typeof result !== 'object' || !('deleted' in result) || result.deleted !== true) {
+      throw new Error('Deletion was not confirmed. Check your account before retrying.');
+    }
+    ++this.#authGeneration;
+    const {endpoint, authGeneration} = session;
+    this.#deletedSession = authGeneration === undefined ? {endpoint} : {endpoint, authGeneration};
+    try {
+      await this.#clearDeletedSession();
+      return {cleanupPending: false};
+    } catch {
+      return {cleanupPending: true};
     }
   }
 

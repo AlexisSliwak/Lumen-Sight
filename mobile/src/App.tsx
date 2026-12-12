@@ -25,6 +25,9 @@ import { platform } from "./platform";
 import { API_ENDPOINT } from "./config";
 
 import { Button, confirm, Field, observation, styles } from "./ui";
+import { AccountPanel } from "./AccountPanel";
+import { PhoneNotice, SettingsPanel } from "./SettingsPanel";
+import { PhoneSettings } from "./preferences";
 import { MappingScreen } from "./MappingScreen";
 import type { Runtime } from "./models";
 
@@ -96,17 +99,29 @@ export function Application({ controller }: { controller: Controller }) {
   const dark = useColorScheme() === "dark";
   const {width, height, fontScale} = useWindowDimensions();
   const compact = height < 680 || width < 355 || fontScale > 1.15;
+  const [settings, openSettings] = useState(false);
+  const [preferences] = useState(() => new PhoneSettings(controller.api.credentials));
+  function toggleSettings() {
+    setPassword("");
+    setCode("");
+    preferences.dismiss();
+    openSettings(value => !value);
+  }
   const [showControls, setShowControls] = useState(false);
   useEffect(() => {
+    preferences.foreground(AppState.currentState == null || AppState.currentState === "active");
+    void preferences.initialize();
     void controller.initialize();
     const sub = AppState.addEventListener("change", (value) => {
+      preferences.foreground(value === "active");
       void controller.setForeground(value === "active").catch(() => undefined);
     });
     return () => {
       sub.remove();
+      preferences.dispose();
       void controller.dispose().catch(() => undefined);
     };
-  }, [controller]);
+  }, [controller, preferences]);
   const configure = state.home?.role !== "viewer" && !!state.home;
   const disabled = state.busy || !configure;
   const needsAddress = new URL(controller.api.origin).hostname.endsWith(".invalid");
@@ -129,7 +144,15 @@ export function Application({ controller }: { controller: Controller }) {
               {state.home ? `${state.home.name} · ${state.home.role}` : "Secure property control"}
             </Text>
           </View>
+          <Pressable accessibilityRole="button" accessibilityLabel={settings ? "Close settings" : "Settings"}
+            style={styles.settingsButton} disabled={state.busy || !!controller.mapping.active}
+            accessibilityState={{disabled: state.busy || !!controller.mapping.active}}
+            onPress={toggleSettings}>
+            <Text style={styles.selectedText}>{settings ? "Done" : "Settings"}</Text>
+          </Pressable>
         </View>
+        {!settings && !controller.mapping.active &&
+          <PhoneNotice state={state} settings={preferences} showSettings={toggleSettings}/>}
         {state.error && (
           <ScrollView style={[styles.errorBox, {maxHeight: Math.min(132, height * 0.2)}]}>
             <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>
@@ -140,6 +163,14 @@ export function Application({ controller }: { controller: Controller }) {
         {state.busy && <ActivityIndicator accessibilityLabel="Working" />}
         {state.session === "loading" ? (
           <ActivityIndicator accessibilityLabel="Restoring session" />
+        ) : settings ? (
+          <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+            <Text style={styles.title} accessibilityRole="header">Settings</Text>
+            {state.session === "ready" && <AccountPanel controller={controller} busy={state.busy}/>}
+            {state.session === "signedOut" && <CoordinatorSettings controller={controller}
+              disabled={state.busy || state.signOutPending} reset={() => { setPassword(""); setCode(""); }}/>}
+            <SettingsPanel settings={preferences}/>
+          </ScrollView>
         ) : state.session === "signedOut" ? (
           <ScrollView
             keyboardShouldPersistTaps="handled"

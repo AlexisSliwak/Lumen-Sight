@@ -1,0 +1,163 @@
+import React, {useEffect, useRef, useState, useSyncExternalStore} from 'react';
+import {Linking, Platform, Share, Switch, Text, TextInput, View} from 'react-native';
+import {
+  channelName, defaults, deviceNotice, exportPreferences, importPreferences, maximumPreferenceBytes,
+  type DeviceObservation, type Preferences,
+} from '../../shared/preferences';
+import {feedbackDraft, feedbackUrl, releasesUrl, runningChannel} from '../../shared/releases';
+import type {State} from './controller';
+import {mobileVersion, PhoneSettings, storeUrl} from './preferences';
+import {Button, confirm, styles} from './ui';
+
+const running = runningChannel(mobileVersion);
+const delivery = Platform.OS === 'ios' ? 'ios' : 'android';
+
+export function PhoneNotice({state, settings, showSettings}: {
+  state: State; settings: PhoneSettings; showSettings: () => void;
+}) {
+  const {value, notification} = useSyncExternalStore(settings.subscribe, settings.getSnapshot);
+  const [notice, setNotice] = useState('');
+  const last = useRef<DeviceObservation | null>(null);
+  const home = state.runtime?.homeId;
+  const online = state.live === 'Live' && !!state.runtime?.edge.online;
+  const applied = state.runtime?.applied;
+  const rejected = state.runtime?.lifecycleStatus === 'rejected';
+  const paused = state.live === 'Paused in background';
+  useEffect(() => {
+    const next = {home, online, applied, rejected};
+    const message = !paused && last.current ? deviceNotice(last.current, next, value) : '';
+    last.current = paused ? null : next;
+    setNotice(message);
+    if (message) {
+      const timer = setTimeout(() => setNotice(''), 7000);
+      return () => clearTimeout(timer);
+    }
+  }, [home, online, applied, rejected, paused, value]);
+  return <>
+    {!!notice && <Text style={styles.status} accessibilityLiveRegion="polite">{notice}</Text>}
+    {!!notification && <View style={styles.actions}>
+      <Text style={styles.status} accessibilityLiveRegion="polite">{notification}</Text>
+      <Button title="View update" tone="quiet" disabled={state.busy} onPress={showSettings}/>
+      <Button title="Dismiss" tone="quiet" onPress={() => settings.dismiss()}/>
+    </View>}
+  </>;
+}
+
+type Toggle = 'automaticChecks' | 'updateNotifications' | 'connectionNotifications' | 'automationNotifications';
+
+export function SettingsPanel({settings}: {settings: PhoneSettings}) {
+  const {value, busy, checking, checkedAt, update, error, warning} =
+    useSyncExternalStore(settings.subscribe, settings.getSnapshot);
+  const [paste, setPaste] = useState<string | null>(null);
+  const [message, setMessage] = useState('');
+  const [help, showHelp] = useState(false);
+  const [linkError, setLinkError] = useState('');
+  const channel = channelName(value.channel);
+  const store = storeUrl(delivery, value.channel);
+  const storeTitle = delivery === 'android' ? 'Google Play' : value.channel === 'stable' ? 'App Store' : 'TestFlight';
+  const open = (url: string) => {
+    setLinkError('');
+    void Linking.openURL(url).catch(() => setLinkError('Could not open the browser. Copy this address and try again.\n' + url));
+  };
+  const toggle = (label: string, key: Toggle) => <View style={styles.row}>
+    <Text style={[styles.label, styles.fill]}>{label}</Text>
+    <Switch accessibilityLabel={label} value={value[key]} disabled={busy}
+      trackColor={{true: '#73c8aa', false: '#506966'}}
+      onValueChange={enabled => { void settings.save({...value, [key]: enabled}); }}/>
+  </View>;
+  const replace = async (source: string | null) => {
+    setMessage('');
+    let next: Preferences;
+    try { next = source === null ? defaults : importPreferences(source); }
+    catch {
+      setMessage('Paste the complete, unedited JSON from a LumenSight preferences export.');
+      return;
+    }
+    if (!await confirm(source === null ? 'Restore default preferences?' : 'Replace preferences?',
+      channelName(next.channel) + ' · Automatic GitHub checks ' + (next.automaticChecks ? 'on' : 'off') +
+      '. Your account, coordinator, pairings and saved passes stay on this phone.')) return;
+    if (await settings.save(next)) {
+      setPaste(null);
+      setMessage(source === null ? 'Default preferences restored.' : 'Preferences imported.');
+    }
+  };
+  return <>
+    <View style={styles.card}>
+      <Text style={styles.kicker}>UPDATES</Text>
+      <Text style={styles.title} selectable>LumenSight · v{mobileVersion}</Text>
+      <Text style={styles.label}>Running {channelName(running)}</Text>
+      <View style={styles.row}>
+        {(['stable', 'nightly'] as const).map(c => <Button key={c} title={channelName(c)}
+          tone={value.channel === c ? 'primary' : 'quiet'} selected={value.channel === c}
+          disabled={busy} onPress={() => { if (value.channel !== c) void settings.save({...value, channel: c}); }}/>)}
+      </View>
+      {running !== value.channel && <Text style={styles.highlight}>Switch pending · Install {channel} to finish.</Text>}
+      <Text style={styles.note}>{value.channel === 'nightly' ? 'Nightly contains early changes and may be less reliable.' :
+        'Stable is recommended for everyday use.'} Checks contact GitHub without your account credentials.</Text>
+      {toggle('Check daily while open', 'automaticChecks')}
+      <Button title={checking ? 'Checking…' : 'Check for updates'} disabled={busy || checking} onPress={() => { void settings.check(); }}/>
+      {checkedAt !== null && <Text style={styles.note}>Last successful check · {new Date(checkedAt).toLocaleString()}</Text>}
+      {!!error && <Text style={styles.highlight} accessibilityRole="alert">{error}</Text>}
+      {update && <View>
+        <Text style={styles.label} accessibilityLiveRegion="polite">{update.state === 'current' ? 'Up to date' :
+          update.state === 'ahead' ? 'This build is newer' : 'Available'} · {update.version}</Text>
+        {!store && <>
+          <Text style={styles.note}>Build this source on a computer with the mobile instructions in docs/mobile.md. Verify the archive first.</Text>
+          <Text style={styles.note} selectable>SHA-256 · {update.sha256}</Text>
+          <Button title="Download phone source" onPress={() => open(update.url)}/>
+        </>}
+      </View>}
+      {store ? <Button title={'Open ' + storeTitle} onPress={() => open(store)}/> :
+        <Text style={styles.note}>This build uses source releases. A signed store update is unavailable.</Text>}
+      <Button title="GitHub Releases" tone="quiet" onPress={() => open(releasesUrl)}/>
+    </View>
+    <View style={styles.card}>
+      <Text style={styles.kicker}>IN-APP ALERTS</Text>
+      {toggle('New versions', 'updateNotifications')}
+      {toggle('Controller connection', 'connectionNotifications')}
+      {toggle('Automation changes', 'automationNotifications')}
+      <Text style={styles.note}>Device state and errors stay visible even when alerts are off.</Text>
+    </View>
+    <View style={styles.card}>
+      <Text style={styles.kicker}>PREFERENCES</Text>
+      <Text style={styles.note}>Copy settings between devices. The export excludes your account and property data.</Text>
+      {!!warning && <Text style={styles.highlight} accessibilityRole="alert">{warning}</Text>}
+      <Button title="Export preferences" tone="quiet" disabled={busy} onPress={() => {
+        setMessage('');
+        void Share.share({message: exportPreferences(value)}).catch(() => setMessage('Sharing failed. Try a different destination.'));
+      }}/>
+      {paste === null ? <Button title="Import preferences" tone="quiet" disabled={busy}
+        onPress={() => { setMessage(''); setPaste(''); }}/> : <>
+        <Text style={styles.label}>Paste preferences JSON</Text>
+        <TextInput accessibilityLabel="Preferences JSON" multiline value={paste} editable={!busy}
+          maxLength={maximumPreferenceBytes + 1} autoCapitalize="none" autoCorrect={false}
+          onChangeText={setPaste} style={[styles.input, styles.paste]}/>
+        <Button title="Review import" disabled={busy || !paste.trim()} onPress={() => { void replace(paste); }}/>
+        <Button title="Cancel import" tone="quiet" onPress={() => { setPaste(null); setMessage(''); }}/>
+      </>}
+      <Button title="Restore default preferences" tone="danger" disabled={busy} onPress={() => { void replace(null); }}/>
+      {!!message && <Text style={styles.highlight} accessibilityLiveRegion="polite">{message}</Text>}
+    </View>
+    <View style={styles.card}>
+      <Text style={styles.kicker}>HELP & SUPPORT</Text>
+      <Button title={help ? 'Close quick guide' : 'Open quick guide'} tone="quiet" onPress={() => showHelp(!help)}/>
+      {help && <>
+        <Text style={styles.label}>Connect to your property</Text>
+        <Text style={styles.note}>Sign out before changing the HTTPS coordinator. Verify the address with your Owner and use your authenticator to sign in.</Text>
+        <Text style={styles.label}>A light stays off</Text>
+        <Text style={styles.note}>Check reported state and manual overrides first. Ask an Owner to confirm the fixture, zone, unobstructed eye path and camera calibration. Shadow mode never switches a light.</Text>
+        <Text style={styles.label}>Connection lost</Text>
+        <Text style={styles.note}>Check your network, then refresh the property. Local automation can continue. Confirm reported state before retrying a command. Keep unfinished mapping passes on this phone until acknowledged.</Text>
+      </>}
+      <Text style={styles.note}>Review your report on GitHub before submitting. Include no access codes, images or property details. For a private installation, contact its Owner.</Text>
+      <Button title="Share support template" tone="quiet" onPress={() => {
+        setLinkError('');
+        void Share.share({message: feedbackDraft('support', mobileVersion, Platform.OS)}).catch(() =>
+          setLinkError('Copy this template into a message to your Owner.\n' + feedbackDraft('support', mobileVersion, Platform.OS)));
+      }}/>
+      <Button title="Report a bug" tone="quiet" onPress={() => open(feedbackUrl('bug', mobileVersion, Platform.OS))}/>
+      <Button title="Suggest an improvement" tone="quiet" onPress={() => open(feedbackUrl('idea', mobileVersion, Platform.OS))}/>
+    </View>
+    {!!linkError && <Text style={styles.highlight} selectable accessibilityRole="alert">{linkError}</Text>}
+  </>;
+}

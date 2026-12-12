@@ -9,14 +9,21 @@ trap 'rm -rf -- "$temp"' EXIT
 cd "$temp"
 mkdir -p scripts/ci bin downloads/desktop
 cp "$root/scripts/release.mjs" scripts/
-cp "$root"/scripts/ci/{plan-release,check-release-target,publish-release}.sh scripts/ci/
+cp "$root"/scripts/ci/{plan-release,check-release-target,publish-release,package-mobile-source}.sh scripts/ci/
 for dir in . desktop edge mobile guide-site cloud-worker; do
   mkdir -p "$dir"
   echo '{"version":"1.0.0","packageManager":"pnpm@11.5.1"}' > "$dir/package.json"
 done
+mkdir -p mobile/src shared docs
+for file in mobile/src/App.tsx mobile/pnpm-lock.yaml shared/{account,preferences,releases,wire}.ts docs/mobile.md; do
+  echo 'fixture' > "$file"
+done
 printf '## 1.0.0\n\n- Test release\n' > CHANGELOG.md
 cat > bin/git <<'GIT'
 #!/usr/bin/env bash
+if [[ "$*" == "archive --format=tar $GITHUB_SHA -- mobile shared docs/mobile.md" ]]; then
+  exec tar -cf - mobile shared docs/mobile.md
+fi
 [[ "$*" == "rev-parse HEAD" ]] || exit 1
 echo "$GITHUB_SHA"
 GIT
@@ -93,4 +100,8 @@ mv uploaded.json rejected.json
 bash scripts/ci/publish-release.sh
 grep -Fq -- '--draft=false --prerelease --latest=false' published
 grep -Fxq verified summary
+phone="publish/LumenSight-Mobile-${RELEASE_TAG#v}-source.tar.gz"
+tar -xOf "$phone" mobile/package.json | grep -Fq "${RELEASE_TAG#v}"
+tar -xOf "$phone" shared/releases.ts | grep -Fq fixture
+grep -Fq "  ${phone#publish/}" publish/SHA256SUMS
 echo 'Release guard, unchanged nightly, draft verification and channel checks passed.'

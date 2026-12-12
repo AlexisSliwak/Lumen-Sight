@@ -311,6 +311,37 @@ read-only.
 
 **Gate:** capture complete, records confirmed, mappings agree, revision saved.
 
+### Find a light or sensor
+
+Open **Go to** with `Ctrl+K` or `⌘K`. Search properties from the property
+list. Once inside a property, type a name, ID or Home Assistant entity ID.
+Use the arrow keys and Enter to inspect a match. Search uses the selected
+property's last loaded data. Fixture and zone results open the room even
+while reconnecting. Camera and section results refresh from the coordinator.
+Selecting a search result never changes a light.
+
+For help without a GitHub account, open **Application → Get help from your
+Owner**. Copy the template into a message to your operator. It includes
+only the running version, client type and questions for you to answer.
+
+### Reopen a layout or recover an interruption
+
+In the local model editor, **File → Recent layouts** lists up to ten local
+projects. Clearing the list preserves the projects. Use **View → Find Object**
+(`Ctrl+F` or `⌘F`) to search the entire layout by object ID, type or collection.
+Press Enter to focus the first match. **View → Reset Workspace** restores
+the editor panels. Window placement is adjusted to the available displays.
+
+After a crash, choose **Open local editor → File → Recover draft**. An
+automatic copy can lag recent edits. Save the recovered layout under a
+new name and review it before any manual transfer. An automatic copy
+does not publish a managed revision. Use **Export Local Draft** in a
+managed editor or **Save As** locally and keep the complete `.lumenworld`
+folder. Reopen it with **Open Layout**. The editor reserves the Recovery
+folder for drafts. **Save As** asks before replacing an existing layout,
+and **Export Local Draft** always requires a new name. Keep a separate
+backup before changing a property.
+
 ## 9. Commission cameras and finalize lights
 
 In **Cameras**, use **Discover cameras** and **Bind authored camera**. Supply the authored ID, real ONVIF or RTSP address, and required credentials. Choose the profile or allow automatic selection. ONVIF requests have a 10-second deadline and a 4 MiB response limit. If the catalog and controller revisions differ, refresh the property and check the camera ID before retrying the binding.
@@ -399,7 +430,12 @@ If it remains unusable, quit all LumenSight processes. Securely move
 or `nightly/session.json` under that folder for a nightly. Keep the vault
 and old keychain items intact. Sign back in and rebind the local controller.
 
-If the updater reports a leftover lock, it prints the exact path and whether
+For Studio updates, check the running version and the selected channel
+under **Application**. [Release operations](releases.md#update-from-the-app)
+covers private repositories, offline verification and switching back to
+Stable. Preferences export and restore preserve accounts and property data.
+
+If the native installer updater reports a leftover lock, it prints the exact path and whether
 the recorded owner process still exists. Stop all Lumen updaters before manually
 removing that file, then retry. Automatic stale-lock deletion is deliberately
 avoided because concurrent recovery can remove another updater's live lock.

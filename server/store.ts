@@ -19,6 +19,7 @@ import type {
   SectionOccupancy,
   ZoneRuntimeState,
 } from '../shared/contracts.js';
+import type {SessionClient} from '../shared/account.js';
 import type {PasswordHash} from './security.js';
 import {applyRecords, recordChanges, runtimeScope, type PersistedRow} from './control-records.js';
 import {databasePoolConfig} from './database.js';
@@ -62,6 +63,7 @@ export interface InvitationRecord {
 }
 
 export interface RefreshSessionRecord {
+  readonly client?: SessionClient;
   readonly id: string;
   readonly userId: string;
   readonly refreshHash: string;

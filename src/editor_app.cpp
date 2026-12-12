@@ -945,6 +945,23 @@ EditorApplication::legacyImportSource() const {
     return legacyImportSource_;
 }
 
+bool DraftSchedule::due(const WorldSnapshot& snapshot, std::uint64_t nowMs) {
+    if (!snapshot.world || submitted_.lock() == snapshot.world) {
+        firstChange_.reset();
+        observed_.reset();
+        return false;
+    }
+    if (!firstChange_ || nowMs < changedAt_) firstChange_ = nowMs;
+    if (observed_.lock() != snapshot.world || nowMs < changedAt_) {
+        observed_ = snapshot.world;
+        changedAt_ = nowMs;
+    }
+    if (nowMs - changedAt_ < 3000 && nowMs - *firstChange_ < 30000) return false;
+    submitted_ = snapshot.world;
+    firstChange_.reset();
+    return true;
+}
+
 bool EditorApplication::dirty() const {
     return store_.snapshot().world != savedWorld_;
 }
@@ -1236,6 +1253,18 @@ bool EditorApplication::openProject(const std::filesystem::path& path) {
         lastError_ = error.what();
         return false;
     }
+}
+
+bool EditorApplication::recoverDraft(const std::filesystem::path& path) {
+    if (managed()) {
+        lastError_ = "Open the local editor to recover a separate draft.";
+        return false;
+    }
+    if (!openProject(path)) return false;
+    projectPath_.clear();
+    savedWorld_.reset();
+    legacyImportSource_.reset();
+    return true;
 }
 
 bool EditorApplication::saveProject() {

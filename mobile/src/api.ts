@@ -1,8 +1,17 @@
+import {parseAccount, personalExport, type AccountOverview} from '../../shared/account';
+import {fromWire} from '../../shared/wire';
 import {coordinatorEndpoint, object, string, Serial, list, type Json} from './validation';
 import {parseHome, parseRuntime} from './models';
 import {platform, encode, decode, utf8, type Credentials} from './platform';
 import {Buffer} from 'buffer';
 const remedies: Readonly<Record<string, string>> = {
+  account_changed: 'Your properties changed. Refresh account details and review them again.',
+  owner_required: 'Release paired controllers or arrange another Owner before deleting your account.',
+  confirmation_failed: 'Check your email, password and authenticator or recovery code.',
+  export_changed: 'Activity changed. Refresh the account and start a new export.',
+  session_missing: 'This session is unavailable. Refresh your active sessions.',
+  invalid_invitation: 'Request a new invitation for this account email.',
+  invitation_removed: 'The invitation has been removed. Review your household before inviting again.',
   shadow_review_required: 'Choose Shadow and wait for the controller to confirm it.',
   edge_lease_inactive: 'Check the paired controller and refresh its connection.',
   inactive_edge_lease: 'Refresh the controller lease before retrying.',
@@ -199,6 +208,7 @@ export class Api {
     const generation = ++this.generation;
     await this.store(
       await this.publicRequest('/api/v2/auth/totp', {
+        client: 'mobile',
         challenge_id: challenge,
         code: code.trim(),
       }),
@@ -270,18 +280,53 @@ export class Api {
           this.fetcher,
         );
       } catch (error) {
-        if (!(error instanceof ApiError) || error.status !== 401 || attempt > 0)
+        if (!(error instanceof ApiError) || error.status !== 401 || error.code === 'invalid_invitation' || attempt > 0)
           throw error;
         token = await this.token(true, token);
       }
     }
   }
+  async account(): Promise<AccountOverview> {
+    return parseAccount(fromWire(await this.call('GET', '/api/v2/auth/account')));
+  }
+  async exportAccount(reviewed: AccountOverview): Promise<string> {
+    const generation = this.generation;
+    const account = await this.account();
+    if (generation !== this.generation) throw new ApiError(401);
+    if (account.id !== reviewed.id || account.review !== reviewed.review)
+      throw new Error('Your account changed. Refresh it before exporting again.');
+    return personalExport(account, async path => {
+      if (generation !== this.generation) throw new ApiError(401);
+      const page = await this.call('GET', '/api/v2' + path);
+      if (generation !== this.generation) throw new ApiError(401);
+      return fromWire(page);
+    });
+  }
+  async revokeSession(id: string): Promise<void> {
+    const result = await this.call('POST', '/api/v2/auth/sessions/revoke', undefined, {session_id: id});
+    if (result.revoked !== true) throw new Error('Sign-out was not confirmed. Refresh active sessions.');
+  }
+  async inviteOwner(householdId: string, email: string): Promise<string> {
+    const reply = await this.call('POST', '/api/v2/households/' + encodeURIComponent(householdId) + '/invitations',
+      undefined, {email: email.trim(), role: 'owner'});
+    return string(reply.invitation_code);
+  }
+  async acceptInvitation(code: string): Promise<void> {
+    const result = await this.call('POST', '/api/v2/invitations/accept', undefined,
+      {invitation_code: code.trim(), accept_ownership: true});
+    string(result.household_id);
+  }
+  async deleteAccount(review: string, email: string, password: string, code: string): Promise<void> {
+    const result = await this.call('POST', '/api/v2/auth/account/delete', undefined,
+      {review, email: email.trim(), password, code: code.trim()});
+    if (result.deleted !== true) throw new Error('Deletion was not confirmed. Refresh your account before retrying.');
+  }
   // False means remote revocation is unconfirmed; rejection means local cleanup failed.
-  async logout(): Promise<boolean> {
+  async logout(alreadyRevoked = false): Promise<boolean> {
     ++this.generation;
     let remoteConfirmed = true;
     try {
-      if (await this.restore())
+      if (!alreadyRevoked && await this.restore())
         await this.call('POST', '/api/v2/auth/logout');
     } catch {
       remoteConfirmed = false;

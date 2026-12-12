@@ -1,5 +1,5 @@
 import {contextBridge, ipcRenderer, type IpcRendererEvent} from 'electron';
-import type {Dashboard, Feed, StudioReply} from './contracts';
+import type {Dashboard, Feed, SettingsState, StudioReply} from './contracts';
 
 async function invoke<T>(channel: string, ...values: unknown[]): Promise<T> {
   const reply: StudioReply<T> = await ipcRenderer.invoke(channel, ...values);
@@ -8,6 +8,13 @@ async function invoke<T>(channel: string, ...values: unknown[]): Promise<T> {
 }
 
 const lumen: Dashboard = {
+  settings: (action, value) => invoke('settings', action, value),
+  watchSettings: listener => {
+    const receive = (_event: IpcRendererEvent, state: SettingsState) => listener(state);
+    ipcRenderer.on('settings-change', receive);
+    return () => { ipcRenderer.removeListener('settings-change', receive); };
+  },
+  support: kind => invoke('support', kind),
   request: input => invoke('workspace', input),
   watch: listener => {
     const receive = (_event: IpcRendererEvent, feed: Feed) => listener(feed);

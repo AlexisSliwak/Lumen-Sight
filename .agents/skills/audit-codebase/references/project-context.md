@@ -83,7 +83,10 @@ swapchain/surface/device loss; partial resource creation and RAII teardown;
 fence/semaphore ownership; waits, uploads, render scaling, MSAA and fallback.
 Inspect first-party shaders and uniform/layout/color/coordinate agreement, not
 only renderer wrappers or a headless smoke test. Repeated resize/backend changes
-must release resources and preserve the project.
+must release resources and preserve the project. Close on a second display
+and reopen with that display disconnected. Interrupt a dirty edit, open the
+recovery copy and verify the installed world stays unchanged through Save As.
+Check object search after undo and a new branch at the same revision.
 
 **Evidence:** `tests/editor_app_tests.cpp`, `editor_graphics_tests.cpp`,
 `editor_renderer_tests.cpp`; scenarios 07-12 and 15-16; graphical smoke modes
@@ -246,6 +249,12 @@ selected-home changes; canonical endpoint binding before token refresh/migration
 or local-edge access; endpoint path/port/IPv6; DPAPI/Keychain and permissions.
 Compare Pending On/On/Pending Off, occupancy uncertainty, actual/desired state,
 stale/error display and read-only state across every supported client.
+Follow [account impact](../../../../server/account.ts) through transaction
+commit, restart and both clients. Verify revoke across access, refresh and
+live events. Race deletion with another membership or controller change and
+retry a removed invitation. Check [personal exports](../../../../shared/account.ts)
+and error messages for credentials, invitation codes and cross-account data.
+Use `server/tests/account.test.ts` with isolated PostgreSQL for reload coverage.
 
 **Evidence:** `cli/tests/control-plane.test.ts`, `session-store.test.ts`,
 `home-live-stream.test.ts`, `edge/tests/protocol-v2.test.ts`,
@@ -326,8 +335,17 @@ mutations and live hardware outside a simulated test.
 selection; moved checkout/cache paths; untracked/generated build inputs; asset,
 migration and shared-module inclusion; process/argv/environment secret exposure;
 checksum/signature/origin/redirect/size validation; interrupted download/install;
-owned process cleanup; update rollback and cancellation; manual archive updates
-and the unsigned native installer feed; command output and guide server failures.
+owned process cleanup, rollback, the native installer feed and guide failures.
+Trace [Studio preferences](../../../../desktop/src/settings-desk.ts) and
+[phone settings](../../../../mobile/src/preferences.ts) through the
+[channel selection](../../../../shared/releases.ts) and the
+[archive verifier](../../../../cli/services/studio-updates.ts). Test Stable to
+Nightly and back. Compare selected, downloaded and running versions. Confirm
+a disabled check cannot post a late alert, verify a private download offline
+and cancel an installation. Use `cli/tests/studio-updates.test.ts`,
+`desktop/tests/verify.cjs` and `mobile/__tests__/preferences.test.ts`.
+Include [mobile source packaging](../../../../scripts/ci/package-mobile-source.sh)
+in the artifact inventory. Verify its embedded version and shared contracts.
 Trace [release operations](../../../../docs/releases.md) through the default
 branch guard, immutable tag reservation, uploaded digest checks and container
 promotion. Verify profile separation, exact filenames, clean archive extraction
@@ -344,7 +362,8 @@ Compose mounts/users, runtime dependencies, executable permissions and
 
 ## 12. UI, operator guidance and agent instructions
 
-**Trace:** [desktop UI](../../../../src/editor_workspace.cpp) and [desktop service](../../../../cli/desktop-service.ts),
+**Trace:** [Studio](../../../../desktop/src/renderer.tsx),
+[native workspace](../../../../src/editor_workspace.cpp) and [desktop service](../../../../cli/desktop-service.ts),
 [mobile UI](../../../../mobile/src/App.tsx),
 [guide](../../../../guide-site/index.html) and
 [interactive guide code](../../../../guide-site/app.js) against native/client behavior.
@@ -352,6 +371,9 @@ Compose mounts/users, runtime dependencies, executable permissions and
 **Investigate:** Keyboard/focus paths; loading/empty/error/stale states; rapid
 selection/action changes; duplicate submissions; safe defaults; undo/cancel;
 scene/listener/animation disposal; truthful previews and capabilities.
+Open search during a disconnect and remove a highlighted fixture before Enter.
+Check that results stay within the selected property and never trigger a device
+command. Check help drafts offline and exclude property and contact details.
 Cross-check README, docs, commands, environment examples, release notices,
 AGENTS.md and this skill/reference package. Confirm links, directories, actual
 button labels and current source-versus-installed commands. Do not rewrite

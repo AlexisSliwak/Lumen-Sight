@@ -149,6 +149,8 @@ test("builds a complete static Light Engine walkthrough", async () => {
     "Light study", "Set up this computer", "Reconnect this computer", "Request Shadow",
     "Pause locally", "Use this coordinator", "Apply reviewed map", "Retry upload",
     "SHA256SUMS", "Nightly", "Railway", "three raised points",
+    "Verify a local release", "Download phone source", "Active sessions", "Export personal data",
+    "Review account deletion", "Accept invitation", "Find Object", "Recent layouts", "Recover draft",
   ]) {
     assert.ok(html.includes(step), step);
   }

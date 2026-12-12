@@ -531,3 +531,43 @@ test('a decoded frame can become stale while its camera health and permission ar
     jest.useRealTimers();
   }
 });
+
+test.each(['background', 'logout'])('private account results cannot cross a %s boundary', async action => {
+  const c = setup(), pending = deferred<string>(), show = jest.fn();
+  jest.spyOn(c.api, 'login').mockResolvedValue(null);
+  jest.spyOn(c.api, 'homes').mockResolvedValue([]);
+  await c.login('person', 'password');
+  const task = c.accountAction(() => pending.promise, show);
+  if (action === 'background') {
+    await c.setForeground(false);
+    await c.setForeground(true);
+  } else {
+    await c.logout();
+  }
+  pending.resolve('sensitive');
+  await task;
+  expect(show).not.toHaveBeenCalled();
+  await c.dispose();
+});
+
+test('deletion cannot interrupt capture and only clears the phone after coordinator confirmation', async () => {
+  const c = setup();
+  jest.spyOn(c.api, 'login').mockResolvedValue(null);
+  jest.spyOn(c.api, 'homes').mockResolvedValue([]);
+  await c.login('person', 'password');
+  const remove = jest.spyOn(c.api, 'deleteAccount')
+    .mockRejectedValueOnce(new Error('Confirmation failed')).mockResolvedValue();
+  const cleanup = jest.spyOn(c.api, 'logout').mockResolvedValue(true);
+  const submit = () => c.deleteAccount('review', 'person', 'password', 'proof');
+  c.mapping.active = 'survey';
+  await submit();
+  expect(remove).not.toHaveBeenCalled();
+  c.mapping.active = null;
+  await submit();
+  expect(c.getSnapshot().session).toBe('ready');
+  expect(cleanup).not.toHaveBeenCalled();
+  await submit();
+  expect(cleanup).toHaveBeenCalledWith(true);
+  expect(c.getSnapshot().session).toBe('signedOut');
+  await c.dispose();
+});

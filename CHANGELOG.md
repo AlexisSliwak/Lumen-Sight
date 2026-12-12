@@ -5,7 +5,8 @@
 ### LumenSight Studio
 
 - Use the new Electron workspace to set up a property, study an example
-  sightline without an account, open the model editor and search for commands.
+  sightline without an account and open the model editor. Search for views,
+  properties, fixtures, zones, cameras and occupancy sections with Ctrl+K or ⌘K.
 - Inspect the eye position, ray, obstruction and activation volume in plan
   or elevation. Select a fixture to compare automatic demand, operator override
   and the last state reported by Home Assistant.
@@ -17,6 +18,17 @@
 - Pair controllers with a specific property. Review readiness and requested
   versus applied modes before activating. Use the protected local pause if
   the coordinator is unreachable.
+- Choose Stable or Nightly in Application or phone Settings. Manual checks
+  work independently of automatic checks and in-app alerts. Desktop downloads
+  verify the archive before unpacking a separate copy. Each channel also
+  carries a matching mobile source archive.
+- Export, import and reset preferences without removing personal data.
+  Studio, Light study and the model editor restore window placement.
+- Review sessions, sign out another device, export personal data and review
+  account deletion on desktop and phone. Owners can invite a successor
+  without leaving a shared property or paired controller unattended.
+- Find editor objects by name, type or collection. Reopen recent layouts or
+  recover an interrupted edit as a new local draft.
 - Concurrent Studio and model editor session writes now retry temporary
   Windows file sharing conflicts without repeating an account change.
 

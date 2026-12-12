@@ -22,17 +22,19 @@ export function Button({
   onPress,
   disabled = false,
   tone = "primary",
+  selected,
 }: {
   title: string;
   onPress: () => void;
   disabled?: boolean;
   tone?: "primary" | "quiet" | "danger";
+  selected?: boolean;
 }) {
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={title}
-      accessibilityState={{ disabled }}
+      accessibilityState={{ disabled, selected }}
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => [
@@ -85,6 +87,10 @@ export const styles = StyleSheet.create({
     paddingHorizontal: 18, paddingVertical: 13, flexDirection: "row",
     gap: 15, alignItems: "center", backgroundColor: "#132326",
   },
+  settingsButton: {
+    minHeight: 46, alignItems: "center", justifyContent: "center", paddingHorizontal: 10,
+    borderWidth: 1, borderColor: "#365054", borderRadius: 12,
+  },
   emblem: { flexDirection: "row", gap: 4, paddingLeft: 5, transform: [{ skewX: "-24deg" }] },
   slash: { width: 4, height: 26, borderRadius: 3, backgroundColor: "#9cedcf" },
   slashGold: { height: 18, marginTop: 8, backgroundColor: "#ffcf84" },
@@ -96,6 +102,7 @@ export const styles = StyleSheet.create({
   kicker: { color: "#9ee8cb", fontWeight: "700", fontSize: 12, letterSpacing: 0.9 },
   note: { color: "#9eb3b3", fontSize: 13, lineHeight: 19 },
   highlight: { color: "#ffda93", fontSize: 15, fontWeight: "600" },
+  paste: { minHeight: 100, maxHeight: 200, textAlignVertical: "top" },
   input: {
     minHeight: 48,
     borderWidth: 1,

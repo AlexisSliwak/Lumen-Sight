@@ -36,21 +36,56 @@ rollback. Close the current instance before replacing it.
 Stable releases also include separate native editor installers for Windows
 (MSI), macOS (PKG) and Linux (DEB and RPM). The stable `manifest.json`
 describes the local editor installer feed. Its relative paths require the
-`artifacts/<version>/` layout. It is unsigned. The Electron workspace links
-to GitHub for manual archive updates.
+`artifacts/<version>/` layout. It is unsigned.
+
+## Update from the app
+
+1. Open **Application** in Studio or **Settings** on the phone. Check the
+   running version and channel. Choose **Stable** for normal use or **Nightly**
+   for testing. The selection is saved. **Switch pending** means you still
+   have the original build open.
+2. Choose **Check for updates**. Stable reads GitHub’s latest release.
+   Nightly looks for a published prerelease with the Nightly version format.
+   A channel switch can take you back to an older Stable version. Keep a
+   compatible backup before switching.
+3. In Studio, confirm **Install** and choose a folder with sufficient free
+   space. The app checks the release tag, commit, OS, CPU, file sizes and
+   GitHub digests against `build.json` and `SHA256SUMS`. It unpacks a separate
+   copy and reveals it. Close the old build and start the new one. You can
+   cancel a download without replacing your current copy.
+4. For a private repository, sign in to GitHub in a browser and download
+   the three files above. **Verify a local release** checks a folder offline.
+   Compare the displayed commit independently and extract the archive yourself.
+   A folder chosen from disk is never run or extracted by this check.
+
+On phones, **Download phone source** opens the matching
+`LumenSight-Mobile-<version>-source.tar.gz` archive. Verify the SHA-256
+before following [the mobile build instructions](mobile.md). The repository
+does not distribute app-store builds or a production-signed APK. The Android
+test signer is temporary. Its key and test APK stay out of releases.
+
+**Automatic checks** are off by default. When enabled, Studio checks on
+launch and daily while open. The phone checks while in the foreground.
+Checks contact GitHub without coordinator credentials. Turning off the update
+alert leaves manual checks and the result in settings available. A private
+repository, rate limit or network failure can prevent a check. Use the
+browser link or retry later. No update restarts a service or deploys a
+controller image.
 
 ## Channels
 
 - Stable uses `v<version>` from the root manifest, becomes GitHub’s latest
   release and promotes the tested container versions to `latest`.
 - Nightly uses `v<version>-nightly.<UTC YYYYMMDDHHmm>.<run number>`. It
-  has a separate profile, a purple icon and a **LumenSight Nightly** window
+  has a separate desktop profile, a purple icon and a **LumenSight Nightly** window
   title. It leaves the stable feed and GitHub’s latest release alone.
   The container alias is `nightly`.
 - The daily workflow runs at 08:17 UTC and skips a commit already published
   as the last nightly. Set the repository variable `PAUSE_NIGHTLY` to `true`
   to pause scheduled builds. Manual nightlies can rebuild the same commit.
 
+Desktop builds share the release choice and nonsecret preferences. Sessions,
+service credentials, editor recovery copies and window positions are separate.
 Use a test account and property in Shadow for prereleases. Separate profiles
 do not isolate a shared server or physical hardware. The default local ports
 also conflict if two private stacks run together. Keep production controllers
@@ -94,6 +129,10 @@ It also checks that a higher sampling limit never repeats a video frame.
 To repeat it with a local controller image, run
 `bash scripts/ci/smoke-rtsp.sh IMAGE`. Docker needs the pinned MediaMTX
 image. The test publishes no ports and uses no physical camera.
+The publisher runs [the mobile packaging script](../scripts/ci/package-mobile-source.sh)
+against the reviewed commit, includes the shared TypeScript contracts and
+stamps the phone manifest with the exact tag version. The source archive
+participates in the same digest validation as the desktop packages.
 The workflow checks the current default branch before publishing versioned
 containers. It reserves a new Git tag, uploads a draft and checks every asset
 against the returned SHA-256 digest before publishing. Container aliases

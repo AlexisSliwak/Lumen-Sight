@@ -121,12 +121,14 @@ constexpr char kOpenShortcut[] = "Cmd+O";
 constexpr char kSaveShortcut[] = "Cmd+S";
 constexpr char kUndoShortcut[] = "Cmd+Z";
 constexpr char kRedoShortcut[] = "Cmd+Y";
+constexpr char kFindShortcut[] = "Cmd+F";
 #else
 constexpr char kNewShortcut[] = "Ctrl+N";
 constexpr char kOpenShortcut[] = "Ctrl+O";
 constexpr char kSaveShortcut[] = "Ctrl+S";
 constexpr char kUndoShortcut[] = "Ctrl+Z";
 constexpr char kRedoShortcut[] = "Ctrl+Y";
+constexpr char kFindShortcut[] = "Ctrl+F";
 #endif
 
 struct ProjectedVertex {
@@ -937,6 +939,7 @@ enum class DeferredFileAction {
     None,
     NewLayout,
     OpenLayout,
+    RecoverLayout,
     CloseEditor,
 };
 
@@ -3558,6 +3561,8 @@ struct OutlinerCache {
     std::map<std::string, std::vector<std::string>>
         childCollections;
     bool hasHidden{};
+    std::string query;
+    std::vector<std::string> matches;
 };
 
 class EditorShell {
@@ -3572,21 +3577,19 @@ public:
     [[nodiscard]] bool initialize() {
         showWorkspace_ = !commandLine_.worldPath && !commandLine_.managedTarget
             && !commandLine_.smokeTest && !commandLine_.graphicsInfo;
+        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+            std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+            return false;
+        }
+        SDL_SetAppMetadata(
+            "LumenSight Editor", LUMEN_VERSION,
+            "io.lumensight.lumen.editor");
+        loadPreferences();
         if (commandLine_.worldPath
-            && !application_.openProject(*commandLine_.worldPath)) {
+            && !loadLocalLayout(*commandLine_.worldPath, false)) {
             std::fprintf(
                 stderr, "Could not open editor world: %s\n",
                 application_.lastError().c_str());
-            return false;
-        }
-        if (application_.legacyImportSource()) {
-            notification_ =
-                "Legacy layout imported into "
-                + pathToUtf8(application_.projectPath())
-                + ". The original was preserved.";
-        }
-        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
-            std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
             return false;
         }
         if (commandLine_.managedTarget) {
@@ -3627,10 +3630,6 @@ public:
             runtimeClient_ = std::make_unique<ManagedRuntimeClient>(
                 *commandLine_.managedTarget, runtimeMailbox_);
         }
-        SDL_SetAppMetadata(
-            "LumenSight Editor", LUMEN_VERSION,
-            "io.lumensight.lumen.editor");
-        loadPreferences();
         if (commandLine_.backendOverride) {
             preferences_.backend = *commandLine_.backendOverride;
         }
@@ -3666,11 +3665,7 @@ public:
         configureStyle();
 
         if (!initializeGraphics()) return false;
-        SDL_SetWindowMinimumSize(window_, 1000, 650);
-        SDL_SetWindowPosition(
-            window_, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
-        SDL_ShowWindow(window_);
-        SDL_RaiseWindow(window_);
+        showEditorWindow();
         updateDisplayRefreshRate();
         updateTitle(true);
         lastFrameTicks_ = SDL_GetTicksNS();
@@ -3713,11 +3708,28 @@ public:
             if (!running_) break;
             applyPendingGraphicsPreferences();
             if (!running_) break;
+            checkDraft(SDL_GetTicks());
             beginUiFrame();
             if (!showWorkspace_) advanceFixedSimulation();
             drawEditor();
             render();
             throttleFrameRate();
+        }
+        if (!graphicsFailed_ && window_ && commandLine_.interactive()) {
+            retireCheckpoint();
+            rememberEditorWindow();
+            if (layout_) {
+                layout_->outliner = showOutliner_;
+                layout_->inspector = showInspector_;
+                layout_->timeline = showTimeline_;
+                layout_->liveState = showLiveState_;
+                layout_->options = showOptions_;
+                try {
+                    lumen::saveEditorLayout(layoutPath_, *layout_);
+                } catch (const std::exception&) {
+                    std::fputs("Could not save window layout. Check access to editor preferences.\n", stderr);
+                }
+            }
         }
         return graphicsFailed_ ? 7 : 0;
     }
@@ -3779,7 +3791,18 @@ private:
     lumen::GraphicsPreferences preferences_;
     lumen::GraphicsPreferences stagedPreferences_;
     std::filesystem::path preferencesPath_;
+    std::filesystem::path layoutPath_;
+    std::optional<lumen::EditorLayout> layout_;
     std::filesystem::path recoveryDraft_;
+    std::filesystem::path recoveryRoot_;
+    std::filesystem::path otherRecoveryRoot_;
+    std::filesystem::path recentPath_;
+    std::filesystem::path checkpointDirectory_;
+    std::future<void> checkpoint_;
+    lumen::DraftSchedule schedule_;
+    std::uint64_t checkDraftAt_{};
+    std::vector<std::filesystem::path> recent_;
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> recoveryCopies_;
     std::string imguiIniPathText_;
     std::vector<std::string> preferenceWarnings_;
     lumen::EditorRect viewportRect_;
@@ -3825,6 +3848,8 @@ private:
     std::vector<std::string> cachedAdapterLabels_;
     std::vector<const char*> cachedAdapterLabelPointers_;
     OutlinerCache outlinerCache_;
+    std::array<char, 128> findText_{};
+    bool focusFind_{};
     DeferredFileAction deferredFileAction_{DeferredFileAction::None};
     std::optional<std::filesystem::path> deferredOpenPath_;
 
@@ -3855,9 +3880,17 @@ private:
         char* preferenceDirectory =
             SDL_GetPrefPath("LumenSight", "LightEngine");
         if (preferenceDirectory) {
-            preferencesPath_ = lumen::graphicsPreferencesPath(
-                pathFromUtf8(preferenceDirectory));
+            auto profile = pathFromUtf8(preferenceDirectory);
             SDL_free(preferenceDirectory);
+            const bool nightly = environment("LUMEN_RELEASE_CHANNEL") == "nightly";
+            const auto base = profile;
+            if (nightly) profile /= "nightly";
+            preferencesPath_ = lumen::graphicsPreferencesPath(profile);
+            if (commandLine_.interactive()) {
+                recoveryRoot_ = profile / "Recovery";
+                otherRecoveryRoot_ = (nightly ? base : base / "nightly") / "Recovery";
+                recentPath_ = profile / "recent-layouts.txt";
+            }
         } else {
             preferencesPath_ = lumen::graphicsPreferencesPath(
                 std::filesystem::temp_directory_path()
@@ -3867,6 +3900,17 @@ private:
             lumen::loadGraphicsPreferences(preferencesPath_);
         preferences_ = loaded.preferences;
         preferenceWarnings_ = loaded.warnings;
+        if (commandLine_.interactive()) {
+            layoutPath_ = preferencesPath_.parent_path() / "window.txt";
+            layout_ = lumen::loadEditorLayout(layoutPath_);
+            if (layout_) {
+                showOutliner_ = layout_->outliner;
+                showInspector_ = layout_->inspector;
+                showTimeline_ = layout_->timeline;
+                showLiveState_ = layout_->liveState;
+                showOptions_ = layout_->options;
+            }
+        }
     }
 
     void configureStyle() {
@@ -3929,12 +3973,60 @@ private:
     }
 
     [[nodiscard]] SDL_Window* createWindow(SDL_WindowFlags flags) {
+        if (commandLine_.interactive()) {
+            std::vector<lumen::EditorBounds> areas;
+            int count{};
+            const std::unique_ptr<SDL_DisplayID[], decltype(&SDL_free)> displays(
+                SDL_GetDisplays(&count), SDL_free);
+            for (int i = 0; displays && i < count; ++i) {
+                SDL_Rect area{};
+                if (SDL_GetDisplayUsableBounds(displays[static_cast<std::size_t>(i)], &area)) {
+                    areas.push_back({area.x, area.y, area.w, area.h});
+                }
+            }
+            const auto fitted = lumen::fitEditorWindow(
+                layout_ ? std::optional{layout_->normal} : std::nullopt, areas);
+            if (!layout_) layout_.emplace();
+            layout_->normal = fitted;
+        }
         return SDL_CreateWindow(
             application_.windowTitle().c_str(),
-            kInitialWidth,
-            kInitialHeight,
+            layout_ ? layout_->normal.width : kInitialWidth,
+            layout_ ? layout_->normal.height : kInitialHeight,
             flags | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
                 | SDL_WINDOW_HIDDEN);
+    }
+
+    void showEditorWindow() {
+        if (layout_) {
+            const auto& window = layout_->normal;
+            SDL_SetWindowMinimumSize(window_, std::min(1000, window.width), std::min(650, window.height));
+            SDL_SetWindowPosition(window_, window.x, window.y);
+        } else {
+            SDL_SetWindowMinimumSize(window_, 1000, 650);
+            SDL_SetWindowPosition(window_, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        }
+        SDL_ShowWindow(window_);
+        if (layout_ && layout_->maximized) SDL_MaximizeWindow(window_);
+        SDL_RaiseWindow(window_);
+    }
+
+    void rememberEditorWindow() {
+        if (!window_ || !layout_) return;
+        const auto flags = SDL_GetWindowFlags(window_);
+        if ((flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_FULLSCREEN)) != 0) return;
+        layout_->maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
+        if (layout_->maximized) return;
+        auto& normal = layout_->normal;
+        int width{}, height{}, x{}, y{};
+        if (SDL_GetWindowSize(window_, &width, &height) && width > 0 && height > 0) {
+            normal.width = width;
+            normal.height = height;
+        }
+        if (SDL_GetWindowPosition(window_, &x, &y)) {
+            normal.x = x;
+            normal.y = y;
+        }
     }
 
     [[nodiscard]] bool initializePortable() {
@@ -4163,6 +4255,9 @@ private:
             if (event.type == SDL_EVENT_QUIT
                 || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
                 requestClose_ = true;
+            } else if (event.type == SDL_EVENT_WINDOW_MOVED || event.type == SDL_EVENT_WINDOW_RESIZED
+                || event.type == SDL_EVENT_WINDOW_MAXIMIZED || event.type == SDL_EVENT_WINDOW_RESTORED) {
+                if (event.window.windowID == SDL_GetWindowID(window_)) rememberEditorWindow();
             } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
                 middleLook_ = false;
                 application_.clearInput();
@@ -4295,6 +4390,10 @@ private:
             viewportVisible_ && viewportFocused_
             && !ImGui::IsPopupOpen(
                 nullptr, ImGuiPopupFlags_AnyPopup);
+        if (primary && key == SDLK_F && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+            showOutliner_ = focusFind_ = true;
+            return;
+        }
         if (key == SDLK_APPLICATION || key == SDLK_MENU
             || (key == SDLK_F10 && shift)) {
             if (viewportReady) openViewportContextMenu_ = true;
@@ -4358,7 +4457,7 @@ private:
             if (confirmDiscardOrSave(
                     "creating a new layout",
                     DeferredFileAction::NewLayout)) {
-                application_.newDefaultHome();
+                newLocalLayout();
             }
         } else if (primary && key == SDLK_Z) {
             application_.undo();
@@ -4632,13 +4731,14 @@ private:
                 && confirmDiscardOrSave(
                     "creating a new layout",
                     DeferredFileAction::NewLayout)) {
-                application_.newDefaultHome();
+                newLocalLayout();
             }
             if (ImGui::MenuItem(
                     "Open Layout...", kOpenShortcut, false,
                     localFileActions)) {
                 requestOpen();
             }
+            if (localFileActions) drawLayoutHistory();
             ImGui::Separator();
             if (ImGui::MenuItem(
                     application_.managed()
@@ -4676,6 +4776,7 @@ private:
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("View")) {
+            if (ImGui::MenuItem("Find Object", kFindShortcut)) showOutliner_ = focusFind_ = true;
             ImGui::MenuItem("Object Explorer", nullptr, &showOutliner_);
             ImGui::MenuItem("Inspector", nullptr, &showInspector_);
             ImGui::MenuItem("Timeline", nullptr, &showTimeline_);
@@ -4694,6 +4795,7 @@ private:
             ImGui::Separator();
             if (ImGui::MenuItem("Reset Workspace")) {
                 resetWorkspaceLayout_ = true;
+                showLiveState_ = true;
             }
 #endif
             ImGui::EndMenu();
@@ -6715,6 +6817,8 @@ private:
         if (outlinerCache_.world == current.world) {
             return;
         }
+        outlinerCache_.query.clear();
+        outlinerCache_.matches.clear();
         outlinerCache_.objectIds.clear();
         outlinerCache_.objectIds.reserve(
             current.world->entities.size()
@@ -6758,7 +6862,29 @@ private:
         outlinerCache_.world = current.world;
     }
 
+    void findObjects(const lumen::WorldSnapshot& current, std::string_view query) {
+        refreshOutlinerCache(current);
+        if (outlinerCache_.query == query) return;
+        outlinerCache_.query = query;
+        auto& matches = outlinerCache_.matches;
+        matches.clear();
+        if (query.empty()) return;
+        const auto contains = [query](std::string_view text) {
+            return std::search(text.begin(), text.end(), query.begin(), query.end(),
+                [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); }) != text.end();
+        };
+        for (const auto& id : outlinerCache_.objectIds) {
+            const auto entity = current.world->entities.find(id);
+            if (contains(id) || contains(lumen::editorObjectCollection(*current.world, id))
+                || (entity != current.world->entities.end() && contains(lumen::toString(entity->second.kind)))) {
+                matches.push_back(id);
+                if (matches.size() == 101) break;
+            }
+        }
+    }
+
     void drawOutliner() {
+        if (focusFind_) ImGui::SetNextWindowFocus();
         ImGui::SetNextWindowSize(
             ImVec2(360.0F * dpiScale_, 560.0F * dpiScale_),
             ImGuiCond_FirstUseEver);
@@ -6766,9 +6892,32 @@ private:
             ImGui::End();
             return;
         }
+        const lumen::WorldSnapshot current = application_.snapshot();
+        if (std::exchange(focusFind_, false)) ImGui::SetKeyboardFocusHere();
+        ImGui::SetNextItemWidth(-1.0F);
+        const bool submitted = ImGui::InputTextWithHint("##find-object", "Find by name, type or collection",
+            findText_.data(), findText_.size(), ImGuiInputTextFlags_EscapeClearsAll
+                | ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue);
+        findObjects(current, findText_.data());
+        if (findText_[0] != '\0') {
+            const auto& matches = outlinerCache_.matches;
+            if (matches.empty()) ImGui::TextDisabled("No matching objects");
+            if (matches.size() > 100) ImGui::TextDisabled("First 100 results. Refine your search.");
+            for (std::size_t i = 0; i < std::min<std::size_t>(100, matches.size()); ++i) {
+                const auto& id = matches[i];
+                const auto label = (lumen::editorObjectHidden(*current.world, id) ? "[hidden] " : "") + id;
+                if (ImGui::Selectable(label.c_str(), application_.session().status().selection == id)
+                    || (submitted && i == 0)) {
+                    application_.session().setSelection(id);
+                    focusSelection();
+                    application_.invalidateRenderFrame();
+                }
+            }
+            ImGui::End();
+            return;
+        }
         const bool readOnly = application_.readOnly();
         if (readOnly) ImGui::BeginDisabled();
-        const lumen::WorldSnapshot current = application_.snapshot();
         const std::size_t objectCount =
             current.world->entities.size()
             + current.world->surfaces.size();
@@ -6814,7 +6963,6 @@ private:
         }
         ImGui::Separator();
 
-        refreshOutlinerCache(current);
         if (outlinerCache_.hasHidden
             && ImGui::TreeNodeEx(
                 "Hidden Objects",
@@ -8513,12 +8661,197 @@ private:
         ImGui::Text("World draws: CPU depth-buffered batch");
     }
 
+    void noteLocalLayout() {
+        if (recentPath_.empty() || application_.managed() || application_.projectPath().empty()) return;
+        try {
+            lumen::rememberLayout(recentPath_, application_.projectPath());
+        } catch (const std::exception&) {
+            notification_ = "Could not update recent layouts. Check access to editor preferences.";
+        }
+    }
+
+    void retireCheckpoint() {
+        // Only this editor's private, newly allocated directory is disposable.
+        // Never use a path chosen in a dialog or discovered during recovery.
+        if (checkpoint_.valid()) checkpoint_.wait();
+        checkpoint_ = {};
+        schedule_ = {};
+        auto directory = std::exchange(checkpointDirectory_, {});
+        if (directory.empty() || directory.parent_path() != recoveryRoot_
+            || !directory.filename().string().starts_with("Auto-")) return;
+        std::error_code error;
+        if (std::filesystem::is_directory(std::filesystem::symlink_status(directory, error))) {
+            std::filesystem::remove_all(directory / "draft.lumenworld", error);
+            if (!error) std::filesystem::remove(directory, error);
+        }
+        if (error && error != std::errc::no_such_file_or_directory) {
+            notification_ = "An old recovery copy remains. Check access to editor preferences.";
+        }
+    }
+
+    void checkDraft(std::uint64_t now) {
+        if (now < checkDraftAt_) return;
+        checkDraftAt_ = now + 250;
+        try {
+            if (checkpoint_.valid()) {
+                if (checkpoint_.wait_for(std::chrono::milliseconds{0}) != std::future_status::ready) return;
+                checkpoint_.get();
+            }
+            if (!application_.dirty()) {
+                retireCheckpoint();
+                return;
+            }
+            const auto snapshot = application_.snapshot();
+            if (!schedule_.due(snapshot, now)) return;
+            if (recoveryRoot_.empty()) throw std::runtime_error("No private editor profile");
+            if (checkpointDirectory_.empty()) {
+                checkpointDirectory_ = createManagedTransferDirectory(recoveryRoot_, "Auto-");
+            }
+            // Serialize an immutable snapshot. A slow disk never queues additional frames.
+            checkpoint_ = std::async(std::launch::async, [dir = checkpointDirectory_, snapshot] {
+                lumen::WorldProjectStore::save(dir / "draft.lumenworld", snapshot);
+            });
+        } catch (const std::exception&) {
+            schedule_ = {};
+            checkDraftAt_ = now + 60000;
+            notification_ = "Recovery copy failed. Save your work now and check free space and profile access.";
+        }
+    }
+
+    void newLocalLayout() {
+        application_.newDefaultHome();
+        retireCheckpoint();
+        recoveryDraft_.clear();
+    }
+
+    // The normal file picker and command line can also reach a private draft.
+    // Resolve aliases before deciding whether it can become a writable project.
+    [[nodiscard]] bool inRecovery(const std::filesystem::path& path) const {
+        if (recoveryRoot_.empty()) return false;
+        std::error_code error;
+        auto directory = std::filesystem::weakly_canonical(path, error);
+        if (error) return true;
+        // A user can run both channels at once. Neither may overwrite the
+        // other's drafts, including via a directory alias on a second volume.
+        const auto inside = [&](const std::filesystem::path& root) {
+            if (root.empty()) return false;
+            return directory == root || std::filesystem::equivalent(directory, root, error);
+        };
+        while (!directory.empty()) {
+            if (inside(recoveryRoot_) || inside(otherRecoveryRoot_)) return true;
+            if (!directory.has_relative_path()) break;
+            directory = directory.parent_path();
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool loadLocalLayout(const std::filesystem::path& path, bool recovery) {
+        recovery = recovery || inRecovery(path);
+        if (!(recovery ? application_.recoverDraft(path) : application_.openProject(path))) return false;
+        retireCheckpoint();
+        recoveryDraft_.clear();
+        if (recovery) {
+            notification_ = "Recovered a local copy. Choose Save As to keep it. No property was changed.";
+        } else {
+            if (application_.legacyImportSource()) {
+                notification_ = "Legacy layout imported into " + pathToUtf8(application_.projectPath())
+                    + ". The original was preserved.";
+            }
+            noteLocalLayout();
+        }
+        return true;
+    }
+
+    void openLocalLayout(const std::filesystem::path& path, bool recovery) {
+        if (!application_.managed() && !loadLocalLayout(path, recovery)) {
+            showError("Could not open layout", application_.lastError());
+        }
+    }
+
+    void refreshRecoveryList() {
+        recoveryCopies_.clear();
+        if (recoveryRoot_.empty()) return;
+        std::error_code error;
+        std::filesystem::directory_iterator entries(recoveryRoot_, error);
+        for (; !error && entries != std::filesystem::directory_iterator{}; entries.increment(error)) {
+            const auto& directory = entries->path();
+            const auto name = pathToUtf8(directory.filename());
+            if ((!name.starts_with("Session-") && !name.starts_with("Auto-"))
+                || directory == checkpointDirectory_) continue;
+            std::error_code status;
+            const auto path = directory / "draft.lumenworld";
+            if (!std::filesystem::is_directory(entries->symlink_status(status))
+                || !std::filesystem::is_directory(std::filesystem::symlink_status(path, status))) continue;
+            const auto when = std::filesystem::last_write_time(path / "manifest.json", status);
+            if (!status) {
+                recoveryCopies_.emplace_back(when, path);
+                // Keep memory bounded even in a long-lived profile.
+                if (recoveryCopies_.size() > 32) {
+                    recoveryCopies_.erase(std::min_element(recoveryCopies_.begin(), recoveryCopies_.end()));
+                }
+            }
+        }
+        std::sort(recoveryCopies_.rbegin(), recoveryCopies_.rend());
+        if (error && error != std::errc::no_such_file_or_directory) {
+            notification_ = "Could not list saved drafts. Check editor profile access.";
+        }
+    }
+
+    void drawLayoutHistory() {
+        if (ImGui::BeginMenu("Recent layouts")) {
+            if (ImGui::IsWindowAppearing()) recent_ = lumen::recentLayouts(recentPath_);
+            if (recent_.empty()) ImGui::TextDisabled("No recent layouts");
+            for (const auto& path : recent_) {
+                const auto name = pathToUtf8(path);
+                ImGui::PushID(name.c_str());
+                if (ImGui::MenuItem(pathToUtf8(path.filename()).c_str())
+                    && confirmDiscardOrSave("opening another layout", DeferredFileAction::OpenLayout, path)) {
+                    openLocalLayout(path, false);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", name.c_str());
+                ImGui::PopID();
+            }
+            if (!recent_.empty()) {
+                ImGui::Separator();
+                if (ImGui::MenuItem("Clear list")) {
+                    std::error_code error;
+                    std::filesystem::remove(recentPath_, error);
+                    if (error) notification_ = "Unable to clear the list. Check access to editor preferences.";
+                    else recent_.clear();
+                }
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Recover draft")) {
+            if (ImGui::IsWindowAppearing()) refreshRecoveryList();
+            ImGui::TextDisabled(recoveryCopies_.empty() ? "No saved drafts" : "Open as an unsaved local copy");
+            for (const auto& [time, path] : recoveryCopies_) {
+                const auto age = std::filesystem::file_time_type::clock::now() - time;
+                const auto minutes = std::chrono::duration_cast<std::chrono::minutes>(age).count();
+                const std::string label = (pathToUtf8(path.parent_path().filename()).starts_with("Auto-")
+                    ? "Autosave  " : "Saved draft  ") + (minutes < 1 ? std::string("just now")
+                    : minutes < 60 ? std::to_string(minutes) + " min ago"
+                    : minutes < 1440 ? std::to_string(minutes / 60) + " h ago"
+                    : std::to_string(minutes / 1440) + " d ago");
+                const auto name = pathToUtf8(path);
+                ImGui::PushID(name.c_str());
+                if (ImGui::MenuItem(label.c_str())
+                    && confirmDiscardOrSave("recovering a draft", DeferredFileAction::RecoverLayout, path)) {
+                    openLocalLayout(path, true);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", name.c_str());
+                ImGui::PopID();
+            }
+            ImGui::EndMenu();
+        }
+    }
+
     bool preserveDraft() {
         if (!application_.dirty()) return true;
         try {
             if (recoveryDraft_.empty()) {
-                const auto root = preferencesPath_.parent_path() / "Recovery";
-                const auto directory = createManagedTransferDirectory(root, "Session-");
+                if (recoveryRoot_.empty()) throw std::runtime_error("No private editor profile");
+                const auto directory = createManagedTransferDirectory(recoveryRoot_, "Session-");
                 recoveryDraft_ = directory / "draft.lumenworld";
             }
             if (!application_.saveDraft(recoveryDraft_)) {
@@ -9014,6 +9347,7 @@ private:
 
 #if LUMEN_SDL_HAS_VULKAN
     void switchToPortable(std::string reason) {
+        rememberEditorWindow();
         if (!preserveDraft()) reason += " " + notification_;
         shutdownImGuiVulkanBackends();
         if (gpuRenderer_) {
@@ -9033,11 +9367,7 @@ private:
         application_.clearInput();
         cancelViewportInteraction();
         updateDisplayRefreshRate();
-        SDL_SetWindowMinimumSize(window_, 1000, 650);
-        SDL_SetWindowPosition(
-            window_, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
-        SDL_ShowWindow(window_);
-        SDL_RaiseWindow(window_);
+        showEditorWindow();
         updateTitle(true);
         notification_ =
             std::move(reason) + " Switched to the portable renderer.";
@@ -9329,6 +9659,7 @@ private:
                     "Could not save layout", application_.lastError());
             } else {
                 notification_ = "Layout saved atomically";
+                noteLocalLayout();
             }
             return;
         }
@@ -9351,6 +9682,33 @@ private:
         SDL_ShowSaveFileDialog(
             dialogCallback, &dialog_, window_, &filter, 1,
             defaultLocation);
+    }
+
+    [[nodiscard]] bool confirmLayoutDestination(const std::filesystem::path& path, bool exporting) {
+        if (inRecovery(path)) {
+            showError("Choose another folder", "Save outside the editor's private Recovery folder.");
+            return false;
+        }
+        std::error_code error;
+        const auto status = std::filesystem::symlink_status(path, error);
+        if (status.type() == std::filesystem::file_type::not_found) return true;
+        if (error || exporting || !std::filesystem::is_directory(status)
+            || !std::filesystem::is_regular_file(path / "manifest.json", error)) {
+            showError("Choose another name", "Save to a new .lumenworld folder.");
+            return false;
+        }
+        const std::string message = "Replace the existing layout in " + pathToUtf8(path)
+            + "? You cannot undo this save.";
+        const std::array<SDL_MessageBoxButtonData, 2> buttons{{
+            {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Cancel"},
+            {0, 1, "Replace layout"},
+        }};
+        const SDL_MessageBoxData data{
+            SDL_MESSAGEBOX_WARNING, window_, "Replace saved layout?", message.c_str(),
+            static_cast<int>(buttons.size()), buttons.data(), nullptr,
+        };
+        int selected = 0;
+        return SDL_ShowMessageBox(&data, &selected) && selected == 1;
     }
 
     void pollDialog() {
@@ -9389,24 +9747,17 @@ private:
                     *path)) {
                 return;
             }
-            if (!application_.openProject(*path)) {
-                showError(
-                    "Could not open layout", application_.lastError());
-            } else if (application_.legacyImportSource()) {
-                notification_ =
-                    "Legacy layout imported into "
-                    + pathToUtf8(application_.projectPath())
-                    + ". The original was preserved.";
-            }
+            openLocalLayout(*path, false);
         } else if (operation == DialogOperation::SaveAs || operation == DialogOperation::ExportDraft) {
             if (path->extension() != ".lumenworld") {
                 path->replace_extension(".lumenworld");
             }
+            if (!confirmLayoutDestination(*path, operation == DialogOperation::ExportDraft)) {
+                clearDeferredFileAction();
+                return;
+            }
             if (operation == DialogOperation::ExportDraft) {
-                std::error_code errorCode;
-                if (std::filesystem::exists(*path, errorCode) || errorCode) {
-                    showError("Choose another name", "Export to a new .lumenworld folder.");
-                } else if (!application_.saveDraft(*path)) {
+                if (!application_.saveDraft(*path)) {
                     showError("Could not export draft", application_.lastError());
                 } else {
                     notification_ = "Exported a local draft. The property has not changed.";
@@ -9419,6 +9770,9 @@ private:
                 clearDeferredFileAction();
             } else {
                 notification_ = "Layout saved atomically";
+                retireCheckpoint();
+                recoveryDraft_.clear();
+                noteLocalLayout();
                 continueDeferredFileAction();
             }
         }
@@ -9440,7 +9794,7 @@ private:
         const SDL_MessageBoxData data{
             SDL_MESSAGEBOX_WARNING,
             window_,
-            "Unsaved Light Engine layout",
+            "Unsaved LumenSight layout",
             message.c_str(),
             static_cast<int>(buttons.size()),
             buttons.data(),
@@ -9481,22 +9835,12 @@ private:
         case DeferredFileAction::None:
             break;
         case DeferredFileAction::NewLayout:
-            application_.newDefaultHome();
+            newLocalLayout();
             break;
         case DeferredFileAction::OpenLayout:
-            if (!openPath
-                || !application_.openProject(*openPath)) {
-                showError(
-                    "Could not open layout",
-                    openPath
-                        ? application_.lastError()
-                        : "The selected layout path was lost");
-            } else if (application_.legacyImportSource()) {
-                notification_ =
-                    "Legacy layout imported into "
-                    + pathToUtf8(application_.projectPath())
-                    + ". The original was preserved.";
-            }
+        case DeferredFileAction::RecoverLayout:
+            if (openPath) openLocalLayout(*openPath, action == DeferredFileAction::RecoverLayout);
+            else showError("Could not open layout", "Select the layout again.");
             break;
         case DeferredFileAction::CloseEditor:
             running_ = false;
@@ -9738,13 +10082,62 @@ private:
         first->entities["first"] = lumen::SpatialEntity{};
         auto second = std::make_shared<lumen::SpatialWorld>();
         second->entities["second"] = lumen::SpatialEntity{};
-        refreshOutlinerCache({0, first});
-        refreshOutlinerCache({0, second});
+        findObjects({0, first}, "FIRST");
+        if (outlinerCache_.matches != std::vector<std::string>{"first"}) return false;
+        findObjects({0, second}, "FIRST");
+        if (!outlinerCache_.matches.empty()) return false;
+        findObjects({0, second}, "fUrNiTuRe");
+        if (outlinerCache_.matches != std::vector<std::string>{"second"}) return false;
         if (outlinerCache_.objectIds != std::vector<std::string>{"second"}) {
             std::fputs("Outliner cache retained a different world at the same revision\n", stderr);
             return false;
         }
         outlinerCache_ = {};
+        if (!application_.managed()) {
+            recoveryRoot_ = createManagedTransferDirectory(
+                std::filesystem::temp_directory_path() / "lumensight-renderer-smoke");
+            static_cast<void>(application_.store().apply({
+                "draft", "test", 0, {lumen::SetLabelEdit{"draft-test", "preserved"}},
+            }));
+            checkDraft(0);
+            checkDraft(3000);
+            if (!checkpoint_.valid()) return false;
+            const auto saved = checkpointDirectory_;
+            checkpoint_.get();
+            const auto draft = saved / "draft.lumenworld";
+            auto outside = recoveryRoot_;
+            outside += ".lumenworld";
+            otherRecoveryRoot_ = createManagedTransferDirectory(recoveryRoot_.parent_path(), "Other-");
+            if (!inRecovery(draft) || !inRecovery(saved / "new.lumenworld")
+                || !inRecovery(otherRecoveryRoot_ / "draft.lumenworld")
+                || inRecovery(outside) || !confirmLayoutDestination(outside, false)) {
+                std::fputs("Recovery destinations are not isolated from local saves\n", stderr);
+                return false;
+            }
+            std::filesystem::remove(otherRecoveryRoot_);
+            otherRecoveryRoot_.clear();
+            checkpointDirectory_.clear(); // A new editor discovers a previous session's draft.
+            refreshRecoveryList();
+            if (recoveryCopies_.size() != 1) return false;
+            lumen::EditorApplication copy;
+            if (!copy.recoverDraft(recoveryCopies_.front().second) || !copy.dirty()
+                || !copy.projectPath().empty() || copy.snapshot().world->labels.at("draft-test") != "preserved") return false;
+            // A draft opened via the ordinary picker is still an unsaved copy.
+            if (!loadLocalLayout(draft, false) || !application_.dirty()
+                || !application_.projectPath().empty() || !std::filesystem::exists(draft)) return false;
+            newLocalLayout();
+            if (application_.dirty() || !std::filesystem::exists(draft)) return false;
+            static_cast<void>(application_.store().apply({
+                "undo", "test", 0, {lumen::SetLabelEdit{"undo-test", "not kept"}},
+            }));
+            checkpointDirectory_ = saved;
+            application_.undo();
+            checkDraft(3300);
+            if (application_.dirty() || std::filesystem::exists(saved)) return false;
+            std::filesystem::remove(recoveryRoot_);
+            recoveryRoot_.clear();
+            std::puts("Editor search, recovery and undo cleanup passed");
+        }
         if (!presentSmokeUi(true)) return false;
         SDL_SetWindowSize(window_, kInitialWidth - 80, kInitialHeight - 50);
         SDL_SyncWindow(window_);

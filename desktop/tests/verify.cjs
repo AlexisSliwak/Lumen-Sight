@@ -1,7 +1,8 @@
 'use strict';
 const assert = require('node:assert/strict');
 const {join} = require('node:path');
-const {writeFileSync} = require('node:fs');
+const {existsSync, readFileSync, writeFileSync} = require('node:fs');
+const {app, dialog} = require('electron');
 const {setTimeout: delay} = require('node:timers/promises');
 
 module.exports = async function verify(win, problems, getStudy) {
@@ -29,6 +30,8 @@ module.exports = async function verify(win, problems, getStudy) {
     const overflow = await evaluate(`Array.from(document.querySelectorAll('header,nav,.nav-section,.scroll,.content,.hero,.room-grid'))
       .filter(el=>el.scrollWidth>el.clientWidth+1).map(el=>el.className || el.tagName)`);
     if (process.env.LUMEN_UI_EVIDENCE) {
+      await evaluate(`Promise.allSettled(document.getAnimations()
+        .filter(a => a instanceof CSSTransition).map(a => a.finished)).then(() => true)`);
       const frame = await win.webContents.capturePage(undefined, {stayHidden:true});
       assert.ok(!frame.isEmpty());
       writeFileSync(join(process.env.LUMEN_UI_EVIDENCE, file+'.png'), frame.toPNG());
@@ -36,6 +39,17 @@ module.exports = async function verify(win, problems, getStudy) {
     assert.deepEqual(overflow, [], file + ' horizontal overflow');
   }
 
+  async function findResult(text) {
+    await evaluate(`window.dispatchEvent(new KeyboardEvent("keydown",{key:"k",ctrlKey:true}))`);
+    await until(() => evaluate('document.activeElement.matches("dialog [role=combobox]")'), 'keyboard search focus');
+    await evaluate(`(() => {
+      const input = document.activeElement;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, ${JSON.stringify(text)});
+      input.dispatchEvent(new Event("input", {bubbles:true}));
+    })()`);
+    await until(() => evaluate('document.querySelector("dialog [role=combobox]").value === '+JSON.stringify(text)), 'search text');
+  }
+  const enterResult = () => evaluate('document.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))');
   await visible('.welcome');
   assert.equal(await evaluate('typeof require'), 'undefined');
   assert.equal(await evaluate('typeof process'), 'undefined');
@@ -43,6 +57,108 @@ module.exports = async function verify(win, problems, getStudy) {
   assert.equal(await evaluate('location.href'), 'lumen://studio/');
   assert.equal(await evaluate('document.fonts.check("16px Manrope") || document.fonts.status === "loading"'),true);
   await screenshot('welcome');
+  await click('[aria-label="Application"]');
+  await visible('.settings-page');
+  assert.ok((await evaluate('document.querySelector(".build-art").innerText')).includes('Running Stable · v' + require('../package.json').version));
+  assert.equal(await evaluate('document.querySelector("nav [aria-current=page]").getAttribute("aria-label")'), 'Application');
+  assert.equal(await evaluate(`document.querySelector('[aria-label="Automatic checks"]').checked`), false);
+  await screenshot('application');
+  await click('.support-template summary');
+  await visible('.support-template[open]');
+  const help = await evaluate('document.querySelector(".support-template textarea").value');
+  assert.match(help, /LumenSight .*Desktop/u);
+  assert.match(help, /What happened/u);
+  assert.doesNotMatch(help, /127\.0\.0\.1|https?:|@/u);
+  await click('.support-template summary');
+  await click('.channel-choice button:last-child');
+  await visible('.switch-note');
+  await click('[aria-label="Software updates"]');
+  await until(() => evaluate(`!document.querySelector('[aria-label="Software updates"]').checked`), 'independent notices');
+  await click('[aria-label="Compact sidebar"]');
+  await visible('.shell.condensed');
+  await screenshot('application-compact',820,700);
+  const saved = await evaluate(`window.lumen.settings('read').then(s => s.value)`);
+  assert.equal(saved.channel, 'nightly');
+  assert.equal(saved.updateNotifications, false);
+  assert.equal(saved.automaticChecks, false);
+  assert.equal(saved.connectionNotifications, true);
+  assert.equal(saved.collapsedSidebar, true);
+  const reloaded = new Promise(resolve => win.webContents.once('did-finish-load', resolve));
+  win.webContents.reload();
+  await reloaded;
+  await visible('.shell.condensed .welcome');
+  await click('[aria-label="Application"]');
+  await visible('.switch-note');
+  assert.match(await evaluate('document.querySelector(".build-art").innerText'), /Running Stable/u);
+  const profile = app.getPath('userData');
+  const file = join(profile, 'settings-copy.json');
+  const closedStudy = join(profile, 'study-window.json');
+  const keep = join(profile, 'operator-copy.lumenworld');
+  const {showOpenDialog, showSaveDialog, showMessageBox} = dialog;
+  const originalFetch = globalThis.fetch;
+  try {
+    const settings = (action, value) => evaluate(`window.lumen.settings(${JSON.stringify(action)},${JSON.stringify(value)})`);
+    const read = () => settings('read');
+    dialog.showSaveDialog = async () => ({canceled: false, filePath: file});
+    dialog.showOpenDialog = async () => ({canceled: false, filePaths: [file]});
+    const confirmations = [];
+    let answer = 0;
+    dialog.showMessageBox = async (_win, options) => {
+      confirmations.push(options);
+      return {response: answer};
+    };
+    await settings('export');
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).preferences, saved);
+    await assert.rejects(settings('export'), /Existing files are kept/u);
+    writeFileSync(closedStudy, '{}');
+    writeFileSync(keep, 'local data');
+    assert.deepEqual((await settings('reset')).value, saved);
+    assert.ok(existsSync(closedStudy));
+    assert.equal(confirmations[0].defaultId, 0);
+    answer = 1;
+    const fresh = (await settings('reset')).value;
+    assert.equal(fresh.channel, 'stable');
+    assert.equal(fresh.collapsedSidebar, false);
+    assert.equal(existsSync(closedStudy), false);
+    assert.equal(readFileSync(keep, 'utf8'), 'local data');
+    answer = 0;
+    assert.deepEqual((await settings('import')).value, fresh);
+    assert.match(confirmations.at(-1).detail, /Nightly · Automatic GitHub checks off/);
+    answer = 1;
+    assert.deepEqual((await settings('import')).value, saved);
+    writeFileSync(file, 'not preferences');
+    await assert.rejects(settings('import'), /current settings are unchanged/);
+    assert.deepEqual((await read()).value, saved);
+    const requests = [];
+    globalThis.fetch = (url, opts) => new Promise((_resolve, reject) => {
+      requests.push({url, signal: opts.signal});
+      opts.signal.addEventListener('abort', () => reject(new Error('Aborted')), {once: true});
+    });
+    await settings('change', {automaticChecks: true});
+    await until(() => requests.length > 0, 'automatic Nightly check');
+    assert.match(requests[0].url, /per_page/);
+    await settings('change', {automaticChecks: false});
+    assert.equal(requests[0].signal.aborted, true);
+    assert.equal((await read()).phase, 'idle');
+    await settings('check');
+    assert.equal(requests.length, 2);
+    await settings('change', {channel: 'stable'});
+    assert.equal(requests[1].signal.aborted, true);
+    assert.equal((await read()).info, null);
+    await settings('change', {channel: 'nightly'});
+    await visible('.switch-note');
+  } finally {
+    Object.assign(dialog, {showOpenDialog, showSaveDialog, showMessageBox});
+    globalThis.fetch = originalFetch;
+  }
+  await click('.channel-choice button:first-child');
+  await until(() => evaluate('!document.querySelector(".switch-note")'), 'switch back');
+  await click('[aria-label="Compact sidebar"]');
+  await until(() => evaluate('!document.querySelector(".shell.condensed")'), 'restore expanded sidebar');
+  await click('[aria-label="Software updates"]');
+  await until(() => evaluate(`document.querySelector('[aria-label="Software updates"]').checked`), 'restore notices');
+  await click('[aria-label="Workspace"]');
+  await visible('.welcome');
   await click('[data-test="partition"]');
   await visible('[data-test="partition"][aria-pressed=true]');
   await screenshot('notebook',1152,736);
@@ -145,10 +261,26 @@ module.exports = async function verify(win, problems, getStudy) {
       assert.equal(await evaluate('document.querySelector("header .context").innerText.trim()'),'Workshop');
       await nav('Properties');
       await visible('[data-action="select"]');
-      await evaluate(`Array.from(document.querySelectorAll('.line')).find(item =>
-        item.querySelector('h3').textContent === 'South studio').querySelector('button').click()`);
+      await findResult('south studio');
+      await until(() => evaluate('document.querySelector(".results .current")?.textContent.includes("South studio")'), 'property result');
+      await enterResult();
       await visible('.room .blockers');
       assert.equal(await evaluate('document.querySelector("header .context").innerText.trim()'),'South studio');
+      await nav('Account');
+      await button('identity');
+      await visible('[data-action="exportAccount"]');
+      await button('sessions');
+      await visible('[data-action="identity"]');
+      await until(() => evaluate('document.querySelector(".scroll").innerText.includes("This device · desktop")'), 'desktop session');
+      assert.equal(await evaluate('document.querySelector("[data-action=revokeSession]")'), null);
+      assert.equal(await evaluate('document.querySelector(".nav-item[aria-current=page]").innerText.trim()'), 'Account');
+      await screenshot('sessions', 1152, 768);
+      await button('identity');
+      await button('reviewDeletion');
+      await visible('[data-action="identity"]');
+      const review = await evaluate('document.querySelector(".scroll").innerText');
+      assert.match(review, /South studio/u);
+      assert.match(review, /Workshop/u);
       await nav('Account');
       await button('logout');
       await visible('[data-action="login"]');
@@ -161,6 +293,10 @@ module.exports = async function verify(win, problems, getStudy) {
       assert.equal(code,0);
     }
   }
+  // The room probe mounts another studio in this window. Release the original
+  // keyboard handler and stream subscription before replacing its document.
+  await evaluate('window.dispatchEvent(new PageTransitionEvent("pagehide"))');
+  assert.equal(await evaluate('document.getElementById("app").childElementCount'), 0);
   const {outputFiles} = require('esbuild').buildSync({
     entryPoints:[join(__dirname,'room.tsx')], bundle:true, platform:'browser', write:false,
     format:'iife', jsx:'automatic', minify:true, loader:{'.css':'empty'}, define:{'window.lumen':'window.roomProbe'},
@@ -220,8 +356,43 @@ module.exports = async function verify(win, problems, getStudy) {
   assert.equal(await evaluate('document.querySelector(".plan, .inspector .controls")'),null);
   console.log('Room plan, multi-zone demand, selected controls, elevation, feedback, disconnect and Viewer checks passed.');
   await evaluate('window.openOfflineRoom()');
+  await visible('[data-action="select"]');
+  await findResult('light.lamp');
+  await visible('dialog [role=status]');
+  assert.equal(await evaluate('document.querySelector(".results [role=option]")'), null, 'no previous property data');
+  await click('[aria-label="Close dialog"]');
   await click('[data-action="select"]');
   await visible('.preflight .ghost:enabled');
+  await findResult('reading');
+  await until(() => evaluate('document.querySelectorAll(".results button").length===2'), 'matching lamp and section');
+  await evaluate('document.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowDown",bubbles:true}))');
+  await until(() => evaluate('document.querySelector(".results .current")?.textContent.includes("Reading area")'), 'next result');
+  await screenshot('search',1152,768);
+  await enterResult();
+  await visible('.line h3');
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".line h3"),el=>el.textContent)'), ['Reading area']);
+  await findResult('camera C1');
+  await visible('.results button');
+  await enterResult();
+  await until(() => evaluate('document.querySelector(".line h3")?.textContent === "Wall"'), 'only selected camera');
+  assert.equal(await evaluate('document.querySelectorAll(".line h3").length'), 1);
+  await findResult('LIGHT.LAMP');
+  await visible('.results button');
+  await enterResult();
+  await until(() => evaluate('document.querySelector(".inspector h2")?.textContent === "Reading lamp"'), 'offline fixture result');
+  await findResult('zone table');
+  await visible('.results button');
+  await enterResult();
+  await visible('.plan-zone[aria-label="Table"][aria-pressed="true"]');
+  await findResult('lamp');
+  await visible('.results button');
+  await evaluate('window.removeLamp()');
+  await until(() => evaluate('!document.querySelector(".selectors option[value=lamp]")'), 'live removal during search');
+  await enterResult();
+  await visible('.banner[role=alert]');
+  assert.match(await evaluate('document.querySelector(".banner").textContent'), /item changed/);
+  await click('[aria-label="Dismiss"]');
+  console.log('Property search, focused results, offline fixture and stale selection checks passed.');
   const mode = () => evaluate('document.querySelector("header .pill")?.textContent');
   assert.equal(await mode(),'active');
   await click('.preflight .ghost');

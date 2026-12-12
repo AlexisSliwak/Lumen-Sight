@@ -132,6 +132,42 @@ export const OPENAPI_DOCUMENT = {
         responses: {200: {description: 'Session revoked'}},
       },
     },
+    '/api/v2/auth/account': {
+      get: {
+        summary: 'Review personal details, active sessions and household deletion impact',
+        responses: {200: {description: 'Account, memberships, sessions and review digest'}},
+      },
+    },
+    '/api/v2/auth/export': {
+      get: {
+        summary: 'Export the signed-in account’s retained activity, newest first',
+        parameters: [{in: 'query', name: 'before', schema: {type: 'string'}}],
+        responses: {200: {description: 'At most 500 entries and a nullable before cursor'},
+          409: {description: 'Start over after journal eviction'}},
+      },
+    },
+    '/api/v2/auth/sessions/revoke': {
+      post: {
+        summary: 'Sign out another session of this account',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['session_id'], properties: {session_id: {type: 'string'}},
+        }}}},
+        responses: {200: {description: 'Session revoked'}, 404: {description: 'Session not found'},
+          409: {description: 'Use logout for the current session'}},
+      },
+    },
+    '/api/v2/auth/account/delete': {
+      post: {
+        summary: 'Delete this account after reviewing household impact and renewing both factors',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['review', 'email', 'password', 'code'],
+          properties: {review: {type: 'string'}, email: {type: 'string'},
+            password: {type: 'string', writeOnly: true}, code: {type: 'string', writeOnly: true}},
+        }}}},
+        responses: {200: {description: 'Account deleted and all sessions revoked'},
+          403: {description: 'Reauthentication failed'}, 409: {description: 'Review changed or Owner required'}},
+      },
+    },
     '/api/v2/auth/whoami': {
       get: {
         summary: 'Read the current account and household roles',
@@ -142,12 +178,14 @@ export const OPENAPI_DOCUMENT = {
       post: {
         summary: 'Create a single-use expiring invitation (Owner)',
         parameters: parameterRefs('HouseholdId', 'IdempotencyKey'),
-        responses: {201: {description: 'Invitation code created'}},
+        responses: {201: {description: 'Invitation code created'},
+          410: {description: 'A retry refers to an invitation removed during account deletion'}},
       },
     },
     '/api/v2/invitations/accept': {
       post: {
         summary: 'Consume an invitation matching the signed-in account email',
+        description: 'An existing member must send accept_ownership=true to accept a promotion through an Owner invitation.',
         parameters: parameterRefs('IdempotencyKey'),
         responses: {200: {description: 'Effective household role after acceptance'}},
       },

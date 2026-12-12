@@ -12,7 +12,9 @@ import {decodeDesktopRequest} from '../desktop-service.js';
 import {HttpControlPlaneClient} from '../services/control-plane.js';
 import {SessionStore} from '../services/session-store.js';
 
-test('the editor enrolls an owner, opens the selected empty home, and signs out through the control plane', async context => {
+for (const cleanupFails of [false, true]) test(cleanupFails
+  ? 'server deletion ends the desktop session even when local credential cleanup needs a retry'
+  : 'the editor enrolls an owner, opens the selected empty home, and signs out through the control plane', async context => {
   const dir = await mkdtemp(join(tmpdir(), 'lumen-desktop-'));
   context.after(() => rm(dir, {force: true, recursive: true}));
   const app = await createControlPlane({
@@ -22,13 +24,19 @@ test('the editor enrolls an owner, opens the selected empty home, and signs out 
   });
   context.after(() => app.close());
   const endpoint = await app.listen({host: '127.0.0.1', port: 0});
+  let storageUnavailable = false;
   const session = new SessionStore(join(dir, 'session.json'), {
     protection: 'windows-dpapi-current-user',
-    protect: async (_ref, data) => Buffer.from(data).toString('base64'),
+    protect: async (_ref, data) => {
+      if (storageUnavailable) throw new Error('Key store is unavailable');
+      return Buffer.from(data).toString('base64');
+    },
     unprotect: async (_ref, data) => Buffer.from(data ?? '', 'base64').toString(),
   });
   const opened: string[][] = [];
+  let archive = '';
   const workspace = new DesktopWorkspace(endpoint, {
+    saveAccount: async value => { archive = value; return 'private.json'; },
     connect: address => new HttpControlPlaneClient({endpoint: address, sessionStore: session}),
     guide: async () => '', stopGuide: async () => {}, diagnostics: async () => ({description: '', healthy: true}),
     update: async () => '', openModel: async (id, address) => { opened.push([id, address]); },
@@ -71,6 +79,34 @@ test('the editor enrolls an owner, opens the selected empty home, and signs out 
   assert.equal(list.rows?.[0]?.actions?.[0]?.target, home);
   assert.doesNotMatch(list.rows?.[0]?.detail ?? '', /Local Shadow/);
   assert.equal((await workspace.request('select', '', home, {})).homeName, 'North');
+  const profile = await workspace.request('identity', home, '', {});
+  assert.match(profile.rows?.[0]?.detail ?? '', /North/u);
+  const review = profile.actions?.find(a => a.key === 'exportAccount')?.target;
+  assert.ok(review);
+  assert.equal((await workspace.request('exportAccount', home, review, {})).description, 'private.json');
+  assert.match(archive, /owner@desktop\.test/u);
+  assert.doesNotMatch(archive, /password|token|recovery|secret/iu);
+  const sessions = await workspace.request('sessions', home, '', {});
+  assert.equal(sessions.rows?.length, 1);
+  assert.equal(sessions.rows[0]?.title, 'This device · desktop');
+  const deletion = await workspace.request('reviewDeletion', home, '', {});
+  const destroy = deletion.actions?.find(a => a.key === 'deleteAccount');
+  assert.ok(destroy?.target && destroy.confirm?.includes('North'));
+  await assert.rejects(workspace.request('deleteAccount', home, destroy.target, {...credentials, code: 'wrong'}));
+  assert.equal(workspace.selected?.id, home);
+  storageUnavailable = cleanupFails;
+  const result = await workspace.request('deleteAccount', home, destroy.target, {...credentials, code: generateTotp(secret)});
+  assert.equal(result.signedIn, false);
+  assert.equal(result.home, '');
+  assert.equal(workspace.lastSnapshot, undefined);
+  if (cleanupFails) {
+    assert.match(result.description ?? '', /local credentials/i);
+    assert.ok((await session.load(endpoint)).tokens);
+    await assert.rejects(workspace.request('account', '', '', {}), /local credentials/i);
+    storageUnavailable = false;
+    assert.equal((await workspace.request('account', '', '', {})).signedIn, false);
+  }
+  assert.equal((await session.load(endpoint)).tokens, undefined);
 });
 
 test('local Shadow survives stale cloud data only for its original property and controller', () => {

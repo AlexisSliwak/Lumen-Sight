@@ -1,11 +1,17 @@
 # Mobile app
 
-The LumenSight 0.9.0 React Native app is an Android/iOS management client and guided
+The LumenSight React Native app is an Android/iOS management client and guided
 mapping tool. It uses the same account and home-scoped runtime state as the Electron workspace
 and editor. The phone camera is active only during a mapping pass; fixed ONVIF
 cameras provide ongoing occupancy observations.
 
 ## Build and launch
+
+Use a checkout or extract the entire **LumenSight-Mobile** release archive.
+Keep `mobile/`, `shared/` and `docs/` together. The shared account, preferences
+and release contracts are part of the app. On Linux, compare
+`sha256sum LumenSight-Mobile-*-source.tar.gz` with the digest in Settings
+or the matching release's `SHA256SUMS` before extracting.
 
 Install Node 24 and pnpm 11.5.1. The mobile package installs independently
 and pins React Native 0.87.1. iOS builds require macOS, Xcode, Ruby, Bundler
@@ -60,6 +66,34 @@ and [TurboModule guide](https://reactnative.dev/docs/turbo-native-modules-introd
 Android requests camera permission only when mapping starts. iOS declares
 camera and local-network use in `Info.plist`.
 
+## Settings and updates
+
+Open **Settings** even while signed out. The version shown is the installed
+JavaScript build. Choose **Stable** or **Nightly**, then **Check for updates**.
+A pending switch finishes when you launch the matching build. A private
+repository requires the browser's GitHub sign-in. Select the matching
+release there. The source archive uses the channel version in
+`mobile/package.json`. Native project version numbers remain at the base
+version. Build and install with the same trusted signing identity to
+preserve access to device storage.
+
+Source releases do not include a distribution key or a signed store build.
+A distributor with approved App Store, TestFlight or Google Play tracks can
+set the corresponding public links in `mobile/src/config.ts`. Verify both
+tracks against the packaged app before distributing it. Never put access
+keys in that file. Unconfigured tracks use the source distribution.
+
+Daily GitHub checks require opt-in and pause in the background. New version,
+controller connection and automation alerts are independent. **Export
+preferences** shares JSON through the device share sheet. To restore, paste
+the complete JSON under **Import preferences** and review the proposed
+channel and checks. Restoring defaults preserves the coordinator, current
+session, saved passes and pairings. **Open quick guide** works offline.
+Reports open an editable draft on GitHub and require repository access.
+For a private installation, **Share support template** opens the phone's share
+sheet with the app version, platform and questions to answer for your Owner.
+Leave out camera images, property details and access codes.
+
 ## Sign in and select a property
 
 1. While signed out, choose **Change coordinator** if the address needs
@@ -71,6 +105,16 @@ camera and local-network use in `Info.plist`.
 Owners, Managers, and Viewers see only homes available through their household
 memberships. Role restrictions are applied by the control plane, not just by
 disabled app buttons.
+
+In **Settings → Load account details**, review **Active sessions** and
+confirm any remote sign-out. **Export personal data** sends a private JSON
+copy to the destination you choose. For a large archive, save to a file
+from Studio. Use **Review account deletion** to check property impact.
+Transfer ownership by having another user accept an Owner invitation.
+Release paired controllers before deleting an otherwise private household.
+Confirm your email, password and current authenticator or recovery code.
+Finish or cancel a live pass before opening settings. Account deletion
+does not erase device-local passes or pairings.
 
 The selected home shows lifecycle, edge state and observation time above four tabs.
 Returning to the foreground refreshes live state once any busy operation finishes.

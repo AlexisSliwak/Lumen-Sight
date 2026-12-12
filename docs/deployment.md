@@ -248,6 +248,27 @@ POST /api/v2/auth/totp/verify
 
 In **LumenSight → Account → Change server**, enter the verified HTTPS address. Choose **Create owner account** and save the recovery codes offline. **Verify enrollment** confirms the authenticator code and signs in. Existing users choose **Sign in**.
 
+### Sessions, ownership and deletion
+
+Studio’s **Account → Account details** and the phone’s **Settings → Load
+account details** show the signed-in user’s households. **Active sessions**
+shows sign-in time, expiry and the client type supplied at sign-in. Revoke
+unrecognized sessions. **Export personal data** creates a sensitive JSON
+copy. Store it outside shared or synchronized folders unless you intend
+to share it. Use the model editor for a portable property layout.
+
+Before removing the last Owner, use **Invite Owner** and have the recipient
+choose **Accept invitation** with the matching account. Wait for acceptance
+and refresh account details. An unshared household can instead release
+all controllers and delete its coordinator properties. Review each listed
+property before confirming permanent deletion.
+
+Deletion ends the account’s sessions and removes invitations. Shared properties
+remain with the other Owners. Deletion does not remotely erase client files,
+phone passes, controller storage, retained object-store snapshots or backups.
+Apply the operator’s retention policy to these copies. The same behavior
+applies to local Docker, Railway and independently hosted coordinators.
+
 ## Property edge
 
 ### Host requirements

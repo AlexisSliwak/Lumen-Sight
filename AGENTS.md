@@ -31,6 +31,15 @@ desktop UI in `desktop/`, spatial editing in the native editor, private services
   automation. Preserve activation gates and manual overrides. A zone is an
   activation volume; a fixture is a physical light. Auto demand is the OR of
   its mapped active zones; they are not interchangeable.
+- Keep the running version separate from the selected release channel. Require
+  opt-in before automatic network checks or diagnostic reporting. Verify the
+  selected build, platform and checksum before offering a downloaded app.
+- Reset preferences without clearing sessions, pairings, saved passes or worlds.
+  Muting alerts must leave device state and failures visible. Recover edits as
+  unsaved local copies and never publish a recovery file automatically.
+- Exclude credentials and invitation codes from exports. Bind account deletion
+  to fresh proof and the reviewed impact. Recheck ownership and controller
+  release in the same transaction that removes access.
 
 ## Change discipline
 

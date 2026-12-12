@@ -240,6 +240,19 @@ struct EditorPickResult {
     std::optional<VoxelKey> voxel;
 };
 
+// The adapter supplies monotonic milliseconds and owns the single background writer.
+// Identity matters because an undo followed by a different edit can reuse a revision.
+class DraftSchedule {
+public:
+    [[nodiscard]] bool due(const WorldSnapshot& snapshot, std::uint64_t nowMs);
+
+private:
+    std::weak_ptr<const SpatialWorld> observed_;
+    std::weak_ptr<const SpatialWorld> submitted_;
+    std::optional<std::uint64_t> firstChange_;
+    std::uint64_t changedAt_{};
+};
+
 // Platform-neutral state and command boundary for the graphical editor. It is
 // intentionally outside lumen_core: timing, windows, devices, and dialogs stay
 // in the shell, while this class only consumes explicit elapsed time and input.
@@ -296,6 +309,8 @@ public:
     // A recovery copy never changes the open project, clears dirty state or
     // acknowledges a managed publication. The caller chooses a private path.
     [[nodiscard]] bool saveDraft(const std::filesystem::path& path);
+    // Recovery always starts a separate, unsaved local layout.
+    [[nodiscard]] bool recoverDraft(const std::filesystem::path& path);
     // The managed transport first exports, uploads, and receives an
     // authoritative world revision. Only then may it acknowledge the local
     // snapshot as saved; failed uploads must leave the editor dirty.

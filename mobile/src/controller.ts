@@ -29,6 +29,7 @@ export class Controller {
   private listeners = new Set<() => void>();
   private generation = 0;
   private sessionGeneration = 0;
+  private accountEpoch = 0;
   private operation = 0;
   private signingOut?: Promise<void>;
   private challenge: string | null = null;
@@ -157,7 +158,29 @@ export class Controller {
       await this.loadHomes();
     });
   }
+  /** Keep private responses inside the session and foreground that requested them. */
+  accountAction<T>(operation: (api: Api) => Promise<T>, accept: (value: T) => void): Promise<void> {
+    return this.run(async () => {
+      if (this.state.session !== 'ready' || !this.foreground) return;
+      const session = this.sessionGeneration;
+      const epoch = this.accountEpoch;
+      const value = await operation(this.api);
+      if (!this.disposed && this.foreground && epoch === this.accountEpoch && session === this.sessionGeneration) accept(value);
+    });
+  }
+  deleteAccount(review: string, email: string, password: string, code: string): Promise<void> {
+    return this.run(async () => {
+      if (this.state.session !== 'ready' || !this.foreground) return;
+      if (this.mapping.active) throw new Error('Finish or cancel the mapping pass before deleting your account.');
+      const session = this.sessionGeneration;
+      await this.api.deleteAccount(review, email, password, code);
+      if (session === this.sessionGeneration) await this.endSession(true);
+    });
+  }
   logout(): Promise<void> {
+    return this.endSession(false);
+  }
+  private endSession(alreadyRevoked: boolean): Promise<void> {
     if (this.signingOut) return this.signingOut;
     if (this.disposed) return Promise.resolve();
     ++this.generation;
@@ -182,7 +205,7 @@ export class Controller {
       // Invalidate authentication immediately, even when native camera shutdown is pending.
       const outcomes = await Promise.allSettled([
         this.mapping.select(null),
-        this.api.logout(),
+        this.api.logout(alreadyRevoked),
       ]);
       const pending = outcomes.some((outcome) => outcome.status === 'rejected');
       this.publish({
@@ -434,6 +457,7 @@ export class Controller {
     this.foreground = active;
     if (active && this.state.runtime) this.apply(this.state.runtime);
     if (!active) {
+      ++this.accountEpoch;
       this.foregroundRefreshPending = false;
       const generation = this.generation;
       this.stopLive?.();

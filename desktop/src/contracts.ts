@@ -1,3 +1,5 @@
+import type {Preferences} from '../../shared/preferences';
+import type {UpdateInfo} from '../../shared/releases';
 import type {WorkspacePage, Action, Input} from '../../dist/cli/desktop-workspace.js';
 import type {FormRequest} from '../../dist/cli/desktop-service.js';
 import type {ActivationReadiness, RuntimeSnapshot} from '../../dist/shared/contracts.js';
@@ -40,7 +42,24 @@ export type Feed =
   | ({type: 'snapshot'; home: string} & StudioSnapshot)
   | {type: 'state'; home: string; state: HomeLiveConnectionState};
 
+export interface SettingsState {
+  value: Preferences;
+  warning: string;
+  phase: 'idle' | 'checking' | 'verifying' | 'installing';
+  progress: number;
+  checkedAt: number | null;
+  info: UpdateInfo | null;
+  status: string;
+  failure: boolean;
+  notification: string;
+}
+export type SettingsAction = 'read' | 'change' | 'reset' | 'export' | 'import' | 'check' | 'install' | 'verify' | 'cancel' | 'dismiss';
+export type SupportLink = 'releases' | 'bug' | 'idea';
+
 export interface Dashboard {
+  settings(action: SettingsAction, value?: Partial<Preferences>): Promise<SettingsState>;
+  watchSettings(listener: (state: SettingsState) => void): () => void;
+  support(kind: SupportLink): Promise<void>;
   request(input: FormRequest): Promise<StudioState>;
   watch(listener: (event: Feed) => void): () => void;
   plan(home: string): Promise<RoomPlan>;

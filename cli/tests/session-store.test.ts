@@ -123,6 +123,21 @@ const signedInSession = {
   },
 } as const;
 
+test('late deletion cleanup never removes a newer sign-in or a different coordinator', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-deleted-session-'));
+  roots.push(root);
+  const store = new SessionStore(join(root, 'session.json'), new MemorySecretService());
+  const latest = {endpoint: 'https://one.test', authGeneration: 'new', selectedHomeId: 'keep'};
+  await store.save(latest);
+  await store.clearIfCurrent({...latest, authGeneration: 'old'});
+  await store.clearIfCurrent({...latest, endpoint: 'https://two.test'});
+  assert.deepEqual(await store.load(latest.endpoint), latest);
+  await store.clearIfCurrent(latest);
+  const cleared = await store.load(latest.endpoint);
+  assert.equal(cleared.selectedHomeId, undefined);
+  assert.notEqual(cleared.authGeneration, latest.authGeneration);
+});
+
 for (const phase of ['inspect', 'reap', 'marker', 'release'] as const) {
   test(`session lock survives a Windows sharing violation during ${phase} without replaying the update`, async t => {
     const root = await mkdtemp(join(tmpdir(), 'lumen-session-sharing-'));

@@ -57,9 +57,17 @@ The example is isolated. Every real property starts empty.
    reaches the bound controller during a coordinator outage. **Local Shadow**
    shows the confirmed pause until the coordinator catches up.
 
-Use `Ctrl+K` or `⌘K` to navigate. **Application** includes diagnostics and
-the operator guide. See [Deployment](docs/deployment.md) for model checksums,
-networking, permissions, upgrades and backups.
+Use `Ctrl+K` or `⌘K` to find tools and properties. Inside a property, search
+by name or ID to inspect a fixture, zone, camera or section.
+**Application** includes the operator guide, diagnostics and
+[Stable and Nightly updates](docs/releases.md). New users
+start on Stable with automatic checks off. Open **Account → Account details**
+to review sessions, export personal data or arrange an Owner handoff.
+
+In the model editor, use **File → Recover draft** to open a local copy after
+an interruption. Choose **Save As** to keep it. See
+[Deployment](docs/deployment.md) for model checksums, networking, permissions,
+upgrades and backups.
 
 ## How lighting decisions work
 

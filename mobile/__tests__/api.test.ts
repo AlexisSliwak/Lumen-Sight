@@ -257,3 +257,46 @@ test.each([
   expect(error.message).toContain(remedy);
   expect(error.message).not.toContain('secret');
 });
+
+test('an invalid invitation never refreshes the signed-in user’s credentials', async () => {
+  const fetcher = jest.fn().mockResolvedValue(response({error: {code: 'invalid_invitation'}}, 401));
+  const api = new Api('https://control.test', memoryCredentials(initial), async () => 'key', fetcher);
+  await expect(api.acceptInvitation('expired')).rejects.toThrow('new invitation');
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(await api.restore()).toBe(true);
+});
+
+test('account transport validates the coordinator response before export or sign-out', async () => {
+  const date = '2026-01-12T13:15:00Z';
+  const overview = {
+    id: 'me', created_at: date, email: 'person@example.test', households: [], review: 'individual',
+    sessions: [{id: 'current', client: 'mobile', current: true, created_at: date, expires_at: date,
+      refresh_hash: 'should-never-appear'}],
+  };
+  const credentials = memoryCredentials({...initial, lumen_preferences: 'keep'});
+  const fetcher = jest.fn()
+    .mockResolvedValueOnce(response(overview))
+    .mockResolvedValueOnce(response({...overview, sessions: [...overview.sessions,
+      {id: 'second', client: 'desktop', current: false, created_at: date, expires_at: date}]}))
+    .mockResolvedValueOnce(response({id: 'me', review: 'individual', before: null, activity: []}))
+    .mockResolvedValueOnce(response({...overview, review: 'another-session'}))
+    .mockResolvedValueOnce(response({revoked: false}))
+    .mockResolvedValueOnce(response({deleted: false}))
+    .mockResolvedValueOnce(response({deleted: true}));
+  const api = new Api('https://control.test', credentials, async () => 'account-key', fetcher);
+  const account = await api.account();
+  const archive = await api.exportAccount(account);
+  expect(archive).toContain('person@example.test');
+  expect(archive).not.toContain('should-never-appear');
+  expect(archive).toContain('desktop');
+  expect(fetcher.mock.calls[2]?.[0]).toBe('https://control.test/api/v2/auth/export');
+  await expect(api.exportAccount(account)).rejects.toThrow('account changed');
+  await expect(api.revokeSession('other')).rejects.toThrow('not confirmed');
+  await expect(api.deleteAccount('individual', 'person', 'password', 'code')).rejects.toThrow('not confirmed');
+  expect(await api.restore()).toBe(true);
+  await api.deleteAccount('individual', 'person', 'password', 'code');
+  await api.logout(true);
+  expect(fetcher).toHaveBeenCalledTimes(7);
+  expect(await api.restore()).toBe(false);
+  expect(await credentials.read('lumen_preferences')).toBe('keep');
+});

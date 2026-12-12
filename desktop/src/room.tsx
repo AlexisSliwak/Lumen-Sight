@@ -254,7 +254,7 @@ function Inspector({fixture, ray, demand, act, control, zone, selectedZone, curr
     </div>
     {fixture ? <>
       <dl>
-        {zone && <><dt>Selected zone</dt><dd>{current && selectedZone ? title(selectedZone.transition) : 'Unknown'}</dd></>}
+        {(zone || selectedZone) && <><dt>Selected zone</dt><dd>{current && selectedZone ? title(selectedZone.transition) : 'Unknown'}</dd></>}
         <dt>Auto demand</dt><dd>{!current || demand == null ? 'Unknown' : demand ? 'On' : 'Off'}</dd>
         <dt>{current ? 'Desired' : 'Last desired'}</dt><dd>{fixture.desiredOn ? 'On' : 'Off'}</dd>
         <dt>{current ? 'Reported' : 'Last report'}</dt><dd className={current && fixture.reportedState === 'on' ? 'amber' : ''}>{fixture.reportedState}</dd>
@@ -451,28 +451,35 @@ function FirstRoom({snapshot,act}: {snapshot:RuntimeSnapshot;act:Act}) {
   </div>;
 }
 
-export function Room({snapshot, connection, localPause = null, act}: {
+export function Room({snapshot, connection, localPause = null, act, selection, initialElevation = false, saveElevation}: {
+  selection?: {fixture: string | null; zone: string} | undefined;
+  initialElevation?: boolean; saveElevation?: (elevation: boolean) => void;
   snapshot: RuntimeSnapshot; connection: HomeLiveConnectionState; localPause?: number | null; act: Act;
 }) {
-  const [id, focus] = useState('');
-  const [zoneId, highlight] = useState('');
-  const [side, profile] = useState(false);
+  const [id, focus] = useState<string | null>(selection ? selection.fixture : '');
+  const [zoneId, highlight] = useState(selection?.zone ?? '');
+  useEffect(() => {
+    if (selection) { focus(selection.fixture); highlight(selection.zone); }
+  }, [selection]);
+  const [side, setSide] = useState(initialElevation);
+  const profile = (next: boolean) => { setSide(next); saveElevation?.(next); };
   const [attempt, retry] = useState(0);
   const {homeId, worldRevision, configRevision, home, lights} = snapshot;
   const owner = home.role === 'owner';
   const current = localPause === null && connection === 'live' && snapshot.edge.state === 'online';
   const firstRoom = owner && !worldRevision && !lights.length && !snapshot.cameras.length;
   const {plan, report, notice, conflict} = useMonitor(homeId, worldRevision, owner && !firstRoom && !!snapshot.edge.id, attempt);
-  const fixture = lights.find(l => l.id === id) ?? (!id ? lights[0] : undefined);
+  const fixture = id === '' ? lights[0] : lights.find(l => l.id === id);
   const assigned = new Set(fixture?.zoneIds ?? []);
-  const zone = plan?.zones.find(z => z.id === zoneId) ?? plan?.zones.find(z => assigned.has(z.id)) ??
-    (!fixture ? plan?.zones[0] : undefined);
+  const zone = zoneId ? plan?.zones.find(z => z.id === zoneId) :
+    plan?.zones.find(z => assigned.has(z.id)) ?? (!fixture ? plan?.zones[0] : undefined);
+  const selectedZone = snapshot.zones.find(z => z.id === (zoneId || zone?.id));
   const ray = report?.zones.find(r => r.zoneId === zone?.id);
   const known = snapshot.zones.filter(z => assigned.has(z.id));
   const demand = known.some(z => z.active) ? true : assigned.size && known.length === assigned.size ? false : undefined;
   function select(z: Zone) {
     highlight(z.id);
-    if (!assigned.has(z.id)) focus(lights.find(l => l.zoneIds.includes(z.id))?.id ?? '__none__');
+    if (!assigned.has(z.id)) focus(lights.find(l => l.zoneIds.includes(z.id))?.id ?? null);
   }
   return <section className="content room">
     <div className="row spread wrap">
@@ -515,13 +522,13 @@ export function Room({snapshot, connection, localPause = null, act}: {
           </select></label>
           <label>Activation zone<select value={zone?.id ?? ''} disabled={!plan?.zones.length}
             onChange={e => {const z = plan?.zones.find(z => z.id === e.target.value); if (z) select(z);}}>
-            {!zone && <option value="">Unassigned</option>}
+            {!zone && <option value="">{selectedZone?.name ?? (zoneId ? 'Zone unavailable' : 'Unassigned')}</option>}
             {plan?.zones.map(z => <option value={z.id} key={z.id}>{z.id}</option>)}
           </select></label>
         </div>
       </div>
       <Inspector current={current} fixture={fixture} zone={zone} demand={demand} ray={ray}
-        selectedZone={snapshot.zones.find(z => z.id === zone?.id)}
+        selectedZone={selectedZone}
         control={home.role !== 'viewer' && localPause === null} act={act}/>
     </div>}
     {localPause !== null ? <div className="card preflight">
