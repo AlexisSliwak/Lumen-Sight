@@ -17,7 +17,12 @@ export class Mapping {
   readonly spool: Spool;
   capabilities: Json | null = null;
   active: string | null = null;
-  private owner?: {home: string; id: string; generation: number};
+  private owner?: {
+    home: string;
+    id: string;
+    generation: number;
+    retry?: {delayMs: number; afterMs: number};
+  };
   private opened?: string;
   private ready = false;
   private reviewing = false;
@@ -418,6 +423,10 @@ export class Mapping {
       return this.uploading;
     }
     this.frameWaiting = false;
+    // Check only automatic wakes, after recording any wake that overlapped
+    // an upload. Manual retry and finish always bypass the delay.
+    const retry = this.owner?.retry;
+    if (activeOnly && retry && performance.now() < retry.afterMs) return Promise.resolve();
     this.uploading = this.upload(activeOnly)
       .catch((error: unknown) => {
         if (generation !== this.generation) return;
@@ -444,7 +453,15 @@ export class Mapping {
           (activeOnly && pass.capture_id !== this.active)) continue;
       try {
         await this.uploadPass(pass, valid);
+        if (this.owner?.id === pass.capture_id) this.owner.retry = undefined;
       } catch (error) {
+        if (valid() && this.active === pass.capture_id && this.owner?.id === pass.capture_id) {
+          // Retry on the next frame once, then space out repeated failures.
+          // The pass owns its delay, so replacement and cancellation need no timer.
+          const prior = this.owner.retry;
+          const delayMs = prior ? Math.min(10_000, Math.max(1_000, prior.delayMs * 2)) : 0;
+          this.owner.retry = {delayMs, afterMs: performance.now() + delayMs};
+        }
         // The edge can reject a single capture while accepting its siblings.
         // Transport, authorization, and receipt-integrity failures stop the batch.
         if (
@@ -506,6 +523,7 @@ export class Mapping {
         },
       );
       await this.spool.acknowledge(p, frame, ack);
+      if (this.owner?.id === p.capture_id) this.owner.retry = undefined;
       this.notify();
     }
     if (!valid()) return;

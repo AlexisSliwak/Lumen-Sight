@@ -205,7 +205,9 @@ install(
 install(
     DIRECTORY "${LUMEN_GUIDE_DIST}/"
     DESTINATION "${LUMEN_GUIDE_DESTINATION}"
-    COMPONENT Runtime)
+    COMPONENT Runtime
+    # The hosting worker embeds a second copy of the static guide.
+    PATTERN "server" EXCLUDE)
 install(
     FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/models/manifest.json"

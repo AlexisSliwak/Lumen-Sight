@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -74,7 +75,8 @@ void writeManifest(
     const std::filesystem::path& emptyDepthPath = {},
     int usefulFrames = 30,
     int totalFrames = 30,
-    bool moving = false) {
+    bool moving = false,
+    int stride = 32) {
     std::ofstream output(path, std::ios::trunc);
     if (!output) throw std::runtime_error("Unable to create frame manifest");
     output << std::setprecision(17);
@@ -85,7 +87,7 @@ void writeManifest(
                 : static_cast<std::int64_t>(frame) * 100'000'000LL;
         output
             << "FRAME " << timestamp
-            << " 1 1 8 8 32 8 8 8 8 3.5 3.5 ";
+            << " 1 1 8 8 " << stride << " 8 8 8 8 3.5 3.5 ";
         if (transform) {
             for (const double value : *transform) output << value << ' ';
         } else if (moving) {
@@ -186,6 +188,32 @@ int main(int argc, char** argv) {
             }
         }
 
+        const auto requireInputFailure = [&](const std::string& message) {
+            if (std::system(command.c_str()) == 0
+                || !readText(result).empty() || readText(errors).find(message) == std::string::npos
+                || readText(world / "manifest.json") != initialManifest
+                || !lumen::WorldProjectStore::load(world).voxels.empty()) {
+                throw std::runtime_error("Failed capture input yielded a decision or changed the world: "
+                    + message);
+            }
+        };
+        // A read failure is not evidence for an empty patch. A malformed final
+        // frame must reject even when its prefix could have committed.
+        std::filesystem::remove(manifest);
+        std::filesystem::create_directory(manifest);
+        requireInputFailure("capture frame manifest");
+        std::filesystem::remove(manifest);
+        writeManifest(manifest, depth);
+        std::ofstream(manifest, std::ios::app) << "FRAME 123 ";
+        requireInputFailure("record is truncated");
+        writeManifest(manifest, depth);
+        std::filesystem::resize_file(depth, 255);
+        requireInputFailure("size does not match metadata");
+        writeDepth(depth);
+        std::ofstream(depth, std::ios::binary | std::ios::app).put('x');
+        requireInputFailure("size does not match metadata");
+        writeDepth(depth);
+
         const int exitCode = std::system(command.c_str());
         if (exitCode != 0) {
             throw std::runtime_error(
@@ -229,7 +257,62 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Protect the last cell so a streaming merge would encounter the
+        // conflict only after it had processed the rest of the pass.
+        lumen::VoxelKey last{};
+        for (const auto& entry : reconstructed.voxels) last = entry.first;
+        lumen::VoxelCell locked;
+        locked.locked = true;
+        auto protectedWorld = std::make_shared<lumen::SpatialWorld>();
+        protectedWorld->id = "protected";
+        protectedWorld->voxels.emplace(last, locked);
+        lumen::WorldProjectStore::save(world, {0, protectedWorld});
+        const auto beforeConflict = readText(world / "manifest.json");
+        if (std::system(command.c_str()) == 0 ||
+            readText(result).find("\"protected_world_edit\",\"protected_voxel\"") == std::string::npos ||
+            readText(world / "manifest.json") != beforeConflict) {
+            throw std::runtime_error("A late protected voxel must reject the whole pass");
+        }
+        const auto afterConflict = lumen::WorldProjectStore::load(world);
+        if (afterConflict.voxels.size() != 1 || afterConflict.voxels.at(last) != locked) {
+            throw std::runtime_error("A rejected pass partially changed the saved world");
+        }
+
+        // Updating an existing reconstructed cell preserves unrelated records.
+        const auto outside = lumen::addressFor({35.0, 5.0, 15.0}).key;
+        protectedWorld->voxels.set(last, {});
+        protectedWorld->voxels.set(outside, locked);
+        lumen::WorldProjectStore::save(world, {0, protectedWorld});
+        if (std::system(command.c_str()) != 0 || readText(result) != response) {
+            throw std::runtime_error("A valid merge changed the capture count or preview");
+        }
+        const auto merged = lumen::WorldProjectStore::load(world);
+        if (merged.voxels.size() != reconstructed.voxels.size() + 1 ||
+            merged.voxels.at(outside) != locked || merged.voxels.at(last) != reconstructed.voxels.at(last)) {
+            throw std::runtime_error("Merge must update observed cells and preserve unrelated cells");
+        }
+
+        const auto padded = temporary.path / "padded.float32";
+        {
+            std::ifstream input(depth, std::ios::binary);
+            std::ofstream output(padded, std::ios::binary);
+            std::array<char, 32> row{};
+            for (int y = 0; y < 8; ++y) {
+                input.read(row.data(), 32);
+                output.write(row.data(), 32);
+                output.write("pad", 3);
+            }
+            if (!input || !output) throw std::runtime_error("Could not create padded depth frame");
+        }
         lumen::WorldProjectStore::save(world, store.snapshot());
+        writeManifest(manifest, padded, false, nullptr, {}, 30, 30, false, 35);
+        if (std::system(command.c_str()) != 0 || readText(result) != response) {
+            throw std::runtime_error("Non-aligned row padding changed reconstructed rays");
+        }
+        lumen::WorldProjectStore::save(world, store.snapshot());
+        std::filesystem::resize_file(padded, 279);
+        requireInputFailure("size does not match metadata");
+
         writeManifest(manifest, depth, true);
         if (std::system(command.c_str()) != 0) {
             throw std::runtime_error("Rotated reconstruction failed: " + readText(errors));

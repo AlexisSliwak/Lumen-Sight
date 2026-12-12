@@ -440,6 +440,159 @@ test('runtime reads retain property scope and refresh authorization after remote
   await replica.close();
 });
 
+test('account and home projections use the current identity and role across replicas', async context => {
+  const persistence = new MemoryStatePersistence();
+  const eventBus = new MemoryEventBus();
+  const {app} = await applicationWithRepository(eventBus, persistence);
+  const owner = await registerOwner(app);
+  const outsider = await registerOwner(app, 'outsider@example.test');
+  const create = async (token: string, name: string) => {
+    const response = await app.inject({method: 'POST', url: '/api/v2/homes',
+      headers: authenticated(token, 'create-home-' + name), payload: {name}});
+    assert.equal(response.statusCode, 201, response.body);
+    return response.json<{home: {id: string}}>().home.id;
+  };
+  await create(outsider.accessToken, 'Private');
+  const homeId = await create(owner.accessToken, 'Shared');
+  const read = (path: string) => app.inject({url: '/api/v2/' + path, headers: authenticated(owner.accessToken)});
+  const detail = 'homes/' + homeId;
+  const before = (await read('auth/whoami')).json<{id: string; email: string}>();
+  assert.equal(before.email, 'owner@example.test');
+  assert.equal((await read(detail + '/readiness')).statusCode, 200);
+  const pairing = await app.inject({method: 'POST', url: '/api/v2/' + detail + '/edge/pair',
+    headers: authenticated(owner.accessToken, 'projected-role-pair'), payload: {expected_config_revision: 1}});
+  assert.equal(pairing.statusCode, 201, pairing.body);
+  await app.listen({host: '127.0.0.1', port: 0});
+  const address = app.server.address();
+  assert.ok(address && typeof address !== 'string');
+  const socket = new WebSocket('ws://127.0.0.1:' + address.port + '/api/v2/' + detail + '/events',
+    {headers: authenticated(owner.accessToken)});
+  context.after(() => socket.terminate());
+  const next = collectSocketMessages(socket);
+  assert.deepEqual((await next()).snapshot, (await read(detail + '/runtime')).json());
+
+  const replica = new ControlRepository(persistence);
+  await replica.initialize();
+  context.after(() => replica.close());
+  const event = await replica.mutate(state => {
+    state.users = state.users.map(user => user.id === before.id ? {...user, email: 'updated@example.test'} : user);
+    state.memberships = state.memberships.map(member => member.userId === before.id
+      ? {...member, role: 'viewer'} : member);
+    return state.homes.find(home => home.summary.id === homeId)?.events.at(-1);
+  });
+  assert.deepEqual((await read('auth/whoami')).json(), {
+    id: before.id, email: 'updated@example.test',
+    memberships: [{household_id: owner.householdId, household_name: 'Test Household', role: 'viewer'}],
+  });
+  const home = (await read(detail)).json<{id: string; role: string}>();
+  assert.equal(home.id, homeId);
+  assert.equal(home.role, 'viewer');
+  assert.deepEqual((await read('homes')).json(), {homes: [home]});
+  const runtime = (await read(detail + '/runtime')).json<{home: unknown}>();
+  assert.deepEqual(runtime.home, home);
+  // JSON subscribers receive a fresh snapshot even on a repeated publication.
+  assert.ok(event);
+  await eventBus.publish(event);
+  assert.deepEqual((await next()).snapshot, runtime);
+  assert.equal((await read(detail + '/readiness')).statusCode, 403);
+  await replica.mutate(state => {
+    state.users = state.users.map(user => user.id === before.id ? {...user, disabled: true} : user);
+  });
+  for (const path of ['auth/whoami', 'homes', detail, detail + '/runtime', detail + '/readiness']) {
+    assert.equal((await read(path)).statusCode, 401, path);
+  }
+});
+
+async function liveReplayFixture() {
+  const eventBus = new MemoryEventBus();
+  const persistence = new MemoryStatePersistence();
+  const {app, repository} = await applicationWithRepository(eventBus, persistence);
+  const owner = await registerOwner(app);
+  const created = await app.inject({method: 'POST', url: '/api/v2/homes',
+    headers: authenticated(owner.accessToken, 'live-replay-home'), payload: {name: 'Live replay'}});
+  assert.equal(created.statusCode, 201, created.body);
+  const homeId = created.json<{home: {id: string}}>().home.id;
+  const pair = async (revision: number) => {
+    const response = await app.inject({method: 'POST', url: '/api/v2/homes/' + homeId + '/edge/pair',
+      headers: authenticated(owner.accessToken, 'live-pair-' + revision),
+      payload: {expected_config_revision: revision}});
+    assert.equal(response.statusCode, 201, response.body);
+  };
+  for (const revision of [1, 2, 3]) await pair(revision);
+  await app.listen({host: '127.0.0.1', port: 0});
+  const address = app.server.address();
+  assert.ok(address && typeof address !== 'string');
+  const url = 'ws://127.0.0.1:' + address.port + '/api/v2';
+  const revokeAndRepublish = async (socket: WebSocket) => {
+    const event = repository.read(state => state.homes[0]?.events.at(-1));
+    assert.ok(event && event.sequence === 4);
+    const replica = new ControlRepository(persistence);
+    await replica.initialize();
+    await replica.mutate(state => {
+      state.refreshSessions = state.refreshSessions.map(session => ({...session, revokedAt: new Date().toISOString()}));
+    });
+    await replica.close();
+    const closed = once(socket, 'close', {signal: AbortSignal.timeout(2_000)});
+    await eventBus.publish(event);
+    const [code] = await closed;
+    assert.equal(code, 4403);
+  };
+  return {url, homeId, accessToken: owner.accessToken, pair, revokeAndRepublish};
+}
+
+test('protobuf suppresses authorized duplicates but rechecks a revoked session on duplicate delivery',
+  {timeout: 10_000}, async context => {
+    const {url, homeId, accessToken, pair, revokeAndRepublish} = await liveReplayFixture();
+    const socket = new WebSocket(url + '/homes/' + homeId + '/events?after_sequence=3',
+      LIVE_PROTOBUF_SUBPROTOCOL, {headers: authenticated(accessToken)});
+    context.after(() => socket.terminate());
+    let messages = 0;
+    socket.on('message', () => { ++messages; });
+    const next = async () => {
+      const [raw] = await once(socket, 'message');
+      assert.ok(Buffer.isBuffer(raw));
+      return decodeLiveEnvelope(raw);
+    };
+    const ready = await next();
+    assert.equal(ready.payload?.$case, 'ready');
+    assert.equal(ready.sequence, 3);
+    const live = next();
+    await pair(3);
+    await pair(4);
+    const event = await live;
+    assert.equal(event.payload?.$case, 'runtimeEvent');
+    assert.equal(event.sequence, 4);
+    await revokeAndRepublish(socket);
+    assert.equal(messages, 2, 'only ready and event 4 are delivered');
+  });
+
+test('legacy events replay only the tail after the cursor, then enforce revocation on live delivery',
+  {timeout: 10_000}, async context => {
+    const {url, homeId, accessToken, pair, revokeAndRepublish} = await liveReplayFixture();
+    const socket = new WebSocket(url + '/events');
+    context.after(() => socket.terminate());
+    let messages = 0;
+    socket.on('message', () => { ++messages; });
+    const next = collectSocketMessages(socket);
+    await once(socket, 'open');
+    socket.send(JSON.stringify({type: 'authenticate', home_id: homeId, access_token: accessToken, after_sequence: 1}));
+    const ready = await next();
+    assert.equal(ready.type, 'ready');
+    assert.equal(ready.home_id, homeId);
+    assert.equal(ready.latest_sequence, 3);
+    for (const sequence of [2, 3, 4]) {
+      if (sequence === 4) await pair(4);
+      const event = await next();
+      assert.equal(event.home_id, homeId);
+      assert.equal(event.sequence, sequence);
+      assert.equal(event.kind, 'edge.changed');
+      assert.equal(event.config_revision, sequence + 1);
+      assert.deepEqual(event.payload, {state: 'pairing'});
+    }
+    await revokeAndRepublish(socket);
+    assert.equal(messages, 4, 'only ready, replayed events 2–3 and live event 4 are delivered');
+  });
+
 test('queued live events resync to a complete snapshot when persistence has advanced', async (context) => {
   const eventBus = new MemoryEventBus();
   const {app, repository} = await applicationWithRepository(eventBus);
@@ -3571,6 +3724,18 @@ test('world preparation rechecks lease and revisions and successful replay avoid
   assert.equal(replay.statusCode, 200, replay.body);
   assert.deepEqual(replay.json(), committed.json());
   assert.equal(snapshots.putCalls, calls);
+  const invalid = await app.inject({...valid, payload: {...valid.payload, content_base64: '!!!'}});
+  assert.equal(invalid.statusCode, 400);
+  assert.equal(invalid.json<{error: {code: string}}>().error.code, 'invalid_snapshot');
+  const changed = await app.inject({...valid, payload: {...valid.payload,
+    content_base64: Buffer.from('different recovery bundle').toString('base64')}});
+  assert.equal(changed.statusCode, 409);
+  assert.equal(changed.json<{error: {code: string}}>().error.code, 'idempotency_conflict');
+  await setLease('2000-01-01T00:00:00Z');
+  const denied = await app.inject(valid);
+  assert.equal(denied.json<{error: {code: string}}>().error.code, 'edge_lease_expired');
+  assert.equal(snapshots.putCalls, calls);
+  assert.equal(repository.read(state => state.homes[0]?.summary.worldRevision), 2);
 });
 
 test('concurrent prepared home requests retain one receipt and one home', {timeout: 5_000}, async () => {

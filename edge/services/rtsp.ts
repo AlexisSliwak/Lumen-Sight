@@ -59,7 +59,8 @@ export class FfmpegDecoder {
     signal?.throwIfAborted();
     if (this.#process) throw new Error('Decoder is already running.');
     const queue: Array<{readonly rgb: Buffer; readonly capturedAtMonotonicNs: bigint}> = [];
-    const waiting: Array<() => void> = [];
+    // An async generator has at most one suspended read, even with queued next() calls.
+    let waiting: (() => void) | undefined;
     const frameBytes = this.#options.width * this.#options.height * 3;
     let buffered: Buffer = Buffer.allocUnsafe(frameBytes);
     let bufferedBytes = 0;
@@ -110,10 +111,12 @@ export class FfmpegDecoder {
     this.#process = child;
 
     const wake = (): void => {
-      for (const callback of waiting.splice(0)) callback();
+      waiting?.();
+      waiting = undefined;
     };
     const abort = (): void => {
       child.kill('SIGTERM');
+      wake();
     };
     signal?.addEventListener('abort', abort, {once: true});
     stdout.on('data', (chunk: Buffer) => {
@@ -131,7 +134,7 @@ export class FfmpegDecoder {
           bufferedBytes = 0;
         }
       }
-      wake();
+      if (queue.length) wake();
     });
     stderr.setEncoding('utf8');
     stderr.on('data', (chunk: string) => {
@@ -170,7 +173,7 @@ export class FfmpegDecoder {
         if (signal?.aborted) break;
         const frame = queue.shift();
         if (!frame) {
-          await new Promise<void>((resolve) => waiting.push(resolve));
+          await new Promise<void>(resolve => {waiting = resolve;});
           continue;
         }
         yield {

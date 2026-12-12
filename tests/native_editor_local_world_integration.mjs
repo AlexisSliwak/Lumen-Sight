@@ -2,6 +2,7 @@ import {openQuietStream} from './editor_live_websocket_fixture.mjs';
 import {createHash, randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -151,6 +152,12 @@ try {
   if (!statSync(world).isDirectory()) {
     throw new Error('Portable editor did not create a world project.');
   }
+  const verifiedId = 'verified-layout-from-local-writer';
+  const manifest = join(world, 'manifest.json');
+  writeFileSync(manifest, JSON.stringify({
+    ...JSON.parse(readFileSync(manifest, 'utf8')),
+    world_id: verifiedId,
+  }));
   const worldFiles = filesBelow(world);
   if (worldFiles.length === 0) {
     throw new Error('Portable editor created an empty world project.');
@@ -165,6 +172,24 @@ try {
   const initialDigest = createHash('sha256')
     .update(initialBundle)
     .digest('hex');
+
+  // A directory named for the verified archive can contain a different,
+  // internally consistent world. Its contents must never replace the download.
+  const homeCache = join(nightlyCache, homeId);
+  const oldCache = join(homeCache, initialDigest + '.lumenworld');
+  mkdirSync(homeCache, {recursive: true, mode: 0o700});
+  cpSync(world, oldCache, {recursive: true});
+  const foreignId = 'foreign-valid-cache';
+  const oldManifest = join(oldCache, 'manifest.json');
+  const foreignManifest = JSON.stringify({
+    ...JSON.parse(readFileSync(oldManifest, 'utf8')),
+    world_id: foreignId,
+  });
+  writeFileSync(oldManifest, foreignManifest);
+  const otherSession = join(homeCache, '.transfer-other-window');
+  mkdirSync(otherSession, {mode: 0o700});
+  writeFileSync(join(otherSession, 'draft'), 'preserve me');
+  const originalEntries = readdirSync(homeCache).sort();
 
   command(openssl, [
     'req',
@@ -190,6 +215,10 @@ try {
 
   let localGets = 0;
   let localPuts = 0;
+  let sentForeignProject = false;
+  let sentVerifiedProject = false;
+  let delayPublication = true;
+  let receiptMode = 'valid';
   let metadataReads = 0;
   let metadataRevision = '0';
   let metadataDigest = initialDigest;
@@ -249,6 +278,7 @@ try {
       }
       if (request.method === 'HEAD' && request.url === worldPath) {
         metadataReads += 1;
+        if (delayPublication) await new Promise((resolve) => setTimeout(resolve, 300));
         response.writeHead(200, {
           etag: '"' + metadataDigest + '"',
           'x-lumen-world-revision': metadataRevision,
@@ -287,9 +317,16 @@ try {
           return;
         }
         const committed = Buffer.from(body.content_base64, 'base64');
+        sentForeignProject ||= committed.includes(foreignId);
+        sentVerifiedProject ||= committed.includes(verifiedId);
+        if (delayPublication) await new Promise((resolve) => setTimeout(resolve, 350));
         const digest = createHash('sha256').update(committed).digest('hex');
+        if (receiptMode === 'dropped') {
+          response.destroy();
+          return;
+        }
         json(response, 200, {
-          digest,
+          digest: receiptMode === 'different' ? 'b'.repeat(64) : digest,
           world_revision: 1,
           cloud_sync: 'queued',
         });
@@ -419,6 +456,14 @@ try {
       `Unexpected writer routing: local GET=${localGets}, local PUT=${localPuts}, cloud PUT=${cloudPuts}.`,
     );
   }
+  delayPublication = false;
+  const rendered = Number(/frames=(\d+)/u.exec(result.stdout)?.[1] ?? '0');
+  if (rendered < 3) {
+    throw new Error(`Publisher stopped presenting the UI during delayed HEAD and PUT (${rendered} frames).`);
+  }
+  if (sentForeignProject || !sentVerifiedProject) {
+    throw new Error('Published a different cached world instead of the verified download.');
+  }
   // A newer revision may contain identical bytes after an explicit rollback.
   // A changed ETag on an unchanged revision can indicate a replacement writer.
   for (const [revision, digest] of [['1', initialDigest], ['0', 'a'.repeat(64)]]) {
@@ -436,6 +481,19 @@ try {
   }
   metadataRevision = '0';
   metadataDigest = initialDigest;
+  for (const mode of ['dropped', 'different']) {
+    receiptMode = mode;
+    const priorPuts = localPuts;
+    const unconfirmed = await runEditor([
+      '--home', homeId, '--endpoint', cloudEndpoint,
+      '--managed-save-smoke-test', '--renderer=portable',
+    ], environment);
+    if (unconfirmed.code !== 5 || localPuts !== priorPuts + 1 || cloudPuts !== 0
+        || !unconfirmed.stderr.includes('Publication unconfirmed. Editor open for review.')) {
+      throw new Error(`A ${mode} receipt must keep the editor open without replaying the PUT. ${unconfirmed.stderr}`);
+    }
+  }
+  receiptMode = 'valid';
   const protectedSession = readFileSync(sessionPath, 'utf8');
   runtimeGets = 0;
   stallBackgroundRuntime = true;
@@ -524,6 +582,11 @@ try {
   if (readFileSync(stableSession,'utf8') !== '{"endpoint":"https://stable.invalid"}'
       || !statSync(join(nightlyCache,homeId)).isDirectory()) {
     throw new Error('Nightly must isolate its managed sessions and editor cache.');
+  }
+  if (!isDeepStrictEqual(readdirSync(homeCache).sort(), originalEntries)
+      || readFileSync(oldManifest, 'utf8') !== foreignManifest
+      || readFileSync(join(otherSession, 'draft'), 'utf8') !== 'preserve me') {
+    throw new Error('Closing a managed editor must remove only its own working copies.');
   }
   console.log(
     `native editor local-edge writer integration passed (${randomUUID()})`,

@@ -133,6 +133,7 @@ struct GraphicsPreferencesLoadResult {
     std::vector<std::string> warnings;
     bool fileFound{};
     bool migrated{};
+    bool readFailed{}; // Never overwrite unreadable preferences with fallback values.
 };
 
 inline constexpr std::uint32_t graphicsPreferencesSchemaVersion = 1;

@@ -10,6 +10,13 @@ at 0 reconcile_occupancy section=room count=1
 at 0 expect fixture_desired=zone-fixture:on
 at 0 expect fixture_desired=fixture-fixture:on
 at 0 expect fixture_desired=unmapped:off
+at 10ms fixture_state id=zone-fixture reported=off caused_by_lumen=false
+at 10ms expect fixture_mode=zone-fixture:external_override
+at 10ms expect fixture_desired=zone-fixture:off
+at 10ms expect fixture_desired=fixture-fixture:on
+at 20ms fixture_mode id=zone-fixture mode=auto
+at 20ms expect fixture_desired=zone-fixture:on
+at 20ms expect fixture_reported=zone-fixture:off
 at 100ms reconcile_occupancy section=room count=0
 at 100ms expect fixture_desired=zone-fixture:on
 at 100ms expect fixture_desired=fixture-fixture:on

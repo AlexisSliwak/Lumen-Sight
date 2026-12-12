@@ -518,6 +518,110 @@ for (const counter of ['eventSequence', 'worldRevision', 'configRevision'] as co
   });
 }
 
+test('an hour of refused connections bounds credential reads and progress restores quick retries', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const harness = socketHarness();
+  const refreshes: boolean[] = [];
+  let offline = true;
+  const stream = new HomeLiveStream({
+    endpoint: 'https://control.example.test', homeId: 'home-1', initialSnapshot: runtimeSnapshot(),
+    accessToken: async force => { refreshes.push(force); return 'token'; },
+    fullResync: async () => { throw new Error('Unexpected resync.'); },
+    handlers: {onSnapshot: () => {}},
+    socketFactory: (...args) => {
+      if (offline) throw new Error('Connection refused.');
+      return harness.factory(...args);
+    },
+  });
+  t.after(() => stream.stop());
+  async function advance(ms: number) {
+    t.mock.timers.tick(ms);
+    await tick();
+  }
+  await tick();
+  await advance(999);
+  assert.equal(refreshes.length, 1);
+  await advance(1);
+  assert.equal(refreshes.length, 2);
+  for (let second = 1; second < 3600; second++) await advance(1000);
+  assert.equal(refreshes.length, 124);
+
+  offline = false;
+  await advance(30_000);
+  const short = harness.sockets[0];
+  assert.ok(short);
+  short.open();
+  short.binary(encodeLiveReady('home-1', 1));
+  short.serverClose(1011);
+  await advance(29_999);
+  assert.equal(harness.sockets.length, 1);
+  await advance(1);
+  const recovered = harness.sockets[1];
+  assert.ok(recovered);
+  recovered.open();
+  const next = runtimeSnapshot(2);
+  recovered.binary(encodeLiveRuntimeEvent(runtimeEvent(next), next));
+  recovered.serverClose(4401);
+  await advance(1000);
+  assert.equal(refreshes.at(-1), true);
+  assert.equal(harness.sockets.length, 3);
+  assert.match(harness.connections[2]?.url ?? '', /after_sequence=2/u);
+  harness.sockets[2]?.serverClose(1011);
+  stream.stop();
+  await advance(60_000);
+  assert.equal(harness.sockets.length, 3);
+});
+
+test('failed recovery backs off HTTP without reopening the socket and an idle subscription recovers', async t => {
+  t.mock.timers.enable({apis: ['Date', 'setTimeout'], now: Date.parse('2026-07-21T00:00:00Z')});
+  t.mock.method(performance, 'now', () => Date.now());
+  const harness = socketHarness();
+  let attempts = 0;
+  let offline = true;
+  const stream = new HomeLiveStream({
+    endpoint: 'https://control.example.test', homeId: 'home-1', initialSnapshot: runtimeSnapshot(),
+    accessToken: async () => 'token',
+    fullResync: async () => {
+      attempts++;
+      if (offline) throw new Error('HTTP offline.');
+      return runtimeSnapshot();
+    },
+    handlers: {onSnapshot: () => {}}, socketFactory: harness.factory,
+  });
+  t.after(() => stream.stop());
+  async function advance(ms: number) {
+    t.mock.timers.tick(ms);
+    await tick();
+  }
+  await tick();
+  harness.sockets[0]?.binary(encodeLiveReady('wrong-home', 1));
+  await tick();
+  for (let second = 0; second < 60; second++) await advance(1000);
+  assert.equal(attempts, 6);
+  assert.equal(harness.sockets.length, 1);
+  offline = false;
+  await advance(1000);
+  assert.equal(attempts, 7);
+  await advance(1000);
+  assert.match(harness.connections[1]?.url ?? '', /after_sequence=1/u);
+  const idle = harness.sockets[1];
+  assert.ok(idle);
+  idle.open();
+  idle.binary(encodeLiveReady('home-1', 1));
+  await advance(30_000);
+  idle.serverClose(1011);
+  await advance(1000);
+  assert.equal(harness.sockets.length, 3);
+  const rotating = harness.sockets[2];
+  assert.ok(rotating);
+  rotating.open();
+  rotating.binary(encodeLiveReady('home-1', 1));
+  await advance(690_000);
+  assert.equal(rotating.closeCalls[0]?.code, 1000);
+  await advance(1000);
+  assert.equal(harness.sockets.length, 4);
+});
+
 test('failed resync retains HTTP recovery and stop fences its late completion', async t => {
   const harness = socketHarness();
   const snapshots: RuntimeSnapshot[] = [];

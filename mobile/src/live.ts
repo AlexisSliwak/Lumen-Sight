@@ -2,6 +2,8 @@ import {LiveEnvelope, type RuntimeSnapshot} from './generated/lumen_v2';
 import {parseRuntime, type Runtime} from './models';
 import {integer} from './validation';
 import {ApiError, type Api} from './api';
+const FIRST_RETRY_MS = 2_000;
+const MAX_RETRY_MS = 30_000;
 interface BinarySocket extends WebSocket {
   binaryType: 'arraybuffer' | 'blob';
   readonly protocol: string;
@@ -173,10 +175,20 @@ export function watch(
     age: ReturnType<typeof setTimeout> | undefined;
   let recovering = false,
     needsSnapshot = false;
-  const close = () => {
+  let retryDelay = FIRST_RETRY_MS;
+  let liveSince: number | undefined;
+  const detach = () => {
     clearTimeout(age);
-    const old = socket;
     socket = undefined;
+    // A refused subscription can close immediately after opening. A quiet
+    // home can also be healthy without delivering new events.
+    if (liveSince !== undefined && performance.now() - liveSince >= MAX_RETRY_MS)
+      retryDelay = FIRST_RETRY_MS;
+    liveSince = undefined;
+  };
+  const close = () => {
+    const old = socket;
+    detach();
     if (old) {
       old.onopen = null;
       old.onmessage = null;
@@ -187,14 +199,16 @@ export function watch(
   };
   const reconnect = () => {
     clearTimeout(retry);
-    if (!stopped)
-      retry = setTimeout(() => {
-        void connect();
-      }, 2000);
+    if (stopped) return;
+    retry = setTimeout(() => {
+      void connect();
+    }, retryDelay);
+    retryDelay = Math.min(MAX_RETRY_MS, retryDelay * 2);
   };
   async function resync() {
-    needsSnapshot = true;
     if (recovering || stopped) return;
+    const retryingHttp = needsSnapshot;
+    needsSnapshot = true;
     recovering = true;
     clearTimeout(retry);
     close();
@@ -208,6 +222,7 @@ export function watch(
           value.configRevision < current.configRevision
         )
           throw new Error('Regressing recovery snapshot.');
+        if (retryingHttp || value.eventSequence > current.eventSequence) retryDelay = FIRST_RETRY_MS;
         current = value;
         needsSnapshot = false;
         update(value);
@@ -244,7 +259,9 @@ export function watch(
       socket = ws;
       ws.binaryType = 'arraybuffer';
       age = setTimeout(() => {
-        if (socket === ws) ws.close();
+        if (socket !== ws) return;
+        retryDelay = FIRST_RETRY_MS;
+        ws.close();
       }, 705_000);
       ws.onopen = () => {
         if (stopped || socket !== ws) return;
@@ -252,6 +269,7 @@ export function watch(
           void resync();
           return;
         }
+        liveSince = performance.now();
         status('Live');
       };
       ws.onmessage = (event) => {
@@ -259,6 +277,7 @@ export function watch(
         try {
           const next = acceptFrame(event.data, current);
           if (next) {
+            retryDelay = FIRST_RETRY_MS;
             current = next;
             update(next);
           }
@@ -271,8 +290,7 @@ export function watch(
       };
       ws.onclose = (event) => {
         if (stopped || socket !== ws) return;
-        clearTimeout(age);
-        socket = undefined;
+        detach();
         status('Live updates paused');
         if (event.code === 4403) {
           // The home stream also uses 4403 for expired access tokens. HTTP

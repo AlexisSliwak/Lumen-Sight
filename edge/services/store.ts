@@ -417,14 +417,22 @@ export class EdgeStore {
     homeId: string,
     checkpoint: unknown,
     savedAtUnixMs = Date.now(),
-  ): void {
+  ): string {
+    const body = JSON.stringify(checkpoint);
     this.#database.prepare(`
       INSERT INTO core_checkpoints(home_id, body, saved_at_unix_ms)
       VALUES (?, ?, ?)
       ON CONFLICT(home_id) DO UPDATE SET
         body=excluded.body,
         saved_at_unix_ms=excluded.saved_at_unix_ms
-    `).run(homeId, JSON.stringify(checkpoint), savedAtUnixMs);
+    `).run(homeId, body, savedAtUnixMs);
+    return body;
+  }
+
+  matchesCoreCheckpoint(homeId: string, body: string, savedAtUnixMs: number): boolean {
+    return this.#database.prepare(`
+      SELECT 1 FROM core_checkpoints WHERE home_id=? AND body=? AND saved_at_unix_ms=?
+    `).get(homeId, body, savedAtUnixMs) !== undefined;
   }
 
   coreCheckpoint(homeId: string): {

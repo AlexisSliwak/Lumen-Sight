@@ -1261,8 +1261,8 @@ ScenarioRunResult runScenario(
                     lastPatchDecision = reconstruction.undoAutomaticPatch()
                         ? "undone" : "nothing_to_undo";
                 } else if (event.action == "editor_accept_save") {
-                    application.attachManagedHome({"scenario", "https://scenario.test"});
-                    application.acceptManagedSave("scenario.lumenworld");
+                    application.attachManagedHome({"scenario", "https://scenario.test"}, 0);
+                    application.acceptManagedSave("scenario.lumenworld", application.snapshot(), 1);
                 } else if (event.action == "editor_graphics_adapter") {
                     GraphicsAdapterCapabilities adapter;
                     adapter.uuid = required(event.fields, "uuid");

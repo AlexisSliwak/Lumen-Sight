@@ -34,6 +34,145 @@ test('round trips chunks across restart and preserves next sequence', async () =
   if (!pass?.frames[0]) throw new Error('missing frame');
   expect(await readFrame(restarted, pass, pass.frames[0])).toEqual(Buffer.from(payload));
 });
+test.each([1, 2, 3, 4, 5])(
+  'preserves an offset view of length %i when the current chunk changes during encryption',
+  async (length) => {
+    const f = await fixture(), original = f.native.invoke;
+    const backing = Buffer.from([255, ...payload, 254]);
+    const view = backing.subarray(1, 1 + length);
+    const expected = Buffer.from(view);
+    let offset = 0;
+    f.native.invoke = async (op, args) => {
+      if (op === 'crypto.encrypt') {
+        // A native operation has received this chunk. Later chunks still
+        // belong to the caller until their own encryption starts.
+        view.fill(0, offset, Math.min(offset + 2, length));
+        offset += 2;
+      }
+      return original(op, args);
+    };
+    await f.spool.append(f.pass.capture_id, 'frame', 0, view, {});
+    const restarted = new Spool(f.native);
+    await restarted.open();
+    const pass = restarted.passes[0], frame = pass?.frames[0];
+    if (!pass || !frame) throw new Error('missing frame');
+    expect(frame.byte_count).toBe(length);
+    expect(frame.chunks.map((chunk) => chunk.plain_bytes)).toEqual(
+      Array.from({length: Math.ceil(length / 2)}, (_, i) => Math.min(2, length - 2 * i)),
+    );
+    expect(await readFrame(restarted, pass, frame)).toEqual(expected);
+  },
+);
+test('empty input and invalid native encodings leave the sequence retryable', async () => {
+  const f = await fixture(), original = f.native.invoke;
+  const before = new Map(f.files);
+  await expect(f.spool.append(f.pass.capture_id, 'frame', 0, new Uint8Array(), {}))
+    .rejects.toThrow('Capture spool is full or frame is empty.');
+  let encrypted = 0;
+  f.native.invoke = async (op, args) =>
+    op === 'crypto.encrypt' && ++encrypted === 2 ? 'YR==' : original(op, args);
+  await expect(f.spool.append(f.pass.capture_id, 'frame', 0, payload, {}))
+    .rejects.toThrow('Invalid binary encoding.');
+  expect(f.files).toEqual(before);
+  f.native.invoke = async (op, args) =>
+    op === 'crypto.sha256' ? 'bad digest' : original(op, args);
+  await expect(f.spool.append(f.pass.capture_id, 'frame', 0, payload, {}))
+    .rejects.toThrow('Invalid SHA-256 digest.');
+  expect(f.files).toEqual(before);
+  f.native.invoke = original;
+  await f.spool.append(f.pass.capture_id, 'frame', 0, payload, {});
+  const frame = f.spool.nextFrame(f.pass.capture_id);
+  if (!frame) throw new Error('missing frame');
+  expect(await readFrame(f.spool, f.pass, frame)).toEqual(Buffer.from(payload));
+});
+test('an empty encryption result rolls back earlier chunks and preserves the frame sequence', async () => {
+  const f = await fixture(), original = f.native.invoke;
+  const before = new Map(f.files);
+  let calls = 0;
+  f.native.invoke = async (op, args) =>
+    op === 'crypto.encrypt' && ++calls === 2 ? '' : original(op, args);
+  await expect(f.spool.append(f.pass.capture_id, 'frame', 0, payload, {}))
+    .rejects.toThrow('Empty encrypted capture chunk.');
+  expect(f.files).toEqual(before);
+  expect(f.spool.pending).toBe(0);
+  f.native.invoke = original;
+  await f.spool.append(f.pass.capture_id, 'frame', 0, payload, {});
+  const frame = f.spool.nextFrame(f.pass.capture_id);
+  if (!frame) throw new Error('missing frame');
+  expect(await readFrame(f.spool, f.pass, frame)).toEqual(Buffer.from(payload));
+});
+
+test('a matching hash cannot make an empty encrypted file valid on restart', async () => {
+  const f = await fixture();
+  await f.spool.append(f.pass.capture_id, 'frame', 0, payload, {});
+  const passes = f.spool.passes;
+  const frame = passes[0]?.frames[0], chunk = frame?.chunks[0];
+  if (!frame || !chunk) throw new Error('missing chunk');
+  const digest = await f.native.invoke('crypto.sha256', {input: ''});
+  if (typeof digest !== 'string') throw new Error('missing digest');
+  chunk.sealed_sha256 = digest;
+  f.files.set('capture-spool/' + chunk.file, '');
+  f.files.set('capture-spool/spool.json',
+    Buffer.from(JSON.stringify({schema: 2, passes})).toString('base64'));
+  const before = new Map(f.files);
+  await expect(f.spool.readChunk(f.pass, frame, 0))
+    .rejects.toThrow('Encrypted capture integrity failure.');
+  await expect(new Spool(f.native).open()).rejects.toThrow('missing or corrupt');
+  expect(f.files).toEqual(before);
+});
+
+test('corruption after a successful read blocks upload and restart until repaired', async () => {
+  const f = await fixture(), original = f.native.invoke;
+  await f.spool.append(f.pass.capture_id, 'frame', 0, payload, {});
+  const frame = f.spool.nextFrame(f.pass.capture_id), chunk = frame?.chunks[0];
+  if (!frame || !chunk) throw new Error('missing chunk');
+  const path = 'capture-spool/' + chunk.file, sealed = f.files.get(path);
+  if (!sealed) throw new Error('missing ciphertext');
+  const read = () => f.spool.readChunk(f.pass, frame, 0);
+  const expected = await read();
+  expect(expected.byteOffset).toBe(0);
+  expect(expected.buffer.byteLength).toBe(expected.byteLength);
+  const before = new Map(f.files);
+  f.files.set(path, 'YR==');
+  await expect(read()).rejects.toThrow('Invalid binary encoding.');
+  await expect(new Spool(f.native).open()).rejects.toThrow('Invalid binary encoding.');
+  f.files.set(path, '');
+  await expect(read()).rejects.toThrow('Encrypted capture integrity failure.');
+  f.files.set(path, sealed);
+  for (const invalid of ['YR==', '', 'BwA=']) {
+    f.native.invoke = async (op, args) =>
+      op === 'crypto.decrypt' ? invalid : original(op, args);
+    await expect(read()).rejects.toThrow(
+      invalid === 'YR==' ? 'Invalid binary encoding.' : 'Capture integrity failure.',
+    );
+  }
+  f.native.invoke = original;
+  expect(f.files).toEqual(before);
+  expect(await read()).toEqual(expected);
+  const recovered = new Spool(f.native);
+  await recovered.open();
+  expect(await readFrame(recovered, f.pass, frame)).toEqual(Buffer.from(payload));
+});
+test('an empty manifest cannot fall back to a stale backup', async () => {
+  const f = await fixture();
+  f.files.set(manifestPath + '.bak', Buffer.from('{"schema":2,"passes":[]}').toString('base64'));
+  f.files.set(manifestPath, '');
+  const before = new Map(f.files);
+  await expect(new Spool(f.native).open()).rejects.toThrow(SyntaxError);
+  expect(f.files).toEqual(before);
+});
+test('an empty segment is occupied and cannot be overwritten during append', async () => {
+  const f = await fixture(), original = f.native.invoke;
+  const id = Buffer.alloc(16, 123);
+  f.files.set(`capture-spool/segment-${id.toString('hex')}.json`, '');
+  const before = new Map(f.files);
+  f.native.invoke = async (op, args) =>
+    op === 'crypto.randomBytes' ? id.toString('base64') : original(op, args);
+  await expect(f.spool.append(f.pass.capture_id, 'frame', 0, payload, {}))
+    .rejects.toThrow('Capture segment identity collision.');
+  expect(f.files).toEqual(before);
+  expect(f.spool.summaries[0]?.next_sequence).toBe(0);
+});
 test('starting a capture returns independent state and leaves older passes intact', async () => {
   const f = await fixture();
   await f.spool.append(f.pass.capture_id, 'first', 0, payload, {real: true});

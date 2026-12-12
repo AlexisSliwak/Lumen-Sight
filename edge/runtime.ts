@@ -111,10 +111,62 @@ export interface ZoneDemand {
   readonly transition?: EdgeZone['transition'];
 }
 
+export type CoreFrameSource = 'fresh' | 'missing' | 'reconcile';
+
+interface IdleCheckpoint {
+  readonly home: EdgeHome;
+  readonly authority: number;
+  readonly session: symbol | undefined;
+  readonly capturedAtMs: number;
+  readonly savedAtUnixMs: number;
+  readonly body: string;
+}
+
+// Unknown checkpoint extensions may carry restore state even without tokens.
+function emptyCheckpointTime(value: unknown): number | undefined {
+  if (typeof value !== 'object' || value === null || Object.keys(value).length !== 2 ||
+      !('captured_at_ms' in value) || typeof value.captured_at_ms !== 'number' ||
+      !Number.isSafeInteger(value.captured_at_ms) || value.captured_at_ms < 0 ||
+      !('tokens' in value) || !Array.isArray(value.tokens) || value.tokens.length !== 0) return;
+  return value.captured_at_ms;
+}
+
 interface PendingLightCommand {
   readonly desiredOn: boolean;
   superseded: number;
   retryDue: boolean;
+}
+
+function lightTopology(bindings: WorldBindings | undefined) {
+  if (!bindings) return;
+  const {sections, zones} = bindings.configuration;
+  const confirmedSections = new Set(sections.filter(section => section.confirmed).map(section => section.id));
+  return {
+    bindings,
+    zones: new Map(zones.map(zone => [zone.id, {
+      confirmed: zone.confirmed,
+      sectionConfirmed: confirmedSections.has(zone.sectionId),
+      fixtureIds: new Set(zone.fixtureIds),
+    }])),
+  };
+}
+
+function inferredSectionsCovered(configuration: ActiveWorldConfiguration, operational: ReadonlySet<string>): boolean {
+  const inferred = new Set(configuration.sections
+    .filter(section => section.occupancyPolicy === 'infer_from_portals').map(section => section.id));
+  if (!inferred.size) return true;
+  const covered = new Set<string>();
+  for (const portal of configuration.portals) {
+    const {fromSectionId, toSectionId, expectedCameraIds} = portal;
+    if (!inferred.has(fromSectionId) && !inferred.has(toSectionId)) continue;
+    if (!portal.confirmed || !expectedCameraIds.length || expectedCameraIds.some(id => !operational.has(id))) {
+      return false;
+    }
+    covered.add(fromSectionId);
+    covered.add(toSectionId);
+  }
+  for (const id of inferred) if (!covered.has(id)) return false;
+  return true;
 }
 
 export class EdgeRuntime {
@@ -135,6 +187,7 @@ export class EdgeRuntime {
   readonly #cameraFrames = new Map<string, number>();
   readonly #cloudRequests = new Map<string, {camera: EdgeCamera; controller: AbortController}>();
   readonly #awaitingDemand = new Set<string>();
+  readonly #idleCheckpoints = new Map<string, IdleCheckpoint>();
   // A pending-off zone can sustain a lamp, but cannot initiate a physical ON.
   readonly #heldOnly = new Map<string, ReadonlySet<string>>();
   readonly #commandAttempts = new Map<string, number>();
@@ -201,6 +254,7 @@ export class EdgeRuntime {
     this.#stopped = true;
     this.#preview?.abort();
     this.#latestSight.clear();
+    this.#idleCheckpoints.clear();
     this.#cameraFrames.clear();
     this.#cancelFallbacks();
     this.#haGeneration += 1;
@@ -235,6 +289,7 @@ export class EdgeRuntime {
     if (this.authorityReleased) return;
     this.#store.releaseAuthority(this.#edgeId);
     this.#activeLease = false;
+    this.#idleCheckpoints.clear();
     this.#cancelFallbacks();
     this.#preview?.abort();
     this.#cancelLightCommands();
@@ -322,6 +377,7 @@ export class EdgeRuntime {
   ): void {
     this.#requiredHome(homeId);
     this.#bindings.set(homeId, new WorldBindings(configuration));
+    this.#idleCheckpoints.delete(homeId);
     this.#awaitingDemand.add(homeId);
     this.#cancelLightCommands();
     this.#latestSight.clear();
@@ -329,6 +385,7 @@ export class EdgeRuntime {
 
   homeSynchronized(homeId: string): void {
     this.#requiredHome(homeId);
+    this.#idleCheckpoints.delete(homeId);
     this.#awaitingDemand.add(homeId);
     this.#latestSight.delete(homeId);
     this.#cancelLightCommands();
@@ -494,7 +551,7 @@ export class EdgeRuntime {
     }
   }
 
-  snapshot(homeId: string): RuntimeSnapshot {
+  homeStatus(homeId: string): Omit<RuntimeSnapshot, 'cameras' | 'lights' | 'occupancy' | 'zones'> {
     const home = this.#requiredHome(homeId);
     const paused = this.#store.localPauseRevision(homeId);
     return {
@@ -507,15 +564,35 @@ export class EdgeRuntime {
       edgeId: this.#edgeId,
       connectedToCloud: this.#cloudConnected,
       activeLease: this.#activeLease && !this.#stopped && !this.authorityReleased,
-      cameras: this.cameras(homeId),
+    };
+  }
+
+  snapshot(homeId: string): RuntimeSnapshot {
+    return {
+      ...this.homeStatus(homeId),
+      cameras: this.#cameraRows(homeId),
       lights: this.#store.lights(homeId),
       occupancy: this.#store.occupancy(homeId),
       zones: this.#store.zones(homeId),
     };
   }
 
+  lights(homeId: string): EdgeLight[] {
+    this.#requiredHome(homeId);
+    return this.#store.lights(homeId);
+  }
+
+  occupancy(homeId: string): EdgeOccupancy[] {
+    this.#requiredHome(homeId);
+    return this.#store.occupancy(homeId);
+  }
+
   cameras(homeId: string): EdgeCamera[] {
     this.#requiredHome(homeId);
+    return this.#cameraRows(homeId);
+  }
+
+  #cameraRows(homeId: string): EdgeCamera[] {
     return this.#store.cameras(homeId).map(camera => this.#frameTelemetry(camera));
   }
 
@@ -1057,7 +1134,7 @@ export class EdgeRuntime {
         observedAt: Date.now(),
       };
       if (update.zoneIds !== undefined || update.managed === true) {
-        const blockers = this.#lightTopologyBlockers(homeId, light);
+        const blockers = this.#lightTopologyBlockers(light, lightTopology(this.#bindings.get(homeId)));
         if (blockers.length > 0) {
           throw new LightTopologyError(blockers);
         }
@@ -1131,12 +1208,18 @@ export class EdgeRuntime {
     occupancy: readonly EdgeOccupancy[],
     demands: readonly ZoneDemand[],
     checkpoint: unknown,
-    freshEvidence = true,
+    source: CoreFrameSource = 'fresh',
+    session?: symbol,
   ): void {
     if (occupancy.some((section) => section.homeId !== homeId)) {
       throw new Error('Native occupancy frame contains another home.');
     }
-    const updated = this.#store.transaction(() => {
+    const freshEvidence = source === 'fresh';
+    const dispatch = freshEvidence || !this.#awaitingDemand.has(homeId);
+    const prior = this.#idleCheckpoints.get(homeId);
+    // Only a successful commit can establish a new run of empty missing frames.
+    if (prior) this.#idleCheckpoints.delete(homeId);
+    const {updated, idle} = this.#store.transaction(() => {
       this.#requiredHome(homeId);
       if (occupancy.length > 0) {
         const previous = this.#store.occupancyBySection(homeId, occupancy.map((section) => section.sectionId));
@@ -1145,10 +1228,28 @@ export class EdgeRuntime {
           previous.set(section.sectionId, section);
         }
       }
-      const lights = this.#stageZoneDemand(homeId, demands, freshEvidence);
-      this.#store.saveCoreCheckpoint(homeId, checkpoint);
-      return lights;
+      const updated = this.#stageZoneDemand(homeId, demands, freshEvidence);
+      const capturedAtMs = source === 'missing' ? emptyCheckpointTime(checkpoint) : undefined;
+      if (capturedAtMs === undefined) {
+        this.#store.saveCoreCheckpoint(homeId, checkpoint);
+        return {updated};
+      }
+      // Staging publishes an event for each occupancy, zone or light change.
+      // Recheck the durable row inside this transaction in case a writer replaced it.
+      const home = this.#requiredHome(homeId);
+      const authority = this.authorityGeneration;
+      if (prior && prior.authority === authority && prior.session === session &&
+          prior.home.eventSequence === home.eventSequence && prior.home.lifecycle === home.lifecycle &&
+          prior.home.worldRevision === home.worldRevision && prior.home.configRevision === home.configRevision &&
+          capturedAtMs >= prior.capturedAtMs && (!dispatch || !updated.lights.length) &&
+          this.#store.matchesCoreCheckpoint(homeId, prior.body, prior.savedAtUnixMs)) {
+        return {updated, idle: prior};
+      }
+      const savedAtUnixMs = Date.now();
+      const body = this.#store.saveCoreCheckpoint(homeId, checkpoint, savedAtUnixMs);
+      return {updated, idle: {home, authority, session, capturedAtMs, savedAtUnixMs, body}};
     });
+    if (idle) this.#idleCheckpoints.set(homeId, idle);
     const sights = demands.flatMap(demand => demand.sight ? [demand.sight] : []);
     if (!this.#stopped && sights.length > 0) {
       this.#latestSight.set(homeId, {worldRevision: this.#requiredHome(homeId).worldRevision,
@@ -1156,7 +1257,7 @@ export class EdgeRuntime {
     } else {
       this.#latestSight.delete(homeId);
     }
-    if (freshEvidence || !this.#awaitingDemand.has(homeId)) this.#dispatchZoneDemand(homeId, updated);
+    if (dispatch) this.#dispatchZoneDemand(homeId, updated);
   }
 
   async applyZoneDemand(
@@ -1463,48 +1564,32 @@ export class EdgeRuntime {
     return fixture.id;
   }
 
-  #lightTopologyBlockers(
-    homeId: string,
-    light: EdgeLight,
-    bindings = this.#bindings.get(homeId),
-  ): string[] {
+  #lightTopologyBlockers(light: EdgeLight, topology: ReturnType<typeof lightTopology>): string[] {
     const blockers = new Set<string>();
     if (light.managed && light.zoneIds.length === 0) blockers.add('managed_light_unassigned');
     if (light.zoneIds.length === 0 && !light.managed) return [...blockers];
-    if (!bindings) return [...blockers, 'schema_v3_world_required'];
-    const {configuration} = bindings;
-    const fixture = bindings.fixture(light);
+    if (!topology) return [...blockers, 'schema_v3_world_required'];
+    const fixture = topology.bindings.fixture(light);
     if (fixture === null) return [...blockers, 'fixture_binding_ambiguous'];
     if (!fixture) return [...blockers, 'authored_fixture_missing'];
     if (fixture.entityBindingId !== light.entityId) blockers.add('fixture_binding_mismatch');
-    if (light.managed && fixture.zoneIds.some(zoneId => !light.zoneIds.includes(zoneId))) {
+    const assigned = new Set(light.zoneIds);
+    const authored = new Set(fixture.zoneIds);
+    if (light.managed && fixture.zoneIds.some(zoneId => !assigned.has(zoneId))) {
       blockers.add('fixture_zone_mapping_mismatch');
     }
     if (light.managed && !fixture.managed) blockers.add('authored_fixture_unmanaged');
-    const zones = new Map(
-      configuration.zones.map((zone) => [zone.id, zone]),
-    );
-    for (const zoneId of light.zoneIds) {
-      const zone = zones.get(zoneId);
+    for (const zoneId of assigned) {
+      const zone = topology.zones.get(zoneId);
       if (!zone) {
         blockers.add('authored_zone_missing');
         continue;
       }
       if (!zone.confirmed) blockers.add('authored_zone_unconfirmed');
-      if (
-        !fixture.zoneIds.includes(zoneId) ||
-        !zone.fixtureIds.includes(fixture.id)
-      ) {
+      if (!authored.has(zoneId) || !zone.fixtureIds.has(fixture.id)) {
         blockers.add('fixture_zone_mapping_mismatch');
       }
-      if (
-        !configuration.sections.some(
-          (section) =>
-            section.id === zone.sectionId && section.confirmed,
-        )
-      ) {
-        blockers.add('zone_section_unconfirmed');
-      }
+      if (!zone.sectionConfirmed) blockers.add('zone_section_unconfirmed');
     }
     return [...blockers];
   }
@@ -1565,34 +1650,16 @@ export class EdgeRuntime {
       blockers.add('camera_calibration_incomplete');
     }
     if (configuration.zones.length > 0 && !hasEyeCalibration) blockers.add('eye_calibration_required');
-    for (const section of configuration.sections.filter(
-      (candidate) => candidate.occupancyPolicy === 'infer_from_portals',
-    )) {
-      const portals = configuration.portals.filter(
-        (portal) =>
-          portal.fromSectionId === section.id ||
-          portal.toSectionId === section.id,
-      );
-      if (
-        portals.length === 0 ||
-        portals.some(
-          (portal) =>
-            !portal.confirmed ||
-            portal.expectedCameraIds.length === 0 ||
-            portal.expectedCameraIds.some(
-              (cameraId) => !operational.has(cameraId),
-            ),
-        )
-      ) {
-        blockers.add('inferred_section_portal_coverage_incomplete');
-      }
+    if (!inferredSectionsCovered(configuration, operational)) {
+      blockers.add('inferred_section_portal_coverage_incomplete');
     }
     const selected = new Set<string>();
+    const topology = lightTopology(bindings);
     for (const light of lights) {
       if (!light.managed) continue;
       if (!light.connected || (light.reportedState !== 'on' && light.reportedState !== 'off') ||
           !this.#homeAssistant?.connected) blockers.add('managed_fixture_unavailable');
-      for (const blocker of this.#lightTopologyBlockers(homeId, light, bindings)) blockers.add(blocker);
+      for (const blocker of this.#lightTopologyBlockers(light, topology)) blockers.add(blocker);
       const fixture = bindings.fixture(light);
       if (fixture?.entityBindingId === light.entityId) selected.add(fixture.id);
     }

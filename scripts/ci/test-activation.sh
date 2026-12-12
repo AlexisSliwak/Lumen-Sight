@@ -35,6 +35,23 @@ UNAME
 )
 echo 'Windows host selection passed native, emulated and runner checks.'
 
+# A cached image-only configuration must never silently discard the test
+# catalog, the installers or a requested renderer on a later configure.
+controller=(-S . -B "$scratch/controller" -DLUMEN_EDGE_TOOLS_ONLY=ON
+  -DBUILD_TESTING=OFF -DLUMEN_ENABLE_PACKAGING=OFF -DLUMEN_BUILD_GRAPHICAL_EDITOR=OFF
+  -DLUMEN_REQUIRE_GRAPHICAL_EDITOR=OFF -DLUMEN_REQUIRE_VULKAN_EDITOR=OFF)
+cmake "${controller[@]}" >"$scratch/controller.log"
+for flag in BUILD_TESTING LUMEN_ENABLE_PACKAGING LUMEN_BUILD_GRAPHICAL_EDITOR \
+            LUMEN_REQUIRE_GRAPHICAL_EDITOR LUMEN_REQUIRE_VULKAN_EDITOR; do
+  if cmake "${controller[@]}" "-D$flag=ON" >"$scratch/controller.log" 2>&1 ||
+     ! grep -Fq 'LUMEN_EDGE_TOOLS_ONLY requires' "$scratch/controller.log"; then
+    cat "$scratch/controller.log" >&2
+    echo "Expected the controller build to reject $flag" >&2
+    exit 1
+  fi
+done
+echo 'Controller configuration rejects conflicting verification and packaging options.'
+
 # Only the package managers are stand-ins. Refuse any attempt to fetch.
 cat >"$scratch/tools/git" <<'GIT'
 #!/usr/bin/env bash
@@ -79,7 +96,20 @@ activate_checkout() {
 
 repo="$scratch/Light Engine"
 prepare_checkout "$repo"
+# Native verification must not invoke any package builds. Full build-only
+# activation must still restore and build all three desktop components.
+export LUMEN_PNPM_TRACE="$scratch/pnpm.log"
+cat >"$scratch/tools/pnpm" <<'PACKAGE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$LUMEN_PNPM_TRACE"
+PACKAGE
+bash "$repo/scripts/activate.sh" --native-only --configuration Debug >"$scratch/run.log"
+[[ ! -e "$LUMEN_PNPM_TRACE" && -s $repo/build/managed/debug/runs ]]
 activate_checkout "$repo" Debug
+for component in "$repo" "$repo/desktop" "$repo/guide-site"; do
+  [[ $(grep -Fxc -- "--dir $component install --frozen-lockfile" "$LUMEN_PNPM_TRACE") == 1 ]]
+  [[ $(grep -Fxc -- "--dir $component run build" "$LUMEN_PNPM_TRACE") == 1 ]]
+done
 debug="$repo/build/managed/debug"
 workspace=$(cat "$debug/workspace")
 [[ $workspace == "$XDG_CACHE_HOME/"* && -O $workspace && ! -L $workspace ]]

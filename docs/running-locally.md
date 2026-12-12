@@ -37,7 +37,7 @@ on the path. Node 24, pnpm 11.5.1 and Git are required for a source build.
 
 Linux sign-in requires `secret-tool` and an unlocked Secret
 Service collection. The Electron sandbox requires a supported desktop session.
-Linux verification uses GTK 3, NSS, OpenSSL, `secret-tool`, `dbus-run-session`,
+Linux verification uses GTK 3, NSS, OpenSSL, `unzip`, `secret-tool`, `dbus-run-session`,
 `gnome-keyring-daemon` and Xvfb for a headless run. The account test creates
 a disposable keyring. Check tools in the environment running the build.
 
@@ -85,6 +85,10 @@ bash scripts/activate.sh
 Keep the app open for Step 5. To build without opening it, add `--build-only`
 and start it later from the repository root with `pnpm start`. During UI
 development `pnpm dev` rebuilds the services and Electron before launching.
+For a native-only iteration, `bash scripts/activate.sh --native-only` builds
+the tools and model editor without installing or building the desktop services,
+Electron or the guide. The full verification script uses this path, then runs
+each package's frozen install and builds the applications in their test suites.
 
 On Linux, a fresh graphical build uses Autoconf, Automake, Autoconf Archive
 and the libtool development macros to build the pinned dependencies. Activation
@@ -337,10 +341,18 @@ automatic copy can lag recent edits. Save the recovered layout under a
 new name and review it before any manual transfer. An automatic copy
 does not publish a managed revision. Use **Export Local Draft** in a
 managed editor or **Save As** locally and keep the complete `.lumenworld`
-folder. Reopen it with **Open Layout**. The editor reserves the Recovery
-folder for drafts. **Save As** asks before replacing an existing layout,
-and **Export Local Draft** always requires a new name. Keep a separate
-backup before changing a property.
+folder. Reopen it with **Open Layout**. Save outside the private Recovery
+and editor cache folders of both release channels. **Save As** asks before
+replacing an existing layout. **Export Local Draft** requires a new name.
+Keep a separate backup before changing a property.
+
+**File → Publish Home** sends the current snapshot to the bound writer.
+You can keep editing while it saves. Publish again to include later edits.
+Closing during publication waits for confirmation and keeps the editor
+open if more edits remain. Choose **Keep open** to cancel the pending close.
+If the receipt is missing, the writer may already have accepted the layout.
+Choose **File → Review Latest and Reapply Draft** before publishing again,
+or **Export Local Draft** to preserve a separate copy.
 
 ## 9. Commission cameras and finalize lights
 

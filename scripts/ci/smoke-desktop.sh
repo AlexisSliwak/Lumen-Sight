@@ -31,6 +31,9 @@ case "$(uname -s)" in
   *) echo 'Unsupported desktop platform.' >&2; exit 2 ;;
 esac
 test -x "$app"
+engine="$stage/$name/resources/engine"
+if [[ $(uname -s) == Darwin ]]; then engine="$stage/$name.app/Contents/Resources/engine"; fi
+bash "$(dirname -- "$0")/check-installed-guide.sh" "$engine"
 if [[ $(uname -s) == Linux && -z ${DISPLAY:-} ]]; then
   xvfb-run -a node "$launcher" "$app" --desktop-smoke-test
 else

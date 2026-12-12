@@ -5,12 +5,15 @@
 
 #include <array>
 #include <compare>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -102,6 +105,66 @@ struct VoxelCell {
     bool locked{};
 
     [[nodiscard]] bool operator==(const VoxelCell&) const = default;
+};
+
+// Ordered snapshots share unchanged pages. Only explicit writes can detach a
+// page, so no mutable cell or iterator can outlive a copy and change its past.
+// As with a sorted vector, writes invalidate iterators into the edited grid.
+class VoxelGrid {
+    struct Storage;
+
+public:
+    using key_type = VoxelKey;
+    using mapped_type = VoxelCell;
+    using Record = std::pair<VoxelKey, VoxelCell>;
+
+    class const_iterator {
+    public:
+        using iterator_category = std::forward_iterator_tag;
+        using value_type = Record;
+        using difference_type = std::ptrdiff_t;
+        using pointer = const Record*;
+        using reference = const Record&;
+
+        const_iterator() = default;
+        reference operator*() const;
+        pointer operator->() const { return &**this; }
+        const_iterator& operator++();
+        const_iterator operator++(int) {
+            auto previous = *this;
+            ++*this;
+            return previous;
+        }
+        bool operator==(const const_iterator&) const = default;
+
+    private:
+        friend class VoxelGrid;
+        const_iterator(const Storage* storage, std::size_t page, std::size_t offset)
+            : storage_(storage), page_(page), offset_(offset) {}
+        const Storage* storage_{};
+        std::size_t page_{};
+        std::size_t offset_{};
+    };
+
+    [[nodiscard]] std::size_t size() const;
+    [[nodiscard]] bool empty() const { return size() == 0; }
+    [[nodiscard]] const_iterator begin() const { return {storage_.get(), 0, 0}; }
+    [[nodiscard]] const_iterator end() const;
+    [[nodiscard]] const_iterator find(const VoxelKey& key) const;
+    [[nodiscard]] bool contains(const VoxelKey& key) const { return find(key) != end(); }
+    [[nodiscard]] const VoxelCell& at(const VoxelKey& key) const;
+    [[nodiscard]] bool sharesStorageWith(const VoxelGrid& other) const {
+        return storage_ == other.storage_;
+    }
+
+    std::pair<const_iterator, bool> emplace(VoxelKey key, VoxelCell value);
+    void set(VoxelKey key, VoxelCell value);
+    void erase(const VoxelKey& key);
+
+private:
+    [[nodiscard]] const_iterator lowerBound(const VoxelKey& key) const;
+    Storage& writable();
+    std::shared_ptr<Storage> storage_;
 };
 
 struct SurfacePrimitive {
@@ -204,7 +267,7 @@ private:
 struct SpatialWorld {
     std::string id{"untitled"};
     double baseVoxelSizeM{kBaseVoxelSizeM}; // The persisted grid must remain 0.05m.
-    std::map<VoxelKey, VoxelCell> voxels;
+    VoxelGrid voxels;
     std::map<std::string, SurfacePrimitive> surfaces;
     std::map<std::string, SpatialEntity> entities;
     std::map<std::string, std::string> labels;
@@ -383,12 +446,29 @@ private:
 [[nodiscard]] World runtimeWorldForManagedConfiguration(
     const SpatialWorld& world);
 
+// Optional scratch shared by saves for one layout. WorldProjectStore::save
+// serializes access and always compares against the file under lock.
+class WorldSaveBuffer {
+public:
+    WorldSaveBuffer() = default;
+    // A partially assigned buffer could associate an old encoding with a
+    // new grid. Writers may share a handle, never copy the scratch state.
+    WorldSaveBuffer(const WorldSaveBuffer&) = delete;
+    WorldSaveBuffer& operator=(const WorldSaveBuffer&) = delete;
+
+private:
+    friend class WorldProjectStore;
+    VoxelGrid source_;
+    std::string bytes_;
+    std::uint64_t checksum_{};
+};
+
 class WorldProjectStore {
 public:
     [[nodiscard]] static std::uint32_t schemaVersion(
         const std::filesystem::path& projectDirectory);
     static void save(const std::filesystem::path& projectDirectory,
-                     const WorldSnapshot& snapshot);
+                     const WorldSnapshot& snapshot, WorldSaveBuffer* buffer = nullptr);
     [[nodiscard]] static SpatialWorld load(const std::filesystem::path& projectDirectory);
     static void importAsV3(
         const std::filesystem::path& sourceProjectDirectory,

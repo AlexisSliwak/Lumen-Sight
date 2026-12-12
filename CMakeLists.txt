@@ -38,6 +38,7 @@ project(lumen_sight
 
 option(LUMEN_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(LUMEN_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+option(LUMEN_EDGE_TOOLS_ONLY "Configure only the controller image's native tools" OFF)
 option(
     LUMEN_BUILD_GRAPHICAL_EDITOR
     "Build the SDL3/Vulkan graphical editor when its dependencies are available"
@@ -113,7 +114,7 @@ endfunction()
 add_library(lumen_core src/engine.cpp)
 lumen_target(lumen_core)
 
-add_library(lumen_world src/world.cpp)
+add_library(lumen_world src/world.cpp src/voxel_grid.cpp)
 target_link_libraries(lumen_world PUBLIC lumen_core)
 lumen_target(lumen_world)
 
@@ -124,6 +125,26 @@ lumen_target(lumen_protocol)
 add_library(lumen_reconstruction src/reconstruction.cpp)
 target_link_libraries(lumen_reconstruction PUBLIC lumen_protocol)
 lumen_target(lumen_reconstruction)
+
+add_executable(lumen_edge_oracle src/edge_oracle_main.cpp)
+target_link_libraries(lumen_edge_oracle PRIVATE lumen_world lumen_core)
+lumen_target(lumen_edge_oracle)
+
+add_executable(lumen_reconstruct src/reconstruct_main.cpp)
+target_link_libraries(lumen_reconstruct PRIVATE lumen_reconstruction)
+lumen_target(lumen_reconstruct)
+
+# The controller image supplies only the sources of these two programs.
+# Never let its smaller source tree turn a full verification into a no-op.
+include(CTest)
+if(LUMEN_EDGE_TOOLS_ONLY)
+    if(BUILD_TESTING OR LUMEN_ENABLE_PACKAGING OR LUMEN_BUILD_GRAPHICAL_EDITOR
+       OR LUMEN_REQUIRE_GRAPHICAL_EDITOR OR LUMEN_REQUIRE_VULKAN_EDITOR)
+        message(FATAL_ERROR
+            "LUMEN_EDGE_TOOLS_ONLY requires testing, packaging and graphics to be disabled.")
+    endif()
+    return()
+endif()
 
 add_library(lumen_adapters src/adapters.cpp src/mobile_capture.cpp)
 target_link_libraries(lumen_adapters PUBLIC lumen_reconstruction)
@@ -165,10 +186,6 @@ lumen_target(lumen_sim_support)
 add_executable(lumen_sim src/main.cpp)
 target_link_libraries(lumen_sim PRIVATE lumen_sim_support)
 lumen_target(lumen_sim)
-
-add_executable(lumen_edge_oracle src/edge_oracle_main.cpp)
-target_link_libraries(lumen_edge_oracle PRIVATE lumen_world lumen_core)
-lumen_target(lumen_edge_oracle)
 
 add_executable(lumen_editor src/editor_main.cpp)
 target_link_libraries(lumen_editor PRIVATE lumen_editor_model)
@@ -409,10 +426,6 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
     endif()
 endif()
 
-add_executable(lumen_reconstruct src/reconstruct_main.cpp)
-target_link_libraries(lumen_reconstruct PRIVATE lumen_reconstruction)
-lumen_target(lumen_reconstruct)
-
 add_executable(lumen_mobile_sim src/mobile_sim_main.cpp)
 target_link_libraries(lumen_mobile_sim PRIVATE lumen_adapters)
 lumen_target(lumen_mobile_sim)
@@ -448,7 +461,6 @@ elseif(APPLE)
     endif()
 endif()
 
-include(CTest)
 if(BUILD_TESTING)
     set(LUMEN_TEST_CATALOG "")
 

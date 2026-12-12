@@ -3,6 +3,7 @@
 
 #if defined(LUMEN_ENABLE_VULKAN_EDITOR) && LUMEN_ENABLE_VULKAN_EDITOR
 
+#include "detail/box_topology.hpp"
 #include "detail/environment.hpp"
 
 #define VK_NO_PROTOTYPES
@@ -349,7 +350,7 @@ struct FrameResources {
     bool timestampSubmitted{};
     BufferResource staging;
     BufferResource vertices;
-    std::uint64_t uploadedBatchVersion{};
+    UploadedBatch uploaded;
 };
 
 struct SwapImageResources {
@@ -357,6 +358,7 @@ struct SwapImageResources {
     VkImageView swapView{VK_NULL_HANDLE};
     ImageResource worldColor;
     ImageResource worldResolve;
+    RenderedWorld renderedWorld;
     ImageResource depth;
     VkFramebuffer worldFramebuffer{VK_NULL_HANDLE};
     VkFramebuffer compositeFramebuffer{VK_NULL_HANDLE};
@@ -458,6 +460,8 @@ private:
     VkPipeline trianglePipeline_{VK_NULL_HANDLE};
     VkPipeline translucentTrianglePipeline_{VK_NULL_HANDLE};
     VkPipeline linePipeline_{VK_NULL_HANDLE};
+    VkPipeline voxelFacePipeline_{VK_NULL_HANDLE};
+    VkPipeline voxelEdgePipeline_{VK_NULL_HANDLE};
     VkPipeline compositePipeline_{VK_NULL_HANDLE};
     VkFormat pipelineFormat_{VK_FORMAT_UNDEFINED};
     VkSampleCountFlagBits pipelineSamples_{
@@ -526,6 +530,10 @@ private:
         const EditorRenderFrame& frame,
         VkCommandBuffer commandBuffer,
         std::string& error);
+    [[nodiscard]] std::uint64_t recordWorld(
+        const FrameResources& resources,
+        std::uint32_t imageIndex,
+        const EditorRenderFrame& frame);
     [[nodiscard]] bool recordCommands(
         FrameResources& resources,
         std::uint32_t imageIndex,
@@ -1817,21 +1825,23 @@ bool VulkanState::createPipelines(std::string& error) {
         };
 
     VkShaderModule worldVertex = VK_NULL_HANDLE;
+    VkShaderModule voxelVertex = VK_NULL_HANDLE;
     VkShaderModule worldFragment = VK_NULL_HANDLE;
     VkShaderModule compositeVertex = VK_NULL_HANDLE;
     VkShaderModule compositeFragment = VK_NULL_HANDLE;
     struct ModuleCleanup {
         VkDevice device;
-        std::array<VkShaderModule*, 4> modules;
+        std::array<VkShaderModule*, 5> modules;
         ~ModuleCleanup() {
             for (const VkShaderModule* module : modules) {
                 if (*module) vkDestroyShaderModule(device, *module, nullptr);
             }
         }
-    } cleanup{device_, {&worldVertex, &worldFragment,
+    } cleanup{device_, {&worldVertex, &voxelVertex, &worldFragment,
                        &compositeVertex, &compositeFragment}};
 
     if (!makeShader("editor_world.vert.spv", worldVertex)
+        || !makeShader("editor_voxel.vert.spv", voxelVertex)
         || !makeShader("editor_world.frag.spv", worldFragment)
         || !makeShader(
             "editor_composite.vert.spv", compositeVertex)
@@ -1850,7 +1860,7 @@ bool VulkanState::createPipelines(std::string& error) {
             result.pName = "main";
             return result;
         };
-    const std::array<VkPipelineShaderStageCreateInfo, 2>
+    std::array<VkPipelineShaderStageCreateInfo, 2>
         worldStages{{
             shaderStage(
                 VK_SHADER_STAGE_VERTEX_BIT, worldVertex),
@@ -1988,6 +1998,31 @@ bool VulkanState::createPipelines(std::string& error) {
             false,
             true,
             linePipeline_)) {
+        return false;
+    }
+
+    // Each instance supplies the eight shared corners and two packed
+    // color vectors. The shader uses the vertex index for fixed box topology.
+    worldStages[0].module = voxelVertex;
+    binding.stride = sizeof(EditorVoxelInstance);
+    binding.inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+    std::array<VkVertexInputAttributeDescription, 10> instanceAttributes{};
+    for (std::uint32_t i = 0; i < 8; ++i) {
+        instanceAttributes[i] = {
+            i, 0, VK_FORMAT_R32G32B32_SFLOAT,
+            static_cast<std::uint32_t>(offsetof(EditorVoxelInstance, corners) + i * 3 * sizeof(float)),
+        };
+    }
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        instanceAttributes[i + 8] = {
+            i + 8, 0, VK_FORMAT_R32G32B32A32_UINT,
+            static_cast<std::uint32_t>(offsetof(EditorVoxelInstance, colors) + i * 4 * sizeof(std::uint32_t)),
+        };
+    }
+    vertexInput.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(instanceAttributes.size());
+    vertexInput.pVertexAttributeDescriptions = instanceAttributes.data();
+    if (!makeWorldPipeline(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true, false, voxelFacePipeline_)
+        || !makeWorldPipeline(VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, true, voxelEdgePipeline_)) {
         return false;
     }
 
@@ -2174,7 +2209,7 @@ bool VulkanState::growFrameBuffers(
     vertexInfo.size = capacity;
     vertexInfo.usage =
         VK_BUFFER_USAGE_TRANSFER_DST_BIT
-        | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
     vertexInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VmaAllocationCreateInfo vertexAllocation{};
     vertexAllocation.usage =
@@ -2200,7 +2235,7 @@ bool VulkanState::growFrameBuffers(
     destroyBuffer(frame.vertices);
     frame.staging = newStaging;
     frame.vertices = newVertices;
-    frame.uploadedBatchVersion = 0;
+    frame.uploaded = {};
     status_.allocationCount = allocationCount_;
     return true;
 }
@@ -2210,29 +2245,32 @@ bool VulkanState::uploadRequired(
     const EditorRenderFrame& frame,
     VkCommandBuffer commandBuffer,
     std::string& error) {
-    const bool needsUpload =
-        frame.batchVersion == 0
-        || frame.batchVersion
-            != resources.uploadedBatchVersion;
-    if (!needsUpload) return true;
+    if (resources.uploaded.matches(frame)) return true;
 
-    const std::uint64_t vertexCount = frame.vertexCount();
-    if (vertexCount
-        > std::numeric_limits<VkDeviceSize>::max()
-            / sizeof(EditorRenderVertex)) {
+    const VkDeviceSize bytes = frame.uploadBytes();
+    if (bytes > std::numeric_limits<std::size_t>::max()
+        || bytes == std::numeric_limits<VkDeviceSize>::max()) {
         error = "Editor vertex batch is too large";
         return false;
     }
-    const VkDeviceSize bytes =
-        static_cast<VkDeviceSize>(vertexCount)
-        * sizeof(EditorRenderVertex);
     if (bytes != 0) {
         if (!growFrameBuffers(resources, bytes, error)) {
             return false;
         }
-        auto* destination =
-            static_cast<EditorRenderVertex*>(
-                resources.staging.mapped);
+        // Growth replaces both buffers and invalidates the slot. Decide
+        // which bytes survive only after the allocation has succeeded.
+        const VkDeviceSize offset = resources.uploaded.retainedVoxelBytes(frame);
+        if (offset == bytes) return true;
+        const VkDeviceSize changed = bytes - offset;
+        auto* mapped = static_cast<std::byte*>(resources.staging.mapped);
+        if (frame.voxelCount() != 0 && !offset) {
+            std::memcpy(mapped, detail::voxelIndices.data(), sizeof(detail::voxelIndices));
+            mapped += sizeof(detail::voxelIndices);
+            const auto instanceBytes = frame.voxelCount() * sizeof(EditorVoxelInstance);
+            std::memcpy(mapped, frame.voxelInstances->data(), instanceBytes);
+            mapped += instanceBytes;
+        }
+        auto* destination = reinterpret_cast<EditorRenderVertex*>(mapped);
         if (!frame.triangles.empty()) {
             std::memcpy(
                 destination,
@@ -2261,13 +2299,13 @@ bool VulkanState::uploadRequired(
                     allocator_,
                     resources.staging.allocation,
                     0,
-                    bytes),
+                    changed),
                 "Unable to flush Vulkan staging memory",
                 error)) {
             return false;
         }
 
-        const VkBufferCopy copy{0, 0, bytes};
+        const VkBufferCopy copy{0, offset, changed};
         vkCmdCopyBuffer(
             commandBuffer,
             resources.staging.buffer,
@@ -2278,14 +2316,14 @@ bool VulkanState::uploadRequired(
             VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask =
-            VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+            VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
         barrier.srcQueueFamilyIndex =
             VK_QUEUE_FAMILY_IGNORED;
         barrier.dstQueueFamilyIndex =
             VK_QUEUE_FAMILY_IGNORED;
         barrier.buffer = resources.vertices.buffer;
-        barrier.offset = 0;
-        barrier.size = bytes;
+        barrier.offset = offset;
+        barrier.size = changed;
         vkCmdPipelineBarrier(
             commandBuffer,
             VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -2296,48 +2334,13 @@ bool VulkanState::uploadRequired(
             0, nullptr);
     }
 
-    resources.uploadedBatchVersion = frame.batchVersion;
-    status_.uploadBytes += bytes;
-    status_.uploadedVertices += vertexCount;
     return true;
 }
 
-bool VulkanState::recordCommands(
-    FrameResources& resources,
+std::uint64_t VulkanState::recordWorld(
+    const FrameResources& resources,
     std::uint32_t imageIndex,
-    const EditorRenderFrame& frame,
-    EditorOverlayRecorder overlayRecorder,
-    void* overlayUserData,
-    std::string& error) {
-    VkCommandBufferBeginInfo beginInfo{
-        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (failed(
-            vkBeginCommandBuffer(
-                resources.commandBuffer, &beginInfo),
-            "Unable to begin Vulkan command recording",
-            error)) {
-        return false;
-    }
-    if (resources.timestampQueries) {
-        vkCmdResetQueryPool(
-            resources.commandBuffer,
-            resources.timestampQueries,
-            0, 2);
-        vkCmdWriteTimestamp(
-            resources.commandBuffer,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            resources.timestampQueries,
-            0);
-    }
-
-    if (!uploadRequired(
-            resources, frame,
-            resources.commandBuffer, error)) {
-        vkEndCommandBuffer(resources.commandBuffer);
-        return false;
-    }
-
+    const EditorRenderFrame& frame) {
     std::array<VkClearValue, 2> worldClear{};
     worldClear[0].color.float32[0] = frame.clearRed;
     worldClear[0].color.float32[1] = frame.clearGreen;
@@ -2385,15 +2388,23 @@ bool VulkanState::recordCommands(
         sizeof(projection),
         projection.data());
 
-    const VkDeviceSize vertexOffset = 0;
-    if (frame.vertexCount() != 0) {
-        vkCmdBindVertexBuffers(
-            resources.commandBuffer,
-            0, 1,
-            &resources.vertices.buffer,
-            &vertexOffset);
-    }
+    const auto instances = static_cast<std::uint32_t>(frame.voxelCount());
+    const VkDeviceSize instanceOffset = instances ? sizeof(detail::voxelIndices) : 0;
+    const VkDeviceSize vertexOffset = frame.voxelBytes();
+    const auto bind = [&](VkDeviceSize offset) {
+        vkCmdBindVertexBuffers(resources.commandBuffer, 0, 1, &resources.vertices.buffer, &offset);
+    };
     std::uint64_t drawCalls = 0;
+    if (instances != 0) {
+        vkCmdBindIndexBuffer(resources.commandBuffer, resources.vertices.buffer, 0, VK_INDEX_TYPE_UINT16);
+        bind(instanceOffset);
+        vkCmdBindPipeline(resources.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, voxelFacePipeline_);
+        vkCmdDrawIndexed(resources.commandBuffer, 36, instances, 0, 0, 0);
+        ++drawCalls;
+    }
+    if (!frame.triangles.empty() || !frame.translucentTriangles.empty() || !frame.lines.empty()) {
+        bind(vertexOffset);
+    }
     if (!frame.triangles.empty()) {
         vkCmdBindPipeline(
             resources.commandBuffer,
@@ -2421,22 +2432,76 @@ bool VulkanState::recordCommands(
             0);
         ++drawCalls;
     }
-    if (!frame.lines.empty()) {
-        vkCmdBindPipeline(
-            resources.commandBuffer,
-            VK_PIPELINE_BIND_POINT_GRAPHICS,
-            linePipeline_);
-        vkCmdDraw(
-            resources.commandBuffer,
-            static_cast<std::uint32_t>(frame.lines.size()),
-            1,
-            static_cast<std::uint32_t>(
-                frame.triangles.size()
-                + frame.translucentTriangles.size()),
-            0);
+    const auto drawLines = [&](std::size_t start, std::size_t count) {
+        if (count == 0) return;
+        vkCmdBindPipeline(resources.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, linePipeline_);
+        const auto first = frame.triangles.size() + frame.translucentTriangles.size() + start;
+        vkCmdDraw(resources.commandBuffer, static_cast<std::uint32_t>(count), 1,
+                  static_cast<std::uint32_t>(first), 0);
         ++drawCalls;
+    };
+    if (instances != 0) {
+        // Preserve blending order between the grid, voxel edges and authored lines.
+        drawLines(0, frame.gridVertices);
+        bind(instanceOffset);
+        vkCmdBindPipeline(resources.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, voxelEdgePipeline_);
+        vkCmdDrawIndexed(resources.commandBuffer, 24, instances, 36, 0, 0);
+        ++drawCalls;
+        if (frame.gridVertices < frame.lines.size()) {
+            bind(vertexOffset);
+            drawLines(frame.gridVertices, frame.lines.size() - frame.gridVertices);
+        }
+    } else {
+        drawLines(0, frame.lines.size());
     }
     vkCmdEndRenderPass(resources.commandBuffer);
+    return drawCalls;
+}
+
+bool VulkanState::recordCommands(
+    FrameResources& resources,
+    std::uint32_t imageIndex,
+    const EditorRenderFrame& frame,
+    EditorOverlayRecorder overlayRecorder,
+    void* overlayUserData,
+    std::string& error) {
+    VkCommandBufferBeginInfo beginInfo{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (failed(
+            vkBeginCommandBuffer(
+                resources.commandBuffer, &beginInfo),
+            "Unable to begin Vulkan command recording",
+            error)) {
+        return false;
+    }
+    if (resources.timestampQueries) {
+        vkCmdResetQueryPool(
+            resources.commandBuffer,
+            resources.timestampQueries,
+            0, 2);
+        vkCmdWriteTimestamp(
+            resources.commandBuffer,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            resources.timestampQueries,
+            0);
+    }
+
+    if (!uploadRequired(
+            resources, frame,
+            resources.commandBuffer, error)) {
+        vkEndCommandBuffer(resources.commandBuffer);
+        return false;
+    }
+
+    // Reacquisition and the image fence protect this stored attachment.
+    // Its last world pass made the result visible to subsequent shader reads.
+    // The swap-chain composite and UI overlay are still recorded every time.
+    std::uint64_t drawCalls = 0;
+    if (!swapImages_[imageIndex].renderedWorld.matches(
+            frame, worldExtent_.width, worldExtent_.height)) {
+        drawCalls = recordWorld(resources, imageIndex, frame);
+    }
 
     VkClearValue compositeClear{};
     compositeClear.color.float32[0] = frame.clearRed;
@@ -2546,7 +2611,7 @@ EditorFrameReport VulkanState::render(
             "Vulkan frame failed; renderer replacement is required",
         };
     }
-    if (!frame.valid()) {
+    if (!frames_[currentFrame_].uploaded.valid(frame)) {
         return {
             EditorFrameOutcome::Error,
             false, false, false,
@@ -2720,6 +2785,16 @@ EditorFrameReport VulkanState::render(
             result, "Unable to submit Vulkan frame");
     }
     imageInFlight_[imageIndex] = resources.fence;
+    swapImages_[imageIndex].renderedWorld.submitted(
+        frame, worldExtent_.width, worldExtent_.height);
+    // A resize can change the active frame slot. Publish only the upload
+    // belonging to the slot whose commands were successfully submitted.
+    if (!resources.uploaded.matches(frame)) {
+        const auto retained = resources.uploaded.retainedVoxelBytes(frame);
+        status_.uploadedVertices += frame.vertexCount() - (retained ? frame.voxelCount() * 8ULL : 0ULL);
+        status_.uploadBytes += frame.uploadBytes() - retained;
+        resources.uploaded.submitted(frame);
+    }
     resources.timestampSubmitted =
         resources.timestampQueries != VK_NULL_HANDLE;
 
@@ -2864,6 +2939,14 @@ void VulkanState::destroyPipelinesAndRenderPasses() {
         vkDestroyPipeline(
             device_, compositePipeline_, nullptr);
         compositePipeline_ = VK_NULL_HANDLE;
+    }
+    if (voxelEdgePipeline_) {
+        vkDestroyPipeline(device_, voxelEdgePipeline_, nullptr);
+        voxelEdgePipeline_ = VK_NULL_HANDLE;
+    }
+    if (voxelFacePipeline_) {
+        vkDestroyPipeline(device_, voxelFacePipeline_, nullptr);
+        voxelFacePipeline_ = VK_NULL_HANDLE;
     }
     if (linePipeline_) {
         vkDestroyPipeline(device_, linePipeline_, nullptr);

@@ -48,7 +48,7 @@ std::int64_t readTimeNs() {
 void validateManagedTarget(
     const std::string& homeId,
     const std::string& endpoint) {
-    if (homeId.empty()
+    if (homeId.find_first_not_of('.') == std::string::npos
         || !std::all_of(
             homeId.begin(), homeId.end(),
             [](unsigned char value) {

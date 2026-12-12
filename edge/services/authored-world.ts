@@ -53,7 +53,7 @@ export class AuthoredWorldService {
   }
 
   metadata(homeId: string) {
-    const home = this.#options.runtime.snapshot(homeId).home;
+    const home = this.#options.runtime.homeStatus(homeId).home;
     return {worldRevision: home.worldRevision, digest: this.#options.store.worldDigest(homeId),
       previousDigest: this.#options.store.previousWorldDigest(homeId)};
   }
@@ -64,7 +64,7 @@ export class AuthoredWorldService {
   }
 
   async #current(homeId: string): Promise<AuthoredWorldSnapshot> {
-    const home = this.#options.runtime.snapshot(homeId).home;
+    const home = this.#options.runtime.homeStatus(homeId).home;
     const digest = this.#options.store.worldDigest(homeId);
     if (!digest) {
       throw new WorldSnapshotUnavailableError(
@@ -133,7 +133,7 @@ export class AuthoredWorldService {
         };
       }
 
-      const before = this.#options.runtime.snapshot(input.homeId);
+      const before = this.#options.runtime.homeStatus(input.homeId);
       if (!this.#options.store.activeLease(authority)) {
         throw new InactiveEdgeLeaseError();
       }

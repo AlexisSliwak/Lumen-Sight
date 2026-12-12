@@ -36,7 +36,7 @@ export const platform: Platform = {
 export const encode = (bytes: Uint8Array): string =>
   Buffer.from(bytes).toString('base64');
 const base64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-export const decode = (value: unknown): Uint8Array => {
+export const checkedBase64 = (value: unknown): string => {
   if (typeof value !== 'string' || value.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(value))
     throw new Error('Invalid binary encoding.');
   const padding = value.indexOf('=');
@@ -47,10 +47,20 @@ export const decode = (value: unknown): Uint8Array => {
         (base64Alphabet.indexOf(value.charAt(padding - 1)) & (count === 2 ? 15 : 3)) !== 0)
       throw new Error('Invalid binary encoding.');
   }
-  const bytes = Buffer.from(value, 'base64');
-  return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-    ? new Uint8Array(bytes.buffer)
-    : Uint8Array.from(bytes);
+  return value;
+};
+export function decodeWithEncoding(value: unknown): {encoded: string; bytes: Uint8Array} {
+  const encoded = checkedBase64(value);
+  const bytes = Buffer.from(encoded, 'base64');
+  return {
+    encoded,
+    bytes: bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? new Uint8Array(bytes.buffer)
+      : Uint8Array.from(bytes),
+  };
+}
+export const decode = (value: unknown): Uint8Array => {
+  return decodeWithEncoding(value).bytes;
 };
 export const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
 export interface Credentials {
@@ -81,9 +91,11 @@ export async function hash(
   native: Platform,
   bytes: Uint8Array,
 ): Promise<string> {
-  const value = string(
-    await native.invoke('crypto.sha256', {input: encode(bytes)}),
-  );
+  return hashEncoded(native, encode(bytes));
+}
+// Input is the canonical Base64 already sent to or checked at the native boundary.
+export async function hashEncoded(native: Platform, input: string): Promise<string> {
+  const value = string(await native.invoke('crypto.sha256', {input}));
   if (!/^[a-f0-9]{64}$/.test(value)) throw new Error('Invalid SHA-256 digest.');
   return value;
 }

@@ -5,12 +5,14 @@ ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 CONFIGURATION=${LUMEN_CONFIGURATION:-Debug}
 ACCEPT_DOWNLOADS=${LUMEN_ACCEPT_DOWNLOADS:-0}
 BUILD_ONLY=0
+NATIVE_ONLY=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --configuration) CONFIGURATION=$2; shift 2 ;;
     --accept-downloads) ACCEPT_DOWNLOADS=1; shift ;;
     --build-only) BUILD_ONLY=1; shift ;;
+    --native-only) NATIVE_ONLY=1; shift ;;
     --) shift; break ;;
     *) break ;;
   esac
@@ -295,6 +297,11 @@ fi
 header building "CMake will compile only work that is missing or stale"
 cmake --build "$BUILD" --config "$CONFIGURATION" --target lumen_ready \
   --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
+
+if ((NATIVE_ONLY)); then
+  header ready "Native tools and editor are built"
+  exit 0
+fi
 
 header installing "Restoring desktop service dependencies"
 pnpm --dir "$ROOT" install --frozen-lockfile

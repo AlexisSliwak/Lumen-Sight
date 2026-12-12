@@ -87,6 +87,55 @@ function fixture(t: TestContext) {
   return {store, secrets, runtime, commands, ha, cloud, send, bind, prepare, directory, path};
 }
 
+test('property reads validate ownership and load only the requested live data', async t => {
+  const {prepare, runtime, store, directory} = fixture(t);
+  await prepare();
+  const camera = runtime.camera('home', 'cam');
+  assert.ok(camera);
+  runtime.noteDecodedFrame(camera, 123);
+  const snapshots = new AuthoredWorldService({
+    root: join(directory, 'outbox'), store, runtime,
+    cache: new WorldCache(join(directory, 'cache'), {fetchWorld: async () => assert.fail('unexpected network')}),
+    onWorldInstalled: async () => assert.fail('unexpected install'),
+    flushPending: async () => assert.fail('unexpected flush'),
+  });
+  const {cameras, lights, occupancy, zones, ...status} = runtime.snapshot('home');
+  assert.equal(cameras[0]?.lastFrameAt, 123);
+  assert.equal(zones.length, 0);
+  const reads = [t.mock.method(store, 'cameras'), t.mock.method(store, 'lights'),
+    t.mock.method(store, 'occupancy'), t.mock.method(store, 'zones')];
+  const counts = () => reads.map(read => read.mock.callCount());
+  for (const query of [
+    () => runtime.homeStatus('other'), () => snapshots.metadata('other'),
+    () => runtime.cameras('other'), () => runtime.lights('other'), () => runtime.occupancy('other'),
+  ]) assert.throws(query, /Unknown home|not paired/u);
+  assert.deepEqual(runtime.homeStatus('home'), status);
+  assert.deepEqual(snapshots.metadata('home'), {worldRevision: status.home.worldRevision,
+    digest: store.worldDigest('home'), previousDigest: store.previousWorldDigest('home')});
+  assert.deepEqual(counts(), [0, 0, 0, 0]);
+  assert.deepEqual(runtime.cameras('home'), cameras);
+  assert.deepEqual(counts(), [1, 0, 0, 0]);
+  const result = runtime.lights('home');
+  assert.deepEqual(result, lights);
+  assert.deepEqual(counts(), [1, 1, 0, 0]);
+  assert.deepEqual(runtime.occupancy('home'), occupancy);
+  assert.deepEqual(counts(), [1, 1, 1, 0]);
+
+  result.length = 0;
+  assert.deepEqual(runtime.lights('home'), lights);
+  runtime.noteDecodedFrame(camera, 456);
+  assert.equal(runtime.cameras('home')[0]?.lastFrameAt, 456);
+  runtime.setLifecycle('home', 'active', 3);
+  await runtime.pauseLocally('home', 4, 'metadata-pause');
+  const paused = runtime.homeStatus('home');
+  assert.equal(paused.appliedLifecycle, 'shadow');
+  assert.equal(paused.appliedConfigRevision, 5);
+  assert.equal(paused.lifecycleStatus, 'local_pause');
+  assert.equal(paused.activeLease, true);
+  runtime.stop();
+  assert.equal(runtime.homeStatus('home').activeLease, false);
+});
+
 test('promotion reconciles an unchanged demand exactly once and recovers an unreported HA command', async t => {
   const {prepare, runtime, commands, store} = fixture(t);
   await prepare();
@@ -96,7 +145,7 @@ test('promotion reconciles an unchanged demand exactly once and recovers an unre
   assert.equal(store.light('home', 'fixture')?.overrideMode, 'auto');
   runtime.setLifecycle('home', 'active', 3);
   assert.deepEqual(commands, [], 'shadow demand cannot actuate before a fresh frame');
-  runtime.applyCoreFrame('home', [], demand, {}, false);
+  runtime.applyCoreFrame('home', [], demand, {}, 'missing');
   assert.deepEqual(commands, [], 'a missing sensor tick cannot arm physical control');
   for (let i = 0; i < 10; ++i) await runtime.applyZoneDemand('home', demand);
   assert.deepEqual(commands, [true]);
@@ -139,6 +188,98 @@ test('a rejected native override stays uncommitted and adapter commands name aut
   assert.deepEqual(commands, []);
   await runtime.reconcileLights();
   assert.deepEqual(ids, ['lamp', 'lamp']);
+});
+
+test('readiness visits topology in proportion to the world and its assignments', async t => {
+  const {prepare, runtime, store} = fixture(t);
+  await prepare();
+  const first = store.light('home', 'fixture');
+  assert.ok(first);
+  const count = 64;
+  let zonesRead = 0;
+  let sectionsRead = 0;
+  let portalsRead = 0;
+  const ids = Array.from({length: count}, (_, i) => String(i));
+  const fixtures = ids.map((id, i) => ({
+    id: 'lamp-' + id, entityBindingId: i ? 'light.lamp_' + id : first.entityId,
+    managed: true, location: 'indoor', zoneIds: ['zone-' + id],
+  }));
+  store.transaction(() => {
+    for (const [i, lamp] of fixtures.entries()) {
+      store.upsertLight({...first, id: i ? lamp.id : first.id, entityId: lamp.entityBindingId, zoneIds: lamp.zoneIds});
+    }
+  });
+  runtime.setWorldConfiguration('home', {...world, fixtures,
+    sections: ids.map(id => ({
+      get id() { ++sectionsRead; return 'section-' + id; },
+      confirmed: true, coverage: 'blind', occupancyPolicy: 'infer_from_portals',
+    })),
+    zones: ids.map(id => ({
+      get id() { ++zonesRead; return 'zone-' + id; },
+      sectionId: 'section-' + id, confirmed: true, fixtureIds: ['lamp-' + id],
+    })),
+    portals: ids.map((id, i) => ({
+      id: 'portal-' + id, confirmed: true, expectedCameraIds: ['camera-logical'],
+      get fromSectionId() { ++portalsRead; return 'section-' + id; },
+      toSectionId: 'section-' + ((i + 1) % count),
+    })),
+  });
+  assert.deepEqual(runtime.activationBlockers('home'), []);
+  // Count input visits instead of relying on CPU speed or CI scheduling.
+  for (const visits of [zonesRead, sectionsRead, portalsRead]) {
+    assert.ok(visits <= 8 * count, `unexpected repeated topology scans (${visits} reads)`);
+  }
+});
+
+test('portal coverage requires every incident portal and uses authored camera IDs', async t => {
+  const {prepare, runtime} = fixture(t);
+  await prepare();
+  const inferred = {id: 'blind', confirmed: true, coverage: 'blind', occupancyPolicy: 'infer_from_portals'};
+  const valid = {id: 'in', fromSectionId: 'hall', toSectionId: 'blind', confirmed: true,
+    expectedCameraIds: ['camera-logical']};
+  const reverse = {...valid, id: 'out', fromSectionId: 'blind', toSectionId: 'hall'};
+  const check = (portals: ActiveWorldConfiguration['portals'], covered: boolean) => {
+    runtime.setWorldConfiguration('home', {...world, sections: [...world.sections, inferred], portals});
+    assert.deepEqual(runtime.activationBlockers('home'),
+      covered ? [] : ['inferred_section_portal_coverage_incomplete']);
+  };
+  check([], false);
+  check([valid], true);
+  check([reverse], true);
+  check([{...reverse, confirmed: false}, valid], false);
+  check([valid, {...reverse, expectedCameraIds: []}], false);
+  check([{...valid, expectedCameraIds: ['camera-logical', 'cam']}], false);
+  check([valid, reverse], true);
+});
+
+test('candidate fixture indexes stay separate from current bindings and reject incomplete mappings', async t => {
+  const {prepare, runtime, store} = fixture(t);
+  await prepare();
+  runtime.setLifecycle('home', 'active', 3);
+  const lamp = world.fixtures[0];
+  const desk = world.zones[0];
+  assert.ok(lamp && desk);
+  const rejects = (candidate: ActiveWorldConfiguration, blockers: string[]) => {
+    assert.throws(() => runtime.assertWorldPublication('home', candidate), {name: 'ActivationReadinessError', blockers});
+    runtime.assertWorldPublication('home', world);
+  };
+  rejects({...world, zones: [{...desk, sectionId: 'missing', confirmed: false, fixtureIds: []}]},
+    ['authored_zone_unconfirmed', 'fixture_zone_mapping_mismatch', 'zone_section_unconfirmed']);
+  rejects({...world, zones: []}, ['authored_zone_missing']);
+  rejects({...world, fixtures: [{...lamp, zoneIds: []}]}, ['fixture_zone_mapping_mismatch']);
+  rejects({...world, fixtures: [{...lamp, zoneIds: ['desk', 'missing']}]}, ['fixture_zone_mapping_mismatch']);
+  rejects({...world, fixtures: [lamp, {...lamp, id: 'second'}]},
+    ['fixture_binding_ambiguous', 'managed_fixture_not_selected']);
+  rejects({...world, fixtures: [{...lamp, id: 'fixture', entityBindingId: 'light.other'}],
+    zones: [{...desk, fixtureIds: ['fixture']}]}, ['fixture_binding_mismatch', 'managed_fixture_not_selected']);
+  const selected = store.light('home', 'fixture');
+  assert.ok(selected);
+  store.upsertLight({...selected, connected: false});
+  assert.deepEqual(runtime.activationBlockers('home'), ['managed_fixture_unavailable', 'shadow_review_required']);
+  store.upsertLight(selected);
+  await assert.rejects(runtime.updateLight('home', 'fixture', {zoneIds: ['missing']}, 'wrong-zone', 4),
+    {name: 'LightTopologyError', blockers: ['authored_zone_missing', 'fixture_zone_mapping_mismatch']});
+  assert.deepEqual(store.light('home', 'fixture'), selected);
 });
 
 test('active publication rejects invalid candidates and missing camera credentials without committing', async t => {
@@ -217,6 +358,8 @@ test('a released writer stays fenced through ready, local retry and process rest
   runtime.setActiveLease(true);
   await runtime.applyZoneDemand('home', demand);
   assert.deepEqual(commands, [true]);
+  runtime.applyCoreFrame('home', [], demand, {captured_at_ms: 1, tokens: []}, 'missing');
+  assert.ok(store.coreCheckpoint('home'));
   assert.throws(() => runtime.releaseAuthority('foreign'), /Unknown home/u);
   runtime.releaseAuthority('home');
   cloud.emit('edge-ready', {homes: [{home_id: 'home', expected_sequence: 1}]});
@@ -236,6 +379,7 @@ test('a released writer stays fenced through ready, local retry and process rest
     assert.equal(reopened.home('home')?.eventSequence, 0);
     assert.deepEqual(reopened.cameras('home'), []);
     assert.deepEqual(reopened.lights('home'), []);
+    assert.equal(reopened.coreCheckpoint('home'), undefined);
     assert.equal(reopened.calibration('home', 'cam'), undefined);
     assert.equal(reopened.commandResult('survey-camera'), undefined);
     assert.deepEqual(reopened.acceptPairing('fresh-claim', 'home'), []);
@@ -745,7 +889,7 @@ test('resuming Auto after a forced command retains attribution until a fresh com
   await runtime.setManualMode('home', 'fixture', 'forced_on', 'manual-before-auto');
   await runtime.setManualMode('home', 'fixture', 'auto', 'resume-before-report');
   assert.deepEqual(commands, [true]);
-  runtime.applyCoreFrame('home', [], [], {}, false);
+  runtime.applyCoreFrame('home', [], [], {}, 'missing');
   assert.deepEqual(commands, [true], 'a missing tick cannot decide the resumed mode');
   runtime.applyCoreFrame('home', [], [], {});
   assert.deepEqual(commands, [true, false]);
@@ -778,6 +922,34 @@ test('Resume Auto defers a timed-out forced change until fresh evidence can comp
 
 const holding = [{zoneId: 'desk', reason: 'direct_visibility' as const, active: true,
   transition: 'pending_off' as const, sight: {zoneId: 'desk', state: 'uncertain' as const}}];
+
+test('idle checkpoint reuse respects promotion, pending-off holds and physical retries', async t => {
+  const {prepare, runtime, commands, store} = fixture(t);
+  await prepare();
+  t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+  runtime.setLifecycle('home', 'active', 3);
+  const missing = (at: number, expired = false) => runtime.applyCoreFrame('home', [],
+    expired ? [{zoneId: 'desk', active: false, reason: 'none'}] : holding,
+    {captured_at_ms: at, tokens: []}, 'missing');
+  missing(1);
+  missing(2);
+  assert.deepEqual(commands, [], 'missing frames cannot arm control');
+  assert.deepEqual(store.coreCheckpoint('home')?.value, {captured_at_ms: 1, tokens: []});
+  runtime.applyCoreFrame('home', [], demand, {captured_at_ms: 3, tokens: []});
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 2});
+  missing(4);
+  missing(5);
+  assert.deepEqual(store.coreCheckpoint('home')?.value, {captured_at_ms: 4, tokens: []});
+  assert.deepEqual(commands, [true]);
+  missing(6, true);
+  missing(7, true);
+  assert.deepEqual(store.coreCheckpoint('home')?.value, {captured_at_ms: 6, tokens: []});
+  assert.deepEqual(commands, [true, false]);
+  await settle();
+  t.mock.timers.tick(5_000); await settle();
+  assert.deepEqual(commands, [true, false], 'readback of the reported off state confirms the command');
+  assert.equal(store.light('home', 'fixture')?.reportedState, 'off');
+});
 
 test('a Shadow hold cannot turn on a lamp after promotion, reconnect or re-lease', async t => {
   const {prepare, runtime, commands, store} = fixture(t);

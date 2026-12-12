@@ -1141,6 +1141,46 @@ void testFixtureMappingOrAndReasonPriority() {
             "one mapped zone stays active after the other zone turns off");
 }
 
+void testFixtureReportIsolation() {
+    lumen::World world = blindSectionWorld();
+    auto sibling = world.fixtures.at("fixture");
+    sibling.id = "sibling";
+    sibling.entityBindingId = "light.sibling";
+    sibling.automationMode = lumen::AutomationMode::ForcedOn;
+    world.fixtures.emplace(sibling.id, sibling);
+    world.zones.at("blind-zone").fixtureIds.push_back(sibling.id);
+    for (bool startWithMode : {false, true}) {
+        lumen::SpatialEngine engine(world);
+        const auto& states = engine.fixtureStates();
+        engine.setFixtureReportedState("fixture", lumen::ReportedLightState::On, -1, false);
+        bool unknown = false;
+        try { engine.setFixtureAutomationMode("missing", lumen::AutomationMode::ForcedOn); }
+        catch (const std::out_of_range&) { unknown = true; }
+        require(unknown && !states.at("sibling").desiredOn
+                    && states.at("fixture").reported == lumen::ReportedLightState::Unknown,
+                "rejected and stale reports must not initialize other fixtures");
+        if (startWithMode) engine.setFixtureAutomationMode("fixture", lumen::AutomationMode::Auto);
+        else engine.setFixtureReportedState("fixture", lumen::ReportedLightState::Off, 10, true);
+        require(states.at("sibling").desiredOn && !states.at("fixture").desiredOn,
+                "the first successful update must honor every fixture's initial mode");
+        engine.setFixtureReportedState("fixture", lumen::ReportedLightState::On, 10, false);
+        engine.setFixtureReportedState("fixture", lumen::ReportedLightState::Off, 9, true);
+        engine.setFixtureAutomationMode("sibling", lumen::AutomationMode::Auto);
+        require(!states.at("sibling").desiredOn && states.at("fixture").desiredOn
+                    && states.at("fixture").lastReason == lumen::ActivationReason::ManualOverride
+                    && states.at("fixture").observedAtMs == 10,
+                "an accepted equal timestamp supersedes old telemetry without changing siblings");
+        engine.reconcileOccupancy("room", 1, 20);
+        static_cast<void>(engine.reevaluate(20));
+        require(states.at("sibling").desiredOn
+                    && states.at("sibling").lastReason == lumen::ActivationReason::BlindOccupancy,
+                "frame evaluation must still update all automatic fixtures");
+        engine.setFixtureAutomationMode("fixture", lumen::AutomationMode::Auto);
+        require(states.at("fixture").lastReason == lumen::ActivationReason::BlindOccupancy,
+                "resuming automatic control restores the current mapping's reason");
+    }
+}
+
 void testOccupancyCancelsOffDeadlineAndFixtureTelemetry() {
     lumen::World world = blindSectionWorld();
     lumen::SpatialEngine engine(world);
@@ -1270,6 +1310,7 @@ int main() {
          testOutdoorOccupancyRespectsEachFixtureLocation},
         {"occupancy_cancels_off_deadline_and_fixture_telemetry",
          testOccupancyCancelsOffDeadlineAndFixtureTelemetry},
+        {"fixture_report_isolation", testFixtureReportIsolation},
         {"fixture_mapping_union_and_modes", testFixtureMappingUnionAndModes},
         {"fixture_mapping_or_and_reason_priority", testFixtureMappingOrAndReasonPriority},
         {"rejected_ghost_cannot_increment_occupancy",

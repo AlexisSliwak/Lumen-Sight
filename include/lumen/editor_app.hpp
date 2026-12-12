@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lumen/editor.hpp"
+#include "lumen/editor_voxel.hpp"
 #include "lumen/engine.hpp"
 
 #include <array>
@@ -211,6 +212,9 @@ struct EditorOverlayCommand {
 
 struct EditorSceneFrame {
     std::uint64_t version{};
+    // Camera-space vertex data has its own lifetime. Projection and text
+    // updates still advance version so the portable viewport redraws.
+    std::uint64_t vertexBatchVersion{};
     std::uint64_t worldRevision{};
     std::int64_t playbackTimeNs{};
     int viewportWidth{};
@@ -219,6 +223,11 @@ struct EditorSceneFrame {
     Vec3 cameraOrigin;
     std::vector<EditorSceneTriangle> triangles;
     std::vector<EditorSceneLine> lines;
+    // When requested by a capable backend, solid voxel faces and all voxel
+    // outlines are represented once here. Other geometry remains unchanged.
+    EditorVoxelBatch voxelInstances;
+    std::uint64_t voxelBatchVersion{};
+    std::size_t gridLineCount{};
     std::vector<EditorOverlayCommand> overlays;
     std::map<std::string, LightState> lightZoneStates;
     std::shared_ptr<const EditorLiveRuntimeSnapshot> liveRuntime;
@@ -238,6 +247,31 @@ struct EditorPickResult {
     Vec3 worldPoint;
     double distance{};
     std::optional<VoxelKey> voxel;
+};
+
+// Undo branches and project loads can reuse revision numbers. The immutable
+// world identifies the static geometry. Entity poses are evaluated per ray.
+class EditorPickCache {
+public:
+    [[nodiscard]] const SpatialQuery& query(const WorldSnapshot& current) {
+        discardIfChanged(current);
+        if (!geometry_) {
+            geometry_.emplace(current);
+            world_ = current.world;
+        }
+        return *geometry_;
+    }
+
+    void discardIfChanged(const WorldSnapshot& current) {
+        if (geometry_ && world_ != current.world) {
+            geometry_.reset();
+            world_.reset();
+        }
+    }
+
+private:
+    std::optional<SpatialQuery> geometry_;
+    std::shared_ptr<const SpatialWorld> world_;
 };
 
 // The adapter supplies monotonic milliseconds and owns the single background writer.
@@ -304,6 +338,9 @@ public:
 
     void newDefaultHome();
     [[nodiscard]] bool openProject(const std::filesystem::path& path);
+    // Acquire on the editor thread and capture with the immutable snapshot.
+    // Only WorldProjectStore may read or change the encoding, under its lock.
+    [[nodiscard]] std::shared_ptr<WorldSaveBuffer> saveBuffer();
     [[nodiscard]] bool saveProject();
     [[nodiscard]] bool saveProjectAs(const std::filesystem::path& path);
     // A recovery copy never changes the open project, clears dirty state or
@@ -311,11 +348,10 @@ public:
     [[nodiscard]] bool saveDraft(const std::filesystem::path& path);
     // Recovery always starts a separate, unsaved local layout.
     [[nodiscard]] bool recoverDraft(const std::filesystem::path& path);
-    // The managed transport first exports, uploads, and receives an
-    // authoritative world revision. Only then may it acknowledge the local
-    // snapshot as saved; failed uploads must leave the editor dirty.
-    void acceptManagedSave(const std::filesystem::path& cachedProjectPath,
-                           std::optional<std::uint64_t> worldRevision = std::nullopt);
+    // A receipt acknowledges exactly the snapshot sent to the writer.
+    // The user may have continued editing while the upload was in flight.
+    void acceptManagedSave(const std::filesystem::path& verifiedProject,
+                           const WorldSnapshot& published, std::uint64_t worldRevision);
     void requireManagedWorldReload();
     [[nodiscard]] bool managedWorldReloadRequired() const;
     // Reapply only edits whose authored record is unchanged on the writer.
@@ -346,6 +382,7 @@ public:
     // Click and drag both route managed tools through schema transactions.
     [[nodiscard]] bool placeManagedTool(const Aabb& bounds);
 
+    void setVoxelInstancing(bool enabled);
     [[nodiscard]] const EditorSceneFrame& renderFrame();
     void invalidateRenderFrame();
 
@@ -355,6 +392,7 @@ private:
     std::filesystem::path projectPath_;
     std::optional<std::filesystem::path> legacyImportSource_;
     std::shared_ptr<const SpatialWorld> savedWorld_;
+    std::shared_ptr<WorldSaveBuffer> saveBuffer_;
     std::string lastError_;
     EditorMovementInput movement_;
     double pendingLookX_{};
@@ -365,13 +403,15 @@ private:
     std::uint64_t nextFrameVersion_{1};
     std::optional<EditorSceneFrame> cachedFrame_;
     std::shared_ptr<const SpatialWorld> renderedWorld_;
+    bool voxelInstancing_{};
+    std::size_t gridAndVoxelLines_{};
+    std::size_t voxelTriangles_{};
     bool renderFrameDirty_{true};
-    std::uint64_t cachedCameraHash_{};
+    bool cachedHasSelection_{};
     EditorSelectionMode cachedSelectionMode_{EditorSelectionMode::Object};
     std::unique_ptr<SpatialEngine> lightingEngine_;
     std::shared_ptr<const SpatialWorld> lightingWorld_;
     std::int64_t lightingTimeNs_{-1};
-    std::map<std::string, LightState> lightingStates_;
     std::optional<EditorManagedTarget> managedTarget_;
     std::shared_ptr<const EditorLiveRuntimeSnapshot> liveRuntime_;
     std::optional<std::uint64_t> cloudSequence_;
@@ -382,15 +422,15 @@ private:
     std::optional<EditorSightFrame> localSight_;
     bool localWriterReachable_{};
 
-    [[nodiscard]] std::uint64_t cameraHash() const;
     [[nodiscard]] std::pair<Vec3, Vec3> viewportRay(
         EditorPoint viewportPoint) const;
     [[nodiscard]] std::string nextObjectName(const std::string& prefix);
     void placePrimitive(const Vec3& point);
     void placeComponent(const Vec3& point);
     void appendPathPoint(const Vec3& point);
+    void resetLighting();
     void refreshLighting(const WorldSnapshot& current);
-    void rebuildRenderFrame();
+    void rebuildRenderFrame(const WorldSnapshot& current, bool projectionOnly);
 };
 
 [[nodiscard]] std::uint32_t packEditorRgba(EditorRgba color);

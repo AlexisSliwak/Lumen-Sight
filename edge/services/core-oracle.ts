@@ -2,7 +2,7 @@ import {spawn, type ChildProcessByStdio} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import type {Readable, Writable} from 'node:stream';
 import type {CoreObservationFrame, CoreObservationSink} from './camera-supervisor.js';
-import type {EdgeRuntime, ZoneDemand, ZoneSight} from '../runtime.js';
+import type {CoreFrameSource, EdgeRuntime, ZoneDemand, ZoneSight} from '../runtime.js';
 import type {EdgeStore} from './store.js';
 import type {EdgeOccupancy} from '../types.js';
 
@@ -87,6 +87,7 @@ export class NativeCoreOracle implements CoreObservationSink, CoreControlPort {
   readonly #options: NativeCoreOracleOptions;
   readonly #pending: Pending[] = [];
   #process: ChildProcessByStdio<Writable, Readable, Readable> | undefined;
+  #session = Symbol();
   #starting: Promise<void> | undefined;
   #stderr = '';
   #stopped = false;
@@ -122,6 +123,7 @@ export class NativeCoreOracle implements CoreObservationSink, CoreControlPort {
 
   async #start(): Promise<void> {
     this.#stderr = '';
+    this.#session = Symbol();
     const child = spawn(
       this.#options.executable,
       [...(this.#options.executableArguments ?? []), '--world', this.#options.worldPath],
@@ -237,11 +239,11 @@ export class NativeCoreOracle implements CoreObservationSink, CoreControlPort {
     if (reply.type !== 'runtime') {
       throw new Error('Native core returned no runtime frame.');
     }
-    await this.#applyRuntimeFrame(reply as CoreFrameResult, frame.coverage !== 'missing');
+    await this.#applyRuntimeFrame(reply as CoreFrameResult, frame.coverage === 'missing' ? 'missing' : 'fresh');
     this.#restartAttempts = 0;
   }
 
-  async #applyRuntimeFrame(result: CoreFrameResult, freshEvidence = false): Promise<void> {
+  async #applyRuntimeFrame(result: CoreFrameResult, source: CoreFrameSource): Promise<void> {
     if (result.zones.some((zone) => typeof zone.outdoor_occupancy !== 'boolean')) {
       throw new Error('Native zone demand is missing outdoor occupancy provenance.');
     }
@@ -288,7 +290,7 @@ export class NativeCoreOracle implements CoreObservationSink, CoreControlPort {
       };
     });
     this.#options.runtime.applyCoreFrame(
-      this.#options.homeId, occupancy, demands, result.checkpoint, freshEvidence,
+      this.#options.homeId, occupancy, demands, result.checkpoint, source, this.#session,
     );
   }
 
@@ -325,7 +327,7 @@ export class NativeCoreOracle implements CoreObservationSink, CoreControlPort {
     if (reply.type !== 'runtime') {
       throw new Error('Native core returned no reconciled runtime frame.');
     }
-    await this.#applyRuntimeFrame(reply as CoreFrameResult);
+    await this.#applyRuntimeFrame(reply as CoreFrameResult, 'reconcile');
   }
 
   async #restore(): Promise<void> {

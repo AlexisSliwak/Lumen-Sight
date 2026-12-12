@@ -295,7 +295,7 @@ export class EdgeCommandRouter {
     case 'camera.discover':
       return await this.#store.runCommand(key, homeId,
         ['camera.discover', revision, payload], async () => {
-          if (this.#runtime.snapshot(homeId).home.configRevision !== revision) {
+          if (this.#runtime.homeStatus(homeId).home.configRevision !== revision) {
             throw new Error('Configuration revision conflict.');
           }
           return {cameras: sanitizeCameraDiscoveries(await this.#discoverCameras())};

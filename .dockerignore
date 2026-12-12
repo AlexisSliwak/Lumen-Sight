@@ -22,6 +22,10 @@ e2e/rollout/.runtime
 *.onnx
 *.zip
 
+# The pinned-model regression runs on the host before image packaging.
+edge/tests/fixtures/rtmo_project_owned_person.png
+edge/tests/fixtures/rtmo_project_owned_person.ppm.br
+
 # Local credentials must never enter a builder or its layer cache.
 **/.env
 **/.env.*

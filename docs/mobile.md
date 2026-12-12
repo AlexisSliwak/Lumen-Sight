@@ -141,7 +141,9 @@ uses the refresh token from secure storage and reconnects; revoked access is
 reported instead of silently retrying. A sequence gap, inconsistent revision,
 explicit resync request, or invalid event payload stops incremental updates,
 fetches a complete home-scoped runtime snapshot over HTTPS, and resumes from
-that snapshot.
+that snapshot. If the connection keeps failing, the phone doubles the retry
+interval from two seconds to a maximum of 30 seconds. A stable connection or
+newer data restores the short interval. You can refresh manually while waiting.
 
 Lifecycle, outside-light classification, and camera cloud-consent actions send
 the snapshot's `expected_config_revision`. A stale view receives a conflict
@@ -285,6 +287,12 @@ disabled.
    The phone retains pending encrypted frames across restarts. An expired
    upload whose acknowledged prefix is missing needs a fresh pass.
 
+During a walkthrough, a failed upload retries on the next captured frame.
+After another failure the phone waits for a frame at least one second later,
+then two, four, eight and finally ten seconds after each failure. Frames stay
+encrypted on the phone while it waits. **Retry upload** and **Finish this pass**
+try immediately, even when recording is paused.
+
 Switching properties or signing out finishes the current pass and preserves
 its encrypted pending frames. Selecting the property as an Owner or Manager
 resumes uploads. Selecting it as a Viewer keeps queued captures on the device
@@ -363,8 +371,10 @@ ordered chunk hashes, with an explicit `accepted: true`. The phone deletes a
 frame only when every value matches. A
 partial or mismatched acknowledgement leaves the encrypted frame available for
 retry. The phone decrypts and verifies one chunk at a time before sending it.
-If a stored chunk fails its integrity check, the app stops the upload and keeps
-the frame. If the edge refuses an individual pass, the app retains it for retry
+The app reuses each chunk's verified Base64 representation for storage and
+hashing. Empty encryption results and malformed encodings fail before the
+journal can reference them. If a stored chunk fails its integrity check, the
+app stops the upload and keeps the frame. If the edge refuses an individual pass, the app retains it for retry
 and continues uploading other passes for the selected property. Connection and
 authorization failures pause the batch.
 

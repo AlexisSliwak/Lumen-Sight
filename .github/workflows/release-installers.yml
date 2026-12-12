@@ -366,6 +366,9 @@ jobs:
             }
           "
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # Nightlies validate the same feed, then retain only the individual
+        # installers. Stable and standalone runs also distribute the feed.
+        if: ${{ !contains(inputs.release_tag, '-nightly.') }}
         with:
           name: LumenSight-${{ env.RELEASE_VERSION }}-update-feed
           path: outputs/update-feed

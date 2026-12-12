@@ -929,6 +929,104 @@ test.each(['apply','discard'] as const)('review waits for explicit %s and surviv
   expect(f.mapping.detail).toContain(action === 'apply' ? 'revision 4' : 'discarded');
 });
 
+async function emitNextFrame(f: Awaited<ReturnType<typeof setup>>, id: string, sequence: number) {
+  await jest.advanceTimersByTimeAsync(200);
+  f.emit(event(id, sequence));
+  await jest.advanceTimersByTimeAsync(0);
+}
+
+test.each([503, 409])('a minute of fast %i responses preserves every frame and permits immediate manual retry', async status => {
+  jest.useFakeTimers();
+  try {
+    const f = await setup();
+    f.fetcher.mockImplementation(async () => response({}, status));
+    await f.mapping.start('home');
+    const id = f.mapping.active;
+    if (!id) throw new Error('Missing pass');
+    await flush();
+    for (let sequence = 0; sequence < 300; sequence++) {
+      await emitNextFrame(f, id, sequence);
+      if (!sequence) expect(f.fetcher).toHaveBeenCalledTimes(2);
+    }
+    expect(f.mapping.spool.pending).toBe(300);
+    expect(f.fetcher).toHaveBeenCalledTimes(10);
+    expect(f.fetcher.mock.calls.every(([url]) => url.endsWith('/start'))).toBe(true);
+
+    const received: number[] = [];
+    f.fetcher.mockImplementation(async (url, options) => {
+      if (url.endsWith('/complete')) {
+        const body = JSON.parse(String(options.body));
+        received.push(body.sequence);
+        return response({...body, home_id: 'home', accepted: true});
+      }
+      return response(uploadResponse(url));
+    });
+    await f.mapping.sync();
+    expect(received).toEqual(Array.from({length: 300}, (_, index) => index));
+    expect(f.mapping.spool.pending).toBe(0);
+    await f.mapping.dispose();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test('a fresh start receipt cannot hide repeated chunk failures, and a durable frame restores quick retries', async () => {
+  jest.useFakeTimers();
+  try {
+    const f = await setup();
+    let chunks = 0, accepted = 0;
+    f.fetcher.mockImplementation(async (url, options) => {
+      if (url.endsWith('/start')) return response({...uploadResponse(url), next_sequence: accepted});
+      if (url.includes('/chunks/')) return response({}, ++chunks === 3 ? 200 : 503);
+      accepted++;
+      return response({...JSON.parse(String(options.body)), home_id: 'home', accepted: true});
+    });
+    await f.mapping.start('home');
+    const id = f.mapping.active;
+    if (!id) throw new Error('Missing pass');
+    for (let sequence = 0; sequence < 6; sequence++) await emitNextFrame(f, id, sequence);
+    expect(chunks).toBe(2);
+    // After one second, frame 0 succeeds, then frame 1 fails in the same upload.
+    await emitNextFrame(f, id, 6);
+    expect(chunks).toBe(4);
+    expect(f.mapping.spool.nextFrame(id)?.sequence).toBe(1);
+    await emitNextFrame(f, id, 7);
+    expect(chunks).toBe(5);
+    expect(f.mapping.spool.pending).toBe(7);
+    await f.mapping.dispose();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test('a delayed active upload never delays finishing, starting a new pass or cancelling it', async () => {
+  jest.useFakeTimers();
+  try {
+    const f = await setup();
+    await f.mapping.start('home');
+    const first = f.mapping.active;
+    if (!first) throw new Error('Missing pass');
+    await emitNextFrame(f, first, 0);
+    await f.mapping.finish();
+    expect(f.fetcher).toHaveBeenCalledTimes(3);
+    await f.mapping.start('home');
+    const second = f.mapping.active;
+    if (!second) throw new Error('Missing pass');
+    await flush();
+    expect(f.fetcher.mock.calls.at(-1)?.[0]).toContain('/' + second + '/start');
+    await emitNextFrame(f, second, 0);
+    await f.mapping.cancel();
+    expect(f.fetcher.mock.calls.at(-1)?.[0]).toContain('/' + second + '/cancel');
+    expect(f.mapping.passes('home')).toMatchObject([{capture_id: first, pending_frames: 1}]);
+    jest.advanceTimersByTime(60_000);
+    await flush();
+    expect(f.fetcher).toHaveBeenCalledTimes(6);
+    await f.mapping.dispose();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
 async function streamFrames(count: number, overlap = false) {
   let waiting = deferred<void>(), release = deferred<void>();
   const f = await setup();

@@ -18,10 +18,12 @@ int main() {
 
 #else
 
+#include "detail/editor_batch.hpp"
 #include "detail/editor_process.hpp"
 #include "detail/environment.hpp"
 #include "editor_workspace.hpp"
 #include "detail/session_file_lock.hpp"
+#include "detail/read_file.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -81,6 +83,7 @@ int main() {
 #include <optional>
 #include <random>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -328,6 +331,35 @@ public:
             == lumen::packEditorRgba({128, 0, 0, 255});
     }
 
+    [[nodiscard]] static bool checkProjection(SDL_Renderer* sdl) {
+        PortableViewportRenderer probe(sdl);
+        lumen::EditorSceneFrame frame;
+        frame.version = 1;
+        frame.camera.rotationEulerDegrees = {};
+        frame.camera.horizontalFovDegrees = 90.0;
+        const lumen::EditorRgba green{0, 255, 0, 255};
+        const lumen::EditorRgba red{255, 0, 0, 255};
+        frame.triangles.push_back({{
+            lumen::EditorSceneVertex{-1.5F, -0.5F, 2, green},
+            lumen::EditorSceneVertex{-0.5F, -0.5F, 2, green},
+            lumen::EditorSceneVertex{-1.0F, 0.5F, 2, green},
+        }});
+        frame.lines.push_back({{
+            lumen::EditorSceneVertex{1, -0.5F, 2, red},
+            lumen::EditorSceneVertex{1, 0.5F, 2, red},
+        }});
+        const auto check = [&](std::uint32_t scale, int triangleX, int lineX) {
+            if (!probe.render(frame, 64, 32, scale)) return false;
+            const int row = (probe.renderedHeight_ / 2) * probe.renderedWidth_;
+            return probe.pixels_[static_cast<std::size_t>(row + triangleX)] == lumen::packEditorRgba(green)
+                && probe.pixels_[static_cast<std::size_t>(row + lineX)] == lumen::packEditorRgba(red);
+        };
+        if (!check(50, 8, 24) || !check(100, 16, 48)) return false;
+        ++frame.version;
+        frame.camera.horizontalFovDegrees = 60.0;
+        return check(100, 4, 60);
+    }
+
     [[nodiscard]] SDL_Texture* render(
         const lumen::EditorSceneFrame& frame,
         int requestedWidth,
@@ -355,6 +387,8 @@ public:
 
         const lumen::EditorCameraBasis basis =
             lumen::cameraBasis(frame.camera);
+        const double focal = lumen::cameraFocalLengthPixels(
+            frame.camera, static_cast<double>(width));
         opaqueTriangles_.clear();
         translucentTriangles_.clear();
         opaqueLines_.clear();
@@ -377,12 +411,12 @@ public:
                  index + 1 < clipInput_.size(); ++index) {
                 const std::array<ProjectedVertex, 3> projected{{
                     projectCamera(
-                        clipInput_[0], frame.camera, width, height),
+                        clipInput_[0], focal, width, height),
                     projectCamera(
-                        clipInput_[index], frame.camera, width, height),
+                        clipInput_[index], focal, width, height),
                     projectCamera(
                         clipInput_[index + 1],
-                        frame.camera, width, height),
+                        focal, width, height),
                 }};
                 if (projected[0].valid
                     && projected[1].valid
@@ -406,9 +440,9 @@ public:
                 static_cast<float>(frame.camera.farM));
             if (!clipped) continue;
             const ProjectedVertex first = projectCamera(
-                clipped->first, frame.camera, width, height);
+                clipped->first, focal, width, height);
             const ProjectedVertex second = projectCamera(
-                clipped->second, frame.camera, width, height);
+                clipped->second, focal, width, height);
             if (first.valid && second.valid) {
                 auto& destination =
                     first.color.a == 255
@@ -621,13 +655,10 @@ private:
 
     [[nodiscard]] static ProjectedVertex projectCamera(
         const CameraVertex& vertex,
-        const lumen::EditorCamera& camera,
+        double focal,
         int width,
         int height) {
         if (vertex.z <= 0.0F) return {};
-        const double focal =
-            lumen::cameraFocalLengthPixels(
-                camera, static_cast<double>(width));
         const double x =
             static_cast<double>(width) * 0.5
             + static_cast<double>(vertex.x) * focal
@@ -1550,8 +1581,10 @@ decodeRuntimeSnapshot(
 }
 
 // Keep the desktop, its child editor and all recovery data on one channel.
-std::filesystem::path desktopProfile(std::filesystem::path root) {
-    if (environment("LUMEN_RELEASE_CHANNEL") == "nightly") {
+std::filesystem::path desktopProfile(
+    std::filesystem::path root,
+    bool nightly = environment("LUMEN_RELEASE_CHANNEL") == "nightly") {
+    if (nightly) {
         root /= "nightly";
     }
     return root;
@@ -1668,7 +1701,8 @@ RuntimeCredential loadRuntimeCredentialUnlocked(const std::string& expectedEndpo
         throw std::runtime_error(
             "Sign in from Account in the desktop workspace.");
     }
-    if (std::filesystem::file_size(path) > 8U * 1024U * 1024U) {
+    const auto metadataSize = std::filesystem::file_size(path);
+    if (metadataSize > 8U * 1024U * 1024U) {
         throw std::runtime_error(
             "The protected desktop session metadata is too large");
     }
@@ -1692,15 +1726,13 @@ RuntimeCredential loadRuntimeCredentialUnlocked(const std::string& expectedEndpo
         throw std::runtime_error(
             "Sign in from Account in the desktop workspace.");
     }
-    std::ostringstream contents;
-    contents.exceptions(std::ios::badbit);
-    contents << stream.rdbuf();
+    const auto contents = lumen::detail::readFileBytes(stream, metadataSize);
     stream.close();
-    if (!stream) {
+    if (!contents || stream.fail()) {
         throw std::runtime_error(
             "Could not read the protected desktop session");
     }
-    JsonValue stored = JsonParser(contents.str()).parse();
+    JsonValue stored = JsonParser(*contents).parse();
     const bool protectedEnvelope =
         jsonNumber(stored, {"version"}, 0.0) == 2.0;
     std::string protection;
@@ -2453,39 +2485,30 @@ std::string percentEncodePath(std::string_view value) {
     return result;
 }
 
-std::filesystem::path managedWorldCacheRoot() {
+std::filesystem::path managedWorldCacheRoot(bool nightly) {
 #if defined(_WIN32)
     std::string root = environment("LOCALAPPDATA");
     if (root.empty()) {
         root = environment("USERPROFILE");
         if (!root.empty()) root += "\\AppData\\Local";
     }
-    if (root.empty()) {
-        throw std::runtime_error(
-            "Could not locate the per-user managed editor cache");
-    }
+    if (root.empty()) return {};
     return desktopProfile(std::filesystem::path(root)
-        / "LumenSight" / "Lumen") / "editor-cache";
+        / "LumenSight" / "Lumen", nightly) / "editor-cache";
 #elif defined(__APPLE__)
     const std::string home = environment("HOME");
-    if (home.empty()) {
-        throw std::runtime_error(
-            "Could not locate the per-user managed editor cache");
-    }
+    if (home.empty()) return {};
     return desktopProfile(std::filesystem::path(home)
-        / "Library" / "Caches" / "io.lumensight.lumen") / "editor";
+        / "Library" / "Caches" / "io.lumensight.lumen", nightly) / "editor";
 #else
     std::string root = environment("XDG_CACHE_HOME");
     if (root.empty()) {
         root = environment("HOME");
         if (!root.empty()) root += "/.cache";
     }
-    if (root.empty()) {
-        throw std::runtime_error(
-            "Could not locate the per-user managed editor cache");
-    }
+    if (root.empty()) return {};
     return desktopProfile(std::filesystem::path(root)
-        / "lumensight") / "editor";
+        / "lumensight", nightly) / "editor";
 #endif
 }
 
@@ -2584,48 +2607,24 @@ std::string curlQuoted(std::string_view value) {
     return result;
 }
 
-std::vector<std::byte> readManagedBytes(
-    const std::filesystem::path& path,
-    std::uint64_t maximumBytes) {
-    const std::uintmax_t size = std::filesystem::file_size(path);
-    if (size == 0 || size > maximumBytes
-        || size > static_cast<std::uintmax_t>(
-            std::numeric_limits<std::size_t>::max())) {
-        throw std::runtime_error(
-            "Managed world snapshot size is invalid");
+std::string readManagedHeaders(const std::filesystem::path& path) {
+    const auto size = std::filesystem::file_size(path);
+    if (size == 0 || size > 1024U * 1024U) {
+        throw std::runtime_error("Managed world response headers have an invalid size");
     }
-    std::vector<std::byte> result(
-        static_cast<std::size_t>(size));
     std::ifstream stream(path, std::ios::binary);
-    if (!stream) {
-        throw std::runtime_error(
-            "Could not read the managed world snapshot");
+    auto bytes = lumen::detail::readFileBytes(stream, size);
+    if (!bytes) {
+        throw std::runtime_error("Could not read the managed world response headers");
     }
-    stream.read(
-        reinterpret_cast<char*>(result.data()),
-        static_cast<std::streamsize>(result.size()));
-    if (stream.gcount()
-        != static_cast<std::streamsize>(result.size())) {
-        throw std::runtime_error(
-            "Managed world snapshot download is incomplete");
-    }
-    return result;
-}
-
-std::string readManagedText(
-    const std::filesystem::path& path,
-    std::uint64_t maximumBytes = 1024ULL * 1024ULL) {
-    const std::vector<std::byte> bytes =
-        readManagedBytes(path, maximumBytes);
-    return {
-        reinterpret_cast<const char*>(bytes.data()),
-        bytes.size(),
-    };
+    return std::move(*bytes);
 }
 
 struct WorldVersion {
     std::string digest;
     std::uint64_t revision{};
+
+    [[nodiscard]] bool operator==(const WorldVersion&) const = default;
 };
 
 WorldVersion responseWorldVersion(std::string_view headers, std::optional<std::uint64_t> hostedRevision = {}) {
@@ -2721,18 +2720,12 @@ WorldVersion fetchWriterVersion(
     return responseWorldVersion(response.output);
 }
 
-struct ManagedWorldSession {
-    std::filesystem::path projectPath;
-    std::uint64_t worldRevision{};
-    std::string digest;
-    std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
-        runtimeSnapshot;
-    bool localWriterReachable{};
-};
-
 std::filesystem::path managedHomeCache(
     const lumen::EditorManagedTarget& target) {
-    const std::filesystem::path root = managedWorldCacheRoot();
+    const auto root = managedWorldCacheRoot(environment("LUMEN_RELEASE_CHANNEL") == "nightly");
+    if (root.empty()) {
+        throw std::runtime_error("Could not locate the per-user managed editor cache");
+    }
     protectManagedDirectory(root);
     const std::filesystem::path home =
         root / percentEncodePath(target.homeId);
@@ -2740,40 +2733,41 @@ std::filesystem::path managedHomeCache(
     return home;
 }
 
-std::filesystem::path installManagedProject(
-    const std::filesystem::path& homeCache,
-    const std::string& digest,
-    const std::filesystem::path& stagedProject) {
-    const std::filesystem::path target =
-        homeCache / (digest + ".lumenworld");
-    if (target.parent_path() != homeCache) {
-        throw std::runtime_error(
-            "Managed editor cache target escaped its home");
+// An expanded directory is mutable. Its name cannot establish the identity of
+// the archive it came from. Each transfer owns only its newly allocated tree.
+struct ManagedWorkingCopy {
+    explicit ManagedWorkingCopy(const lumen::EditorManagedTarget& target)
+        : directory(createManagedTransferDirectory(managedHomeCache(target))) {}
+
+    ManagedWorkingCopy(const ManagedWorkingCopy&) = delete;
+    ManagedWorkingCopy& operator=(const ManagedWorkingCopy&) = delete;
+
+    ~ManagedWorkingCopy() {
+        std::error_code ignored;
+        std::filesystem::remove_all(directory, ignored);
     }
-    if (std::filesystem::exists(target)) {
-        try {
-            static_cast<void>(
-                lumen::WorldProjectStore::load(target));
-            std::filesystem::remove_all(stagedProject);
-            return target;
-        } catch (const std::exception&) {
-            std::filesystem::remove_all(target);
-        }
+
+    [[nodiscard]] std::filesystem::path projectPath() const {
+        return directory / "snapshot.lumenworld";
     }
-    std::error_code error;
-    std::filesystem::rename(stagedProject, target, error);
-    if (error) {
-        if (std::filesystem::exists(target)) {
-            static_cast<void>(
-                lumen::WorldProjectStore::load(target));
-            std::filesystem::remove_all(stagedProject);
-            return target;
-        }
-        throw std::runtime_error(
-            "Could not atomically install the managed world cache");
-    }
-    return target;
-}
+
+    const std::filesystem::path directory;
+};
+
+struct ManagedWorldSession {
+    std::unique_ptr<ManagedWorkingCopy> working;
+    std::uint64_t worldRevision{};
+    std::string digest;
+    std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
+        runtimeSnapshot;
+    bool localWriterReachable{};
+};
+
+struct ManagedPublication {
+    std::unique_ptr<ManagedWorkingCopy> working;
+    WorldVersion version;
+    std::string cloudSync;
+};
 
 std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
 fetchCloudRuntimeSnapshot(
@@ -2875,283 +2869,248 @@ ManagedWorldSession loadManagedWorld(
     RuntimeCredential credential = loadRuntimeCredential(target.endpoint);
     const std::optional<LocalEdgeCredential> local =
         localEdgeCredential(credential, target.homeId);
-    const std::filesystem::path homeCache =
-        managedHomeCache(target);
-    const std::filesystem::path transfer =
-        createManagedTransferDirectory(homeCache);
-    const std::filesystem::path bundle =
-        transfer / "snapshot.bundle";
-    const std::filesystem::path headers =
-        transfer / "response.headers";
-    const std::filesystem::path extracted =
-        transfer / "snapshot.lumenworld";
-    try {
-        std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
-            runtime;
-        bool downloadedFromLocal{};
-        ProcessResult response;
-        const auto requestWorld = [&](
-                                      const std::string& endpoint,
-                                      std::string configuration) {
-            std::error_code ignored;
-            std::filesystem::remove(bundle, ignored);
-            std::filesystem::remove(headers, ignored);
-            std::ostringstream config;
-            config << configuration
-                   << "dump-header = "
-                   << curlQuoted(pathToUtf8(headers)) << '\n';
-            ProcessResult downloaded = runCurl(
-                {
-                    "--silent",
-                    "--show-error",
-                    "--config",
-                    "-",
-                    endpointApiBase(endpoint)
-                        + "/homes/"
-                        + percentEncodePath(target.homeId)
-                        + "/world",
-                },
-                config.str(), 64U * 1024U * 1024U, stop);
-            if (downloaded.exitCode == 0) {
-                std::ofstream stream(bundle, std::ios::binary | std::ios::trunc);
-                if (!stream) {
-                    throw std::runtime_error("Could not stage managed world response");
-                }
-                stream.write(downloaded.output.data(),
-                    static_cast<std::streamsize>(downloaded.output.size()));
-                stream.close();
-                if (!stream) {
-                    throw std::runtime_error("Could not stage managed world response");
-                }
-            }
-            std::string{}.swap(downloaded.output);
-            return downloaded;
-        };
-        if (local) {
-            try {
-                runtime =
-                    fetchLocalRuntimeSnapshot(target, *local, 20, stop);
-                response = requestWorld(
-                    local->endpoint,
-                    bearerCurlConfiguration(local->token, 60));
-                downloadedFromLocal = response.exitCode == 0;
-            } catch (const std::exception&) {
-                downloadedFromLocal = false;
-            }
-        }
-        if (!downloadedFromLocal) {
-            if (stop.stop_requested()) throw std::runtime_error("World review cancelled");
+    auto working = std::make_unique<ManagedWorkingCopy>(target);
+    const auto headers = working->directory / "response.headers";
+    std::shared_ptr<const lumen::EditorLiveRuntimeSnapshot>
+        runtime;
+    bool downloadedFromLocal{};
+    ProcessResult response;
+    const auto requestWorld = [&](const std::string& endpoint,
+                                  const std::string& configuration) {
+        std::error_code ignored;
+        std::filesystem::remove(headers, ignored);
+        std::ostringstream config;
+        config << configuration
+               << "dump-header = "
+               << curlQuoted(pathToUtf8(headers)) << '\n';
+        return runCurl(
+            {
+                "--silent",
+                "--show-error",
+                "--config",
+                "-",
+                endpointApiBase(endpoint)
+                    + "/homes/"
+                    + percentEncodePath(target.homeId)
+                    + "/world",
+            },
+            config.str(), lumen::ManagedWorldBundleLimits{}.maxArchiveBytes, stop);
+    };
+    if (local) {
+        try {
             runtime =
-                fetchCloudRuntimeSnapshot(target, credential, stop);
-            const auto cloudRequest = [&]() {
-                return requestWorld(
-                    target.endpoint,
-                    curlConfiguration(credential, 60));
-            };
+                fetchLocalRuntimeSnapshot(target, *local, 20, stop);
+            response = requestWorld(
+                local->endpoint,
+                bearerCurlConfiguration(local->token, 60));
+            downloadedFromLocal = response.exitCode == 0;
+        } catch (const std::exception&) {
+            downloadedFromLocal = false;
+        }
+    }
+    if (!downloadedFromLocal) {
+        if (stop.stop_requested()) throw std::runtime_error("World review cancelled");
+        runtime =
+            fetchCloudRuntimeSnapshot(target, credential, stop);
+        const auto cloudRequest = [&]() {
+            return requestWorld(
+                target.endpoint,
+                curlConfiguration(credential, 60));
+        };
+        response = cloudRequest();
+        if (response.exitCode != 0) {
+            credential = refreshRuntimeCredential(
+                std::move(credential), target.endpoint);
             response = cloudRequest();
-            if (response.exitCode != 0) {
-                credential = refreshRuntimeCredential(
-                    std::move(credential), target.endpoint);
-                response = cloudRequest();
-            }
-            if (response.exitCode != 0) {
-                throw std::runtime_error(
-                    "Could not download the selected home's world "
-                    "snapshot from its edge or control plane");
-            }
         }
-        protectManagedFile(bundle);
-        protectManagedFile(headers);
-        const auto version = responseWorldVersion(readManagedText(headers),
-            downloadedFromLocal ? std::nullopt : std::optional{runtime->worldRevision});
-        if (version.revision != runtime->worldRevision) {
-            throw std::runtime_error("The active world changed during download. Review the new layout.");
+        if (response.exitCode != 0) {
+            throw std::runtime_error(
+                "Could not download the selected home's world "
+                "snapshot from its edge or control plane");
         }
-        const std::vector<std::byte> content =
-            readManagedBytes(bundle, 64ULL * 1024ULL * 1024ULL);
-        const std::string actualDigest =
-            lumen::managedWorldSha256(content);
-        if (actualDigest != version.digest) {
+    }
+    protectManagedFile(headers);
+    auto version = responseWorldVersion(readManagedHeaders(headers),
+        downloadedFromLocal ? std::nullopt : std::optional{runtime->worldRevision});
+    std::filesystem::remove(headers);
+    if (version.revision != runtime->worldRevision) {
+        throw std::runtime_error("The active world changed during download. Review the new layout.");
+    }
+    {
+        const auto content = std::as_bytes(std::span{response.output});
+        if (content.empty() || lumen::managedWorldSha256(content) != version.digest) {
             throw std::runtime_error(
                 "Managed world snapshot failed content-addressed "
                 "integrity verification");
         }
-        lumen::ManagedWorldBundle::extractTar(
-            content, extracted);
-        static_cast<void>(
-            lumen::WorldProjectStore::load(extracted));
-        auto confirmedRuntime =
-            downloadedFromLocal
-                ? fetchLocalRuntimeSnapshot(target, *local, 20, stop)
-                : fetchCloudRuntimeSnapshot(target, credential, stop);
-        if (confirmedRuntime->worldRevision
-            != runtime->worldRevision) {
-            throw std::runtime_error(
-                "The selected home changed while its world was "
-                "downloading; launch the editor again");
-        }
-        const std::filesystem::path project =
-            installManagedProject(
-                homeCache, actualDigest, extracted);
-        std::filesystem::remove_all(transfer);
-        return {
-            project,
-            confirmedRuntime->worldRevision,
-            actualDigest,
-            std::move(confirmedRuntime),
-            downloadedFromLocal,
-        };
-    } catch (...) {
-        std::error_code ignored;
-        std::filesystem::remove_all(transfer, ignored);
-        throw;
+        lumen::ManagedWorldBundle::extractTar(content, working->projectPath());
     }
+    std::string{}.swap(response.output);
+    auto confirmedRuntime =
+        downloadedFromLocal
+            ? fetchLocalRuntimeSnapshot(target, *local, 20, stop)
+            : fetchCloudRuntimeSnapshot(target, credential, stop);
+    if (confirmedRuntime->worldRevision
+        != runtime->worldRevision) {
+        throw std::runtime_error(
+            "The selected home changed while its world was "
+            "downloading; launch the editor again");
+    }
+    // The consumer validates the extracted project when it opens or reviews it.
+    return {
+        std::move(working),
+        confirmedRuntime->worldRevision,
+        std::move(version.digest),
+        std::move(confirmedRuntime),
+        downloadedFromLocal,
+    };
 }
 
-std::uint64_t publishManagedWorld(
+struct PublicationNeedsReview : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct PendingPublication {
+    lumen::EditorManagedTarget target;
+    lumen::WorldSnapshot snapshot;
+    WorldVersion base;
+    std::future<ManagedPublication> receipt;
+    std::optional<WorldVersion> observedWriter;
+    bool closeWhenSaved{};
+};
+
+ManagedPublication publishManagedWorld(
     const lumen::EditorManagedTarget& target,
     const lumen::WorldSnapshot& snapshot,
-    std::uint64_t expectedWorldRevision,
-    const std::string& expectedDigest,
-    std::filesystem::path& installedProject,
-    bool& revisionConflict,
-    std::string& cloudSync) {
-    revisionConflict = false;
-    cloudSync.clear();
-    const std::filesystem::path homeCache =
-        managedHomeCache(target);
-    const std::filesystem::path transfer =
-        createManagedTransferDirectory(homeCache);
-    const std::filesystem::path stagedProject =
-        transfer / "snapshot.lumenworld";
-    const std::filesystem::path payload =
-        transfer / "request.json";
-    try {
-        lumen::WorldProjectStore::save(
-            stagedProject, snapshot);
+    const WorldVersion& base,
+    lumen::WorldSaveBuffer& buffer,
+    std::stop_token stop) {
+    const auto expectedWorldRevision = base.revision;
+    if (stop.stop_requested()) throw std::runtime_error("Publication cancelled");
+
+    auto working = std::make_unique<ManagedWorkingCopy>(target);
+    const auto stagedProject = working->projectPath();
+    const auto payload = working->directory / "request.json";
+    lumen::WorldProjectStore::save(stagedProject, snapshot, &buffer);
+    std::string digest;
+    {
         const std::vector<std::byte> bundle =
             lumen::ManagedWorldBundle::packTar(stagedProject);
-        const std::string digest =
-            lumen::managedWorldSha256(bundle);
-        {
-            std::ofstream stream(
-                payload, std::ios::binary | std::ios::trunc);
-            if (!stream) {
-                throw std::runtime_error(
-                    "Could not stage the managed world upload");
-            }
-            stream << "{\"content_base64\":\""
-                   << lumen::managedWorldBase64(bundle)
-                   << "\",\"expected_world_revision\":"
-                   << expectedWorldRevision << "}\n";
-            stream.close();
-            if (!stream) {
-                throw std::runtime_error(
-                    "Could not stage the managed world upload");
-            }
-            protectManagedFile(payload);
-        }
-
-        RuntimeCredential credential = loadRuntimeCredential(target.endpoint);
-        const std::optional<LocalEdgeCredential> local =
-            localEdgeCredential(credential, target.homeId);
-        if (!local) {
+        digest = lumen::managedWorldSha256(bundle);
+        std::ofstream stream(
+            payload, std::ios::binary | std::ios::trunc);
+        if (!stream) {
             throw std::runtime_error(
-                "Before publishing, select this property in the workspace "
-                "and choose Property edge > Bind local edge.");
+                "Could not stage the managed world upload");
         }
-        const std::string worldUrl =
-            endpointApiBase(local->endpoint)
-            + "/homes/" + percentEncodePath(target.homeId)
-            + "/world";
-        const auto installed = fetchWriterVersion(target, *local);
-        if (installed.revision != expectedWorldRevision || installed.digest != expectedDigest) {
-            revisionConflict = true;
+        stream << "{\"content_base64\":\""
+               << lumen::managedWorldBase64(bundle)
+               << "\",\"expected_world_revision\":"
+               << expectedWorldRevision << "}\n";
+        stream.close();
+        if (!stream) {
             throw std::runtime_error(
-                "The active layout changed. Review the new world in the File menu before publishing.");
+                "Could not stage the managed world upload");
         }
-        const std::string idempotencyKey =
-            "editor-world-"
-            + std::to_string(expectedWorldRevision)
-            + '-' + digest;
-        const auto request = [&]() {
-            std::ostringstream config;
-            config << bearerCurlConfiguration(local->token, 90)
-                   << "header = "
-                   << curlQuoted("Content-Type: application/json")
-                   << '\n'
-                   << "header = "
-                   << curlQuoted(
-                       "Idempotency-Key: " + idempotencyKey)
-                   << '\n'
-                   << "request = \"PUT\"\n"
-                   << "data-binary = "
-                   << curlQuoted(
-                       "@" + pathToUtf8(payload))
-                   << '\n';
-            return runCurl(
-                {
-                    "--silent",
-                    "--show-error",
-                    "--config",
-                    "-",
-                    worldUrl,
-                },
-                config.str());
-        };
-        ProcessResult response = request();
-        revisionConflict =
-            response.output.find("revision_conflict")
-            != std::string::npos;
-        const bool inactiveLease =
-            response.output.find("inactive_edge_lease")
-            != std::string::npos;
-        if (response.exitCode != 0) {
-            throw std::runtime_error(
-                revisionConflict
-                ? "The home changed after this editor loaded it; "
-                  "reopen the managed home before saving"
-                : inactiveLease
-                    ? "The bound edge no longer holds this home's "
-                      "active writer lease; pair or select the active "
-                      "edge before saving"
-                    : "Could not publish the managed world snapshot "
-                      "through the bound local edge");
-        }
-        const JsonValue result =
-            JsonParser(response.output).parse();
-        const std::string storedDigest =
-            jsonString(result, {"digest"});
-        const double revisionValue =
-            jsonNumber(
-                result,
-                {"world_revision", "worldRevision"},
-                -1.0);
-        cloudSync = jsonString(
-            result, {"cloud_sync", "cloudSync"});
-        if (storedDigest != digest
-            || (cloudSync != "complete" && cloudSync != "queued")
-            || revisionValue < 0.0
-            || revisionValue > 9'007'199'254'740'991.0
-            || std::floor(revisionValue) != revisionValue) {
-            throw std::runtime_error(
-                "Managed world upload returned an invalid commit receipt");
-        }
-        const auto revision =
-            static_cast<std::uint64_t>(revisionValue);
-        if (revision != expectedWorldRevision + 1) {
-            throw std::runtime_error(
-                "Managed world upload did not advance the world revision");
-        }
-        installedProject = installManagedProject(
-            homeCache, digest, stagedProject);
-        std::filesystem::remove_all(transfer);
-        return revision;
-    } catch (...) {
-        std::error_code ignored;
-        std::filesystem::remove_all(transfer, ignored);
-        throw;
+        protectManagedFile(payload);
     }
+
+    // The selected binding or active revision may have changed during encoding.
+    if (stop.stop_requested()) throw std::runtime_error("Publication cancelled");
+    const auto credential = loadRuntimeCredential(target.endpoint);
+    const std::optional<LocalEdgeCredential> local =
+        localEdgeCredential(credential, target.homeId);
+    if (!local) {
+        throw std::runtime_error(
+            "Before publishing, select this property in the workspace "
+            "and choose Property edge > Bind local edge.");
+    }
+    const std::string worldUrl =
+        endpointApiBase(local->endpoint)
+        + "/homes/" + percentEncodePath(target.homeId)
+        + "/world";
+    if (fetchWriterVersion(target, *local, stop) != base) {
+        throw PublicationNeedsReview(
+            "The active layout changed. Review the new world in the File menu before publishing.");
+    }
+    const std::string idempotencyKey =
+        "editor-world-"
+        + std::to_string(expectedWorldRevision)
+        + '-' + digest;
+    const auto request = [&]() {
+        std::ostringstream config;
+        config << bearerCurlConfiguration(local->token, 90)
+               << "header = "
+               << curlQuoted("Content-Type: application/json")
+               << '\n'
+               << "header = "
+               << curlQuoted(
+                   "Idempotency-Key: " + idempotencyKey)
+               << '\n'
+               << "request = \"PUT\"\n"
+               << "data-binary = "
+               << curlQuoted(
+                   "@" + pathToUtf8(payload))
+               << '\n';
+        return runCurl(
+            {
+                "--silent",
+                "--show-error",
+                "--config",
+                "-",
+                worldUrl,
+            },
+            config.str(), lumen::kEditorLiveMaximumMessageBytes, stop);
+    };
+    ProcessResult response;
+    try {
+        response = request();
+    } catch (const std::exception&) {
+        throw PublicationNeedsReview("The writer did not confirm the upload. Review the active layout.");
+    }
+    // Never turn a committed receipt into a failed save because of cleanup.
+    std::error_code ignored;
+    std::filesystem::remove(payload, ignored);
+    if (response.exitCode != 0) {
+        if (response.output.find("inactive_edge_lease") != std::string::npos) {
+            throw std::runtime_error(
+                "The bound edge no longer holds this home's active writer lease. Select the active edge.");
+        }
+        if (response.output.find("revision_conflict") != std::string::npos) {
+            throw PublicationNeedsReview("The active layout changed. Review it before publishing.");
+        }
+        throw PublicationNeedsReview("The writer did not confirm the upload. Review the active layout.");
+    }
+    JsonValue result;
+    try {
+        result = JsonParser(response.output).parse();
+    } catch (const std::exception&) {
+        throw PublicationNeedsReview("The writer returned an unreadable commit receipt. Review the active layout.");
+    }
+    const std::string storedDigest =
+        jsonString(result, {"digest"});
+    const double revisionValue =
+        jsonNumber(
+            result,
+            {"world_revision", "worldRevision"},
+            -1.0);
+    auto cloudSync = jsonString(
+        result, {"cloud_sync", "cloudSync"});
+    if (storedDigest != digest
+        || (cloudSync != "complete" && cloudSync != "queued")
+        || revisionValue < 0.0
+        || revisionValue > 9'007'199'254'740'991.0
+        || std::floor(revisionValue) != revisionValue) {
+        throw PublicationNeedsReview(
+            "Managed world upload returned an invalid commit receipt. Review the active layout.");
+    }
+    const auto revision =
+        static_cast<std::uint64_t>(revisionValue);
+    if (revision != expectedWorldRevision + 1) {
+        throw PublicationNeedsReview(
+            "Managed world upload did not advance the world revision. Review the active layout.");
+    }
+    return {std::move(working), {std::move(digest), revision}, std::move(cloudSync)};
 }
 
 struct LocalSightSample {
@@ -3608,7 +3567,7 @@ public:
             try {
                 ManagedWorldSession session =
                     loadManagedWorld(*commandLine_.managedTarget);
-                if (!application_.openProject(session.projectPath)) {
+                if (!application_.openProject(session.working->projectPath())) {
                     throw std::runtime_error(
                         application_.lastError());
                 }
@@ -3720,9 +3679,9 @@ public:
             if (!running_) break;
             applyPendingGraphicsPreferences();
             if (!running_) break;
+            pickCache_.discardIfChanged(application_.snapshot());
             checkDraft(SDL_GetTicks());
-            beginUiFrame();
-            if (!showWorkspace_) advanceFixedSimulation();
+            if (!beginInteractiveFrame(SDL_GetWindowFlags(window_))) continue;
             drawEditor();
             render();
             throttleFrameRate();
@@ -3754,6 +3713,8 @@ private:
     std::optional<ManagedWorldSession> managedWorld_;
     std::future<ManagedWorldSession> reviewing_;
     std::jthread reviewWorker_;
+    std::optional<PendingPublication> publishing_;
+    std::jthread publishWorker_;
     bool reapplyDraft_{};
     SDL_Window* window_{};
     SDL_Renderer* sdlRenderer_{};
@@ -3763,11 +3724,9 @@ private:
     bool imguiVulkanInitialized_{};
     std::uint64_t rendererGeneration_{};
     lumen::EditorRendererNativeHandles imguiRendererHandles_;
-    std::optional<lumen::EditorRenderFrame> cachedGpuFrame_;
+    lumen::detail::EditorBatchBuilder gpuBatch_;
     lumen::EditorRenderFrame workspaceFrame_;
     bool recordedUi_{};
-    std::vector<std::pair<float, std::size_t>>
-        translucentTriangleOrder_;
 #endif
     bool imguiSdlRendererInitialized_{};
     bool imguiPlatformInitialized_{};
@@ -3803,6 +3762,7 @@ private:
     lumen::GraphicsPreferences preferences_;
     lumen::GraphicsPreferences stagedPreferences_;
     std::filesystem::path preferencesPath_;
+    bool preferencesReadFailed_{};
     std::filesystem::path layoutPath_;
     std::optional<lumen::EditorLayout> layout_;
     std::filesystem::path recoveryDraft_;
@@ -3840,6 +3800,7 @@ private:
     std::map<std::string, lumen::EditorMesh> transformOriginalMeshes_;
     std::map<std::string, lumen::EditorMesh> transformPreviewMeshes_;
     std::optional<std::string> lastEraseObject_;
+    lumen::EditorPickCache pickCache_;
     lumen::EditorPoint lastSelectMouse_{-10'000.0F, -10'000.0F};
     std::size_t selectThroughIndex_{};
     std::optional<std::string> selectedCollection_;
@@ -3911,6 +3872,7 @@ private:
         const lumen::GraphicsPreferencesLoadResult loaded =
             lumen::loadGraphicsPreferences(preferencesPath_);
         preferences_ = loaded.preferences;
+        preferencesReadFailed_ = loaded.readFailed;
         preferenceWarnings_ = loaded.warnings;
         if (commandLine_.interactive()) {
             layoutPath_ = preferencesPath_.parent_path() / "window.txt";
@@ -4042,6 +4004,7 @@ private:
     }
 
     [[nodiscard]] bool initializePortable() {
+        application_.setVoxelInstancing(false);
         if (window_) {
             SDL_DestroyWindow(window_);
             window_ = nullptr;
@@ -4128,6 +4091,7 @@ private:
             window_ = nullptr;
             return false;
         }
+        application_.setVoxelInstancing(true);
         effectiveBackend_ = lumen::GraphicsBackend::Vulkan;
         invalidateGraphicsCapabilityCache();
         return true;
@@ -4227,6 +4191,7 @@ private:
 #endif
 
     void shutdown() {
+        publishWorker_ = {};
         reviewWorker_ = {};
         workspace_.reset();
         runtimeClient_.reset();
@@ -4261,6 +4226,7 @@ private:
     void pumpEvents() {
         pollRuntimeMailbox();
         pollWorldReview();
+        pollPublication();
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             ImGui_ImplSDL3_ProcessEvent(&event);
@@ -4297,6 +4263,10 @@ private:
                         "closing the editor.";
                     return;
                 }
+            }
+            if (publishing_) {
+                publishing_->closeWhenSaved = true;
+                return;
             }
             if (confirmDiscardOrSave(
                     "closing", DeferredFileAction::CloseEditor)) {
@@ -4371,10 +4341,12 @@ private:
         if (writer && writer->requestedAt >= baseActivatedAt_
             && (writer->version.revision != managedWorld_->worldRevision
                 || writer->version.digest != managedWorld_->digest)) {
-            // Restoring identical bytes at a newer revision also changes the base.
-            application_.requireManagedWorldReload();
+            // The monitor can observe our own commit before the PUT receipt.
+            // Keep this proof for comparison with the acknowledged digest.
+            if (publishing_) publishing_->observedWriter = std::move(writer->version);
+            else application_.requireManagedWorldReload();
         }
-        if (!previouslyConflicted && application_.managedWorldReloadRequired()) {
+        if (!publishing_ && !previouslyConflicted && application_.managedWorldReloadRequired()) {
             notification_ = "The active layout changed. Review it in Live Home.";
             if (application_.dirty() && preserveDraft()) {
                 notification_ += " Draft saved in " + pathToUtf8(recoveryDraft_);
@@ -4550,7 +4522,7 @@ private:
         }
     }
 
-    void advanceFixedSimulation() {
+    void advanceFixedSimulation(bool visible) {
         const std::uint64_t now = SDL_GetTicksNS();
         const double elapsed = std::clamp(
             static_cast<double>(now - lastFrameTicks_) / 1'000'000'000.0,
@@ -4560,7 +4532,7 @@ private:
 
         ImGuiIO& io = ImGui::GetIO();
         lumen::EditorMovementInput input;
-        if (!io.WantTextInput
+        if (visible && !io.WantTextInput
             && viewportVisible_
             && viewportFocused_
             && !ImGui::IsPopupOpen(
@@ -4590,6 +4562,11 @@ private:
             accumulatorSeconds_ -= kFixedStepSeconds;
         }
 
+        if (!visible) {
+            fpsWindowStarted_ = 0;
+            framesInFpsWindow_ = 0;
+            return;
+        }
         if (fpsWindowStarted_ == 0) fpsWindowStarted_ = now;
         ++framesInFpsWindow_;
         const double fpsWindow = static_cast<double>(
@@ -4609,6 +4586,29 @@ private:
         if (sdlRenderer_) ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
+    }
+
+    [[nodiscard]] bool beginInteractiveFrame(SDL_WindowFlags flags) {
+        const bool visible = (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) == 0;
+        // Drain queued ImGui input even when we skip building the window contents.
+        beginUiFrame();
+        if (showWorkspace_) lastFrameTicks_ = SDL_GetTicksNS();
+        else advanceFixedSimulation(visible);
+        if (visible) return true;
+
+#if defined(IMGUI_HAS_DOCK)
+        // Omitting an existing dockspace for a frame can detach its panels.
+        const ImGuiID dockspaceId = ImHashStr(kWorkspaceDockspaceName);
+        if (ImGui::DockBuilderGetNode(dockspaceId)) {
+            ImGui::DockSpaceOverViewport(
+                dockspaceId, ImGui::GetMainViewport(), ImGuiDockNodeFlags_KeepAliveOnly);
+        }
+#endif
+        ImGui::EndFrame();
+        // Presentation cannot pace a hidden window. Leave events queued for
+        // pumpEvents and wake below the simulation's 100 ms elapsed-time cap.
+        static_cast<void>(SDL_WaitEventTimeout(nullptr, 50));
+        return false;
     }
 
 #if defined(IMGUI_HAS_DOCK)
@@ -4756,17 +4756,17 @@ private:
                     application_.managed()
                         ? "Publish Home" : "Save",
                     kSaveShortcut, false,
-                    !application_.managed() || canAuthor)) {
+                    !application_.managed() || (canAuthor && !publishing_))) {
                 requestSave(false);
             }
             if (ImGui::MenuItem(application_.managed() ? "Export Local Draft..." : "Save As...")) {
                 requestSave(true);
             }
             if (application_.managed()) {
-                if (ImGui::MenuItem("Review Latest and Reapply Draft", nullptr, false, !reviewing_.valid())) {
+                if (ImGui::MenuItem("Review Latest and Reapply Draft", nullptr, false, !reviewing_.valid() && !publishing_)) {
                     reviewWorld(true);
                 }
-                if (ImGui::MenuItem("Keep Draft Copy and Reload Latest", nullptr, false, !reviewing_.valid())) {
+                if (ImGui::MenuItem("Keep Draft Copy and Reload Latest", nullptr, false, !reviewing_.valid() && !publishing_)) {
                     reviewWorld(false);
                 }
             }
@@ -4801,7 +4801,7 @@ private:
                     "Show Framerate", nullptr,
                     &preferences_.showFps)) {
                 stagedPreferences_.showFps = preferences_.showFps;
-                persistPreferencesQuietly();
+                persistPreferences();
             }
 #if defined(IMGUI_HAS_DOCK)
             ImGui::Separator();
@@ -5002,7 +5002,6 @@ private:
                     - static_cast<double>(ImGui::GetIO().MouseWheel) * 3.0,
                 20.0, 140.0);
             application_.session().setCamera(camera);
-            application_.invalidateRenderFrame();
         }
         static_cast<void>(available);
     }
@@ -5411,10 +5410,10 @@ private:
     [[nodiscard]] std::optional<SceneHit> pickScene(
         lumen::EditorPoint mouse,
         bool ignoreLockedSurfaces = false,
-        std::size_t hitIndex = 0) const {
+        std::size_t hitIndex = 0) {
         const auto [start, end] = viewportSegment(mouse);
         const lumen::WorldSnapshot current = application_.snapshot();
-        const lumen::SpatialQuery query(current);
+        const lumen::SpatialQuery& query = pickCache_.query(current);
         std::vector<std::string> ignored;
         std::optional<SceneHit> zoneFallback;
         double zoneAmount = std::numeric_limits<double>::infinity();
@@ -8376,7 +8375,6 @@ private:
         float fov = static_cast<float>(camera.horizontalFovDegrees);
         if (ImGui::SliderFloat("Horizontal FOV", &fov, 20.0F, 140.0F)) {
             editor.setCameraFov(fov);
-            application_.invalidateRenderFrame();
         }
         if (status.selection) {
             if (readOnly) ImGui::BeginDisabled();
@@ -8553,7 +8551,7 @@ private:
         if (ImGui::Checkbox("Show FPS", &showFps)) {
             preferences_.showFps = showFps;
             stagedPreferences_.showFps = showFps;
-            persistPreferencesQuietly();
+            persistPreferences();
         }
         constexpr std::array<const char*, 4> cornerLabels{
             "Top Left", "Top Right", "Bottom Left", "Bottom Right",
@@ -8565,7 +8563,7 @@ private:
             preferences_.fpsCorner =
                 static_cast<lumen::FpsCorner>(corner);
             stagedPreferences_.fpsCorner = preferences_.fpsCorner;
-            persistPreferencesQuietly();
+            persistPreferences();
         }
 
         ImGui::Separator();
@@ -8643,14 +8641,15 @@ private:
                 application_.renderFrame();
             const std::uint64_t sceneVertices =
                 static_cast<std::uint64_t>(source.triangles.size()) * 3U
-                + static_cast<std::uint64_t>(source.lines.size()) * 2U;
+                + static_cast<std::uint64_t>(source.lines.size()) * 2U
+                + (source.voxelInstances ? source.voxelInstances->size() * 60ULL : 0ULL);
             ImGui::Text("Renderer: %s", status.apiVersion.c_str());
             ImGui::Text("GPU: %s", status.effectiveGpuName.c_str());
             ImGui::Text(
                 "Frame: CPU %.2f ms / GPU %.2f ms",
                 status.cpuFrameTimeMs, status.gpuFrameTimeMs);
             ImGui::Text(
-                "Draws %llu  Scene vertices %llu",
+                "Draws %llu  Batch vertices %llu",
                 static_cast<unsigned long long>(status.drawCalls),
                 static_cast<unsigned long long>(sceneVertices));
             ImGui::Text(
@@ -8719,10 +8718,11 @@ private:
             if (checkpointDirectory_.empty()) {
                 checkpointDirectory_ = createManagedTransferDirectory(recoveryRoot_, "Auto-");
             }
-            // Serialize an immutable snapshot. A slow disk never queues additional frames.
-            checkpoint_ = std::async(std::launch::async, [dir = checkpointDirectory_, snapshot] {
-                lumen::WorldProjectStore::save(dir / "draft.lumenworld", snapshot);
-            });
+            checkpoint_ = std::async(std::launch::async,
+                [dir = checkpointDirectory_, snapshot, buffer = application_.saveBuffer()] {
+                    lumen::WorldProjectStore::save(
+                        dir / "draft.lumenworld", snapshot, buffer.get());
+                });
         } catch (const std::exception&) {
             schedule_ = {};
             checkDraftAt_ = now + 60000;
@@ -8736,10 +8736,11 @@ private:
         recoveryDraft_.clear();
     }
 
-    // The normal file picker and command line can also reach a private draft.
-    // Resolve aliases before deciding whether it can become a writable project.
-    [[nodiscard]] bool inRecovery(const std::filesystem::path& path) const {
-        if (recoveryRoot_.empty()) return false;
+    // Opening a private copy via a file picker or the command line must
+    // detach it from storage that another editor can retire at any time.
+    [[nodiscard]] bool inPrivateStorage(const std::filesystem::path& path) const {
+        const auto stableCache = managedWorldCacheRoot(false);
+        const auto nightlyCache = managedWorldCacheRoot(true);
         std::error_code error;
         auto directory = std::filesystem::weakly_canonical(path, error);
         if (error) return true;
@@ -8750,7 +8751,8 @@ private:
             return directory == root || std::filesystem::equivalent(directory, root, error);
         };
         while (!directory.empty()) {
-            if (inside(recoveryRoot_) || inside(otherRecoveryRoot_)) return true;
+            if (inside(recoveryRoot_) || inside(otherRecoveryRoot_)
+                || inside(stableCache) || inside(nightlyCache)) return true;
             if (!directory.has_relative_path()) break;
             directory = directory.parent_path();
         }
@@ -8758,7 +8760,7 @@ private:
     }
 
     [[nodiscard]] bool loadLocalLayout(const std::filesystem::path& path, bool recovery) {
-        recovery = recovery || inRecovery(path);
+        recovery = recovery || inPrivateStorage(path);
         if (!(recovery ? application_.recoverDraft(path) : application_.openProject(path))) return false;
         retireCheckpoint();
         recoveryDraft_.clear();
@@ -8811,7 +8813,14 @@ private:
 
     void drawLayoutHistory() {
         if (ImGui::BeginMenu("Recent layouts")) {
-            if (ImGui::IsWindowAppearing()) recent_ = lumen::recentLayouts(recentPath_);
+            if (ImGui::IsWindowAppearing()) {
+                try {
+                    recent_ = lumen::recentLayouts(recentPath_);
+                } catch (const std::exception&) {
+                    recent_.clear();
+                    notification_ = "Could not read recent layouts. Check access to editor preferences.";
+                }
+            }
             if (recent_.empty()) ImGui::TextDisabled("No recent layouts");
             for (const auto& path : recent_) {
                 const auto name = pathToUtf8(path);
@@ -8952,24 +8961,24 @@ private:
                         == lumen::GraphicsPresentation::VSync
                     ? 1 : 0);
         }
-        try {
-            lumen::saveGraphicsPreferences(
-                preferencesPath_, preferences_);
+        if (persistPreferences()) {
             notification_ = "Graphics preferences saved";
             graphicsRestartRequired_ = needsRestart;
-        } catch (const std::exception& error) {
-            notification_ =
-                std::string("Could not save preferences: ") + error.what();
         }
     }
 
-    void persistPreferencesQuietly() {
+    bool persistPreferences() {
+        if (preferencesReadFailed_) {
+            notification_ = "Saved preferences could not be read. Changes apply only to this session.";
+            return false;
+        }
         try {
-            lumen::saveGraphicsPreferences(
-                preferencesPath_, preferences_);
+            lumen::saveGraphicsPreferences(preferencesPath_, preferences_);
+            return true;
         } catch (const std::exception& error) {
             notification_ =
                 std::string("Could not save preferences: ") + error.what();
+            return false;
         }
     }
 
@@ -8987,7 +8996,9 @@ private:
         }
         if (application_.managedWorldReloadRequired()) {
             ImGui::TextWrapped("Live overlays are paused until you review the writer's layout.");
-            if (reviewing_.valid()) {
+            if (publishing_) {
+                ImGui::TextDisabled("Waiting for the writer to confirm the saved layout...");
+            } else if (reviewing_.valid()) {
                 ImGui::TextDisabled("Loading the latest verified layout...");
             } else {
                 if (ImGui::Button("Review latest and reapply draft")) reviewWorld(true);
@@ -9252,7 +9263,7 @@ private:
     }
 
     void drawNotifications() {
-        if (notification_.empty() && preferenceWarnings_.empty()) return;
+        if (!publishing_ && notification_.empty() && preferenceWarnings_.empty()) return;
         ImGui::SetNextWindowBgAlpha(0.92F);
         ImGui::SetNextWindowPos(
             ImVec2(18.0F * dpiScale_, 48.0F * dpiScale_),
@@ -9263,6 +9274,16 @@ private:
                 | ImGuiWindowFlags_NoDecoration
                 | ImGuiWindowFlags_NoNav
                 | ImGuiWindowFlags_NoSavedSettings);
+        if (publishing_) {
+            ImGui::TextUnformatted("Publishing the selected layout to the local writer...");
+            if (application_.snapshot().world != publishing_->snapshot.world) {
+                ImGui::TextUnformatted("Later edits are still in your draft.");
+            } else if (publishing_->closeWhenSaved) {
+                ImGui::TextUnformatted("This window will close once the writer confirms the save.");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Keep open")) publishing_->closeWhenSaved = false;
+            }
+        }
         if (!notification_.empty()) {
             ImGui::TextWrapped("%s", notification_.c_str());
             ImGui::SameLine();
@@ -9366,7 +9387,7 @@ private:
             gpuRenderer_->shutdown();
             gpuRenderer_.reset();
         }
-        cachedGpuFrame_.reset();
+        gpuBatch_ = {};
         presentationFailures_ = 0;
         if (!initializePortable()) {
             failGraphics(std::move(reason) + " Portable renderer initialization also failed.");
@@ -9408,105 +9429,7 @@ private:
             };
             return workspaceFrame_;
         }
-        const lumen::EditorSceneFrame& source =
-            application_.renderFrame();
-        if (!cachedGpuFrame_
-            || cachedGpuFrame_->batchVersion != source.version) {
-            // Preserve batch capacity across camera updates. Camera-relative
-            // vertices change while navigating, but their count usually does
-            // not, so rebuilding should not churn host allocations.
-            if (!cachedGpuFrame_) cachedGpuFrame_.emplace();
-            lumen::EditorRenderFrame& rebuilt = *cachedGpuFrame_;
-            rebuilt.batchVersion = source.version;
-            rebuilt.nearM = static_cast<float>(source.camera.nearM);
-            rebuilt.farM = static_cast<float>(source.camera.farM);
-            rebuilt.triangles.clear();
-            rebuilt.translucentTriangles.clear();
-            rebuilt.lines.clear();
-            const auto isTranslucent = [](const lumen::EditorSceneTriangle& triangle) {
-                return std::any_of(
-                    triangle.vertices.begin(), triangle.vertices.end(),
-                    [](const lumen::EditorSceneVertex& vertex) {
-                        return vertex.color.a < 255;
-                    });
-            };
-            const auto translucentCount = static_cast<std::size_t>(std::count_if(
-                source.triangles.begin(), source.triangles.end(), isTranslucent));
-            // Reserve each partition's actual population: reconstructed worlds
-            // are mostly opaque and should not also allocate a full translucent copy.
-            rebuilt.triangles.reserve((source.triangles.size() - translucentCount) * 3);
-            rebuilt.translucentTriangles.reserve(
-                translucentCount * 3);
-            rebuilt.lines.reserve(source.lines.size() * 2);
-            const lumen::EditorCameraBasis basis =
-                lumen::cameraBasis(source.camera);
-            const auto convert =
-                [&](const lumen::EditorSceneVertex& vertex) {
-                    const lumen::Vec3 relative{
-                        vertex.x, vertex.y, vertex.z,
-                    };
-                    constexpr float colorScale = 1.0F / 255.0F;
-                    return lumen::EditorRenderVertex{
-                        static_cast<float>(
-                            lumen::dot(relative, basis.right)),
-                        static_cast<float>(
-                            lumen::dot(relative, basis.up)),
-                        static_cast<float>(
-                            lumen::dot(relative, basis.forward)),
-                        static_cast<float>(vertex.color.r) * colorScale,
-                        static_cast<float>(vertex.color.g) * colorScale,
-                        static_cast<float>(vertex.color.b) * colorScale,
-                        static_cast<float>(vertex.color.a) * colorScale,
-                    };
-                };
-            translucentTriangleOrder_.clear();
-            translucentTriangleOrder_.reserve(
-                translucentCount);
-            for (std::size_t triangleIndex = 0;
-                 triangleIndex < source.triangles.size();
-                 ++triangleIndex) {
-                const lumen::EditorSceneTriangle& triangle =
-                    source.triangles[triangleIndex];
-                if (isTranslucent(triangle)) {
-                    float depth = 0.0F;
-                    for (const lumen::EditorSceneVertex& vertex :
-                         triangle.vertices) {
-                        depth += convert(vertex).z;
-                    }
-                    translucentTriangleOrder_.emplace_back(
-                        depth / 3.0F, triangleIndex);
-                    continue;
-                }
-                for (const lumen::EditorSceneVertex& vertex :
-                     triangle.vertices) {
-                    rebuilt.triangles.push_back(convert(vertex));
-                }
-            }
-            // Preserve source order at equal depth without a second triangle buffer.
-            std::sort(
-                translucentTriangleOrder_.begin(),
-                translucentTriangleOrder_.end(),
-                [](const auto& left, const auto& right) {
-                    return left.first == right.first
-                        ? left.second < right.second
-                        : left.first > right.first;
-                });
-            for (const auto& [depth, triangleIndex] :
-                 translucentTriangleOrder_) {
-                static_cast<void>(depth);
-                for (const lumen::EditorSceneVertex& vertex :
-                     source.triangles[triangleIndex].vertices) {
-                    rebuilt.translucentTriangles.push_back(
-                        convert(vertex));
-                }
-            }
-            for (const lumen::EditorSceneLine& line : source.lines) {
-                rebuilt.lines.push_back(convert(line.vertices[0]));
-                rebuilt.lines.push_back(convert(line.vertices[1]));
-            }
-        }
-        lumen::EditorRenderFrame& result = *cachedGpuFrame_;
-        result.viewport = {
+        return gpuBatch_.prepare(application_.renderFrame(), {
             static_cast<std::int32_t>(std::lround(
                 viewportRect_.x * scaleX)),
             static_cast<std::int32_t>(std::lround(
@@ -9515,17 +9438,7 @@ private:
                 viewportRect_.width * scaleX)),
             static_cast<std::int32_t>(std::lround(
                 viewportRect_.height * scaleY)),
-        };
-        const float horizontalTangent = std::tan(
-            static_cast<float>(
-                source.camera.horizontalFovDegrees
-                * std::numbers::pi / 360.0));
-        result.horizontalTangent = horizontalTangent;
-        result.verticalTangent =
-            horizontalTangent
-            * static_cast<float>(std::max(1, result.viewport.height))
-            / static_cast<float>(std::max(1, result.viewport.width));
-        return result;
+        });
     }
 #endif
 
@@ -9554,7 +9467,7 @@ private:
     }
 
     void reviewWorld(bool keepDraft) {
-        if (reviewing_.valid() || !managedWorld_ || !application_.managedTarget()) return;
+        if (publishing_ || reviewing_.valid() || !managedWorld_ || !application_.managedTarget()) return;
         if (!preserveDraft()) {
             showError("Unable to protect your draft", notification_);
             return;
@@ -9584,7 +9497,7 @@ private:
                 throw std::runtime_error("Reconnect to the property's bound writer to review this draft.");
             }
             if (!application_.reviewManagedWorld(
-                    current.projectPath, current.runtimeSnapshot, reapplyDraft_)) {
+                    current.working->projectPath(), current.runtimeSnapshot, reapplyDraft_)) {
                 throw std::runtime_error(application_.lastError());
             }
             managedWorld_ = std::move(current);
@@ -9606,63 +9519,96 @@ private:
         }
     }
 
-    [[nodiscard]] bool saveManagedWorld() {
+    [[nodiscard]] bool beginPublication(bool closeWhenSaved = false) {
+        if (publishing_ || reviewing_.valid()) return false;
         const auto& target = application_.managedTarget();
         if (!target || !managedWorld_) {
-            showError(
-                "Could not publish home",
-                "The managed world session is not initialized.");
+            showError("Could not publish home", "The managed world session is not initialized.");
             return false;
         }
         if (application_.readOnly()) {
-            showError(
-                "Could not publish home",
-                "The managed home is read-only until a complete "
-                "runtime and its bound local writer are reachable.");
+            showError("Could not publish home",
+                "Review the active layout and reconnect to its bound local writer before publishing.");
             return false;
         }
-        bool revisionConflict = false;
-        std::string cloudSync;
-        std::filesystem::path installedProject;
         try {
-            const std::uint64_t revision =
-                publishManagedWorld(
-                    *target,
-                    application_.snapshot(),
-                    managedWorld_->worldRevision,
-                    managedWorld_->digest,
-                    installedProject,
-                    revisionConflict,
-                    cloudSync);
-            managedWorld_->projectPath = installedProject;
-            managedWorld_->worldRevision = revision;
-            managedWorld_->digest =
-                pathToUtf8(installedProject.stem());
-            application_.acceptManagedSave(installedProject, revision);
-            baseActivatedAt_ = std::chrono::steady_clock::now();
-            notification_ = cloudSync == "queued"
-                ? "Managed home saved locally at world revision "
-                    + std::to_string(revision)
-                    + "; cloud synchronization is queued."
-                : "Managed home published at world revision "
-                    + std::to_string(revision) + '.';
+            PendingPublication pending{
+                *target, application_.snapshot(),
+                {managedWorld_->digest, managedWorld_->worldRevision}, {}, {}, closeWhenSaved,
+            };
+            // The worker owns immutable publication inputs and a handle to
+            // the same locked encoder as the checkpoint writer.
+            std::packaged_task<ManagedPublication(std::stop_token)> task(
+                [target = pending.target, snapshot = pending.snapshot, base = pending.base,
+                 buffer = application_.saveBuffer()](std::stop_token stop) {
+                    return publishManagedWorld(target, snapshot, base, *buffer, stop);
+                });
+            pending.receipt = task.get_future();
+            publishWorker_ = std::jthread(std::move(task));
+            publishing_ = std::move(pending);
             return true;
         } catch (const std::exception& error) {
-            if (revisionConflict) {
-                application_.requireManagedWorldReload();
-                if (preserveDraft() && !recoveryDraft_.empty()) {
-                    notification_ = "Draft preserved in " + pathToUtf8(recoveryDraft_)
-                        + ". Review the latest layout in File.";
-                }
-            }
-            showError("Could not publish home", error.what());
+            showError("Could not start publication", error.what());
             return false;
+        }
+    }
+
+    void publicationFailed(const char* message, bool review) {
+        if (review) {
+            application_.requireManagedWorldReload();
+            if (preserveDraft() && !recoveryDraft_.empty()) {
+                notification_ = "Draft preserved in " + pathToUtf8(recoveryDraft_)
+                    + ". Review the latest layout in File.";
+            }
+        }
+        showError("Could not publish home", message);
+    }
+
+    void pollPublication() {
+        if (!publishing_
+            || publishing_->receipt.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        auto pending = std::move(*publishing_);
+        publishing_.reset();
+        bool received = false;
+        try {
+            auto publication = pending.receipt.get();
+            received = true;
+            const auto& target = application_.managedTarget();
+            if (!target || !managedWorld_ || target->homeId != pending.target.homeId
+                || target->endpoint != pending.target.endpoint
+                || managedWorld_->worldRevision != pending.base.revision
+                || managedWorld_->digest != pending.base.digest) {
+                throw PublicationNeedsReview("This save belongs to an earlier session. Review the active layout.");
+            }
+            const auto revision = publication.version.revision;
+            application_.acceptManagedSave(publication.working->projectPath(), pending.snapshot, revision);
+            if (pending.observedWriter && *pending.observedWriter != publication.version) {
+                application_.requireManagedWorldReload();
+            }
+            managedWorld_->working = std::move(publication.working);
+            managedWorld_->worldRevision = revision;
+            managedWorld_->digest = std::move(publication.version.digest);
+            baseActivatedAt_ = std::chrono::steady_clock::now();
+            notification_ = publication.cloudSync == "queued"
+                ? "Managed home saved locally at world revision " + std::to_string(revision)
+                    + ". Cloud synchronization is queued."
+                : "Managed home published at world revision " + std::to_string(revision) + '.';
+            if (application_.dirty()) notification_ += " Further edits are unsaved.";
+            if (application_.managedWorldReloadRequired()) {
+                notification_ += " The writer changed again. Review the active layout.";
+                if (application_.dirty()) static_cast<void>(preserveDraft());
+            }
+            if (pending.closeWhenSaved && !application_.dirty()) requestClose_ = true;
+        } catch (const PublicationNeedsReview& error) {
+            publicationFailed(error.what(), true);
+        } catch (const std::exception& error) {
+            publicationFailed(error.what(), received || pending.observedWriter.has_value());
         }
     }
 
     void requestSave(bool choosePath) {
         if (application_.managed() && !choosePath) {
-            static_cast<void>(saveManagedWorld());
+            static_cast<void>(beginPublication());
             return;
         }
         if (!choosePath && !application_.projectPath().empty()) {
@@ -9697,8 +9643,8 @@ private:
     }
 
     [[nodiscard]] bool confirmLayoutDestination(const std::filesystem::path& path, bool exporting) {
-        if (inRecovery(path)) {
-            showError("Choose another folder", "Save outside the editor's private Recovery folder.");
+        if (inPrivateStorage(path)) {
+            showError("Choose another folder", "Save outside the editor's private recovery and cache folders.");
             return false;
         }
         std::error_code error;
@@ -9817,7 +9763,8 @@ private:
         if (selected == 0 || selected == -1) return false;
         if (selected == 1) return true;
         if (application_.managed()) {
-            return saveManagedWorld();
+            static_cast<void>(beginPublication(deferredAction == DeferredFileAction::CloseEditor));
+            return false;
         }
         if (application_.projectPath().empty()) {
             deferredFileAction_ = deferredAction;
@@ -9955,13 +9902,31 @@ private:
     }
 
     [[nodiscard]] bool runManagedSaveSmokeTest() {
-        if (!saveManagedWorld()) return false;
+        if (!managedWorld_) return false;
+        const auto base = managedWorld_->worldRevision;
+        // Exercise Save and Close, including duplicate shortcut suppression.
+        if (!beginPublication(true) || beginPublication()) return false;
+        const auto deadline = SDL_GetTicks() + 15'000;
+        unsigned frames = 0;
+        while (running_ && publishing_ && SDL_GetTicks() < deadline) {
+            pumpEvents();
+            if (!running_ || !publishing_) break;
+            if (!beginInteractiveFrame(SDL_GetWindowFlags(window_))) continue;
+            drawEditor();
+            if (render()) ++frames;
+            SDL_Delay(5);
+        }
+        if (publishing_ || managedWorld_->worldRevision != base + 1 || application_.dirty() || running_) {
+            if (!publishing_ && running_ && application_.managedWorldReloadRequired()) {
+                std::fputs("Publication unconfirmed. Editor open for review.\n", stderr);
+            }
+            return false;
+        }
         std::printf(
             "Managed world save smoke test passed "
-            "(home=%s revision=%llu)\n",
+            "(home=%s revision=%llu frames=%u)\n",
             application_.managedTarget()->homeId.c_str(),
-            static_cast<unsigned long long>(
-                managedWorld_->worldRevision));
+            static_cast<unsigned long long>(managedWorld_->worldRevision), frames);
         return true;
     }
 
@@ -9973,7 +9938,7 @@ private:
         for (int attempt = 0; attempt < 8; ++attempt) {
             pumpEvents();
             if (!running_) break;
-            beginUiFrame();
+            if (!beginInteractiveFrame(SDL_GetWindowFlags(window_))) continue;
             drawEditor();
             const bool presented = render();
             if (!running_ || backend != effectiveBackend_) break;
@@ -9988,6 +9953,10 @@ private:
     [[nodiscard]] bool runSmokeTest() {
         if (!PortableViewportRenderer::checkTriangleCoverage()) {
             std::fputs("Portable triangles have overlapping or missing shared-edge pixels\n", stderr);
+            return false;
+        }
+        if (sdlRenderer_ && !PortableViewportRenderer::checkProjection(sdlRenderer_)) {
+            std::fputs("Portable triangle and line projections did not follow scale and FOV\n", stderr);
             return false;
         }
         for (const std::string value : {"1e30", "-1", "0.5"}) {
@@ -10116,14 +10085,29 @@ private:
             const auto saved = checkpointDirectory_;
             checkpoint_.get();
             const auto draft = saved / "draft.lumenworld";
+            static_cast<void>(application_.store().apply({
+                "update", "test", 0, {lumen::SetLabelEdit{"second-edit", "updated"}},
+            }));
+            checkDraft(3300);
+            checkDraft(6300);
+            if (!checkpoint_.valid()) return false;
+            checkpoint_.get();
             auto outside = recoveryRoot_;
             outside += ".lumenworld";
             otherRecoveryRoot_ = createRendererSmokeDirectory();
-            if (!inRecovery(draft) || !inRecovery(saved / "new.lumenworld")
-                || !inRecovery(otherRecoveryRoot_ / "draft.lumenworld")
-                || inRecovery(outside) || !confirmLayoutDestination(outside, false)) {
+            if (!inPrivateStorage(draft) || !inPrivateStorage(saved / "new.lumenworld")
+                || !inPrivateStorage(otherRecoveryRoot_ / "draft.lumenworld")
+                || inPrivateStorage(outside) || !confirmLayoutDestination(outside, false)) {
                 std::fputs("Recovery destinations are not isolated from local saves\n", stderr);
                 return false;
+            }
+            for (bool nightly : {false, true}) {
+                const auto cache = managedWorldCacheRoot(nightly);
+                if (!cache.empty() && !inPrivateStorage(
+                        cache / "home" / ".transfer-test" / "draft.lumenworld")) {
+                    std::fputs("Managed working copies must stay private to the owning editor\n", stderr);
+                    return false;
+                }
             }
             std::filesystem::remove(otherRecoveryRoot_);
             otherRecoveryRoot_.clear();
@@ -10132,7 +10116,8 @@ private:
             if (recoveryCopies_.size() != 1) return false;
             lumen::EditorApplication copy;
             if (!copy.recoverDraft(recoveryCopies_.front().second) || !copy.dirty()
-                || !copy.projectPath().empty() || copy.snapshot().world->labels.at("draft-test") != "preserved") return false;
+                || !copy.projectPath().empty() || copy.snapshot().world->labels.at("draft-test") != "preserved"
+                || copy.snapshot().world->labels.at("second-edit") != "updated") return false;
             // A draft opened via the ordinary picker is still an unsaved copy.
             if (!loadLocalLayout(draft, false) || !application_.dirty()
                 || !application_.projectPath().empty() || !std::filesystem::exists(draft)) return false;
@@ -10143,7 +10128,7 @@ private:
             }));
             checkpointDirectory_ = saved;
             application_.undo();
-            checkDraft(3300);
+            checkDraft(6600);
             if (application_.dirty() || std::filesystem::exists(saved)) return false;
             std::filesystem::remove(recoveryRoot_);
             recoveryRoot_.clear();
@@ -10154,6 +10139,25 @@ private:
         SDL_SyncWindow(window_);
         if (!presentSmokeUi(true) || !presentSmokeUi(false)) return false;
         visitedLocalLayout_ = true;
+        // Exercise both background paths even on compositors that ignore a
+        // minimize request. Waiting must leave the wake event for pumpEvents.
+        const auto cap = std::exchange(preferences_.frameCap, lumen::GraphicsFrameCap::Unlimited);
+        SDL_Event wake{};
+        wake.type = SDL_EVENT_USER;
+        if (!SDL_PushEvent(&wake) || beginInteractiveFrame(SDL_WINDOW_MINIMIZED)
+            || !SDL_HasEvent(SDL_EVENT_USER)) {
+            std::fputs("Minimized editor attempted to draw or lost its wake event\n", stderr);
+            return false;
+        }
+        pumpEvents();
+        showWorkspace_ = true;
+        lastFrameTicks_ = std::numeric_limits<std::uint64_t>::max();
+        if (beginInteractiveFrame(SDL_WINDOW_HIDDEN)
+            || lastFrameTicks_ == std::numeric_limits<std::uint64_t>::max()) {
+            std::fputs("Hidden workspace attempted to draw or lost its frame clock\n", stderr);
+            return false;
+        }
+        preferences_.frameCap = cap;
         // Wayland only lets the compositor restore minimized windows.
         // Exercise the equivalent hide/show transition there.
         const char* driver = SDL_GetCurrentVideoDriver();
@@ -10194,6 +10198,24 @@ private:
                     "the 3D viewport\n",
                     stderr);
                 return false;
+            }
+            if (!application_.managed()) {
+                const auto original = application_.session().camera();
+                const auto& before = gpuFrame();
+                const auto batch = before.batchVersion;
+                const auto tangent = before.horizontalTangent;
+                auto zoom = original;
+                zoom.nearM = 0.125;
+                zoom.farM = 250.0;
+                zoom.horizontalFovDegrees = tangent < 1.0F ? 110.0 : 60.0;
+                application_.session().setCamera(zoom);
+                const auto& projected = gpuFrame();
+                if (projected.batchVersion != batch || projected.horizontalTangent == tangent
+                    || projected.nearM != 0.125F || projected.farM != 250.0F) {
+                    std::fputs("Vulkan zoom reused stale projection or rebuilt unchanged vertices\n", stderr);
+                    return false;
+                }
+                application_.session().setCamera(original);
             }
             const lumen::EditorRendererSmokeResult result =
                 gpuRenderer_->runSmokeTest(gpuFrame(), 3);

@@ -107,6 +107,98 @@ class Socket {
     this.onclose?.({code: 1000});
   }
 }
+test('short-lived connections back off for an hour and recover on progress or a steady subscription', async () => {
+  jest.useFakeTimers();
+  const original = global.WebSocket;
+  global.WebSocket = Socket as unknown as typeof WebSocket;
+  Socket.instances = [];
+  const api = new Api('https://control.test', memoryCredentials(), async () => 'id');
+  const token = jest.spyOn(api, 'token').mockResolvedValue('token');
+  const stop = watch(api, current(), jest.fn(), jest.fn());
+  const advance = async (ms: number) => {
+    jest.advanceTimersByTime(ms);
+    await flush();
+  };
+  try {
+    await flush();
+    Socket.instances[0]?.onclose?.({code: 1011});
+    await advance(1999);
+    expect(token).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(token).toHaveBeenCalledTimes(2);
+    let closed = 1;
+    for (let second = 2; second < 3600; second += 2) {
+      const ws = Socket.instances[closed];
+      if (ws) {
+        ws.onopen?.();
+        ws.onclose?.({code: 1011});
+        closed++;
+      }
+      await advance(2000);
+    }
+    expect(token).toHaveBeenCalledTimes(124);
+    const restored = Socket.instances.at(-1);
+    restored?.onopen?.();
+    restored?.onmessage?.({data: frame(8)});
+    restored?.onclose?.({code: 4401});
+    await flush();
+    expect(token).toHaveBeenLastCalledWith(true, 'token');
+    await advance(2000);
+    expect(Socket.instances).toHaveLength(125);
+    expect(Socket.instances.at(-1)?.url).toContain('after_sequence=8');
+    const idle = Socket.instances.at(-1);
+    idle?.onopen?.();
+    await advance(30_000);
+    idle?.onclose?.({code: 1011});
+    await advance(2000);
+    expect(Socket.instances).toHaveLength(126);
+    Socket.instances.at(-1)?.onopen?.();
+    await advance(705_000);
+    await advance(2000);
+    expect(Socket.instances).toHaveLength(127);
+    Socket.instances.at(-1)?.onclose?.({code: 1011});
+    stop();
+    await advance(800_000);
+    expect(Socket.instances).toHaveLength(127);
+  } finally {
+    stop();
+    global.WebSocket = original;
+    jest.useRealTimers();
+  }
+});
+
+test('failed HTTP recovery waits for a valid baseline before reconnecting', async () => {
+  jest.useFakeTimers();
+  const original = global.WebSocket;
+  global.WebSocket = Socket as unknown as typeof WebSocket;
+  Socket.instances = [];
+  const api = new Api('https://control.test', memoryCredentials(), async () => 'id');
+  jest.spyOn(api, 'token').mockResolvedValue('token');
+  const runtime = jest.spyOn(api, 'runtime').mockRejectedValue(new ApiError(503));
+  const stop = watch(api, current(), jest.fn(), jest.fn());
+  try {
+    await flush();
+    Socket.instances[0]?.onclose?.({code: 4403});
+    await flush();
+    for (let second = 0; second < 58; second += 2) {
+      jest.advanceTimersByTime(2000);
+      await flush();
+    }
+    expect(runtime).toHaveBeenCalledTimes(5);
+    expect(Socket.instances).toHaveLength(1);
+    runtime.mockResolvedValue(current());
+    jest.advanceTimersByTime(2000);
+    await flush();
+    jest.advanceTimersByTime(2000);
+    await flush();
+    expect(Socket.instances[1]?.url).toContain('after_sequence=3');
+  } finally {
+    stop();
+    global.WebSocket = original;
+    jest.useRealTimers();
+  }
+});
+
 test('resync blocks reconnect until HTTP baseline commits; dispose ignores late result', async () => {
   jest.useFakeTimers();
   const original = global.WebSocket;

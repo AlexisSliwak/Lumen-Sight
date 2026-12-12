@@ -477,54 +477,153 @@ EditorSceneVertex sceneVertex(
     };
 }
 
-void appendBox(
+bool samePoseVector(const Vec3& a, const Vec3& b) {
+    // Keep even the sign of zero when reusing camera-relative coordinates.
+    const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+    return bits(a.x) == bits(b.x) && bits(a.y) == bits(b.y) && bits(a.z) == bits(b.z);
+}
+
+std::uint32_t packColor(EditorRgba value) {
+    return static_cast<std::uint32_t>(value.r)
+        | (static_cast<std::uint32_t>(value.g) << 8U)
+        | (static_cast<std::uint32_t>(value.b) << 16U)
+        | (static_cast<std::uint32_t>(value.a) << 24U);
+}
+
+struct VoxelStyle {
+    std::array<EditorRgba, 6> faces;
+    EditorRgba edge;
+    std::array<std::uint32_t, 8> packed{};
+};
+
+const VoxelStyle& voxelStyle(SemanticClass semantic) {
+    // Axis-aligned unit normals have the same directional shading at every
+    // precision. Evaluate it once per semantic in detail::boxFaces order.
+    static const auto palette = [] {
+        constexpr std::array<double, 6> light{0.62, 0.62, 0.84, 0.84, 0.78, 0.62};
+        std::array<VoxelStyle, static_cast<std::size_t>(SemanticClass::Clutter) + 1> values{};
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            auto& style = values[i];
+            const auto color = semanticColor(static_cast<SemanticClass>(i));
+            for (std::size_t side = 0; side < light.size(); ++side) {
+                style.faces[side] = shade(color, light[side]);
+                style.packed[side] = packColor(style.faces[side]);
+            }
+            style.edge = kEdge;
+            style.edge.a = color.a;
+            style.packed[6] = packColor(style.edge);
+        }
+        return values;
+    }();
+    const auto index = static_cast<std::size_t>(semantic);
+    return palette[index < palette.size() ? index : static_cast<std::size_t>(SemanticClass::Structure)];
+}
+
+void appendVoxel(
     EditorSceneFrame& frame,
     const Aabb& bounds,
-    EditorRgba color,
-    bool selected) {
-    std::array<Vec3, 8> vertices;
+    const VoxelStyle& style,
+    const EditorCameraBasis& basis,
+    EditorVoxelInstance* instance) {
+    // Subtract the camera origin before converting either endpoint to float.
+    const auto lower = sceneVertex(bounds.min, frame.cameraOrigin, style.edge);
+    const auto upper = sceneVertex(bounds.max, frame.cameraOrigin, style.edge);
+    std::array<EditorSceneVertex, 8> vertices;
     for (std::size_t corner = 0; corner < vertices.size(); ++corner) {
-        vertices[corner] = {
-            (corner & 1) != 0 ? bounds.max.x : bounds.min.x,
-            (corner & 2) != 0 ? bounds.max.y : bounds.min.y,
-            (corner & 4) != 0 ? bounds.max.z : bounds.min.z,
+        auto& point = vertices[corner];
+        point = {
+            (corner & 1) != 0 ? upper.x : lower.x,
+            (corner & 2) != 0 ? upper.y : lower.y,
+            (corner & 4) != 0 ? upper.z : lower.z,
+            style.edge,
         };
-    }
-    for (const auto& face : detail::boxFaces) {
-        if (face.size() < 3) continue;
-        const Vec3 normal = normalized(crossProduct(
-            vertices[face[1]] - vertices[face[0]],
-            vertices[face[2]] - vertices[face[0]]));
-        const double directional =
-            0.62 + 0.22 * std::abs(normal.y)
-            + 0.16 * std::max(0.0, normal.z);
-        const EditorRgba faceColor = shade(color, directional);
-        for (std::size_t index = 1; index + 1 < face.size(); ++index) {
-            frame.triangles.push_back({{
-                sceneVertex(
-                    vertices[face[0]], frame.cameraOrigin, faceColor),
-                sceneVertex(
-                    vertices[face[index]], frame.cameraOrigin, faceColor),
-                sceneVertex(
-                    vertices[face[index + 1]],
-                    frame.cameraOrigin, faceColor),
-            }});
+        if (instance) {
+            const Vec3 relative{point.x, point.y, point.z};
+            instance->corners[corner] = {
+                static_cast<float>(dot(relative, basis.right)),
+                static_cast<float>(dot(relative, basis.up)),
+                static_cast<float>(dot(relative, basis.forward)),
+            };
         }
     }
-    for (const auto& edge : detail::boxEdges) {
-        EditorRgba edgeColor = selected ? kSelected : kEdge;
-        if (!selected && color.a < 255) {
-            edgeColor.a = color.a;
+    if (instance) {
+        instance->colors = style.packed;
+        if (style.edge.a == 255) return;
+    }
+    for (std::size_t side = 0; side < detail::boxFaces.size(); ++side) {
+        const auto& face = detail::boxFaces[side];
+        const auto point = [&](std::size_t index) {
+            auto vertex = vertices[face[index]];
+            vertex.color = style.faces[side];
+            return vertex;
+        };
+        frame.triangles.push_back({{point(0), point(1), point(2)}});
+        frame.triangles.push_back({{point(0), point(2), point(3)}});
+    }
+    if (!instance) {
+        for (const auto& edge : detail::boxEdges) {
+            frame.lines.push_back({{vertices[edge[0]], vertices[edge[1]]}});
         }
+    }
+}
+
+void appendGridAndVoxels(EditorSceneFrame& frame, const VoxelGrid& voxels, bool instanceVoxels) {
+    constexpr int gridRadius = 20;
+    for (int offset = -gridRadius; offset <= gridRadius; ++offset) {
+        const EditorRgba color = offset == 0
+            ? EditorRgba{52, 76, 95, 255} : kGrid;
         frame.lines.push_back({{
             sceneVertex(
-                vertices[edge[0]], frame.cameraOrigin,
-                edgeColor),
+                {static_cast<double>(offset), 0.0, -gridRadius},
+                frame.cameraOrigin, color),
             sceneVertex(
-                vertices[edge[1]], frame.cameraOrigin,
-                edgeColor),
+                {static_cast<double>(offset), 0.0, gridRadius},
+                frame.cameraOrigin, color),
+        }});
+        frame.lines.push_back({{
+            sceneVertex(
+                {-gridRadius, 0.0, static_cast<double>(offset)},
+                frame.cameraOrigin, color),
+            sceneVertex(
+                {gridRadius, 0.0, static_cast<double>(offset)},
+                frame.cameraOrigin, color),
         }});
     }
+    frame.lines.push_back({{
+        sceneVertex({0.0, 0.002, 0.0}, frame.cameraOrigin, kAxisX),
+        sceneVertex({2.0, 0.002, 0.0}, frame.cameraOrigin, kAxisX),
+    }});
+    frame.lines.push_back({{
+        sceneVertex({0.0, 0.002, 0.0}, frame.cameraOrigin, kAxisY),
+        sceneVertex({0.0, 2.0, 0.0}, frame.cameraOrigin, kAxisY),
+    }});
+    frame.lines.push_back({{
+        sceneVertex({0.0, 0.002, 0.0}, frame.cameraOrigin, kAxisZ),
+        sceneVertex({0.0, 0.002, 2.0}, frame.cameraOrigin, kAxisZ),
+    }});
+    frame.gridLineCount = frame.lines.size();
+    frame.voxelInstances.reset();
+    std::shared_ptr<std::vector<EditorVoxelInstance>> instances;
+    if (instanceVoxels && !voxels.empty()) {
+        std::size_t occupied{};
+        bool opaque = false;
+        for (const auto& entry : voxels) {
+            if (entry.second.occupancy < 0.5F) continue;
+            ++occupied;
+            opaque = opaque || voxelStyle(entry.second.semantic).edge.a == 255;
+        }
+        if (opaque) {
+            instances = std::make_shared<std::vector<EditorVoxelInstance>>();
+            instances->reserve(occupied);
+        }
+    }
+    const auto basis = cameraBasis(frame.camera);
+    for (const auto& [key, voxel] : voxels) {
+        if (voxel.occupancy < 0.5F) continue;
+        appendVoxel(frame, voxelBounds(key), voxelStyle(voxel.semantic), basis,
+                    instances ? &instances->emplace_back() : nullptr);
+    }
+    frame.voxelInstances = std::move(instances);
 }
 
 bool strictlyConvexFace(const EditorMesh& mesh, const std::vector<std::uint16_t>& face) {
@@ -820,9 +919,9 @@ SpatialEntity componentAt(
 EditorManagedTarget validateEditorManagedTarget(
     std::string homeId,
     std::string endpoint) {
-    if (homeId.empty() || homeId.size() > 128) {
+    if (homeId.find_first_not_of('.') == std::string::npos || homeId.size() > 128) {
         throw std::invalid_argument(
-            "--home requires a non-empty home identifier");
+            "--home requires a valid home identifier");
     }
     if (!std::all_of(
             homeId.begin(), homeId.end(),
@@ -1197,11 +1296,9 @@ std::optional<std::int64_t> EditorApplication::expireRuntimeObservations(std::in
 
 void EditorApplication::newDefaultHome() {
     store_.reset(defaultEditorHome());
+    saveBuffer_.reset();
     editor_.worldReloaded();
-    lightingEngine_.reset();
-    lightingWorld_.reset();
-    lightingTimeNs_ = -1;
-    lightingStates_.clear();
+    resetLighting();
     projectPath_.clear();
     legacyImportSource_.reset();
     savedWorld_ = store_.snapshot().world;
@@ -1237,11 +1334,9 @@ bool EditorApplication::openProject(const std::filesystem::path& path) {
         }
         SpatialWorld world = WorldProjectStore::load(openedPath);
         store_.reset(std::move(world));
+        saveBuffer_.reset();
         editor_.worldReloaded();
-        lightingEngine_.reset();
-        lightingWorld_.reset();
-        lightingTimeNs_ = -1;
-        lightingStates_.clear();
+        resetLighting();
         projectPath_ = std::move(openedPath);
         legacyImportSource_ = std::move(importedFrom);
         savedWorld_ = store_.snapshot().world;
@@ -1265,6 +1360,11 @@ bool EditorApplication::recoverDraft(const std::filesystem::path& path) {
     savedWorld_.reset();
     legacyImportSource_.reset();
     return true;
+}
+
+std::shared_ptr<WorldSaveBuffer> EditorApplication::saveBuffer() {
+    if (!saveBuffer_) saveBuffer_ = std::make_shared<WorldSaveBuffer>();
+    return saveBuffer_;
 }
 
 bool EditorApplication::saveProject() {
@@ -1293,7 +1393,7 @@ bool EditorApplication::saveDraft(
             throw std::runtime_error(
                 "Choose a separate draft outside the installed home.");
         }
-        WorldProjectStore::save(path, store_.snapshot());
+        WorldProjectStore::save(path, store_.snapshot(), saveBuffer().get());
         lastError_.clear();
         return true;
     } catch (const std::exception& error) {
@@ -1303,21 +1403,23 @@ bool EditorApplication::saveDraft(
 }
 
 void EditorApplication::acceptManagedSave(
-    const std::filesystem::path& cachedProjectPath,
-    std::optional<std::uint64_t> worldRevision) {
+    const std::filesystem::path& verifiedProject,
+    const WorldSnapshot& published, std::uint64_t worldRevision) {
     if (!managedTarget_) {
         throw std::logic_error(
             "Only a managed editor session can accept a remote save");
     }
-    if (cachedProjectPath.empty()) {
-        throw std::invalid_argument(
-            "Managed editor cache path must not be empty");
+    if (verifiedProject.empty() || !published.world) {
+        throw std::invalid_argument("A managed receipt must identify the published layout");
     }
-    projectPath_ = cachedProjectPath;
-    if (worldRevision) managedBaseRevision_ = worldRevision;
+    if (managedBaseRevision_ && (worldRevision == 0 || worldRevision - 1 != *managedBaseRevision_)) {
+        throw std::invalid_argument("The receipt does not advance this managed layout");
+    }
+    projectPath_ = verifiedProject;
+    managedBaseRevision_ = worldRevision;
     localSight_.reset();
-    savedWorld_ = store_.snapshot().world;
-    managedWorldReloadRequired_ = false;
+    savedWorld_ = published.world;
+    managedWorldReloadRequired_ = liveRuntime_ && liveRuntime_->worldRevision > worldRevision;
     lastError_.clear();
     invalidateRenderFrame();
 }
@@ -1336,13 +1438,14 @@ bool EditorApplication::managedWorldReloadRequired() const {
 
 namespace {
 
-// Ordered maps let unchanged geometry pass in linear time. Look up the writer
-// only for changed records, including deletion and independent creation.
-template<typename Edit, typename Key, typename Value>
+// All collections iterate in key order. Look up the writer only for changed
+// records, including deletion and independent creation.
+template<typename Edit, typename Collection>
 void appendDraftChanges(
     WorldTransaction& transaction, const std::string& category,
-    const std::map<Key, Value>& base, const std::map<Key, Value>& draft,
-    const std::map<Key, Value>& writer) {
+    const Collection& base, const Collection& draft, const Collection& writer) {
+    using Key = typename Collection::key_type;
+    using Value = typename Collection::mapped_type;
     auto previous = base.begin();
     auto edited = draft.begin();
     while (previous != base.end() || edited != draft.end()) {
@@ -1386,7 +1489,9 @@ WorldTransaction draftChanges(
         }
         changes.edits.emplace_back(SetPropertyBoundaryEdit{draft.propertyBoundary});
     }
-    appendDraftChanges<SetVoxelEdit>(changes, "voxel", base.voxels, draft.voxels, writer.voxels);
+    if (!base.voxels.sharesStorageWith(draft.voxels)) {
+        appendDraftChanges<SetVoxelEdit>(changes, "voxel", base.voxels, draft.voxels, writer.voxels);
+    }
     appendDraftChanges<SetSurfaceEdit>(changes, "surface", base.surfaces, draft.surfaces, writer.surfaces);
     appendDraftChanges<SetEntityEdit>(changes, "entity", base.entities, draft.entities, writer.entities);
     appendDraftChanges<SetLabelEdit>(changes, "label", base.labels, draft.labels, writer.labels);
@@ -1423,6 +1528,7 @@ bool EditorApplication::reviewManagedWorld(
         auto nextRuntime = std::make_shared<const EditorLiveRuntimeSnapshot>(*writer);
         projectPath_ = verifiedProject;
         store_ = std::move(next);
+        saveBuffer_.reset();
         savedWorld_ = base;
         editor_.worldReloaded();
         liveRuntime_ = std::move(nextRuntime);
@@ -1432,10 +1538,7 @@ bool EditorApplication::reviewManagedWorld(
         runtimeResyncRequired_ = false;
         managedWorldReloadRequired_ = false;
         localWriterReachable_ = true;
-        lightingEngine_.reset();
-        lightingWorld_.reset();
-        lightingTimeNs_ = -1;
-        lightingStates_.clear();
+        resetLighting();
         clearInput();
         invalidateRenderFrame();
         lastError_.clear();
@@ -1511,19 +1614,17 @@ void EditorApplication::fixedUpdate(double deltaSeconds) {
     if (editor_.status().simulationPlaying) {
         editor_.advanceSimulation(static_cast<std::int64_t>(
             std::llround(deltaSeconds * 1'000'000'000.0)));
+        // A throttled or hidden viewport may skip an entire gaze change.
+        // Advance the controller on each playback tick, without building a scene.
+        refreshLighting(store_.snapshot());
         changed = true;
     }
     if (changed) invalidateRenderFrame();
 }
 
 void EditorApplication::resizeViewport(int width, int height) {
-    width = std::max(1, width);
-    height = std::max(1, height);
-    if (width != viewportWidth_ || height != viewportHeight_) {
-        viewportWidth_ = width;
-        viewportHeight_ = height;
-        invalidateRenderFrame();
-    }
+    viewportWidth_ = std::max(1, width);
+    viewportHeight_ = std::max(1, height);
 }
 
 int EditorApplication::viewportWidth() const {
@@ -1785,44 +1886,41 @@ void EditorApplication::primaryAction(
     invalidateRenderFrame();
 }
 
-std::uint64_t EditorApplication::cameraHash() const {
-    const EditorCamera& camera = editor_.camera();
-    std::uint64_t result = 1469598103934665603ULL;
-    const auto combine = [&result](double value) {
-        result ^= std::bit_cast<std::uint64_t>(value);
-        result *= 1099511628211ULL;
-    };
-    combine(camera.position.x);
-    combine(camera.position.y);
-    combine(camera.position.z);
-    combine(camera.rotationEulerDegrees.x);
-    combine(camera.rotationEulerDegrees.y);
-    combine(camera.rotationEulerDegrees.z);
-    combine(camera.horizontalFovDegrees);
-    combine(camera.nearM);
-    combine(camera.farM);
-    result ^= static_cast<std::uint64_t>(
-        static_cast<std::uint32_t>(viewportWidth_));
-    result *= 1099511628211ULL;
-    result ^= static_cast<std::uint64_t>(
-        static_cast<std::uint32_t>(viewportHeight_));
-    return result;
+void EditorApplication::setVoxelInstancing(bool enabled) {
+    if (voxelInstancing_ == enabled) return;
+    voxelInstancing_ = enabled;
+    cachedFrame_.reset();
+    renderedWorld_.reset();
+    invalidateRenderFrame();
 }
 
 const EditorSceneFrame& EditorApplication::renderFrame() {
     const WorldSnapshot current = store_.snapshot();
-    const std::uint64_t currentCameraHash = cameraHash();
-    if (renderFrameDirty_
+    const auto& status = editor_.status();
+    const auto& camera = editor_.camera();
+    const bool hasSelection = status.selection || !status.selectedVertexRefs.empty();
+    const bool sceneChanged = renderFrameDirty_
         || !cachedFrame_
         || renderedWorld_ != current.world
-        || cachedFrame_->playbackTimeNs
-            != editor_.status().playbackTimeNs
-        || cachedCameraHash_ != currentCameraHash
-        || cachedSelectionMode_ != editor_.status().selectionMode) {
-        rebuildRenderFrame();
+        || cachedFrame_->playbackTimeNs != status.playbackTimeNs
+        || cachedSelectionMode_ != status.selectionMode
+        || cachedHasSelection_ != hasSelection;
+    const bool poseChanged = !cachedFrame_
+        || !samePoseVector(cachedFrame_->cameraOrigin, camera.position)
+        || !samePoseVector(cachedFrame_->camera.rotationEulerDegrees, camera.rotationEulerDegrees);
+    if (sceneChanged || poseChanged
+        || cachedFrame_->viewportWidth != viewportWidth_
+        || cachedFrame_->viewportHeight != viewportHeight_
+        || cachedFrame_->camera.horizontalFovDegrees != camera.horizontalFovDegrees
+        || cachedFrame_->camera.nearM != camera.nearM
+        || cachedFrame_->camera.farM != camera.farM) {
+        // Selection highlights and live evidence can change independently
+        // of the immutable world and simulation clock.
+        const bool projectionOnly = !sceneChanged && !poseChanged && !hasSelection && !liveRuntime_;
+        rebuildRenderFrame(current, projectionOnly);
         renderedWorld_ = current.world;
-        cachedCameraHash_ = currentCameraHash;
-        cachedSelectionMode_ = editor_.status().selectionMode;
+        cachedSelectionMode_ = status.selectionMode;
+        cachedHasSelection_ = hasSelection;
     }
     return *cachedFrame_;
 }
@@ -1831,8 +1929,19 @@ void EditorApplication::invalidateRenderFrame() {
     renderFrameDirty_ = true;
 }
 
-void EditorApplication::refreshLighting(
-    const WorldSnapshot& current) {
+void EditorApplication::resetLighting() {
+    lightingEngine_.reset();
+    lightingWorld_.reset();
+    lightingTimeNs_ = -1;
+}
+
+void EditorApplication::refreshLighting(const WorldSnapshot& current) {
+    // Only synthetic entities participate in local playback. Keep the full
+    // conversion for authored surfaces too, as it validates their outlines.
+    if (current.world->entities.empty() && current.world->surfaces.empty()) {
+        resetLighting();
+        return;
+    }
     const std::int64_t playbackTimeNs =
         std::max<std::int64_t>(
             0, editor_.status().playbackTimeNs);
@@ -1845,7 +1954,6 @@ void EditorApplication::refreshLighting(
             visibilityWorldForSpatial(*current.world));
         lightingWorld_ = current.world;
         lightingTimeNs_ = -1;
-        lightingStates_.clear();
     }
     if (lightingTimeNs_ == playbackTimeNs) return;
 
@@ -1861,15 +1969,25 @@ void EditorApplication::refreshLighting(
             lightingEngine_->world(),
             playbackTimeNs)));
     static_cast<void>(lightingEngine_->settleAt(timeMs));
-    lightingStates_ = lightingEngine_->lightStates();
     lightingTimeNs_ = playbackTimeNs;
 }
 
-void EditorApplication::rebuildRenderFrame() {
-    const WorldSnapshot current = store_.snapshot();
+void EditorApplication::rebuildRenderFrame(
+    const WorldSnapshot& current, bool projectionOnly) {
     refreshLighting(current);
     if (!cachedFrame_) cachedFrame_.emplace();
     EditorSceneFrame& frame = *cachedFrame_;
+    // Compact corners already incorporate view rotation. Portable geometry
+    // only depends on the camera origin. Both share the immutable grid.
+    const bool sameRotation = samePoseVector(
+        frame.camera.rotationEulerDegrees, editor_.camera().rotationEulerDegrees);
+    const bool reuseGrid = renderedWorld_
+        && renderedWorld_->voxels.sharesStorageWith(current.world->voxels)
+        && samePoseVector(frame.cameraOrigin, editor_.camera().position)
+        && (!frame.voxelInstances || sameRotation);
+    const bool staticBatch = reuseGrid && sameRotation
+        && frame.triangles.size() == voxelTriangles_ && frame.lines.size() == gridAndVoxelLines_;
+    renderedWorld_.reset(); // Never reuse a partially rebuilt frame after an exception.
     frame.version = nextFrameVersion_++;
     frame.worldRevision = current.revision;
     frame.playbackTimeNs = editor_.status().playbackTimeNs;
@@ -1877,13 +1995,20 @@ void EditorApplication::rebuildRenderFrame() {
     frame.viewportHeight = viewportHeight_;
     frame.camera = editor_.camera();
     frame.cameraOrigin = frame.camera.position;
-    // Camera motion and playback rebuild this frame at up to the fixed 120 Hz
-    // input rate. Reuse the geometric batch storage so those steady updates do
-    // not repeatedly return and reacquire the same large heap blocks.
-    frame.triangles.clear();
-    frame.lines.clear();
+    if (reuseGrid) {
+        frame.triangles.resize(voxelTriangles_);
+        frame.lines.resize(gridAndVoxelLines_);
+    } else {
+        frame.triangles.clear();
+        frame.lines.clear();
+        appendGridAndVoxels(frame, current.world->voxels, voxelInstancing_);
+        frame.voxelBatchVersion = frame.voxelInstances ? frame.version : 0;
+        voxelTriangles_ = frame.triangles.size();
+        gridAndVoxelLines_ = frame.lines.size();
+    }
     frame.overlays.clear();
-    frame.lightZoneStates = lightingStates_;
+    if (lightingEngine_) frame.lightZoneStates = lightingEngine_->lightStates();
+    else frame.lightZoneStates.clear();
     // An event can advance the live configuration before the operator has
     // reviewed the new geometry. Never map those coordinates onto old walls.
     frame.liveRuntime.reset();
@@ -1894,40 +2019,6 @@ void EditorApplication::rebuildRenderFrame() {
     }
     frame.managedReadOnly = readOnly();
     frame.runtimeResyncRequired = runtimeResyncRequired_;
-
-    constexpr int gridRadius = 20;
-    for (int offset = -gridRadius; offset <= gridRadius; ++offset) {
-        const EditorRgba color = offset == 0
-            ? EditorRgba{52, 76, 95, 255} : kGrid;
-        frame.lines.push_back({{
-            sceneVertex(
-                {static_cast<double>(offset), 0.0, -gridRadius},
-                frame.cameraOrigin, color),
-            sceneVertex(
-                {static_cast<double>(offset), 0.0, gridRadius},
-                frame.cameraOrigin, color),
-        }});
-        frame.lines.push_back({{
-            sceneVertex(
-                {-gridRadius, 0.0, static_cast<double>(offset)},
-                frame.cameraOrigin, color),
-            sceneVertex(
-                {gridRadius, 0.0, static_cast<double>(offset)},
-                frame.cameraOrigin, color),
-        }});
-    }
-    frame.lines.push_back({{
-        sceneVertex({0.0, 0.002, 0.0}, frame.cameraOrigin, kAxisX),
-        sceneVertex({2.0, 0.002, 0.0}, frame.cameraOrigin, kAxisX),
-    }});
-    frame.lines.push_back({{
-        sceneVertex({0.0, 0.002, 0.0}, frame.cameraOrigin, kAxisY),
-        sceneVertex({0.0, 2.0, 0.0}, frame.cameraOrigin, kAxisY),
-    }});
-    frame.lines.push_back({{
-        sceneVertex({0.0, 0.002, 0.0}, frame.cameraOrigin, kAxisZ),
-        sceneVertex({0.0, 0.002, 2.0}, frame.cameraOrigin, kAxisZ),
-    }});
 
     const std::optional<std::string>& selection =
         editor_.status().selection;
@@ -1942,11 +2033,6 @@ void EditorApplication::rebuildRenderFrame() {
     const bool fillDerivedFaces =
         editor_.status().selectionMode
         != EditorSelectionMode::Object;
-    for (const auto& [key, voxel] : current.world->voxels) {
-        if (voxel.occupancy < 0.5F) continue;
-        appendBox(
-            frame, voxelBounds(key), semanticColor(voxel.semantic), false);
-    }
     for (const auto& [id, surface] : current.world->surfaces) {
         if (!surface.active
             || surface.vertices.size() < 3) {
@@ -2001,10 +2087,9 @@ void EditorApplication::rebuildRenderFrame() {
         const bool objectSelected =
             !hidden && selection && *selection == id
             && selectedForEntity.empty();
-        const auto lightStateEntry =
-            lightingStates_.find(id);
+        const auto lightStateEntry = frame.lightZoneStates.find(id);
         const LightState lightState =
-            lightStateEntry == lightingStates_.end()
+            lightStateEntry == frame.lightZoneStates.end()
             ? LightState::Off : lightStateEntry->second;
         const EditorRgba baseColor =
             entity.kind == EntityKind::LightZone
@@ -2103,16 +2188,18 @@ void EditorApplication::rebuildRenderFrame() {
             });
         }
     }
+    // Merge in authored map order without changing the live overlay order.
+    // The frame owns the immutable runtime snapshot for the lifetime of these views.
+    std::vector<std::string_view> liveZoneIds;
+    if (frame.liveRuntime && !current.world->lightZones.empty()) {
+        liveZoneIds.reserve(frame.liveRuntime->zones.size());
+        for (const auto& zone : frame.liveRuntime->zones) liveZoneIds.emplace_back(zone.id);
+        std::sort(liveZoneIds.begin(), liveZoneIds.end());
+    }
+    auto liveZone = liveZoneIds.begin();
     for (const auto& [id, zone] : current.world->lightZones) {
-        const bool hasLiveZone =
-            frame.liveRuntime
-            && std::any_of(
-                frame.liveRuntime->zones.begin(),
-                frame.liveRuntime->zones.end(),
-                [&](const EditorLiveZoneState& state) {
-                    return state.id == id;
-                });
-        if (hasLiveZone) continue;
+        while (liveZone != liveZoneIds.end() && *liveZone < id) ++liveZone;
+        if (liveZone != liveZoneIds.end() && *liveZone == id) continue;
         const EditorRgba color = zone.confirmed
             ? EditorRgba{75, 151, 174, 205}
             : kUnconfirmedSection;
@@ -2451,6 +2538,12 @@ void EditorApplication::rebuildRenderFrame() {
                 ? kLiveCameraOffline : kLiveCameraOnline,
             status.str(),
         });
+    }
+    // A grid-only draw can also survive an unrelated world edit. Require
+    // both frames to be free of extra vertices, including live sight lines.
+    if (!projectionOnly && (!staticBatch
+        || frame.triangles.size() != voxelTriangles_ || frame.lines.size() != gridAndVoxelLines_)) {
+        frame.vertexBatchVersion = frame.version;
     }
     renderFrameDirty_ = false;
 }

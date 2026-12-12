@@ -9,16 +9,20 @@
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -204,6 +208,86 @@ void testWorldHistory() {
                 && branch.world->labels.at("note") == "branch"
                 && retained.world->voxels.contains(key),
             "reset must replace history without invalidating external snapshots");
+}
+
+void testPagedVoxelHistory() {
+    static_assert(std::forward_iterator<lumen::VoxelGrid::const_iterator>);
+    static_assert(std::is_const_v<std::remove_reference_t<
+        decltype(*std::declval<lumen::VoxelGrid&>().begin())>>);
+    lumen::SpatialWorld world;
+    auto& grid = world.voxels;
+    std::map<lumen::VoxelKey, lumen::VoxelCell> reference;
+    const auto verify = [&] {
+        require(grid.size() == reference.size(), "voxel count changed");
+        auto actual = grid.begin();
+        for (const auto& [key, value] : reference) {
+            require(actual != grid.end() && actual->first == key && actual->second == value,
+                    "voxel traversal must match canonical map order across page boundaries");
+            require(grid.at(key) == value && grid.find(key) == actual, "voxel lookup changed");
+            ++actual;
+        }
+        require(actual == grid.end(), "unexpected trailing voxels");
+    };
+    // Reverse, sparse and interleaved records exercise page splits independently
+    // of chunk density. Each precision participates at a shared signed origin.
+    std::vector<lumen::VoxelKey> keys;
+    for (int i = 0; i < 3072; ++i) {
+        const int j = i < 1024 ? 1023 - i : (i * 1709) % 2048;
+        lumen::VoxelKey key{{i < 1024 ? -5 : j - 1024, i < 1024 ? -2 : -3, 7,
+            static_cast<lumen::PrecisionLevel>(i % 3)}, static_cast<std::uint16_t>(j)};
+        lumen::VoxelCell value;
+        value.lastObservedRevision = static_cast<std::uint64_t>(i + 1);
+        const auto [record, added] = grid.emplace(key, value);
+        require(added && record->first == key && record->second == value, "insert returned wrong cell");
+        keys.push_back(key);
+        reference.emplace(key, value);
+    }
+    verify();
+    const auto retained = grid;
+    for (const auto& key : keys) {
+        const auto [found, inserted] = grid.emplace(key, lumen::VoxelCell{});
+        require(!inserted && found->second == reference.at(key), "duplicate changed a voxel");
+    }
+    require(grid.sharesStorageWith(retained), "read-only and duplicate operations must share data");
+    const auto first = reference.begin()->first;
+    const auto last = reference.rbegin()->first;
+    lumen::InMemoryWorldStore store(world);
+    auto label = store.apply({"label", "test", 0, {lumen::SetLabelEdit{"note", "private"}}});
+    require(label.world->voxels.sharesStorageWith(retained), "a label must not copy voxel data");
+    auto changed = grid.at(first);
+    changed.locked = true;
+    const auto painted = store.apply({"paint", "test", 1, {
+        lumen::SetVoxelEdit{first, changed}, lumen::SetVoxelEdit{last, std::nullopt}}});
+    require(painted.world->voxels.at(first).locked && !painted.world->voxels.contains(last)
+                && !label.world->voxels.at(first).locked && label.world->voxels.contains(last),
+            "a multi-page edit must leave the prior snapshot alone");
+    const auto unchanged = keys.front();
+    require(&painted.world->voxels.at(unchanged) == &retained.at(unchanged),
+            "distant unmodified cells must still share storage");
+    store.undo();
+    const auto branch = store.apply({"erase", "test", 2, {lumen::SetVoxelEdit{first, std::nullopt}}});
+    require(branch.revision == painted.revision && !store.canRedo()
+                && !branch.world->voxels.contains(first) && branch.world->voxels.contains(last)
+                && painted.world->voxels.at(first).locked,
+            "a new branch must coexist with the saved redo snapshot");
+    for (std::size_t i = 0; i < keys.size(); i += 2) {
+        grid.erase(keys[i]);
+        grid.erase(keys[i]);
+        reference.erase(keys[i]);
+    }
+    verify();
+    for (std::size_t i = 1; i < keys.size(); i += 2) grid.erase(keys[i]);
+    require(grid.empty() && grid.begin() == grid.end() && retained.size() == keys.size(),
+            "erasing the last page must not invalidate copied worlds");
+    bool missing = false;
+    try { static_cast<void>(grid.at(first)); }
+    catch (const std::out_of_range&) { missing = true; }
+    require(missing, "lookup of an erased cell must fail");
+    grid.set(first, changed);
+    auto moved = std::move(grid);
+    grid.set(last, changed);
+    require(moved.at(first).locked && grid.contains(last) && !retained.at(first).locked,
+            "a moved grid and a reused source must be independent");
 }
 
 void testSurfaceGeometryValidation() {
@@ -403,6 +487,65 @@ void testProjectVoxelScaleValidation() {
     std::filesystem::remove_all(path);
 }
 
+void testReusableDraftEncoding() {
+    static_assert(!std::is_copy_constructible_v<lumen::WorldSaveBuffer>);
+    static_assert(!std::is_copy_assignable_v<lumen::WorldSaveBuffer>);
+    static_assert(!std::is_move_constructible_v<lumen::WorldSaveBuffer>);
+    static_assert(!std::is_move_assignable_v<lumen::WorldSaveBuffer>);
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto root = std::filesystem::temp_directory_path()
+        / ("lumen-draft-encoding-" + std::to_string(nonce));
+    require(std::filesystem::create_directory(root), "expected a private draft fixture");
+    const auto draft = root / "first.lumenworld";
+    const auto second = root / "second.lumenworld";
+    const auto file = draft / "chunks" / "voxels.lvx";
+    const auto key = lumen::addressFor({-0.25, 0.5, 4.0}).key;
+    lumen::InMemoryWorldStore store;
+    lumen::WorldSaveBuffer buffer;
+    auto paint = [&](float occupancy) {
+        lumen::VoxelCell cell;
+        cell.occupancy = occupancy;
+        return store.apply({"paint", "test", 0, {lumen::SetVoxelEdit{key, cell}}});
+    };
+    const auto branch = paint(0.25F);
+    lumen::WorldProjectStore::save(draft, branch, &buffer);
+    const auto rename = store.apply({"rename", "test", 0, {
+        lumen::SetLabelEdit{"name", "bedroom"}}});
+    lumen::WorldProjectStore::save(draft, rename, &buffer);
+    const auto size = std::filesystem::file_size(file);
+    {
+        std::ofstream damaged(file, std::ios::binary | std::ios::trunc);
+        damaged << std::string(static_cast<std::size_t>(size), 'x');
+    }
+    lumen::WorldProjectStore::save(draft, rename, &buffer);
+    require(lumen::WorldProjectStore::load(draft).voxels.at(key).occupancy == 0.25F,
+            "warm saves must compare actual bytes, even when the file size is unchanged");
+    static_cast<void>(store.undo());
+    static_cast<void>(store.undo());
+    const auto replacement = paint(0.75F);
+    require(replacement.revision == branch.revision, "test requires a reused revision");
+    const auto blocked = std::filesystem::path(file.string() + ".tmp");
+    std::filesystem::create_directory(blocked);
+    bool failed = false;
+    try { lumen::WorldProjectStore::save(draft, replacement, &buffer); }
+    catch (const std::runtime_error&) { failed = true; }
+    require(failed && lumen::WorldProjectStore::load(draft).voxels.at(key).occupancy == 0.25F,
+            "failed publication must preserve the previous draft");
+    std::filesystem::remove(blocked);
+    lumen::WorldProjectStore::save(draft, replacement, &buffer);
+    lumen::WorldProjectStore::save(second, replacement, &buffer);
+    require(lumen::WorldProjectStore::load(draft).voxels.at(key).occupancy == 0.75F
+                && lumen::WorldProjectStore::load(second).voxels.at(key).occupancy == 0.75F,
+            "same-revision branches, retries and a fresh directory must use the latest cells");
+    lumen::WorldProjectStore::save(draft, store.undo(), &buffer);
+    require(lumen::WorldProjectStore::load(draft).voxels.empty(),
+            "empty drafts must drop the prior encoding");
+    lumen::WorldProjectStore::save(draft, branch, &buffer);
+    require(lumen::WorldProjectStore::load(draft).voxels.at(key).occupancy == 0.25F,
+            "a retained branch must remain independently serializable");
+    std::filesystem::remove_all(root);
+}
+
 void testProjectSaveRecoveryAndFailure() {
     const std::filesystem::path root =
         std::filesystem::temp_directory_path() / "lumen_world_save_recovery";
@@ -459,10 +602,14 @@ void testProjectSaveRecoveryAndFailure() {
             "an interrupted first save must allow retry");
 
     lumen::WorldProjectStore::save(project, oldSnapshot);
+    lumen::SpatialEntity chair;
+    chair.id = "chair";
+    chair.closedBounds = {{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}};
     const lumen::WorldSnapshot nextSnapshot = store.apply({
         "next-generation", "editor", 0,
         {
             lumen::SetLabelEdit{"generation", "new"},
+            lumen::SetEntityEdit{chair.id, chair},
             lumen::SetVoxelEdit{lumen::addressFor({1.0, 0.0, 0.0}).key, cell},
         },
     });
@@ -477,19 +624,26 @@ void testProjectSaveRecoveryAndFailure() {
 
     // Recreate abrupt termination at every canonical publication boundary,
     // including the fully committed manifest before journal cleanup.
-    for (const bool legacyStaging : {false, true}) {
+    enum class Journal { LegacyStaging, BackupOnly, ChangedRecords };
+    for (const auto format : {Journal::LegacyStaging, Journal::BackupOnly, Journal::ChangedRecords}) {
+        const bool compact = format == Journal::ChangedRecords;
         for (std::size_t published = 0; published <= files.size(); ++published) {
             std::ostringstream metadata;
-            metadata << "LUMEN_SAVE_JOURNAL 1\n";
+            metadata << "LUMEN_SAVE_JOURNAL " << (compact ? 2 : 1) << '\n';
             for (std::size_t index = 0; index < files.size(); ++index) {
                 writeFile(project / files[index],
                     index < published ? next[index] : previous[index]);
-                writeFile(project / ".save-journal" / "previous" / files[index], previous[index]);
-                if (legacyStaging) {
+                const bool unchanged = previous[index] == next[index];
+                if (!compact || !unchanged) {
+                    writeFile(project / ".save-journal" / "previous" / files[index], previous[index]);
+                }
+                if (format == Journal::LegacyStaging) {
                     writeFile(project / ".save-journal" / "next" / files[index], next[index]);
                 }
                 metadata << "1 " << std::hex << checksum(previous[index])
-                         << ' ' << checksum(next[index]) << std::dec << '\n';
+                         << ' ' << checksum(next[index]) << std::dec;
+                if (compact) metadata << ' ' << unchanged;
+                metadata << '\n';
             }
             writeFile(project / ".save-journal" / "ready", metadata.str());
             require(lumen::WorldProjectStore::schemaVersion(project) == 3,
@@ -517,7 +671,102 @@ void testProjectSaveRecoveryAndFailure() {
                 && !std::filesystem::exists(project / ".save-journal"),
             "interruption before the ready marker must preserve the old world");
 
-    // Fail the third replacement after earlier records have already changed.
+    // A renamed project does not touch voxel records. Block their temporary
+    // destination so a redundant rewrite would also fail on coarse-mtime filesystems.
+    const auto voxelTemp = project / "chunks" / "voxels.lvx.tmp";
+    std::filesystem::create_directory(voxelTemp);
+    lumen::InMemoryWorldStore renamed(initial);
+    const auto rename = renamed.apply({"rename", "editor", 0,
+        {lumen::SetLabelEdit{"generation", "renamed"}}});
+    lumen::WorldProjectStore::save(project, rename);
+    require(lumen::WorldProjectStore::load(project).labels.at("generation") == "renamed"
+                && readFile(project / files[0]) == previous[0]
+                && std::filesystem::is_directory(voxelTemp),
+            "label-only saves must retain the original voxel record");
+    lumen::WorldProjectStore::save(project, oldSnapshot);
+    std::filesystem::remove(voxelTemp);
+
+    // An unchanged canonical record is the only copy in a v2 transaction.
+    // Validate every such record before touching a partially published world.
+    const auto journal = project / ".save-journal";
+    const auto recovery = [&](bool inconsistent) {
+        std::ostringstream metadata;
+        metadata << "LUMEN_SAVE_JOURNAL 2\n";
+        for (std::size_t index = 0; index < files.size(); ++index) {
+            const bool same = previous[index] == next[index];
+            if (!same) writeFile(journal / "previous" / files[index], previous[index]);
+            metadata << "1 " << std::hex << checksum(previous[index]) << ' '
+                     << checksum(next[index]) << std::dec << ' '
+                     << (same || (index == 0 && inconsistent)) << '\n';
+        }
+        writeFile(journal / "ready", metadata.str());
+    };
+    const auto mustKeepPartial = [&] {
+        bool rejected = false;
+        try { static_cast<void>(lumen::WorldProjectStore::load(project)); }
+        catch (const std::runtime_error&) { rejected = true; }
+        require(rejected && std::filesystem::exists(journal / "ready")
+                    && readFile(project / files[0]) == next[0],
+                "incomplete recovery inputs must fail before modifying any canonical record");
+    };
+    writeFile(project / files[0], next[0]);
+    // A damaged existence flag must not turn an update into a deletion,
+    // even after recovery has already discovered another unpublished file.
+    for (const int version : {1, 2}) {
+        enum class Missing { PriorDigest, PriorBackup, ForeignTarget };
+        for (const auto situation : {Missing::PriorDigest, Missing::PriorBackup,
+                                    Missing::ForeignTarget}) {
+            std::ostringstream metadata;
+            metadata << "LUMEN_SAVE_JOURNAL " << version << '\n';
+            for (std::size_t index = 0; index < files.size(); ++index) {
+                const bool label = index == 3;
+                const auto prior = label && situation != Missing::PriorDigest
+                    ? 0 : checksum(previous[index]);
+                if (!label || situation == Missing::PriorBackup) {
+                    writeFile(journal / "previous" / files[index], previous[index]);
+                }
+                metadata << !label << ' ' << std::hex << prior << ' '
+                         << checksum(next[index]) << std::dec;
+                if (version == 2) metadata << " 0";
+                metadata << '\n';
+            }
+            const auto& target = situation == Missing::ForeignTarget ? previous[3] : next[3];
+            writeFile(project / files[3], target);
+            writeFile(journal / "ready", metadata.str());
+            mustKeepPartial();
+            require(readFile(project / files[3]) == target,
+                    "a corrupt absence record must not delete the existing label file");
+            if (situation == Missing::PriorBackup) {
+                require(readFile(journal / "previous" / files[3]) == previous[3],
+                        "inconsistent rollback must retain the backup for manual recovery");
+            }
+            std::filesystem::remove_all(journal);
+        }
+    }
+    recovery(true);
+    mustKeepPartial();
+    recovery(false);
+    require(previous[4] == next[4], "recovery fixture needs an unchanged path file");
+    std::filesystem::remove(project / files[4]);
+    mustKeepPartial();
+    writeFile(project / files[4], "foreign record");
+    mustKeepPartial();
+    writeFile(project / files[4], previous[4]);
+    writeFile(journal / "previous" / files[3], "damaged label backup");
+    mustKeepPartial();
+    writeFile(journal / "previous" / files[3], previous[3]);
+    require(lumen::WorldProjectStore::load(project).voxels.size() == 1
+                && !std::filesystem::exists(journal),
+            "repairing missing recovery inputs must allow a clean rollback");
+
+    // A process can stop after disarming a completed rollback, leaving a
+    // partial backup directory. No marker means no further rollback is needed.
+    writeFile(journal / "previous" / files[0], previous[0]);
+    require(lumen::WorldProjectStore::load(project).labels == initial.labels
+                && !std::filesystem::exists(journal),
+            "a partially cleaned disarmed journal must not block reopening");
+
+    // Fail the entity replacement after earlier records have already changed.
     // Its untouched old target must survive and earlier replacements roll back.
     std::filesystem::create_directory(project / "entities.lve.tmp");
     bool failed = false;
@@ -1303,6 +1552,60 @@ void testSyntheticRenderer() {
         "camera rotation should be applied once to the calibrated center ray");
 }
 
+void testFusedVoxelAssessment() {
+    const auto key = lumen::addressFor({-1.0, 2.0, 0.05}).key;
+    lumen::VoxelGrid cells;
+    lumen::SpatialWorld current;
+    lumen::WorldPatchPacket evidence;
+    const auto compare = [&] {
+        auto generic = evidence;
+        for (const auto& [address, value] : cells) {
+            generic.edits.emplace_back(lumen::SetVoxelEdit{address, value});
+        }
+        const auto expected = lumen::assessPatch(generic);
+        const auto actual = lumen::assessVoxelPatch(evidence, cells, current);
+        require(actual.decision == expected.decision && actual.reasons == expected.reasons,
+                "compact and generic depth passes must share ordered evidence decisions");
+    };
+    compare();
+    cells.set(key, {});
+    compare();
+    evidence.transactionId = "depth";
+    evidence.qualifiedFrames = 30;
+    evidence.metricDepth = true;
+    evidence.confidence = 0.95;
+    evidence.evidenceSpanNs = 3'000'000'000LL;
+    compare();
+    evidence.poseStable = true;
+    compare();
+    evidence.baseRevision = std::numeric_limits<std::uint64_t>::max();
+    compare();
+    evidence.baseRevision = 0;
+    const auto rejected = [&] {
+        const auto assessment = lumen::assessVoxelPatch(evidence, cells, current);
+        require(assessment.decision == lumen::PatchDecision::Reject &&
+                    assessment.reasons == std::vector<std::string>{"protected_world_edit", "protected_voxel"},
+                "depth-only optimization must reject protected cells with the same reasons");
+    };
+    for (const auto source : {lumen::Provenance::Authored, lumen::Provenance::Imported,
+                              lumen::Provenance::Reconstructed}) {
+        lumen::VoxelCell protectedCell;
+        protectedCell.provenance = source;
+        protectedCell.locked = source == lumen::Provenance::Reconstructed;
+        current.voxels.set(key, protectedCell);
+        rejected();
+        current.voxels.erase(key);
+        cells.set(key, protectedCell);
+        rejected();
+        cells.set(key, {});
+    }
+    evidence.edits.emplace_back(lumen::SetLabelEdit{"unexpected", "extra"});
+    bool refusedMixed = false;
+    try { static_cast<void>(lumen::assessVoxelPatch(evidence, cells, current)); }
+    catch (const std::invalid_argument&) { refusedMixed = true; }
+    require(refusedMixed, "an extra generic edit must never be hidden by a depth pass");
+}
+
 void testSparseTsdfFusion() {
     lumen::SyntheticFrame frame;
     frame.width = 4;
@@ -1323,8 +1626,7 @@ void testSparseTsdfFusion() {
             "fusion must report the number of sampled rays contributing evidence");
     fusion.integrate(
         frame, {{0.05, 1.0, 0.0}, {}}, intrinsics, 8);
-    const std::map<lumen::VoxelKey, lumen::VoxelCell> voxels =
-        fusion.voxels();
+    const auto voxels = fusion.voxels();
     require(!voxels.empty(),
             "depth integration should produce sparse TSDF voxels");
     require(std::any_of(
@@ -1370,6 +1672,61 @@ void testSparseTsdfFusion() {
     require(fusion.integrate(frame, {}, intrinsics, 11) == 0
                 && fusion.voxels().empty(),
             "unsampled depth pixels must not be counted as reconstruction evidence");
+}
+
+void testSampledDepthParity() {
+    // Derive indices independently using the original dense sampling loops.
+    // Include transitions, odd sizes and final rows and columns.
+    for (const auto& [width, height] : std::array<std::pair<std::uint32_t, std::uint32_t>, 6>{
+             {{1, 1}, {159, 89}, {319, 179}, {320, 180}, {321, 181}, {1281, 721}}}) {
+        lumen::SyntheticFrame full;
+        full.width = width;
+        full.height = height;
+        full.depthM.assign(static_cast<std::size_t>(width) * height, 2.75F);
+        std::vector<float> samples;
+        std::size_t used{};
+        const auto sx = std::max(1U, width / 160U);
+        const auto sy = std::max(1U, height / 90U);
+        for (std::uint32_t y = 0; y < height; y += sy) {
+            for (std::uint32_t x = 0; x < width; x += sx) {
+                const bool valid = (x + 3 * y) % 29 == 0 || (x + sx >= width && y + sy >= height);
+                const float depth = valid ? 1.2F + 0.01F * static_cast<float>(x % 13)
+                                          : std::numeric_limits<float>::quiet_NaN();
+                if (valid) ++used;
+                full.depthM[static_cast<std::size_t>(y) * width + x] = depth;
+                samples.push_back(depth);
+            }
+        }
+        const auto grid = lumen::depthSampleGrid(width, height);
+        require(grid.size() == samples.size() && grid.stepX == sx && grid.stepY == sy,
+                "sample layout must follow original image coordinates");
+        const lumen::Pose camera{{0.25, -1.0, 0.5}, {10.0, 20.0, -5.0}};
+        const lumen::CameraIntrinsics calibration{
+            width, height, width * 1.1, height * 1.2, width * 0.49, height * 0.51, 0.05, 5.0};
+        lumen::SparseTsdfFusion dense;
+        lumen::SparseTsdfFusion packed;
+        require(dense.integrate(full, camera, calibration, 12) == used
+                && packed.integrateSamples(samples, camera, calibration, 12) == used,
+                "compact depth must count exactly the same valid rays");
+        const auto expected = dense.voxels();
+        const auto actual = packed.voxels();
+        require(std::equal(expected.begin(), expected.end(), actual.begin(), actual.end()),
+                "full and compact depth must agree on every voxel and evidence field");
+        for (const auto size : {grid.size() - 1, grid.size() + 1}) {
+            samples.resize(size, 2.0F);
+            bool rejected = false;
+            try { packed.integrateSamples(samples, camera, calibration, 13); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            const auto current = packed.voxels();
+            require(rejected && std::equal(expected.begin(), expected.end(), current.begin(), current.end()),
+                    "a truncated or extra sample must fail before accumulating any depth");
+        }
+    }
+    lumen::SparseTsdfFusion fusion;
+    bool invalid = false;
+    try { fusion.integrateSamples({}, {}, {}, 1); }
+    catch (const std::invalid_argument&) { invalid = true; }
+    require(invalid && fusion.voxels().empty(), "missing dimensions cannot describe a sample grid");
 }
 
 void testSparseTsdfFusionOrderedOutputAndClear() {
@@ -3048,7 +3405,7 @@ void testPersistedValuesRejectedAtomically() {
             std::array<float*, 3> fields{&cell.tsdf, &cell.occupancy, &cell.confidence};
             *fields[static_cast<std::size_t>(field)] = value;
             lumen::SpatialWorld invalid;
-            invalid.voxels[{}] = cell;
+            invalid.voxels.set({}, cell);
             check(lumen::SetVoxelEdit{{}, cell}, invalid);
         }
     }
@@ -3056,7 +3413,7 @@ void testPersistedValuesRejectedAtomically() {
              lumen::VoxelKey{{}, 32768},
              lumen::VoxelKey{{std::numeric_limits<std::int64_t>::max(), 0, 0}, 0}}) {
         lumen::SpatialWorld invalid;
-        invalid.voxels[key] = {};
+        invalid.voxels.set(key, {});
         check(lumen::SetVoxelEdit{key, lumen::VoxelCell{}}, invalid);
     }
     for (int field = 0; field < 12; ++field) {
@@ -3211,16 +3568,18 @@ void testOccupiedVoxelVisibilityCompilation() {
     lumen::VoxelCell solid;
     solid.occupancy = 0.5F;
     for (std::uint16_t index = 0; index < 32; ++index) {
-        world.voxels[{{0, 0, 0, lumen::PrecisionLevel::Base}, index}] = solid;
+        world.voxels.set({{0, 0, 0, lumen::PrecisionLevel::Base}, index}, solid);
     }
     auto compiled = lumen::occupiedVoxelObstacles(world);
     require(compiled.size() == 1 && compiled.front().bounds.max.z == 1.6,
             "a dense chunk row must compile to one exact obstacle");
-    world.voxels.begin()->second.occupancy = 0.49F;
+    auto belowThreshold = solid;
+    belowThreshold.occupancy = 0.49F;
+    world.voxels.set(world.voxels.begin()->first, belowThreshold);
     auto mirror = solid;
     mirror.material = lumen::Material::Mirror;
-    world.voxels[{{0, 0, 0, lumen::PrecisionLevel::Base}, 16}] = mirror;
-    world.voxels[{{0, 0, 0, lumen::PrecisionLevel::Fine}, 0}] = solid;
+    world.voxels.set({{0, 0, 0, lumen::PrecisionLevel::Base}, 16}, mirror);
+    world.voxels.set({{0, 0, 0, lumen::PrecisionLevel::Fine}, 0}, solid);
     compiled = lumen::occupiedVoxelObstacles(world);
     require(compiled.size() == 4,
             "compilation must preserve gaps, material boundaries and precision");
@@ -3348,10 +3707,12 @@ int main() {
         {"thin_surface", testThinSurface},
         {"surface_geometry_validation", testSurfaceGeometryValidation},
         {"world_history", testWorldHistory},
+        {"paged_voxel_history", testPagedVoxelHistory},
         {"project_round_trip", testProjectRoundTrip},
         {"project_checksum_rejects_corruption", testProjectChecksumRejectsCorruption},
         {"project_voxel_scale_validation", testProjectVoxelScaleValidation},
         {"project_rejects_checksummed_malformed_records", testProjectRejectsChecksummedMalformedRecords},
+        {"reusable_draft_encoding", testReusableDraftEncoding},
         {"project_save_recovery_and_failure", testProjectSaveRecoveryAndFailure},
         {"person_path_sampling_and_validation",
          testPersonPathSamplingAndValidation},
@@ -3367,7 +3728,9 @@ int main() {
          testReconstructionCannotOverwriteProtectedGeometry},
         {"clutter_policy", testClutterPolicy},
         {"synthetic_renderer", testSyntheticRenderer},
+        {"fused_voxel_assessment", testFusedVoxelAssessment},
         {"sparse_tsdf_fusion", testSparseTsdfFusion},
+        {"sampled_depth_parity", testSampledDepthParity},
         {"sparse_tsdf_ordered_output_and_clear", testSparseTsdfFusionOrderedOutputAndClear},
         {"entity_transform_bounds_agreement",
          testEntityTransformBoundsAgreement},

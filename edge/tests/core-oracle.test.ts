@@ -63,6 +63,63 @@ test('the edge sends partial evidence only to an oracle that understands it', as
   }
 });
 
+test('only repeated missing frames reuse a checkpoint within one native session', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-oracle-missing-'));
+  const store = new EdgeStore(join(directory, 'edge.sqlite'));
+  const adapter = join(directory, 'oracle.mjs');
+  const trace = join(directory, 'commands.txt');
+  writeFileSync(adapter, `
+    import {appendFileSync} from 'node:fs';
+    import {createInterface} from 'node:readline';
+    createInterface({input: process.stdin}).on('line', line => {
+      const parts = line.split(' ');
+      if (parts[0] === 'PING' || parts[0] === 'RESTORE') {
+        console.log(JSON.stringify({type: 'ok', eye_observation_version: 1}));
+        return;
+      }
+      appendFileSync(${JSON.stringify(trace)}, parts[0] + '\\n');
+      const at = Number(parts[0] === 'RECONCILE' ? parts[3] : parts[1]);
+      console.log(JSON.stringify({type: 'runtime', at_ms: at, occupancy: [], zones: [],
+        checkpoint: {captured_at_ms: at, tokens: []}}));
+    });
+  `);
+  const runtime = new EdgeRuntime({edgeId: 'writer', store,
+    secrets: new SecretStore(join(directory, 'secrets'), Buffer.alloc(32, 7).toString('base64'))});
+  runtime.upsertHome({id: 'home', name: 'Home', lifecycle: 'shadow'});
+  const oracle = new NativeCoreOracle({homeId: 'home', executable: process.execPath,
+    executableArguments: [adapter], worldPath: directory, store, runtime, requestTimeoutMs: 2000});
+  t.after(() => {
+    oracle.stop(); runtime.stop(); store.close();
+    rmSync(directory, {recursive: true, force: true});
+  });
+  const missing = async (monotonicMs: number) => await oracle.submit({
+    homeId: 'home', coverage: 'missing', observations: [], monotonicMs,
+  });
+  const persisted = (at: number) =>
+    assert.deepEqual(store.coreCheckpoint('home')?.value, {captured_at_ms: at, tokens: []});
+  await oracle.start();
+  await missing(10);
+  await missing(20);
+  persisted(10);
+  await oracle.reconcile('hall', 0, 30);
+  persisted(30);
+  await missing(40);
+  persisted(40);
+  await oracle.submit({homeId: 'home', observations: [], monotonicMs: 50});
+  persisted(50);
+  await missing(60);
+  persisted(60);
+  oracle.stop();
+  await oracle.start();
+  await missing(70);
+  await missing(80);
+  persisted(70);
+  assert.deepEqual(readFileSync(trace, 'utf8').trim().split('\n'), [
+    'FRAME_UNKNOWN', 'FRAME_UNKNOWN', 'RECONCILE', 'FRAME_UNKNOWN',
+    'FRAME', 'FRAME_UNKNOWN', 'FRAME_UNKNOWN', 'FRAME_UNKNOWN',
+  ]);
+});
+
 test('idle frames retain evidence times and publish occupancy only when it changes', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'lumen-oracle-idle-'));
   const store = new EdgeStore(join(directory, 'edge.sqlite'));

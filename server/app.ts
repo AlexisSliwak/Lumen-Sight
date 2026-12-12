@@ -90,6 +90,7 @@ import {
   type EventBus,
   type HomeAccessState,
   type HomeRecord,
+  type MembershipRecord,
   type RuntimeHomeRecord,
   type WorldHome,
   type RateLimiter,
@@ -296,10 +297,32 @@ function readableWorldHome(
     }
     return home;
   }
-  const state = repository.worldAccess(homeId);
-  const actor = actorFor(request, state, signingSecret);
-  return requireHomeRole(state, actor.userId, homeId, 'viewer');
+  return repository.project(homeId, state => {
+    const actor = actorFor(request, state, signingSecret);
+    const {summary, edge, snapshotDigest} = requireHomeRole(state, actor.userId, homeId, 'viewer');
+    return {summary, edge, snapshotDigest};
+  });
 }
+
+// Only immutable repository tables can reuse a lookup. Drafts are mutable,
+// so keep the same ordered predicates for both paths. A hit is a candidate,
+// never a cached authorization or session-expiration decision.
+function accessCandidates<Row>(key: (row: Row) => string) {
+  const tables = new WeakMap<readonly Row[], Map<string, Row[]>>();
+  return (rows: readonly Row[], id: string): readonly Row[] => {
+    if (!Object.isFrozen(rows)) return rows;
+    let groups = tables.get(rows);
+    if (!groups) {
+      groups = Map.groupBy(rows, key);
+      tables.set(rows, groups);
+    }
+    return groups.get(id) ?? [];
+  };
+}
+
+const userCandidates = accessCandidates<UserRecord>(user => user.id);
+const sessionCandidates = accessCandidates<RefreshSessionRecord>(session => session.id);
+const membershipCandidates = accessCandidates<MembershipRecord>(membership => membership.userId);
 
 function actorFor(
   request: FastifyRequest,
@@ -318,7 +341,7 @@ function actorForToken(
   if (!claims) {
     throw new HttpError(401, 'unauthorized', 'Authentication is required.');
   }
-  const session = state.refreshSessions.find(
+  const session = sessionCandidates(state.refreshSessions, claims.sessionId).find(
     (candidate) =>
       candidate.id === claims.sessionId &&
       candidate.userId === claims.subject &&
@@ -327,7 +350,7 @@ function actorForToken(
   if (!session || new Date(session.expiresAt).getTime() <= Date.now()) {
     throw new HttpError(401, 'session_revoked', 'The session is no longer valid.');
   }
-  const user = state.users.find((candidate) => candidate.id === claims.subject);
+  const user = userCandidates(state.users, claims.subject).find(candidate => candidate.id === claims.subject);
   if (!user || user.disabled || !user.totpVerified) {
     throw new HttpError(401, 'account_disabled', 'The account is unavailable.');
   }
@@ -344,7 +367,7 @@ function requireHouseholdRole(
   householdId: string,
   minimum: HouseholdRole,
 ): HouseholdRole {
-  const membership = state.memberships.find(
+  const membership = membershipCandidates(state.memberships, userId).find(
     (candidate) =>
       candidate.userId === userId &&
       candidate.householdId === householdId,
@@ -355,15 +378,15 @@ function requireHouseholdRole(
   return membership.role;
 }
 
-function requireHomeRole<Home extends Pick<HomeRecord, 'summary'>>(
+function authorizedHome<Home extends Pick<HomeRecord, 'summary'>>(
   state: Pick<HomeAccessState<Home>, 'memberships' | 'homes'>,
   userId: string,
   homeId: string,
   minimum: HouseholdRole,
-): Home {
+): {home: Home; role: HouseholdRole} {
   const home = state.homes.find((candidate) => candidate.summary.id === homeId);
   if (!home) throw new HttpError(404, 'home_not_found', 'Home not found.');
-  const membership = state.memberships.find(
+  const membership = membershipCandidates(state.memberships, userId).find(
     (candidate) =>
       candidate.userId === userId &&
       candidate.householdId === home.summary.householdId,
@@ -371,7 +394,16 @@ function requireHomeRole<Home extends Pick<HomeRecord, 'summary'>>(
   if (!membership || roleRank(membership.role) < roleRank(minimum)) {
     throw new HttpError(403, 'forbidden', 'This household role is not allowed.');
   }
-  return home;
+  return {home, role: membership.role};
+}
+
+function requireHomeRole<Home extends Pick<HomeRecord, 'summary'>>(
+  state: Pick<HomeAccessState<Home>, 'memberships' | 'homes'>,
+  userId: string,
+  homeId: string,
+  minimum: HouseholdRole,
+): Home {
+  return authorizedHome(state, userId, homeId, minimum).home;
 }
 
 function lifecycleReceipt(summary: HomeSummary): Required<LifecycleReceipt> {
@@ -385,22 +417,13 @@ function lifecycleReceipt(summary: HomeSummary): Required<LifecycleReceipt> {
 }
 
 function homeSummaryFor(
-  state: Pick<HomeAccessState, 'memberships'>,
-  userId: string,
   home: Pick<HomeRecord, 'summary' | 'edge'>,
+  role: HouseholdRole,
 ): HomeSummary {
-  const membership = state.memberships.find(
-    (candidate) =>
-      candidate.userId === userId &&
-      candidate.householdId === home.summary.householdId,
-  );
-  if (!membership) {
-    throw new HttpError(403, 'forbidden', 'This household is not available.');
-  }
   return {
     ...home.summary,
     ...lifecycleReceipt(home.summary),
-    role: membership.role,
+    role,
     edgeOnline: effectiveEdge(home.edge).state === 'online',
   };
 }
@@ -1195,12 +1218,12 @@ function currentUser(
   state: Pick<ControlState, 'users' | 'memberships' | 'households'>,
   userId: string,
 ): CurrentUser {
-  const user = state.users.find((candidate) => candidate.id === userId);
+  const user = userCandidates(state.users, userId).find(candidate => candidate.id === userId);
   if (!user) throw new HttpError(404, 'user_not_found', 'User not found.');
   return {
     id: user.id,
     email: user.email,
-    memberships: state.memberships
+    memberships: membershipCandidates(state.memberships, user.id)
       .filter((membership) => membership.userId === user.id)
       .map((membership) => {
         const household = state.households.find(
@@ -1269,7 +1292,7 @@ async function idempotentMutation<T, Authorization>(
   const key = requireIdempotencyKey(request);
   const requestHash = sha256(JSON.stringify(request.body ?? null));
   if (prepare || repository.hasIdempotency(scope, key)) {
-    const replay = repository.readCommand(homeId, (state) => {
+    const replay = repository.project(homeId, (state) => {
       const actor = actorFor(request, state, signingSecret);
       authorize(state, actor);
       const existing = state.idempotency.find((candidate) =>
@@ -2148,7 +2171,7 @@ export async function createControlPlane(
       const credentialHash = typeof edgeCredential === 'string' ? sha256(edgeCredential) : undefined;
       const authorized =
         typeof edgeCredential === 'string' &&
-        repository.readCommand(homeId, (state) => {
+        repository.project(homeId, (state) => {
           const credential = state.edgeCredentials.find(
             (candidate) =>
               candidate.edgeId === edgeId &&
@@ -2472,14 +2495,14 @@ export async function createControlPlane(
   }
 
   app.get(`${API_PREFIX}/auth/account`, async request =>
-    repository.readCommand(undefined, state => {
+    repository.project(undefined, state => {
       const {user, sessionId} = signedInAccount(request, state);
       return accountOverview(state, user, sessionId, Date.now());
     }));
 
   app.get(`${API_PREFIX}/auth/export`, async request => {
     const before = stringField(recordValue(request.query) ?? {}, 'before', {optional: true});
-    return repository.readCommand(undefined, state => {
+    return repository.project(undefined, state => {
       const {user, sessionId} = signedInAccount(request, state);
       const page = activityPage(state, user.id, before);
       if (!page) throw new HttpError(409, 'export_changed', 'Activity changed. Start a new export.');
@@ -2513,7 +2536,7 @@ export async function createControlPlane(
     const password = stringField(body, 'password', {trim: false})!;
     const code = stringField(body, 'code')!;
     const review = stringField(body, 'review')!;
-    const prepared = repository.readCommand(undefined, state => signedInAccount(request, state));
+    const prepared = repository.project(undefined, state => signedInAccount(request, state));
     const denied = new HttpError(403, 'confirmation_failed', 'Check the email, password and authenticator or recovery code.');
     if (prepared.user.email !== email || !(await passwords.verify(password, prepared.user.password))) throw denied;
     return repository.mutateCommand(undefined, state => {
@@ -2535,11 +2558,12 @@ export async function createControlPlane(
     });
   });
 
-  app.get(`${API_PREFIX}/auth/whoami`, async (request) => {
-    const state = repository.accountDirectory();
-    const actor = actorFor(request, state, config.signingSecret);
-    return currentUser(state, actor.userId);
-  });
+  app.get(`${API_PREFIX}/auth/whoami`, async (request) =>
+    repository.project(undefined, state => {
+      const actor = actorFor(request, state, config.signingSecret);
+      return currentUser(state, actor.userId);
+    }),
+  );
 
   app.post(
     `${API_PREFIX}/households/:householdId/invitations`,
@@ -2665,21 +2689,23 @@ export async function createControlPlane(
     return sendMutation(reply, result);
   });
 
-  app.get(`${API_PREFIX}/homes`, async (request) => {
-    const state = repository.homeDirectory();
-    const actor = actorFor(request, state, config.signingSecret);
-    const householdIds = new Set(
-      state.memberships
-        .filter((membership) => membership.userId === actor.userId)
-        .map((membership) => membership.householdId),
-    );
-    return {
-      homes: state.homes
-        .filter((home) => householdIds.has(home.summary.householdId))
-        .map((home) => homeSummaryFor(state, actor.userId, home))
-        .sort((left, right) => left.name.localeCompare(right.name)),
-    };
-  });
+  app.get(`${API_PREFIX}/homes`, async (request) =>
+    repository.project(undefined, state => {
+      const {userId} = actorFor(request, state, config.signingSecret);
+      const roles = new Map<string, HouseholdRole>();
+      for (const membership of membershipCandidates(state.memberships, userId)) {
+        if (membership.userId === userId && !roles.has(membership.householdId)) {
+          roles.set(membership.householdId, membership.role);
+        }
+      }
+      const homes: HomeSummary[] = [];
+      for (const home of state.homes) {
+        const role = roles.get(home.summary.householdId);
+        if (role) homes.push(homeSummaryFor(home, role));
+      }
+      return {homes: homes.sort((left, right) => left.name.localeCompare(right.name))};
+    }),
+  );
 
   app.post(`${API_PREFIX}/homes`, async (request, reply) => {
     let preparedTemplate: {digest: string; configuration: AuthoredWorldConfiguration} | undefined;
@@ -2779,31 +2805,33 @@ export async function createControlPlane(
     return sendMutation(reply, result);
   });
 
-  function readViewerHome(request: FastifyRequest) {
+  function readViewerHome<T>(
+    request: FastifyRequest,
+    select: (home: RuntimeHomeRecord, role: HouseholdRole) => T,
+  ): T {
     const homeId = pathId(request, 'homeId');
-    return repository.readHomeRuntime(homeId, (state) => {
+    return repository.project(homeId, state => {
       const {userId} = actorFor(request, state, config.signingSecret);
-      const home = requireHomeRole(state, userId, homeId, 'viewer');
-      return {home, state, userId};
+      const {home, role} = authorizedHome(state, userId, homeId, 'viewer');
+      return select(home, role);
     });
   }
 
   app.get(`${API_PREFIX}/homes/:homeId`, async (request) => {
-    const {home, state, userId} = readViewerHome(request);
-    return homeSummaryFor(state, userId, home);
+    return readViewerHome(request, homeSummaryFor);
   });
 
   app.get(`${API_PREFIX}/homes/:homeId/readiness`, async (request) => {
     const homeId = pathId(request, 'homeId');
-    const state = repository.activationAccess(homeId);
-    const actor = actorFor(request, state, config.signingSecret);
-    const home = requireHomeRole(state, actor.userId, homeId, 'manager');
-    return activationReadiness(home, currentLease(home));
+    return repository.project(homeId, state => {
+      const actor = actorFor(request, state, config.signingSecret);
+      const home = requireHomeRole(state, actor.userId, homeId, 'manager');
+      return activationReadiness(home, currentLease(home));
+    });
   });
 
   app.get(`${API_PREFIX}/homes/:homeId/runtime`, async (request) => {
-    const {home, state, userId} = readViewerHome(request);
-    return runtimeSnapshot(home, homeSummaryFor(state, userId, home).role);
+    return readViewerHome(request, runtimeSnapshot);
   });
 
   app.post(
@@ -3282,15 +3310,15 @@ export async function createControlPlane(
   );
 
   app.get(`${API_PREFIX}/homes/:homeId/edge`, async (request) =>
-    effectiveEdge(readViewerHome(request).home.edge),
+    readViewerHome(request, home => effectiveEdge(home.edge)),
   );
 
   app.get(`${API_PREFIX}/homes/:homeId/cameras`, async (request) => ({
-    cameras: cameraReports(readViewerHome(request).home),
+    cameras: readViewerHome(request, cameraReports),
   }));
 
   app.get(`${API_PREFIX}/homes/:homeId/cameras/discover`, async (request) =>
-    repository.readCommand(pathId(request, 'homeId'), (state) => {
+    repository.project(pathId(request, 'homeId'), (state) => {
       const actor = actorFor(request, state, config.signingSecret);
       const home = requireHomeRole(
         state,
@@ -3719,7 +3747,7 @@ export async function createControlPlane(
   );
 
   app.get(`${API_PREFIX}/homes/:homeId/lights`, async (request) => ({
-    lights: readViewerHome(request).home.lights,
+    lights: readViewerHome(request, home => home.lights),
   }));
 
   app.post(`${API_PREFIX}/homes/:homeId/lights`, async (request, reply) => {
@@ -4022,7 +4050,7 @@ export async function createControlPlane(
   );
 
   app.get(`${API_PREFIX}/homes/:homeId/occupancy`, async (request) => ({
-    sections: readViewerHome(request).home.occupancy,
+    sections: readViewerHome(request, home => home.occupancy),
   }));
 
   async function queueOccupancyReconciliation(
@@ -4091,15 +4119,7 @@ export async function createControlPlane(
           'World snapshot size is invalid.',
         );
       }
-      let worldConfiguration: AuthoredWorldConfiguration | null = null;
-      try {
-        worldConfiguration = inspectWorldConfiguration(content);
-      } catch {
-        // The edge is the full validation authority. An uninspectable legacy
-        // bundle may remain available for recovery, but can never satisfy
-        // activation or fixture-topology gates in the control plane.
-      }
-      let preparedDigest: string | undefined;
+      let prepared: {digest: string; worldConfiguration: AuthoredWorldConfiguration | null} | undefined;
       const result = await idempotentEdgeMutation(
         request,
         repository,
@@ -4137,9 +4157,9 @@ export async function createControlPlane(
               home.summary.appliedLifecycle !== authorizedHome.summary.appliedLifecycle) {
             throw new HttpError(409, 'revision_conflict', 'Commissioning changed during upload.');
           }
+          if (!prepared?.digest) throw new Error('World snapshot preparation is missing.');
+          const {digest, worldConfiguration} = prepared;
           requireReadyReplacement(home, worldConfiguration);
-          if (!preparedDigest) throw new Error('World snapshot preparation is missing.');
-          const digest = preparedDigest;
           const changed = eventfulHome(
             home,
             'world.changed',
@@ -4178,14 +4198,22 @@ export async function createControlPlane(
               expectedWorldRevision: expected, currentWorldRevision: home.summary.worldRevision,
             });
           }
-          repository.readHomeRuntime(homeId, ({homes}) => {
+          // Only a new, current publication needs a topology inspection.
+          // An exact replay already has a durable receipt for these bytes.
+          let worldConfiguration: AuthoredWorldConfiguration | null = null;
+          try {
+            worldConfiguration = inspectWorldConfiguration(content);
+          } catch {
+            // Legacy recovery bundles cannot satisfy activation or fixture gates.
+          }
+          repository.project(homeId, ({homes}) => {
             const current = homes[0];
             if (!current || current.edge.id !== edgeId) {
               throw new HttpError(403, 'wrong_home', 'World snapshot is scoped incorrectly.');
             }
             requireReadyReplacement(current, worldConfiguration);
           });
-          preparedDigest = await snapshots.put(content);
+          prepared = {digest: await snapshots.put(content), worldConfiguration};
         }},
       );
       if (result.event) await eventBus.publish(result.event);
@@ -4199,9 +4227,10 @@ export async function createControlPlane(
     async (request) => {
       const homeId = pathId(request, 'homeId');
       requireIdempotencyKey(request);
-      const directory = repository.worldAccess(homeId);
-      const actor = actorFor(request, directory, config.signingSecret);
-      requireHomeRole(directory, actor.userId, homeId, 'manager');
+      repository.project(homeId, state => {
+        const actor = actorFor(request, state, config.signingSecret);
+        requireHomeRole(state, actor.userId, homeId, 'manager');
+      });
       throw new HttpError(
         409,
         'active_edge_required',
@@ -4235,48 +4264,42 @@ export async function createControlPlane(
       );
       try {
         const homeId = pathId(request, 'homeId');
-        const initial = repository.readHomeRuntime(homeId, (state) => {
-          const actor = actorFor(request, state, config.signingSecret);
-          const home = requireHomeRole(state, actor.userId, homeId, 'viewer');
-          return {
-            actor,
-            snapshot: runtimeSnapshot(
-              home,
-              homeSummaryFor(state, actor.userId, home).role,
-            ),
-          };
-        });
         const query = request.query as Record<string, unknown>;
         const parsedAfter = Number(query.afterSequence ?? query.after_sequence ?? 0);
         const afterSequence =
           Number.isSafeInteger(parsedAfter) && parsedAfter >= 0 ? parsedAfter : 0;
         const protobuf = socket.protocol === LIVE_PROTOBUF_SUBPROTOCOL;
         let streamSequence = afterSequence;
-        // Lease expiry is derived at read time, without an artificial event.
-        const expiredAtCursor = initial.snapshot.eventSequence === afterSequence &&
-          initial.snapshot.edge.id !== null && initial.snapshot.edge.state === 'offline';
+        const {sequence, snapshot: initial} = readViewerHome(request, (home, role) => {
+          const sequence = home.summary.eventSequence;
+          // Lease expiry is derived at read time, without an artificial event.
+          const expiredAtCursor = sequence === afterSequence && home.edge.id !== null &&
+            effectiveEdge(home.edge).state === 'offline';
+          const send = expiredAtCursor || (protobuf ? sequence !== afterSequence : sequence > afterSequence);
+          return {sequence, snapshot: send ? runtimeSnapshot(home, role) : undefined};
+        });
         if (protobuf) {
           sendSocketPayload(socket,
-            encodeLiveReady(homeId, initial.snapshot.eventSequence),
+            encodeLiveReady(homeId, sequence),
             {binary: true},
           );
-          if (afterSequence > initial.snapshot.eventSequence) {
+          if (afterSequence > sequence) {
             sendSocketPayload(socket,
               encodeLiveResyncRequired(
                 homeId,
-                initial.snapshot.eventSequence + 1,
-                initial.snapshot.eventSequence,
+                sequence + 1,
+                sequence,
                 'client_sequence_ahead',
               ),
               {binary: true},
             );
           }
-          if (initial.snapshot.eventSequence !== afterSequence || expiredAtCursor) {
-            sendSocketPayload(socket, encodeLiveSnapshot(initial.snapshot), {binary: true});
-            streamSequence = initial.snapshot.eventSequence;
+          if (initial) {
+            sendSocketPayload(socket, encodeLiveSnapshot(initial), {binary: true});
+            streamSequence = sequence;
           }
-        } else if (initial.snapshot.eventSequence > afterSequence || expiredAtCursor) {
-          sendSocketPayload(socket, JSON.stringify(toWire({snapshot: initial.snapshot})));
+        } else if (initial) {
+          sendSocketPayload(socket, JSON.stringify(toWire({snapshot: initial})));
         }
         void eventBus
           .subscribe((event) => {
@@ -4290,21 +4313,11 @@ export async function createControlPlane(
               if (closed || socket.readyState !== socket.OPEN) return;
               await repository.refresh();
               if (closed || socket.readyState !== socket.OPEN) return;
-              const snapshot = repository.readHomeRuntime(homeId, (state) => {
-                const actor = actorFor(request, state, config.signingSecret);
-                const home = requireHomeRole(
-                  state,
-                  actor.userId,
-                  homeId,
-                  'viewer',
-                );
-                return runtimeSnapshot(
-                  home,
-                  homeSummaryFor(state, actor.userId, home).role,
-                );
-              });
+              // Reauthorize even a duplicate, but don't materialize an unused snapshot.
+              const snapshot = readViewerHome(request, (home, role) =>
+                protobuf && event.sequence <= streamSequence ? undefined : runtimeSnapshot(home, role));
+              if (!snapshot) return;
               if (protobuf) {
-                if (event.sequence <= streamSequence) return;
                 const sequenceGap = event.sequence !== streamSequence + 1;
                 if (sequenceGap || snapshot.eventSequence !== event.sequence ||
                     snapshot.worldRevision !== event.worldRevision ||
@@ -4383,9 +4396,13 @@ export async function createControlPlane(
           await repository.refresh();
           const afterSequence =
             typeof message.afterSequence === 'number' ? message.afterSequence : 0;
-          const home = repository.readHome(homeId, (state) => {
+          const replay = repository.project(homeId, state => {
             const actor = actorForToken(accessToken, state, config.signingSecret);
-            return requireHomeRole(state, actor.userId, homeId, 'viewer');
+            const home = requireHomeRole(state, actor.userId, homeId, 'viewer');
+            return {
+              latestSequence: home.summary.eventSequence,
+              events: home.events.filter(event => event.sequence > afterSequence),
+            };
           });
           clearTimeout(timer);
           authenticated = true;
@@ -4393,28 +4410,26 @@ export async function createControlPlane(
             JSON.stringify(
               toWire({
                 type: 'ready',
-                homeId: home.summary.id,
-                latestSequence: home.summary.eventSequence,
+                homeId,
+                latestSequence: replay.latestSequence,
                 reconnectAfterSeconds: 720,
               }),
             ),
           );
-          for (const event of home.events.filter(
-            (candidate) => candidate.sequence > afterSequence,
-          )) {
+          for (const event of replay.events) {
             sendSocketPayload(socket, JSON.stringify(toWire(event)));
           }
           const stop = await eventBus.subscribe((event) => {
             if (
               authenticated &&
-              event.homeId === home.summary.id &&
+              event.homeId === homeId &&
               socket.readyState === socket.OPEN
             ) {
               eventQueue.enqueue(async () => {
                 if (closed || socket.readyState !== socket.OPEN) return;
                 await repository.refresh();
                 if (closed || socket.readyState !== socket.OPEN) return;
-                repository.readHome(homeId, (state) => {
+                repository.project(homeId, state => {
                   const actor = actorForToken(accessToken, state, config.signingSecret);
                   requireHomeRole(state, actor.userId, homeId, 'viewer');
                 });

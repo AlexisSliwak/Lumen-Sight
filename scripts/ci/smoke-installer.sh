@@ -61,4 +61,4 @@ DESKTOP
     )
     ;;
 esac
-test -f "$root/guide/index.html"
+bash "$(dirname -- "$0")/check-installed-guide.sh" "$root"

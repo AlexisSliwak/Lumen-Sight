@@ -2,6 +2,7 @@
 #include "lumen/world.hpp"
 #include "detail/json.hpp"
 #include "detail/project_file_lock.hpp"
+#include "detail/read_file.hpp"
 #include "detail/surface_intersection.hpp"
 
 #include <algorithm>
@@ -34,12 +35,16 @@ namespace {
 std::mutex projectStorageMutex;
 
 // Keep the manifest last: it is the commit record for these fixed schema-v3
-// paths. A journal stores complete old records until publication finishes.
+// paths. A journal protects every replaced record until publication finishes.
 constexpr std::array<const char*, 7> kWorldFileNames{
     "chunks/voxels.lvx", "surfaces.lvs", "entities.lve", "labels.lvl",
     "paths.lvp", "managed.lmc", "manifest.json",
 };
-using WorldFileContents = std::array<std::string, kWorldFileNames.size()>;
+struct WorldRecord {
+    std::string_view bytes;
+    std::uint64_t checksum{};
+};
+using WorldRecords = std::array<WorldRecord, kWorldFileNames.size()>;
 
 // std::quoted inserters can use an unchecked temporary stream internally.
 // Build the same record encoding with string operations that propagate OOM.
@@ -192,7 +197,7 @@ template <typename Value>
     return result;
 }
 
-void atomicWrite(const std::filesystem::path& path, const std::string& content) {
+void atomicWrite(const std::filesystem::path& path, std::string_view content) {
     std::filesystem::create_directories(path.parent_path());
     const std::filesystem::path temporary = detail::withSuffix(path, ".tmp");
     {
@@ -200,7 +205,9 @@ void atomicWrite(const std::filesystem::path& path, const std::string& content) 
         if (!output) {
             throw std::runtime_error("Could not write " + detail::pathToUtf8(temporary));
         }
-        output.write(content.data(), static_cast<std::streamsize>(content.size()));
+        if (!content.empty()) {
+            output.write(content.data(), static_cast<std::streamsize>(content.size()));
+        }
         output.close();
         if (!output) {
             throw std::runtime_error("Write failed for " + detail::pathToUtf8(temporary));
@@ -229,24 +236,42 @@ void atomicWrite(const std::filesystem::path& path, const std::string& content) 
     if (!input) {
         throw std::runtime_error("Could not read " + detail::pathToUtf8(path));
     }
-    std::ostringstream output;
-    output.exceptions(std::ios::badbit);
-    output << input.rdbuf();
-    if (input.bad()) {
-        throw std::runtime_error("Read failed for " + detail::pathToUtf8(path));
+    auto bytes = detail::readFileBytes(input, std::filesystem::file_size(path));
+    if (!bytes) throw std::runtime_error("Read failed for " + detail::pathToUtf8(path));
+    return std::move(*bytes);
+}
+
+// A warm save normally compares a large unchanged voxel file. Compare in
+// bounded pieces instead of materializing another serialized grid in memory.
+[[nodiscard]] bool matchesRecord(
+    const std::filesystem::path& path, std::string_view expected) {
+    if (std::filesystem::file_size(path) != expected.size()) return false;
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("Could not read " + detail::pathToUtf8(path));
+    std::array<char, 32 * 1024> block;
+    while (!expected.empty()) {
+        const auto n = std::min(block.size(), expected.size());
+        if (!input.read(block.data(), static_cast<std::streamsize>(n))) {
+            throw std::runtime_error("Read failed for " + detail::pathToUtf8(path));
+        }
+        if (expected.substr(0, n) != std::string_view(block.data(), n)) return false;
+        expected.remove_prefix(n);
     }
-    return std::move(output).str();
+    return input.peek() == std::char_traits<char>::eof() && !input.bad();
 }
 
 [[nodiscard]] bool fileHasChecksum(
     const std::filesystem::path& path, std::uint64_t checksum) {
-    return std::filesystem::is_regular_file(path)
+    return std::filesystem::is_regular_file(std::filesystem::symlink_status(path))
         && fnv1a(readText(path)) == checksum;
 }
 
 void removeSaveJournal(const std::filesystem::path& journal) {
     std::error_code ignored;
-    std::filesystem::remove_all(journal, ignored);
+    // A completed rollback no longer needs its backups. Retire the marker
+    // first so a crash during cleanup cannot leave an armed partial rollback.
+    std::filesystem::remove(journal / "ready", ignored);
+    if (!ignored) std::filesystem::remove_all(journal, ignored);
 }
 
 void recoverInterruptedSave(const std::filesystem::path& projectDirectory) {
@@ -257,26 +282,40 @@ void recoverInterruptedSave(const std::filesystem::path& projectDirectory) {
         throw std::runtime_error("World save journal is not a regular directory");
     }
     const std::filesystem::path ready = journal / "ready";
-    if (!std::filesystem::exists(ready)) {
+    const auto readyStatus = std::filesystem::symlink_status(ready);
+    if (!std::filesystem::exists(readyStatus)) {
         // Publication never begins until the complete backup has a marker.
         removeSaveJournal(journal);
         return;
     }
 
+    if (!std::filesystem::is_regular_file(readyStatus)) {
+        throw std::runtime_error("World save journal marker is not a regular file");
+    }
     std::istringstream metadata(readText(ready));
     std::string magic;
     int version{};
     if (!(metadata >> magic >> version)
-        || magic != "LUMEN_SAVE_JOURNAL" || version != 1) {
+        || magic != "LUMEN_SAVE_JOURNAL" || (version != 1 && version != 2)) {
         throw std::runtime_error("World save journal metadata is invalid");
     }
     std::array<bool, kWorldFileNames.size()> existed{};
+    std::array<bool, kWorldFileNames.size()> unchanged{};
     std::array<std::uint64_t, kWorldFileNames.size()> previousChecksums{};
     std::array<std::uint64_t, kWorldFileNames.size()> nextChecksums{};
     for (std::size_t index = 0; index < kWorldFileNames.size(); ++index) {
         if (!(metadata >> existed[index] >> std::hex
-              >> previousChecksums[index] >> nextChecksums[index] >> std::dec)) {
+              >> previousChecksums[index] >> nextChecksums[index] >> std::dec)
+            || (version == 2 && !(metadata >> unchanged[index]))) {
             throw std::runtime_error("World save journal records are truncated");
+        }
+        if (!existed[index] && (previousChecksums[index] != 0
+            || std::filesystem::exists(std::filesystem::symlink_status(
+                journal / "previous" / kWorldFileNames[index])))) {
+            throw std::runtime_error("Inconsistent missing world record");
+        }
+        if (unchanged[index] && (!existed[index] || previousChecksums[index] != nextChecksums[index])) {
+            throw std::runtime_error("Inconsistent unchanged world record");
         }
     }
     metadata >> std::ws;
@@ -286,21 +325,35 @@ void recoverInterruptedSave(const std::filesystem::path& projectDirectory) {
 
     bool committed = true;
     for (std::size_t index = 0; index < kWorldFileNames.size(); ++index) {
-        committed = committed && fileHasChecksum(
-            projectDirectory / kWorldFileNames[index], nextChecksums[index]);
+        if (!committed && existed[index] && !unchanged[index]) continue;
+        const auto target = projectDirectory / kWorldFileNames[index];
+        const bool matches = fileHasChecksum(target, nextChecksums[index]);
+        // On a failed first save only a file published by this transaction
+        // may be removed. Validate these too before restoring anything.
+        if (!existed[index] && !matches
+            && std::filesystem::exists(std::filesystem::symlink_status(target))) {
+            throw std::runtime_error("Unexpected file at a previously absent world record");
+        }
+        // An unchanged record is part of both generations and has no backup.
+        // Never begin rollback if an external change put both at risk.
+        if (unchanged[index] && !matches) {
+            throw std::runtime_error("Unchanged world record is missing or corrupt");
+        }
+        committed = committed && matches;
     }
     if (!committed) {
         // Validate every backup before restoring any record. Keep the backups
         // intact so interruption during rollback is recoverable on the next open.
-        WorldFileContents previous;
+        std::array<std::string, kWorldFileNames.size()> previous;
         for (std::size_t index = 0; index < kWorldFileNames.size(); ++index) {
-            if (!existed[index]) continue;
+            if (!existed[index] || unchanged[index]) continue;
             previous[index] = readText(journal / "previous" / kWorldFileNames[index]);
             if (fnv1a(previous[index]) != previousChecksums[index]) {
                 throw std::runtime_error("World save journal backup checksum mismatch");
             }
         }
         for (std::size_t index = 0; index < kWorldFileNames.size(); ++index) {
+            if (unchanged[index]) continue;
             const std::filesystem::path target = projectDirectory / kWorldFileNames[index];
             if (existed[index]) {
                 if (!fileHasChecksum(target, previousChecksums[index])) {
@@ -316,7 +369,7 @@ void recoverInterruptedSave(const std::filesystem::path& projectDirectory) {
 
 void publishWorldFiles(
     const std::filesystem::path& projectDirectory,
-    const WorldFileContents& contents) {
+    const WorldRecords& contents) {
     const std::filesystem::path journal = projectDirectory / ".save-journal";
     if (!std::filesystem::create_directory(journal)) {
         throw std::runtime_error("Could not acquire the world save journal");
@@ -324,30 +377,39 @@ void publishWorldFiles(
     try {
         std::ostringstream metadata;
         metadata.exceptions(std::ios::badbit | std::ios::failbit);
-        metadata << "LUMEN_SAVE_JOURNAL 1\n";
+        metadata << "LUMEN_SAVE_JOURNAL 2\n";
+        std::array<bool, kWorldFileNames.size()> unchanged{};
         for (std::size_t index = 0; index < kWorldFileNames.size(); ++index) {
             const std::filesystem::path relative = kWorldFileNames[index];
             const std::filesystem::path current = projectDirectory / relative;
-            const bool existed = std::filesystem::exists(current);
+            const auto status = std::filesystem::symlink_status(current);
+            const bool existed = std::filesystem::exists(status);
             std::uint64_t previousChecksum{};
             if (existed) {
-                if (!std::filesystem::is_regular_file(current)
-                    || std::filesystem::is_symlink(current)) {
+                if (!std::filesystem::is_regular_file(status)) {
                     throw std::runtime_error("World record is not a regular file: "
                         + detail::pathToUtf8(current));
                 }
-                const std::string previous = readText(current);
-                previousChecksum = fnv1a(previous);
-                atomicWrite(journal / "previous" / relative, previous);
+                // A matching checksum alone cannot establish byte equality.
+                unchanged[index] = matchesRecord(current, contents[index].bytes);
+                if (unchanged[index]) {
+                    previousChecksum = contents[index].checksum;
+                } else {
+                    const auto previous = readText(current);
+                    previousChecksum = fnv1a(previous);
+                    atomicWrite(journal / "previous" / relative, previous);
+                }
             }
             metadata << existed << ' ' << std::hex << previousChecksum
-                     << ' ' << fnv1a(contents[index]) << std::dec << '\n';
+                     << ' ' << contents[index].checksum << std::dec
+                     << ' ' << unchanged[index] << '\n';
         }
-        // Recovery checks the canonical files against the new digests and
-        // restores from previous/. Only the old payloads need a journal copy.
+        // The ready marker follows every backup and precedes all replacements.
         atomicWrite(journal / "ready", metadata.str());
         for (std::size_t index = 0; index < kWorldFileNames.size(); ++index) {
-            atomicWrite(projectDirectory / kWorldFileNames[index], contents[index]);
+            if (!unchanged[index]) {
+                atomicWrite(projectDirectory / kWorldFileNames[index], contents[index].bytes);
+            }
         }
     } catch (...) {
         recoverInterruptedSave(projectDirectory);
@@ -1224,7 +1286,7 @@ WorldSnapshot InMemoryWorldStore::apply(const WorldTransaction& transaction) {
                     if (!validVoxel(typed.key, *typed.value)) {
                         throw std::invalid_argument("Invalid voxel record");
                     }
-                    next->voxels[typed.key] = *typed.value;
+                    next->voxels.set(typed.key, *typed.value);
                 }
                 else next->voxels.erase(typed.key);
             } else if constexpr (std::is_same_v<Edit, SetSurfaceEdit>) {
@@ -1495,7 +1557,8 @@ std::uint32_t WorldProjectStore::schemaVersion(
 }
 
 void WorldProjectStore::save(
-    const std::filesystem::path& projectDirectory, const WorldSnapshot& snapshot) {
+    const std::filesystem::path& projectDirectory, const WorldSnapshot& snapshot,
+    WorldSaveBuffer* buffer) {
     if (!snapshot.world) {
         throw std::invalid_argument("Cannot save an empty snapshot");
     }
@@ -1510,16 +1573,26 @@ void WorldProjectStore::save(
     std::filesystem::create_directories(projectDirectory / "scenarios");
     std::filesystem::create_directories(projectDirectory / "cache" / "meshes");
 
-    std::ostringstream voxels;
-    voxels.exceptions(std::ios::badbit | std::ios::failbit);
-    voxels << std::setprecision(9);
-    for (const auto& [key, cell] : snapshot.world->voxels) {
-        voxels << key.chunk.x << ' ' << key.chunk.y << ' ' << key.chunk.z << ' '
-               << toString(key.chunk.precision) << ' ' << key.localIndex << ' '
-               << cell.tsdf << ' ' << cell.occupancy << ' ' << cell.confidence << ' '
-               << toString(cell.semantic) << ' ' << toString(cell.material) << ' '
-               << cell.lastObservedRevision << ' ' << toString(cell.provenance) << ' '
-               << cell.locked << '\n';
+    WorldSaveBuffer local;
+    auto& encoding = buffer ? *buffer : local;
+    const auto& cells = snapshot.world->voxels;
+    // Storage identity survives a label change but never a cell mutation,
+    // including undo followed by a different edit with the same revision.
+    if (cells.empty() || !encoding.source_.sharesStorageWith(cells)) {
+        std::ostringstream voxels;
+        voxels.exceptions(std::ios::badbit | std::ios::failbit);
+        voxels << std::setprecision(9);
+        for (const auto& [key, cell] : cells) {
+            voxels << key.chunk.x << ' ' << key.chunk.y << ' ' << key.chunk.z << ' '
+                   << toString(key.chunk.precision) << ' ' << key.localIndex << ' '
+                   << cell.tsdf << ' ' << cell.occupancy << ' ' << cell.confidence << ' '
+                   << toString(cell.semantic) << ' ' << toString(cell.material) << ' '
+                   << cell.lastObservedRevision << ' ' << toString(cell.provenance) << ' '
+                   << cell.locked << '\n';
+        }
+        encoding.bytes_ = std::move(voxels).str();
+        encoding.checksum_ = fnv1a(encoding.bytes_);
+        encoding.source_ = cells;
     }
 
     std::ostringstream surfaces;
@@ -1737,6 +1810,11 @@ void WorldProjectStore::save(
                     "{\n  \"schema_version\": 1,\n  \"captures\": []\n}\n");
     }
 
+    // Borrow the finished streams through publication and compute each digest once.
+    WorldRecords records{{
+        {encoding.bytes_, encoding.checksum_}, {surfaces.view()}, {entities.view()},
+        {labels.view()}, {paths.view()}, {managed.view()}, {},
+    }};
     std::ostringstream manifest;
     manifest.exceptions(std::ios::badbit | std::ios::failbit);
     manifest << "{\n"
@@ -1746,23 +1824,19 @@ void WorldProjectStore::save(
              << "  \"coordinate_system\": \"right-handed-y-up-meters\",\n"
              << "  \"revision\": " << snapshot.revision << ",\n"
              << "  \"base_voxel_size_m\": " << snapshot.world->baseVoxelSizeM << ",\n"
-             << "  \"checksums\": {\n"
-             << "    \"chunks/voxels.lvx\": \"" << std::hex << fnv1a(voxels.view()) << "\",\n"
-             << "    \"surfaces.lvs\": \"" << fnv1a(surfaces.view()) << "\",\n"
-             << "    \"entities.lve\": \"" << fnv1a(entities.view()) << "\",\n"
-             << "    \"labels.lvl\": \"" << fnv1a(labels.view()) << "\",\n"
-             << "    \"paths.lvp\": \"" << fnv1a(paths.view()) << "\",\n"
-             << "    \"managed.lmc\": \"" << fnv1a(managed.view()) << "\"\n"
-             << "  }\n"
-             << "}\n";
+             << "  \"checksums\": {\n" << std::hex;
+    for (std::size_t index = 0; index < records.size() - 1; ++index) {
+        auto& record = records[index];
+        if (index != 0) record.checksum = fnv1a(record.bytes);
+        manifest << "    \"" << kWorldFileNames[index] << "\": \"" << record.checksum
+                 << (index == records.size() - 2 ? "\"\n" : "\",\n");
+    }
+    manifest << "  }\n}\n";
+    records.back() = {manifest.view(), fnv1a(manifest.view())};
     atomicWrite(projectDirectory / "history"
         / ("revision_" + std::to_string(snapshot.revision) + ".txn"),
         "revision " + std::to_string(snapshot.revision) + "\n");
-    publishWorldFiles(projectDirectory, {
-        std::move(voxels).str(), std::move(surfaces).str(),
-        std::move(entities).str(), std::move(labels).str(),
-        std::move(paths).str(), std::move(managed).str(), std::move(manifest).str(),
-    });
+    publishWorldFiles(projectDirectory, records);
 }
 
 SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirectory) {
@@ -1788,15 +1862,15 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
         world.id = *text;
     }
 
-    const std::string voxelText = readText(projectDirectory / "chunks" / "voxels.lvx");
-    const std::string surfaceText = readText(projectDirectory / "surfaces.lvs");
-    const std::string entityText = readText(projectDirectory / "entities.lve");
-    const std::string labelText = readText(projectDirectory / "labels.lvl");
-    const std::string pathText =
+    std::string voxelText = readText(projectDirectory / "chunks" / "voxels.lvx");
+    std::string surfaceText = readText(projectDirectory / "surfaces.lvs");
+    std::string entityText = readText(projectDirectory / "entities.lve");
+    std::string labelText = readText(projectDirectory / "labels.lvl");
+    std::string pathText =
         (schemaV2 || schemaV3)
         ? readText(projectDirectory / "paths.lvp")
         : std::string{};
-    const std::string managedText =
+    std::string managedText =
         schemaV3
         ? readText(projectDirectory / "managed.lmc")
         : std::string{};
@@ -1811,7 +1885,8 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
         verifyChecksum(manifest, "managed.lmc", managedText);
     }
 
-    std::istringstream voxels(voxelText);
+    // Keep the validated bytes as each parser’s backing storage.
+    std::istringstream voxels(std::move(voxelText));
     while (voxels >> std::ws && !voxels.eof()) {
         ChunkKey chunk;
         std::string precision;
@@ -1837,7 +1912,7 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
         }
     }
 
-    std::istringstream surfaces(surfaceText);
+    std::istringstream surfaces(std::move(surfaceText));
     while (surfaces >> std::ws && !surfaces.eof()) {
         SurfacePrimitive surface;
         std::size_t count{};
@@ -1855,7 +1930,7 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
         surface.provenance = parseProvenance(provenance);
         // Each vertex needs at least three scalar characters and separators.
         // Bound allocation by the actual input before trusting a declared count.
-        if (count < 3 || count > surfaceText.size() / 6U) {
+        if (count < 3 || count > surfaces.view().size() / 6U) {
             throw std::runtime_error("Invalid surface vertex count");
         }
         surface.vertices.resize(count);
@@ -1874,7 +1949,7 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
         }
     }
 
-    std::istringstream entities(entityText);
+    std::istringstream entities(std::move(entityText));
     while (entities >> std::ws && !entities.eof()) {
         SpatialEntity entity;
         std::string kind;
@@ -1891,7 +1966,7 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
         entity.kind = parseEntityKind(kind);
         std::string meshRecord;
         readQuotedRecord(entities, meshRecord);
-        std::istringstream mesh(meshRecord);
+        std::istringstream mesh(std::move(meshRecord));
         std::size_t vertexCount{};
         mesh >> std::ws;
         if (!mesh.eof()) {
@@ -1984,7 +2059,7 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
     }
 
     if (schemaV2 || schemaV3) {
-        std::istringstream paths(pathText);
+        std::istringstream paths(std::move(pathText));
         while (paths >> std::ws && !paths.eof()) {
             std::string entityId;
             PersonPath path;
@@ -2033,7 +2108,7 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
     }
 
     if (schemaV3) {
-        std::istringstream records(managedText);
+        std::istringstream records(std::move(managedText));
         std::string line;
         std::size_t lineNumber{};
         while (readQuotedRecord(records, line)) {
@@ -2264,7 +2339,7 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
         }
     }
 
-    std::istringstream labels(labelText);
+    std::istringstream labels(std::move(labelText));
     std::string labelKey;
     std::string labelValue;
     while (labels >> std::ws && !labels.eof()) {

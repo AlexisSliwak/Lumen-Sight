@@ -17,6 +17,25 @@ export interface RtmoOptions {
   readonly inputName?: string;
 }
 
+interface InputPool {
+  readonly idle: Float32Array[];
+  trimPending: boolean;
+}
+
+function releaseInput(pool: InputPool, input: Float32Array): void {
+  input.fill(0);
+  // Keep at most 9.375 MiB idle per session. Overflow runs never wait for a slot.
+  if (pool.idle.length >= 2) return;
+  pool.idle.push(input);
+  if (pool.trimPending) return;
+  // One fixed sweep also releases surplus buffers while another camera stays busy.
+  pool.trimPending = true;
+  setTimeout(() => {
+    pool.idle.length = 0;
+    pool.trimPending = false;
+  }, 30_000).unref();
+}
+
 export async function sha256File(path: string): Promise<string> {
   const digest = createHash('sha256');
   for await (const chunk of createReadStream(path)) digest.update(chunk);
@@ -41,6 +60,7 @@ export class RtmoInference implements PoseInference {
   readonly #session: InferenceSession;
   readonly #inputName: string;
   readonly #tensorFactory: typeof Tensor;
+  readonly #inputs: InputPool = {idle: [], trimPending: false};
 
   private constructor(
     session: InferenceSession,
@@ -73,16 +93,22 @@ export class RtmoInference implements PoseInference {
     ) {
       throw new Error('RTMO inference requires one 640x640 RGB frame.');
     }
-    const input = prepareRtmoInput(frame.rgb, frame.width, frame.height);
-    const tensor = new this.#tensorFactory(
-      'float32',
-      input,
-      [1, 3, frame.height, frame.width],
-    );
-    const outputs = await this.#session.run({[this.#inputName]: tensor});
-    return decodeRtmoOutputs(
-      outputs as unknown as Readonly<Record<string, TensorLike>>,
-    );
+    checkRgbLength(frame.rgb, frame.width, frame.height);
+    const input = this.#inputs.idle.pop() ?? new Float32Array(frame.rgb.length);
+    try {
+      writeRtmoInput(frame.rgb, input);
+      const tensor = new this.#tensorFactory(
+        'float32',
+        input,
+        [1, 3, frame.height, frame.width],
+      );
+      const outputs = await this.#session.run({[this.#inputName]: tensor});
+      return decodeRtmoOutputs(
+        outputs as unknown as Readonly<Record<string, TensorLike>>,
+      );
+    } finally {
+      releaseInput(this.#inputs, input);
+    }
   }
 }
 
@@ -96,18 +122,26 @@ export function prepareRtmoInput(
   width: number,
   height: number,
 ): Float32Array {
-  const pixels = width * height;
-  if (rgb.length !== pixels * 3) {
+  checkRgbLength(rgb, width, height);
+  const result = new Float32Array(rgb.length);
+  writeRtmoInput(rgb, result);
+  return result;
+}
+
+function checkRgbLength(rgb: Uint8Array, width: number, height: number): void {
+  if (rgb.length !== width * height * 3) {
     throw new Error('RGB frame byte length does not match its dimensions.');
   }
-  const result = new Float32Array(pixels * 3);
+}
+
+function writeRtmoInput(rgb: Uint8Array, result: Float32Array): void {
+  const pixels = result.length / 3;
   for (let pixel = 0; pixel < pixels; pixel += 1) {
     const source = pixel * 3;
     result[pixel] = rgb[source + 2] ?? 0;
     result[pixels + pixel] = rgb[source + 1] ?? 0;
     result[pixels * 2 + pixel] = rgb[source] ?? 0;
   }
-  return result;
 }
 
 interface TensorLike {

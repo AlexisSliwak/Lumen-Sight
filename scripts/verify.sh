@@ -4,7 +4,8 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 configuration=${LUMEN_CONFIGURATION:-Debug}
-activation=(--build-only)
+# Package tests perform their own clean builds. Do not compile them in activation too.
+activation=(--native-only)
 while (($#)); do
   case "$1" in
     --configuration) configuration=${2:?Expected Debug or Release}; shift 2 ;;
@@ -24,12 +25,16 @@ case "$(uname -s)" in
 esac
 if [[ $(uname -s) == Linux ]]; then bash scripts/ci/test-releases.sh; fi
 bash scripts/activate.sh --configuration "$configuration" "${activation[@]}"
+pnpm install --frozen-lockfile
 cmake --build "$build" --config "$configuration" --target lumen_checks \
   --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 ctest --test-dir "$build" -C "$configuration" --output-on-failure
 
+# Studio smoke uses the generated guide and the services built by root tests.
+pnpm --dir guide-site install --frozen-lockfile
+pnpm --dir guide-site test
 for component in . edge cloud-worker desktop; do
-  if [[ $component == edge || $component == cloud-worker ]]; then
+  if [[ $component != . ]]; then
     pnpm --dir "$component" install --frozen-lockfile
   fi
   pnpm --dir "$component" run typecheck
@@ -41,7 +46,6 @@ for component in . edge cloud-worker desktop; do
     pnpm --dir "$component" test
   fi
 done
-pnpm --dir guide-site test
 
 if command -v docker >/dev/null; then
   bash scripts/ci/check-compose.sh

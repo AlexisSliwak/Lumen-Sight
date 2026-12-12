@@ -978,16 +978,14 @@ SpatialEngine::SpatialEngine(World world, EngineConfig config)
 std::vector<LightCommand> SpatialEngine::advanceBefore(Millis timeMs) {
     std::vector<LightCommand> commands =
         controller_.advanceBefore(timeMs);
-    updateFixtureRuntime(
-        timeMs, controller_.activationReasons());
+    updateFixtureRuntime();
     return commands;
 }
 
 std::vector<LightCommand> SpatialEngine::settleAt(Millis timeMs) {
     std::vector<LightCommand> commands =
         controller_.settleAt(timeMs);
-    updateFixtureRuntime(
-        timeMs, controller_.activationReasons());
+    updateFixtureRuntime();
     return commands;
 }
 
@@ -1022,8 +1020,7 @@ void SpatialEngine::setFixtureReportedState(
         runtime->second.lastReason =
             ActivationReason::ManualOverride;
     }
-    updateFixtureRuntime(
-        observedAtMs, controller_.activationReasons());
+    updateFixtureRuntime(&runtime->second);
 }
 
 void SpatialEngine::setFixtureAutomationMode(
@@ -1037,9 +1034,7 @@ void SpatialEngine::setFixtureAutomationMode(
         runtime->second.lastReason =
             ActivationReason::ManualOverride;
     }
-    updateFixtureRuntime(
-        lastFrameTimeMs_.value_or(0),
-        controller_.activationReasons());
+    updateFixtureRuntime(&runtime->second);
 }
 
 void SpatialEngine::clearOccupancy(const std::string& sectionId) {
@@ -2013,71 +2008,74 @@ ZoneSight SpatialEngine::zoneSightFrom(
     return sight;
 }
 
-void SpatialEngine::updateFixtureRuntime(
-    Millis timeMs,
-    const std::map<std::string, ActivationReason>& zoneReasons) {
-    static_cast<void>(timeMs);
-    for (const auto& [fixtureId, fixture] : world_.fixtures) {
-        FixtureRuntimeState& runtime = fixtureStates_.at(fixtureId);
-        if (!fixture.managed) {
-            runtime.desiredOn = false;
-            runtime.lastReason = ActivationReason::None;
-            continue;
-        }
-        if (runtime.automationMode == AutomationMode::ForcedOn) {
-            runtime.desiredOn = true;
-            runtime.lastReason = ActivationReason::ManualOverride;
-            continue;
-        }
-        if (runtime.automationMode == AutomationMode::ForcedOff) {
-            runtime.desiredOn = false;
-            runtime.lastReason = ActivationReason::ManualOverride;
-            continue;
-        }
-        if (runtime.automationMode
-            == AutomationMode::ExternalOverride) {
-            runtime.desiredOn =
-                runtime.reported == ReportedLightState::On;
-            runtime.lastReason = ActivationReason::ManualOverride;
-            continue;
-        }
+void SpatialEngine::updateFixtureRuntime(FixtureRuntimeState* changed) {
+    // The first accepted update also initializes forced modes on siblings.
+    // Only a controller step can change demand for more than one lamp after that.
+    if (changed && fixtureRuntimeInitialized_) {
+        applyFixtureDemand(world_.fixtures.at(changed->fixtureId), *changed);
+        return;
+    }
+    for (const auto& [id, fixture] : world_.fixtures) {
+        applyFixtureDemand(fixture, fixtureStates_.at(id));
+    }
+    fixtureRuntimeInitialized_ = true;
+}
 
-        bool desired{};
-        ActivationReason selectedReason{ActivationReason::None};
-        for (const std::string& zoneId : fixtureZoneIds_.at(fixtureId)) {
+void SpatialEngine::applyFixtureDemand(
+    const LightFixture& fixture, FixtureRuntimeState& runtime) const {
+    if (!fixture.managed) {
+        runtime.desiredOn = false;
+        runtime.lastReason = ActivationReason::None;
+        return;
+    }
+    if (runtime.automationMode == AutomationMode::ForcedOn) {
+        runtime.desiredOn = true;
+        runtime.lastReason = ActivationReason::ManualOverride;
+        return;
+    }
+    if (runtime.automationMode == AutomationMode::ForcedOff) {
+        runtime.desiredOn = false;
+        runtime.lastReason = ActivationReason::ManualOverride;
+        return;
+    }
+    if (runtime.automationMode
+        == AutomationMode::ExternalOverride) {
+        runtime.desiredOn =
+            runtime.reported == ReportedLightState::On;
+        runtime.lastReason = ActivationReason::ManualOverride;
+        return;
+    }
+
+    bool desired{};
+    ActivationReason selectedReason{ActivationReason::None};
+    for (const std::string& zoneId : fixtureZoneIds_.at(fixture.id)) {
+        const LightState state = controller_.state(zoneId);
+        if (state != LightState::On
+            && state != LightState::PendingOff) {
+            continue;
+        }
+        const auto reason = controller_.activationReason(zoneId);
+        if (reason == ActivationReason::BlindOccupancy) {
             const Zone& zone = world_.zones.at(zoneId);
-            const LightState state = controller_.state(zoneId);
-            if (state != LightState::On
-                && state != LightState::PendingOff) {
+            const auto section = world_.sections.find(zone.sectionId);
+            const bool outdoorSection = section != world_.sections.end()
+                && section->second.kind == SectionKind::OutdoorProperty;
+            if ((fixture.location == FixtureLocation::Outdoor
+                 && !fixture.inferredOccupancyEligible)
+                || (outdoorSection
+                    && fixture.location != FixtureLocation::Outdoor)) {
                 continue;
             }
-            ActivationReason reason =
-                controller_.activationReason(zoneId);
-            const auto currentReason = zoneReasons.find(zoneId);
-            if (currentReason != zoneReasons.end()) {
-                reason = currentReason->second;
-            }
-            if (reason == ActivationReason::BlindOccupancy) {
-                const auto section = world_.sections.find(zone.sectionId);
-                const bool outdoorSection = section != world_.sections.end()
-                    && section->second.kind == SectionKind::OutdoorProperty;
-                if ((fixture.location == FixtureLocation::Outdoor
-                     && !fixture.inferredOccupancyEligible)
-                    || (outdoorSection
-                        && fixture.location != FixtureLocation::Outdoor)) {
-                    continue;
-                }
-            }
-            desired = true;
-            if (selectedReason == ActivationReason::None
-                || reason == ActivationReason::DirectVisibility) {
-                selectedReason = reason;
-            }
         }
-        runtime.desiredOn = desired;
-        runtime.lastReason = desired
-            ? selectedReason : ActivationReason::None;
+        desired = true;
+        if (selectedReason == ActivationReason::None
+            || reason == ActivationReason::DirectVisibility) {
+            selectedReason = reason;
+        }
     }
+    runtime.desiredOn = desired;
+    runtime.lastReason = desired
+        ? selectedReason : ActivationReason::None;
 }
 
 FrameResult SpatialEngine::evaluate(Millis timeMs) {
@@ -2163,7 +2161,7 @@ FrameResult SpatialEngine::evaluate(Millis timeMs) {
         timeMs, demandedZones, multipliers, reasons, uncertainHolds);
     result.activationReasons = controller_.activationReasons();
     result.sectionOccupancy = occupancy;
-    updateFixtureRuntime(timeMs, reasons);
+    updateFixtureRuntime();
     result.fixtureStates = fixtureStates_;
     return result;
 }

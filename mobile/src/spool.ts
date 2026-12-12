@@ -1,5 +1,13 @@
 import {Buffer} from 'buffer';
-import {decode, encode, hash, randomId, utf8, type Platform} from './platform';
+import {
+  checkedBase64,
+  decodeWithEncoding,
+  encode,
+  hashEncoded,
+  randomId,
+  utf8,
+  type Platform,
+} from './platform';
 import {
   choice,
   integer,
@@ -123,6 +131,12 @@ interface Segment {
   sha256: string;
   frames: Frame[];
 }
+function encodeRecord(record: Json): string {
+  return Buffer.from(JSON.stringify(record), 'utf8').toString('base64');
+}
+function decodeRecord(encoded: string): Json {
+  return object(JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')) as unknown);
+}
 const segmentName = /^segment-[a-f0-9]{32}\.json$/;
 // iOS atomic writes use a UUID temporary name without the Android .tmp suffix.
 const interruptedIosWrite = /^\.rn-pending-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -184,12 +198,12 @@ export class Spool {
       0,
     );
   }
-  private async read(path: string): Promise<Uint8Array | null> {
+  private async readEncoded(path: string): Promise<string | null> {
     const v = await this.native.invoke('filesystem.read', {path});
-    return v === null ? null : decode(v);
+    return v === null ? null : checkedBase64(v);
   }
-  private async write(path: string, value: Uint8Array): Promise<void> {
-    await this.native.invoke('filesystem.write', {path, data: encode(value)});
+  private async writeEncoded(path: string, data: string): Promise<void> {
+    await this.native.invoke('filesystem.write', {path, data});
   }
   private async remove(path: string): Promise<void> {
     await this.native.invoke('filesystem.delete', {path});
@@ -216,13 +230,13 @@ export class Spool {
             segment.frames.length !== frames.length ||
             segment.frames.some((frame, index) => frame !== frames[index])
           ) {
-            const bytes = utf8(JSON.stringify({frames}));
+            const data = encodeRecord({frames});
             const file = `segment-${await randomId(this.native)}.json`;
             // A collision must never overwrite a segment owned by the old root.
-            if (await this.read(ROOT + file))
+            if ((await this.readEncoded(ROOT + file)) !== null)
               throw new Error('Capture segment identity collision.');
-            const sha256 = await hash(this.native, bytes);
-            await this.write(ROOT + file, bytes);
+            const sha256 = await hashEncoded(this.native, data);
+            await this.writeEncoded(ROOT + file, data);
             written.push(file);
             segment = {file, sha256, frames};
           }
@@ -244,7 +258,7 @@ export class Spool {
           segments: refs,
         });
       }
-      await this.write(MANIFEST, utf8(JSON.stringify({schema: 3, passes})));
+      await this.writeEncoded(MANIFEST, encodeRecord({schema: 3, passes}));
     } catch (error) {
       for (const file of written) {
         try {
@@ -271,12 +285,10 @@ export class Spool {
   }
   async open(): Promise<void> {
     await this.native.invoke('filesystem.mkdir', {path: 'capture-spool'});
-    const main = await this.read(MANIFEST);
-    const backup = main ? null : await this.read(MANIFEST + '.bak');
+    const main = await this.readEncoded(MANIFEST);
+    const backup = main === null ? await this.readEncoded(MANIFEST + '.bak') : null;
     const data = main ?? backup;
-    const root = data
-      ? object(JSON.parse(Buffer.from(data).toString('utf8')) as unknown)
-      : {schema: 2, passes: []};
+    const root = data === null ? {schema: 2, passes: []} : decodeRecord(data);
     const loaded = new Map<string, Segment>();
     let records: Pass[];
     if (root.schema === 3) {
@@ -294,12 +306,10 @@ export class Spool {
           )
             throw new Error('Invalid capture segment reference.');
           files.add(file);
-          const bytes = await this.read(ROOT + file);
-          if (!bytes || (await hash(this.native, bytes)) !== sha256)
+          const encoded = await this.readEncoded(ROOT + file);
+          if (encoded === null || (await hashEncoded(this.native, encoded)) !== sha256)
             throw new Error('Capture segment missing or corrupt; recovery stopped.');
-          const entries = list(
-            object(JSON.parse(Buffer.from(bytes).toString('utf8')) as unknown).frames,
-          );
+          const entries = list(decodeRecord(encoded).frames);
           if (
             !entries.length || entries.length > segmentSize ||
             entries.length !== integer(ref.count)
@@ -348,8 +358,8 @@ export class Spool {
     for (const p of records)
       for (const f of p.frames)
         for (const c of f.chunks) {
-          const sealed = await this.read(ROOT + c.file);
-          if (!sealed || (await hash(this.native, sealed)) !== c.sealed_sha256)
+          const sealed = await this.readEncoded(ROOT + c.file);
+          if (!sealed || (await hashEncoded(this.native, sealed)) !== c.sealed_sha256)
             throw new Error('Capture chunk missing or corrupt; recovery stopped.');
         }
     const names = list(
@@ -358,12 +368,12 @@ export class Spool {
       .map((entry) => string(entry).replaceAll('\\', '/').split('/').pop())
       .filter((name): name is string => Boolean(name));
     if (
-      !data && names.some((name) => name.endsWith('.sealed') || segmentName.test(name))
+      data === null && names.some((name) => name.endsWith('.sealed') || segmentName.test(name))
     )
       throw new Error('Capture journal missing; recovery stopped.');
     if (root.schema === 2) {
       // Retire legacy fallback before committing schema3, preventing resurrection.
-      if (backup) await this.write(MANIFEST, backup);
+      if (backup !== null) await this.writeEncoded(MANIFEST, backup);
       await this.remove(MANIFEST + '.bak');
     }
     this.records = records.map((p) => ({
@@ -429,37 +439,45 @@ export class Spool {
         (n, pass) => n + pass.frames.reduce((m, f) => m + f.byte_count, 0),
         0,
       );
-      if (!payload.length || pending + payload.length > this.limit)
+      const byteCount = payload.length;
+      if (!byteCount || pending + byteCount > this.limit)
         throw new Error('Capture spool is full or frame is empty.');
       const chunks: Chunk[] = [],
         written: string[] = [];
       try {
         for (
           let offset = 0, index = 0;
-          offset < payload.length;
+          offset < byteCount;
           offset += this.chunkSize, index++
         ) {
-          const plain = payload.subarray(offset, offset + this.chunkSize);
-          const sealed = decode(
+          // Snapshot only this chunk. Encryption and its digest must use the
+          // same bytes even if the source view changes during the native call.
+          const end = Math.min(offset + this.chunkSize, byteCount);
+          const chunk = payload.subarray(offset, end);
+          if (chunk.length !== end - offset)
+            throw new Error('Capture payload changed during storage.');
+          const plain = encode(chunk);
+          const sealed = checkedBase64(
             await this.native.invoke('crypto.encrypt', {
-              input: encode(plain),
+              input: plain,
               associated_data: encode(this.aad(id, frameId, sequence, index)),
             }),
           );
+          if (!sealed) throw new CaptureIntegrityError('Empty encrypted capture chunk.');
           const file = `${id}-${frameId}-${index}.sealed`;
-          await this.write(ROOT + file, sealed);
+          await this.writeEncoded(ROOT + file, sealed);
           written.push(file);
           chunks.push({
             file,
-            sealed_sha256: await hash(this.native, sealed),
-            plain_sha256: await hash(this.native, plain),
-            plain_bytes: plain.length,
+            sealed_sha256: await hashEncoded(this.native, sealed),
+            plain_sha256: await hashEncoded(this.native, plain),
+            plain_bytes: end - offset,
           });
         }
         p.frames.push({
           frame_id: frameId,
           sequence,
-          byte_count: payload.length,
+          byte_count: byteCount,
           cipher_version: 'device-aes-gcm-v1',
           metadata: object(JSON.parse(JSON.stringify(metadata)) as unknown),
           chunks,
@@ -494,23 +512,23 @@ export class Spool {
         throw new Error('Unsupported capture encryption.');
       const c = frame.chunks[index];
       if (!c) throw new Error('Invalid capture chunk index.');
-      const sealed = await this.read(ROOT + c.file);
-      if (!sealed || (await hash(this.native, sealed)) !== c.sealed_sha256)
+      const sealed = await this.readEncoded(ROOT + c.file);
+      if (!sealed || (await hashEncoded(this.native, sealed)) !== c.sealed_sha256)
         throw new CaptureIntegrityError('Encrypted capture integrity failure.');
-      const plain = decode(
+      const {encoded, bytes} = decodeWithEncoding(
         await this.native.invoke('crypto.decrypt', {
-          input: encode(sealed),
+          input: sealed,
           associated_data: encode(
             this.aad(pass.capture_id, frame.frame_id, frame.sequence, index),
           ),
         }),
       );
       if (
-        plain.length !== c.plain_bytes ||
-        (await hash(this.native, plain)) !== c.plain_sha256
+        bytes.length !== c.plain_bytes ||
+        (await hashEncoded(this.native, encoded)) !== c.plain_sha256
       )
         throw new CaptureIntegrityError('Capture integrity failure.');
-      return plain;
+      return bytes;
     });
   }
   acknowledge(

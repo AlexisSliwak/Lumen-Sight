@@ -16,9 +16,16 @@ RUN apt-get update \
 WORKDIR /src
 COPY CMakeLists.txt package.json ./
 COPY guide-site/package.json ./guide-site/package.json
-COPY include ./include
-COPY src ./src
+# Keep Studio, graphics and simulator edits out of the controller's build cache.
+COPY include/lumen/engine.hpp include/lumen/math.hpp include/lumen/model.hpp \
+     include/lumen/protocol.hpp include/lumen/reconstruction.hpp include/lumen/world.hpp ./include/lumen/
+COPY src/detail/filesystem_path.hpp src/detail/json.hpp src/detail/project_file_lock.hpp \
+     src/detail/read_file.hpp src/detail/sight_geometry.hpp src/detail/sight_json.hpp \
+     src/detail/surface_intersection.hpp ./src/detail/
+COPY src/engine.cpp src/protocol.cpp src/reconstruction.cpp src/voxel_grid.cpp \
+     src/world.cpp src/edge_oracle_main.cpp src/reconstruct_main.cpp ./src/
 RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DLUMEN_EDGE_TOOLS_ONLY=ON \
       -DLUMEN_BUILD_GRAPHICAL_EDITOR=OFF \
       -DBUILD_TESTING=OFF \
     && cmake --build build --target lumen_edge_oracle lumen_reconstruct --parallel 2

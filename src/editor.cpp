@@ -114,6 +114,7 @@ EditorMesh boxMesh(const Aabb& bounds) {
 EditorDerivedSelection deriveMeshSelection(
     const EditorMesh& mesh,
     const std::vector<std::uint16_t>& selectedVertices) {
+    if (selectedVertices.empty()) return {};
     std::vector<bool> selected(mesh.vertices.size(), false);
     for (const std::uint16_t vertex : selectedVertices) {
         if (vertex < selected.size()) selected[vertex] = true;

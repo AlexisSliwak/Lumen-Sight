@@ -221,8 +221,12 @@ void testPersistenceRoundTrip() {
     lumen::saveGraphicsPreferences(path, expected);
     const auto loaded = lumen::loadGraphicsPreferences(path);
     require(
-        loaded.fileFound && loaded.preferences == expected,
+        loaded.fileFound && !loaded.readFailed && loaded.preferences == expected,
         "atomic persistence should load the last complete preferences");
+    const auto unreadable = lumen::loadGraphicsPreferences(directory, expected);
+    require(unreadable.fileFound && unreadable.readFailed && !unreadable.migrated
+                && unreadable.preferences == expected && !unreadable.warnings.empty(),
+            "an unreadable file must preserve defaults and prevent automatic overwrite");
     auto temporary = path;
     temporary += ".tmp";
     require(
@@ -307,7 +311,7 @@ void testInvalidFieldsRecoverIndividually() {
             / "lumen-preferences-definitely-missing.ini",
         defaults);
     require(
-        !missing.fileFound && missing.preferences == defaults,
+        !missing.fileFound && !missing.readFailed && missing.preferences == defaults,
         "a missing preference file should quietly return defaults");
 }
 

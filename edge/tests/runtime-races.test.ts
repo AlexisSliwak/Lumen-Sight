@@ -3,6 +3,7 @@ import {EventEmitter} from 'node:events';
 import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import test, {type TestContext} from 'node:test';
 import {EdgeRuntime} from '../runtime.js';
 import type {CoreControlPort} from '../services/core-oracle.js';
@@ -240,6 +241,116 @@ test('Home Assistant disconnect and missing bootstrap entities invalidate cached
   assert.equal(light.connected, false);
   assert.equal(light.reportedState, 'unavailable');
   assert.equal(light.overrideMode, 'auto');
+});
+
+test('unchanged missing frames leave SQLite untouched but refresh live sight', t => {
+  const {runtime, store, directory} = fixture(t, false);
+  const reader = new DatabaseSync(join(directory, 'edge.sqlite'), {readOnly: true});
+  const frame = (at: number, state: 'uncertain' | 'blocked') => runtime.applyCoreFrame('home-1',
+    [{homeId: 'home-1', sectionId: 'hall', name: 'Hall', count: 0,
+      confidence: 'uncertain', outdoor: false, lastEvidenceMonotonicMs: 0}],
+    [{zoneId: 'desk', active: false, reason: 'none', sight: {zoneId: 'desk', state}}],
+    {captured_at_ms: at, tokens: []}, 'missing');
+  try {
+    const version = () => reader.prepare('PRAGMA data_version').get()?.data_version;
+    frame(1, 'uncertain');
+    const first = store.coreCheckpoint('home-1');
+    assert.deepEqual(first?.value, {captured_at_ms: 1, tokens: []});
+    const initialVersion = version();
+    assert.equal(typeof initialVersion, 'number');
+    for (let i = 2; i <= 100; ++i) frame(i, 'blocked');
+    assert.equal(version(), initialVersion);
+    assert.deepEqual(store.coreCheckpoint('home-1'), first);
+    assert.equal(runtime.latestSight('home-1').zones[0]?.state, 'blocked');
+    assert.deepEqual(store.pendingEvents().map(event => event.kind), ['section_occupancy', 'zone_runtime']);
+    runtime.applyCoreFrame('home-1', [], [], {captured_at_ms: 101, tokens: []});
+    assert.notEqual(version(), initialVersion, 'fresh evidence always commits');
+    assert.deepEqual(store.coreCheckpoint('home-1')?.value, {captured_at_ms: 101, tokens: []});
+    assert.deepEqual(runtime.latestSight('home-1').zones, []);
+  } finally {
+    reader.close();
+  }
+});
+
+test('idle reuse stays home-scoped and never hides a token, extension or replacement checkpoint', t => {
+  const {runtime, store} = fixture(t, false);
+  runtime.upsertHome({id: 'home-2', name: 'Second'});
+  const empty = (at: number) => ({captured_at_ms: at, tokens: []});
+  const apply = (value: unknown, homeId = 'home-1') => runtime.applyCoreFrame(homeId, [], [], value, 'missing');
+  const saved = (homeId = 'home-1') => store.coreCheckpoint(homeId)?.value;
+  apply(empty(1));
+  apply(empty(2), 'home-2');
+  apply(empty(3));
+  assert.deepEqual(saved(), empty(1));
+  assert.deepEqual(saved('home-2'), empty(2));
+  for (const value of [
+    {captured_at_ms: 4, tokens: [{id: 'occupied'}]},
+    {captured_at_ms: 5, tokens: [{id: 'occupied'}]},
+    empty(6),
+    {...empty(7), extra: 'future restore data'},
+    {...empty(8), extra: 'future restore data'},
+    empty(9),
+    empty(-1),
+    empty(10),
+    {tokens: []},
+    empty(11),
+    empty(0),
+  ]) {
+    apply(value);
+    assert.deepEqual(saved(), value);
+  }
+  const checkpoint = store.coreCheckpoint('home-1');
+  assert.ok(checkpoint);
+  store.saveCoreCheckpoint('home-1', {captured_at_ms: 1, tokens: [{id: 'replacement'}]}, checkpoint.savedAtUnixMs);
+  apply(empty(12));
+  assert.deepEqual(saved(), empty(12));
+  const home = store.home('home-1');
+  assert.ok(home);
+  store.upsertHome({...home, configRevision: home.configRevision + 1});
+  apply(empty(13));
+  assert.deepEqual(saved(), empty(13));
+  runtime.syncWorldRevision('home-1', home.worldRevision + 1);
+  apply(empty(14));
+  assert.deepEqual(saved(), empty(14));
+  runtime.setActiveLease(false);
+  runtime.setActiveLease(true);
+  apply(empty(15));
+  assert.deepEqual(saved(), empty(15));
+  runtime.stop();
+  runtime.start();
+  apply(empty(16));
+  assert.deepEqual(saved(), empty(16));
+});
+
+test('a failed missing-frame transition rolls back and its retry commits events with the checkpoint', t => {
+  const {runtime, store, directory} = fixture(t, false);
+  const db = new DatabaseSync(join(directory, 'edge.sqlite'));
+  const frame = (at: number, active: boolean) => runtime.applyCoreFrame('home-1', [],
+    [{zoneId: 'zone', active, reason: active ? 'direct_visibility' : 'none'}],
+    {captured_at_ms: at, tokens: []}, 'missing');
+  try {
+    frame(1, false);
+    const before = store.coreCheckpoint('home-1');
+    const events = store.pendingEvents();
+    db.exec(`CREATE TRIGGER reject_checkpoint BEFORE UPDATE ON core_checkpoints
+      BEGIN SELECT RAISE(ABORT, 'checkpoint unavailable'); END`);
+    frame(2, false);
+    assert.throws(() => frame(3, true), /checkpoint unavailable/u);
+    assert.deepEqual(store.coreCheckpoint('home-1'), before);
+    assert.deepEqual(store.pendingEvents(), events);
+    assert.equal(store.zones('home-1')[0]?.active, false);
+    db.exec('DROP TRIGGER reject_checkpoint');
+    frame(3, true);
+    frame(4, true);
+    assert.deepEqual(store.coreCheckpoint('home-1')?.value, {captured_at_ms: 3, tokens: []});
+    assert.equal(store.pendingEvents().length, events.length + 1);
+    assert.equal(store.zones('home-1')[0]?.active, true);
+    db.exec("DELETE FROM core_checkpoints WHERE home_id='home-1'");
+    frame(5, true);
+    assert.deepEqual(store.coreCheckpoint('home-1')?.value, {captured_at_ms: 5, tokens: []});
+  } finally {
+    db.close();
+  }
 });
 
 test('native frame persistence rolls back atomically before physical dispatch', async (t) => {

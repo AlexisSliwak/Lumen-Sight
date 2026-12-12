@@ -62,16 +62,15 @@ struct EulerRotation {
     return result;
 }
 
-} // namespace
-
-PatchAssessment assessPatch(const WorldPatchPacket& patch, const PatchPolicy& policy) {
+PatchAssessment assessEvidence(
+    const WorldPatchPacket& patch, const PatchPolicy& policy, bool empty) {
     PatchAssessment result;
     bool reject = false;
     if (patch.transactionId.empty()) {
         result.reasons.push_back("missing_transaction_id");
         reject = true;
     }
-    if (patch.edits.empty()) {
+    if (empty) {
         result.reasons.push_back("empty_patch");
         reject = true;
     }
@@ -112,6 +111,29 @@ PatchAssessment assessPatch(const WorldPatchPacket& patch, const PatchPolicy& po
         result.decision = PatchDecision::Commit;
     } else {
         result.decision = PatchDecision::Pending;
+    }
+    return result;
+}
+
+} // namespace
+
+PatchAssessment assessPatch(const WorldPatchPacket& patch, const PatchPolicy& policy) {
+    return assessEvidence(patch, policy, patch.edits.empty());
+}
+
+PatchAssessment assessVoxelPatch(
+    const WorldPatchPacket& evidence, const VoxelGrid& cells,
+    const SpatialWorld& current, const PatchPolicy& policy) {
+    if (!evidence.edits.empty()) {
+        throw std::invalid_argument("A fused depth pass cannot include additional edits");
+    }
+    auto result = assessEvidence(evidence, policy, cells.empty());
+    if (result.decision != PatchDecision::Commit) return result;
+    std::string reason;
+    for (const auto& [key, cell] : cells) {
+        if (!reconstructionEditAllowed(SetVoxelEdit{key, cell}, current, reason)) {
+            return {PatchDecision::Reject, {"protected_world_edit", std::move(reason)}};
+        }
     }
     return result;
 }
@@ -289,15 +311,38 @@ SparseTsdfFusion::SparseTsdfFusion(
     }
 }
 
+DepthSampleGrid depthSampleGrid(std::uint32_t width, std::uint32_t height) {
+    const auto stepX = std::max(1U, width / 160U);
+    const auto stepY = std::max(1U, height / 90U);
+    return {stepX, stepY,
+            width == 0U ? 0U : (width - 1U) / stepX + 1U,
+            height == 0U ? 0U : (height - 1U) / stepY + 1U};
+}
+
 std::size_t SparseTsdfFusion::integrate(
     const SyntheticFrame& frame,
     const Pose& camera,
     const CameraIntrinsics& intrinsics,
     std::uint64_t observedRevision) {
-    const std::size_t pixelCount =
-        static_cast<std::size_t>(frame.width) * frame.height;
-    if (frame.width == 0U || frame.height == 0U
-        || frame.depthM.size() != pixelCount) {
+    auto calibration = intrinsics;
+    calibration.width = frame.width;
+    calibration.height = frame.height;
+    return integrateRanges(frame.depthM, Layout::Dense, camera, calibration, observedRevision);
+}
+
+std::size_t SparseTsdfFusion::integrateSamples(
+    std::span<const float> ranges, const Pose& camera,
+    const CameraIntrinsics& intrinsics, std::uint64_t observedRevision) {
+    return integrateRanges(ranges, Layout::Sampled, camera, intrinsics, observedRevision);
+}
+
+std::size_t SparseTsdfFusion::integrateRanges(
+    std::span<const float> ranges, Layout layout, const Pose& camera,
+    const CameraIntrinsics& intrinsics, std::uint64_t observedRevision) {
+    const auto grid = depthSampleGrid(intrinsics.width, intrinsics.height);
+    const auto pixelCount = layout == Layout::Sampled ? grid.size()
+        : static_cast<std::uint64_t>(intrinsics.width) * intrinsics.height;
+    if (pixelCount == 0U || ranges.size() != pixelCount) {
         throw std::invalid_argument(
             "TSDF depth dimensions do not match the frame");
     }
@@ -314,12 +359,12 @@ std::size_t SparseTsdfFusion::integrate(
         && intrinsics.focalY > 0.0;
     const double principalX =
         calibrated ? intrinsics.principalX
-                   : static_cast<double>(frame.width) * 0.5;
+                   : static_cast<double>(intrinsics.width) * 0.5;
     const double principalY =
         calibrated ? intrinsics.principalY
-                   : static_cast<double>(frame.height) * 0.5;
+                   : static_cast<double>(intrinsics.height) * 0.5;
     const double fallbackFocal =
-        static_cast<double>(frame.height)
+        static_cast<double>(intrinsics.height)
         / (2.0 * std::tan(
             60.0 * 0.5 * 3.14159265358979323846 / 180.0));
     const double focalX =
@@ -333,16 +378,16 @@ std::size_t SparseTsdfFusion::integrate(
     const double stepM = voxelSize(precision_);
     const EulerRotation rotation =
         eulerRotation(camera.rotationEulerDegrees);
-    const std::uint32_t stepX =
-        std::max<std::uint32_t>(1U, frame.width / 160U);
-    const std::uint32_t stepY =
-        std::max<std::uint32_t>(1U, frame.height / 90U);
+    const std::size_t rowStride = layout == Layout::Sampled ? grid.columns
+        : static_cast<std::size_t>(grid.stepY) * intrinsics.width;
+    const std::size_t colStride = layout == Layout::Sampled ? 1U : grid.stepX;
     std::size_t integratedRays{};
 
-    for (std::uint32_t y = 0; y < frame.height; y += stepY) {
-        for (std::uint32_t x = 0; x < frame.width; x += stepX) {
-            const float measured =
-                frame.depthM[static_cast<std::size_t>(y) * frame.width + x];
+    for (std::uint32_t row = 0; row < grid.rows; ++row) {
+        const auto y = row * grid.stepY;
+        for (std::uint32_t col = 0; col < grid.columns; ++col) {
+            const auto x = col * grid.stepX;
+            const float measured = ranges[row * rowStride + col * colStride];
             const double depth = static_cast<double>(measured);
             if (!std::isfinite(depth)
                 || depth < nearM || depth > farM) {
@@ -387,10 +432,21 @@ void SparseTsdfFusion::clear() {
     accumulators_.clear();
 }
 
-std::map<VoxelKey, VoxelCell> SparseTsdfFusion::voxels() const {
-    std::map<VoxelKey, VoxelCell> result;
-    for (const auto& [key, accumulator] : accumulators_) {
-        if (accumulator.samples == 0U) continue;
+VoxelGrid SparseTsdfFusion::voxels() const {
+    // Sort pointers rather than allocating another tree or shifting full
+    // cells in random insertion order. The accumulator is immutable here.
+    using Entry = decltype(accumulators_)::value_type;
+    std::vector<const Entry*> ordered;
+    ordered.reserve(accumulators_.size());
+    for (const auto& entry : accumulators_) {
+        if (entry.second.samples != 0U) ordered.push_back(&entry);
+    }
+    std::sort(ordered.begin(), ordered.end(), [](const Entry* left, const Entry* right) {
+        return left->first < right->first;
+    });
+    VoxelGrid result;
+    for (const auto* entry : ordered) {
+        const auto& [key, accumulator] = *entry;
         VoxelCell cell;
         cell.tsdf = static_cast<float>(
             accumulator.tsdfSum
@@ -412,7 +468,7 @@ std::map<VoxelKey, VoxelCell> SparseTsdfFusion::voxels() const {
 }
 
 std::vector<WorldEdit> SparseTsdfFusion::edits() const {
-    const std::map<VoxelKey, VoxelCell> fused = voxels();
+    const auto fused = voxels();
     std::vector<WorldEdit> result;
     result.reserve(fused.size());
     for (const auto& [key, cell] : fused) {

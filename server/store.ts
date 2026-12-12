@@ -579,7 +579,9 @@ export class ControlRepository {
     return operation(structuredClone(this.#state));
   }
 
-  readCommand<T>(homeId: string | undefined, operation: (state: ControlState) => T): T {
+  /** Authorize and select synchronously against immutable records. Only the
+   * result is detached. Scoped callers never see another property's home. */
+  project<T>(homeId: string | undefined, operation: (state: ControlState) => T): T {
     freezeRecord(this.#state);
     const homes = homeId === undefined ? this.#state.homes
       : this.#state.homes.filter(home => home.summary.id === homeId);

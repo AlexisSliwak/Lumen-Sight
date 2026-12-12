@@ -1,10 +1,14 @@
 #pragma once
 
 #include "lumen/editor_graphics.hpp"
+#include "lumen/editor_voxel.hpp"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct SDL_Window;
@@ -42,8 +46,8 @@ struct EditorViewport {
 struct EditorRenderFrame {
     // Framebuffer-pixel coordinates, not SDL logical window coordinates.
     EditorViewport viewport;
-    // A non-zero version is stable while all three vertex arrays are unchanged.
-    // Renderers use it to avoid uploads on redraws with unchanged geometry.
+    // Change this version whenever any vertex changes, including in-place edits.
+    // Zero always requests full validation and upload.
     std::uint64_t batchVersion{};
     float horizontalTangent{1.0F};
     float verticalTangent{1.0F};
@@ -59,8 +63,20 @@ struct EditorRenderFrame {
     std::vector<EditorRenderVertex> triangles;
     std::vector<EditorRenderVertex> translucentTriangles;
     std::vector<EditorRenderVertex> lines;
+    EditorVoxelBatch voxelInstances;
+    // Optional independent lifetime for the immutable instance prefix. Bump
+    // both versions for a voxel change. Zero disables independent reuse.
+    std::uint64_t voxelBatchVersion{};
+    // Draw voxel outlines after this many line vertices and before the rest.
+    std::size_t gridVertices{};
 
+    [[nodiscard]] std::size_t voxelCount() const {
+        return voxelInstances ? voxelInstances->size() : 0;
+    }
+    [[nodiscard]] std::uint64_t voxelBytes() const;
+    [[nodiscard]] std::uint64_t uploadBytes() const;
     [[nodiscard]] bool valid() const;
+    // Count actual uploaded positions, including eight per instance.
     [[nodiscard]] std::uint64_t vertexCount() const;
 };
 
@@ -189,6 +205,39 @@ public:
 [[nodiscard]] bool vulkanRendererCompiled();
 
 namespace editor_renderer_detail {
+
+// Each frame slot owns its uploaded geometry. Only a successful submission
+// can authorize reuse. Frame parameters are still validated on every draw.
+class UploadedBatch {
+public:
+    [[nodiscard]] bool matches(const EditorRenderFrame& frame) const;
+    [[nodiscard]] bool valid(const EditorRenderFrame& frame) const;
+    [[nodiscard]] std::uint64_t retainedVoxelBytes(const EditorRenderFrame& frame) const;
+    void submitted(const EditorRenderFrame& frame);
+
+private:
+    std::uint64_t version_{};
+    std::uint64_t voxelVersion_{};
+    std::weak_ptr<const std::vector<EditorVoxelInstance>> voxelOwner_;
+    std::array<std::pair<std::uintptr_t, std::size_t>, 4> ranges_{};
+    std::size_t gridVertices_{};
+};
+
+// Belongs to the offscreen attachment of one acquired swap-chain image.
+// Frame-slot upload buffers and the live interface have separate lifetimes.
+class RenderedWorld {
+public:
+    [[nodiscard]] bool matches(const EditorRenderFrame& frame,
+                               std::uint32_t width, std::uint32_t height) const;
+    void submitted(const EditorRenderFrame& frame,
+                   std::uint32_t width, std::uint32_t height);
+
+private:
+    UploadedBatch batch_;
+    std::array<float, 8> parameters_{};
+    std::uint32_t width_{};
+    std::uint32_t height_{};
+};
 
 // Plans a viewport-sized offscreen target. The estimate includes one color and
 // depth attachment per sample, an additional resolve image when MSAA is active,

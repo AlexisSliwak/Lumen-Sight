@@ -7,6 +7,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -29,6 +30,11 @@ struct PatchAssessment {
 
 [[nodiscard]] PatchAssessment assessPatch(
     const WorldPatchPacket& patch, const PatchPolicy& policy = {});
+// A depth pass carries the same evidence as a generic patch, but all its
+// replacements are already available in sorted grid order.
+[[nodiscard]] PatchAssessment assessVoxelPatch(
+    const WorldPatchPacket& evidence, const VoxelGrid& cells,
+    const SpatialWorld& current, const PatchPolicy& policy = {});
 [[nodiscard]] bool reconstructionEditAllowed(
     const WorldEdit& edit,
     const SpatialWorld& current,
@@ -63,6 +69,17 @@ public:
         std::uint32_t sampleHeight = 90);
 };
 
+// Sampling is in calibrated image coordinates. The CLI converts only these
+// ranges, while synthetic callers can still supply a dense depth image.
+struct DepthSampleGrid {
+    std::uint32_t stepX{};
+    std::uint32_t stepY{};
+    std::uint32_t columns{};
+    std::uint32_t rows{};
+    [[nodiscard]] std::size_t size() const { return static_cast<std::size_t>(columns) * rows; }
+};
+[[nodiscard]] DepthSampleGrid depthSampleGrid(std::uint32_t width, std::uint32_t height);
+
 class SparseTsdfFusion {
 public:
     explicit SparseTsdfFusion(
@@ -76,11 +93,23 @@ public:
         const Pose& camera,
         const CameraIntrinsics& intrinsics,
         std::uint64_t observedRevision);
+    // Row-major ranges at depthSampleGrid(intrinsics.width, intrinsics.height).
+    // Calibration and the original image dimensions are unchanged.
+    std::size_t integrateSamples(
+        std::span<const float> ranges,
+        const Pose& camera,
+        const CameraIntrinsics& intrinsics,
+        std::uint64_t observedRevision);
     void clear();
-    [[nodiscard]] std::map<VoxelKey, VoxelCell> voxels() const;
+    [[nodiscard]] VoxelGrid voxels() const;
     [[nodiscard]] std::vector<WorldEdit> edits() const;
 
 private:
+    enum class Layout { Dense, Sampled };
+    std::size_t integrateRanges(
+        std::span<const float> ranges, Layout layout, const Pose& camera,
+        const CameraIntrinsics& intrinsics, std::uint64_t observedRevision);
+
     struct Accumulator {
         double tsdfSum{};
         std::uint32_t samples{};

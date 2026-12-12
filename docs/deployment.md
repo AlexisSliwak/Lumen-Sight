@@ -284,8 +284,14 @@ applies to local Docker, Railway and independently hosted coordinators.
   `connect-local` command and phone mapping both require HTTPS.
 
 `edge/Dockerfile` runs as UID/GID 1200 and includes the native deterministic
-oracle. It verifies the model before starting. Both the controller and the
-optional worker limit each RTMO operation to the smaller of four threads or
+oracle and reconstruction tool. Its native build stage copies only the files
+these two programs need. Update the Dockerfile inputs when adding a source
+file or header to either program. The controller-only CMake configuration
+requires tests, graphical targets and packaging to be disabled. Full builds
+and CI verification keep their normal targets.
+
+The controller verifies the model before starting. Both the controller and
+the optional worker limit each RTMO operation to the smaller of four threads or
 the CPU parallelism visible to Node. Test camera health and sight latency
 with all planned streams running before activating a property.
 

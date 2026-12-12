@@ -153,6 +153,67 @@ test('a stalled decoder recycles only dropped buffers while retaining consumer-o
   }
 });
 
+test('a waiting decoder resumes once per complete frame and exits on partial-frame shutdown', async t => {
+  const childProcess = await import('node:child_process');
+  const module = await import('node:module');
+  const {FfmpegDecoder} = await import('../services/rtsp.js');
+  const pipe = () => {
+    const stdout = new PassThrough(), stderr = new PassThrough(), descriptor = new PassThrough();
+    return Object.assign(new EventEmitter(), {stdout, stderr, stdio: [null, stdout, stderr, descriptor],
+      killed: false, kill() {this.killed = true; return true;}});
+  };
+  let child: ReturnType<typeof pipe>;
+  const spawn = t.mock.method(childProcess.default, 'spawn', () => child);
+  module.syncBuiltinESMExports();
+  const decoder = new FfmpegDecoder('camera', 'rtsp://example.invalid/live');
+  const turn = () => new Promise<void>(resolve => setImmediate(resolve));
+  try {
+    for (const ending of ['abort', 'close', 'error']) {
+      child = pipe();
+      const controller = new AbortController();
+      // Each pass through the consumer loop checks the signal before taking a frame.
+      const checks = t.mock.getter(controller.signal, 'aborted');
+      const frames = decoder.frames(controller.signal);
+      try {
+        const pending = frames.next();
+        const initial = checks.mock.callCount();
+        const pixels = Buffer.alloc(640 * 640 * 3, 23);
+        for (let offset = 0; offset < pixels.length; offset += 65_536) {
+          child.stdout.write(pixels.subarray(offset, offset + 65_536));
+          await turn();
+        }
+        const first = await pending;
+        assert.ok(first.value);
+        assert.deepEqual(first.value.rgb, pixels);
+        assert.equal(checks.mock.callCount() - initial, 1, 'partial fragments must not wake the consumer');
+        const next = frames.next();
+        child.stdout.write(pixels.subarray(0, 31));
+        await turn();
+        if (ending === 'error') {
+          child.emit('error', new Error('decoder failed'));
+          await assert.rejects(next, /decoder failed/u);
+        } else {
+          if (ending === 'abort') {
+            controller.abort();
+            const stopped = await Promise.race([next, turn()]);
+            assert.ok(stopped?.done, 'abort must release the waiting read before FFmpeg closes');
+            assert.ok(child.killed);
+          } else {
+            child.emit('close', 0);
+          }
+          assert.equal((await next).done, true);
+        }
+      } finally {
+        child.emit('close', 0);
+        await frames.return(undefined);
+      }
+    }
+  } finally {
+    spawn.mock.restore();
+    module.syncBuiltinESMExports();
+  }
+});
+
 test('missing FFmpeg is a contained decoder failure rather than an unhandled private-pipe error', async () => {
   const {spawnSync} = await import('node:child_process');
   const source = `

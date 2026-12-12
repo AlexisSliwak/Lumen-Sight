@@ -28,6 +28,7 @@ import {
 } from '../../shared/protocol-v2.js';
 
 const DEFAULT_RECONNECT_DELAY_MS = 1_000;
+const MAX_RECONNECT_DELAY_MS = 30_000;
 const RECONNECT_SAFETY_MARGIN_MS = 30_000;
 const MAX_CONNECTION_AGE_MS = 11 * 60_000 + 30_000;
 const MAX_LIVE_MESSAGE_BYTES = 8 * 1024 * 1024;
@@ -420,6 +421,8 @@ export class HomeLiveStream implements HomeLiveSubscription {
   #snapshot: DomainRuntimeSnapshot;
   #sequence: number;
   #socket: WebSocket | undefined;
+  #readySince: number | undefined;
+  #nextReconnectDelayMs: number | undefined;
   #reconnectTimer: NodeJS.Timeout | undefined;
   #rotationTimer: NodeJS.Timeout | undefined;
   #freshnessTimer: NodeJS.Timeout | undefined;
@@ -464,13 +467,26 @@ export class HomeLiveStream implements HomeLiveSubscription {
     clearTimeout(this.#freshnessTimer);
     this.#generation += 1;
     clearTimeout(this.#reconnectTimer);
-    clearTimeout(this.#rotationTimer);
     this.#reconnectTimer = undefined;
-    this.#rotationTimer = undefined;
+    this.#detachSocket()?.close(1000, 'dashboard closed');
+    this.#options.handlers.onState?.('stopped');
+  }
+
+  #detachSocket(): WebSocket | undefined {
     const socket = this.#socket;
     this.#socket = undefined;
-    if (socket) socket.close(1000, 'dashboard closed');
-    this.#options.handlers.onState?.('stopped');
+    clearTimeout(this.#rotationTimer);
+    this.#rotationTimer = undefined;
+    // Ready can precede a failed subscription. A quiet home that stayed
+    // connected for a full retry interval has recovered even without events.
+    if (
+      this.#readySince !== undefined &&
+      performance.now() - this.#readySince >= MAX_RECONNECT_DELAY_MS
+    ) {
+      this.#nextReconnectDelayMs = undefined;
+    }
+    this.#readySince = undefined;
+    return socket;
   }
 
   async #connect(): Promise<void> {
@@ -532,9 +548,7 @@ export class HomeLiveStream implements HomeLiveSubscription {
       });
       socket.on('close', (code) => {
         if (socket !== this.#socket) return;
-        this.#socket = undefined;
-        clearTimeout(this.#rotationTimer);
-        this.#rotationTimer = undefined;
+        this.#detachSocket();
         if (this.#stopped || this.#resyncing) return;
         if (code === 4401 || code === 4403) this.#forceRefresh = true;
         this.#scheduleReconnect();
@@ -581,6 +595,7 @@ export class HomeLiveStream implements HomeLiveSubscription {
             ),
           );
         }
+        this.#readySince ??= performance.now();
         this.#options.handlers.onState?.('live');
         return;
       }
@@ -656,6 +671,7 @@ export class HomeLiveStream implements HomeLiveSubscription {
   }
 
   #applySnapshot(snapshot: DomainRuntimeSnapshot): void {
+    if (snapshot.eventSequence > this.#sequence) this.#nextReconnectDelayMs = undefined;
     this.#snapshot = snapshot;
     this.#sequence = snapshot.eventSequence;
     this.#trackFreshness();
@@ -684,16 +700,13 @@ export class HomeLiveStream implements HomeLiveSubscription {
 
   async #fullResync(): Promise<void> {
     if (this.#stopped || this.#resyncing) return;
+    const retryingHttp = this.#needsResync;
     this.#needsResync = true;
     this.#resyncing = true;
     this.#options.handlers.onState?.('resyncing');
     clearTimeout(this.#reconnectTimer);
-    clearTimeout(this.#rotationTimer);
     this.#reconnectTimer = undefined;
-    this.#rotationTimer = undefined;
-    const socket = this.#socket;
-    this.#socket = undefined;
-    if (socket) socket.close(1000, 'full runtime resync');
+    this.#detachSocket()?.close(1000, 'full runtime resync');
     try {
       const snapshot = await this.#options.fullResync();
       if (this.#stopped) return;
@@ -715,6 +728,8 @@ export class HomeLiveStream implements HomeLiveSubscription {
       }
       this.#applySnapshot(snapshot);
       this.#needsResync = false;
+      // A recovered HTTP endpoint can return the same cursor in a quiet home.
+      if (retryingHttp) this.#nextReconnectDelayMs = undefined;
     } catch (error) {
       if (!this.#stopped) {
         this.#options.handlers.onError?.(
@@ -734,6 +749,7 @@ export class HomeLiveStream implements HomeLiveSubscription {
     this.#rotationTimer = setTimeout(() => {
       const socket = this.#socket;
       if (!socket || this.#stopped) return;
+      this.#nextReconnectDelayMs = undefined;
       socket.close(1000, 'scheduled resumable reconnect');
     }, delayMilliseconds);
     this.#rotationTimer.unref();
@@ -742,10 +758,12 @@ export class HomeLiveStream implements HomeLiveSubscription {
   #scheduleReconnect(): void {
     if (this.#stopped || this.#reconnectTimer) return;
     this.#options.handlers.onState?.('reconnecting');
+    const delay = this.#nextReconnectDelayMs ?? this.#reconnectDelayMilliseconds;
+    this.#nextReconnectDelayMs = Math.min(MAX_RECONNECT_DELAY_MS, delay * 2);
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = undefined;
       if (!this.#stopped) void this.#connect();
-    }, this.#reconnectDelayMilliseconds);
+    }, delay);
     this.#reconnectTimer.unref();
   }
 }

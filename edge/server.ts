@@ -252,7 +252,7 @@ export class EdgeApi {
     const tail = segments.slice(5);
     if (resource === 'home-assistant' && tail.length === 0) {
       // Validate the home scope before exposing even redacted adapter status.
-      this.#options.runtime.snapshot(homeId);
+      this.#options.runtime.homeStatus(homeId);
       if (!this.#options.homeAssistant) {
         throw new HttpError(
           503,
@@ -390,7 +390,7 @@ export class EdgeApi {
       tail.length === 1 &&
       tail[0] === 'release'
     ) {
-      const snapshot = this.#options.runtime.snapshot(homeId);
+      const snapshot = this.#options.runtime.homeStatus(homeId);
       // Fence this writer durably before attesting to a replacement controller.
       this.#options.runtime.releaseAuthority(homeId);
       const payload = Buffer.from(
@@ -417,7 +417,7 @@ export class EdgeApi {
     }
     if (resource === 'plan' && method === 'GET' && tail.length === 0) {
       const runtime = this.#options.runtime;
-      const {home, activeLease} = runtime.snapshot(homeId);
+      const {home, activeLease} = runtime.homeStatus(homeId);
       if (!activeLease) throw new InactiveEdgeLeaseError();
       const model = runtime.worldConfiguration(homeId);
       // Deliberately omit source bindings, entity addresses and local secrets.
@@ -434,7 +434,7 @@ export class EdgeApi {
       return json(response, 200, toWire({homeId, ...this.#options.runtime.latestSight(homeId)}));
     }
     if (resource === 'readiness' && method === 'GET' && tail.length === 0) {
-      const {activeLease, home} = this.#options.runtime.snapshot(homeId);
+      const {activeLease, home} = this.#options.runtime.homeStatus(homeId);
       return json(response, 200, toWire({
         homeId, activeLease, worldRevision: home.worldRevision, configRevision: home.configRevision,
         blockers: this.#options.runtime.activationBlockers(homeId),
@@ -453,14 +453,14 @@ export class EdgeApi {
     if (resource === 'cameras') {
       if (method === 'GET' && tail.length === 0) {
         return json(response, 200, {
-          cameras: toWire(this.#options.runtime.snapshot(homeId).cameras),
+          cameras: toWire(this.#options.runtime.cameras(homeId)),
         });
       }
       if (method === 'GET' && tail.length === 2 && tail[1] === 'calibration-frame') {
         // Only an authenticated local administrator can get here. Never pass
         // a still to the coordinator, a capture session or an event stream.
         const runtime = this.#options.runtime;
-        if (!runtime.snapshot(homeId).activeLease) throw new InactiveEdgeLeaseError();
+        if (!runtime.homeStatus(homeId).activeLease) throw new InactiveEdgeLeaseError();
         const generation = runtime.authorityGeneration;
         const cancel = new AbortController();
         response.once('close', () => cancel.abort());
@@ -468,7 +468,7 @@ export class EdgeApi {
           homeId, tail[0] ?? '', cancel.signal,
         );
         if (cancel.signal.aborted) return;
-        if (generation !== runtime.authorityGeneration || !runtime.snapshot(homeId).activeLease) {
+        if (generation !== runtime.authorityGeneration || !runtime.homeStatus(homeId).activeLease) {
           throw new InactiveEdgeLeaseError();
         }
         if (width !== 640 || height !== 640 || rgb.byteLength !== width * height * 3) {
@@ -482,7 +482,7 @@ export class EdgeApi {
         return;
       }
       if (method === 'POST' && tail.length === 1 && tail[0] === 'discover') {
-        this.#options.runtime.snapshot(homeId);
+        this.#options.runtime.homeStatus(homeId);
         const cameras = await this.#options.runtime.discoverCameras();
         return json(response, 200, {cameras: toWire(cameras)});
       }
@@ -567,7 +567,7 @@ export class EdgeApi {
     if (resource === 'lights') {
       if (method === 'GET' && tail.length === 0) {
         return json(response, 200, {
-          lights: toWire(this.#options.runtime.snapshot(homeId).lights),
+          lights: toWire(this.#options.runtime.lights(homeId)),
         });
       }
       if (method === 'GET' && tail[0] === 'candidates') {
@@ -647,7 +647,7 @@ export class EdgeApi {
     if (resource === 'occupancy') {
       if (method === 'GET') {
         return json(response, 200, {
-          sections: toWire(this.#options.runtime.snapshot(homeId).occupancy),
+          sections: toWire(this.#options.runtime.occupancy(homeId)),
         });
       }
       if (method === 'DELETE') {

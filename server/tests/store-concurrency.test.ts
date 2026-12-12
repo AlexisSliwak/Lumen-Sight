@@ -74,6 +74,60 @@ test('full repository reads still isolate callback changes and returned referenc
   assert.equal(repository.read((state) => state.households.length), 1);
 });
 
+test('projections scope homes, protect nested records and detach the selected result', async () => {
+  const persistence = new MemoryStatePersistence();
+  const repository = new ControlRepository(persistence);
+  await repository.initialize();
+  await repository.mutate(state => {
+    state.memberships.push({userId: 'user', householdId: 'household', role: 'viewer'});
+    for (const id of ['a', 'b']) state.homes.push({
+      summary: {id, householdId: 'household', name: id, role: 'owner', lifecycle: 'shadow',
+        worldRevision: 0, configRevision: 1, eventSequence: 1, createdAt: '', updatedAt: ''},
+      edge: {id: null, homeId: id, state: 'offline', lastSeenAt: null,
+        leaseExpiresAt: null, version: null, architecture: null},
+      snapshotDigest: null, cameras: [], occupancy: [], zones: [], lights: [], discoveries: [],
+      events: [{homeId: id, sequence: 1, kind: 'edge.changed', worldRevision: 0,
+        configRevision: 1, occurredAt: '', payload: {label: id}}],
+    });
+  });
+  const ids = (homeId?: string) => repository.project(homeId, state => state.homes.map(home => home.summary.id));
+  assert.deepEqual(ids(), ['a', 'b']);
+  assert.deepEqual(ids('b'), ['b']);
+  assert.deepEqual(ids('absent'), []);
+  const select = () => repository.project('b', state => {
+    const home = state.homes[0];
+    const member = state.memberships[0];
+    const payload = home?.events[0]?.payload;
+    assert.ok(home && member && typeof payload === 'object' && payload !== null);
+    assert.throws(() => Object.assign(payload, {label: 'edited'}), TypeError);
+    assert.throws(() => Object.assign(member, {role: 'owner'}), TypeError);
+    assert.throws(() => state.memberships.pop(), TypeError);
+    return {summary: home.summary, payload, member};
+  });
+  const result = select();
+  const original = select();
+  Object.assign(result.summary, {name: 'changed'});
+  Object.assign(result.payload, {label: 'changed'});
+  Object.assign(result.member, {role: 'owner'});
+  assert.deepEqual(select(), original);
+
+  const replica = new ControlRepository(persistence);
+  await replica.initialize();
+  await replica.mutate(state => {
+    state.homes = state.homes.filter(home => home.summary.id === 'a');
+    state.memberships = [];
+  });
+  await repository.refresh();
+  assert.deepEqual(ids(), ['a']);
+  assert.deepEqual(ids('b'), []);
+  assert.deepEqual(repository.project('a', state => state.memberships), []);
+  assert.equal(original.summary.name, 'b');
+  assert.deepEqual(original.payload, {label: 'b'});
+  assert.equal(original.member.role, 'viewer');
+  await replica.close();
+  await repository.close();
+});
+
 test('home reads retain isolated authorization and property state across writes, refresh and restart', async () => {
   const persistence = new MemoryStatePersistence();
   const repository = new ControlRepository(persistence);

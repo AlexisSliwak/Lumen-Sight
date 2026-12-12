@@ -31,9 +31,21 @@
   recover an interrupted edit as a new local draft.
 - Concurrent Studio and model editor session writes now retry temporary
   Windows file sharing conflicts without repeating an account change.
+- Large layouts share unchanged geometry across undo and redo. Saving,
+  checkpointing and publishing reuse the last encoding of an unchanged map.
+  Recover an interrupted draft with this editor before opening it in an older version.
+- Publish a managed layout in the background. Later edits stay in your draft.
+  Review the writer's active layout after an unconfirmed save. Each window
+  uses its own verified project copy.
+- Vulkan reuses unchanged scenes and uploads compact voxel data. Live zone
+  labels and changing overlays take less work on large maps.
+- Studio and phone clients space out reconnection attempts during outages.
+  Manual upload retries remain available while map frames are queued.
 
 ### Lighting and mapping
 
+- Reduce memory use during depth reconstruction, idle database writes when
+  cameras are unavailable and work per light report during reconnection.
 - Calibrate in the camera's normalized image space using surveyed floor
   and elevated points. Reachable tests estimated eye-to-volume visibility.
   In view also requires a measured viewing direction. Use Shadow to verify

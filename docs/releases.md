@@ -79,7 +79,9 @@ controller image.
 - Nightly uses `v<version>-nightly.<UTC YYYYMMDDHHmm>.<run number>`. It
   has a separate desktop profile, a purple icon and a **LumenSight Nightly** window
   title. It leaves the stable feed and GitHub’s latest release alone.
-  The container alias is `nightly`.
+  The container alias is `nightly`. Nightlies build and validate the complete
+  eight-installer feed and retain the individual installers for seven days.
+  Stable releases and standalone installer builds also upload the assembled feed.
 - The daily workflow runs at 08:17 UTC and skips a commit already published
   as the last nightly. Set the repository variable `PAUSE_NIGHTLY` to `true`
   to pause scheduled builds. Manual nightlies can rebuild the same commit.
@@ -101,7 +103,11 @@ Local activation and CI read the toolchain revision from `vcpkg.json`.
 When updating it, verify the Windows bootstrap checksums against the new
 tool metadata. CI caches native dependencies after CMake configures
 successfully. Each platform still builds and tests its application and
-checks the extracted package on every release. Windows and macOS run the
+checks the extracted package on every release. Native packages and desktop
+archives include the static operator guide, its local dependencies and notices.
+The hosting worker in `guide-site/dist/server/` is only for web deployment.
+Both package smoke tests [verify the offline guide](../scripts/ci/check-installed-guide.sh).
+Windows and macOS run the
 service tests with their native credential providers in both branch CI
 and release packaging. The root suite limits each test to one minute,
 and the platform service step fails after eight minutes if a process hangs.
@@ -129,6 +135,8 @@ It also checks that a higher sampling limit never repeats a video frame.
 To repeat it with a local controller image, run
 `bash scripts/ci/smoke-rtsp.sh IMAGE`. Docker needs the pinned MediaMTX
 image. The test publishes no ports and uses no physical camera.
+The pinned model check reads the project-owned reference images in the
+checkout. Docker excludes the two source image files from its build context.
 The publisher runs [the mobile packaging script](../scripts/ci/package-mobile-source.sh)
 against the reviewed commit, includes the shared TypeScript contracts and
 stamps the phone manifest with the exact tag version. The source archive

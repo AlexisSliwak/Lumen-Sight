@@ -126,6 +126,7 @@ private:
     std::set<std::string> occupiedZones_;
     std::map<std::string, double> lastOffMultipliers_;
     std::map<std::string, FixtureRuntimeState> fixtureStates_;
+    bool fixtureRuntimeInitialized_{};
     // Topology is immutable for this engine. Preserve mappings declared on
     // either side, without rediscovering the relationship on every frame.
     std::map<std::string, std::vector<std::string>> fixtureZoneIds_;
@@ -197,9 +198,8 @@ private:
         const TrackTransition& transition,
         const Portal& portal);
     void ageOccupancy(Millis timeMs);
-    void updateFixtureRuntime(
-        Millis timeMs,
-        const std::map<std::string, ActivationReason>& zoneReasons);
+    void updateFixtureRuntime(FixtureRuntimeState* changed = nullptr);
+    void applyFixtureDemand(const LightFixture& fixture, FixtureRuntimeState& runtime) const;
     [[nodiscard]] ZoneSight zoneSightFrom(
         const Zone& zone, const Track& track, bool allowMirror) const;
     [[nodiscard]] bool zoneVisibleViaMirror(
