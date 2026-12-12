@@ -142,7 +142,9 @@ AutomationMode automationMode(wire::LightOverrideMode value) {
     }
 }
 
-std::string explicitTimestamp(std::int64_t unixMilliseconds) {
+} // namespace
+
+std::string editorObservationTime(std::int64_t unixMilliseconds) {
     if (unixMilliseconds <= 0) return {};
     const std::time_t seconds = static_cast<std::time_t>(
         unixMilliseconds / 1000);
@@ -163,6 +165,8 @@ std::string explicitTimestamp(std::int64_t unixMilliseconds) {
     return value.str();
 }
 
+namespace {
+
 std::shared_ptr<const EditorLiveRuntimeSnapshot> runtimeSnapshot(
     const wire::RuntimeSnapshot& value,
     const std::string& expectedHome) {
@@ -173,6 +177,15 @@ std::shared_ptr<const EditorLiveRuntimeSnapshot> runtimeSnapshot(
     result->configRevision = value.config_revision();
     result->eventSequence = value.event_sequence();
     result->lifecycle = lifecycleName(value.lifecycle());
+    if (value.has_applied_lifecycle()
+        && value.applied_lifecycle() != wire::HOME_LIFECYCLE_UNSPECIFIED) {
+        result->appliedLifecycle = lifecycleName(value.applied_lifecycle());
+    }
+    if (value.has_applied_config_revision()) {
+        result->appliedConfigRevision = value.applied_config_revision();
+    }
+    result->lifecycleStatus = value.lifecycle_status();
+    result->lifecycleError = value.lifecycle_error();
     result->cloudReachable = true;
 
     if (!value.has_edge()) {
@@ -182,6 +195,9 @@ std::shared_ptr<const EditorLiveRuntimeSnapshot> runtimeSnapshot(
     requireHome(edge.home_id(), expectedHome, "edge status");
     result->edgeReachable =
         edge.connected() && edge.active_lease();
+    if (edge.has_lease_expires_at_unix_ms()) {
+        result->leaseExpiresAtUnixMs = edge.lease_expires_at_unix_ms();
+    }
 
     result->cameras.reserve(
         static_cast<std::size_t>(value.cameras_size()));
@@ -195,8 +211,17 @@ std::shared_ptr<const EditorLiveRuntimeSnapshot> runtimeSnapshot(
         decoded.displayName = camera.name();
         decoded.health = cameraHealth(camera.connection());
         decoded.calibrated = camera.calibrated();
-        decoded.cloudInferenceEnabled =
-            camera.cloud_inference_enabled();
+        decoded.cloudInferenceEnabled = camera.cloud_inference_enabled();
+        if (camera.has_cloud_inference_active()) {
+            decoded.cloudInferenceActive = camera.cloud_inference_active();
+        }
+        if (camera.observed_at_unix_ms() > 0) decoded.healthObservedAtUnixMs = camera.observed_at_unix_ms();
+        if (camera.has_eye_calibrated()) decoded.eyeCalibrated = camera.eye_calibrated();
+        if (camera.has_last_frame_at_unix_ms()) {
+            decoded.lastFrameAt = editorObservationTime(camera.last_frame_at_unix_ms());
+        }
+        decoded.calibrationStatus = camera.calibration_status();
+        decoded.calibrationError = camera.calibration_error();
         result->cameras.push_back(std::move(decoded));
     }
 
@@ -216,19 +241,25 @@ std::shared_ptr<const EditorLiveRuntimeSnapshot> runtimeSnapshot(
                     == wire::SECTION_CLASSIFICATION_OUTDOOR_PROPERTY
                 ? SectionKind::OutdoorProperty
                 : SectionKind::Indoor;
-        decoded.coverage =
-            section.inferred_occupancy_enabled()
-                ? SectionCoverage::Blind
-                : SectionCoverage::Covered;
-        decoded.occupancyCount =
-            static_cast<std::size_t>(section.count());
-        if (section.confidence()
-            == wire::SECTION_OCCUPANCY_CONFIDENCE_UNCERTAIN) {
-            decoded.uncertainCount = decoded.occupancyCount;
+        decoded.inferredOccupancyEnabled = section.inferred_occupancy_enabled();
+        if (section.coverage() == "blind") decoded.coverage = SectionCoverage::Blind;
+        if (section.coverage() == "partial") decoded.coverage = SectionCoverage::Partial;
+        if (section.coverage() == "covered") decoded.coverage = SectionCoverage::Covered;
+        decoded.occupancyCount = section.count();
+        if (section.has_uncertain_count()) {
+            if (section.uncertain_count() > section.count()) {
+                protocolError("uncertain occupancy exceeds the section count");
+            }
+            decoded.uncertainCount = section.uncertain_count();
         }
-        decoded.confirmed =
-            section.confidence()
-            != wire::SECTION_OCCUPANCY_CONFIDENCE_UNSPECIFIED;
+        if (section.has_coverage_uncertain()) {
+            decoded.coverageUncertain = section.coverage_uncertain();
+        }
+        if (section.confidence() == wire::SECTION_OCCUPANCY_CONFIDENCE_UNCERTAIN) {
+            decoded.uncertain = true;
+        } else if (section.confidence() == wire::SECTION_OCCUPANCY_CONFIDENCE_CONFIRMED) {
+            decoded.uncertain = false;
+        }
         result->sections.push_back(std::move(decoded));
     }
 
@@ -249,7 +280,8 @@ std::shared_ptr<const EditorLiveRuntimeSnapshot> runtimeSnapshot(
                 decoded.reasons.push_back(decodedReason);
             }
         }
-        decoded.active = !decoded.reasons.empty();
+        decoded.active = decoded.transition == LightState::On
+            || decoded.transition == LightState::PendingOff;
         result->zones.push_back(std::move(decoded));
     }
 
@@ -269,7 +301,7 @@ std::shared_ptr<const EditorLiveRuntimeSnapshot> runtimeSnapshot(
         decoded.overrideMode = automationMode(light.override_mode());
         decoded.lastReason = activationReason(light.last_reason());
         decoded.observedAt =
-            explicitTimestamp(light.observed_at_unix_ms());
+            editorObservationTime(light.observed_at_unix_ms());
         result->lights.push_back(std::move(decoded));
     }
     return result;
@@ -359,6 +391,45 @@ void scrubHeaders(curl_slist*& headers) {
 
 } // namespace
 
+std::string canonicalEditorEndpoint(std::string endpoint) {
+    const std::size_t schemeEnd = endpoint.find("://");
+    if (schemeEnd == std::string::npos || endpoint.size() > 2048
+        || endpoint.find_first_of("?#\\") != std::string::npos
+        || std::any_of(endpoint.begin(), endpoint.end(), [](unsigned char value) {
+            return std::iscntrl(value) != 0 || std::isspace(value) != 0;
+        })) {
+        throw std::invalid_argument("Control-plane endpoint is malformed");
+    }
+    const std::size_t authorityEnd = endpoint.find('/', schemeEnd + 3);
+    std::transform(endpoint.begin(),
+        endpoint.begin() + static_cast<std::ptrdiff_t>(
+            authorityEnd == std::string::npos ? endpoint.size() : authorityEnd),
+        endpoint.begin(), [](unsigned char value) {
+            return static_cast<char>(std::tolower(value));
+        });
+    if (endpoint.starts_with("wss://")) endpoint.replace(0, 6, "https://");
+    else if (endpoint.starts_with("ws://")) endpoint.replace(0, 5, "http://");
+    if (!endpoint.starts_with("https://") && !endpoint.starts_with("http://")) {
+        throw std::invalid_argument("Control-plane endpoint must use HTTP or HTTPS");
+    }
+    ensureCurlGlobal();
+    const std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> url(
+        curl_url(), curl_url_cleanup);
+    if (!url || curl_url_set(url.get(), CURLUPART_URL, endpoint.c_str(),
+                            CURLU_DISALLOW_USER) != CURLUE_OK) {
+        throw std::invalid_argument("Control-plane endpoint is malformed or contains credentials");
+    }
+    char* canonical{};
+    if (curl_url_get(url.get(), CURLUPART_URL, &canonical,
+                     CURLU_NO_DEFAULT_PORT) != CURLUE_OK) {
+        throw std::invalid_argument("Control-plane endpoint could not be normalized");
+    }
+    const std::unique_ptr<char, decltype(&curl_free)> owned(canonical, curl_free);
+    std::string result(canonical);
+    while (result.ends_with('/')) result.pop_back();
+    return result;
+}
+
 EditorLiveProtocolState::EditorLiveProtocolState(std::string homeId)
     : homeId_(std::move(homeId)) {
     if (homeId_.empty()) {
@@ -370,9 +441,17 @@ EditorLiveProtocolState::EditorLiveProtocolState(std::string homeId)
 void EditorLiveProtocolState::replaceWith(
     const EditorLiveRuntimeSnapshot& snapshot) {
     requireHome(snapshot.homeId, homeId_, "replacement snapshot");
+    if (snapshot.source != EditorRuntimeSource::ControlPlane) {
+        protocolError("a cloud stream cursor requires a control-plane snapshot");
+    }
+    if (initialized_ && (snapshot.eventSequence < sequence_
+            || snapshot.worldRevision < worldRevision_ || snapshot.configRevision < configRevision_)) {
+        protocolError("replacement snapshot regresses the cloud stream");
+    }
     sequence_ = snapshot.eventSequence;
     worldRevision_ = snapshot.worldRevision;
     configRevision_ = snapshot.configRevision;
+    leaseExpiresAtUnixMs_ = snapshot.leaseExpiresAtUnixMs;
     initialized_ = true;
 }
 
@@ -422,10 +501,12 @@ EditorLiveDecodedFrame EditorLiveProtocolState::accept(
         if (envelope.sequence() != snapshot->eventSequence) {
             protocolError("snapshot sequence metadata is inconsistent");
         }
-        if (initialized_
-            && snapshot->eventSequence <= sequence_) {
-            return {};
-        }
+        // A full receipt can renew a lease without creating an authored event.
+        const bool renewed = snapshot->worldRevision == worldRevision_
+            && snapshot->configRevision == configRevision_
+            && snapshot->leaseExpiresAtUnixMs > leaseExpiresAtUnixMs_;
+        if (initialized_ && (snapshot->eventSequence < sequence_
+                || (snapshot->eventSequence == sequence_ && !renewed))) return {};
         if (initialized_
             && (snapshot->worldRevision < worldRevision_
                 || snapshot->configRevision < configRevision_)) {
@@ -583,8 +664,12 @@ struct EditorLiveWebSocket::Implementation {
     explicit Implementation(
         std::string url,
         std::string bearerToken,
-        std::size_t maximumMessageBytes)
-        : assembler(maximumMessageBytes) {
+        std::size_t maximumMessageBytes,
+        std::stop_token stop)
+        : assembler(maximumMessageBytes), connectStop(stop) {
+        if (connectStop.stop_requested()) {
+            throw std::runtime_error("Editor live connection cancelled");
+        }
         ensureCurlGlobal();
         if (!(url.starts_with("wss://")
               || url.starts_with("ws://"))) {
@@ -647,6 +732,12 @@ struct EditorLiveWebSocket::Implementation {
             option(CURLOPT_ERRORBUFFER, errorBuffer.data());
             option(CURLOPT_HEADERFUNCTION, captureResponseHeader);
             option(CURLOPT_HEADERDATA, &negotiatedProtocol);
+            option(CURLOPT_NOPROGRESS, 0L);
+            option(CURLOPT_XFERINFODATA, &connectStop);
+            option(CURLOPT_XFERINFOFUNCTION,
+                +[](void* context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+                    return static_cast<std::stop_token*>(context)->stop_requested() ? 1 : 0;
+                });
             const CURLcode result = curl_easy_perform(handle);
             if (result != CURLE_OK) {
                 throw std::runtime_error(
@@ -709,16 +800,18 @@ struct EditorLiveWebSocket::Implementation {
     std::string authorization;
     std::string negotiatedProtocol;
     EditorBinaryMessageAssembler assembler;
+    std::stop_token connectStop;
 };
 
 EditorLiveWebSocket::EditorLiveWebSocket(
     std::string url,
     std::string bearerToken,
-    std::size_t maximumMessageBytes)
+    std::size_t maximumMessageBytes,
+    std::stop_token stop)
     : implementation_(std::make_unique<Implementation>(
           std::move(url),
           std::move(bearerToken),
-          maximumMessageBytes)) {}
+          maximumMessageBytes, stop)) {}
 
 EditorLiveWebSocket::~EditorLiveWebSocket() = default;
 EditorLiveWebSocket::EditorLiveWebSocket(

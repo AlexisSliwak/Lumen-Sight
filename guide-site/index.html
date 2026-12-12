@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#09101b">
-    <meta name="description" content="Run the complete LumenSight stack locally: control plane, CLI, edge, editor, mobile app, cameras, lights, and deterministic simulations.">
+    <meta name="description" content="Run the complete LumenSight stack locally: control plane, edge, desktop editor, mobile app, cameras, lights, and deterministic simulations.">
     <meta property="og:title" content="Light Engine — Complete Local Runbook">
     <meta property="og:description" content="A visual, step-by-step guide to running the complete LumenSight frontend and backend locally.">
     <meta property="og:type" content="website">
@@ -100,7 +100,7 @@
         <div class="stack-map" aria-label="LumenSight local frontend and backend architecture">
           <article><span>LOCAL GUIDE</span><strong>This website</strong><small>127.0.0.1:4173</small></article>
           <i aria-hidden="true">&rarr;</i>
-          <article><span>FRONTENDS</span><strong>CLI &middot; editor &middot; mobile</strong><small>one home-scoped API</small></article>
+          <article><span>FRONTENDS</span><strong>Electron &middot; mobile</strong><small>one home-scoped API</small></article>
           <i aria-hidden="true">&rarr;</i>
           <article class="stack-primary"><span>SHARED BACKEND</span><strong>Control plane</strong><small>HTTP loopback or trusted HTTPS</small></article>
           <i aria-hidden="true">&harr;</i>
@@ -109,12 +109,13 @@
           <article><span>DEVICES</span><strong>Cameras &middot; Home Assistant</strong><small>property network</small></article>
         </div>
 
-        <div class="command-contract" aria-label="Command forms used by this runbook">
-          <div><span>THIS SOURCE CHECKOUT</span><code>pnpm dev -- &lt;command&gt;</code><p>Use this form below. The separator passes arguments to the TypeScript CLI.</p></div>
-          <div><span>BLOCKING DASHBOARD</span><code>pnpm dev</code><p>Open after login and home creation, in its own terminal. Press <kbd>Q</kbd> to exit.</p></div>
-          <div><span>INSTALLED RELEASE ONLY</span><code>lumen &lt;command&gt;</code><p>An MSI, PKG, DEB, or RPM installs this launcher. A clone does not put <code>lumen</code> on PATH.</p></div>
+        <div class="command-contract" aria-label="Start the desktop app">
+          <div><strong>Installed app</strong><p>Open the extracted LumenSight desktop archive. For the standalone native installer, open LumenSight Editor from your applications menu.</p></div>
+          <div><strong>Source checkout</strong><p>Use Bash to build the Electron workspace, editor, guide and private services.</p></div>
+          <div><strong>Offline layouts</strong><p>Try Raise partition, explore Light study, or choose Model editor to author a local world.</p></div>
         </div>
-        <aside class="run-note warning transport-boundary"><strong>Choose the backend now</strong><span>The bundled loopback backend is complete for desktop development, but it is HTTP-only. A production edge and physical phone require a device-reachable control-plane origin with trusted HTTPS/WSS. Use Railway or a correctly trusted TLS reverse proxy for the real-property route; the edge rejects the plain local Compose URL.</span></aside>
+
+        <aside class="run-note warning transport-boundary"><strong>Choose the backend now</strong><span>In Services, start a private stack on this computer or manage an existing Railway environment. The private stack has a secure gateway for its local controller. A phone or remote controller needs trusted HTTPS/WSS. The separate development Compose stack exposes only loopback HTTP.</span></aside>
 
         <div class="runbook-shell">
           <div class="runbook-tabs" role="tablist" aria-label="Local run steps">
@@ -135,61 +136,44 @@
               <div class="panel-heading"><span>01 / ORIENT</span><h3>Choose one route before running commands.</h3><p>The routes share a repository but not a network boundary. Choose the outcome you want, then follow its numbered path.</p></div>
               <div class="route-grid">
                 <div><b>FASTEST &middot; 01 &rarr; 02 &rarr; 03</b><h4>Hardware-free proof</h4><p>Node 24, pnpm 11.5.1, and Docker. No model, camera, HA, editor, or phone.</p></div>
-                <div><b>DESKTOP &middot; 01 &rarr; 06 &rarr; 10</b><h4>Local backend + CLI</h4><p>Add Docker Compose. Fully local account, home, command, and API development; use 10 for status/stop and skip activation.</p></div>
-                <div><b>EDITOR DEMO &middot; AFTER 02</b><h4>Standalone native 3D</h4><p>Build native tools, then run <code>pnpm dev -- editor</code>. Managed <code>--home</code> authoring belongs to property Step 08 after the edge is bound.</p></div>
-                <div><b>PROPERTY &middot; ALL TEN</b><h4>Edge + mobile + devices</h4><p>Add trusted HTTPS, Linux edge, RTMO, edge TLS, Flutter, cameras, and HA.</p></div>
+                <div><b>DESKTOP &middot; 01 &rarr; 06 &rarr; 10</b><h4>Local backend + desktop app</h4><p>Add Docker Compose. Fully local account, home, command, and API development; use 10 for status/stop and skip activation.</p></div>
+                <div><b>EDITOR DEMO &middot; AFTER 02</b><h4>Standalone native 3D</h4><p>Choose <b>Model editor</b> for a local layout. Follow Step 08 to publish through a bound controller.</p></div>
+                <div><b>PROPERTY &middot; ALL TEN</b><h4>Edge + mobile + devices</h4><p>Add trusted HTTPS, Linux edge, RTMO, edge TLS, React Native, cameras, and HA.</p></div>
               </div>
               <div class="ordered-actions">
-                <div><b>1</b><span><strong>Check only your route's tools.</strong><small>Docker is for 03/04/07, native tools for 08, Flutter for mobile.</small></span></div>
+                <div><b>1</b><span><strong>Check only your route's tools.</strong><small>Docker is for 03/04/07, native tools for 08, React Native for mobile.</small></span></div>
                 <div><b>2</b><span><strong>Choose the control-plane origin.</strong><small>Desktop: <code>http://127.0.0.1:8787</code>. Property: reachable, trusted <code>https://</code>.</small></span></div>
               </div>
-              <div class="code-block run-command"><button class="copy" data-copy="node --version&#10;pnpm --version&#10;docker compose version&#10;git --version&#10;cmake --version&#10;flutter --version" aria-label="Copy prerequisite checks">COPY</button><code>node --version          # 24+
+              <div class="code-block run-command"><button class="copy" data-copy="node --version&#10;pnpm --version&#10;docker compose version&#10;git --version&#10;cmake --version" aria-label="Copy prerequisite checks">COPY</button><code>node --version          # 24+
 pnpm --version          # 11.5.1
 docker compose version  # 03, 04, 07
 git --version           # native build
-cmake --version         # 3.22+ editor
-flutter --version       # mobile only</code></div>
+cmake --version         # 3.22+ editor</code></div>
               <div class="env-table"><div><span>VARIABLES HERE</span><strong>None</strong><p>This stage only chooses a route.</p></div></div>
               <aside class="checkpoint"><span>CONTINUE WHEN</span><p>You know your route and backend origin, and each required tool prints a version.</p></aside>
               <label class="run-done"><input type="checkbox" data-run-check="1"><span>I chose a route and verified its tools.</span></label>
             </article>
 
             <article id="run-panel-2" role="tabpanel" aria-labelledby="run-tab-2" data-run-panel="2" hidden>
-              <div class="panel-heading"><span>02 / RESTORE</span><h3>Install each workspace, then prove the source runner.</h3><p>Run from the repository root. Each service has a frozen lockfile; nothing here installs <code>lumen</code> globally.</p></div>
-              <div class="step-purpose"><span>WHAT THIS DOES</span><p>Restores CLI/control plane, edge, optional worker, and guide. Native compilation is conditional.</p></div>
-              <div class="split-commands">
-                <div><p>ALL JAVASCRIPT WORKSPACES</p><div class="code-block run-command"><button class="copy" data-copy="corepack enable&#10;corepack prepare pnpm@11.5.1 --activate&#10;pnpm install --frozen-lockfile&#10;pnpm --dir edge install --frozen-lockfile&#10;pnpm --dir cloud-worker install --frozen-lockfile&#10;pnpm --dir guide-site install --frozen-lockfile" aria-label="Copy dependency commands">COPY</button><code>corepack enable
-corepack prepare pnpm@11.5.1 --activate
-pnpm install --frozen-lockfile
-pnpm --dir edge install --frozen-lockfile
-pnpm --dir cloud-worker install --frozen-lockfile
-pnpm --dir guide-site install --frozen-lockfile</code></div></div>
-                <div><p>PROVE THE SOURCE CLI</p><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- --version&#10;pnpm dev -- --help" aria-label="Copy CLI proof commands">COPY</button><code>pnpm dev -- --version
-pnpm dev -- --help</code></div><small>Expected: <code>0.9.0</code> and homes/edge/cameras/lights in help.</small></div>
-                <div><p>WINDOWS &middot; EDITOR ONLY</p><div class="code-block run-command"><button class="copy" data-copy="./scripts/activate.ps1 -BuildOnly -AcceptDownloads" aria-label="Copy Windows build command">COPY</button><code>./scripts/activate.ps1 -BuildOnly -AcceptDownloads</code></div></div>
-                <div><p>MACOS / LINUX &middot; EDITOR ONLY</p><div class="code-block run-command"><button class="copy" data-copy="bash ./scripts/activate.sh --build-only --accept-downloads" aria-label="Copy Unix build command">COPY</button><code>bash ./scripts/activate.sh --build-only --accept-downloads</code></div></div>
-              </div>
-              <div class="code-block run-command"><button class="copy" data-copy="pnpm --dir guide-site dev" aria-label="Copy guide command">COPY</button><code>pnpm --dir guide-site dev</code></div>
-              <p class="panel-copy">Keep this terminal open; use the exact <code>LUMEN_GUIDE_READY</code> URL. Later commands run in new repository-root terminals.</p>
-              <div class="env-table"><div><span>VARIABLES HERE</span><strong>None required</strong><p>Activation may set native development paths in its own shell.</p></div></div>
-              <aside class="checkpoint"><span>CONTINUE WHEN</span><p>The CLI prints <code>0.9.0</code> and this guide is open. Build native tools now only if you need Step 08.</p></aside>
-              <label class="run-done"><input type="checkbox" data-run-check="2"><span>Dependencies are restored and the CLI responds.</span></label>
+              <div class="panel-heading"><h3>Build and open the app</h3><p>Install Node 24 and pnpm@11.5.1. For the hardware-free proof, run <code>pnpm install --frozen-lockfile</code> at the repository root and go to Step 03. For the app, run the Bash helper in a graphical session. It builds the native editor, desktop services and guide, then opens the Electron workspace.</p></div>
+              <div class="code-block"><button class="copy" data-copy aria-label="Copy command">COPY</button><code>bash ./scripts/activate.sh</code></div>
+              <label class="run-done"><input type="checkbox" data-run-check="2"><span>The LumenSight workspace opens. Choose Model editor to work on a standalone layout.</span></label>
             </article>
 
             <article id="run-panel-3" role="tabpanel" aria-labelledby="run-tab-3" data-run-panel="3" hidden>
               <div class="panel-heading"><span>03 / OPTIONAL PROOF</span><h3>Prove the protocol without hardware.</h3><p>The fastest end-to-end check owns and removes its Docker stack; Step 04 stays off.</p></div>
               <div class="step-purpose"><span>WHAT THIS DOES</span><p>Creates two homes, simulates camera/HA events, checks blind occupancy and client parity, interrupts cloud, restarts edge, and verifies recovery.</p></div>
-              <div class="code-block run-command"><button class="copy" data-copy="pnpm run test:e2e:rollout" aria-label="Copy rollout command">COPY</button><code>pnpm run test:e2e:rollout</code></div>
-              <aside class="run-note"><strong>Exact boundary</strong><span>Real durable control plane; simulated property adapter; generic protocol clients labeled CLI/mobile/editor. It does not launch Flutter, native editor, production edge, RTMO, or devices.</span></aside>
+              <div class="code-block run-command"><button class="copy" data-copy aria-label="Copy rollout command">COPY</button><code>pnpm run test:e2e:rollout</code></div>
+              <aside class="run-note"><strong>Exact boundary</strong><span>Real durable control plane; simulated property adapter; generic protocol clients labeled CLI/mobile/editor. It does not launch React Native, native editor, production edge, RTMO, or devices.</span></aside>
               <div class="env-table"><div><span>VARIABLES HERE</span><strong>None</strong><p>Ephemeral encrypted state is removed from <code>e2e/rollout/.runtime</code>.</p></div></div>
               <aside class="checkpoint"><span>CONTINUE WHEN</span><p>The command exits 0 and prints <code>LumenSight rollout E2E passed</code>. Hardware-free users are done.</p></aside>
               <label class="run-done"><input type="checkbox" data-run-check="3"><span>The proof passed, or I intentionally skipped it.</span></label>
             </article>
 
             <article id="run-panel-4" role="tabpanel" aria-labelledby="run-tab-4" data-run-panel="4" hidden>
-              <div class="panel-heading"><span>04 / SHARED BACKEND</span><h3>Start the backend your clients can reach.</h3><p>Choose exactly one. Local Compose is desktop-only; real edge/mobile requires production HTTPS.</p></div>
+              <div class="panel-heading"><span>04 / SHARED BACKEND</span><h3>Choose one coordinator.</h3><p>In Services → This computer, start the private stack with Docker Compose and an unlocked keyring. Private GHCR images require registry access. Wait for a healthy gateway. For Railway, connect a project token for the intended environment. Disconnect to forget it. The interfaces below describe alternative deployments. Only one coordinator can use port 8787.</p></div>
               <div class="split-commands">
-                <div><p>OPTION A &middot; DESKTOP-ONLY</p><div class="code-block run-command"><button class="copy" data-copy="docker compose -f server/docker-compose.yml up --build -d --wait&#10;docker compose -f server/docker-compose.yml ps" aria-label="Copy backend commands">COPY</button><code>docker compose -f server/docker-compose.yml up --build -d --wait
+                <div><p>OPTION A &middot; DESKTOP-ONLY</p><div class="code-block run-command"><button class="copy" data-copy aria-label="Copy backend commands">COPY</button><code>docker compose -f server/docker-compose.yml up --build -d --wait
 docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, PostgreSQL, Redis, MinIO, bucket creation, migrations; <code>127.0.0.1:8787</code>.</small></div>
                 <div><p>OPTION B &middot; REAL PROPERTY</p><div class="production-callout"><b>TRUSTED HTTPS REQUIRED</b><p>Deploy <code>server/Dockerfile</code> with <code>server/railway.json</code>, or equivalent trusted TLS. Set final HTTPS <code>PUBLIC_URL</code> before account creation. See <code>docs/deployment.md</code>.</p></div></div>
               </div>
@@ -215,179 +199,34 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
             </article>
 
             <article id="run-panel-5" role="tabpanel" aria-labelledby="run-tab-5" data-run-panel="5" hidden>
-              <div class="panel-heading"><span>05 / FIRST OWNER</span><h3>Create the Owner and enroll 2FA.</h3><p>The interactive helper keeps password and TOTP out of argv/history.</p></div>
-              <div class="step-purpose"><span>WHAT THIS DOES</span><p>Registers the first household Owner, shows the authenticator secret and eight recovery codes once, then verifies TOTP.</p></div>
-              <div class="split-commands">
-                <div><p>WINDOWS POWERSHELL</p><div class="code-block run-command"><button class="copy" data-copy="$env:LUMEN_CONTROL_URL='http://127.0.0.1:8787'&#10;pnpm run owner:setup" aria-label="Copy Owner commands">COPY</button><code>$env:LUMEN_CONTROL_URL =
-  'http://127.0.0.1:8787'
-pnpm run owner:setup</code></div></div>
-                <div><p>MACOS / LINUX</p><div class="code-block run-command"><button class="copy" data-copy="export LUMEN_CONTROL_URL=http://127.0.0.1:8787&#10;pnpm run owner:setup" aria-label="Copy Unix Owner commands">COPY</button><code>export LUMEN_CONTROL_URL=\
-  http://127.0.0.1:8787
-pnpm run owner:setup</code></div></div>
-              </div>
-              <aside class="run-note warning"><strong>Property route</strong><span>Replace loopback with Step 04's trusted HTTPS origin. Save recovery codes offline before entering TOTP; they are shown once.</span></aside>
-              <div class="env-table"><div><span>LUMEN_CONTROL_URL</span><strong>CLI-facing control origin</strong><p>Non-secret; set per terminal. It differs from edge <code>LUMEN_CONTROL_PLANE_URL</code>.</p></div></div>
-              <aside class="checkpoint"><span>CONTINUE WHEN</span><p>The helper prints <code>Owner created and TOTP verified</code> and recovery codes are safe.</p></aside>
-              <label class="run-done"><input type="checkbox" data-run-check="5"><span>The Owner is verified.</span></label>
+              <div class="panel-heading"><h3>Create the first Owner</h3><p>Under Account, use Change server to set the verified address. Select Create owner account, enter your email, household name and a password of at least 12 characters. Save the recovery codes offline, add the setup key to your authenticator and choose Verify enrollment.</p></div>
+              <label class="run-done"><input type="checkbox" data-run-check="5"><span>Your account is signed in and the recovery codes are stored offline.</span></label>
             </article>
 
             <article id="run-panel-6" role="tabpanel" aria-labelledby="run-tab-6" data-run-panel="6" hidden>
-              <div class="panel-heading"><span>06 / AUTHENTICATE + CREATE</span><h3>Login first. Create the home second.</h3><p>Finish each substep in order. The dashboard cannot do first login or first-home creation.</p></div>
-              <div class="ordered-actions compact">
-                <div><b>1</b><span><strong><code>pnpm dev -- login</code></strong><small>Copy the displayed device code into the opened page; enter Owner credentials/TOTP; wait for <code>Signed in as</code>.</small></span></div>
-                <div><b>2</b><span><strong><code>pnpm dev -- whoami</code></strong><small>Expect email, household, and <code>owner</code>.</small></span></div>
-                <div><b>3</b><span><strong><code>pnpm dev -- homes list</code></strong><small>Inspect existing authorized homes.</small></span></div>
-                <div><b>4</b><span><strong>Create with <code>--json</code>.</strong><small>Creates/selects an empty schema-v3 <code>draft</code>. Record home ID, initial edge pairing code, and expiry.</small></span></div>
-                <div><b>5</b><span><strong>Read strict home status.</strong><small>Confirms later requests target that ID.</small></span></div>
-              </div>
-              <div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- login&#10;pnpm dev -- whoami&#10;pnpm dev -- homes list" aria-label="Copy authentication commands">COPY</button><code>pnpm dev -- login
-pnpm dev -- whoami
-pnpm dev -- homes list</code></div>
-              <div class="split-commands">
-                <div><p>WINDOWS POWERSHELL &middot; CREATE ONCE</p><div class="code-block run-command"><button class="copy" data-copy="$created = pnpm dev -- homes create --name 'Main property' --json | ConvertFrom-Json&#10;$homeId = $created.home.id&#10;$created.edge_pairing&#10;pnpm dev -- home status --home $homeId --json" aria-label="Copy PowerShell home creation commands">COPY</button><code>$created = pnpm dev -- homes create --name 'Main property' --json | ConvertFrom-Json
-$homeId = $created.home.id
-$created.edge_pairing
-pnpm dev -- home status --home $homeId --json</code></div></div>
-                <div><p>MACOS / LINUX &middot; CREATE ONCE</p><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- homes create --name &quot;Main property&quot; --json&#10;export HOME_ID=PASTE_HOME_ID_FROM_JSON&#10;pnpm dev -- home status --home &quot;$HOME_ID&quot; --json" aria-label="Copy Unix home creation commands">COPY</button><code>pnpm dev -- homes create --name "Main property" --json
-export HOME_ID=PASTE_HOME_ID_FROM_JSON
-pnpm dev -- home status --home "$HOME_ID" --json</code></div></div>
-              </div>
-              <aside class="run-note"><strong>No redundant pair</strong><span><code>homes create</code> already selects the home and creates its initial pairing code. Use <code>edge pair</code> only when that code expires or is lost.</span></aside>
-              <div class="env-table">
-                <div><span>LUMEN_CONTROL_URL</span><strong>Same as Step 05</strong><p>Set it in each new terminal.</p></div>
-                <div><span>$homeId / HOME_ID</span><strong>Shell-local convenience</strong><p>Set from returned <code>home.id</code>; the CLI never reads it implicitly, so every command still passes <code>--home</code>.</p></div>
-              </div>
-              <aside class="checkpoint"><span>CONTINUE WHEN</span><p>Status works, lifecycle is <code>draft</code>, and the pairing code is unexpired. CLI-only users may jump to 10.</p></aside>
-              <label class="run-done"><input type="checkbox" data-run-check="6"><span>The CLI is signed in and home ID recorded.</span></label>
+              <div class="panel-heading"><h3>Choose a property</h3><p>Use Account → Sign in for an existing account. Open Properties and select an existing home or choose Create property. A new home’s lifecycle is <code>draft</code>. Choose Generate edge code when you are ready to claim its Linux edge.</p></div>
+              <label class="run-done"><input type="checkbox" data-run-check="6"><span>The intended property is selected. Its initial world is empty.</span></label>
             </article>
 
             <article id="run-panel-7" role="tabpanel" aria-labelledby="run-tab-7" data-run-panel="7" hidden>
-              <div class="panel-heading"><span>07 / PROPERTY EDGE</span><h3>Claim edge, bind HA, select lights.</h3><p>This real-property stage runs on the Linux edge and authenticated workstation.</p></div>
-              <div class="ordered-actions compact">
-                <div><b>1</b><span><strong>Prepare <code>edge/.env</code> on Linux.</strong><small>Copy the tracked example, mode 600, replace every <code>CHANGE_ME</code> and site-specific path/hostname.</small></span></div>
-                <div><b>2</b><span><strong>Verify RTMO-s.</strong><small>Expected SHA-256: <code>d0703d40d19f3921da51ae725402d5fdae4d2478c7442072d3101bd396f370d8</code>.</small></span></div>
-                <div><b>3</b><span><strong>Start and claim.</strong><small>Use Step 06 code; wait for HTTPS listening and cloud <code>online</code>.</small></span></div>
-                <div><b>4</b><span><strong>Bind workstation.</strong><small>Pipe local-admin token to the trusted HTTPS edge endpoint.</small></span></div>
-                <div><b>5</b><span><strong>Configure HA via protected JSON.</strong><small>Only <code>base_url</code> and <code>access_token</code>.</small></span></div>
-                <div><b>6</b><span><strong>Add chosen initial lights.</strong><small>Record IDs; actual HA state is initialized, but fixtures stay unassigned/unmanaged.</small></span></div>
-              </div>
-              <div class="edge-secrets">
-                <div><span>SECRET STORE</span><code>LUMEN_EDGE_SECRET_KEY</code><small>base64 32-byte key</small></div>
-                <div><span>LOCAL ADMIN</span><code>LUMEN_EDGE_LOCAL_TOKEN</code><small>secret; prefer stdin</small></div>
-                <div><span>CLOUD ORIGIN</span><code>LUMEN_CONTROL_PLANE_URL</code><small>trusted HTTPS seen by edge</small></div>
-                <div><span>FIRST CLAIM</span><code>LUMEN_EDGE_PAIRING_CODE</code><small>remove after claim</small></div>
-                <div><span>POSE MODEL</span><code>LUMEN_RTMO_MODEL_PATH</code><small>host mount path</small></div>
-                <div><span>EDGE HTTPS</span><code>HOST / PORT / CERT / KEY</code><small>LAN bind; default 7341</small></div>
-              </div>
-              <div class="split-commands">
-                <div><p>LINUX EDGE HOST</p><div class="code-block run-command"><button class="copy" data-copy="cp edge/.env.example edge/.env&#10;chmod 600 edge/.env&#10;sha256sum /path/to/rtmo-s-body7-640.onnx&#10;docker compose --env-file edge/.env -f edge/compose.yaml up --build -d --wait&#10;docker compose --env-file edge/.env -f edge/compose.yaml logs --tail 50 edge" aria-label="Copy edge commands">COPY</button><code>cp edge/.env.example edge/.env
-chmod 600 edge/.env
-sha256sum /path/to/rtmo-s-body7-640.onnx
-docker compose --env-file edge/.env \
-  -f edge/compose.yaml up --build -d --wait
-docker compose --env-file edge/.env \
-  -f edge/compose.yaml logs --tail 50 edge</code></div></div>
-                <div><p>WINDOWS WORKSTATION</p><div class="code-block run-command"><button class="copy" data-copy="$edgeEndpoint = 'https://CHANGE_ME_EDGE_HOST:7341'&#10;pnpm dev -- edge status --home $homeId&#10;Get-Content C:\secure\edge-admin-token.txt -Raw | pnpm dev -- edge connect-local --token-stdin --home $homeId --endpoint $edgeEndpoint&#10;Get-Content C:\secure\ha.json -Raw | pnpm dev -- edge home-assistant --config-stdin --home $homeId&#10;pnpm dev -- lights candidates --home $homeId&#10;pnpm dev -- lights add --entity light.hall --name &quot;Hall sconces&quot; --home $homeId --json&#10;pnpm dev -- home shadow --home $homeId" aria-label="Copy edge binding commands">COPY</button><code>$edgeEndpoint = 'https://CHANGE_ME_EDGE_HOST:7341'
-pnpm dev -- edge status --home $homeId
-Get-Content C:\secure\edge-admin-token.txt -Raw | pnpm dev -- edge connect-local --token-stdin --home $homeId --endpoint $edgeEndpoint
-Get-Content C:\secure\ha.json -Raw | pnpm dev -- edge home-assistant --config-stdin --home $homeId
-pnpm dev -- lights candidates --home $homeId
-pnpm dev -- lights add --entity light.hall --name "Hall sconces" --home $homeId --json
-pnpm dev -- home shadow --home $homeId</code></div></div>
-              </div>
-              <aside class="run-note warning"><strong>Replace before running</strong><span>Set <code>$homeId</code> in this terminal from Step 06 and replace <code>CHANGE_ME_EDGE_HOST</code> with the hostname covered by the trusted edge certificate. <code>C:\secure\ha.json</code> is <code>{"base_url":"http://ha.local:8123","access_token":"..."}</code>. Remove pairing code after claim, recreate the container, and preserve <code>lumen-edge-data</code>.</span></aside>
-              <aside class="checkpoint"><span>CONTINUE WHEN</span><p>Edge online, local binding and HA connected, candidates have actual telemetry, light IDs recorded, lifecycle <code>shadow</code>.</p></aside>
-              <label class="run-done"><input type="checkbox" data-run-check="7"><span>The edge, HA, and initial lights are connected.</span></label>
+              <div class="panel-heading"><h3>Pair the controller and select fixtures</h3><p>In Controller → Set up this computer, select the pinned RTMO-S model, trusted certificate and private key. Use Docker host networking. For a separate Linux edge, put the code, expected property ID and site settings in the protected <code>edge/.env</code>. Start it with the command below and remove the one-time code after claim. Choose Bind local edge and supply its HTTPS address and administrator token. Use Reconnect this computer to recover an existing desktop setup. Choose Connect Home Assistant, then Lights → Choose Home Assistant lights. Select each real fixture with Add fixture.</p></div>
+              <div class="code-block"><button class="copy" data-copy aria-label="Copy command">COPY</button><code>docker compose --env-file edge/.env -f edge/compose.yaml up --build -d --wait</code></div>
+              <label class="run-done"><input type="checkbox" data-run-check="7"><span>The edge is online, Home Assistant is connected and the intended fixtures appear.</span></label>
             </article>
 
             <article id="run-panel-8" role="tabpanel" aria-labelledby="run-tab-8" data-run-panel="8" hidden>
-              <div class="panel-heading"><span>08 / MAP + AUTHOR</span><h3>Capture, then confirm property topology.</h3><p>This managed-property step requires Step 07's bound edge. Mobile proposes structure; the native editor confirms every safety-relevant record.</p></div>
-              <div class="ordered-actions compact">
-                <div><b>1</b><span><strong>Run mobile against the same HTTPS control plane.</strong><small>Log in and select the Step 06 home.</small></span></div>
-                <div><b>2</b><span><strong>Create <code>edge mobile-pair</code>.</strong><small>In app: Map &rarr; Pair Local Edge; enter endpoint/code; compare fingerprint.</small></span></div>
-                <div><b>3</b><span><strong>Finish the guided pass.</strong><small>Keep overlap and wait for exact frame acknowledgements.</small></span></div>
-                <div><b>4</b><span><strong>Author in dependency order.</strong><small>Boundary &rarr; sections &rarr; portals &rarr; cameras/coverage &rarr; fixtures using Step 07 IDs/entities &rarr; zones/two-way mappings.</small></span></div>
-                <div><b>5</b><span><strong>Confirm and save.</strong><small>Transient runtime tracks never dirty the world.</small></span></div>
-              </div>
-              <div class="split-commands">
-                <div><p>MOBILE TERMINAL</p><div class="code-block run-command"><button class="copy" data-copy="cd mobile&#10;flutter pub get&#10;flutter analyze&#10;flutter test&#10;flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOST" aria-label="Copy mobile commands">COPY</button><code>cd mobile
-flutter pub get
-flutter analyze
-flutter test
-flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOST</code></div></div>
-                <div><p>WINDOWS &middot; REPOSITORY ROOT</p><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- edge mobile-pair --home $homeId&#10;pnpm dev -- editor --home $homeId" aria-label="Copy mapping commands">COPY</button><code>pnpm dev -- edge mobile-pair --home $homeId
-pnpm dev -- editor --home $homeId</code></div></div>
-              </div>
-              <div class="env-table">
-                <div><span>LUMEN_API_ENDPOINT</span><strong>Flutter build-time origin</strong><p>Non-secret, device-reachable trusted HTTPS; host localhost is wrong.</p></div>
-                <div><span>LOCAL EDGE ENDPOINT</span><strong>Entered in app</strong><p>Second trusted HTTPS origin; mapping frames upload directly.</p></div>
-              </div>
-              <aside class="run-note warning"><strong>Replace before running</strong><span>Replace <code>CHANGE_ME_CONTROL_PLANE_HOST</code> with Step 04's device-reachable trusted hostname and set <code>$homeId</code> in every new PowerShell terminal. Capture can propose structural surfaces only; author fixtures from explicit HA selections and create zones manually.</span></aside>
-              <aside class="checkpoint"><span>CONTINUE WHEN</span><p>Capture finishes, required records are confirmed, fixture/zone links agree, save advances <code>world_revision</code>.</p></aside>
-              <label class="run-done"><input type="checkbox" data-run-check="8"><span>The confirmed world is saved through the edge.</span></label>
+              <div class="panel-heading"><h3>Map and publish the property model</h3><p>Choose Controller → Pair a phone. At phone sign-in choose the same trusted HTTPS coordinator. Pair directly to the controller and compare fingerprints. Check the survey and select Apply reviewed map. In Overview → Open model, confirm the boundary, sections, portals, cameras, fixtures and zones. Publish through the active local controller while automation is paused.</p></div>
+              <label class="run-done"><input type="checkbox" data-run-check="8"><span>The world revision advances and the fixture mappings agree in both directions.</span></label>
             </article>
 
             <article id="run-panel-9" role="tabpanel" aria-labelledby="run-tab-9" data-run-panel="9" hidden>
-              <div class="panel-heading"><span>09 / COMMISSION</span><h3>Bind cameras, calibrate, finalize lights.</h3><p>Secrets go only to the bound edge through protected stdin. Replace example IDs and coordinates with real authored data.</p></div>
-              <div class="ordered-actions compact">
-                <div><b>1</b><span><strong>Discover and connect an authored camera.</strong><small>ONVIF needs address and credentials; manual RTSP uses <code>rtsp(s)://</code> and <code>--profile manual</code>.</small></span></div>
-                <div><b>2</b><span><strong>Submit at least four real marker points.</strong><small><code>image-x,image-y,world-x,world-z</code>, floor height, forward vector.</small></span></div>
-                <div><b>3</b><span><strong>Poll until online/calibrated.</strong><small>The command queues work; confirm frustum and coverage.</small></span></div>
-                <div><b>4</b><span><strong>Classify and assign each light.</strong><small>Outdoor inferred occupancy is separate Owner opt-in.</small></span></div>
-                <div><b>5</b><span><strong>Inspect Actual versus Desired.</strong><small>Never call an unacknowledged command physical state.</small></span></div>
-              </div>
-              <div class="split-commands">
-                <div><p>CAMERA &middot; WINDOWS</p><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- cameras discover --home $homeId&#10;Get-Content C:\secure\camera.json -Raw | pnpm dev -- cameras connect front-camera --name &quot;Front camera&quot; --profile T --source-stdin --home $homeId&#10;pnpm dev -- cameras calibrate front-camera --home $homeId --point 100,500,0,0 --point 500,500,2,0 --point 100,300,0,2 --point 500,300,2,2 --floor-y 0 --forward 0,-0.2,1&#10;pnpm dev -- cameras list --home $homeId --json" aria-label="Copy camera commands">COPY</button><code>pnpm dev -- cameras discover --home $homeId
-Get-Content C:\secure\camera.json -Raw | pnpm dev -- cameras connect front-camera --name "Front camera" --profile T --source-stdin --home $homeId
-pnpm dev -- cameras calibrate front-camera --home $homeId --point 100,500,0,0 --point 500,500,2,0 --point 100,300,0,2 --point 500,300,2,2 --floor-y 0 --forward 0,-0.2,1
-pnpm dev -- cameras list --home $homeId --json</code></div></div>
-                <div><p>LIGHT TOPOLOGY &middot; WINDOWS</p><div class="code-block run-command"><button class="copy" data-copy="$lightId = 'CHANGE_ME_LIGHT_ID'&#10;$zoneId = 'CHANGE_ME_ZONE_ID'&#10;pnpm dev -- lights classify $lightId indoor --home $homeId&#10;pnpm dev -- lights assign $lightId --zone $zoneId --home $homeId&#10;pnpm dev -- lights list --home $homeId --json" aria-label="Copy light commands">COPY</button><code>$lightId = 'CHANGE_ME_LIGHT_ID'
-$zoneId = 'CHANGE_ME_ZONE_ID'
-pnpm dev -- lights classify $lightId indoor --home $homeId
-pnpm dev -- lights assign $lightId --zone $zoneId --home $homeId
-pnpm dev -- lights list --home $homeId --json</code></div><small>Eligible backyard: <code>outdoor_property --inferred-occupancy</code>. Omit flag to keep blind outside demand disabled.</small></div>
-              </div>
-              <aside class="run-note warning"><strong>Replace before running</strong><span>Use real mobile-assisted calibration coordinates, replace both <code>CHANGE_ME</code> light/zone IDs, and set <code>$homeId</code>. <code>C:\secure\camera.json</code> is <code>{"source_address":"http://camera.lan/onvif/device_service","username":"...","password":"...","profile_token":"..."}</code>. Never put camera/HA secrets in argv, commits, logs, or diagnostics.</span></aside>
-              <div class="env-table"><div><span>VARIABLES HERE</span><strong>No new environment variables</strong><p><code>$homeId</code>, <code>$lightId</code>, and <code>$zoneId</code> are PowerShell session variables, not secrets or implicit CLI context.</p></div></div>
-              <aside class="checkpoint"><span>CONTINUE WHEN</span><p>Every camera is online/calibrated with confirmed coverage; every managed light has authored topology and fresh actual telemetry.</p></aside>
-              <label class="run-done"><input type="checkbox" data-run-check="9"><span>Cameras and lights are commissioned.</span></label>
+              <div class="panel-heading"><h3>Commission cameras and lights</h3><p>In Cameras choose Discover cameras, then Bind authored camera. Use Calibrate with a local 640 × 640 still, at least four floor points, three raised points, floor height and forward direction. Reachable checks a clear path from eye height. In view also checks the measured direction. Verify camera health. In Lights → Manage fixture, classify the light, assign zones and enable management. Outdoor inferred occupancy needs Owner consent.</p></div>
+              <label class="run-done"><input type="checkbox" data-run-check="9"><span>The cameras report calibrated and the selected fixtures report their real device states.</span></label>
             </article>
 
             <article id="run-panel-10" role="tabpanel" aria-labelledby="run-tab-10" data-run-panel="10" hidden>
-              <div class="panel-heading"><span>10 / REVIEW + OPERATE</span><h3>Validate in shadow, then activate the property route.</h3><p>Shadow computes decisions without physical commands. Activation is the final Owner action for a commissioned property.</p></div>
-              <div class="ordered-actions compact">
-                <div><b>1</b><span><strong>Property: inspect readiness in shadow.</strong><small>Lifecycle, edge/cameras, occupancy/uncertainty, every light Actual/Desired.</small></span></div>
-                <div><b>2</b><span><strong>Property only: resolve blockers; activate.</strong><small>Readiness derives from current world/runtime state.</small></span></div>
-                <div><b>3</b><span><strong>Property only: test shadow rollback.</strong><small>Verify commands stop; reactivate only intentionally.</small></span></div>
-                <div><b>4</b><span><strong>Open clients separately.</strong><small>Bare <code>pnpm dev</code>: arrows/Enter select, <kbd>Q</kbd> exits.</small></span></div>
-                <div><b>5</b><span><strong>Run verification gates separately.</strong><small>Verifier does not include rollout and may skip Docker, iOS, or real model golden.</small></span></div>
-                <div><b>6</b><span><strong>Stop without deleting volumes.</strong><small><code>--volumes</code> is an intentional destructive reset.</small></span></div>
-              </div>
-              <aside class="run-note"><strong>Desktop-only route</strong><span>An unpaired local-development home stays <code>draft</code>. Use the status/dashboard/verify/stop parts of this step; skip edge, camera, light, shadow, and activation commands.</span></aside>
-              <div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- home status --home $homeId --json&#10;pnpm dev -- edge status --home $homeId&#10;pnpm dev -- cameras list --home $homeId&#10;pnpm dev -- lights list --home $homeId&#10;pnpm dev -- occupancy list --home $homeId&#10;pnpm dev -- home activate --home $homeId&#10;pnpm dev -- home shadow --home $homeId" aria-label="Copy property review commands">COPY</button><code>pnpm dev -- home status --home $homeId --json
-pnpm dev -- edge status --home $homeId
-pnpm dev -- cameras list --home $homeId
-pnpm dev -- lights list --home $homeId
-pnpm dev -- occupancy list --home $homeId
-pnpm dev -- home activate --home $homeId
-pnpm dev -- home shadow --home $homeId</code></div>
-              <div class="frontend-grid">
-                <div><span>CLI DASHBOARD</span><h4>Separate terminal</h4><div class="code-block run-command"><button class="copy" data-copy="pnpm dev" aria-label="Copy dashboard command">COPY</button><code>pnpm dev</code></div><p>Selected home, health, occupancy, all lights, actions.</p></div>
-                <div><span>NATIVE EDITOR</span><h4>Live 3D</h4><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- editor --home $homeId" aria-label="Copy editor command">COPY</button><code>pnpm dev -- editor --home $homeId</code></div><p>Matching revisions and transient overlays.</p></div>
-                <div><span>MOBILE</span><h4>Already running</h4><p>Matching lifecycle, cameras, occupancy, and all light states/timestamps.</p></div>
-              </div>
-              <div class="split-commands">
-                <div><p>VERIFY &middot; SEPARATE</p><div class="code-block run-command"><button class="copy" data-copy="pnpm run test:e2e:rollout&#10;./scripts/verify.ps1" aria-label="Copy verify commands">COPY</button><code>pnpm run test:e2e:rollout
-./scripts/verify.ps1</code></div><small><code>LUMEN_RTMO_GOLDEN_MODEL_PATH</code> enables real model golden evidence.</small></div>
-                <div><p>STOP &middot; KEEP DATA</p><div class="code-block run-command"><button class="copy" data-copy="docker compose -f server/docker-compose.yml down&#10;docker compose --env-file edge/.env -f edge/compose.yaml down" aria-label="Copy stop commands">COPY</button><code>docker compose -f server/docker-compose.yml down
-docker compose --env-file edge/.env -f edge/compose.yaml down</code></div></div>
-              </div>
-              <div class="env-table">
-                <div><span>LUMEN_RTMO_GOLDEN_MODEL_PATH</span><strong>Optional test input</strong><p>Verified real model; without it golden test skips.</p></div>
-                <div><span>NO_COLOR</span><strong>Optional CLI flag</strong><p>Stable color-free output in logs and non-TTY use.</p></div>
-              </div>
-              <aside class="checkpoint"><span>FINISHED WHEN</span><p>Clients agree, rollback works, chosen verification gates pass with skips reported, and services are intentionally active or safely stopped.</p></aside>
-              <label class="run-done"><input type="checkbox" data-run-check="10"><span>The route is verified and safely operating or stopped.</span></label>
+              <div class="panel-heading"><h3>Review and operate</h3><p>In Overview, select Request Shadow. Wait for the applied mode. Check the plan, rays, occupancy and each light’s reported and desired states. An Owner can choose Activate when all readiness checks pass. To stop automation during a coordinator outage use Pause locally on the bound desktop. Desktop-only route: leave an unpaired home in draft. Check Application → Installation diagnostics. Stop the private stack in Services or the development stack with <code>docker compose -f server/docker-compose.yml down</code>. The controller runs separately.</p></div>
+              <label class="run-done"><input type="checkbox" data-run-check="10"><span>Verify the edge’s applied mode before leaving the property.</span></label>
             </article>
           </div>
         </div>
@@ -398,55 +237,26 @@ docker compose --env-file edge/.env -f edge/compose.yaml down</code></div></div>
         <div class="section-intro">
           <h2>From installer<br>to a living world.</h2>
           <p>
-            Lumen is a production-shaped packaged application. Installers contain
-            the private Node runtime, Commander/Ink CLI, native tools, and this
-            prebuilt guide; operators do not need pnpm, CMake, vcpkg, or a compiler.
-            The repository provides unsigned local package/update emulation, not
-            a public production trust channel.
+            The LumenSight desktop archive opens the Electron workspace and includes
+            the private Node runtime, desktop services, native tools, and this
+            prebuilt guide. Operators do not need pnpm, CMake, vcpkg, or a compiler.
+            Check the archive against <code>SHA256SUMS</code> and verify the commit in <code>build.json</code>.
+            Keep Nightly on a test property in Shadow. It has a separate desktop profile.
           </p>
         </div>
         <div class="steps">
-          <article class="step-card dark-card">
-            <span class="step-index">01</span>
-            <p class="card-label">INSTALL THE APPLICATION</p>
-            <h3>Use the package for this machine.</h3>
-            <div class="code-block">
-              <button class="copy" data-copy="lumen" aria-label="Copy Lumen command">COPY</button>
-              <code>lumen</code>
-            </div>
-            <p>Choose the x64 or ARM64 <b>MSI</b> on Windows, <b>PKG</b> on macOS, or <b>DEB/RPM</b> on Linux. During local update emulation, packages come from the app-managed update-feed directory instead of the internet and are intentionally unsigned. Run <code>lumen</code> after installation to open the keyboard-friendly dashboard.</p>
-          </article>
-          <article class="step-card cyan-card">
-            <span class="step-index">02</span>
-            <p class="card-label">VIEW THE WALKTHROUGH</p>
-            <h3>Choose Guide.</h3>
-            <div class="code-block pale">
-              <button class="copy" data-copy="Guide" aria-label="Copy guide action name">COPY</button>
-              <code>Guide</code>
-            </div>
-            <p>Lumen serves this packaged guide only on <code>127.0.0.1</code>, opens it in your browser, and returns to the dashboard. A persistent green <code>● Guide running · address</code> indicator stays at the top while the site is active. Choose <code>Guide</code> again to reopen it or choose <code>Stop Guide</code> to stop it. If the usual port is busy, Lumen selects another one. CLI shutdown stops only guide and editor processes it owns.</p>
-          </article>
-          <article class="step-card paper-card">
-            <span class="step-index">03</span>
-            <p class="card-label">CHECK THE INSTALLATION</p>
-            <h3>Inspect status or diagnostics.</h3>
-            <div class="code-block">
-              <button class="copy" data-copy="lumen doctor" aria-label="Copy diagnostics command">COPY</button>
-              <code>lumen doctor</code>
-            </div>
-            <p><code>lumen status [--json]</code> reports the installed version and update state. <code>lumen doctor [--json]</code> inspects packaged native tools, the guide, private runtime, and local update source. The installed CLI never builds the source tree or installs developer dependencies.</p>
-          </article>
+          <article class="step-card dark-card"><h3>Open LumenSight</h3><p>Extract the entire x64 or ARM64 desktop archive and launch LumenSight. For the native editor alone, use the MSI on Windows, PKG on macOS, or DEB/RPM on Linux. Open LumenSight Editor from your applications menu.</p></article>
+          <article class="step-card cyan-card"><h3>Open operator guide</h3><p>Choose Application → Open operator guide. The guide opens on 127.0.0.1 in your browser. Stop guide closes that local server.</p></article>
+          <article class="step-card paper-card"><h3>Installation diagnostics</h3><p>Under Application inspect the editor, guide, private runtime, and update feed. The installed app never builds the source tree.</p></article>
         </div>
-        <div class="success-strip">
-          <span class="pulse"></span>
-          <div>
-            <p><strong>Expected:</strong> the disabled grey Update row says <code>Already at the latest version · v0.9.0</code>. When a compatible newer package appears, Lumen shows an update banner within one minute and enables <code>Update to vX.Y.Z</code>.</p>
+        <div class="success-strip"><div>
+            <p>For Electron, use GitHub Releases and verify the new archive. For the separate editor, choose Check for updates to inspect the local feed. Open update installer asks for confirmation. These packages are intentionally unsigned or ad hoc signed.</p>
             <details>
               <summary>Update and installer behavior</summary>
-              <p>Lumen checks immediately and every 60 seconds without overlapping requests or repainting unchanged state. The emulator reads <code>%ProgramData%\LumenSight\UpdateFeed</code>, <code>/Library/Application Support/LumenSight/UpdateFeed</code>, or <code>/var/lib/lumensight/update-feed</code>.</p>
+              <p>Check for updates reads the current feed on demand. The native updater reads <code>%ProgramData%\LumenSight\UpdateFeed</code>, <code>/Library/Application Support/LumenSight/UpdateFeed</code>, or <code>/var/lib/lumensight/update-feed</code>.</p>
               <p>Before handoff, Lumen rechecks the manifest, takes a single-update lock, copies the selected package to the OS-standard user cache, and verifies its size and SHA-256. Wrong-platform, wrong-architecture, missing, corrupt, older, malformed, symlinked, and path-traversing artifacts are rejected.</p>
-              <p>After confirmation, Windows uses MSI, macOS opens the PKG in Installer, and Linux invokes the matching DEB or RPM package manager with its visible privilege prompt. The CLI exits after successful handoff and does not replace itself in process.</p>
-              <p>The local feed and packages emulate a future signed HTTPS release service. They are not a production trust channel; public updates must require a signed manifest and signed/notarized platform packages.</p>
+              <p>After confirmation, Windows uses MSI, macOS opens the PKG in Installer, and Linux invokes the matching DEB or RPM package manager with its visible privilege prompt. Save your layouts before completing installation.</p>
+              <p>The local feed checks file integrity. It cannot establish publisher identity. Public automatic installation requires a signed manifest and signed/notarized platform packages.</p>
             </details>
           </div>
         </div>
@@ -458,17 +268,16 @@ docker compose --env-file edge/.env -f edge/compose.yaml down</code></div></div>
           <h2>One account.<br>Every property explicit.</h2>
           <p>
             LumenSight 0.9 adds a shared control plane and one Linux edge per
-            property. The CLI, mobile app, and editor consume the same
+            property. The desktop editor and mobile app consume the same
             home-scoped state while camera inference and Home Assistant
             decisions remain on the property.
           </p>
         </div>
-        <aside class="run-note"><strong>Installed-release reference</strong><span>The panels below use the packaged <code>lumen</code> launcher. In this source checkout, replace that prefix with <code>pnpm dev --</code>. The ten-gate runbook above is the canonical executable sequence.</span></aside>
         <div class="architecture-flow" aria-label="Managed property architecture">
           <article>
             <span>CHOOSE</span>
             <h3>Clients</h3>
-            <p>CLI, Android/iOS app, and native editor select an authorized home.</p>
+            <p>The Android/iOS app and desktop editor select an authorized home.</p>
             <code>home_id</code>
           </article>
           <i aria-hidden="true">&rarr;</i>
@@ -494,50 +303,9 @@ docker compose --env-file edge/.env -f edge/compose.yaml down</code></div></div>
           </article>
         </div>
         <div class="steps">
-          <article class="step-card paper-card">
-            <span class="step-index">01</span>
-            <p class="card-label">AUTHENTICATE + SELECT</p>
-            <h3>Start from the home catalog.</h3>
-            <div class="code-block">
-              <button class="copy" data-copy="lumen login&#10;lumen homes list" aria-label="Copy login and home-list commands">COPY</button>
-              <code>lumen login
-lumen homes list</code>
-            </div>
-            <p>Browser device authorization keeps the password and TOTP out of argv. Use <code>lumen homes select &lt;home-id&gt;</code> for interactive convenience or pass strict <code>--home &lt;id&gt;</code> in scripts. Every server request remains explicitly home-scoped.</p>
-          </article>
-          <article class="step-card cyan-card">
-            <span class="step-index">02</span>
-            <p class="card-label">CREATE + PAIR &middot; POSIX PACKAGE</p>
-            <h3>Claim one edge for the property.</h3>
-            <div class="code-block pale">
-              <button class="copy" data-copy="# Run create once, then replace both CHANGE_ME values before continuing&#10;lumen homes create --name &quot;Main property&quot; --json&#10;export HOME_ID=CHANGE_ME_HOME_ID_FROM_JSON&#10;export EDGE_ENDPOINT=https://CHANGE_ME_EDGE_HOST:7341&#10;lumen edge connect-local --token-stdin --home &quot;$HOME_ID&quot; --endpoint &quot;$EDGE_ENDPOINT&quot; &lt; /secure/edge-admin-token&#10;lumen edge home-assistant --config-stdin --home &quot;$HOME_ID&quot; &lt; /secure/ha.json" aria-label="Copy POSIX installed managed-home template">COPY</button>
-              <code># macOS/Linux installed-package template
-lumen homes create --name "Main property" --json
-export HOME_ID=CHANGE_ME_HOME_ID_FROM_JSON
-export EDGE_ENDPOINT=https://CHANGE_ME_EDGE_HOST:7341
-lumen edge connect-local --token-stdin --home "$HOME_ID" \
-  --endpoint "$EDGE_ENDPOINT" \
-  &lt; /secure/edge-admin-token
-lumen edge home-assistant --config-stdin --home "$HOME_ID" \
-  &lt; /secure/ha.json</code>
-            </div>
-            <p>Home creation is intentionally empty: it installs the same deterministic empty schema-v3 snapshot at world revision zero and returns the initial edge pairing code. Do not immediately mint a second code with <code>edge pair</code>. No sample camera, person, light zone, or fixture is present, and no light entity can be supplied until the property edge verifies it. The production edge requires a reachable trusted HTTPS control plane; the bundled HTTP Compose backend is desktop-only. The Owner places the claim code in the edge's protected environment. Compose does not assume a seeded <code>/var/lib/lumensight/world</code>; the claimed edge synchronizes and caches the managed snapshot. The local admin token and exact <code>{base_url, access_token}</code> HA object are piped from protected files and never belong in argv. Before replacement, <code>lumen edge release --home &lt;home-id&gt;</code> fences the old edge; a second writer is rejected until release succeeds.</p>
-          </article>
-          <article class="step-card dark-card">
-            <span class="step-index">03</span>
-            <p class="card-label">REVIEW + ACTIVATE</p>
-            <h3>Begin in shadow mode.</h3>
-            <div class="code-block">
-              <button class="copy" data-copy="export HOME_ID=CHANGE_ME_HOME_ID&#10;lumen editor --home &quot;$HOME_ID&quot;&#10;lumen home shadow --home &quot;$HOME_ID&quot;&#10;lumen home activate --home &quot;$HOME_ID&quot;&#10;lumen home shadow --home &quot;$HOME_ID&quot;" aria-label="Copy managed editor and lifecycle template">COPY</button>
-              <code>export HOME_ID=CHANGE_ME_HOME_ID
-lumen editor --home "$HOME_ID"
-lumen home shadow --home "$HOME_ID"
-lumen home activate --home "$HOME_ID"
-lumen home shadow --home "$HOME_ID"</code>
-            </div>
-            <p>Open <b>Inspector → Managed Home Schema</b> to create and edit the property boundary, indoor/outdoor sections, directed portals, authored camera coverage, explicit Home Assistant fixture records, and light zones. Fixture mappings update both records atomically, and deleting a referenced record clears its dependent links in the same undoable transaction. Cameras never create fixtures or zones. Physical automation remains shadowed until an Owner confirms all managed fixtures, observed portals, and calibrated cameras.</p>
-            <p>New homes are <code>draft</code>, so the first <code>shadow</code> transition is required before activation. Activation is Owner-only and readiness-gated; the final <code>shadow</code> is the immediate physical-command rollback.</p>
-          </article>
+          <article class="step-card paper-card"><h3>Choose a property</h3><p>Sign in from Account and open a home under Properties. Every request carries the selected home ID.</p></article>
+          <article class="step-card cyan-card"><h3>Claim one edge</h3><p>Home creation is intentionally empty. The control plane creates a deterministic empty schema-v3 snapshot with no sample camera, person, light zone, or fixture. The edge does not assume a seeded <code>/var/lib/lumensight/world</code>. Generate edge code issues a short-lived claim. Before replacing a writer, choose Release edge while the old edge is reachable.</p></article>
+          <article class="step-card dark-card"><h3>Review in Shadow</h3><p>In the native editor Workspace, choose Open property model. Publish the confirmed records from Inspector → Managed Home Schema. Choose Use shadow mode before Activate automation. In Electron, use Request Shadow and Activate. Wait for the controller to apply the request.</p></article>
         </div>
         <div class="target-map">
           <div class="target-heading">
@@ -545,11 +313,11 @@ lumen home shadow --home "$HOME_ID"</code>
             <p>Credentials stay local. Health and geometry synchronize.</p>
           </div>
           <div class="target-list">
-            <div><code>lumen cameras discover</code><span>property-local ONVIF discovery; Profile T first, Profile S fallback</span></div>
-            <div><code>lumen cameras connect &lt;camera-id&gt; --source-stdin</code><span>register a missing authored ID with sanitized metadata, then pipe private source JSON only to the bound local edge</span></div>
-            <div><code>lumen cameras calibrate</code><span>submit four or more phone-assisted image/floor correspondences</span></div>
-            <div><code>lumen cameras cloud-inference &lt;camera-id&gt; on|off</code><span>Owner-only, per-camera encrypted memory-only fallback consent</span></div>
-            <div><code>lumen cameras list</code><span>human rows show health, source/profile, and calibration; <code>--json</code> adds frame age and inference rate</span></div>
+            <div><b>Discover cameras</b><span>property-local ONVIF discovery; Profile T first, Profile S fallback</span></div>
+            <div><b>Bind authored camera</b><span>register a missing authored ID with sanitized metadata, send private source fields directly to the bound local edge</span></div>
+            <div><b>Calibrate</b><span>submit four or more phone-assisted image/floor correspondences</span></div>
+            <div><b>Allow cloud inference</b><span>Owner-only, per-camera encrypted memory-only fallback consent</span></div>
+            <div><b>Cameras</b><span>check health, source/profile, calibration, last frame, and inference rate</span></div>
           </div>
         </div>
         <div class="target-map">
@@ -558,12 +326,12 @@ lumen home shadow --home "$HOME_ID"</code>
             <p>Cameras and reconstruction never create fixtures or zones.</p>
           </div>
           <div class="target-list">
-            <div><code>lumen lights candidates</code><span>list selectable Home Assistant entities and actual state from the bound local edge; adds nothing and exposes no internal signature</span></div>
-            <div><code>lumen lights add</code><span>choose one candidate explicitly; its short-lived edge signature is verified by the control plane; no import-all</span></div>
-            <div><code>lumen lights assign</code><span>map the fixture to one or more confirmed authored zones</span></div>
-            <div><code>lumen lights classify</code><span>mark indoor or outdoor_property; outside inferred occupancy is a separate Owner opt-in</span></div>
-            <div><code>lumen lights list</code><span>human rows separate Actual, Desired, mode, and classification; <code>--json</code> adds zones, reason, and timestamp</span></div>
-            <div><code>set / resume-auto</code><span>Forced On or Forced Off persists until Resume Auto; external changes remain explicit</span></div>
+            <div><b>Choose Home Assistant lights</b><span>list selectable Home Assistant entities and actual state from the bound local edge; adds nothing and exposes no internal signature</span></div>
+            <div><b>Add fixture</b><span>choose one candidate explicitly; its short-lived edge signature is verified by the control plane; no import-all</span></div>
+            <div><b>Assign zones</b><span>map the fixture to one or more confirmed authored zones</span></div>
+            <div><b>Classify fixture</b><span>mark indoor or outdoor_property; outside inferred occupancy is a separate Owner opt-in</span></div>
+            <div><b>Lights</b><span>review reported and desired state, mode, classification, zones, reason and last observation</span></div>
+            <div><b>Force on / Force off / Resume auto</b><span>Forced On or Forced Off persists until Resume Auto; external changes remain explicit</span></div>
           </div>
         </div>
         <div class="success-strip">
@@ -572,7 +340,7 @@ lumen home shadow --home "$HOME_ID"</code>
             <p><strong>Blind sections count crossings, not guesses.</strong> A valid fused track crossing a confirmed portal creates one anonymous token. Duplicate cameras collapse to one crossing, counts never underflow, and mirror/static-occluded detections are rejected before they can count.</p>
             <details>
               <summary>Indoor, backyard, and property-exit behavior</summary>
-              <p>A blind indoor token becomes uncertain after two seconds without evidence but stays counted until a valid exit or <code>lumen occupancy clear &lt;section-id&gt;</code>. Eligible zones stay demanded.</p>
+              <p>A blind indoor token becomes uncertain after two seconds without evidence but stays counted until a valid exit or an applied <b>Clear count</b> request. Corrections queue for the paired edge; the displayed count changes when the edge reports its updated state. Eligible zones stay demanded.</p>
               <p>A backyard is <code>outdoor_property</code>, not off-property. It may activate only fixtures whose outside inferred-occupancy option the Owner enabled explicitly. Other outside lights remain unaffected.</p>
               <p>A confirmed property-exit portal clears the token immediately. A missed outdoor exit expires after ten minutes by default, then normal zone off-delay applies. New demand at the exact off deadline cancels that transition.</p>
             </details>
@@ -592,7 +360,7 @@ lumen home shadow --home "$HOME_ID"</code>
           <article>
             <span>ROLES</span>
             <h3>Owner, Manager, Viewer.</h3>
-            <p>Owners manage members, edges, cloud consent, and activation. Managers configure and control. Viewers see state without mutation.</p>
+            <p>Owners manage members, edges, cloud consent, and activation. Managers configure and control. Selecting a property as a Viewer pauses queued capture uploads. An Owner or Manager can reopen the property to resume.</p>
           </article>
           <article>
             <span>LIVE STATE</span>
@@ -709,14 +477,16 @@ lumen home shadow --home "$HOME_ID"</code>
           <div>
             <p class="kicker">ON DISK</p>
             <h3>One inspectable <code>*.lumenworld</code> directory.</h3>
-            <p>Schema v3 atomic saves add checksummed property boundaries, indoor/outdoor sections, directed portals, authored camera calibration, light zones, and explicit fixtures. Schema v2 introduced <code>paths.lvp</code>; schema-v1 projects and schema-v2 projects import into a new v3 copy without rewriting the source.</p>
+            <p>Schema v3 saves add checksummed property boundaries, indoor/outdoor sections, directed portals, authored camera calibration, light zones, and explicit fixtures. An interrupted save recovers when the project is reopened; reopen it before uploading and use one writer per project. Schema v2 introduced <code>paths.lvp</code>; schema-v1 projects and schema-v2 projects import into a new v3 copy without rewriting the source.</p>
           </div>
           <pre><code>studio.lumenworld/
 ├── manifest.json          coordinate system + schema
 ├── chunks/voxels.lvx     sparse TSDF / occupancy cells
 ├── surfaces.lvs          thin polygonal surfaces
 ├── entities.lve          doors, cameras, zones, furniture
+├── labels.lvl            operator labels
 ├── paths.lvp             person position + gaze keyframes
+├── managed.lmc           property, sections, portals, fixture mappings
 ├── history/              reversible transactions
 ├── captures/             referenced source manifests
 ├── scenarios/            executable behavior cases
@@ -832,22 +602,22 @@ lumen home shadow --home "$HOME_ID"</code>
             <ol>
               <li>
                 <span>01</span>
-                <div><h3>Authenticate and choose a home</h3><p>Use the same account and TOTP as the control plane, then select a property. Developers run <code>flutter pub get</code> once, replace the hostname, then use <code>flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOST</code> from <code>mobile/</code>.</p></div>
+                <div><h3>Authenticate and choose a home</h3><p>Use the same account and TOTP as the control plane, then select a property. Choose Use this coordinator with the trusted HTTPS address before sign-in. The default <code>mobile/src/config.ts</code> value prompts for an address. Developers run <code>pnpm install --frozen-lockfile</code>, then keep <code>pnpm start</code> running from <code>mobile/</code>. Use <code>pnpm android</code> in another mobile terminal; iOS needs macOS and CocoaPods before <code>pnpm ios</code>.</p></div>
               </li>
               <li>
                 <span>02</span>
-                <div><h3>Pair the local edge</h3><p>From source run <code>pnpm dev -- edge mobile-pair --home $homeId</code>; an installed release uses <code>lumen edge mobile-pair --home &lt;home-id&gt;</code>. In Map, enter its exact trusted HTTPS endpoint and one-time code, then compare the fingerprint. The phone proves possession of a device Ed25519 key and stores only a home-scoped capture token in Keystore or Keychain. That token expires after 30 days; a local administrator lists or revokes devices at <code>GET /api/v2/homes/{home_id}/mobile-sessions</code> and <code>DELETE /api/v2/homes/{home_id}/mobile-sessions/{session_id}</code>.</p></div>
+                <div><h3>Pair the local edge</h3><p>In the desktop workspace choose <b>Controller → Pair a phone</b>. In Map, enter its exact trusted HTTPS endpoint and one-time code, then compare the SHA-256 fingerprint before confirming. The phone proves possession of a device Ed25519 key and stores only a home-scoped capture token in Keystore or Keychain. That token expires after 30 days; a local administrator lists or revokes devices at <code>GET /api/v2/homes/{home_id}/mobile-sessions</code> and <code>DELETE /api/v2/homes/{home_id}/mobile-sessions/{session_id}</code>.</p></div>
               </li>
               <li>
                 <span>03</span>
-                <div><h3>Start a walkthrough</h3><p>Tap <b>Start Walkthrough</b>, then move slowly around the room. CameraX supplies Android frames; ARKit scene depth is used when available on iOS, with AVFoundation RGB fallback. Keep previously seen surfaces in view.</p></div>
+                <div><h3>Start a walkthrough</h3><p>Choose Check controller, then Start mapping pass. A first empty world establishes the origin. For an existing world, hold the rear lens at three surveyed positions. Enter X, height Y and Z in metres. Keep A and B at least 1 m apart horizontally, with C at least 0.5 m to the side. Hold until the count advances. C must agree within 10 cm.</p></div>
               </li>
               <li>
                 <span>04</span>
-                <div><h3>Finish or resume</h3><p>Tap <b>Finish This Pass</b> when coverage is complete. A frame leaves the encrypted durable spool only after exact capture, frame, sequence, and ordered chunk-hash acknowledgement. If the edge is offline, close and resume later.</p></div>
+                <div><h3>Finish or resume</h3><p>Tap <b>Finish this pass</b> when coverage is complete. Check the sampled geometry, extent and revision before choosing Apply reviewed map. Encrypted frames remain until the controller acknowledges them. Switching properties or signing out preserves pending frames. Return to the same property and choose Retry upload.</p></div>
               </li>
             </ol>
-            <p class="implementation-note"><strong>Current scope:</strong> Camera pixels, production pairing credentials, CameraX, ARKit scene depth, AVFoundation fallback, device-secure tokens, restart recovery, exact acknowledgements, and real guided mapping are implemented. The phone is mapping-only; fixed cameras, never a permanent phone feed, provide occupancy.</p>
+            <p class="implementation-note"><strong>Current scope:</strong> Camera pixels, production pairing credentials, ARCore, CameraX, ARKit scene depth, AVFoundation fallback, device-secure tokens, restart recovery, exact acknowledgements, and real guided mapping are implemented. The phone is mapping-only; fixed cameras provide ongoing occupancy.</p>
           </div>
         </div>
       </section>
@@ -864,8 +634,7 @@ lumen home shadow --home "$HOME_ID"</code>
             same graphical shell on Windows, Linux, and macOS.
           </p>
           <p>
-            From source, use <code>pnpm dev -- editor --home $homeId</code>; an
-            installed release uses <code>lumen editor --home &lt;id&gt;</code>.
+            Choose <b>Overview → Open model</b> for the selected property.
             Credentials come from
             platform-secure storage rather than argv. Live anonymous tracks,
             camera frustums and health, confirmed or blind sections, occupancy
@@ -874,6 +643,11 @@ lumen home shadow --home "$HOME_ID"</code>
             per-home local-edge binding is the authoritative read/save path;
             a cloud snapshot is a read-only fallback, and the home is read-only
             whenever that active edge is unavailable.
+          </p>
+          <p>
+            Saved credentials belong to the selected control-plane endpoint.
+            Changing endpoints requires signing in there. Undoing a save and
+            editing a new branch keeps the project marked as unsaved.
           </p>
           <p>
             A save carries the expected world revision and an idempotency key
@@ -1037,10 +811,7 @@ lumen home shadow --home "$HOME_ID"</code>
           </div>
           <div class="timeline" aria-label="Deterministic person path timeline">
             <button aria-label="Reset timeline">|◀</button>
-            <button aria-label="Previous keyframe">◀|</button>
             <button class="play-control" aria-label="Play or pause timeline">▶ / II</button>
-            <button aria-label="Step one virtual frame">+1 STEP</button>
-            <button aria-label="Next keyframe">|▶</button>
             <div class="timeline-track" aria-label="Timeline scrubber"><i style="left: 42%"></i><b style="left: 0%"></b><b style="left: 50%"></b><b style="left: 100%"></b></div>
             <span class="timeline-time">00:01.000 / 00:02.000</span>
             <span class="timeline-rates">0.25x · 0.5x · <b>1x</b> · 2x · 4x</span>
@@ -1053,7 +824,7 @@ lumen home shadow --home "$HOME_ID"</code>
           <article><span>SHAPE</span><h3>Cut, extrude, and snap.</h3><p>Use the color- and label-coded X/Y/Z gizmo, extrude a face, or press K / 7 and drag a Knife line to insert vertices at every crossed edge. Every topology change is undoable.</p></article>
           <article><span>RECOVER</span><h3>Everything meaningful is undoable.</h3><p>Creation, erase, topology edits, component changes, and high-confidence ML patches share the same revisioned transaction history.</p></article>
         </div>
-        <p class="context-note"><strong>Graphics setup and diagnostics.</strong> The installer includes the native SDL3/Dear ImGui editor and its required runtime libraries. Windows source builds also copy their matching compiler runtimes beside the editor, avoiding incompatible DLLs from <code>PATH</code>. Reviewed Vulkan 1.1 shaders are embedded. macOS GPU rendering can use the packaged MoltenVK path, while the editor retains its portable renderer when Vulkan cannot present. Run <code>lumen doctor</code> to inspect the installed payload, or use <code>lumen_editor_native --graphics-info</code> and <code>lumen_editor_native --smoke-test --renderer=portable|vulkan</code> for developer diagnostics. The Vulkan smoke also fails if opaque UI geometry covers the 3D viewport.</p>
+        <p class="context-note"><strong>Graphics setup and diagnostics.</strong> The installer includes the native SDL3/Dear ImGui editor and its required runtime libraries. Windows source builds also copy their matching compiler runtimes beside the editor, avoiding incompatible DLLs from <code>PATH</code>. Reviewed Vulkan 1.1 shaders are embedded. macOS GPU rendering can use the packaged MoltenVK path, while the editor retains its portable renderer when Vulkan cannot present. Run <b>Installation diagnostics</b> to inspect the installed payload, or use <code>lumen_editor_native --graphics-info</code> and <code>lumen_editor_native --smoke-test --renderer=portable|vulkan</code> for developer diagnostics. The Vulkan smoke also fails if opaque UI geometry covers the 3D viewport.</p>
         <div class="tool-workflows" aria-label="Editor tool walkthrough">
           <article>
             <div><span>01</span><h3>Select and reshape</h3></div>
@@ -1112,7 +883,7 @@ lumen home shadow --home "$HOME_ID"</code>
               <li>Click the viewport to append one-second keyframes as undoable edits. Large diamonds mark exact positions and gaze arrows; smaller fixed-time diamonds form a density plot, so slow sections appear closer together and warmer.</li>
               <li>The path table lists every keyframe's time, world position, and segment speed. Select any row to edit its exact time, position, and normalized gaze, or delete any keyframe after the required time-zero anchor. Choose <b>LOOP</b> or <b>HOLD</b>.</li>
               <li>Path edits are committed transactionally and pause the timeline automatically; clear the complete route from the same panel.</li>
-              <li>Use the bottom deterministic timeline to play, pause, resume, seek, reset, step, jump between keyframes, and select 0.25x, 0.5x, 1x, 2x, or 4x. <kbd>P</kbd> toggles play/pause.</li>
+              <li>Use the bottom deterministic timeline to play, pause, resume, seek, reset, and select 0.25x, 0.5x, 1x, 2x, or 4x. Drag <b>Playhead</b> to seek to a time. <kbd>P</kbd> toggles play/pause.</li>
               <li>Playback samples fixed 120 Hz virtual steps and never changes the world revision. Animated positions and gaze still pass through camera filtering, fusion, mirror rejection, frame-local dynamic carving, and light hysteresis.</li>
             </ol>
           </article>
@@ -1141,7 +912,7 @@ lumen home shadow --home "$HOME_ID"</code>
             <article><p>TRANSFORM</p><div><kbd>MOVE</kbd><span>Translate selection</span><kbd>ROTATE</kbd><span>Rotate about pivot</span><kbd>SCALE</kbd><span>Scale about pivot</span><kbd>Shift drag</kbd><span>0.1 precision</span></div></article>
             <article><p>SNAP</p><div><kbd>SNAP</kbd><span>Freeze selected vertices</span><kbd>X / Y / Z</kbd><span>Constrain movement axes</span><kbd>LMB</kbd><span>Choose FROM, then TO</span><kbd>WASD + Q/E</kbd><span>Move while snapping</span><kbd>RMB</kbd><span>Cancel active operation</span><kbd>Shift F10</kbd><span>RMB keyboard equivalent</span></div></article>
             <article><p>PRESETS</p><div><kbd>Alt 1-6</kbd><span>Box / wall / slab / sphere / cylinder / cone</span><kbd>Palette</kbd><span>Door / slide / window / mirror / furniture / camera / person</span><kbd>LMB drag</kbd><span>Size new object</span><kbd>Double LMB</kbd><span>Toggle door</span><kbd>Esc</kbd><span>Cancel drag / preview</span></div></article>
-            <article><p>TIMELINE</p><div><kbd>P</kbd><span>Play / pause / resume</span><kbd>STEP</kbd><span>Advance one virtual frame</span><kbd>RESET</kbd><span>Return to time zero</span><kbd>0.25x–4x</kbd><span>Set deterministic rate</span></div></article>
+            <article><p>TIMELINE</p><div><kbd>P</kbd><span>Play / pause / resume</span><kbd>Playhead</kbd><span>Drag to seek to a time</span><kbd>RESET</kbd><span>Return to time zero</span><kbd>0.25x–4x</kbd><span>Set deterministic rate</span></div></article>
             <article><p>WORLD</p><div><kbd>`</kbd><span>Voxel / smooth</span><kbd>H / Alt H</kbd><span>Hide selected / show all</span></div></article>
             <article><p>FILE</p><div><kbd>Ctrl N</kbd><span>New default home</span><kbd>Ctrl O</kbd><span>Open layout</span><kbd>Ctrl S</kbd><span>Save layout</span><kbd>Menu</kbd><span>Save As / Exit</span></div></article>
             <article><p>ACTIONS</p><div><kbd>G / R</kbd><span>Move / rotate gizmo</span><kbd>F</kbd><span>Frame selection</span><kbd>Delete</kbd><span>Object mode + deletable selection</span><kbd>X / + Face</kbd><span>Extrude one selected face</span><kbd>Ctrl Z</kbd><span>Cancel operation + undo</span><kbd>Ctrl Y</kbd><span>Cancel operation + redo</span></div></article>
@@ -1208,7 +979,7 @@ at 175ms expect light=above:on command=above:on</code></pre>
         <div class="scenario-run">
           <div><p class="kicker">RUN IT</p><h3>Every <code>.sim</code> file is a CTest case.</h3></div>
           <div class="code-block">
-            <button class="copy" data-copy="./build/managed/debug/lumen_sim.exe scenarios/05_continuous_space.sim --trace work/sheet.jsonl" aria-label="Copy trace command">COPY</button>
+            <button class="copy" data-copy aria-label="Copy trace command">COPY</button>
             <code>./build/managed/debug/lumen_sim.exe scenarios/05_continuous_space.sim --trace work/sheet.jsonl</code>
           </div>
         </div>
@@ -1256,7 +1027,7 @@ at 175ms expect light=above:on command=above:on</code></pre>
           <ol>
             <li><span>1</span>Make one world or behavior change.</li>
             <li><span>2</span>Add or update its deterministic scenario.</li>
-            <li><span>3</span>Run <code>./scripts/verify.ps1</code>.</li>
+            <li><span>3</span>Run <code>bash scripts/verify.sh</code>.</li>
             <li><span>4</span>Inspect the trace or native editor.</li>
             <li><span>5</span>Commit the coherent change.</li>
           </ol>

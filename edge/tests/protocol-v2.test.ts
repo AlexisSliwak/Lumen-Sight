@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import {mkdtempSync, rmSync} from 'node:fs';
 import {createServer} from 'node:http';
@@ -6,7 +7,7 @@ import type {AddressInfo} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {WebSocketServer} from 'ws';
+import WebSocket, {WebSocketServer} from 'ws';
 import {
   EDGE_PROTOBUF_SUBPROTOCOL,
   decodeEdgeServerControl,
@@ -14,14 +15,17 @@ import {
   encodeEdgeControlMessage,
   encodeEdgeRuntimeEvent,
   encodeEdgeRuntimeSnapshot,
+  encodeEdgeSnapshotMessages,
+  publicEventPayload,
 } from '../protocol-v2.js';
 import {
   EdgeEnvelope,
+  HomeLifecycle,
   ZoneTransitionState,
 } from '../generated/lumen_v2.js';
 import {CloudLink} from '../services/cloud.js';
 import {EdgeStore} from '../services/store.js';
-import type {EdgeCamera, EdgeHome} from '../types.js';
+import type {EdgeCamera, EdgeHome, RuntimeSnapshot} from '../types.js';
 
 const home: EdgeHome = {
   id: 'home-protobuf',
@@ -390,4 +394,207 @@ test('cloud link renews an idle edge lease well before the control-plane deadlin
     store.close();
     rmSync(directory, {recursive: true, force: true});
   }
+});
+
+test('heartbeat completions belong only to their current live connection', async (t) => {
+  for (const outcome of ['success', '401', '403', 'error'] as const) {
+    await t.test(`ignores stale ${outcome} after restart`, async (context) => {
+      const directory = mkdtempSync(join(tmpdir(), 'lumen-stale-heartbeat-'));
+      const store = new EdgeStore(join(directory, 'edge.sqlite'));
+      const server = new WebSocketServer({port: 0});
+      await once(server, 'listening');
+      const address = server.address() as AddressInfo;
+      const entered = Promise.withResolvers<void>();
+      const pending = Promise.withResolvers<Response>();
+      context.mock.method(globalThis, 'fetch', async () => {
+        entered.resolve();
+        return await pending.promise;
+      });
+      const link = new CloudLink(store, {
+        endpoint: `ws://127.0.0.1:${address.port}`,
+        edgeId: 'edge-stale-heartbeat', sessionToken: 'synthetic-session',
+        heartbeatIntervalMs: 50,
+      });
+      const emitted: string[] = [];
+      for (const event of ['heartbeat', 'lease-revoked', 'diagnostic']) {
+        link.on(event, () => emitted.push(event));
+      }
+      try {
+        link.start();
+        await entered.promise;
+        link.stop();
+        const connected = once(link, 'connected');
+        link.start();
+        await connected;
+        if (outcome === 'error') pending.reject(new Error('Synthetic stale failure'));
+        else pending.resolve(new Response('{}', {status: outcome === 'success' ? 200 : Number(outcome)}));
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(link.connected, true);
+        assert.deepEqual(emitted, []);
+      } finally {
+        link.stop();
+        for (const client of server.clients) client.terminate();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        store.close();
+        rmSync(directory, {recursive: true, force: true});
+      }
+    });
+  }
+  await t.test('current credential rejection still revokes the lease', async (context) => {
+    const directory = mkdtempSync(join(tmpdir(), 'lumen-current-heartbeat-'));
+    const store = new EdgeStore(join(directory, 'edge.sqlite'));
+    const server = new WebSocketServer({port: 0});
+    await once(server, 'listening');
+    const address = server.address() as AddressInfo;
+    context.mock.method(globalThis, 'fetch', async () => new Response('{}', {status: 403}));
+    const link = new CloudLink(store, {
+      endpoint: `ws://127.0.0.1:${address.port}`, edgeId: 'edge-current-heartbeat',
+      sessionToken: 'synthetic-session', heartbeatIntervalMs: 10,
+    });
+    try {
+      const revoked = once(link, 'lease-revoked');
+      link.start();
+      await revoked;
+    } finally {
+      link.stop();
+      for (const client of server.clients) client.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+      rmSync(directory, {recursive: true, force: true});
+    }
+  });
+});
+
+test('legacy JSON runtime snapshots include authoritative zone arrays', async (context) => {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-json-snapshot-'));
+  const store = new EdgeStore(join(directory, 'edge.sqlite'));
+  const server = new WebSocketServer({port: 0});
+  await once(server, 'listening');
+  const address = server.address() as AddressInfo;
+  const link = new CloudLink(store, {
+    endpoint: `ws://127.0.0.1:${address.port}`, edgeId: 'edge-json', sessionToken: 'synthetic-session',
+  });
+  try {
+    link.start();
+    await once(link, 'connected');
+    // Force the supported legacy transport branch after a real handshake.
+    context.mock.getter(WebSocket.prototype, 'protocol', () => '');
+    const sent: unknown[] = [];
+    context.mock.method(link, 'sendControl', async (message: unknown) => { sent.push(message); });
+    const zones = [{homeId: home.id, id: 'zone-entry', active: true,
+      transition: 'on' as const, reasons: ['direct_visibility' as const]}];
+    for (const states of [zones, []]) {
+      await link.sendRuntimeSnapshot({home, edgeId: 'edge-json', connectedToCloud: true,
+        activeLease: true, cameras: [], lights: [], occupancy: [], zones: states});
+    }
+    assert.deepEqual(sent.map((message) => (message as {snapshot: unknown}).snapshot), [
+      {cameras: [], lights: [], occupancy: [], zones},
+      {cameras: [], lights: [], occupancy: [], zones: []},
+    ]);
+    await link.sendRuntimeSnapshot({...pausedSnapshot(), edgeId: 'edge-json'});
+    const serialized = JSON.stringify(sent.at(-1));
+    assert.match(serialized, /"appliedLifecycle":"shadow"/u);
+    assert.match(serialized, /"lifecycleStatus":"local_pause"/u);
+    assert.match(serialized, /"appliedConfigRevision":7/u);
+    assert.doesNotMatch(serialized, /redacted.invalid|diagnostic|secretRef|calibrationId|sourceAddress/u);
+  } finally {
+    link.stop();
+    for (const client of server.clients) client.terminate();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    store.close();
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
+function pausedSnapshot(): RuntimeSnapshot {
+  return {
+    home,
+    edgeId: 'edge-protobuf',
+    connectedToCloud: true,
+    activeLease: true,
+    appliedLifecycle: 'shadow',
+    lifecycleStatus: 'local_pause',
+    appliedConfigRevision: 7,
+    cameras: [
+      {...camera, eyeCalibrated: true, lastFrameAt: 120_000, calibrationId: 'local-metadata'},
+      {...camera, id: 'not-started', calibrated: false, cloudFallbackActive: false},
+    ],
+    lights: [{
+      homeId: home.id, id: 'desk', name: 'Desk', entityId: 'light.desk', zoneIds: ['work'],
+      outside: false, allowInferredOccupancy: false, managed: true, desiredOn: false,
+      reportedState: 'on', overrideMode: 'external_override', connected: true,
+      lastReason: 'external_override', observedAt: 123_000,
+    }],
+    occupancy: [],
+    zones: [],
+  };
+}
+
+test('single-message snapshots preserve pause, camera timing, consent and fixture identity', () => {
+  const snapshot = pausedSnapshot();
+  const messages = Array.from(encodeEdgeSnapshotMessages(snapshot));
+  assert.equal(messages.length, 1);
+  const [message] = messages;
+  assert.ok(message);
+  assert.deepEqual(message, encodeEdgeRuntimeSnapshot(snapshot));
+  assert.doesNotMatch(Buffer.from(message).toString(), /redacted.invalid|local-metadata|inference unavailable/u);
+  const payload = decodeEdgeEnvelope(message).payload;
+  if (payload?.$case !== 'runtimeSnapshot') assert.fail('Expected a snapshot.');
+  assert.equal(payload.value.appliedLifecycle, HomeLifecycle.HOME_LIFECYCLE_SHADOW);
+  assert.equal(payload.value.lifecycleStatus, 'local_pause');
+  assert.equal(payload.value.appliedConfigRevision, 7);
+  assert.equal(payload.value.configRevision, 8);
+  const [running, pending] = payload.value.cameras;
+  assert.equal(running?.lastFrameAtUnixMs, 120_000);
+  assert.equal(running?.observedAtUnixMs, camera.observedAt);
+  assert.equal(running?.eyeCalibrated, true);
+  assert.equal(running?.cloudInferenceActive, true);
+  assert.equal(pending?.lastFrameAtUnixMs, 0);
+  assert.equal(pending?.eyeCalibrated, false);
+  assert.equal(pending?.cloudInferenceActive, false);
+  const [light] = payload.value.lights;
+  assert.equal(light?.entityId, 'light.desk');
+  assert.equal(light?.managed, true);
+  assert.equal(light?.lastReason, 'manual_override');
+});
+
+test('historical camera events cannot resend private fields or nested discovery data', () => {
+  for (const kind of ['camera_state', 'camera_added', 'camera_calibrated']) {
+    const payload = JSON.stringify({...camera, secretRef: 'private-ref', diagnostic: 'private-details',
+      discovery: {endpoint: 'private-address'}, allowed: {injected: 'private-flag'}});
+    const bytes = encodeEdgeRuntimeEvent({id: 2, sequence: 2, homeId: home.id, kind, payload, createdAt: 2},
+      'edge-protobuf', home);
+    for (const encoded of [Buffer.from(bytes).toString(), JSON.stringify(publicEventPayload(kind, payload))]) {
+      assert.doesNotMatch(encoded, /private-|redacted.invalid|secretRef|sourceAddress/u);
+      assert.match(encoded, /camera-entry/u);
+    }
+  }
+});
+
+test('fragmented snapshots reassemble as exactly one checksummed envelope for a single cursor', () => {
+  const snapshot = {...pausedSnapshot(), cameras: Array.from({length: 1500}, (_, index) => ({
+    ...camera, id: 'camera-' + index, name: 'Entryway ' + index,
+  }))};
+  const expected = encodeEdgeRuntimeSnapshot(snapshot);
+  const digest = createHash('sha256').update(expected).digest('hex');
+  const chunks = Array.from(encodeEdgeSnapshotMessages(snapshot));
+  assert.ok(chunks.length > 1);
+  const data = chunks.map((message, index) => {
+    assert.ok(message.byteLength <= 64 * 1024);
+    const envelope = decodeEdgeEnvelope(message);
+    assert.equal(envelope.homeId, home.id);
+    assert.equal(envelope.edgeId, snapshot.edgeId);
+    assert.equal(envelope.sequence, home.eventSequence);
+    const payload = envelope.payload;
+    if (payload?.$case !== 'snapshotChunk') assert.fail('Expected a fragment.');
+    const chunk = payload.value;
+    assert.equal(chunk.index, index);
+    assert.equal(chunk.count, chunks.length);
+    assert.equal(chunk.contentSha256, digest);
+    if (index + 1 < chunks.length) assert.equal(chunk.data.byteLength, 48 * 1024);
+    return chunk.data;
+  });
+  assert.deepEqual(Buffer.concat(data), Buffer.from(expected));
+  const oversized = {...snapshot, cameras: [{...camera, name: 'X'.repeat(8 * 1024 * 1024)}]};
+  assert.throws(() => encodeEdgeSnapshotMessages(oversized).next(), /8 MiB/u);
 });

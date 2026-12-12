@@ -110,11 +110,11 @@ services:
     secrets:
       - rollout_state_key
     volumes:
-      - ./.runtime:/state
+      - "./.runtime/project-${COMPOSE_PROJECT_NAME:-lumensight-rollout-e2e}:/state"
 
 secrets:
   rollout_state_key:
-    file: ./.runtime/state.key
+    file: "./.runtime/project-${COMPOSE_PROJECT_NAME:-lumensight-rollout-e2e}/state.key"
 
 volumes:
   postgres-data:

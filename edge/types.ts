@@ -13,6 +13,16 @@ export type LightOverrideMode =
   | 'forced_off'
   | 'external_override';
 
+export function parseHomeLifecycle(value: unknown): HomeLifecycle {
+  if (value === 'draft' || value === 'shadow' || value === 'active' || value === 'degraded') return value;
+  throw new Error('Home lifecycle must be draft, shadow, active, or degraded.');
+}
+
+export function parseManualLightMode(value: unknown): Exclude<LightOverrideMode, 'external_override'> {
+  if (value === 'auto' || value === 'forced_on' || value === 'forced_off') return value;
+  throw new Error('Manual light mode must be auto, forced_on, or forced_off.');
+}
+
 export interface EdgeCamera {
   readonly homeId: string;
   readonly id: string;
@@ -25,6 +35,13 @@ export interface EdgeCamera {
   readonly calibrated: boolean;
   readonly cloudFallbackAllowed: boolean;
   readonly cloudFallbackActive: boolean;
+  /** Changes whenever an accepted calibration or consent is replaced. */
+  readonly calibrationId?: string;
+  readonly eyeCalibrated?: boolean;
+  readonly sightPolicy?: 'reachable' | 'in_view';
+  readonly consentRevision?: number;
+  readonly reprojectionErrorPixels?: number;
+  readonly lastFrameAt?: number;
   readonly sampleFps: number;
   readonly diagnostic?: string;
   readonly observedAt: number;
@@ -53,6 +70,10 @@ export interface EdgeOccupancy {
   readonly name: string;
   readonly count: number;
   readonly confidence: 'confirmed' | 'uncertain';
+  readonly uncertainCount?: number;
+  readonly coverageUncertain?: boolean;
+  readonly coverage?: 'covered' | 'partial' | 'blind';
+  readonly inferredOccupancyEnabled?: boolean;
   readonly outdoor: boolean;
   readonly lastEvidenceMonotonicMs: number;
   readonly expiresMonotonicMs?: number;
@@ -83,6 +104,9 @@ export interface EdgeHome {
 
 export interface RuntimeSnapshot {
   readonly home: EdgeHome;
+  readonly appliedLifecycle?: HomeLifecycle;
+  readonly lifecycleStatus?: 'local_pause';
+  readonly appliedConfigRevision?: number;
   readonly edgeId: string;
   readonly connectedToCloud: boolean;
   readonly activeLease: boolean;

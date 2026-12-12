@@ -1,3 +1,4 @@
+#include "detail/box_topology.hpp"
 #include "lumen/editor_app.hpp"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace lumen {
@@ -379,13 +381,25 @@ void appendPersonPathPlot(
     }
 }
 
+std::pair<double, double> cameraRayRange(
+    const EditorCamera& camera,
+    const Vec3& direction) {
+    const double forward = dot(direction, cameraBasis(camera).forward);
+    if (!std::isfinite(forward) || forward <= 0.0
+        || !std::isfinite(direction.x) || !std::isfinite(direction.y)
+        || !std::isfinite(direction.z)) {
+        throw std::invalid_argument("Viewport direction must be finite and forward-facing");
+    }
+    return {camera.nearM / forward, camera.farM / forward};
+}
+
 bool rayAabb(
     const Vec3& origin,
     const Vec3& direction,
     const Aabb& bounds,
+    double minimum,
+    double maximum,
     double& distance) {
-    double minimum = 0.0;
-    double maximum = std::numeric_limits<double>::infinity();
     const std::array<double, 3> origins{origin.x, origin.y, origin.z};
     const std::array<double, 3> directions{
         direction.x, direction.y, direction.z,
@@ -467,12 +481,19 @@ void appendBox(
     const Aabb& bounds,
     EditorRgba color,
     bool selected) {
-    const EditorMesh mesh = boxMesh(bounds);
-    for (const std::vector<std::uint16_t>& face : mesh.faces) {
+    std::array<Vec3, 8> vertices;
+    for (std::size_t corner = 0; corner < vertices.size(); ++corner) {
+        vertices[corner] = {
+            (corner & 1) != 0 ? bounds.max.x : bounds.min.x,
+            (corner & 2) != 0 ? bounds.max.y : bounds.min.y,
+            (corner & 4) != 0 ? bounds.max.z : bounds.min.z,
+        };
+    }
+    for (const auto& face : detail::boxFaces) {
         if (face.size() < 3) continue;
         const Vec3 normal = normalized(crossProduct(
-            mesh.vertices[face[1]] - mesh.vertices[face[0]],
-            mesh.vertices[face[2]] - mesh.vertices[face[0]]));
+            vertices[face[1]] - vertices[face[0]],
+            vertices[face[2]] - vertices[face[0]]));
         const double directional =
             0.62 + 0.22 * std::abs(normal.y)
             + 0.16 * std::max(0.0, normal.z);
@@ -480,29 +501,155 @@ void appendBox(
         for (std::size_t index = 1; index + 1 < face.size(); ++index) {
             frame.triangles.push_back({{
                 sceneVertex(
-                    mesh.vertices[face[0]], frame.cameraOrigin, faceColor),
+                    vertices[face[0]], frame.cameraOrigin, faceColor),
                 sceneVertex(
-                    mesh.vertices[face[index]], frame.cameraOrigin, faceColor),
+                    vertices[face[index]], frame.cameraOrigin, faceColor),
                 sceneVertex(
-                    mesh.vertices[face[index + 1]],
+                    vertices[face[index + 1]],
                     frame.cameraOrigin, faceColor),
             }});
         }
     }
-    for (const auto& edge : mesh.edges) {
+    for (const auto& edge : detail::boxEdges) {
         EditorRgba edgeColor = selected ? kSelected : kEdge;
         if (!selected && color.a < 255) {
             edgeColor.a = color.a;
         }
         frame.lines.push_back({{
             sceneVertex(
-                mesh.vertices[edge[0]], frame.cameraOrigin,
+                vertices[edge[0]], frame.cameraOrigin,
                 edgeColor),
             sceneVertex(
-                mesh.vertices[edge[1]], frame.cameraOrigin,
+                vertices[edge[1]], frame.cameraOrigin,
                 edgeColor),
         }});
     }
+}
+
+bool strictlyConvexFace(const EditorMesh& mesh, const std::vector<std::uint16_t>& face) {
+    const Vec3 origin = mesh.vertices[face.front()];
+    Vec3 normal{};
+    for (std::size_t index = 1; index + 1 < face.size(); ++index) {
+        normal = normal + crossProduct(mesh.vertices[face[index]] - origin,
+                                       mesh.vertices[face[index + 1]] - origin);
+    }
+    const double squaredNormal = dot(normal, normal);
+    if (!std::isfinite(squaredNormal) || squaredNormal == 0.0) return false;
+    for (std::size_t index = 0; index < face.size(); ++index) {
+        const Vec3& a = mesh.vertices[face[index]];
+        const Vec3& b = mesh.vertices[face[(index + 1) % face.size()]];
+        const Vec3& c = mesh.vertices[face[(index + 2) % face.size()]];
+        if (dot(crossProduct(b - a, c - b), normal) <= squaredNormal * 1e-12) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Triangulate the simple authored boundary, including concave edited faces. Project
+// along the dominant normal axis so vertical faces use the same contour rule.
+std::vector<std::array<std::uint16_t, 3>> triangulateFace(
+    const EditorMesh& mesh,
+    const std::vector<std::uint16_t>& face) {
+    std::vector<std::array<std::uint16_t, 3>> triangles;
+    if (face.size() < 3) return triangles;
+    const Vec3 origin = mesh.vertices[face.front()];
+    Vec3 normal{};
+    for (std::size_t index = 0; index < face.size(); ++index) {
+        normal = normal + crossProduct(
+            mesh.vertices[face[index]] - origin,
+            mesh.vertices[face[(index + 1) % face.size()]] - origin);
+    }
+    const Vec3 absolute{std::abs(normal.x), std::abs(normal.y), std::abs(normal.z)};
+    const int axis = absolute.x >= absolute.y && absolute.x >= absolute.z
+        ? 0 : absolute.y >= absolute.z ? 1 : 2;
+    std::vector<Vec3> points;
+    points.reserve(face.size());
+    double extent = 0.0;
+    for (const auto vertex : face) {
+        const Vec3 relative = mesh.vertices[vertex] - origin;
+        const Vec3 point = axis == 0 ? Vec3{relative.y, relative.z, 0.0}
+            : axis == 1 ? Vec3{relative.z, relative.x, 0.0}
+                        : Vec3{relative.x, relative.y, 0.0};
+        points.push_back(point);
+        extent = std::max({extent, std::abs(point.x), std::abs(point.y)});
+    }
+    const double epsilon = extent * extent * 1e-12;
+    const auto cross = [&](std::size_t a, std::size_t b, std::size_t c) {
+        return (points[b].x - points[a].x) * (points[c].y - points[a].y)
+            - (points[b].y - points[a].y) * (points[c].x - points[a].x);
+    };
+    double signedArea = 0.0;
+    for (std::size_t index = 1; index + 1 < face.size(); ++index) {
+        signedArea += cross(0, index, index + 1);
+    }
+    if (!std::isfinite(signedArea) || std::abs(signedArea) <= epsilon) {
+        return triangles;
+    }
+    const double orientation = signedArea > 0.0 ? 1.0 : -1.0;
+    std::vector<std::size_t> remaining;
+    remaining.reserve(face.size());
+    for (std::size_t index = 0; index < face.size(); ++index) {
+        remaining.push_back(index);
+    }
+    // Collinear boundary points do not change the filled region, but can
+    // otherwise prevent a valid ear from being selected.
+    for (std::size_t index = 0; remaining.size() >= 3 && index < remaining.size();) {
+        const auto previous = remaining[(index + remaining.size() - 1) % remaining.size()];
+        const auto current = remaining[index];
+        const auto next = remaining[(index + 1) % remaining.size()];
+        if (std::abs(cross(previous, current, next)) <= epsilon) {
+            remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(index));
+            index = 0;
+        } else {
+            ++index;
+        }
+    }
+    if (remaining.size() < 3) return triangles;
+    triangles.reserve(remaining.size() - 2);
+    const bool convex = [&] {
+        for (std::size_t index = 0; index < remaining.size(); ++index) {
+            if (orientation * cross(
+                    remaining[index], remaining[(index + 1) % remaining.size()],
+                    remaining[(index + 2) % remaining.size()]) <= epsilon) return false;
+        }
+        return true;
+    }();
+    if (convex) {
+        for (std::size_t index = 1; index + 1 < remaining.size(); ++index) {
+            triangles.push_back({face[remaining[0]], face[remaining[index]],
+                                 face[remaining[index + 1]]});
+        }
+        return triangles;
+    }
+    while (remaining.size() > 3) {
+        bool removed = false;
+        for (std::size_t index = 0; index < remaining.size(); ++index) {
+            const auto a = remaining[(index + remaining.size() - 1) % remaining.size()];
+            const auto b = remaining[index];
+            const auto c = remaining[(index + 1) % remaining.size()];
+            if (orientation * cross(a, b, c) <= epsilon) continue;
+            const bool containsVertex = std::any_of(
+                remaining.begin(), remaining.end(), [&](std::size_t point) {
+                    return point != a && point != b && point != c
+                        && orientation * cross(a, b, point) >= -epsilon
+                        && orientation * cross(b, c, point) >= -epsilon
+                        && orientation * cross(c, a, point) >= -epsilon;
+                });
+            if (containsVertex) continue;
+            triangles.push_back({face[a], face[b], face[c]});
+            remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(index));
+            removed = true;
+            break;
+        }
+        // If no ear can be found, keep the outline without emitting a partial
+        // fill. This helper expects a simple contour, not intersecting edges.
+        if (!removed) return {};
+    }
+    if (orientation * cross(remaining[0], remaining[1], remaining[2]) > epsilon) {
+        triangles.push_back({face[remaining[0]], face[remaining[1]], face[remaining[2]]});
+    }
+    return triangles;
 }
 
 void appendMesh(
@@ -540,16 +687,28 @@ void appendMesh(
         const EditorRgba faceColor = shade(
             faceSelected ? kSelectedFace : color,
             directional);
-        for (std::size_t index = 1; index + 1 < face.size(); ++index) {
+        const auto appendTriangle = [&](const std::array<std::uint16_t, 3>& triangle) {
             frame.triangles.push_back({{
                 sceneVertex(
-                    mesh.vertices[face[0]], frame.cameraOrigin, faceColor),
+                    mesh.vertices[triangle[0]], frame.cameraOrigin, faceColor),
                 sceneVertex(
-                    mesh.vertices[face[index]], frame.cameraOrigin, faceColor),
+                    mesh.vertices[triangle[1]], frame.cameraOrigin, faceColor),
                 sceneVertex(
-                    mesh.vertices[face[index + 1]],
+                    mesh.vertices[triangle[2]],
                     frame.cameraOrigin, faceColor),
             }});
+        };
+        if (face.size() == 3) {
+            const Vec3 area = crossProduct(mesh.vertices[face[1]] - mesh.vertices[face[0]],
+                                           mesh.vertices[face[2]] - mesh.vertices[face[0]]);
+            if (dot(area, area) > 0.0) appendTriangle({face[0], face[1], face[2]});
+        } else if (strictlyConvexFace(mesh, face)) {
+            // The common box/primitive path retains its allocation-free fan.
+            for (std::size_t index = 1; index + 1 < face.size(); ++index) {
+                appendTriangle({face[0], face[index], face[index + 1]});
+            }
+        } else {
+            for (const auto& triangle : triangulateFace(mesh, face)) appendTriangle(triangle);
         }
     }
     for (std::size_t edgeIndex = 0;
@@ -754,7 +913,7 @@ EditorApplication::EditorApplication()
 EditorApplication::EditorApplication(SpatialWorld initialWorld)
     : store_(std::move(initialWorld)),
       editor_(store_),
-      savedRevision_(store_.snapshot().revision) {}
+      savedWorld_(store_.snapshot().world) {}
 
 EditorSession& EditorApplication::session() {
     return editor_;
@@ -786,12 +945,12 @@ EditorApplication::legacyImportSource() const {
 }
 
 bool EditorApplication::dirty() const {
-    return store_.snapshot().revision != savedRevision_;
+    return store_.snapshot().world != savedWorld_;
 }
 
 std::string EditorApplication::windowTitle() const {
     std::ostringstream title;
-    title << "Light Engine - Spatial Twin Editor - ";
+    title << "LumenSight Editor - ";
     if (managedTarget_) {
         title << managedTarget_->homeId;
     } else if (projectPath_.empty()) {
@@ -816,20 +975,31 @@ const std::string& EditorApplication::lastError() const {
     return lastError_;
 }
 
-void EditorApplication::attachManagedHome(EditorManagedTarget target) {
+void EditorApplication::attachManagedHome(
+    EditorManagedTarget target, std::optional<std::uint64_t> worldRevision) {
     managedTarget_ = validateEditorManagedTarget(
         std::move(target.homeId), std::move(target.endpoint));
+    managedBaseRevision_ = worldRevision;
     liveRuntime_.reset();
+    localSight_.reset();
+    cloudSequence_.reset();
+    edgeSequence_.reset();
     runtimeResyncRequired_ = false;
     managedWorldReloadRequired_ = false;
+    localWriterReachable_ = false;
     invalidateRenderFrame();
 }
 
 void EditorApplication::detachManagedHome() {
     managedTarget_.reset();
+    managedBaseRevision_.reset();
     liveRuntime_.reset();
+    localSight_.reset();
+    cloudSequence_.reset();
+    edgeSequence_.reset();
     runtimeResyncRequired_ = false;
     managedWorldReloadRequired_ = false;
+    localWriterReachable_ = false;
     invalidateRenderFrame();
 }
 
@@ -847,8 +1017,37 @@ bool EditorApplication::readOnly() const {
         && (runtimeResyncRequired_
             || managedWorldReloadRequired_
             || !liveRuntime_
-            || (!liveRuntime_->cloudReachable
-                && !liveRuntime_->edgeReachable));
+            || !localWriterReachable_);
+}
+
+void EditorApplication::setLocalWriterReachable(bool reachable) {
+    if (!managedTarget_ || localWriterReachable_ == reachable) return;
+    localWriterReachable_ = reachable;
+    if (!reachable) localSight_.reset();
+    invalidateRenderFrame();
+}
+
+const EditorSightFrame* EditorApplication::localSight() const {
+    if (!localSight_ || readOnly() || dirty() || !managedTarget_ || !liveRuntime_
+        || managedBaseRevision_ != localSight_->worldRevision
+        || liveRuntime_->worldRevision != localSight_->worldRevision
+        || managedTarget_->homeId != localSight_->homeId) return nullptr;
+    return &*localSight_;
+}
+
+void EditorApplication::setLocalSight(std::optional<EditorSightFrame> frame) {
+    if (frame == localSight_) return;
+    if (frame) {
+        const auto current = snapshot();
+        if (std::any_of(frame->zones.begin(), frame->zones.end(), [&](const auto& zone) {
+                return !current.world->lightZones.contains(zone.zoneId);
+            })) {
+            frame.reset();
+        }
+    }
+    localSight_ = std::move(frame);
+    if (!localSight()) localSight_.reset();
+    invalidateRenderFrame();
 }
 
 bool EditorApplication::runtimeResyncRequired() const {
@@ -866,21 +1065,34 @@ EditorRuntimeIngestResult EditorApplication::ingestRuntimeSnapshot(
         || snapshot->homeId != managedTarget_->homeId) {
         return EditorRuntimeIngestResult::WrongHome;
     }
-    if (liveRuntime_
-        && snapshot->eventSequence <= liveRuntime_->eventSequence
-        && !runtimeResyncRequired_) {
+    auto& sequence = snapshot->source == EditorRuntimeSource::LocalEdge
+        ? edgeSequence_ : cloudSequence_;
+    const bool sameSource = liveRuntime_ && snapshot->source == liveRuntime_->source;
+    const bool renewed = sameSource && snapshot->source == EditorRuntimeSource::ControlPlane
+        && snapshot->worldRevision == liveRuntime_->worldRevision
+        && snapshot->configRevision == liveRuntime_->configRevision
+        && snapshot->leaseExpiresAtUnixMs > liveRuntime_->leaseExpiresAtUnixMs;
+    if (sequence && (snapshot->eventSequence < *sequence
+            || (snapshot->eventSequence == *sequence && sameSource && !runtimeResyncRequired_ && !renewed))) {
         return EditorRuntimeIngestResult::IgnoredStale;
     }
     if (liveRuntime_
         && (snapshot->worldRevision < liveRuntime_->worldRevision
             || snapshot->configRevision
                 < liveRuntime_->configRevision)) {
+        // A lagging fallback must not invalidate the active writer's newer world.
+        if (!sameSource) return EditorRuntimeIngestResult::IgnoredStale;
         runtimeResyncRequired_ = true;
         invalidateRenderFrame();
         return EditorRuntimeIngestResult::NeedsResync;
     }
+    if (managedBaseRevision_ && snapshot->worldRevision > *managedBaseRevision_) {
+        localSight_.reset();
+        managedWorldReloadRequired_ = true;
+    }
     liveRuntime_ =
         std::make_shared<const EditorLiveRuntimeSnapshot>(*snapshot);
+    sequence = snapshot->eventSequence;
     runtimeResyncRequired_ = false;
     invalidateRenderFrame();
     return EditorRuntimeIngestResult::Applied;
@@ -899,39 +1111,33 @@ EditorRuntimeIngestResult EditorApplication::ingestRuntimeEvent(
         invalidateRenderFrame();
         return EditorRuntimeIngestResult::NeedsResync;
     }
-    if (!liveRuntime_ || runtimeResyncRequired_) {
+    const auto& sequence = event.state->source == EditorRuntimeSource::LocalEdge
+        ? edgeSequence_ : cloudSequence_;
+    if (!sequence || runtimeResyncRequired_) {
         runtimeResyncRequired_ = true;
         invalidateRenderFrame();
         return EditorRuntimeIngestResult::NeedsResync;
     }
-    if (event.sequence <= liveRuntime_->eventSequence) {
+    if (event.sequence <= *sequence) {
         return EditorRuntimeIngestResult::IgnoredStale;
     }
-    if (event.sequence != liveRuntime_->eventSequence + 1
-        || event.state->worldRevision < liveRuntime_->worldRevision
-        || event.state->configRevision < liveRuntime_->configRevision) {
+    if (event.sequence != *sequence + 1) {
         runtimeResyncRequired_ = true;
         invalidateRenderFrame();
         return EditorRuntimeIngestResult::NeedsResync;
     }
-    liveRuntime_ =
-        std::make_shared<const EditorLiveRuntimeSnapshot>(*event.state);
-    invalidateRenderFrame();
-    return EditorRuntimeIngestResult::Applied;
+    return ingestRuntimeSnapshot(event.state);
 }
 
 void EditorApplication::setRuntimeConnectivity(
     bool cloudReachable,
     bool edgeReachable) {
     if (!managedTarget_) return;
+    if (liveRuntime_ && liveRuntime_->cloudReachable == cloudReachable
+        && liveRuntime_->edgeReachable == edgeReachable) return;
     EditorLiveRuntimeSnapshot updated;
     if (liveRuntime_) updated = *liveRuntime_;
     else updated.homeId = managedTarget_->homeId;
-    if (updated.cloudReachable == cloudReachable
-        && updated.edgeReachable == edgeReachable
-        && liveRuntime_) {
-        return;
-    }
     updated.cloudReachable = cloudReachable;
     updated.edgeReachable = edgeReachable;
     liveRuntime_ =
@@ -940,17 +1146,51 @@ void EditorApplication::setRuntimeConnectivity(
     invalidateRenderFrame();
 }
 
+std::optional<std::int64_t> EditorApplication::expireRuntimeObservations(std::int64_t nowUnixMs) {
+    if (!liveRuntime_ || nowUnixMs < 0) return std::nullopt;
+    const auto& current = *liveRuntime_;
+    const auto lease = current.leaseExpiresAtUnixMs;
+    const bool hosted = current.source == EditorRuntimeSource::ControlPlane;
+    const bool expired = hosted ? (lease && *lease <= nowUnixMs) : !localWriterReachable_;
+    const bool validSource = !expired && current.edgeReachable && (!hosted || lease);
+    std::optional<std::int64_t> next;
+    if (validSource && hosted) next = lease;
+    std::optional<EditorLiveRuntimeSnapshot> replacement;
+    if (expired && current.edgeReachable) {
+        replacement = current;
+        replacement->edgeReachable = false;
+    }
+    for (std::size_t index = 0; index < current.cameras.size(); ++index) {
+        const auto& camera = current.cameras[index];
+        if (!camera.cloudInferenceActive.has_value()) continue;
+        constexpr std::int64_t healthLifetimeMs = 60'000;
+        const auto observed = camera.healthObservedAtUnixMs.value_or(0);
+        if (!validSource || observed <= 0 || observed > std::numeric_limits<std::int64_t>::max() - healthLifetimeMs
+            || observed - nowUnixMs > healthLifetimeMs || nowUnixMs - observed >= healthLifetimeMs) {
+            if (!replacement) replacement = current;
+            replacement->cameras[index].cloudInferenceActive.reset();
+        } else {
+            const auto deadline = observed + healthLifetimeMs;
+            if (!next || deadline < *next) next = deadline;
+        }
+    }
+    if (replacement) {
+        liveRuntime_ = std::make_shared<const EditorLiveRuntimeSnapshot>(std::move(*replacement));
+        invalidateRenderFrame();
+    }
+    return next;
+}
+
 void EditorApplication::newDefaultHome() {
     store_.reset(defaultEditorHome());
     editor_.worldReloaded();
     lightingEngine_.reset();
-    lightingWorldRevision_ =
-        std::numeric_limits<std::uint64_t>::max();
+    lightingWorld_.reset();
     lightingTimeNs_ = -1;
     lightingStates_.clear();
     projectPath_.clear();
     legacyImportSource_.reset();
-    savedRevision_ = store_.snapshot().revision;
+    savedWorld_ = store_.snapshot().world;
     lastError_.clear();
     clearInput();
     invalidateRenderFrame();
@@ -990,13 +1230,12 @@ bool EditorApplication::openProject(const std::filesystem::path& path) {
         store_.reset(std::move(world));
         editor_.worldReloaded();
         lightingEngine_.reset();
-        lightingWorldRevision_ =
-            std::numeric_limits<std::uint64_t>::max();
+        lightingWorld_.reset();
         lightingTimeNs_ = -1;
         lightingStates_.clear();
         projectPath_ = std::move(openedPath);
         legacyImportSource_ = std::move(importedFrom);
-        savedRevision_ = store_.snapshot().revision;
+        savedWorld_ = store_.snapshot().world;
         lastError_.clear();
         clearInput();
         invalidateRenderFrame();
@@ -1017,11 +1256,23 @@ bool EditorApplication::saveProject() {
 
 bool EditorApplication::saveProjectAs(
     const std::filesystem::path& path) {
+    if (!saveDraft(path)) return false;
+    projectPath_ = path;
+    legacyImportSource_.reset();
+    savedWorld_ = store_.snapshot().world;
+    return true;
+}
+
+bool EditorApplication::saveDraft(
+    const std::filesystem::path& path) {
     try {
+        if (managed() && !projectPath_.empty()
+            && std::filesystem::exists(path)
+            && std::filesystem::equivalent(projectPath_, path)) {
+            throw std::runtime_error(
+                "Choose a separate draft outside the installed home.");
+        }
         WorldProjectStore::save(path, store_.snapshot());
-        projectPath_ = path;
-        legacyImportSource_.reset();
-        savedRevision_ = store_.snapshot().revision;
         lastError_.clear();
         return true;
     } catch (const std::exception& error) {
@@ -1031,7 +1282,8 @@ bool EditorApplication::saveProjectAs(
 }
 
 void EditorApplication::acceptManagedSave(
-    const std::filesystem::path& cachedProjectPath) {
+    const std::filesystem::path& cachedProjectPath,
+    std::optional<std::uint64_t> worldRevision) {
     if (!managedTarget_) {
         throw std::logic_error(
             "Only a managed editor session can accept a remote save");
@@ -1041,16 +1293,136 @@ void EditorApplication::acceptManagedSave(
             "Managed editor cache path must not be empty");
     }
     projectPath_ = cachedProjectPath;
-    savedRevision_ = store_.snapshot().revision;
+    if (worldRevision) managedBaseRevision_ = worldRevision;
+    localSight_.reset();
+    savedWorld_ = store_.snapshot().world;
     managedWorldReloadRequired_ = false;
     lastError_.clear();
+    invalidateRenderFrame();
 }
 
 void EditorApplication::requireManagedWorldReload() {
     if (!managedTarget_) return;
     runtimeResyncRequired_ = true;
+    localSight_.reset();
     managedWorldReloadRequired_ = true;
     invalidateRenderFrame();
+}
+
+bool EditorApplication::managedWorldReloadRequired() const {
+    return managedWorldReloadRequired_;
+}
+
+namespace {
+
+// Ordered maps let unchanged geometry pass in linear time. Look up the writer
+// only for changed records, including deletion and independent creation.
+template<typename Edit, typename Key, typename Value>
+void appendDraftChanges(
+    WorldTransaction& transaction, const std::string& category,
+    const std::map<Key, Value>& base, const std::map<Key, Value>& draft,
+    const std::map<Key, Value>& writer) {
+    auto previous = base.begin();
+    auto edited = draft.begin();
+    while (previous != base.end() || edited != draft.end()) {
+        const bool removed = edited == draft.end()
+            || (previous != base.end() && previous->first < edited->first);
+        const bool added = previous == base.end()
+            || (edited != draft.end() && edited->first < previous->first);
+        const auto& key = removed ? previous->first : edited->first;
+        const Value* before = added ? nullptr : &previous++->second;
+        const Value* after = removed ? nullptr : &edited++->second;
+        if (before && after && *before == *after) continue;
+        const auto current = writer.find(key);
+        const auto matches = [&](const Value* value) {
+            return value ? current != writer.end() && current->second == *value
+                         : current == writer.end();
+        };
+        if (matches(after)) continue;
+        if (!matches(before)) {
+            if constexpr (std::is_same_v<Key, VoxelKey>) {
+                throw std::runtime_error("Both layouts changed " + voxelObjectId(key));
+            } else {
+                throw std::runtime_error("Both layouts changed " + category + " " + key);
+            }
+        }
+        transaction.edits.emplace_back(Edit{
+            key, after ? std::optional<Value>{*after} : std::nullopt,
+        });
+    }
+}
+
+WorldTransaction draftChanges(
+    const SpatialWorld& base, const SpatialWorld& draft, const SpatialWorld& writer) {
+    WorldTransaction changes{"rebase", "editor", 0, {}};
+    if (writer.id != base.id || draft.id != base.id
+        || writer.baseVoxelSizeM != base.baseVoxelSizeM || draft.baseVoxelSizeM != base.baseVoxelSizeM) {
+        throw std::runtime_error("The property layout was replaced. Review the exported draft separately.");
+    }
+    if (draft.propertyBoundary != base.propertyBoundary && draft.propertyBoundary != writer.propertyBoundary) {
+        if (writer.propertyBoundary != base.propertyBoundary) {
+            throw std::runtime_error("Both layouts changed the property boundary");
+        }
+        changes.edits.emplace_back(SetPropertyBoundaryEdit{draft.propertyBoundary});
+    }
+    appendDraftChanges<SetVoxelEdit>(changes, "voxel", base.voxels, draft.voxels, writer.voxels);
+    appendDraftChanges<SetSurfaceEdit>(changes, "surface", base.surfaces, draft.surfaces, writer.surfaces);
+    appendDraftChanges<SetEntityEdit>(changes, "entity", base.entities, draft.entities, writer.entities);
+    appendDraftChanges<SetLabelEdit>(changes, "label", base.labels, draft.labels, writer.labels);
+    appendDraftChanges<SetSectionEdit>(changes, "section", base.sections, draft.sections, writer.sections);
+    appendDraftChanges<SetPortalEdit>(changes, "portal", base.portals, draft.portals, writer.portals);
+    appendDraftChanges<SetCameraDefinitionEdit>(changes, "camera",
+        base.cameraDefinitions, draft.cameraDefinitions, writer.cameraDefinitions);
+    appendDraftChanges<SetLightZoneEdit>(changes, "zone", base.lightZones, draft.lightZones, writer.lightZones);
+    appendDraftChanges<SetLightFixtureEdit>(changes, "fixture",
+        base.lightFixtures, draft.lightFixtures, writer.lightFixtures);
+    return changes;
+}
+
+} // namespace
+
+bool EditorApplication::reviewManagedWorld(
+    const std::filesystem::path& verifiedProject,
+    std::shared_ptr<const EditorLiveRuntimeSnapshot> writer, bool keepDraft) {
+    try {
+        if (!managedTarget_ || !writer || writer->homeId != managedTarget_->homeId
+            || writer->source != EditorRuntimeSource::LocalEdge || !writer->edgeReachable
+            || (managedBaseRevision_ && writer->worldRevision < *managedBaseRevision_)
+            || (liveRuntime_ && (writer->worldRevision < liveRuntime_->worldRevision
+                             || writer->configRevision < liveRuntime_->configRevision))) {
+            throw std::runtime_error("A current snapshot from the selected property's writer is required.");
+        }
+        InMemoryWorldStore next(WorldProjectStore::load(verifiedProject));
+        const auto base = next.snapshot().world;
+        if (keepDraft && dirty()) {
+            const auto changes = draftChanges(*savedWorld_, *store_.snapshot().world, *base);
+            // One transaction revalidates the merged schema and allows one-step undo.
+            if (!changes.edits.empty()) static_cast<void>(next.apply(changes));
+        }
+        auto nextRuntime = std::make_shared<const EditorLiveRuntimeSnapshot>(*writer);
+        projectPath_ = verifiedProject;
+        store_ = std::move(next);
+        savedWorld_ = base;
+        editor_.worldReloaded();
+        liveRuntime_ = std::move(nextRuntime);
+        managedBaseRevision_ = writer->worldRevision;
+        localSight_.reset();
+        edgeSequence_ = writer->eventSequence;
+        runtimeResyncRequired_ = false;
+        managedWorldReloadRequired_ = false;
+        localWriterReachable_ = true;
+        lightingEngine_.reset();
+        lightingWorld_.reset();
+        lightingTimeNs_ = -1;
+        lightingStates_.clear();
+        clearInput();
+        invalidateRenderFrame();
+        lastError_.clear();
+        return true;
+    } catch (const std::exception& error) {
+        lastError_ = error.what();
+        return false;
+    }
 }
 
 void EditorApplication::undo() {
@@ -1073,19 +1445,7 @@ void EditorApplication::hideSelection() {
 }
 
 void EditorApplication::showAllHidden() {
-    const WorldSnapshot current = store_.snapshot();
-    std::vector<std::string> hidden;
-    for (const auto& [id, entity] : current.world->entities) {
-        static_cast<void>(entity);
-        if (editorObjectHidden(*current.world, id)) hidden.push_back(id);
-    }
-    for (const auto& [id, surface] : current.world->surfaces) {
-        static_cast<void>(surface);
-        if (editorObjectHidden(*current.world, id)) hidden.push_back(id);
-    }
-    for (const std::string& id : hidden) {
-        editor_.setObjectHidden(id, false);
-    }
+    editor_.showAllHidden();
     invalidateRenderFrame();
 }
 
@@ -1176,15 +1536,16 @@ std::pair<Vec3, Vec3> EditorApplication::viewportRay(
 std::optional<EditorPickResult> EditorApplication::pick(
     EditorPoint viewportPoint) const {
     const auto [origin, direction] = viewportRay(viewportPoint);
+    const auto [minimum, maximum] = cameraRayRange(editor_.camera(), direction);
     const WorldSnapshot current = store_.snapshot();
     std::optional<EditorPickResult> closest;
     const auto consider = [&](const std::string& id, const Aabb& bounds) {
         if (editorObjectHidden(*current.world, id)) return;
         double distance{};
-        if (!rayAabb(origin, direction, bounds, distance)) return;
+        if (!rayAabb(origin, direction, bounds, minimum, maximum, distance)) return;
         if (!closest || distance < closest->distance) {
             closest = EditorPickResult{
-                id, origin + direction * distance, distance,
+                id, origin + direction * distance, distance, std::nullopt,
             };
         }
     };
@@ -1202,15 +1563,12 @@ std::optional<EditorPickResult> EditorApplication::pick(
     for (const auto& [key, voxel] : current.world->voxels) {
         if (voxel.occupancy < 0.5F) continue;
         double distance{};
-        if (!rayAabb(origin, direction, voxelBounds(key), distance)) {
+        if (!rayAabb(origin, direction, voxelBounds(key), minimum, maximum, distance)) {
             continue;
         }
         if (!closest || distance < closest->distance) {
-            std::ostringstream id;
-            id << "voxel:" << key.chunk.x << ':' << key.chunk.y << ':'
-               << key.chunk.z << ':' << key.localIndex;
             closest = EditorPickResult{
-                id.str(), origin + direction * distance, distance,
+                voxelObjectId(key), origin + direction * distance, distance, key,
             };
         }
     }
@@ -1222,7 +1580,8 @@ std::optional<Vec3> EditorApplication::groundPoint(
     const auto [origin, direction] = viewportRay(viewportPoint);
     if (std::abs(direction.y) < 1e-9) return std::nullopt;
     const double distance = -origin.y / direction.y;
-    if (distance <= 0.0 || distance > editor_.camera().farM) {
+    const double depth = distance * dot(direction, cameraBasis(editor_.camera()).forward);
+    if (depth < editor_.camera().nearM || depth > editor_.camera().farM) {
         return std::nullopt;
     }
     return origin + direction * distance;
@@ -1235,7 +1594,9 @@ std::string EditorApplication::nextObjectName(
         const std::string candidate =
             prefix + '-' + std::to_string(nextObjectId_++);
         if (!current.world->entities.contains(candidate)
-            && !current.world->surfaces.contains(candidate)) {
+            && !current.world->surfaces.contains(candidate)
+            && !current.world->lightZones.contains(candidate)
+            && !current.world->cameraDefinitions.contains(candidate)) {
             return candidate;
         }
     }
@@ -1279,10 +1640,37 @@ void EditorApplication::placePrimitive(const Vec3& point) {
     editor_.placeComponent(std::move(entity));
 }
 
+bool EditorApplication::placeManagedTool(const Aabb& bounds) {
+    if (!managed() || readOnly()) return false;
+    const auto& status = editor_.status();
+    if (status.tool == EditorTool::Zones) {
+        Zone zone;
+        zone.id = nextObjectName("zone");
+        zone.bounds = bounds;
+        editor_.setLightZone(std::move(zone));
+    } else if (status.tool == EditorTool::Components
+               && status.componentPreset == ComponentPreset::Camera) {
+        CameraDefinition camera;
+        camera.id = nextObjectName("camera");
+        camera.position = (bounds.min + bounds.max) * 0.5;
+        camera.frustumBounds = {
+            {camera.position.x - 3.0, bounds.min.y - 2.5, camera.position.z},
+            {camera.position.x + 3.0, bounds.max.y + 0.5, camera.position.z + 6.0},
+        };
+        editor_.setCameraDefinition(std::move(camera));
+    } else {
+        return false;
+    }
+    invalidateRenderFrame();
+    return true;
+}
+
 void EditorApplication::placeComponent(const Vec3& point) {
     const ComponentPreset preset = editor_.status().componentPreset;
-    editor_.placeComponent(componentAt(
-        nextObjectName(toString(preset)), preset, point));
+    auto component = componentAt(nextObjectName(toString(preset)), preset, point);
+    if (!placeManagedTool(component.closedBounds)) {
+        editor_.placeComponent(std::move(component));
+    }
 }
 
 void EditorApplication::appendPathPoint(const Vec3& point) {
@@ -1293,6 +1681,11 @@ void EditorApplication::appendPathPoint(const Vec3& point) {
     if (found == current.world->entities.end()
         || found->second.kind != EntityKind::Person) {
         return;
+    }
+    if (found->second.personPath
+        && personPathDuration(*found->second.personPath)
+            > std::numeric_limits<std::int64_t>::max() - 1'000'000'000LL) {
+        throw std::runtime_error("The person path cannot fit another one-second step.");
     }
     const std::int64_t nextTime =
         std::max<std::int64_t>(
@@ -1313,6 +1706,7 @@ void EditorApplication::primaryAction(
     EditorPoint viewportPoint,
     bool additive) {
     const EditorTool tool = editor_.status().tool;
+    if (readOnly() && tool != EditorTool::Select) return;
     const std::optional<EditorPickResult> picked = pick(viewportPoint);
     if (tool == EditorTool::Select
         || tool == EditorTool::Knife) {
@@ -1321,22 +1715,15 @@ void EditorApplication::primaryAction(
                 ? std::optional<std::string>{picked->objectId}
                 : std::nullopt);
     } else if (tool == EditorTool::Erase) {
-        if (picked && picked->objectId.starts_with("voxel:")) {
-            const auto [origin, direction] = viewportRay(viewportPoint);
-            const Vec3 sample =
-                origin + direction * (picked->distance + 0.001);
-            editor_.eraseVoxel(addressFor(
-                sample, editor_.status().precision).key);
+        if (picked && picked->voxel) {
+            editor_.eraseVoxel(*picked->voxel);
         } else if (picked) {
             editor_.setSelection(picked->objectId);
             editor_.deleteSelection();
         }
-    } else if (tool == EditorTool::Paint && picked) {
-        const auto [origin, direction] = viewportRay(viewportPoint);
-        const Vec3 sample =
-            origin + direction * (picked->distance + 0.001);
+    } else if (tool == EditorTool::Paint && picked && picked->voxel) {
         editor_.paintVoxel(
-            addressFor(sample, editor_.status().precision).key,
+            *picked->voxel,
             SemanticClass::Fixture);
     } else {
         std::optional<Vec3> point =
@@ -1359,6 +1746,7 @@ void EditorApplication::primaryAction(
                     {point->x - 0.75, point->y, point->z - 0.75},
                     {point->x + 0.75, point->y + 1.5, point->z + 0.75},
                 };
+                if (placeManagedTool(zone.closedBounds)) return;
                 const EditorMesh mesh = boxMesh(zone.closedBounds);
                 zone.controlVertices = mesh.vertices;
                 zone.controlEdges = mesh.edges;
@@ -1390,6 +1778,8 @@ std::uint64_t EditorApplication::cameraHash() const {
     combine(camera.rotationEulerDegrees.y);
     combine(camera.rotationEulerDegrees.z);
     combine(camera.horizontalFovDegrees);
+    combine(camera.nearM);
+    combine(camera.farM);
     result ^= static_cast<std::uint64_t>(
         static_cast<std::uint32_t>(viewportWidth_));
     result *= 1099511628211ULL;
@@ -1403,12 +1793,15 @@ const EditorSceneFrame& EditorApplication::renderFrame() {
     const std::uint64_t currentCameraHash = cameraHash();
     if (renderFrameDirty_
         || !cachedFrame_
-        || cachedFrame_->worldRevision != current.revision
+        || renderedWorld_ != current.world
         || cachedFrame_->playbackTimeNs
             != editor_.status().playbackTimeNs
-        || cachedCameraHash_ != currentCameraHash) {
+        || cachedCameraHash_ != currentCameraHash
+        || cachedSelectionMode_ != editor_.status().selectionMode) {
         rebuildRenderFrame();
+        renderedWorld_ = current.world;
         cachedCameraHash_ = currentCameraHash;
+        cachedSelectionMode_ = editor_.status().selectionMode;
     }
     return *cachedFrame_;
 }
@@ -1424,12 +1817,12 @@ void EditorApplication::refreshLighting(
             0, editor_.status().playbackTimeNs);
     const bool rebuild =
         !lightingEngine_
-        || lightingWorldRevision_ != current.revision
+        || lightingWorld_ != current.world
         || playbackTimeNs < lightingTimeNs_;
     if (rebuild) {
         lightingEngine_ = std::make_unique<SpatialEngine>(
             visibilityWorldForSpatial(*current.world));
-        lightingWorldRevision_ = current.revision;
+        lightingWorld_ = current.world;
         lightingTimeNs_ = -1;
         lightingStates_.clear();
     }
@@ -1470,7 +1863,14 @@ void EditorApplication::rebuildRenderFrame() {
     frame.lines.clear();
     frame.overlays.clear();
     frame.lightZoneStates = lightingStates_;
-    frame.liveRuntime = liveRuntime_;
+    // An event can advance the live configuration before the operator has
+    // reviewed the new geometry. Never map those coordinates onto old walls.
+    frame.liveRuntime.reset();
+    if (!managedWorldReloadRequired_
+        && (!managedBaseRevision_ || (liveRuntime_ && !dirty()
+            && liveRuntime_->worldRevision == *managedBaseRevision_))) {
+        frame.liveRuntime = liveRuntime_;
+    }
     frame.managedReadOnly = readOnly();
     frame.runtimeResyncRequired = runtimeResyncRequired_;
 
@@ -1684,10 +2084,10 @@ void EditorApplication::rebuildRenderFrame() {
     }
     for (const auto& [id, zone] : current.world->lightZones) {
         const bool hasLiveZone =
-            liveRuntime_
+            frame.liveRuntime
             && std::any_of(
-                liveRuntime_->zones.begin(),
-                liveRuntime_->zones.end(),
+                frame.liveRuntime->zones.begin(),
+                frame.liveRuntime->zones.end(),
                 [&](const EditorLiveZoneState& state) {
                     return state.id == id;
                 });
@@ -1716,7 +2116,7 @@ void EditorApplication::rebuildRenderFrame() {
             });
         }
     }
-    if (!liveRuntime_) {
+    if (!frame.liveRuntime) {
         for (const auto& [id, section] : current.world->sections) {
             const EditorRgba color = !section.confirmed
                 ? kUnconfirmedSection
@@ -1766,8 +2166,8 @@ void EditorApplication::rebuildRenderFrame() {
         }
     }
 
-    if (liveRuntime_) {
-        const EditorLiveRuntimeSnapshot& live = *liveRuntime_;
+    if (frame.liveRuntime) {
+        const EditorLiveRuntimeSnapshot& live = *frame.liveRuntime;
         std::map<std::string, const EditorLiveSectionState*>
             liveSections;
         for (const EditorLiveSectionState& section : live.sections) {
@@ -1778,9 +2178,9 @@ void EditorApplication::rebuildRenderFrame() {
             const EditorLiveSectionState* state =
                 runtime == liveSections.end() ? nullptr : runtime->second;
             const SectionCoverage coverage =
-                state ? state->coverage : section.coverage;
-            const bool confirmed =
-                state ? state->confirmed : section.confirmed;
+                state && state->coverage ? *state->coverage : section.coverage;
+            // Confidence in a count cannot confirm drafted geometry.
+            const bool confirmed = section.confirmed;
             EditorRgba color = !confirmed
                 ? kUnconfirmedSection
                 : coverage == SectionCoverage::Blind
@@ -1799,9 +2199,14 @@ void EditorApplication::rebuildRenderFrame() {
                 if (!confirmed) text << "  |  UNCONFIRMED";
                 if (state) {
                     text << "  |  PEOPLE " << state->occupancyCount;
-                    if (state->uncertainCount != 0) {
-                        text << " (" << state->uncertainCount
-                             << " UNCERTAIN)";
+                    if (state->uncertainCount.value_or(0) > 0) {
+                        text << " (" << *state->uncertainCount << " UNCERTAIN)";
+                    }
+                    if (state->coverageUncertain.value_or(false)) {
+                        text << "  |  COVERAGE UNCERTAIN";
+                    } else if (state->uncertain.value_or(false)
+                               && state->uncertainCount.value_or(0) == 0) {
+                        text << "  |  UNCERTAIN";
                     }
                 }
                 frame.overlays.push_back({
@@ -1849,8 +2254,8 @@ void EditorApplication::rebuildRenderFrame() {
                          << std::setprecision(2)
                          << *state->reprojectionErrorPixels << " px";
                 }
-                if (state && state->cloudInferenceEnabled) {
-                    text << "  |  CLOUD FALLBACK";
+                if (state && state->cloudInferenceActive.value_or(false)) {
+                    text << "  |  CLOUD PROCESSING";
                 }
                 frame.overlays.push_back({
                     EditorOverlayKind::Text,
@@ -1861,6 +2266,29 @@ void EditorApplication::rebuildRenderFrame() {
                     color,
                     text.str(),
                 });
+            }
+        }
+
+        if (const auto* sight = localSight()) {
+            for (const auto& ray : sight->zones) {
+                if (!current.world->lightZones.contains(ray.zoneId)
+                    || !ray.origin || !ray.target || ray.state == "empty") continue;
+                const auto color = ray.state == "clear" ? kLiveTrack
+                    : ray.state == "blocked" ? kLiveCameraOffline : kLiveCameraDegraded;
+                appendHorizontalDiamond(frame, *ray.origin, 0.08, color);
+                if (ray.reflection) {
+                    appendSceneLine(frame, *ray.origin, *ray.reflection, color);
+                    appendHorizontalDiamond(frame, *ray.reflection, 0.06, color);
+                }
+                appendSceneLine(frame, ray.reflection.value_or(*ray.origin), *ray.target, color);
+                appendHorizontalDiamond(frame, *ray.target, 0.08, color);
+                if (const auto label = projectOverlayPoint(frame, *ray.origin)) {
+                    frame.overlays.push_back({
+                        EditorOverlayKind::Text, *label, {}, 0.0F, 1.0F, color,
+                        "SIGHT  |  " + ray.zoneId + "  |  " + ray.state
+                            + (ray.blockerId.empty() ? "" : "  |  " + ray.blockerId),
+                    });
+                }
             }
         }
 
@@ -1974,7 +2402,9 @@ void EditorApplication::rebuildRenderFrame() {
     if (managedTarget_) {
         std::ostringstream status;
         status << "HOME " << managedTarget_->homeId << "  |  ";
-        if (runtimeResyncRequired_) {
+        if (managedWorldReloadRequired_) {
+            status << "NEWER WORLD - REVIEW IN FILE MENU";
+        } else if (runtimeResyncRequired_) {
             status << "SEQUENCE GAP - RESYNC REQUIRED";
         } else if (!liveRuntime_) {
             status << "WAITING FOR LIVE STATE";
@@ -1989,6 +2419,7 @@ void EditorApplication::rebuildRenderFrame() {
                                ? "CLOUD ONLINE" : "OFFLINE");
         }
         if (readOnly()) status << "  |  READ ONLY";
+        if (liveRuntime_ && !frame.liveRuntime) status << "  |  LIVE OVERLAYS PAUSED";
         frame.overlays.push_back({
             EditorOverlayKind::Text,
             {16.0F, 38.0F},
@@ -2001,6 +2432,16 @@ void EditorApplication::rebuildRenderFrame() {
         });
     }
     renderFrameDirty_ = false;
+}
+
+std::pair<Vec3, Vec3> editorViewSegment(
+    const EditorCamera& camera,
+    const Vec3& direction) {
+    const auto [nearDistance, farDistance] = cameraRayRange(camera, direction);
+    return {
+        camera.position + direction * nearDistance,
+        camera.position + direction * farDistance,
+    };
 }
 
 } // namespace lumen

@@ -1,4 +1,4 @@
-import {createHash} from 'node:crypto';
+import {openQuietStream} from './editor_live_websocket_fixture.mjs';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
 
@@ -11,43 +11,8 @@ const homeId = 'native-protobuf-home';
 const token = 'native-protobuf-probe-token';
 const subprotocol = 'lumen.v2.protobuf';
 
-function varint(value) {
-  const bytes = [];
-  let remaining = value;
-  do {
-    let byte = remaining & 0x7f;
-    remaining = Math.floor(remaining / 128);
-    if (remaining !== 0) byte |= 0x80;
-    bytes.push(byte);
-  } while (remaining !== 0);
-  return Buffer.from(bytes);
-}
-
-function lengthDelimited(field, payload) {
-  return Buffer.concat([
-    varint((field << 3) | 2),
-    varint(payload.length),
-    payload,
-  ]);
-}
-
-function readyEnvelope(home) {
-  const encodedHome = Buffer.from(home, 'utf8');
-  const ready = lengthDelimited(1, encodedHome);
-  return Buffer.concat([
-    lengthDelimited(1, encodedHome),
-    lengthDelimited(12, ready),
-  ]);
-}
-
-function binaryFrame(payload) {
-  if (payload.length >= 126) {
-    throw new Error('Probe payload unexpectedly exceeded a short frame.');
-  }
-  return Buffer.concat([Buffer.from([0x82, payload.length]), payload]);
-}
-
 let authenticatedUpgrade = false;
+let stalledUpgrade;
 const server = createServer();
 server.on('upgrade', (request, socket) => {
   const key = request.headers['sec-websocket-key'];
@@ -60,21 +25,11 @@ server.on('upgrade', (request, socket) => {
     return;
   }
   authenticatedUpgrade = true;
-  const accept = createHash('sha1')
-    .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
-    .digest('base64');
-  socket.write(
-    [
-      'HTTP/1.1 101 Switching Protocols',
-      'Upgrade: websocket',
-      'Connection: Upgrade',
-      `Sec-WebSocket-Accept: ${accept}`,
-      `Sec-WebSocket-Protocol: ${subprotocol}`,
-      '',
-      '',
-    ].join('\r\n'),
-  );
-  socket.write(binaryFrame(readyEnvelope(homeId)));
+  if (request.url === '/stall') {
+    stalledUpgrade = socket;
+    return;
+  }
+  openQuietStream(socket, key, homeId, 0);
   setTimeout(() => socket.destroy(), 250);
 });
 
@@ -106,7 +61,18 @@ try {
   if (!authenticatedUpgrade) {
     throw new Error('Native editor did not send the protected auth header.');
   }
+  const cancelledCode = await new Promise((resolve, reject) => {
+    const child = spawn(probeExecutable,
+      [`ws://127.0.0.1:${address.port}/stall`, token, '--cancel-connect'],
+      {stdio: 'inherit', windowsHide: true});
+    child.once('error', reject);
+    child.once('exit', resolve);
+  });
+  if (cancelledCode !== 0 || !stalledUpgrade) {
+    throw new Error('Native WebSocket upgrade cancellation failed.');
+  }
   console.log('authenticated binary WebSocket integration passed');
 } finally {
+  stalledUpgrade?.destroy();
   await new Promise((resolve) => server.close(resolve));
 }

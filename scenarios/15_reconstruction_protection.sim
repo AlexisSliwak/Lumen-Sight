@@ -45,6 +45,45 @@ at 4s expect patch=pending revision=0
 
 # The edge adapter supplies relative RGB depth here only after its independent
 # pose, baseline, photometric-consistency, and metric-scale gates have passed.
+# The native capture adapter converts axial depth into calibrated ray range
+# without mirroring world X; its CLI geometry test checks an asymmetric plane.
 at 4500ms patch id=valid-voxels confidence=0.99 frames=30 span=3s \
     viewpoints=2 metric_depth=false pose_stable=true edit_kind=voxel edits=2
 at 4500ms expect patch=committed revision=1
+
+# A reconstructed replacement must also respect protection on the existing
+# cell. Its incoming provenance cannot overwrite an operator's authored voxel.
+at 5s editor_voxel op=add pos=0,0,0 semantic=furniture
+at 5s expect revision=2 editor_voxels=2 editor_voxel=0,0,0:furniture
+at 5500ms patch id=authored-voxel-collision confidence=0.99 frames=30 span=3s \
+    viewpoints=2 metric_depth=false pose_stable=true edit_kind=voxel edits=3
+at 5500ms expect patch=rejected revision=2 editor_voxels=2
+at 5500ms expect editor_voxel=0,0,0:furniture
+
+# Removing the authored cell explicitly lets reconstructed geometry resume.
+at 6s editor_voxel op=erase pos=0,0,0
+at 6s expect revision=3 editor_voxels=1
+at 6500ms patch id=replace-reconstructed confidence=0.99 frames=30 span=3s \
+    viewpoints=2 metric_depth=false pose_stable=true edit_kind=voxel edits=3
+at 6500ms expect patch=committed revision=4 editor_voxels=3
+
+# Undoing and branching reuses the revision number. Automatic undo may only
+# revert the original reconstructed snapshot, never a new manual edit at 4.
+at 7s editor_undo
+at 7s expect revision=3 editor_voxels=1
+at 7500ms editor_voxel op=add pos=2,0,0 semantic=furniture
+at 7500ms expect revision=4 editor_voxels=2
+at 8s undo_patch
+at 8s expect patch=nothing_to_undo revision=4 editor_voxel=2,0,0:furniture
+
+# A successful save acknowledges this exact snapshot. Undo/redo can recover
+# it, but a different edit at the same revision must retain the save prompt.
+at 8500ms editor_accept_save
+at 8500ms expect editor_dirty=false editor_revision=4
+at 9s editor_undo
+at 9s expect editor_dirty=true editor_revision=3
+at 9500ms editor_redo
+at 9500ms expect editor_dirty=false editor_revision=4
+at 10s editor_undo
+at 10500ms editor_voxel op=add pos=3,0,0 semantic=furniture
+at 10500ms expect editor_dirty=true editor_revision=4 editor_voxel=2,0,0:absent

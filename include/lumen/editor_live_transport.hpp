@@ -15,10 +15,15 @@
 
 namespace lumen {
 
+// Display format shared by binary Unix milliseconds and the local JSON API.
+[[nodiscard]] std::string editorObservationTime(std::int64_t unixMilliseconds);
+
 inline constexpr std::string_view kEditorLiveProtobufSubprotocol =
     "lumen.v2.protobuf";
 inline constexpr std::size_t kEditorLiveMaximumMessageBytes =
     8U * 1024U * 1024U;
+
+[[nodiscard]] std::string canonicalEditorEndpoint(std::string endpoint);
 
 enum class EditorLiveFrameDisposition {
     Ignored,
@@ -50,6 +55,7 @@ private:
     std::uint64_t sequence_{};
     std::uint64_t worldRevision_{};
     std::uint64_t configRevision_{};
+    std::optional<std::int64_t> leaseExpiresAtUnixMs_;
     bool initialized_{};
 };
 
@@ -123,7 +129,8 @@ public:
         std::string url,
         std::string bearerToken,
         std::size_t maximumMessageBytes =
-            kEditorLiveMaximumMessageBytes);
+            kEditorLiveMaximumMessageBytes,
+        std::stop_token stop = {});
     ~EditorLiveWebSocket();
 
     EditorLiveWebSocket(const EditorLiveWebSocket&) = delete;

@@ -1,4 +1,6 @@
 import {timingSafeEqual} from 'node:crypto';
+import {parseCalibrationOptions} from './calibration-options.js';
+import {parseHomeLifecycle, parseManualLightMode} from './types.js';
 import {
   createServer as createHttpServer,
   type IncomingMessage,
@@ -17,6 +19,7 @@ import type {HaLightState} from './services/home-assistant.js';
 import {HomeAssistantAuthenticationError} from './services/home-assistant.js';
 import type {HomeAssistantSupervisor} from './services/home-assistant-supervisor.js';
 import type {MobilePairingAuthority} from './services/mobile-pairing.js';
+import {IdempotencyConflictError, WorldOutboxFullError} from './services/store.js';
 import {
   InactiveEdgeLeaseError,
   type AuthoredWorldService,
@@ -37,7 +40,7 @@ export interface EdgeApiOptions {
   readonly identity: DeviceIdentity;
   readonly bearerToken: string;
   readonly pairing?: MobilePairingAuthority;
-  readonly worlds?: Pick<AuthoredWorldService, 'current' | 'commit'>;
+  readonly worlds?: Pick<AuthoredWorldService, 'current' | 'commit' | 'metadata'>;
   readonly homeAssistant?: Pick<HomeAssistantSupervisor, 'status' | 'configure'>;
   readonly tls?: Pick<HttpsServerOptions, 'cert' | 'key'>;
   readonly host?: string;
@@ -146,6 +149,9 @@ export class EdgeApi {
       };
       await this.#route(context);
     } catch (error) {
+      if (error instanceof WorldOutboxFullError) {
+        return json(response, 507, {error: {code: 'world_outbox_full', message: error.message}});
+      }
       const status =
         error instanceof HttpError
           ? error.status
@@ -157,7 +163,7 @@ export class EdgeApi {
             : error instanceof InactiveEdgeLeaseError ||
                 error instanceof WorldRevisionConflictError
               ? 409
-          : error instanceof RevisionConflictError
+          : error instanceof RevisionConflictError || error instanceof IdempotencyConflictError
             ? 409
             : 400;
       const code =
@@ -175,6 +181,8 @@ export class EdgeApi {
                 ? 'revision_conflict'
           : error instanceof RevisionConflictError
             ? 'revision_conflict'
+          : error instanceof IdempotencyConflictError
+            ? 'idempotency_conflict'
             : 'invalid_request';
       json(response, status, {
         error: {
@@ -221,12 +229,7 @@ export class EdgeApi {
     }
     if (segments.join('/') === 'api/v2/homes' && method === 'POST') {
       const body = await this.#jsonBody(context.request);
-      const lifecycle = optionalString(body, 'lifecycle') as
-        | 'draft'
-        | 'shadow'
-        | 'active'
-        | 'degraded'
-        | undefined;
+      const lifecycle = body.lifecycle === undefined ? undefined : parseHomeLifecycle(body.lifecycle);
       if (lifecycle === 'active') {
         throw new HttpError(
           409,
@@ -293,24 +296,28 @@ export class EdgeApi {
           'The local world transaction service is unavailable.',
         );
       }
-      if (method === 'GET') {
-        const snapshot = await this.#options.worlds.current(homeId);
+      if (method === 'GET' || method === 'HEAD') {
+        const snapshot = method === 'GET' ? await this.#options.worlds.current(homeId)
+          : this.#options.worlds.metadata(homeId);
+        if (!snapshot.digest) throw new WorldSnapshotUnavailableError('No active world snapshot.');
         response.statusCode = 200;
         response.setHeader('content-type', 'application/octet-stream');
-        response.setHeader('content-length', snapshot.content.byteLength);
+        if ('content' in snapshot) response.setHeader('content-length', snapshot.content.byteLength);
         response.setHeader('etag', `"${snapshot.digest}"`);
         response.setHeader(
           'x-lumen-world-revision',
           String(snapshot.worldRevision),
         );
-        response.end(Buffer.from(snapshot.content));
+        response.end('content' in snapshot ? snapshot.content : undefined);
         return;
       }
       if (method === 'PUT') {
         const body = await this.#jsonBody(context.request);
         const receipt = await this.#options.worlds.commit({
           homeId,
-          content: strictBase64(requiredString(body, 'content_base64')),
+          ...(body.previous_digest !== undefined
+            ? {previousDigest: requiredString(body, 'previous_digest')}
+            : {content: strictBase64(requiredString(body, 'content_base64'))}),
           expectedWorldRevision: requiredNonNegativeInteger(
             body,
             'expected_world_revision',
@@ -384,7 +391,8 @@ export class EdgeApi {
       tail[0] === 'release'
     ) {
       const snapshot = this.#options.runtime.snapshot(homeId);
-      this.#options.runtime.setActiveLease(false);
+      // Fence this writer durably before attesting to a replacement controller.
+      this.#options.runtime.releaseAuthority(homeId);
       const payload = Buffer.from(
         JSON.stringify({
           version: 1,
@@ -407,11 +415,38 @@ export class EdgeApi {
     if (resource === 'runtime' && method === 'GET' && tail.length === 0) {
       return json(response, 200, toWire(this.#options.runtime.snapshot(homeId)));
     }
+    if (resource === 'plan' && method === 'GET' && tail.length === 0) {
+      const runtime = this.#options.runtime;
+      const {home, activeLease} = runtime.snapshot(homeId);
+      if (!activeLease) throw new InactiveEdgeLeaseError();
+      const model = runtime.worldConfiguration(homeId);
+      // Deliberately omit source bindings, entity addresses and local secrets.
+      return json(response, 200, toWire({
+        homeId, worldRevision: home.worldRevision, installed: Boolean(model),
+        previousDigest: this.#options.worlds?.metadata(homeId).previousDigest ?? null,
+        sections: model?.sections ?? [],
+        cameras: model?.cameras.map(({id, position}) => ({id, position})) ?? [],
+        zones: model?.zones ?? [],
+      }));
+    }
+    if (resource === 'sight' && method === 'GET' && tail.length === 0) {
+      if (this.#options.runtime.authorityReleased) throw new InactiveEdgeLeaseError();
+      return json(response, 200, toWire({homeId, ...this.#options.runtime.latestSight(homeId)}));
+    }
+    if (resource === 'readiness' && method === 'GET' && tail.length === 0) {
+      const {activeLease, home} = this.#options.runtime.snapshot(homeId);
+      return json(response, 200, toWire({
+        homeId, activeLease, worldRevision: home.worldRevision, configRevision: home.configRevision,
+        blockers: this.#options.runtime.activationBlockers(homeId),
+      }));
+    }
     if (resource === 'lifecycle' && method === 'PUT' && tail.length === 0) {
       const body = await this.#jsonBody(context.request);
-      const result = this.#options.runtime.setLifecycle(
-        homeId,
-        requiredString(body, 'lifecycle') as 'draft' | 'shadow' | 'active' | 'degraded',
+      if (parseHomeLifecycle(body.lifecycle) !== 'shadow') {
+        throw new HttpError(409, 'coordinator_required', 'Use the coordinator to activate automation.');
+      }
+      const result = await this.#options.runtime.pauseLocally(
+        homeId, expectedRevision(context.request), idempotencyKey(context.request),
       );
       return json(response, 200, toWire(result));
     }
@@ -421,7 +456,33 @@ export class EdgeApi {
           cameras: toWire(this.#options.runtime.snapshot(homeId).cameras),
         });
       }
-      if (method === 'POST' && tail[0] === 'discover') {
+      if (method === 'GET' && tail.length === 2 && tail[1] === 'calibration-frame') {
+        // Only an authenticated local administrator can get here. Never pass
+        // a still to the coordinator, a capture session or an event stream.
+        const runtime = this.#options.runtime;
+        if (!runtime.snapshot(homeId).activeLease) throw new InactiveEdgeLeaseError();
+        const generation = runtime.authorityGeneration;
+        const cancel = new AbortController();
+        response.once('close', () => cancel.abort());
+        const {width, height, rgb} = await runtime.calibrationFrame(
+          homeId, tail[0] ?? '', cancel.signal,
+        );
+        if (cancel.signal.aborted) return;
+        if (generation !== runtime.authorityGeneration || !runtime.snapshot(homeId).activeLease) {
+          throw new InactiveEdgeLeaseError();
+        }
+        if (width !== 640 || height !== 640 || rgb.byteLength !== width * height * 3) {
+          throw new HttpError(502, 'invalid_frame', 'The camera did not deliver a complete frame.');
+        }
+        response.setHeader('content-type', 'application/octet-stream');
+        response.setHeader('x-content-type-options', 'nosniff');
+        response.setHeader('x-lumen-image-space', 'rtmo_640');
+        response.setHeader('content-length', rgb.byteLength);
+        response.end(rgb);
+        return;
+      }
+      if (method === 'POST' && tail.length === 1 && tail[0] === 'discover') {
+        this.#options.runtime.snapshot(homeId);
         const cameras = await this.#options.runtime.discoverCameras();
         return json(response, 200, {cameras: toWire(cameras)});
       }
@@ -449,30 +510,32 @@ export class EdgeApi {
         );
         return json(response, 201, toWire(camera));
       }
-      if (method === 'POST' && tail[1] === 'calibrate') {
-        const body = await this.#jsonBody(context.request);
-        const correspondences = Array.isArray(body.correspondences)
-          ? body.correspondences.map((value) => {
-              const point = record(value);
-              if (!point) {
-                throw new HttpError(
-                  400,
-                  'invalid_calibration',
-                  'Each calibration correspondence must be an object.',
-                );
-              }
-              return {
-                imageX: requiredNumber(point, 'image_x'),
-                imageY: requiredNumber(point, 'image_y'),
-                worldX: requiredNumber(point, 'world_x'),
-                worldZ: requiredNumber(point, 'world_z'),
-              };
-            })
-          : [];
-        const forward = Array.isArray(body.forward_world)
-          ? body.forward_world.map(Number)
-          : [];
-        if (forward.length !== 3 || forward.some((value) => !Number.isFinite(value))) {
+      if (method === 'POST' && tail.length === 2 && tail[1] === 'calibrate') {
+        const body = await this.#jsonBody(context.request, 128 * 1024);
+        if (!Array.isArray(body.correspondences) || body.correspondences.length < 4 ||
+            body.correspondences.length > 256) {
+          throw new HttpError(400, 'invalid_calibration', 'Use 4 to 256 calibration points.');
+        }
+        const options = parseCalibrationOptions(body);
+        const correspondences = body.correspondences.map((value: unknown) => {
+          const point = record(value);
+          if (!point) {
+            throw new HttpError(
+              400,
+              'invalid_calibration',
+              'Each calibration correspondence must be an object.',
+            );
+          }
+          return {
+            imageX: requiredNumber(point, 'image_x'),
+            imageY: requiredNumber(point, 'image_y'),
+            worldX: requiredNumber(point, 'world_x'),
+            ...(point.world_y !== undefined ? {worldY: requiredNumber(point, 'world_y')} : {}),
+            worldZ: requiredNumber(point, 'world_z'),
+          };
+        });
+        const forward: unknown = body.forward_world;
+        if (!isFiniteVector(forward)) {
           throw new HttpError(
             400,
             'invalid_calibration',
@@ -484,9 +547,10 @@ export class EdgeApi {
           tail[0] ?? '',
           correspondences,
           requiredNumber(body, 'floor_y'),
-          [forward[0]!, forward[1]!, forward[2]!],
+          forward,
           idempotencyKey(context.request),
           expectedRevision(context.request),
+          options,
         );
         return json(response, 200, toWire(camera));
       }
@@ -565,7 +629,7 @@ export class EdgeApi {
         const light = await this.#options.runtime.setManualMode(
           homeId,
           tail[0] ?? '',
-          requiredString(body, 'mode') as 'auto' | 'forced_on' | 'forced_off',
+          parseManualLightMode(body.mode),
           idempotencyKey(context.request),
         );
         return json(response, 200, toWire(light));
@@ -588,7 +652,7 @@ export class EdgeApi {
       }
       if (method === 'DELETE') {
         const sectionId = context.url.searchParams.get('section_id') ?? undefined;
-        this.#options.runtime.clearOccupancy(homeId, sectionId);
+        await this.#options.runtime.clearOccupancy(homeId, sectionId);
         return json(response, 200, {cleared: true});
       }
     }
@@ -632,30 +696,88 @@ export class EdgeApi {
     tail: readonly string[],
   ): Promise<void> {
     const {method, response, request} = context;
+    const {captures, captureProcessor} = this.#options;
+    if (method === 'GET' && tail.length === 0) {
+      const status = captureProcessor?.capabilities?.(homeId);
+      if (!status) throw new HttpError(503, 'mapping_unavailable', 'Mapping status is unavailable.');
+      response.setHeader('Cache-Control', 'no-store');
+      return json(response, 200, toWire(status));
+    }
     if (method === 'POST' && tail.length === 0) {
       const body = await this.#jsonBody(request);
-      return json(
-        response,
-        201,
-        toWire(this.#options.captures.start(requiredString(body, 'capture_id'), homeId)),
-      );
+      return json(response, 201, toWire(captures.start(requiredString(body, 'capture_id'), homeId)));
     }
     const captureId = tail[0] ?? '';
-    if (method === 'POST' && tail[1] === 'start') {
+    if (method === 'POST' && tail.length === 2 && tail[1] === 'start') {
       const body = await this.#jsonBody(request);
-      const bodyCaptureId = requiredString(body, 'capture_id');
-      if (bodyCaptureId !== captureId) {
+      if (requiredString(body, 'capture_id') !== captureId ||
+          (body.first_sequence !== undefined && body.first_sequence !== 0)) {
+        throw new HttpError(400, 'capture_mismatch', 'Capture ID or first sequence does not match.');
+      }
+      const prefix = body.acknowledged_frames ?? 0;
+      if (typeof prefix !== 'number' || !Number.isSafeInteger(prefix) || prefix < 0) {
+        throw new HttpError(400, 'invalid_body', 'The acknowledged frame count is invalid.');
+      }
+      const completed = captureProcessor?.completedResult?.(homeId, captureId);
+      if (completed) {
+        return json(response, 200, toWire({captureId, homeId, state: 'complete',
+          nextSequence: completed.finalSequence, reconstruction: completed}));
+      }
+      // Never recreate an expired pass whose first frames were already deleted
+      // from the phone. An interrupted finish may still own an immutable upload.
+      captures.prune();
+      const retained = captures.findSession(captureId);
+      if (retained) this.#captureForHome(captureId, homeId);
+      if (!retained && prefix > 0) {
+        throw new HttpError(410, 'capture_expired', 'The controller no longer has the acknowledged frames.');
+      }
+      if (!retained) captures.open(captureId, homeId);
+      if (retained?.state === 'cancelled') {
+        throw new HttpError(400, 'capture_cancelled', 'Capture was cancelled.');
+      }
+      const checkpoint = captures.checkpoint(captureId);
+      if (checkpoint.nextSequence < prefix) {
+        throw new HttpError(409, 'capture_gap', 'The controller is missing acknowledged frames.');
+      }
+      return json(response, retained?.state === 'complete' ? 200 : 201, toWire(checkpoint));
+    }
+    if (method === 'POST' && tail.length === 2 && tail[1] === 'finish') {
+      if (!captureProcessor?.completedResult?.(homeId, captureId)) this.#captureForHome(captureId, homeId);
+      const body = await this.#jsonBody(request);
+      if (requiredString(body, 'capture_id') !== captureId) {
         throw new HttpError(400, 'capture_mismatch', 'Path and body capture_id differ.');
       }
-      return json(
-        response,
-        201,
-        toWire(this.#options.captures.start(captureId, homeId)),
-      );
+      const digest = body.review_digest;
+      const review = context.authorization.kind === 'mobile_capture' || body.review === true || digest !== undefined;
+      if (digest !== undefined && (typeof digest !== 'string' || !/^[a-f0-9]{64}$/u.test(digest))) {
+        throw new HttpError(400, 'invalid_body', 'Review digest is invalid.');
+      }
+      const finalSequence = body.final_sequence;
+      if ((finalSequence !== undefined || review) &&
+          (typeof finalSequence !== 'number' || !Number.isSafeInteger(finalSequence) || finalSequence < 1)) {
+        throw new HttpError(400, 'capture_empty', 'Finish requires a positive frame count.');
+      }
+      const completed = captureProcessor?.completedResult?.(homeId, captureId);
+      if (completed && captureProcessor) {
+        if (finalSequence !== undefined && completed.finalSequence !== finalSequence) {
+          throw new HttpError(409, 'capture_gap', 'This finish differs from the stored receipt.');
+        }
+        const reconstruction = await captureProcessor.finish(homeId, captureId);
+        return json(response, 200, toWire({captureId, homeId, state: 'complete',
+          finalSequence: reconstruction.finalSequence, reconstruction}));
+      }
+      this.#captureForHome(captureId, homeId);
+      const count = typeof finalSequence === 'number' ? finalSequence : captures.checkpoint(captureId).frameCount;
+      const capture = captures.finishUpload(captureId, count);
+      if (!capture) throw new HttpError(409, 'capture_gap', 'The capture is missing finalized frames.');
+      const reconstruction = await captureProcessor?.finish(homeId, captureId,
+        review ? (digest ? {digest} : {}) : undefined);
+      return json(response, 200, toWire({...capture, finalSequence: count,
+        state: reconstruction?.reviewDigest ? 'review' : 'complete', reconstruction}));
     }
-    const capture = this.#captureForHome(captureId, homeId);
+    this.#captureForHome(captureId, homeId);
     if (method === 'GET' && tail.length === 1) {
-      return json(response, 200, toWire(capture));
+      return json(response, 200, toWire(this.#options.captures.resume(captureId)));
     }
     if (
       method === 'PUT' &&
@@ -664,6 +786,7 @@ export class EdgeApi {
       tail.length === 5
     ) {
       const data = await readBody(request, this.#options.maxBodyBytes);
+      this.#captureForHome(captureId, homeId);
       const classicChunkCount = optionalIntegerHeader(request, 'x-chunk-count');
       const acknowledgement = this.#options.captures.acceptChunk({
         captureId,
@@ -687,6 +810,11 @@ export class EdgeApi {
       tail.length === 4
     ) {
       const body = await this.#jsonBody(request);
+      this.#captureForHome(captureId, homeId);
+      if ((body.capture_id !== undefined && body.capture_id !== captureId) ||
+          (body.frame_id !== undefined && body.frame_id !== tail[2])) {
+        throw new HttpError(400, 'capture_mismatch', 'Frame completion does not match the upload.');
+      }
       const hashes = Array.isArray(body.chunk_hashes)
         ? body.chunk_hashes.map(String)
         : [];
@@ -704,21 +832,16 @@ export class EdgeApi {
       });
       return json(response, 200, {
         ...toWire(acknowledgement) as Record<string, unknown>,
+        home_id: homeId,
         sequence: acknowledgement.frameSequence,
         chunk_hashes: acknowledgement.chunkSha256,
       });
     }
-    if (method === 'POST' && tail[1] === 'finish') {
-      const capture = this.#options.captures.finish(captureId);
-      const reconstruction = this.#options.captureProcessor
-        ? await this.#options.captureProcessor.finish(homeId, captureId)
-        : undefined;
-      return json(response, 200, toWire({
-        ...capture,
-        ...(reconstruction ? {reconstruction} : {}),
-      }));
+    if (method === 'POST' && tail.length === 2 && tail[1] === 'discard' && captureProcessor?.discardPreview) {
+      captureProcessor.discardPreview(homeId, captureId);
+      return json(response, 200, toWire({homeId, captureId, state: 'discarded'}));
     }
-    if (method === 'POST' && tail[1] === 'cancel') {
+    if (method === 'POST' && tail.length === 2 && tail[1] === 'cancel') {
       return json(response, 200, toWire(this.#options.captures.cancel(captureId)));
     }
     throw new HttpError(404, 'not_found', 'Capture API route was not found.');
@@ -727,10 +850,10 @@ export class EdgeApi {
   #captureForHome(
     captureId: string,
     homeId: string,
-  ): ReturnType<CaptureSpool['resume']> {
+  ): void {
     try {
-      const capture = this.#options.captures.resume(captureId);
-      if (capture.homeId === homeId) return capture;
+      const capture = this.#options.captures.session(captureId);
+      if (capture.homeId === homeId) return;
     } catch {
       // Capture existence and ownership intentionally share one response.
     }
@@ -903,6 +1026,10 @@ function requiredNumber(body: Record<string, unknown>, key: string): number {
     throw new HttpError(400, 'invalid_body', `${key} must be a number.`);
   }
   return value;
+}
+
+function isFiniteVector(value: unknown): value is [number, number, number] {
+  return Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
 }
 
 function requiredNonNegativeInteger(

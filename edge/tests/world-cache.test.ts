@@ -5,14 +5,18 @@ import {
   linkSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
   mkdirSync,
 } from 'node:fs';
+import filesystem from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
+import {create as createTar} from 'tar';
 import {
   validateExtractedWorldTree,
   WorldCache,
@@ -46,6 +50,25 @@ test('world cache verifies and installs a content-addressed bundle', async () =>
     );
     assert.deepEqual(Buffer.from((await cache.bundle(digest))!), content);
     assert.equal(await cache.install('home-1', digest), installed);
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
+test('world cache installs a gzip tar and preserves a long PAX filename', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-world-tgz-'));
+  try {
+    const name = 'x'.repeat(110) + '.bin';
+    writeFileSync(join(directory, 'manifest.json'), '{}');
+    writeFileSync(join(directory, name), 'world record');
+    const archive = join(directory, 'bundle.tgz');
+    await createTar({cwd: directory, file: archive, gzip: true}, ['manifest.json', name]);
+    const content = readFileSync(archive);
+    const digest = createHash('sha256').update(content).digest('hex');
+    const cache = new WorldCache(join(directory, 'cache'), {fetchWorld: async () => content},
+      {maxEntries: 2, maxExpandedBytes: 14});
+    const installed = await cache.install('home', digest);
+    assert.equal(readFileSync(join(installed, name), 'utf8'), 'world record');
   } finally {
     rmSync(directory, {recursive: true, force: true});
   }
@@ -292,4 +315,44 @@ function crc32(value: Buffer): number {
     }
   }
   return (checksum ^ 0xffffffff) >>> 0;
+}
+
+for (const stage of ['install', 'bundle', 'promote'] as const) {
+  test(`world cache clears incomplete ${stage} staging and reopens for retry`, async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), 'lumen-cache-staging-'));
+    t.after(() => rmSync(directory, {recursive: true, force: true}));
+    const content = tarArchive([{name: 'nested/manifest.json', content: Buffer.from('{}')}]);
+    const digest = createHash('sha256').update(content).digest('hex');
+    const cache = () => new WorldCache(directory, {fetchWorld: async () => content});
+    const writeFile = filesystem.writeFile;
+    const rename = filesystem.rename;
+    const injected = stage === 'promote'
+      ? t.mock.method(filesystem, 'rename', async (...args: Parameters<typeof rename>) => {
+          // Allow detaching a nested root to staging, then fail its publication.
+          if (String(args[1]).endsWith('.root')) return await rename(...args);
+          throw new Error('Synthetic failed promotion');
+        })
+      : t.mock.method(filesystem, 'writeFile', async (...args: Parameters<typeof writeFile>) => {
+          const path = args[0];
+          if (typeof path === 'string' && path.includes(`.${stage}-`)) {
+            writeFileSync(path, 'partial archive');
+            throw new Error('Synthetic partial write');
+          }
+          await writeFile(...args);
+        });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(cache().installContent(digest, content),
+        stage === 'promote' ? /Synthetic failed promotion/u : /Synthetic partial write/u);
+    } finally {
+      injected.mock.restore();
+      syncBuiltinESMExports();
+    }
+    // Successful extraction may precede publication of the matching source bundle.
+    assert.deepEqual(readdirSync(directory), stage === 'bundle' ? [digest] : []);
+    const reopened = cache();
+    const installed = await reopened.install('home-1', digest);
+    assert.equal(readFileSync(join(installed, 'manifest.json'), 'utf8'), '{}');
+    assert.deepEqual(await reopened.bundle(digest), content);
+  });
 }

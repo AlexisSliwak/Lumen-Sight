@@ -79,8 +79,6 @@ export class RtmoInference implements PoseInference {
     const outputs = await this.#session.run({[this.#inputName]: tensor});
     return decodeRtmoOutputs(
       outputs as unknown as Readonly<Record<string, TensorLike>>,
-      frame.width,
-      frame.height,
     );
   }
 }
@@ -114,17 +112,16 @@ interface TensorLike {
   readonly data: ArrayLike<number | bigint | string>;
 }
 
+/** The pinned SDK emits input-image pixels, including fractional border coordinates. */
 export function decodeRtmoOutputs(
   outputs: Readonly<Record<string, TensorLike>>,
-  width: number,
-  height: number,
 ): PoseDetection[] {
   const tensors = Object.values(outputs);
   const combined = tensors.find((tensor) => {
     const stride = tensor.dims.at(-1) ?? 0;
     return stride >= 11 && (stride - 5) % 3 === 0;
   });
-  if (combined) return decodeCombined(combined, width, height);
+  if (combined) return decodeCombined(combined);
 
   const boxes = tensors.find((tensor) => {
     const stride = tensor.dims.at(-1) ?? 0;
@@ -140,46 +137,33 @@ export function decodeRtmoOutputs(
   if (!boxes || !keypoints) {
     throw new Error('Unsupported RTMO output tensor layout.');
   }
-  return decodeSplit(boxes, keypoints, width, height);
-}
-
-function numericData(tensor: TensorLike): number[] {
-  return Array.from(
-    {length: tensor.data.length},
-    (_, index) => Number(tensor.data[index]),
-  );
-}
-
-function scaled(value: number, extent: number): number {
-  return value >= 0 && value <= 1 ? value * extent : value;
+  return decodeSplit(boxes, keypoints);
 }
 
 function decodeCombined(
   tensor: TensorLike,
-  width: number,
-  height: number,
 ): PoseDetection[] {
   const stride = tensor.dims.at(-1) ?? 0;
-  const data = numericData(tensor);
+  const data = tensor.data;
   const detections: PoseDetection[] = [];
   for (let offset = 0; offset + stride <= data.length; offset += stride) {
-    const score = data[offset + 4] ?? 0;
+    const score = Number(data[offset + 4]);
     if (!Number.isFinite(score) || score < RTMO_SCORE_THRESHOLD) continue;
     const keypoints: PoseKeypoint[] = [];
     for (let index = offset + 5; index + 2 < offset + stride; index += 3) {
       keypoints.push({
-        x: scaled(data[index] ?? 0, width),
-        y: scaled(data[index + 1] ?? 0, height),
-        confidence: data[index + 2] ?? 0,
+        x: Number(data[index]),
+        y: Number(data[index + 1]),
+        confidence: Number(data[index + 2]),
       });
     }
     detections.push({
       score,
       bounds: [
-        scaled(data[offset] ?? 0, width),
-        scaled(data[offset + 1] ?? 0, height),
-        scaled(data[offset + 2] ?? 0, width),
-        scaled(data[offset + 3] ?? 0, height),
+        Number(data[offset]),
+        Number(data[offset + 1]),
+        Number(data[offset + 2]),
+        Number(data[offset + 3]),
       ],
       keypoints,
     });
@@ -190,12 +174,11 @@ function decodeCombined(
 function decodeSplit(
   boxes: TensorLike,
   keypoints: TensorLike,
-  width: number,
-  height: number,
 ): PoseDetection[] {
   const boxStride = boxes.dims.at(-1) ?? 0;
-  const boxData = numericData(boxes);
-  const keypointData = numericData(keypoints);
+  // Filter scores before materializing keypoints; keep tensor buffers in place.
+  const boxData = boxes.data;
+  const keypointData = keypoints.data;
   const boxCount = Math.floor(boxData.length / boxStride);
   const keypointStride = boxCount > 0
     ? Math.floor(keypointData.length / boxCount)
@@ -208,23 +191,23 @@ function decodeSplit(
   for (let row = 0; row < count; row += 1) {
     const boxOffset = row * boxStride;
     const keypointOffset = row * keypointStride;
-    const score = boxData[boxOffset + 4] ?? 0;
+    const score = Number(boxData[boxOffset + 4]);
     if (!Number.isFinite(score) || score < RTMO_SCORE_THRESHOLD) continue;
     const points: PoseKeypoint[] = [];
     for (let index = 0; index + 2 < keypointStride; index += 3) {
       points.push({
-        x: scaled(keypointData[keypointOffset + index] ?? 0, width),
-        y: scaled(keypointData[keypointOffset + index + 1] ?? 0, height),
-        confidence: keypointData[keypointOffset + index + 2] ?? 0,
+        x: Number(keypointData[keypointOffset + index]),
+        y: Number(keypointData[keypointOffset + index + 1]),
+        confidence: Number(keypointData[keypointOffset + index + 2]),
       });
     }
     result.push({
       score,
       bounds: [
-        scaled(boxData[boxOffset] ?? 0, width),
-        scaled(boxData[boxOffset + 1] ?? 0, height),
-        scaled(boxData[boxOffset + 2] ?? 0, width),
-        scaled(boxData[boxOffset + 3] ?? 0, height),
+        Number(boxData[boxOffset]),
+        Number(boxData[boxOffset + 1]),
+        Number(boxData[boxOffset + 2]),
+        Number(boxData[boxOffset + 3]),
       ],
       keypoints: points,
     });

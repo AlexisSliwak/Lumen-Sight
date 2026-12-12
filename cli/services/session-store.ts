@@ -4,10 +4,14 @@ import {
   chmod,
   mkdir,
   readFile,
+  readdir,
   rename,
+  rmdir,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
-import {dirname} from 'node:path';
+import {basename, dirname, join, resolve} from 'node:path';
+import {existsSync} from 'node:fs';
 import type {AuthTokens} from '../../shared/contracts.js';
 
 export interface LocalEdgeSessionBinding {
@@ -17,6 +21,8 @@ export interface LocalEdgeSessionBinding {
 
 export interface CliSession {
   readonly endpoint: string;
+  readonly authGeneration?: string;
+  readonly pendingHomeCreations?: Readonly<Record<string, string>>;
   readonly tokens?: AuthTokens;
   readonly selectedHomeId?: string;
   readonly localEdges?: Readonly<Record<string, LocalEdgeSessionBinding>>;
@@ -31,6 +37,7 @@ export interface SessionProtector {
   readonly protection: SessionProtection;
   protect(reference: string, plaintext: string): Promise<string | undefined>;
   unprotect(reference: string, protectedPayload?: string): Promise<string>;
+  delete?(reference: string): Promise<void>;
 }
 
 interface ProtectedSessionEnvelope {
@@ -40,24 +47,27 @@ interface ProtectedSessionEnvelope {
   readonly protected_payload?: string;
 }
 
+/** Only malformed local metadata is recoverable by an explicit logout. */
+class CorruptSessionMetadataError extends Error {}
+
 const MAX_PROVIDER_OUTPUT = 8 * 1024 * 1024;
-const MACOS_KEYCHAIN_SERVICE = 'io.lumensight.lumen.cli-session';
-const POWERSHELL_PROTECT = [
-  'Add-Type -AssemblyName System.Security',
-  "$ErrorActionPreference='Stop'",
-  '$plain=[Console]::In.ReadToEnd()',
-  '$bytes=[Text.Encoding]::UTF8.GetBytes($plain)',
-  '$sealed=[System.Security.Cryptography.ProtectedData]::Protect($bytes,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
-  '[Console]::Out.Write([Convert]::ToBase64String($sealed))',
-].join(';');
-const POWERSHELL_UNPROTECT = [
-  'Add-Type -AssemblyName System.Security',
-  "$ErrorActionPreference='Stop'",
-  '$encoded=[Console]::In.ReadToEnd()',
-  '$sealed=[Convert]::FromBase64String($encoded)',
-  '$plain=[System.Security.Cryptography.ProtectedData]::Unprotect($sealed,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
-  '[Console]::Out.Write([Text.Encoding]::UTF8.GetString($plain))',
-].join(';');
+// Native lock verification imports this file directly with Node's type
+// stripping, so helper discovery must work before the JS build exists.
+function nativeSessionHelper(name: 'lumen_session_dpapi.exe' | 'lumen_session_keychain'): string {
+  const top = resolve(import.meta.dirname, '../..');
+  const root = basename(top) === 'dist' ? dirname(top) : top;
+  const native = process.env.LUMEN_NATIVE_ROOT;
+  const locations = native ? [resolve(native)] : basename(root) === 'app'
+    ? [join(dirname(root), 'native')]
+    : [join(root, 'native'), join(root, 'build/managed/release'), join(root, 'build/managed/debug')];
+  for (const location of locations) {
+    for (const folder of ['', 'Release', 'Debug']) {
+      const file = join(location, folder, name);
+      if (existsSync(file)) return file;
+    }
+  }
+  throw new Error(`Session helper missing: ${name}`);
+}
 
 function isTokens(value: unknown): value is AuthTokens {
   if (typeof value !== 'object' || value === null) return false;
@@ -74,8 +84,14 @@ function isSession(value: unknown): value is CliSession {
   if (typeof value !== 'object' || value === null) return false;
   const record = value as Record<string, unknown>;
   const localEdges = record.localEdges;
+  const pending = record.pendingHomeCreations;
   return (
     typeof record.endpoint === 'string' &&
+    (pending === undefined || (pending !== null && typeof pending === 'object' &&
+      !Array.isArray(pending) && Object.keys(pending).length <= 32 &&
+      Object.entries(pending).every(([digest, id]) =>
+        /^[a-f0-9]{64}$/u.test(digest) && typeof id === 'string' && /^[a-f0-9-]{36}$/u.test(id)))) &&
+    (record.authGeneration === undefined || typeof record.authGeneration === 'string') &&
     (record.tokens === undefined || isTokens(record.tokens)) &&
     (record.selectedHomeId === undefined ||
       typeof record.selectedHomeId === 'string') &&
@@ -123,9 +139,18 @@ async function secretCommand(
   arguments_: readonly string[],
   input: string,
 ): Promise<string> {
-  return await new Promise<string>((resolve, reject) => {
+  return (await providerBytes(executable, arguments_, Buffer.from(input))).toString('utf8');
+}
+
+async function providerBytes(
+  executable: string,
+  arguments_: readonly string[],
+  input: Buffer,
+): Promise<Buffer> {
+  return await new Promise<Buffer>((resolve, reject) => {
     const child = spawn(executable, [...arguments_], {
       windowsHide: true,
+      timeout: 15_000,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const stdout: Buffer[] = [];
@@ -162,12 +187,12 @@ async function secretCommand(
         );
         return;
       }
-      resolve(Buffer.concat(stdout).toString('utf8'));
+      resolve(Buffer.concat(stdout));
     });
     child.stdin.on('error', () => {
       fail('The session could not be piped to the credential provider.');
     });
-    child.stdin.end(input, 'utf8');
+    child.stdin.end(input);
   });
 }
 
@@ -178,7 +203,7 @@ function providerError(protection: SessionProtection, cause: unknown): Error {
       : protection === 'macos-keychain'
         ? 'macOS Keychain is unavailable or locked. Unlock the login keychain and retry.'
         : 'Secret Service is unavailable. Install secret-tool/libsecret and unlock a desktop keyring, then retry.';
-  return new Error(`Secure CLI session storage failed. ${detail}`, {
+  return new Error(`Secure session storage failed. ${detail}`, {
     cause,
   });
 }
@@ -195,7 +220,7 @@ class PlatformSessionProtector implements SessionProtector {
       this.protection = 'linux-secret-service';
     } else {
       throw new Error(
-        `No secure CLI session provider is available for ${platform}.`,
+        `No secure desktop session provider is available for ${platform}.`,
       );
     }
   }
@@ -206,41 +231,16 @@ class PlatformSessionProtector implements SessionProtector {
   ): Promise<string | undefined> {
     try {
       if (this.protection === 'windows-dpapi-current-user') {
-        const sealed = (
-          await secretCommand(
-            'powershell.exe',
-            [
-              '-NoLogo',
-              '-NoProfile',
-              '-NonInteractive',
-              '-ExecutionPolicy',
-              'Bypass',
-              '-Command',
-              POWERSHELL_PROTECT,
-            ],
-            plaintext,
-          )
-        ).trim();
-        if (!/^[A-Za-z0-9+/]+={0,2}$/u.test(sealed)) {
-          throw new Error('DPAPI returned an invalid protected payload.');
-        }
+        const bytes = await providerBytes(
+          nativeSessionHelper('lumen_session_dpapi.exe'), ['protect'], Buffer.from(plaintext),
+        );
+        if (!bytes.length) throw new Error('DPAPI returned no protected payload.');
+        const sealed = bytes.toString('base64');
         return sealed;
       }
       if (this.protection === 'macos-keychain') {
-        // With -w and no argv value, security prompts for the secret twice.
-        // Both copies travel through the child's stdin pipe.
         await secretCommand(
-          '/usr/bin/security',
-          [
-            'add-generic-password',
-            '-U',
-            '-a',
-            reference,
-            '-s',
-            MACOS_KEYCHAIN_SERVICE,
-            '-w',
-          ],
-          `${plaintext}\n${plaintext}\n`,
+          nativeSessionHelper('lumen_session_keychain'), ['store', reference], plaintext,
         );
         return undefined;
       }
@@ -248,7 +248,7 @@ class PlatformSessionProtector implements SessionProtector {
         'secret-tool',
         [
           'store',
-          '--label=LumenSight CLI session',
+          '--label=LumenSight desktop session',
           'application',
           'lumensight',
           'kind',
@@ -276,38 +276,18 @@ class PlatformSessionProtector implements SessionProtector {
         ) {
           throw new Error('The DPAPI envelope has no protected payload.');
         }
-        return await secretCommand(
-          'powershell.exe',
-          [
-            '-NoLogo',
-            '-NoProfile',
-            '-NonInteractive',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-Command',
-            POWERSHELL_UNPROTECT,
-          ],
-          protectedPayload,
+        const bytes = await providerBytes(
+          nativeSessionHelper('lumen_session_dpapi.exe'), ['unprotect'], Buffer.from(protectedPayload, 'base64'),
         );
+        return bytes.toString('utf8');
       }
       if (protectedPayload !== undefined) {
         throw new Error('External secret references may not embed a payload.');
       }
       if (this.protection === 'macos-keychain') {
-        return (
-          await secretCommand(
-            '/usr/bin/security',
-            [
-              'find-generic-password',
-              '-a',
-              reference,
-              '-s',
-              MACOS_KEYCHAIN_SERVICE,
-              '-w',
-            ],
-            '',
-          )
-        ).trimEnd();
+        return await secretCommand(
+          nativeSessionHelper('lumen_session_keychain'), ['lookup', reference], '',
+        );
       }
       return (
         await secretCommand(
@@ -328,16 +308,41 @@ class PlatformSessionProtector implements SessionProtector {
       throw providerError(this.protection, error);
     }
   }
+
+  async delete(reference: string): Promise<void> {
+    if (this.protection === 'windows-dpapi-current-user') return;
+    if (this.protection === 'macos-keychain') {
+      await secretCommand(
+        nativeSessionHelper('lumen_session_keychain'), ['delete', reference], '',
+      );
+    } else {
+      await secretCommand('secret-tool', ['clear', 'application', 'lumensight', 'kind', 'cli-session', 'reference', reference], '');
+    }
+  }
 }
 
 export function createPlatformSessionProtector(): SessionProtector {
   return new PlatformSessionProtector();
 }
 
+/** A disposable value tests an actual unlocked store without editing the user's session. */
+export async function verifySessionProtection(protector: SessionProtector): Promise<void> {
+  const reference = `check-${randomUUID()}`;
+  // A short password can survive providers that silently truncate real sessions.
+  const challenge = randomUUID().repeat(32);
+  const sealed = await protector.protect(reference, challenge);
+  try {
+    if (await protector.unprotect(reference, sealed) !== challenge) {
+      throw new Error('The operating-system credential provider failed the round trip.');
+    }
+  } finally {
+    await protector.delete?.(reference);
+  }
+}
+
 export class SessionStore {
   readonly #path: string;
   readonly #protector: SessionProtector;
-  #reference?: string;
 
   constructor(
     path: string,
@@ -348,6 +353,33 @@ export class SessionStore {
   }
 
   async load(defaultEndpoint: string): Promise<CliSession> {
+    return this.#locked(() => this.#load(defaultEndpoint));
+  }
+
+  async verifyProtection(): Promise<void> {
+    await verifySessionProtection(this.#protector);
+  }
+
+  async update(
+    defaultEndpoint: string,
+    update: (session: CliSession) => CliSession,
+    options: {readonly resetCorruptMetadata?: boolean} = {},
+  ): Promise<CliSession> {
+    return this.#locked(async () => {
+      let current: CliSession;
+      try {
+        current = await this.#load(defaultEndpoint);
+      } catch (error) {
+        if (!options.resetCorruptMetadata || !(error instanceof CorruptSessionMetadataError)) throw error;
+        current = {endpoint: defaultEndpoint};
+      }
+      const session = update(current);
+      await this.#save(session);
+      return session;
+    });
+  }
+
+  async #load(defaultEndpoint: string): Promise<CliSession> {
     let text: string;
     try {
       text = await readFile(this.#path, 'utf8');
@@ -360,7 +392,7 @@ export class SessionStore {
       ) {
         return {endpoint: defaultEndpoint};
       }
-      throw new Error('The protected CLI session could not be read.', {
+      throw new Error('The protected desktop session could not be read.', {
         cause: error,
       });
     }
@@ -369,8 +401,8 @@ export class SessionStore {
     try {
       decoded = JSON.parse(text) as unknown;
     } catch (error) {
-      throw new Error(
-        'The protected CLI session metadata is corrupt; run lumen logout and login again.',
+      throw new CorruptSessionMetadataError(
+        'The protected desktop session metadata is corrupt; sign out and sign in again.',
         {cause: error},
       );
     }
@@ -378,7 +410,7 @@ export class SessionStore {
     if (isEnvelope(decoded)) {
       if (decoded.protection !== this.#protector.protection) {
         throw new Error(
-          `This CLI session is protected by ${decoded.protection}, but this platform requires ${this.#protector.protection}. Sign in again on this device.`,
+          `This desktop session is protected by ${decoded.protection}, but this platform requires ${this.#protector.protection}. Sign in again on this device.`,
         );
       }
       const plaintext = await this.#protector.unprotect(
@@ -390,88 +422,137 @@ export class SessionStore {
         session = JSON.parse(plaintext) as unknown;
       } catch (error) {
         throw new Error(
-          'The operating-system credential provider returned a corrupt CLI session.',
+          'The operating-system credential provider returned a corrupt desktop session.',
           {cause: error},
         );
       }
       if (!isSession(session)) {
         throw new Error(
-          'The operating-system credential provider returned an invalid CLI session.',
+          'The operating-system credential provider returned an invalid desktop session.',
         );
       }
-      this.#reference = decoded.reference;
       return session;
     }
 
     if (isSession(decoded)) {
       // One-time migration: provider success is required before the atomic
       // envelope replaces the legacy plaintext file.
-      await this.save(decoded);
+      await this.#save(decoded);
       return decoded;
     }
-    throw new Error(
-      'The CLI session is invalid; run lumen logout and login again.',
+    throw new CorruptSessionMetadataError(
+      'The desktop session is invalid; sign out and sign in again.',
     );
   }
 
   async save(session: CliSession): Promise<void> {
-    if (!isSession(session)) {
-      throw new Error('Refusing to persist an invalid CLI session.');
-    }
-    const reference = this.#reference ?? (await this.#existingReference()) ??
-      randomUUID();
-    const protectedPayload = await this.#protector.protect(
-      reference,
-      JSON.stringify(session),
-    );
-    if (
-      this.#protector.protection === 'windows-dpapi-current-user' &&
-      protectedPayload === undefined
-    ) {
-      throw new Error('Windows DPAPI did not return protected session data.');
-    }
-    if (
-      this.#protector.protection !== 'windows-dpapi-current-user' &&
-      protectedPayload !== undefined
-    ) {
-      throw new Error(
-        'External credential providers may not place secrets in metadata.',
-      );
-    }
-    const envelope: ProtectedSessionEnvelope = {
-      version: 2,
-      protection: this.#protector.protection,
-      reference,
-      ...(protectedPayload === undefined
-        ? {}
-        : {protected_payload: protectedPayload}),
-    };
+    await this.#locked(() => this.#save(session));
+  }
 
-    await mkdir(dirname(this.#path), {recursive: true});
+  async #save(session: CliSession): Promise<void> {
+    if (!isSession(session)) {
+      throw new Error('Refusing to persist an invalid desktop session.');
+    }
+    const previousReference = await this.#existingReference();
+    const reference = randomUUID();
     const temporary = `${this.#path}.${process.pid}.${randomUUID()}.tmp`;
-    await writeFile(temporary, `${JSON.stringify(envelope, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
+    let published = false;
     try {
-      await chmod(temporary, 0o600);
-    } catch {
-      // Windows DPAPI protects the payload cryptographically; the profile ACL
-      // remains an additional metadata boundary where POSIX modes do not exist.
-    }
-    try {
-      await rename(temporary, this.#path);
-    } catch (error) {
-      throw new Error(
-        'Could not atomically replace the protected CLI session metadata.',
-        {cause: error},
+      const protectedPayload = await this.#protector.protect(
+        reference,
+        JSON.stringify(session),
       );
+      if (
+        this.#protector.protection === 'windows-dpapi-current-user' &&
+        protectedPayload === undefined
+      ) {
+        throw new Error('Windows DPAPI did not return protected session data.');
+      }
+      if (
+        this.#protector.protection !== 'windows-dpapi-current-user' &&
+        protectedPayload !== undefined
+      ) {
+        throw new Error(
+          'External credential providers may not place secrets in metadata.',
+        );
+      }
+      const envelope: ProtectedSessionEnvelope = {
+        version: 2,
+        protection: this.#protector.protection,
+        reference,
+        ...(protectedPayload === undefined
+          ? {}
+          : {protected_payload: protectedPayload}),
+      };
+
+      await mkdir(dirname(this.#path), {recursive: true});
+      await writeFile(temporary, `${JSON.stringify(envelope, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      try {
+        await chmod(temporary, 0o600);
+      } catch {
+        // Windows DPAPI protects the payload cryptographically; the profile ACL
+        // remains an additional metadata boundary where POSIX modes do not exist.
+      }
+      try {
+        await rename(temporary, this.#path);
+        published = true;
+      } catch (error) {
+        throw new Error(
+          'Could not atomically replace the protected desktop session metadata.',
+          {cause: error},
+        );
+      }
+    } finally {
+      // References are immutable: a provider subprocess orphaned by a crash
+      // can only write its own unreachable candidate, never the current one.
+      const obsolete = published ? previousReference : reference;
+      if (obsolete) await this.#protector.delete?.(obsolete).catch(() => undefined);
+      if (!published) await unlink(temporary).catch(() => undefined);
     }
-    this.#reference = reference;
   }
 
   async clear(defaultEndpoint: string): Promise<void> {
-    await this.save({endpoint: defaultEndpoint});
+    await this.save({endpoint: defaultEndpoint, authGeneration: randomUUID()});
+  }
+
+  async #locked<T>(operation: () => Promise<T>): Promise<T> {
+    await mkdir(dirname(this.#path), {recursive: true});
+    const lock = `${this.#path}.lock`;
+    const marker = `owner-${process.pid}-${randomUUID()}`;
+    const staging = `${lock}-${marker}.tmp`;
+    await mkdir(staging, {mode: 0o700});
+    const deadline = Date.now() + 10_000;
+    let acquired = false;
+    try {
+      await writeFile(join(staging, marker), '', {mode: 0o600});
+      while (!acquired) {
+        try {
+          await rename(staging, lock);
+          acquired = true;
+        } catch (error) {
+          const code = errnoCode(error);
+          if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(code ?? '')) throw error;
+          await reapSessionLock(lock);
+          if (Date.now() >= deadline) throw new Error('The desktop session is busy in another process. Retry shortly.');
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      }
+      return await operation();
+    } finally {
+      const directory = acquired ? lock : staging;
+      // Only the contender that removes its unique marker may remove the
+      // directory. Never recursively remove a lock another writer may own.
+      try {
+        await unlink(join(directory, marker));
+        await rmdir(directory);
+      } catch (error) {
+        if (!acquired && errnoCode(error) === 'ENOENT') await rmdir(staging);
+        else if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(errnoCode(error) ?? '')) throw error;
+      }
+    }
   }
 
   async #existingReference(): Promise<string | undefined> {
@@ -491,4 +572,35 @@ export class SessionStore {
     }
     return undefined;
   }
+}
+
+async function reapSessionLock(lock: string): Promise<void> {
+  try {
+    const entries = await readdir(lock);
+    if (entries.length === 0) {
+      await rmdir(lock);
+      return;
+    }
+    if (entries.length !== 1) return;
+    const marker = entries[0];
+    const match = marker && /^owner-([1-9][0-9]*)-[0-9a-f-]{36}$/u.exec(marker);
+    if (!match) return;
+    const pid = Number(match[1]);
+    if (!Number.isSafeInteger(pid) || pid > 2_147_483_647) return;
+    try {
+      process.kill(pid, 0);
+      return;
+    } catch (error) {
+      if (errnoCode(error) !== 'ESRCH') return;
+    }
+    await unlink(join(lock, marker));
+    await rmdir(lock);
+  } catch (error) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(errnoCode(error) ?? '')) throw error;
+  }
+}
+
+function errnoCode(error: unknown): string | undefined {
+  return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+    ? error.code : undefined;
 }

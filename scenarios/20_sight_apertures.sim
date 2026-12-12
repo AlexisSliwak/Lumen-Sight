@@ -1,0 +1,36 @@
+# A concave outline has an open notch. Two solids behind it leave a 50 mm
+# slot. The legacy volume samples miss every direct segment through the slot.
+world min=0,0,0 max=8,3,5
+camera id=hall pos=0.5,2,2
+camera id=side pos=5.5,2,3.2
+camera id=aligned pos=5.5,1.6,2.2
+zone id=desk min=5,1.2,1.5 max=6,1.7,2.5 on_ms=0 off_ms=0
+surface id=notch normal=1,0,0 polygon=2.5,0,0;2.5,0,1;2.5,2,1;2.5,2,3;2.5,0,3;2.5,0,5;2.5,3,5;2.5,3,0
+obstacle id=left min=3,0,0 max=3.05,3,2.05
+obstacle id=right min=3,0,2.1 max=3.05,3,5
+obstacle id=shutter min=2.6,0,0 max=2.65,3,5 dynamic=true active=false
+obstacle id=cabinet min=3.6,0,0 max=4.9,3,5 dynamic=true active=false
+
+at 0 observe camera=hall pos=2,1.6,2 gaze=1,0,0
+at 0 expect visible=- sight=desk:uncertain
+at 100 observe camera=hall pos=2,0,2 sight=reachable eye=2,1.6,2 error_m=0.01
+at 100 expect visible=desk sight=desk:clear blocker=desk:- command=desk:on
+at 200 obstacle id=shutter active=true
+at 200 expect visible=- sight=desk:blocked blocker=desk:shutter command=desk:off
+at 300 obstacle id=shutter active=false
+at 300 expect visible=desk sight=desk:clear command=desk:on
+
+# An error envelope larger than the opening yields no robust witness.
+at 400 observe camera=hall pos=2,0,2 sight=reachable eye=2,1.6,2 error_m=0.1
+at 400 expect visible=- sight=desk:uncertain light=desk:pending_off
+at 500 obstacle id=left active=false
+at 500 obstacle id=right active=false
+at 500 expect sight=desk:clear light=desk:on
+
+# A dynamic obstruction may only be carved along the observed corridor.
+# Both rays enter near the camera path. Only one stays inside at the far face.
+at 600 obstacle id=cabinet active=true
+at 700 observe camera=side pos=3.5,0,3.2 sight=reachable eye=3.5,1.6,3.2 error_m=0.02
+at 700 expect tracks=1 visible=- sight=desk:uncertain blocker=desk:cabinet
+at 800 observe camera=aligned pos=3.5,0,2.2 sight=reachable eye=3.5,1.6,2.2 error_m=0.02
+at 800 expect tracks=1 visible=desk sight=desk:clear blocker=desk:-

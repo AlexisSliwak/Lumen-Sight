@@ -15,19 +15,21 @@ set(
     "Optional Developer ID Installer identity used to sign a macOS package")
 set(LUMEN_PRIVATE_NODE_VERSION "24.18.0")
 
-set(LUMEN_CLI_ENTRYPOINT "${CMAKE_CURRENT_SOURCE_DIR}/dist/cli/main.js")
-set(LUMEN_NODE_MODULES "${CMAKE_CURRENT_SOURCE_DIR}/node_modules")
+set(LUMEN_DESKTOP_ENTRYPOINT "${CMAKE_CURRENT_SOURCE_DIR}/dist/cli/desktop-service.js")
+set(LUMEN_DESKTOP_RUNTIME "${CMAKE_CURRENT_SOURCE_DIR}/outputs/desktop-runtime")
+set(LUMEN_NODE_MODULES "${LUMEN_DESKTOP_RUNTIME}/node_modules")
 set(LUMEN_GUIDE_DIST "${CMAKE_CURRENT_SOURCE_DIR}/guide-site/dist")
 
 foreach(required_path IN ITEMS
-        "${LUMEN_CLI_ENTRYPOINT}"
+        "${LUMEN_DESKTOP_ENTRYPOINT}"
+        "${LUMEN_DESKTOP_RUNTIME}/package.json"
         "${LUMEN_NODE_MODULES}"
         "${LUMEN_GUIDE_DIST}"
         "${LUMEN_NODE_RUNTIME_DIR}")
     if(NOT EXISTS "${required_path}")
         message(FATAL_ERROR
-            "Production packaging requires '${required_path}'. Build the CLI "
-            "and guide, install production dependencies, and provide "
+            "Production packaging requires '${required_path}'. Build the desktop services "
+            "and guide, run pnpm run stage:desktop, and provide "
             "LUMEN_NODE_RUNTIME_DIR before configuring with "
             "LUMEN_ENABLE_PACKAGING=ON.")
     endif()
@@ -86,17 +88,14 @@ endif()
 if(WIN32)
     set(LUMEN_PACKAGE_PLATFORM "win32")
     set(LUMEN_APP_ROOT ".")
-    set(LUMEN_LAUNCHER_DESTINATION ".")
 elseif(APPLE)
     set(LUMEN_PACKAGE_PLATFORM "darwin")
     set(
         LUMEN_APP_ROOT
         "Library/Application Support/LumenSight/Lumen")
-    set(LUMEN_LAUNCHER_DESTINATION "usr/local/bin")
 else()
     set(LUMEN_PACKAGE_PLATFORM "linux")
     set(LUMEN_APP_ROOT "opt/lumensight")
-    set(LUMEN_LAUNCHER_DESTINATION "usr/bin")
 endif()
 
 set(LUMEN_APP_DESTINATION "${LUMEN_APP_ROOT}/app")
@@ -110,6 +109,11 @@ set(LUMEN_NATIVE_TOOLS
     lumen_mobile_sim
     lumen_reconstruct
     lumen_sim)
+if(WIN32)
+    list(APPEND LUMEN_NATIVE_TOOLS lumen_session_dpapi)
+elseif(APPLE)
+    list(APPEND LUMEN_NATIVE_TOOLS lumen_session_keychain)
+endif()
 install(
     TARGETS ${LUMEN_NATIVE_TOOLS}
     RUNTIME DESTINATION "${LUMEN_NATIVE_DESTINATION}"
@@ -167,22 +171,35 @@ install(
     COMPONENT Runtime)
 
 install(
-    DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/cli/"
-    DESTINATION "${LUMEN_APP_DESTINATION}/dist/cli"
+    DIRECTORY
+        "${CMAKE_CURRENT_SOURCE_DIR}/dist/cli"
+        "${CMAKE_CURRENT_SOURCE_DIR}/dist/shared"
+    DESTINATION "${LUMEN_APP_DESTINATION}/dist"
     COMPONENT Runtime
     PATTERN "tests" EXCLUDE
+    PATTERN "main.js" EXCLUDE
+    PATTERN "application.js" EXCLUDE
+    PATTERN "dashboard.js" EXCLUDE
     PATTERN "*.d.ts" EXCLUDE
     PATTERN "*.d.ts.map" EXCLUDE
     PATTERN "*.js.map" EXCLUDE)
 install(
+    FILES "${CMAKE_CURRENT_SOURCE_DIR}/dist/edge/generated/lumen_v2.js"
+    DESTINATION "${LUMEN_APP_DESTINATION}/dist/edge/generated"
+    COMPONENT Runtime)
+install(
     DIRECTORY "${LUMEN_NODE_MODULES}/"
     DESTINATION "${LUMEN_APP_DESTINATION}/node_modules"
     COMPONENT Runtime
-    PATTERN ".cache" EXCLUDE)
+    PATTERN ".cache" EXCLUDE
+    PATTERN ".pnpm" EXCLUDE
+    PATTERN ".modules.yaml" EXCLUDE
+    PATTERN ".pnpm-workspace-state-v1.json" EXCLUDE)
 install(
     FILES
-        "${CMAKE_CURRENT_SOURCE_DIR}/package.json"
-        "${CMAKE_CURRENT_SOURCE_DIR}/pnpm-lock.yaml"
+        "${LUMEN_DESKTOP_RUNTIME}/package.json"
+        "${LUMEN_DESKTOP_RUNTIME}/pnpm-lock.yaml"
+        "${LUMEN_DESKTOP_RUNTIME}/pnpm-workspace.yaml"
     DESTINATION "${LUMEN_APP_DESTINATION}"
     COMPONENT Runtime)
 install(
@@ -205,7 +222,7 @@ install(
     FILES_MATCHING PATTERN "*.sim")
 install(
     FILES
-        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/UNSIGNED-LOCAL-EMULATION.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/BUILD-VERIFICATION.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/packaging/THIRD-PARTY-NOTICES.txt"
     DESTINATION "${LUMEN_APP_ROOT}"
     COMPONENT Runtime)
@@ -220,34 +237,15 @@ if(WIN32)
         PROGRAMS "${LUMEN_PRIVATE_NODE}"
         DESTINATION "${LUMEN_RUNTIME_DESTINATION}"
         COMPONENT Runtime)
-    configure_file(
-        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/launchers/lumen.cmd.in"
-        "${CMAKE_CURRENT_BINARY_DIR}/packaging/lumen.cmd"
-        @ONLY)
-    install(
-        PROGRAMS "${CMAKE_CURRENT_BINARY_DIR}/packaging/lumen.cmd"
-        DESTINATION "${LUMEN_LAUNCHER_DESTINATION}"
-        COMPONENT Runtime)
+    set_property(INSTALL "native/lumen_editor_native.exe"
+        PROPERTY CPACK_START_MENU_SHORTCUTS "LumenSight Editor")
 else()
-    install(
-        PROGRAMS "${LUMEN_PRIVATE_NODE}"
-        DESTINATION "${LUMEN_RUNTIME_DESTINATION}/bin"
-        COMPONENT Runtime)
-    if(APPLE)
-        configure_file(
-            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/launchers/lumen-macos.in"
-            "${CMAKE_CURRENT_BINARY_DIR}/packaging/lumen"
-            @ONLY)
-    else()
-        configure_file(
-            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/launchers/lumen-linux.in"
-            "${CMAKE_CURRENT_BINARY_DIR}/packaging/lumen"
-            @ONLY)
+    install(PROGRAMS "${LUMEN_PRIVATE_NODE}"
+        DESTINATION "${LUMEN_RUNTIME_DESTINATION}/bin" COMPONENT Runtime)
+    if(NOT APPLE)
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/lumensight.desktop"
+            DESTINATION "usr/share/applications" COMPONENT Runtime)
     endif()
-    install(
-        PROGRAMS "${CMAKE_CURRENT_BINARY_DIR}/packaging/lumen"
-        DESTINATION "${LUMEN_LAUNCHER_DESTINATION}"
-        COMPONENT Runtime)
 endif()
 
 if(APPLE)
@@ -293,22 +291,11 @@ if(WIN32)
     if(LUMEN_PACKAGE_ARCH STREQUAL "arm64")
         set(CPACK_WIX_UPGRADE_GUID
             "BF96ED6C-85F4-4C14-8E65-D66543706DA8")
-        set(LUMEN_WIX_PATH_COMPONENT_GUID
-            "39B118F9-30B7-4B81-80A6-28FC46182B1D")
     else()
         set(CPACK_WIX_UPGRADE_GUID
             "6A29D77B-C826-4DE4-9E28-2F16EA9F5C01")
-        set(LUMEN_WIX_PATH_COMPONENT_GUID
-            "59C63D58-5312-4897-8AA1-2B0BEB34D349")
     endif()
-    configure_file(
-        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/path.wxs.in"
-        "${CMAKE_CURRENT_BINARY_DIR}/packaging/path.wxs"
-        @ONLY)
-    set(CPACK_WIX_EXTRA_SOURCES
-        "${CMAKE_CURRENT_BINARY_DIR}/packaging/path.wxs")
-    set(CPACK_WIX_PATCH_FILE
-        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/feature-patch.xml")
+    set(CPACK_WIX_PROGRAM_MENU_FOLDER "LumenSight")
 elseif(APPLE)
     set(CPACK_GENERATOR "productbuild")
     set(CPACK_PACKAGING_INSTALL_PREFIX "/")
@@ -328,10 +315,12 @@ else()
     set(CPACK_PACKAGING_INSTALL_PREFIX "/")
     set(CPACK_DEBIAN_PACKAGE_NAME "lumensight")
     set(CPACK_DEBIAN_PACKAGE_MAINTAINER "LumenSight Project")
+    set(CPACK_DEBIAN_PACKAGE_DEPENDS "libsecret-tools, xdg-utils")
     set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
     set(CPACK_DEBIAN_FILE_NAME
         "LumenSight-${PROJECT_VERSION}-linux-${LUMEN_PACKAGE_ARCH}.deb")
     set(CPACK_RPM_PACKAGE_NAME "lumensight")
+    set(CPACK_RPM_PACKAGE_REQUIRES "libsecret, xdg-utils")
     set(CPACK_RPM_PACKAGE_AUTOREQ ON)
     set(CPACK_RPM_FILE_NAME
         "LumenSight-${PROJECT_VERSION}-linux-${LUMEN_PACKAGE_ARCH}.rpm")

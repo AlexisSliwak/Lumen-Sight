@@ -183,25 +183,30 @@ export function prepareDepthAnythingInput(
   const size = DEPTH_ANYTHING_INPUT_SIZE;
   const pixels = size * size;
   const result = new Float32Array(pixels * 3);
-  const mean = [0.485, 0.456, 0.406] as const;
-  const standardDeviation = [0.229, 0.224, 0.225] as const;
+  const horizontal = cubicTaps(frame.width, size);
+  const vertical = cubicTaps(frame.height, size);
   for (let y = 0; y < size; y += 1) {
-    const sourceY = ((y + 0.5) * frame.height) / size - 0.5;
     for (let x = 0; x < size; x += 1) {
-      const sourceX = ((x + 0.5) * frame.width) / size - 0.5;
-      const target = y * size + x;
-      for (let channel = 0; channel < 3; channel += 1) {
-        const value = bicubicRgb(
-          frame.rgb,
-          frame.width,
-          frame.height,
-          sourceX,
-          sourceY,
-          channel,
-        ) / 255;
-        result[channel * pixels + target] =
-          (value - mean[channel]!) / standardDeviation[channel]!;
+      let red = 0;
+      let green = 0;
+      let blue = 0;
+      let weightSum = 0;
+      // All channels share the same taps. Retain the original row/column
+      // accumulation order and double precision through final normalization.
+      for (const row of vertical[y]!) {
+        for (const column of horizontal[x]!) {
+          const weight = row.weight * column.weight;
+          const source = (row.index * frame.width + column.index) * 3;
+          red += frame.rgb[source]! * weight;
+          green += frame.rgb[source + 1]! * weight;
+          blue += frame.rgb[source + 2]! * weight;
+          weightSum += weight;
+        }
       }
+      const target = y * size + x;
+      result[target] = (Math.max(0, Math.min(255, red / weightSum)) / 255 - 0.485) / 0.229;
+      result[pixels + target] = (Math.max(0, Math.min(255, green / weightSum)) / 255 - 0.456) / 0.224;
+      result[2 * pixels + target] = (Math.max(0, Math.min(255, blue / weightSum)) / 255 - 0.406) / 0.225;
     }
   }
   return result;
@@ -321,6 +326,7 @@ export class FfmpegJpegDecoder implements RgbImageDecoder {
     const chunks: Buffer[] = [];
     let bytes = 0;
     let overflow = false;
+    let inputError = false;
     let stderr = '';
     child.stdout.on('data', (chunk: Buffer) => {
       bytes += chunk.length;
@@ -337,12 +343,16 @@ export class FfmpegJpegDecoder implements RgbImageDecoder {
     });
     const timer = setTimeout(() => child.kill(), 15_000);
     timer.unref();
+    child.stdin.on('error', () => {
+      inputError = true;
+      child.kill();
+    });
     child.stdin.end(encoded);
     const code = await new Promise<number>((resolvePromise, reject) => {
       child.once('error', reject);
       child.once('close', (value) => resolvePromise(value ?? 1));
     }).finally(() => clearTimeout(timer));
-    if (code !== 0 || overflow || bytes !== expectedBytes) {
+    if (code !== 0 || overflow || inputError || bytes !== expectedBytes) {
       throw new Error(
         `FFmpeg could not decode the bounded mapping JPEG${
           stderr.trim() ? `: ${stderr.trim()}` : '.'
@@ -359,9 +369,10 @@ export class FfmpegJpegDecoder implements RgbImageDecoder {
 
 interface PreparedFrame {
   readonly source: RgbFallbackFrame;
-  readonly decoded: DecodedRgbFrame;
+  readonly decoded: Pick<DecodedRgbFrame, 'width' | 'height'>;
   readonly inverseDepth: RelativeInverseDepth;
   readonly luma: Float32Array;
+  texture?: number;
   readonly pose: CameraPose;
   readonly intrinsics: Intrinsics;
 }
@@ -444,12 +455,15 @@ export class RgbOnlyDepthFallback {
         validateRelativeDepth(inverseDepth);
         prepared.push({
           source: frame,
-          decoded,
+          decoded: {width: decoded.width, height: decoded.height},
           inverseDepth,
           luma: rgbToLuma(decoded),
           pose,
           intrinsics,
         });
+        // Two usable images distinguish lack of parallax from decode/model failure.
+        // If no selected camera positions can form a pair, more inference cannot help.
+        if (prepared.length === 2 && selected.length > 2 && !hasPotentialBaseline(selected)) break;
       } catch {
         inferenceFailure = true;
       }
@@ -572,11 +586,9 @@ function estimateScale(
   source: PreparedFrame,
   target: PreparedFrame,
 ): ScaleAttempt {
-  const sourceTexture = standardDeviation(source.luma);
-  const targetTexture = standardDeviation(target.luma);
   if (
-    sourceTexture < MIN_LUMA_STANDARD_DEVIATION ||
-    targetTexture < MIN_LUMA_STANDARD_DEVIATION
+    frameTexture(source) < MIN_LUMA_STANDARD_DEVIATION ||
+    frameTexture(target) < MIN_LUMA_STANDARD_DEVIATION
   ) {
     return {failure: 'photometric'};
   }
@@ -726,6 +738,16 @@ function projectBetweenViews(
   return [x, y];
 }
 
+function isUsableBaseline(meters: number): boolean {
+  return meters >= MIN_BASELINE_METERS && meters <= MAX_BASELINE_METERS;
+}
+
+function hasPotentialBaseline(frames: readonly RgbFallbackFrame[]): boolean {
+  const origins = frames.map((frame) => cameraTranslation(frame.transformColumnMajor));
+  return origins.some((first, index) =>
+    origins.some((second, other) => other > index && isUsableBaseline(distance(first, second))));
+}
+
 function translatedPairs(
   frames: readonly PreparedFrame[],
 ): Array<readonly [PreparedFrame, PreparedFrame]> {
@@ -747,10 +769,7 @@ function translatedPairs(
         first.pose.translation,
         second.pose.translation,
       );
-      if (
-        baseline < MIN_BASELINE_METERS ||
-        baseline > MAX_BASELINE_METERS
-      ) {
+      if (!isUsableBaseline(baseline)) {
         continue;
       }
       candidates.push({
@@ -839,8 +858,12 @@ function cameraPose(transform: readonly number[]): CameraPose {
   }
   return {
     rotation,
-    translation: [transform[12]!, transform[13]!, transform[14]!],
+    translation: cameraTranslation(transform),
   };
+}
+
+function cameraTranslation(transform: readonly number[]): CameraPose['translation'] {
+  return [transform[12]!, transform[13]!, transform[14]!];
 }
 
 function cameraIntrinsics(values: readonly number[]): Intrinsics {
@@ -968,15 +991,22 @@ function median(values: readonly number[]): number {
     : sorted[middle]!;
 }
 
-function standardDeviation(values: Float32Array): number {
+function frameTexture(frame: PreparedFrame): number {
+  // Zero is a cached result too; stationary frames never need this scan.
+  if (frame.texture !== undefined) {
+    return frame.texture;
+  }
+  const values = frame.luma;
   let sum = 0;
   let sumSquared = 0;
-  for (const value of values) {
+  for (let index = 0; index < values.length; index += 1) {
+    const value = values[index]!;
     sum += value;
     sumSquared += value * value;
   }
   const mean = sum / values.length;
-  return Math.sqrt(Math.max(0, sumSquared / values.length - mean * mean));
+  frame.texture = Math.sqrt(Math.max(0, sumSquared / values.length - mean * mean));
+  return frame.texture;
 }
 
 function bilinearScalar(
@@ -1004,29 +1034,21 @@ function bilinearScalar(
   return topValue * (1 - fractionY) + bottomValue * fractionY;
 }
 
-function bicubicRgb(
-  rgb: Uint8Array,
-  width: number,
-  height: number,
-  x: number,
-  y: number,
-  channel: number,
-): number {
-  const baseX = Math.floor(x);
-  const baseY = Math.floor(y);
-  let sum = 0;
-  let weightSum = 0;
-  for (let row = -1; row <= 2; row += 1) {
-    const sourceY = Math.max(0, Math.min(height - 1, baseY + row));
-    const weightY = cubicWeight(y - (baseY + row));
-    for (let column = -1; column <= 2; column += 1) {
-      const sourceX = Math.max(0, Math.min(width - 1, baseX + column));
-      const weight = weightY * cubicWeight(x - (baseX + column));
-      sum += rgb[(sourceY * width + sourceX) * 3 + channel]! * weight;
-      weightSum += weight;
-    }
-  }
-  return Math.max(0, Math.min(255, sum / weightSum));
+function cubicTaps(
+  extent: number,
+  outputExtent: number,
+): ReadonlyArray<ReadonlyArray<{readonly index: number; readonly weight: number}>> {
+  return Array.from({length: outputExtent}, (_, index) => {
+    const coordinate = ((index + 0.5) * extent) / outputExtent - 0.5;
+    const base = Math.floor(coordinate);
+    return Array.from({length: 4}, (_, tap) => {
+      const source = base + tap - 1;
+      return {
+        index: Math.max(0, Math.min(extent - 1, source)),
+        weight: cubicWeight(coordinate - source),
+      };
+    });
+  });
 }
 
 function cubicWeight(value: number): number {

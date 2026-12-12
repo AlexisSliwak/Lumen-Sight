@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {afterEach, test} from 'node:test';
 import {runCli, type CliDependencies} from '../application.js';
 import type {ManagedHomeClient} from '../services/control-plane.js';
-import type {DoctorReport} from '../services/diagnostics.js';
+import {updateStatusText, type DoctorReport} from '../services/diagnostics.js';
 import type {ApplicationProcesses} from '../services/processes.js';
 import type {UpdateService} from '../services/update-service.js';
 
@@ -57,6 +57,7 @@ async function dependencies(
     guide: {path: join(guide, 'index.html'), ready: true},
     update: updateState,
     healthy: true,
+    credentials: {path: 'windows-dpapi-current-user', ready: true},
     node: {version: '24.0.0', executable: 'node.exe', supported: true},
     updateFeed: {path: join(root, 'feed', 'manifest.json'), ready: false},
     directories: {app: root, config: 'config', state: 'state', cache: 'cache'},
@@ -262,7 +263,9 @@ test('Owner lifecycle and cloud-inference controls are explicit CLI actions', as
     await runCli(['home', 'shadow', '--home', home.id], shadow),
     0,
   );
-  assert.match(content(shadow.stdout), /shadow mode/u);
+  const shadowNotice = content(shadow.stdout);
+  assert.match(shadowNotice, /Shadow mode requested/u);
+  assert.doesNotMatch(shadowNotice, /physical commands are disabled/u);
 
   const inference = await dependencies(control);
   assert.equal(
@@ -286,7 +289,12 @@ test('Owner lifecycle and cloud-inference controls are explicit CLI actions', as
     }).cloud_inference_enabled,
     true,
   );
-  assert.deepEqual(lifecycleCalls, ['active', 'shadow']);
+  const activationText = await dependencies(control);
+  assert.equal(await runCli(['home', 'activate', '--home', home.id], activationText), 0);
+  const notice = content(activationText.stdout);
+  assert.match(notice, /Activation requested/);
+  assert.doesNotMatch(notice, /physical automation is enabled/);
+  assert.deepEqual(lifecycleCalls, ['active', 'shadow', 'active']);
   assert.deepEqual(inferenceCalls, [
     {cameraId: 'camera-1', enabled: true, homeId: home.id},
   ]);
@@ -733,4 +741,12 @@ test('mobile pairing and camera source stdin produce stable redacted JSON', asyn
   const helpText = content(help.stdout);
   assert.match(helpText, /<camera-id>.*--source-stdin/su);
   assert.doesNotMatch(helpText, /--(?:url|username|password|token)\b/u);
+});
+
+test('installer progress reserves 100% for the verified final byte count', () => {
+  const status = (copiedBytes: number, totalBytes: number) =>
+    updateStatusText({status: 'staging', version: '0.9.1', progress: {copiedBytes, totalBytes}});
+  assert.equal(status(262_144, 262_145), 'Staging v0.9.1 · 99%');
+  assert.equal(status(262_145, 262_145), 'Staging v0.9.1 · 100%');
+  assert.equal(status(0, 0), 'Staging v0.9.1 · 100%');
 });

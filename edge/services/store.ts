@@ -1,4 +1,5 @@
-import {mkdirSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {lstatSync, mkdirSync} from 'node:fs';
 import {dirname, resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import type {
@@ -11,7 +12,28 @@ import type {
 } from '../types.js';
 import type {CameraCalibration} from './calibration.js';
 
+const MAX_PENDING_WORLDS = 32;
+const MAX_PENDING_ARCHIVE_BYTES = 256 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
+
+export class WorldOutboxFullError extends Error {
+  constructor() {
+    super('World upload queue is full. Reconnect the coordinator and retry after pending uploads finish.');
+    this.name = 'WorldOutboxFullError';
+  }
+}
+
+export interface WorldCacheMaintenance {
+  prune?(installed: ReadonlySet<string>, queued: ReadonlySet<string>): Promise<void>;
+}
+
 type SqlValue = string | number | bigint | null;
+
+// Older runtime observations are recovered from the current persisted snapshot.
+// Configuration events, command receipts and world commits retain their journals.
+const runtimeOutboxWindow = 4096;
+const runtimeOutboxPredicate =
+  "kind IN ('camera_state', 'light_runtime', 'zone_runtime', 'section_occupancy')";
 
 export interface StoredMobilePairing {
   readonly id: string;
@@ -39,7 +61,16 @@ export interface PendingWorldCommit {
   readonly baseRevision: number;
   readonly worldRevision: number;
   readonly archivePath: string;
+  readonly archiveBytes?: number;
+  readonly archiveDigest?: string;
   readonly createdAt: number;
+}
+
+export interface HomeCatalogCheckpoint {
+  readonly home?: EdgeHome;
+  readonly cameras: readonly EdgeCamera[];
+  readonly lights: readonly EdgeLight[];
+  readonly calibrations: ReadonlyArray<{readonly cameraId: string; readonly value: CameraCalibration}>;
 }
 
 function bool(value: unknown): boolean {
@@ -56,6 +87,14 @@ function integer(value: unknown): number {
 
 export class EdgeStore {
   readonly #database: DatabaseSync;
+  readonly #worldOperations = new Map<string, Promise<void>>();
+  readonly #inFlightCommands = new Map<
+    string, {readonly requestDigest: string; readonly result: Promise<unknown>}
+  >();
+  #cache: WorldCacheMaintenance | undefined;
+  #maintenance: Promise<void> = Promise.resolve();
+  #transactionDepth = 0;
+  #authorityGeneration = 0;
 
   constructor(path: string) {
     const absolute = resolve(path);
@@ -63,10 +102,65 @@ export class EdgeStore {
     this.#database = new DatabaseSync(absolute);
     this.#database.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
     this.#migrate();
+    this.transaction(() => {
+      for (const home of this.listHomes()) this.#pruneRuntimeEvents(home.id, home.eventSequence);
+    });
   }
 
   close(): void {
     this.#database.close();
+  }
+
+  manageWorldCache(cache: WorldCacheMaintenance): void {
+    this.#cache = cache;
+  }
+
+  /** A cache is shared across homes. No reader or installer can race reclamation. */
+  async maintainWorldCache(): Promise<void> {
+    const cache = this.#cache;
+    if (!cache?.prune || this.#worldOperations.size) return;
+    this.#maintenance = this.#maintenance.then(async () => {
+      const installed = new Set(this.#database.prepare(`
+        SELECT value FROM edge_metadata WHERE key GLOB 'world_digest:*' OR key GLOB 'world_previous:*'
+      `).all().map(row => text(row.value).toLowerCase()));
+      const queued = new Set(this.#database.prepare(`
+        SELECT archive_digest FROM world_commit_outbox WHERE archive_digest IS NOT NULL
+      `).all().map(row => text(row.archive_digest).toLowerCase()));
+      await cache.prune?.(installed, queued);
+    }).catch(() => {
+      // A committed publication stays committed. Retry maintenance at the next idle boundary.
+      process.stderr.write('[world-cache] Retention cleanup failed. It will retry when idle.\n');
+    });
+    await this.#maintenance;
+  }
+
+  /** Serializes every adapter that can replace a home's active world. */
+  async serializeWorldMutation<T>(homeId: string, operation: () => Promise<T>): Promise<T> {
+    const prior = this.#worldOperations.get(homeId) ?? this.#maintenance;
+    let release!: () => void;
+    const gate = new Promise<void>((resolveOperation) => { release = resolveOperation; });
+    const queued = prior.catch(() => undefined).then(() => gate);
+    this.#worldOperations.set(homeId, queued);
+    await prior.catch(() => undefined);
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (this.#worldOperations.get(homeId) === queued) this.#worldOperations.delete(homeId);
+      if (!this.#worldOperations.size) await this.maintainWorldCache();
+    }
+  }
+
+  homeCatalogCheckpoint(homeId: string): HomeCatalogCheckpoint {
+    const home = this.home(homeId);
+    const cameras = this.cameras(homeId);
+    return {
+      ...(home ? {home} : {}), cameras, lights: this.lights(homeId),
+      calibrations: cameras.flatMap((camera) => {
+        const value = this.calibration(homeId, camera.id);
+        return value ? [{cameraId: camera.id, value}] : [];
+      }),
+    };
   }
 
   #migrate(): void {
@@ -97,6 +191,8 @@ export class EdgeStore {
         body TEXT NOT NULL,
         PRIMARY KEY(home_id, section_id)
       );
+      CREATE INDEX IF NOT EXISTS lights_home_entity
+        ON lights(home_id, json_extract(body, '$.entityId'), id);
       CREATE TABLE IF NOT EXISTS zones (
         home_id TEXT NOT NULL REFERENCES homes(id) ON DELETE CASCADE,
         id TEXT NOT NULL,
@@ -123,6 +219,8 @@ export class EdgeStore {
         created_at INTEGER NOT NULL,
         UNIQUE(home_id, sequence)
       );
+      CREATE INDEX IF NOT EXISTS outbox_runtime_sequence
+        ON outbox(home_id, sequence) WHERE ${runtimeOutboxPredicate};
       CREATE TABLE IF NOT EXISTS command_ledger (
         idempotency_key TEXT PRIMARY KEY,
         home_id TEXT NOT NULL,
@@ -135,6 +233,8 @@ export class EdgeStore {
         base_revision INTEGER NOT NULL,
         world_revision INTEGER NOT NULL,
         archive_path TEXT NOT NULL,
+        archive_bytes INTEGER,
+        archive_digest TEXT,
         created_at INTEGER NOT NULL,
         UNIQUE(home_id, world_revision)
       );
@@ -166,6 +266,25 @@ export class EdgeStore {
       CREATE INDEX IF NOT EXISTS mobile_sessions_token
         ON mobile_sessions(token_hash, revoked_at);
     `);
+    const pendingColumns = this.#database.prepare('PRAGMA table_info(world_commit_outbox)').all();
+    if (!pendingColumns.some(column => column.name === 'archive_bytes')) {
+      this.#database.exec('ALTER TABLE world_commit_outbox ADD COLUMN archive_bytes INTEGER');
+    }
+    if (!pendingColumns.some(column => column.name === 'archive_digest')) {
+      this.#database.exec('ALTER TABLE world_commit_outbox ADD COLUMN archive_digest TEXT');
+    }
+    // Older authored archive names include a digest. Reconstruction uploads own
+    // their separate archive path even when no cached digest can be identified.
+    const migrated = this.#database.prepare(`
+      UPDATE world_commit_outbox SET archive_bytes=?, archive_digest=? WHERE id=?
+    `);
+    for (const row of this.#database.prepare(`
+      SELECT id, archive_path FROM world_commit_outbox WHERE archive_bytes IS NULL
+    `).all()) {
+      const path = text(row.archive_path);
+      const digest = /-([a-f0-9]{64})[.]lumenworld$/u.exec(path)?.[1];
+      migrated.run(archiveSize(path), digest ?? null, integer(row.id));
+    }
     const mobileSessionColumns = this.#database
       .prepare('PRAGMA table_info(mobile_sessions)')
       .all();
@@ -182,14 +301,21 @@ export class EdgeStore {
   }
 
   transaction<T>(callback: () => T): T {
-    this.#database.exec('BEGIN IMMEDIATE');
+    const outermost = this.#transactionDepth === 0;
+    const savepoint = `edge_transaction_${this.#transactionDepth}`;
+    this.#database.exec(outermost ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${savepoint}`);
+    this.#transactionDepth += 1;
     try {
       const result = callback();
-      this.#database.exec('COMMIT');
+      this.#database.exec(outermost ? 'COMMIT' : `RELEASE SAVEPOINT ${savepoint}`);
       return result;
     } catch (error) {
-      this.#database.exec('ROLLBACK');
+      this.#database.exec(outermost
+        ? 'ROLLBACK'
+        : `ROLLBACK TO SAVEPOINT ${savepoint}; RELEASE SAVEPOINT ${savepoint}`);
       throw error;
+    } finally {
+      this.#transactionDepth -= 1;
     }
   }
 
@@ -250,6 +376,10 @@ export class EdgeStore {
 
   cameras(homeId: string): EdgeCamera[] {
     return this.#jsonRows<EdgeCamera>('cameras', homeId);
+  }
+
+  camera(homeId: string, cameraId: string): EdgeCamera | undefined {
+    return this.#jsonRow<EdgeCamera>('cameras', homeId, cameraId);
   }
 
   removeCamera(homeId: string, cameraId: string): void {
@@ -320,6 +450,19 @@ export class EdgeStore {
     return this.#jsonRows<EdgeLight>('lights', homeId);
   }
 
+  light(homeId: string, lightId: string): EdgeLight | undefined {
+    return this.#jsonRow<EdgeLight>('lights', homeId, lightId);
+  }
+
+  lightByEntity(homeId: string, entityId: string): EdgeLight | undefined {
+    const row = this.#database.prepare(`
+      SELECT body FROM lights
+      WHERE home_id=? AND json_extract(body, '$.entityId')=?
+      ORDER BY id LIMIT 1
+    `).get(homeId, entityId);
+    return row ? JSON.parse(text(row.body)) as EdgeLight : undefined;
+  }
+
   removeLight(homeId: string, lightId: string): void {
     this.#database.prepare(
       'DELETE FROM lights WHERE home_id=? AND id=?',
@@ -343,6 +486,25 @@ export class EdgeStore {
     ).all(homeId).map((row) => JSON.parse(text(row.body)) as EdgeOccupancy);
   }
 
+  occupancyBySection(homeId: string, sectionIds: readonly string[]): Map<string, EdgeOccupancy> {
+    const rows = this.#database.prepare(`
+      SELECT body FROM occupancy WHERE home_id=? AND section_id IN (SELECT value FROM json_each(?))
+    `).all(homeId, JSON.stringify(sectionIds));
+    const result = new Map<string, EdgeOccupancy>();
+    for (const row of rows) {
+      const section = JSON.parse(text(row.body)) as EdgeOccupancy;
+      result.set(section.sectionId, section);
+    }
+    return result;
+  }
+
+  sectionOccupancy(homeId: string, sectionId: string): EdgeOccupancy | undefined {
+    const row = this.#database.prepare(
+      'SELECT body FROM occupancy WHERE home_id=? AND section_id=?',
+    ).get(homeId, sectionId);
+    return row ? JSON.parse(text(row.body)) as EdgeOccupancy : undefined;
+  }
+
   clearOccupancy(homeId: string, sectionId?: string): void {
     if (sectionId) {
       this.#database.prepare(
@@ -361,6 +523,17 @@ export class EdgeStore {
     return this.#jsonRows<EdgeZone>('zones', homeId);
   }
 
+  pruneWorldRuntime(homeId: string, zoneIds: readonly string[], sectionIds: readonly string[]): void {
+    this.transaction(() => {
+      this.#database.prepare(
+        'DELETE FROM zones WHERE home_id=? AND id NOT IN (SELECT value FROM json_each(?))',
+      ).run(homeId, JSON.stringify(zoneIds));
+      this.#database.prepare(
+        'DELETE FROM occupancy WHERE home_id=? AND section_id NOT IN (SELECT value FROM json_each(?))',
+      ).run(homeId, JSON.stringify(sectionIds));
+    });
+  }
+
   appendEvent(homeId: string, kind: string, value: unknown, now = Date.now()): OutboxEvent {
     return this.transaction(() => {
       const home = this.home(homeId);
@@ -374,6 +547,7 @@ export class EdgeStore {
         INSERT INTO outbox(home_id, sequence, kind, payload, created_at)
         VALUES (?, ?, ?, ?, ?)
       `).run(homeId, sequence, kind, payload, now);
+      this.#pruneRuntimeEvents(homeId, sequence);
       return {
         id: Number(inserted.lastInsertRowid),
         homeId,
@@ -399,6 +573,15 @@ export class EdgeStore {
     }));
   }
 
+  #pruneRuntimeEvents(homeId: string, sequence: number): void {
+    if (sequence <= runtimeOutboxWindow) return;
+    // Keep sequence gaps: the existing cloud protocol requests a complete
+    // snapshot instead of mistaking compacted telemetry for contiguous history.
+    this.#database.prepare(`DELETE FROM outbox
+      WHERE home_id=? AND sequence<=? AND ${runtimeOutboxPredicate}
+    `).run(homeId, sequence - runtimeOutboxWindow);
+  }
+
   acknowledgeEvents(ids: readonly number[]): void {
     if (ids.length === 0) return;
     const remove = this.#database.prepare('DELETE FROM outbox WHERE id=?');
@@ -414,6 +597,59 @@ export class EdgeStore {
     return row ? text(row.result) : undefined;
   }
 
+  async runCommand<T>(
+    key: string,
+    homeId: string,
+    request: readonly unknown[],
+    operation: (record: (result: T) => void) => Promise<T>,
+  ): Promise<T> {
+    if (!/^[a-zA-Z0-9._:-]{8,200}$/u.test(key)) {
+      throw new Error('A valid idempotency key is required.');
+    }
+    // Persist only a fingerprint: camera arguments can contain credentials.
+    const requestDigest = createHash('sha256').update(JSON.stringify(
+      [homeId, request],
+      (_key: string, value: unknown) => value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+        : value,
+    )).digest('hex');
+    const cached = this.commandResult(key);
+    if (cached !== undefined) {
+      let receipt: unknown;
+      try { receipt = JSON.parse(cached); }
+      catch { throw new IdempotencyConflictError(); }
+      if (!receipt || typeof receipt !== 'object' ||
+          !('requestDigest' in receipt) || receipt.requestDigest !== requestDigest ||
+          !('result' in receipt)) {
+        throw new IdempotencyConflictError();
+      }
+      // The verified request identifies the result type in this heterogeneous ledger.
+      return receipt.result as T;
+    }
+    const pending = this.#inFlightCommands.get(key);
+    if (pending) {
+      if (pending.requestDigest !== requestDigest) throw new IdempotencyConflictError();
+      // The same verified request also identifies the in-flight result type.
+      return await pending.result as T;
+    }
+    let recorded = false;
+    const record = (result: T): void => {
+      this.recordCommand(key, homeId, {requestDigest, result});
+      recorded = true;
+    };
+    const result = (async () => {
+      const value = await operation(record);
+      if (!recorded) record(value);
+      return value;
+    })();
+    this.#inFlightCommands.set(key, {requestDigest, result});
+    try {
+      return await result;
+    } finally {
+      this.#inFlightCommands.delete(key);
+    }
+  }
+
   recordCommand(
     idempotencyKey: string,
     homeId: string,
@@ -427,7 +663,132 @@ export class EdgeStore {
     `).run(idempotencyKey, homeId, now, JSON.stringify(result));
   }
 
-  activeLease(): boolean {
+  /** In-flight operations cannot survive a lease handoff or runtime stop. */
+  get authorityGeneration(): number {
+    return this.#authorityGeneration;
+  }
+
+  invalidateAuthority(): void {
+    this.#authorityGeneration += 1;
+  }
+
+  localPauseRevision(homeId: string): number | undefined {
+    const row = this.#database.prepare('SELECT value FROM edge_metadata WHERE key=?').get(`local_pause:${homeId}`);
+    return row ? integer(row.value) : undefined;
+  }
+
+  setLocalPauseRevision(homeId: string, revision: number | undefined): void {
+    const key = `local_pause:${homeId}`;
+    if (revision === undefined) {
+      this.#database.prepare('DELETE FROM edge_metadata WHERE key=?').run(key);
+      return;
+    }
+    this.#database.prepare(`
+      INSERT INTO edge_metadata(key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).run(key, String(revision));
+  }
+
+  markRejectedCalibration(homeId: string, expected: number, commandKey: string): void {
+    const digest = createHash('sha256').update(JSON.stringify([expected, commandKey])).digest('hex');
+    this.#database.prepare(`
+      INSERT INTO edge_metadata(key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).run(`calibration_rejected:${homeId}`, digest);
+  }
+
+  reconcileRejectedCalibration(homeId: string, expected: number, commandKey: string): void {
+    const home = this.home(homeId);
+    if (!home) throw new Error('Unknown home.');
+    if (home.configRevision === expected + 1) return;
+    const digest = createHash('sha256').update(JSON.stringify([expected, commandKey])).digest('hex');
+    const deleted = this.#database.prepare('DELETE FROM edge_metadata WHERE key=? AND value=?')
+      .run(`calibration_rejected:${homeId}`, digest);
+    if (home.configRevision !== expected || deleted.changes !== 1) {
+      throw new Error('Configuration revision conflict during calibration recovery.');
+    }
+    this.upsertHome({...home, configRevision: expected + 1});
+  }
+
+  bindAuthority(edgeId: string): void {
+    if (!edgeId) throw new Error('The edge identity is required.');
+    this.#database.prepare(`
+      INSERT OR IGNORE INTO edge_metadata(key, value) VALUES ('authority_owner', ?)
+    `).run(edgeId);
+  }
+
+  ownsAuthority(edgeId: string): boolean {
+    return this.#database.prepare(`
+      SELECT 1 FROM edge_metadata WHERE key='authority_owner' AND value=?
+      AND NOT EXISTS (SELECT 1 FROM edge_metadata WHERE key='released_edge')
+    `).get(edgeId) !== undefined;
+  }
+
+  releasedEdgeId(): string | undefined {
+    const row = this.#database.prepare("SELECT value FROM edge_metadata WHERE key='released_edge'").get();
+    return row ? text(row.value) : undefined;
+  }
+
+  /** Commit the fence before signing a release. Reconnect and restart cannot undo it. */
+  releaseAuthority(edgeId: string): void {
+    if (!this.ownsAuthority(edgeId)) return;
+    this.transaction(() => {
+      this.#database.prepare(`
+        INSERT INTO edge_metadata(key, value) VALUES ('released_edge', ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      `).run(edgeId);
+      this.setActiveLease(false);
+    });
+    this.invalidateAuthority();
+  }
+
+  /** Reset writer-scoped state together. Never evict pending local world edits. */
+  acceptPairing(edgeId: string, homeId: string): string[] {
+    if (!edgeId || !homeId) throw new Error('A property and writer identity are required for pairing.');
+    const property = this.#database.prepare("SELECT value FROM edge_metadata WHERE key='authority_home'").get();
+    if ((property && text(property.value) !== homeId) || this.listHomes().some(home => home.id !== homeId)) {
+      throw new Error('A new property requires its own local edge data directory.');
+    }
+    const released = this.releasedEdgeId();
+    if (released === edgeId) return [];
+    const owner = this.#database.prepare("SELECT value FROM edge_metadata WHERE key='authority_owner'").get();
+    if (!released && owner && text(owner.value) !== edgeId && !text(owner.value).startsWith('local-')) {
+      throw new Error('Release the current property writer before pairing a replacement.');
+    }
+    if (!property) this.#database.prepare(
+      "INSERT INTO edge_metadata(key, value) VALUES ('authority_home', ?)",
+    ).run(homeId);
+    if (!released && (!owner || text(owner.value) === edgeId)) {
+      this.bindAuthority(edgeId);
+      return [];
+    }
+    const detached = this.transaction(() => {
+      this.setActiveLease(false);
+      this.#database.prepare(`
+        INSERT INTO edge_metadata(key, value) VALUES ('authority_owner', ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      `).run(edgeId);
+      this.#database.prepare("DELETE FROM edge_metadata WHERE key='released_edge'").run();
+      const home = this.home(homeId);
+      if (!released || !home) return [];
+      // Sequence monotonicity is scoped to a writer. Ordinary upserts always
+      // preserve the maximum, so only this identity transition can reset it.
+      this.#database.prepare("UPDATE homes SET lifecycle='shadow', event_sequence=0 WHERE id=?").run(homeId);
+      this.setLocalPauseRevision(homeId, undefined);
+      this.#database.prepare('DELETE FROM edge_metadata WHERE key=?').run(`calibration_rejected:${homeId}`);
+      const secrets = this.cameras(homeId).map(camera => camera.secretRef).filter(Boolean);
+      for (const table of ['outbox', 'command_ledger', 'calibrations', 'cameras', 'lights',
+        'core_checkpoints', 'occupancy', 'zones', 'mobile_sessions', 'mobile_pairings']) {
+        this.#database.prepare(`DELETE FROM ${table} WHERE home_id=?`).run(homeId);
+      }
+      return secrets;
+    });
+    this.invalidateAuthority();
+    return detached;
+  }
+
+  activeLease(expectedGeneration = this.#authorityGeneration): boolean {
+    if (expectedGeneration !== this.#authorityGeneration) return false;
     const row = this.#database.prepare(
       `SELECT value FROM edge_metadata WHERE key='active_lease'`,
     ).get();
@@ -435,10 +796,13 @@ export class EdgeStore {
   }
 
   setActiveLease(active: boolean): void {
-    this.#database.prepare(`
+    if (active && this.releasedEdgeId()) return;
+    const change = this.#database.prepare(`
       INSERT INTO edge_metadata(key, value) VALUES ('active_lease', ?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      WHERE edge_metadata.value <> excluded.value
     `).run(active ? 'true' : 'false');
+    if (change.changes > 0) this.invalidateAuthority();
   }
 
   worldDigest(homeId: string): string | undefined {
@@ -448,11 +812,35 @@ export class EdgeStore {
     return row ? text(row.value) : undefined;
   }
 
+  previousWorldDigest(homeId: string): string | undefined {
+    const row = this.#database.prepare(
+      'SELECT value FROM edge_metadata WHERE key=?',
+    ).get(`world_previous:${homeId}`);
+    return row ? text(row.value) : undefined;
+  }
+
   setWorldDigest(homeId: string, digest: string): void {
-    this.#database.prepare(`
+    const previous = this.worldDigest(homeId);
+    if (previous === digest) return;
+    const upsert = this.#database.prepare(`
       INSERT INTO edge_metadata(key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value
-    `).run(`world_digest:${homeId}`, digest);
+    `);
+    if (previous) upsert.run(`world_previous:${homeId}`, previous);
+    upsert.run(`world_digest:${homeId}`, digest);
+  }
+
+  assertWorldCapacity(additionalBytes: number): void {
+    if (!Number.isSafeInteger(additionalBytes) || additionalBytes < 1 || additionalBytes > MAX_ARCHIVE_BYTES) {
+      throw new Error('Invalid world archive size.');
+    }
+    const row = this.#database.prepare(`
+      SELECT COUNT(*) AS count, COALESCE(SUM(archive_bytes), 0) AS bytes FROM world_commit_outbox
+    `).get();
+    if (integer(row?.count) >= MAX_PENDING_WORLDS ||
+        integer(row?.bytes) + additionalBytes > MAX_PENDING_ARCHIVE_BYTES) {
+      throw new WorldOutboxFullError();
+    }
   }
 
   enqueueWorldCommit(value: {
@@ -460,6 +848,8 @@ export class EdgeStore {
     readonly baseRevision: number;
     readonly worldRevision: number;
     readonly archivePath: string;
+    readonly archiveBytes?: number;
+    readonly archiveDigest?: string;
     readonly createdAt?: number;
   }): PendingWorldCommit {
     if (
@@ -470,21 +860,26 @@ export class EdgeStore {
     ) {
       throw new Error('World commit revisions are invalid.');
     }
+    const bytes = value.archiveBytes ?? archiveSize(value.archivePath);
+    this.assertWorldCapacity(bytes);
     this.#database.prepare(`
       INSERT INTO world_commit_outbox(
-        home_id, base_revision, world_revision, archive_path, created_at
-      ) VALUES (?, ?, ?, ?, ?)
+        home_id, base_revision, world_revision, archive_path, archive_bytes, archive_digest, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(home_id, world_revision)
-      DO UPDATE SET archive_path=excluded.archive_path
+      DO UPDATE SET archive_path=excluded.archive_path, archive_bytes=excluded.archive_bytes,
+        archive_digest=excluded.archive_digest
     `).run(
       value.homeId,
       value.baseRevision,
       value.worldRevision,
       value.archivePath,
+      bytes,
+      value.archiveDigest ?? null,
       value.createdAt ?? Date.now(),
     );
     const row = this.#database.prepare(`
-      SELECT id, home_id, base_revision, world_revision, archive_path, created_at
+      SELECT id, home_id, base_revision, world_revision, archive_path, archive_bytes, archive_digest, created_at
       FROM world_commit_outbox
       WHERE home_id=? AND world_revision=?
     `).get(value.homeId, value.worldRevision);
@@ -495,13 +890,13 @@ export class EdgeStore {
   pendingWorldCommits(homeId?: string): PendingWorldCommit[] {
     const rows = homeId
       ? this.#database.prepare(`
-          SELECT id, home_id, base_revision, world_revision, archive_path, created_at
+          SELECT id, home_id, base_revision, world_revision, archive_path, archive_bytes, archive_digest, created_at
           FROM world_commit_outbox
           WHERE home_id=?
           ORDER BY base_revision, id
         `).all(homeId)
       : this.#database.prepare(`
-          SELECT id, home_id, base_revision, world_revision, archive_path, created_at
+          SELECT id, home_id, base_revision, world_revision, archive_path, archive_bytes, archive_digest, created_at
           FROM world_commit_outbox
           ORDER BY home_id, base_revision, id
         `).all();
@@ -679,6 +1074,17 @@ export class EdgeStore {
     `).run(homeId, id, JSON.stringify(value));
   }
 
+  #jsonRow<T>(
+    table: 'cameras' | 'lights',
+    homeId: string,
+    id: string,
+  ): T | undefined {
+    const row = this.#database.prepare(
+      `SELECT body FROM ${table} WHERE home_id=? AND id=?`,
+    ).get(homeId, id);
+    return row ? JSON.parse(text(row.body)) as T : undefined;
+  }
+
   #jsonRows<T>(
     table: 'cameras' | 'lights' | 'zones',
     homeId: string,
@@ -686,6 +1092,13 @@ export class EdgeStore {
     return this.#database.prepare(
       `SELECT body FROM ${table} WHERE home_id=? ORDER BY id`,
     ).all(homeId).map((row) => JSON.parse(text(row.body)) as T);
+  }
+}
+
+export class IdempotencyConflictError extends Error {
+  constructor() {
+    super('Idempotency key already used for a different or unverifiable request.');
+    this.name = 'IdempotencyConflictError';
   }
 }
 
@@ -719,6 +1132,16 @@ function mobileSession(row: Record<string, unknown>): StoredMobileSession {
   };
 }
 
+function archiveSize(path: string): number {
+  try {
+    const entry = lstatSync(path);
+    if (entry.isFile() && entry.size > 0) return entry.size;
+  } catch {
+    // Missing legacy archives still reserve space until their queue entry is resolved.
+  }
+  return MAX_ARCHIVE_BYTES;
+}
+
 function pendingWorldCommit(
   row: Record<string, unknown>,
 ): PendingWorldCommit {
@@ -728,6 +1151,8 @@ function pendingWorldCommit(
     baseRevision: integer(row.base_revision),
     worldRevision: integer(row.world_revision),
     archivePath: text(row.archive_path),
+    ...(row.archive_bytes == null ? {} : {archiveBytes: integer(row.archive_bytes)}),
+    ...(row.archive_digest == null ? {} : {archiveDigest: text(row.archive_digest)}),
     createdAt: integer(row.created_at),
   };
 }

@@ -1,0 +1,8 @@
+{
+  "name": "@lumensight/desktop-runtime",
+  "private": true,
+  "dependencies": {
+    "@bufbuild/protobuf": "catalog:",
+    "ws": "catalog:"
+  }
+}

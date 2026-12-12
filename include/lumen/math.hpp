@@ -25,6 +25,8 @@ struct Vec3 {
     [[nodiscard]] Vec3 operator/(double scalar) const {
         return {x / scalar, y / scalar, z / scalar};
     }
+
+    [[nodiscard]] bool operator==(const Vec3&) const = default;
 };
 
 inline std::ostream& operator<<(std::ostream& out, const Vec3& value) {
@@ -84,6 +86,8 @@ struct Aabb {
             std::clamp(point.z, min.z, max.z),
         };
     }
+
+    [[nodiscard]] bool operator==(const Aabb&) const = default;
 };
 
 // Returns the normalized segment parameter t in [0, 1] at the first hit.

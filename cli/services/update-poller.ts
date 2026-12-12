@@ -49,6 +49,7 @@ export class UpdatePoller {
     this.#checking = true;
     try {
       const state = await this.#updates.check();
+      if (this.#stopped || this.#paused) return;
       const signature = JSON.stringify(state);
       if (signature !== this.#lastSignature) {
         this.#lastSignature = signature;

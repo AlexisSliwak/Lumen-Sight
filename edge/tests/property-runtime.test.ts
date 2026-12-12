@@ -1,0 +1,704 @@
+import assert from 'node:assert/strict';
+import {EventEmitter, once} from 'node:events';
+import {createHash} from 'node:crypto';
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import test, {type TestContext} from 'node:test';
+import {create as createTar} from 'tar';
+import {EdgeRuntime} from '../runtime.js';
+import {materializeActiveWorld, prepareActiveWorld} from '../services/active-world.js';
+import {AuthoredWorldService} from '../services/authored-world.js';
+import {CloudLink} from '../services/cloud.js';
+import {EdgeCommandRouter} from '../services/edge-command-router.js';
+import {SecretStore} from '../services/secret-store.js';
+import {EdgeStore} from '../services/store.js';
+import {WorldCache} from '../services/world-cache.js';
+import type {ActiveWorldConfiguration} from '../services/world-configuration.js';
+
+const world: ActiveWorldConfiguration = {
+  schemaVersion: 3, propertyBoundaryConfirmed: true, portals: [],
+  sections: [{id: 'hall', confirmed: true, coverage: 'covered', occupancyPolicy: 'direct_visibility_only'}],
+  cameras: [{id: 'camera-logical', sourceBindingId: 'cam', calibration: 'calibrated'}],
+  fixtures: [{id: 'lamp', entityBindingId: 'light.desk', managed: true, zoneIds: ['desk'], location: 'indoor'}],
+  zones: [{id: 'desk', sectionId: 'hall', confirmed: true, fixtureIds: ['lamp']}],
+};
+
+const markers = [
+  {imageX: 100, imageY: 300, worldX: 1, worldZ: 1},
+  {imageX: 300, imageY: 300, worldX: 3, worldZ: 1},
+  {imageX: 300, imageY: 500, worldX: 3, worldZ: 3},
+  {imageX: 100, imageY: 500, worldX: 1, worldZ: 3},
+  {imageX: 100, imageY: 200, worldX: 1, worldZ: 1, worldY: 1},
+  {imageX: 300, imageY: 200, worldX: 3, worldZ: 1, worldY: 1},
+  {imageX: 100, imageY: 400, worldX: 1, worldZ: 3, worldY: 1},
+];
+const source = {cameraId: 'cam', kind: 'rtsp' as const, name: 'Camera',
+  address: 'rtsp://operator:secret@private-camera.invalid/live?token=private-query'};
+const off = {entityId: 'light.desk', name: 'Desk', reportedState: 'off' as const, connected: true, observedAt: 1};
+const demand = [{zoneId: 'desk', active: true, reason: 'direct_visibility' as const}];
+const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+
+function fixture(t: TestContext) {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-property-'));
+  const path = join(directory, 'edge.sqlite');
+  const store = new EdgeStore(path);
+  const secrets = new SecretStore(join(directory, 'secrets'), Buffer.alloc(32, 3).toString('base64'));
+  const commands: boolean[] = [];
+  const ha = Object.assign(new EventEmitter(), {
+    connected: true,
+    disconnect() {},
+    lightCandidates: async () => [off],
+    setLight: async (entityId: string, on: boolean) => {
+      assert.equal(entityId, 'light.desk');
+      commands.push(on);
+    },
+  });
+  const runtime = new EdgeRuntime({store, secrets, edgeId: 'writer', homeAssistant: ha});
+  runtime.upsertHome({id: 'home', name: 'Property', lifecycle: 'shadow'});
+  runtime.setActiveLease(true);
+  runtime.setWorldConfiguration('home', world);
+  const cloud = new CloudLink(store, {endpoint: 'wss://example.invalid/api/v2/events',
+    edgeId: 'writer', sessionToken: 'local-test'});
+  cloud.sendControl = async value => {cloud.emit('test-result', value);};
+  cloud.sendRuntimeSnapshot = async () => {cloud.emit('runtime-snapshot-ack', 'home');};
+  new EdgeCommandRouter(cloud, runtime, store);
+  const send = async (action: string, key: string, revision: number, payload: unknown) => {
+    const result = once(cloud, 'test-result');
+    cloud.emit('command', {home_id: 'home', idempotency_key: key,
+      expected_config_revision: revision, command: {action, payload}});
+    const [value]: unknown[] = await result;
+    assert.ok(value && typeof value === 'object' && 'ok' in value && 'config_revision' in value);
+    return value;
+  };
+  const bind = async () => await runtime.connectCamera('home', source, 'source-connection', 0);
+  const prepare = async () => {
+    await bind();
+    await runtime.calibrateCamera('home', 'cam', markers, 0, [1, 0, 0], 'survey-camera', 0);
+    await runtime.addLights('home', [{entityId: off.entityId, lightId: 'fixture'}], 'select-lamp', 1);
+    await runtime.updateLight('home', 'fixture', {zoneIds: ['desk'], managed: true}, 'assign-lamp', 2);
+    assert.deepEqual(runtime.activationBlockers('home'), []);
+  };
+  t.after(() => {runtime.stop(); store.close(); rmSync(directory, {recursive: true, force: true});});
+  return {store, secrets, runtime, commands, ha, cloud, send, bind, prepare, directory, path};
+}
+
+test('promotion reconciles an unchanged demand exactly once and recovers an unreported HA command', async t => {
+  const {prepare, runtime, commands, store} = fixture(t);
+  await prepare();
+  t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+  await runtime.applyZoneDemand('home', demand);
+  await runtime.reconcileLights();
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'auto');
+  runtime.setLifecycle('home', 'active', 3);
+  assert.deepEqual(commands, [], 'shadow demand cannot actuate before a fresh frame');
+  runtime.applyCoreFrame('home', [], demand, {}, false);
+  assert.deepEqual(commands, [], 'a missing sensor tick cannot arm physical control');
+  for (let i = 0; i < 10; ++i) await runtime.applyZoneDemand('home', demand);
+  assert.deepEqual(commands, [true]);
+  await runtime.reconcileLights();
+  assert.equal(store.light('home', 'fixture')?.reportedState, 'off');
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'auto');
+  t.mock.timers.tick(5_000); await settle();
+  assert.deepEqual(commands, [true, true], 'a service receipt without a state observation needs a bounded retry');
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 2});
+  t.mock.timers.tick(31_000); await settle();
+  assert.deepEqual(commands, [true, true], 'a real state acknowledgement cancels retry');
+  await runtime.observeLightState({...off, observedAt: 3});
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'external_override');
+  await runtime.applyZoneDemand('home', demand);
+  await runtime.setManualMode('home', 'fixture', 'auto', 'resume-automatic');
+  assert.deepEqual(commands, [true, true], 'resume never replays the previous off command');
+  await runtime.applyZoneDemand('home', demand);
+  assert.deepEqual(commands, [true, true, true]);
+  runtime.setLifecycle('home', 'shadow', 4);
+  t.mock.timers.tick(31_000); await settle();
+  assert.equal(commands.length, 3);
+});
+
+test('a rejected native override stays uncommitted and adapter commands name authored fixture IDs', async t => {
+  const {runtime, store, commands, prepare} = fixture(t);
+  await prepare();
+  runtime.setLifecycle('home', 'active', 3);
+  assert.equal(runtime.authoredCameraId('home', 'cam'), 'camera-logical');
+  assert.throws(() => runtime.authoredCameraId('home', 'missing'), /unique authored source/u);
+  const ids: string[] = [];
+  runtime.attachCore({
+    mode: async fixture => {ids.push(fixture); throw new Error('Native refused mode');},
+    reported: async fixture => {ids.push(fixture);},
+    clear: async () => {}, reconcile: async () => {},
+  });
+  const before = runtime.snapshot('home');
+  await assert.rejects(runtime.setManualMode('home', 'fixture', 'forced_on', 'mode-rejected'), /Native refused/u);
+  assert.deepEqual(runtime.snapshot('home'), before);
+  assert.equal(store.commandResult('mode-rejected'), undefined);
+  assert.deepEqual(commands, []);
+  await runtime.reconcileLights();
+  assert.deepEqual(ids, ['lamp', 'lamp']);
+});
+
+test('active publication rejects invalid or ambiguous candidates without publishing their files, digest or receipt', async t => {
+  const {directory, prepare, runtime, store} = fixture(t);
+  await prepare();
+  runtime.setLifecycle('home', 'active', 3);
+  const camera = world.cameras[0];
+  const lamp = world.fixtures[0];
+  assert.ok(camera && lamp);
+  const invalid = [
+    {...world, propertyBoundaryConfirmed: false},
+    {...world, cameras: [camera, {...camera, id: 'duplicate'}]},
+    {...world, fixtures: [lamp, {...lamp, id: 'other'}]},
+    {...world, fixtures: [{...lamp, zoneIds: ['desk', 'missing']}]},
+    {...world, zones: [{id: 'desk', confirmed: false, sectionId: 'hall', fixtureIds: ['lamp']}]},
+  ];
+  const source = join(directory, 'initial');
+  mkdirSync(source);
+  writeFileSync(join(source, 'marker'), 'original');
+  const active = await materializeActiveWorld(directory, 'home', source);
+  writeFileSync(join(source, 'marker'), 'candidate');
+  writeFileSync(join(source, 'manifest.json'), '{}');
+  const bundle = join(directory, 'candidate.tar');
+  await createTar({file: bundle, cwd: source}, ['manifest.json', 'marker']);
+  const content = readFileSync(bundle);
+  const cache = new WorldCache(join(directory, 'cache'), {fetchWorld: async () => assert.fail('unexpected network')});
+  store.setWorldDigest('home', '0'.repeat(64));
+  const previous = runtime.snapshot('home');
+  let candidate: ActiveWorldConfiguration = world;
+  const service = new AuthoredWorldService({
+    root: join(directory, 'outbox'), store, runtime, cache,
+    onWorldInstalled: async (homeId, path) => {
+      const prepared = await prepareActiveWorld(directory, homeId, path);
+      return {configuration: candidate, rollback: prepared.rollback, commit: async () => {
+        runtime.setWorldConfiguration(homeId, candidate);
+        await prepared.commit();
+      }};
+    },
+    flushPending: async () => {},
+  });
+  const request = {homeId: 'home', expectedWorldRevision: 0, idempotencyKey: 'active-publication', content};
+  for (candidate of invalid) {
+    await assert.rejects(service.commit(request), /Automation activation is blocked/u);
+    assert.equal(readFileSync(join(active, 'marker'), 'utf8'), 'original');
+    assert.deepEqual(runtime.snapshot('home'), previous);
+    assert.equal(store.worldDigest('home'), '0'.repeat(64));
+    assert.deepEqual(store.pendingWorldCommits(), []);
+    assert.equal(store.commandResult('authored-world:["home","active-publication"]'), undefined);
+  }
+  candidate = world;
+  const receipt = await service.commit(request);
+  assert.equal(receipt.worldRevision, 1);
+  assert.equal(readFileSync(join(active, 'marker'), 'utf8'), 'candidate');
+  assert.equal(store.worldDigest('home'), receipt.digest);
+  assert.deepEqual(await service.commit(request), receipt);
+  assert.equal(store.pendingWorldCommits().length, 1);
+});
+
+test('a released writer stays fenced through ready, local retry and process restart', async t => {
+  const {prepare, runtime, store, cloud, commands, path, secrets} = fixture(t);
+  await prepare();
+  runtime.setLifecycle('home', 'active', 3);
+  runtime.setActiveLease(false);
+  await runtime.applyZoneDemand('home', demand);
+  assert.equal(commands.length, 0);
+  runtime.setActiveLease(true);
+  await runtime.applyZoneDemand('home', demand);
+  assert.deepEqual(commands, [true]);
+  assert.throws(() => runtime.releaseAuthority('foreign'), /Unknown home/u);
+  runtime.releaseAuthority('home');
+  cloud.emit('edge-ready', {homes: [{home_id: 'home', expected_sequence: 1}]});
+  runtime.setActiveLease(true);
+  assert.equal(store.activeLease(), false);
+  await runtime.applyZoneDemand('home', []);
+  assert.deepEqual(commands, [true]);
+  const reopened = new EdgeStore(path);
+  const same = new EdgeRuntime({edgeId: 'writer', store: reopened, secrets});
+  try {
+    reopened.acceptPairing('writer', 'home');
+    same.setActiveLease(true);
+    assert.equal(same.snapshot('home').activeLease, false);
+    assert.throws(() => reopened.acceptPairing('other', 'foreign'), /own local edge/u);
+    const detached = reopened.acceptPairing('fresh-claim', 'home');
+    assert.equal(detached.length, 1);
+    assert.equal(reopened.home('home')?.eventSequence, 0);
+    assert.deepEqual(reopened.cameras('home'), []);
+    assert.deepEqual(reopened.lights('home'), []);
+    assert.equal(reopened.calibration('home', 'cam'), undefined);
+    assert.equal(reopened.commandResult('survey-camera'), undefined);
+    assert.deepEqual(reopened.acceptPairing('fresh-claim', 'home'), []);
+    same.setActiveLease(true);
+    assert.equal(same.authorityReleased, true);
+    assert.throws(() => reopened.acceptPairing('writer', 'home'), /Release the current property writer/u);
+    assert.equal(reopened.home('home')?.lifecycle, 'shadow');
+    assert.equal(reopened.activeLease(), false, 'a fresh pairing must still receive a lease');
+  } finally {same.stop(); reopened.close();}
+});
+
+test('calibration requires a local binding, a matching source generation and measured height for active sight', async t => {
+  const {runtime, bind, store, secrets} = fixture(t);
+  const catalog = [{id: 'cam', source_kind: 'rtsp', calibrated: true, state: 'online'}];
+  await runtime.syncCatalog('home', catalog, []);
+  assert.equal(runtime.camera('home', 'cam')?.state, 'offline');
+  const calibrate = () => runtime.calibrateCamera('home', 'cam', markers.slice(0, 4), 0, [0, 0, 1], 'calibrate-plane', 0);
+  await assert.rejects(calibrate(), /Pair the camera/u);
+  assert.equal(store.home('home')?.configRevision, 0);
+  const paired = await bind();
+  const first = await calibrate();
+  assert.equal(first.calibrated, true);
+  assert.equal(first.eyeCalibrated, false);
+  assert.ok(runtime.activationBlockers('home').includes('eye_calibration_required'));
+  const replacement = await runtime.connectCamera('home', {...source, address: 'rtsp://replacement.invalid/live'},
+    'replacement-source', 1);
+  assert.notEqual(paired.secretRef, replacement.secretRef);
+  assert.equal(store.calibration('home', 'cam'), undefined);
+  await runtime.syncCatalog('home', catalog, []);
+  assert.equal(runtime.camera('home', 'cam')?.calibrated, false);
+  assert.equal(runtime.calibration('home', 'cam'), undefined);
+  assert.ok(runtime.activationBlockers('home').includes('camera_calibration_incomplete'));
+  await secrets.remove(replacement.secretRef);
+  await assert.rejects(runtime.calibrateCamera('home', 'cam', markers, 0, [0, 0, 1], 'missing-secret', 1),
+    /credentials are unavailable/u);
+  assert.equal(store.home('home')?.configRevision, 1);
+});
+
+test('cloud receipt projections protect new and replayed camera records and reconcile one failed revision', async t => {
+  const {bind, send, store, runtime} = fixture(t);
+  const camera = await bind();
+  const calibration = {camera_id: 'cam', floor_y: 0, forward_world: [0, 0, 1],
+    correspondences: markers.map(point => ({image_x: point.imageX, image_y: point.imageY,
+      world_x: point.worldX, world_z: point.worldZ, ...('worldY' in point ? {world_y: point.worldY} : {})}))};
+  const solved = await send('camera.calibrate', 'cloud-calibrate', 0, calibration);
+  assert.equal(solved.ok, true);
+  assert.equal(solved.config_revision, 1);
+  assert.ok('result' in solved);
+  assert.deepEqual(solved.result, {calibrated: true, eye_calibrated: true,
+    reprojection_error: runtime.calibration('home', 'cam')?.reprojectionErrorPixels});
+  const consent = {camera_id: 'cam', enabled: true};
+  const enabled = await send('camera.cloud_inference', 'cloud-enable', 1, consent);
+  assert.ok('result' in enabled);
+  assert.deepEqual(enabled.result, {enabled: true});
+  assert.deepEqual(await send('camera.calibrate', 'cloud-calibrate', 0, calibration),
+    {...solved, event_sequence: store.home('home')?.eventSequence},
+    'replay retains the committed config revision and reports the current event cursor');
+  assert.deepEqual(await send('camera.cloud_inference', 'cloud-enable', 1, consent), enabled);
+  const wire = JSON.stringify([solved, enabled, store.pendingEvents()]);
+  assert.equal(wire.includes(camera.secretRef), false);
+  assert.doesNotMatch(wire, /private-query|private-camera|rtsp:|secretRef|secret_ref|sourceAddress|source_address/u);
+  const previous = runtime.calibration('home', 'cam');
+  const rejectedKey = 'rejected-camera-fit';
+  const invalid = await send('camera.calibrate', rejectedKey, 2, {...calibration, correspondences: []});
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.config_revision, 2);
+  assert.deepEqual(runtime.calibration('home', 'cam'), previous);
+  const reconcile = async (key: string, target: number) => await send('config.reconcile',
+    'config-reconcile:' + createHash('sha256').update(key).digest('hex'), 2,
+    {reason: 'calibration_rejected', config_revision: target, rejected_command_key: key});
+  assert.equal((await reconcile('wrong-rejection', 3)).ok, false);
+  assert.equal((await reconcile(rejectedKey, 4)).ok, false);
+  assert.equal(store.home('home')?.configRevision, 2);
+  const accepted = await reconcile(rejectedKey, 3);
+  assert.equal(accepted.ok, true);
+  assert.deepEqual(await reconcile(rejectedKey, 3), accepted);
+  assert.equal(store.home('home')?.configRevision, 3);
+  assert.deepEqual(runtime.calibration('home', 'cam'), previous);
+});
+
+test('a local pause survives restart, stale activation and full-sync replay until explicitly acknowledged', async t => {
+  const {runtime, prepare, store, send, path, secrets, commands} = fixture(t);
+  await prepare();
+  runtime.setLifecycle('home', 'active', 3);
+  await runtime.applyZoneDemand('home', demand);
+  const pause = await runtime.pauseLocally('home', 4, 'operator-local-pause');
+  assert.equal(pause.lifecycle, 'shadow');
+  assert.equal(pause.configRevision, 5);
+  assert.deepEqual(await runtime.pauseLocally('home', 4, 'operator-local-pause'), pause);
+  assert.equal(store.localPauseRevision('home'), 5);
+  const event = store.pendingEvents().at(-1);
+  assert.ok(event);
+  assert.equal(event.kind, 'home_lifecycle');
+  assert.deepEqual(JSON.parse(event.payload), {lifecycle: 'shadow', configRevision: 5, origin: 'local'});
+  const reopened = new EdgeStore(path);
+  const restored = new EdgeRuntime({edgeId: 'writer', store: reopened, secrets});
+  try {
+    const state = restored.snapshot('home');
+    assert.equal(state.appliedLifecycle, 'shadow');
+    assert.equal(state.lifecycleStatus, 'local_pause');
+    assert.equal(state.appliedConfigRevision, 5);
+  } finally {restored.stop(); reopened.close();}
+  assert.equal((await send('home.sync', 'stale-server-active', 6, {
+    home: {id: 'home', name: 'House', world_revision: 0, config_revision: 6, lifecycle: 'active'},
+  })).ok, false);
+  assert.equal(store.home('home')?.configRevision, 5);
+  for (const [key, payload] of [
+    ['request-stale', {lifecycle: 'active'}],
+    ['request-wrong', {lifecycle: 'active', acknowledged_local_pause_revision: 4}],
+  ] as const) {
+    assert.equal((await send('lifecycle.set', key, 5, payload)).ok, false);
+    assert.equal(store.home('home')?.lifecycle, 'shadow');
+  }
+  await runtime.applyZoneDemand('home', []);
+  assert.deepEqual(commands, [true]);
+  const resume = {lifecycle: 'active', acknowledged_local_pause_revision: 5};
+  const accepted = await send('lifecycle.set', 'acknowledge-pause', 5, resume);
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.config_revision, 6);
+  assert.deepEqual(await send('lifecycle.set', 'acknowledge-pause', 5, resume), accepted);
+  assert.equal(store.localPauseRevision('home'), undefined);
+  assert.equal(runtime.snapshot('home').lifecycleStatus, undefined);
+  assert.equal(store.home('home')?.lifecycle, 'active');
+});
+
+test('cache pruning protects active, rollback and queued data across homes without leaking rejected candidates', async t => {
+  const {store, directory} = fixture(t);
+  const cache = new WorldCache(join(directory, 'worlds'), {fetchWorld: async () => assert.fail('unexpected download')});
+  store.manageWorldCache(cache);
+  store.upsertHome({id: 'other', name: 'Other', lifecycle: 'draft', worldRevision: 0, configRevision: 0, eventSequence: 0});
+  const pack = async (revision: number) => {
+    const file = join(directory, 'project.tar');
+    writeFileSync(join(directory, 'manifest.json'), JSON.stringify({revision}));
+    await createTar({file, cwd: directory}, ['manifest.json']);
+    const content = readFileSync(file);
+    return {content, digest: createHash('sha256').update(content).digest('hex')};
+  };
+  const installed: string[] = [];
+  let upload = 0;
+  for (let revision = 1; revision <= 12; ++revision) {
+    const {digest, content} = await pack(revision);
+    await store.serializeWorldMutation('home', async () => {
+      await cache.installContent(digest, content);
+      if (revision === 1) store.setWorldDigest('other', digest);
+      if (revision === 2) {
+        const path = join(directory, 'queued.lumenworld');
+        writeFileSync(path, content);
+        upload = store.enqueueWorldCommit({homeId: 'home', baseRevision: 1, worldRevision: 2,
+          archivePath: path, archiveBytes: content.length, archiveDigest: digest}).id;
+      }
+      store.setWorldDigest('home', digest);
+      installed.push(digest);
+    });
+  }
+  const [other, queued, discarded] = installed;
+  assert.ok(other && queued && discarded);
+  assert.ok(await cache.cached(other));
+  assert.ok(await cache.bundle(queued));
+  assert.equal(await cache.cached(queued), undefined);
+  assert.equal(await cache.bundle(discarded), undefined);
+  for (const digest of installed.slice(-2)) {
+    assert.ok(await cache.cached(digest));
+    assert.ok(await cache.bundle(digest));
+  }
+  const staged = await pack(13);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const rejected = store.serializeWorldMutation('home', async () => {
+    await cache.installContent(staged.digest, staged.content);
+    entered.resolve();
+    await release.promise;
+    throw new Error('candidate rejected');
+  });
+  try {
+    await entered.promise;
+    await store.serializeWorldMutation('other', async () => {});
+    assert.ok(await cache.cached(staged.digest), 'another property cannot remove an in-flight world');
+  } finally {
+    release.resolve();
+    await assert.rejects(rejected, /candidate rejected/u);
+  }
+  assert.equal(await cache.cached(staged.digest), undefined);
+  assert.equal(await cache.bundle(staged.digest), undefined);
+  assert.ok(readFileSync(join(directory, 'queued.lumenworld')).length);
+  store.acknowledgeWorldCommit(upload);
+  await store.maintainWorldCache();
+  assert.equal(await cache.bundle(queued), undefined);
+  assert.ok(await cache.cached(other));
+});
+
+test('an offline upload budget refuses new worlds before installation and preserves outstanding uploads', async t => {
+  const {runtime, directory, store} = fixture(t);
+  const cache = new WorldCache(join(directory, 'worlds'), {fetchWorld: async () => assert.fail('unexpected download')});
+  const installer = t.mock.method(cache, 'installContent');
+  const service = new AuthoredWorldService({
+    root: join(directory, 'outbox'), runtime, store, cache,
+    onWorldInstalled: async () => assert.fail('queue must be checked before activation'),
+    flushPending: async () => {},
+  });
+  for (let revision = 1; revision <= 4; ++revision) {
+    store.enqueueWorldCommit({homeId: 'home', baseRevision: revision - 1, worldRevision: revision,
+      archivePath: join(directory, 'pending-' + revision), archiveBytes: 64 * 1024 * 1024});
+  }
+  const pending = store.pendingWorldCommits();
+  const before = runtime.snapshot('home');
+  await assert.rejects(service.commit({homeId: 'home', expectedWorldRevision: 0,
+    idempotencyKey: 'outbox-pressure', content: Buffer.from('new world')}), /upload queue is full/u);
+  assert.equal(installer.mock.callCount(), 0);
+  assert.deepEqual(runtime.snapshot('home'), before);
+  assert.deepEqual(store.pendingWorldCommits(), pending);
+  for (const row of pending) store.acknowledgeWorldCommit(row.id);
+  for (let revision = 1; revision <= 32; ++revision) {
+    store.enqueueWorldCommit({homeId: 'home', baseRevision: revision - 1, worldRevision: revision,
+      archivePath: join(directory, 'tiny-' + revision), archiveBytes: 1});
+  }
+  assert.throws(() => store.assertWorldCapacity(1), /upload queue is full/u);
+  const first = store.pendingWorldCommits()[0];
+  assert.ok(first);
+  store.acknowledgeWorldCommit(first.id);
+  store.assertWorldCapacity(1);
+});
+
+test('a missing HA event refreshes the lamp before retrying and a late refresh cannot cross pause', async t => {
+  const {prepare, runtime, commands, store, ha} = fixture(t);
+  await prepare();
+  t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+  runtime.setLifecycle('home', 'active', 3);
+  const read = t.mock.method(ha, 'lightCandidates', async () => [
+    {...off, reportedState: 'on', observedAt: 2},
+  ]);
+  await runtime.applyZoneDemand('home', demand);
+  t.mock.timers.tick(5_000); await settle();
+  assert.equal(read.mock.callCount(), 1);
+  assert.deepEqual(commands, [true]);
+  assert.equal(store.light('home', 'fixture')?.reportedState, 'on');
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'auto');
+  const late = Promise.withResolvers<Array<typeof off>>();
+  read.mock.mockImplementation(async () => late.promise);
+  await runtime.applyZoneDemand('home', []);
+  t.mock.timers.tick(5_000); await settle();
+  assert.equal(read.mock.callCount(), 2);
+  runtime.setLifecycle('home', 'shadow', 4);
+  late.resolve([{...off, observedAt: 3}]);
+  await settle();
+  assert.equal(store.light('home', 'fixture')?.reportedState, 'on');
+  t.mock.timers.tick(60_000); await settle();
+  assert.deepEqual(commands, [true, false]);
+});
+
+test('a paired writer ignores foreign lease state, coalesces resync and keeps offline authority until revoked', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-ready-'));
+  const store = new EdgeStore(join(directory, 'edge.sqlite'));
+  const secrets = new SecretStore(join(directory, 'secrets'), Buffer.alloc(32, 3).toString('base64'));
+  store.acceptPairing('new-writer', 'home');
+  assert.throws(() => store.acceptPairing('new-writer', 'foreign'), /own local edge/u);
+  const runtime = new EdgeRuntime({store, secrets, pairedHomeId: 'home', edgeId: 'new-writer'});
+  t.after(() => {runtime.stop(); store.close(); rmSync(directory, {recursive: true, force: true});});
+  const cloud = new CloudLink(store, {endpoint: 'wss://control.invalid/api/v2/events',
+    edgeId: 'new-writer', sessionToken: 'test-only'});
+  let sent = 0;
+  cloud.sendRuntimeSnapshot = async () => {++sent;};
+  new EdgeCommandRouter(cloud, runtime, store);
+  assert.throws(() => runtime.upsertHome({id: 'foreign', name: 'Foreign'}), /not paired/u);
+  assert.equal(store.home('foreign'), undefined);
+  const home = runtime.upsertHome({id: 'home', name: 'Local'});
+  const ready = (id: string, sequence: number) => cloud.emit('edge-ready',
+    {homes: [{home_id: id, expected_sequence: sequence}]});
+  ready('foreign', 1);
+  assert.equal(store.activeLease(), false);
+  ready('home', home.eventSequence + 1);
+  ready('home', home.eventSequence + 2);
+  assert.equal(store.activeLease(), true);
+  assert.equal(sent, 0, 'reset waits for the coordinator resync request');
+  for (let i = 0; i < 4; i++) cloud.emit('resync-required', 'home');
+  assert.equal(sent, 1);
+  cloud.emit('runtime-snapshot-ack', 'home');
+  assert.equal(sent, 2);
+  cloud.emit('disconnected');
+  cloud.emit('lease-revoked', 'foreign');
+  assert.equal(store.activeLease(), true);
+  cloud.emit('lease-revoked', 'home');
+  ready('home', 1);
+  assert.equal(store.activeLease(), false);
+  assert.equal(sent, 2);
+});
+
+test('a late command report during automatic reversal keeps the current retry and Auto mode', async t => {
+  const {prepare, runtime, commands, store} = fixture(t);
+  await prepare();
+  t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+  const reports: boolean[] = [];
+  runtime.attachCore({
+    mode: async () => {}, clear: async () => {}, reconcile: async () => {},
+    reported: async (_fixture, _state, _time, causedByLumen) => {reports.push(causedByLumen);},
+  });
+  runtime.setLifecycle('home', 'active', 3);
+  await runtime.applyZoneDemand('home', demand);
+  await runtime.applyZoneDemand('home', []);
+  assert.deepEqual(commands, [true, false]);
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 2});
+  const late = store.light('home', 'fixture');
+  assert.equal(late?.reportedState, 'on');
+  assert.equal(late?.desiredOn, false);
+  assert.equal(late?.overrideMode, 'auto');
+  await runtime.observeLightState({...off, observedAt: 3});
+  t.mock.timers.tick(31_000); await settle();
+  assert.deepEqual(commands, [true, false]);
+  await runtime.applyZoneDemand('home', demand);
+  assert.deepEqual(commands, [true, false, true]);
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 4});
+  await runtime.observeLightState({...off, observedAt: 5});
+  assert.deepEqual(reports, [true, true, true, false]);
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'external_override');
+  await runtime.applyZoneDemand('home', demand);
+  assert.deepEqual(commands, [true, false, true]);
+});
+
+test('ON/OFF/ON reports arriving after all three commands settle Auto in order', async t => {
+  const {prepare, runtime, commands, store} = fixture(t);
+  await prepare();
+  t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+  runtime.setLifecycle('home', 'active', 3);
+  await runtime.applyZoneDemand('home', demand);
+  await runtime.applyZoneDemand('home', []);
+  await runtime.applyZoneDemand('home', demand);
+  assert.deepEqual(commands, [true, false, true]);
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 2});
+  await runtime.observeLightState({...off, observedAt: 3});
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'auto');
+  assert.equal(store.light('home', 'fixture')?.desiredOn, true);
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 4});
+  t.mock.timers.tick(31_000); await settle();
+  assert.deepEqual(commands, [true, false, true]);
+  await runtime.observeLightState({...off, observedAt: 5});
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'external_override');
+});
+
+test('a confirmation read resolves coalesced ON/OFF/ON events before the next manual change', async t => {
+  const {prepare, runtime, commands, store, ha} = fixture(t);
+  await prepare();
+  t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+  runtime.setLifecycle('home', 'active', 3);
+  await runtime.applyZoneDemand('home', demand);
+  await runtime.applyZoneDemand('home', []);
+  await runtime.applyZoneDemand('home', demand);
+  const read = t.mock.method(ha, 'lightCandidates', async () => [
+    {...off, reportedState: 'on', observedAt: 2},
+  ]);
+  t.mock.timers.tick(5_000); await settle();
+  assert.equal(read.mock.callCount(), 1);
+  assert.equal(store.light('home', 'fixture')?.reportedState, 'on');
+  await runtime.observeLightState({...off, observedAt: 3});
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'external_override');
+  t.mock.timers.tick(60_000); await settle();
+  assert.deepEqual(commands, [true, false, true]);
+});
+
+for (const result of ['opposite', 'unavailable'] as const) {
+  test(`an ${result} confirmation read cannot use the pre-reversal state as proof`, async t => {
+    const {prepare, runtime, commands, ha, store} = fixture(t);
+    await prepare();
+    t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+    runtime.setLifecycle('home', 'active', 3);
+    await runtime.applyZoneDemand('home', demand);
+    await runtime.applyZoneDemand('home', []);
+    const read = t.mock.method(ha, 'lightCandidates', async () => {
+      if (result === 'unavailable') throw new Error('Synthetic catalog outage');
+      return [{...off, reportedState: 'on', observedAt: 2}];
+    });
+    t.mock.timers.tick(5_000); await settle();
+    assert.equal(read.mock.callCount(), 1);
+    assert.equal(store.light('home', 'fixture')?.overrideMode, 'auto');
+    if (result === 'opposite') assert.equal(store.light('home', 'fixture')?.reportedState, 'on');
+    assert.deepEqual(commands, [true, false, false]);
+    if (result === 'unavailable') {
+      await runtime.observeLightState({...off, reportedState: 'on', observedAt: 2});
+      assert.equal(store.light('home', 'fixture')?.overrideMode, 'auto');
+    }
+    await runtime.observeLightState({...off, observedAt: 3});
+    t.mock.timers.tick(30_000); await settle();
+    assert.deepEqual(commands, [true, false, false]);
+  });
+}
+
+test('resuming Auto after a forced command retains attribution until a fresh compensating decision', async t => {
+  const {prepare, runtime, commands, store} = fixture(t);
+  await prepare();
+  t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+  runtime.setLifecycle('home', 'active', 3);
+  await runtime.applyZoneDemand('home', []);
+  await runtime.setManualMode('home', 'fixture', 'forced_on', 'manual-before-auto');
+  await runtime.setManualMode('home', 'fixture', 'auto', 'resume-before-report');
+  assert.deepEqual(commands, [true]);
+  runtime.applyCoreFrame('home', [], [], {}, false);
+  assert.deepEqual(commands, [true], 'a missing tick cannot decide the resumed mode');
+  runtime.applyCoreFrame('home', [], [], {});
+  assert.deepEqual(commands, [true, false]);
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 2});
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'auto');
+  runtime.releaseAuthority('home');
+  t.mock.timers.tick(60_000); await settle();
+  assert.deepEqual(commands, [true, false], 'revocation cancels even a compensating retry');
+});
+
+test('Resume Auto defers a timed-out forced change until fresh evidence can compensate', async t => {
+  const {prepare, runtime, commands, store} = fixture(t);
+  await prepare();
+  t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+  runtime.setLifecycle('home', 'active', 3);
+  await runtime.applyZoneDemand('home', []);
+  await runtime.setManualMode('home', 'fixture', 'forced_on', 'force-before-timeout');
+  await runtime.setManualMode('home', 'fixture', 'auto', 'resume-before-timeout');
+  t.mock.timers.tick(5_000); await settle();
+  await runtime.reconcileLights();
+  assert.deepEqual(commands, [true]);
+  runtime.applyCoreFrame('home', [], [], {});
+  assert.deepEqual(commands, [true, false]);
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 2});
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'auto');
+  await runtime.observeLightState({...off, observedAt: 3});
+  t.mock.timers.tick(60_000); await settle();
+  assert.deepEqual(commands, [true, false]);
+});
+
+const holding = [{zoneId: 'desk', reason: 'direct_visibility' as const, active: true,
+  transition: 'pending_off' as const, sight: {zoneId: 'desk', state: 'uncertain' as const}}];
+
+test('a Shadow hold cannot turn on a lamp after promotion, reconnect or re-lease', async t => {
+  const {prepare, runtime, commands, store} = fixture(t);
+  await prepare();
+  runtime.applyCoreFrame('home', [], demand, {});
+  runtime.setLifecycle('home', 'active', 3);
+  runtime.applyCoreFrame('home', [], holding, {});
+  await runtime.reconcileLights();
+  runtime.applyCoreFrame('home', [], holding, {});
+  assert.deepEqual(commands, []);
+  assert.equal(store.zones('home')[0]?.transition, 'pending_off');
+  assert.equal(store.light('home', 'fixture')?.reportedState, 'off');
+  assert.equal(store.light('home', 'fixture')?.desiredOn, true, 'the mapped zone is still active');
+  runtime.applyCoreFrame('home', [], demand, {});
+  assert.deepEqual(commands, [true]);
+  runtime.setActiveLease(false);
+  runtime.setActiveLease(true);
+  runtime.applyCoreFrame('home', [], holding, {});
+  await runtime.reconcileLights();
+  assert.deepEqual(commands, [true]);
+  runtime.applyCoreFrame('home', [], demand, {});
+  assert.deepEqual(commands, [true, true]);
+});
+
+test('an already-on lamp keeps its normal off delay and a held zone never suppresses another live zone', async t => {
+  const {prepare, runtime, commands, store} = fixture(t);
+  await prepare();
+  runtime.setLifecycle('home', 'active', 3);
+  runtime.applyCoreFrame('home', [], demand, {});
+  await runtime.observeLightState({...off, reportedState: 'on', observedAt: 2});
+  runtime.applyCoreFrame('home', [], holding, {});
+  assert.deepEqual(commands, [true]);
+  runtime.applyCoreFrame('home', [], [], {});
+  assert.deepEqual(commands, [true, false]);
+  await runtime.observeLightState({...off, observedAt: 3});
+  const lamp = store.light('home', 'fixture');
+  assert.ok(lamp);
+  store.upsertLight({...lamp, zoneIds: ['desk', 'reading']});
+  runtime.applyCoreFrame('home', [], [...holding, {zoneId: 'reading', reason: 'direct_visibility', active: true}], {});
+  assert.deepEqual(commands, [true, false, true]);
+});
+
+test('resumed automation waits for new evidence even when a held zone stays active', async t => {
+  const {prepare, runtime, commands} = fixture(t);
+  await prepare();
+  runtime.setLifecycle('home', 'active', 3);
+  await runtime.setManualMode('home', 'fixture', 'forced_off', 'manual-before-loss');
+  runtime.applyCoreFrame('home', [], demand, {});
+  await runtime.setManualMode('home', 'fixture', 'auto', 'resume-during-loss');
+  runtime.applyCoreFrame('home', [], holding, {});
+  assert.deepEqual(commands, []);
+  runtime.applyCoreFrame('home', [], demand, {});
+  assert.deepEqual(commands, [true]);
+});

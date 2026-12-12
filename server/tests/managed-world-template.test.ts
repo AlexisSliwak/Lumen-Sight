@@ -4,6 +4,19 @@ import test from 'node:test';
 import {managedHomeTemplateBundle} from '../managed-world-template.js';
 import {inspectWorldConfiguration} from '../world-configuration.js';
 
+test('world archives with an interrupted save journal cannot be activated', () => {
+  const bundle = Buffer.from(managedHomeTemplateBundle());
+  // Rename one existing entry and recompute its ustar checksum: the archive is
+  // structurally valid, but contains a native recovery journal.
+  bundle.fill(0, 0, 100);
+  bundle.write('.save-journal/manifest.json', 0, 'utf8');
+  bundle.fill(0x20, 148, 156);
+  let checksum = 0;
+  for (const byte of bundle.subarray(0, 512)) checksum += byte;
+  bundle.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii');
+  assert.throws(() => inspectWorldConfiguration(bundle), /interrupted save/u);
+});
+
 test('managed home seed is deterministic schema v3 without sample devices or people', () => {
   const first = managedHomeTemplateBundle();
   const second = managedHomeTemplateBundle();
@@ -90,3 +103,52 @@ function textField(
   const end = field.indexOf(0);
   return field.subarray(0, end < 0 ? field.length : end).toString('ascii').trim();
 }
+
+
+test('world checksum agrees with the original 64-bit format for UTF8 and large records', () => {
+  for (const length of [0, 1, 31, 255, 4096, 1024 * 1024]) {
+    const label = Array.from({length}, (_, index) => String.fromCharCode(0x400 + (index * 17 % 256))).join('');
+    const bytes = Buffer.from('section "section" "' + label + '" 0 3 indoor covered direct_visibility_only "floor" 1 600000 0\n');
+    const manifest = Buffer.from(JSON.stringify({schema_version: 3, checksums: {'managed.lmc': originalChecksum(bytes)}}));
+    const bundle = checksumBundle(manifest, bytes);
+    const configuration = inspectWorldConfiguration(bundle);
+    assert.equal(configuration.sections[0]?.id, 'section');
+    assert.throws(() => inspectWorldConfiguration(checksumBundle(manifest, Buffer.concat([bytes, Buffer.from(' ')]))), /checksum validation/iu);
+  }
+});
+
+function originalChecksum(bytes: Uint8Array): string {
+  let value = 0xcbf29ce484222325n;
+  for (const byte of bytes) value = BigInt.asUintN(64, (value ^ BigInt(byte)) * 0x100000001b3n);
+  return value.toString(16).padStart(16, '0');
+}
+
+function checksumBundle(manifest: Buffer, records: Buffer): Buffer {
+  const blocks: Buffer[] = [];
+  for (const [name, bytes] of [['manifest.json', manifest], ['managed.lmc', records]] as const) {
+    const header = Buffer.alloc(512);
+    header.write(name);
+    header.write(bytes.length.toString(8).padStart(11, '0'), 124, 'ascii');
+    header.fill(0x20, 148, 156);
+    header[156] = 0x30;
+    const sum = header.reduce((value, byte) => value + byte, 0);
+    header.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+    blocks.push(header, bytes, Buffer.alloc((512 - bytes.length % 512) % 512));
+  }
+  return Buffer.concat([...blocks, Buffer.alloc(1024)]);
+}
+
+test('world inspection respects a view boundary and returns detached configuration', () => {
+  const managed = Buffer.from('section "section-a" "A" 0 3 indoor covered direct_visibility_only "floor" 1 600000 0\n');
+  const manifest = Buffer.from(JSON.stringify({schema_version: 3, checksums: {'managed.lmc': originalChecksum(managed)}}));
+  const archive = checksumBundle(manifest, managed);
+  for (const storage of [new ArrayBuffer(archive.length + 1024), new SharedArrayBuffer(archive.length + 1024)]) {
+    const slice = new Uint8Array(storage, 512, archive.length);
+    slice.set(archive);
+    // The backing allocation is large enough even when the supplied view is truncated.
+    assert.throws(() => inspectWorldConfiguration(slice.subarray(0, 1537)), /truncated/u);
+    const parsed = inspectWorldConfiguration(slice);
+    slice.fill(0);
+    assert.deepEqual(parsed.sections.map((section) => section.id), ['section-a']);
+  }
+});

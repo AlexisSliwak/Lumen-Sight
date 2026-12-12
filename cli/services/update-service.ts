@@ -1,4 +1,4 @@
-import {mkdir, open, readFile, rm} from 'node:fs/promises';
+import {mkdir, open, readFile, rm, type FileHandle} from 'node:fs/promises';
 import {join} from 'node:path';
 import type {
   SupportedArch,
@@ -45,27 +45,51 @@ export class UpdateLock {
   readonly #path: string;
   #held = false;
 
-  constructor(cacheDirectory: string) {
+  constructor(
+    cacheDirectory: string,
+    private readonly openLock: (path: string) => Promise<Pick<FileHandle, 'writeFile' | 'close'>> =
+      (path) => open(path, 'wx'),
+  ) {
     this.#path = join(cacheDirectory, 'update.lock');
   }
 
   async acquire(): Promise<void> {
+    let handle: Pick<FileHandle, 'writeFile' | 'close'> | undefined;
     try {
-      const handle = await open(this.#path, 'wx');
-      await handle.writeFile(
-        JSON.stringify({pid: process.pid, acquiredAt: new Date().toISOString()}),
-      );
-      await handle.close();
+      handle = await this.openLock(this.#path);
+      try {
+        await handle.writeFile(
+          JSON.stringify({pid: process.pid, acquiredAt: new Date().toISOString()}),
+        );
+      } finally {
+        await handle.close();
+      }
       this.#held = true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-        let detail = '';
+      // Only remove a file created by this acquisition, never a competing lock.
+      if (handle) await rm(this.#path, {force: true});
+      if (error instanceof Error && 'code' in error && error.code === 'EEXIST') {
+        let detail = 'Its owner could not be identified.';
         try {
-          detail = ` (${await readFile(this.#path, 'utf8')})`;
+          const record: unknown = JSON.parse(await readFile(this.#path, 'utf8'));
+          if (typeof record === 'object' && record !== null && 'pid' in record &&
+              typeof record.pid === 'number' && Number.isSafeInteger(record.pid) && record.pid > 0) {
+            try {
+              process.kill(record.pid, 0);
+              detail = `Owner process ${record.pid} is still present.`;
+            } catch (probeError) {
+              detail = probeError instanceof Error && 'code' in probeError && probeError.code === 'ESRCH'
+                ? `Owner process ${record.pid} is no longer present; this may be a leftover crash lock.`
+                : `Owner process ${record.pid} could not be checked.`;
+            }
+          }
         } catch {
           // A competing updater may still be writing the lock.
         }
-        throw new Error(`Another Lumen update is already active${detail}.`);
+        throw new Error(
+          `Another Lumen update is already active or left a lock. ${detail} ` +
+          `Lock: ${this.#path}. Stop all Lumen updaters before manually removing this file, then retry.`,
+        );
       }
       throw error;
     }

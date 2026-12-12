@@ -9,6 +9,7 @@ import {
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
+import {brotliDecompressSync} from 'node:zlib';
 import {
   decodeRtmoOutputs,
   prepareRtmoInput,
@@ -37,17 +38,17 @@ test('RTMO split dets/keypoints output is decoded', () => {
   const detections = decodeRtmoOutputs({
     dets: {
       dims: [1, 1, 5],
-      data: Float32Array.from([0.1, 0.2, 0.8, 0.9, 0.95]),
+      data: Float32Array.from([64, 128, 512, 576, 0.95]),
     },
     keypoints: {
       dims: [1, 1, 3, 3],
       data: Float32Array.from([
-        0.5, 0.5, 0.9,
-        0.6, 0.7, 0.8,
-        0.4, 0.3, 0.7,
+        320, 320, 0.9,
+        384, 448, 0.8,
+        256, 192, 0.7,
       ]),
     },
-  }, 640, 640);
+  });
   assert.equal(detections.length, 1);
   assert.deepEqual(
     detections[0]?.bounds.map((value) => Math.round(value)),
@@ -83,7 +84,7 @@ test('RTMO input follows the reviewed BGR 0..255 SDK pipeline', () => {
         dims: [1, 1, 3],
         data: Float32Array.from([0.5, 0.5, 0.9]),
       },
-    }, 640, 640),
+    }),
     [],
     'detections below the reviewed model threshold must not reach calibration',
   );
@@ -121,7 +122,7 @@ test(
     };
     const frame = readP6(
       new URL(
-        '../../tests/fixtures/rtmo_project_owned_person.ppm',
+        '../../tests/fixtures/rtmo_project_owned_person.ppm.br',
         import.meta.url,
       ),
     );
@@ -205,7 +206,7 @@ function readP6(url: URL): {
   readonly rgb: Buffer;
   readonly sha256: string;
 } {
-  const bytes = readFileSync(url);
+  const bytes = brotliDecompressSync(readFileSync(url));
   let offset = 0;
   const token = (): string => {
     while (offset < bytes.length) {
@@ -235,3 +236,54 @@ function readP6(url: URL): {
     sha256: createHash('sha256').update(bytes).digest('hex'),
   };
 }
+
+test('RTMO pixel coordinates remain continuous across the one-pixel border', () => {
+  for (const coordinate of [-0.25, 0, 0.25, 0.5, 1, 1.25, 639.5]) {
+    const points = [coordinate, coordinate, 0.9, 10, 20, 0.8, 30, 40, 0.7];
+    for (const outputs of [
+      {dets: {dims: [1, 1, 5], data: [coordinate, coordinate, 100, 200, 0.95]},
+        keypoints: {dims: [1, 1, 3, 3], data: points}},
+      {combined: {dims: [1, 1, 14], data: [coordinate, coordinate, 100, 200, 0.95, ...points]}},
+    ]) {
+      const [detection] = decodeRtmoOutputs(outputs);
+      assert.ok(detection);
+      assert.deepEqual(detection.bounds, [coordinate, coordinate, 100, 200]);
+      assert.deepEqual(detection.keypoints[0], {x: coordinate, y: coordinate, confidence: 0.9});
+    }
+  }
+});
+
+test('RTMO split output preserves filtering, conversion and independent results', () => {
+  const boxes = [0, 1, 2, 3, '0.05', 10, 11, 12, 13, Number.NaN, 20, 21, 22, 23, '1'];
+  const points = ['-0.25', 2n, '0.9', 99, 99, 99, 5n, '6.5', 1];
+  const output = decodeRtmoOutputs({
+    boxes: {dims: [1, 3, 5], data: boxes},
+    points: {dims: [1, 3, 1, 3], data: points},
+  });
+  assert.deepEqual(output, [
+    {score: 0.05, bounds: [0, 1, 2, 3], keypoints: [{x: -0.25, y: 2, confidence: 0.9}]},
+    {score: 1, bounds: [20, 21, 22, 23], keypoints: [{x: 5, y: 6.5, confidence: 1}]},
+  ]);
+  boxes.fill(0);
+  points.fill(0);
+  assert.equal(output[1]?.bounds[0], 20);
+  assert.equal(output[1]?.keypoints[0]?.y, 6.5);
+});
+
+test('RTMO combined output preserves rows and non-finite values', () => {
+  const output = decodeRtmoOutputs({combined: {dims: [1, 3, 11], data: [
+    1, 2, 3, 4, 0.049, 1, 2, 1, 3, 4, 1,
+    5, 6, 7, 8, Infinity, 1, 2, 1, 3, 4, 1,
+    '9', 10n, 11, 12, 0.05, 'bad', 2, 1, 3, 4, 0.9,
+  ]}});
+  assert.deepEqual(output, [{score: 0.05, bounds: [9, 10, 11, 12], keypoints: [
+    {x: NaN, y: 2, confidence: 1}, {x: 3, y: 4, confidence: 0.9},
+  ]}]);
+});
+
+test('RTMO output still rejects malformed split keypoint layouts', () => {
+  assert.throws(() => decodeRtmoOutputs({
+    boxes: {dims: [1, 1, 5], data: [0, 0, 1, 1, 1]},
+    points: {dims: [1, 1, 1, 3], data: [0, 1]},
+  }), /triples/);
+});

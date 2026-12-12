@@ -3,6 +3,10 @@
 # create light demand. Missed exits expire deterministically.
 world min=-1,0,-1 max=10,3,5
 camera id=cam pos=0,2,2
+section id=zero-expiry-yard name="Zero expiry yard" \
+    polygon=8.5,0,0;9.5,0,0;9.5,0,4;8.5,0,4 max_y=3 \
+    kind=outdoor_property coverage=blind occupancy=infer_from_portals \
+    outdoor_expiry=0ms
 section id=house name=House \
     polygon=0,0,0;4,0,0;4,0,4;0,0,4 max_y=3 \
     kind=indoor coverage=covered occupancy=direct_visibility_only
@@ -17,23 +21,36 @@ portal id=property-exit from=backyard \
 zone id=disabled-zone min=5,0,0.2 max=6,2,1 category=transit \
     on_ms=0 off_ms=500ms section=backyard fixtures=disabled-light confirmed=true
 zone id=enabled-zone min=6,0,2 max=7,2,3 category=transit \
-    on_ms=0 off_ms=500ms section=backyard fixtures=enabled-light confirmed=true
+    on_ms=0 off_ms=500ms section=backyard fixtures=enabled-light,indoor-light confirmed=true
 fixture id=disabled-light name="Outside light without opt-in" \
     entity=light.disabled location=outdoor zones=disabled-zone \
     inferred_occupancy=false managed=true
 fixture id=enabled-light name="Outside light with opt-in" \
     entity=light.enabled location=outdoor zones=enabled-zone \
     inferred_occupancy=true managed=true
+fixture id=indoor-light name="Indoor light sharing the yard zone" \
+    entity=light.indoor location=indoor zones=enabled-zone \
+    inferred_occupancy=true managed=true
 
+at 0 reconcile_occupancy section=zero-expiry-yard count=1
+at 0 expect occupancy=zero-expiry-yard:0
 at 0 observe camera=cam actor=person pos=3.4,1.6,2 \
     gaze=-1,0,0 confidence=0.9 posture=walking
 at 100ms observe camera=cam actor=person pos=4.4,1.6,2 \
     gaze=-1,0,0 confidence=0.9 posture=walking
 at 100ms expect occupancy=backyard:1 occupied=enabled-zone \
-    fixture_desired=disabled-light:off fixture_desired=enabled-light:on
+    fixture_desired=disabled-light:off
+at 100ms expect fixture_desired=enabled-light:on
+at 100ms expect fixture_desired=indoor-light:off
 
+# Ordered empty epochs continue after one second without camera observations.
+# Expiry and the subsequent off delay must continue on an idle property edge.
 at 1100ms frame
 at 1100ms expect occupancy=backyard:0 light=enabled-zone:pending_off
+at 1100ms expect fixture_desired=indoor-light:off
+at 1300ms frame
+at 1300ms expect occupancy=backyard:0 light=enabled-zone:pending_off
+at 1600ms frame
 at 1600ms expect light=enabled-zone:off command=enabled-zone:off
 
 # A later observed crossing out of the property clears immediately.

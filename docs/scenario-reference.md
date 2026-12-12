@@ -3,6 +3,10 @@
 Scenario files are UTF-8, line-oriented, and deterministic. Blank lines and
 comments beginning with `#` are ignored. Declarations must precede events.
 Vectors are `x,y,z` in meters. Times accept integer milliseconds, `ms`, or `s`.
+Durations must be finite and non-negative; fractional suffixed values round to
+the nearest millisecond. Malformed suffixes and overflowing absolute or relative
+times are rejected. Scenarios with person paths must also fit the nanosecond
+timeline range.
 They are executable product requirements: a behavior change must add or update
 a `.sim` case.
 
@@ -14,7 +18,7 @@ world min=0,0,0 max=10,3,10
 config dedup_m=0.4 carve_m=0.35 min_depth_m=0.2 max_view_m=20 \
        walking_fov=50 standing_fov=60 sitting_fov=120 lying_fov=140 \
        association_m=1.5 association_gap=1s portal_window=2s \
-       uncertain_after=2s
+       uncertain_after=2s sight_hold=6s
 
 camera id=hall pos=1,2.5,4
 
@@ -23,6 +27,8 @@ zone id=kitchen min=5,0,3 max=7,2.5,6 \
 
 obstacle id=door min=4,0,3 max=4.2,2.5,4 \
          material=solid dynamic=true active=true
+
+surface id=floor normal=0,1,0 polygon=0,0,0;10,0,0;10,0,10;0,0,10
 
 person_path id=alex anchor=2,0,5 size=0.6,1.8,0.6 \
             confidence=0.95 posture=standing loop=false
@@ -38,6 +44,13 @@ strictly increasing times, beginning at zero. Waypoint positions are
 world-space bottom centers; gaze vectors are normalized by the parser.
 Non-looping paths hold their final pose, while `loop=true` paths wrap
 independently.
+
+A `surface` is a planar outline with at least three vertices and a nonzero
+normal. Either winding and concave openings work. It accepts the same
+`material`, `dynamic` and `active` options as a box obstacle. A ground point
+can touch a static horizontal solid from above, including the top of a
+slab. A point inside a wall, against a mirror or under the slab fails
+observation filtering before camera fusion.
 
 ### Managed property declarations
 
@@ -101,11 +114,70 @@ Multiple observations at the same timestamp form one camera-fusion window.
 `actor` is diagnostic only. Supported postures are `walking`, `standing`,
 `sitting`, and `lying`.
 
-An empty camera frame:
+### Eye visibility
+
+The previous example uses the default simulator policy `sight=legacy`. It
+tests visibility from `pos` with a required gaze vector, posture-dependent
+field of view, range limit, volume samples and optional mirror paths.
+For eye evidence, keep the ground contact in `pos` and supply `eye` in
+the same world coordinates. Changing the policy below changes whether
+facing away from a zone rules out a clear path.
 
 ```text
-at 300ms frame
+at 250ms observe camera=hall pos=2,0,2 gaze=-1,0,0 \
+                 sight=reachable eye=2,1.6,2 error_m=0.05
+at 300ms observe camera=hall pos=2,0,2 gaze=-1,0,0 \
+                 sight=in_view eye=2,1.6,2 error_m=0.05
+at 350ms observe camera=hall pos=2,0,2 sight=unknown
 ```
+
+| Policy | Evidence and direct demand |
+| --- | --- |
+| `reachable` | A clear segment from the eye to any part of the zone suffices. Gaze and posture do not limit that segment. |
+| `in_view` | The eye also needs a nonzero direction. The segment must stay within the posture field and `max_view_m`. A head field estimates the direction a person faces. |
+| `unknown` | The ground observation can still participate in portal counting. It cannot establish direct visibility, even with a supplied gaze. |
+
+The first two policies require both `eye` and `error_m`. The eye must be
+0.10–2.50 m above the contact and within 2 m horizontally. Error is an
+absolute bound of 0–0.25 m applied conservatively to each axis. Use zero
+only for exact synthetic coordinates. These policies never use reflections.
+The highest-confidence body supplies the track. Compatible camera evidence
+with the smallest eye error supplies the ray. Conflicting eye estimates
+leave the track available but make sight uncertain.
+
+For clearance, the same endpoint must remain reachable across the error
+bounds. For blockage, a convex obstacle must cover the entire zone from
+the possible eyes. The engine also searches bounded gaps between projected
+obstacle edges on the near faces of a zone. Exhausting that search without
+a witness or a coverage proof returns `uncertain`. The reported blocker
+is the first obstruction on the displayed test segment. Other geometry
+farther along that path may establish full coverage. A camera can carve
+a current-frame corridor through a dynamic solid. For eye observations
+the entire crossing, including the eye error, must fit that corridor.
+Entering the solid inside the corridor is insufficient if the ray leaves
+through an unobserved part of its far face.
+
+### Empty frames and sensor loss
+
+Use `frame` for an empty scene confirmed by all calibrated cameras in the
+property. Mark incomplete coverage with `missing=true`. A simultaneous
+clear observation from another camera can still establish demand.
+
+```text
+at 400ms frame
+at 500ms frame missing=true
+```
+
+A missing frame or uncertain eye cannot request a new light. Loss at or
+before a pending turn-on deadline cancels the transition. Earlier deadlines
+settle in order. A light already on from direct visibility enters
+`pending_off` for the longer of the ordinary off delay and `sight_hold`
+(default six seconds). Repeated losses never restart that timer. A confirmed
+empty frame removes the extra hold. Clear evidence at the exact off
+deadline cancels the transition. Set `sight_hold=0` to keep only the
+ordinary off delay.
+
+### Other events
 
 An obstacle change:
 
@@ -144,6 +216,13 @@ at 1s reconcile_occupancy section=backyard count=2
 `count` must be non-negative. Reconciliation replaces the section's tokens
 deterministically at that timestamp, clears uncertainty, and immediately
 reevaluates blind-occupancy fixture demand.
+
+`at 1s restore_occupancy` checkpoints and restores occupancy at that timestamp.
+Optional `elapsed=2s` applies two seconds of downtime. The default is zero.
+Restored tokens become uncertain and lose transient track associations.
+The engine preserves entry order across a changed clock origin, accounts
+for downtime in outdoor expiry and reports zero evidence time for a
+sighting before this boot.
 
 An event time can be relative to the previous event:
 
@@ -188,12 +267,23 @@ The patch uses the current simulated world revision as its base. It is
 `committed` only when it meets the configured high-confidence policy; otherwise
 it remains `pending` or is `rejected`.
 
+`frames` and `viewpoints` accept nonnegative integers up to 2147483647.
+Zero represents insufficient evidence; negative or out-of-range counts are
+scenario errors.
+
 To verify the protected reconstruction allowlist, set `edit_kind` to `camera`,
 `section`, `portal`, `zone`, `fixture`, `entity`, or `label`; each must reject
 the complete patch. `edit_kind=voxel` represents an allowed reconstructed
 voxel patch.
 
-Undo the last committed reconstruction transaction:
+`edit_kind=surface polygon=0,0,0;3,0,0;3,3,0;0,3,0 normal=0,0,1`
+proposes a reconstructed structural surface named after the patch ID. Outlines
+must be finite, planar, and have nonzero area; concave polygons and either
+winding are supported. Degenerate outlines reject the entire patch.
+
+Use `undo_patch` when the current world snapshot was committed by reconstruction.
+An ordinary editor undo or redo can return to that snapshot. A manual edit
+at the same revision stays protected.
 
 ```text
 at 2s undo_patch
@@ -238,6 +328,10 @@ at 0 editor_entity id=workbench kind=furniture \
      min=1,0,1 max=2.5,0.9,1.7 locked=false
 ```
 
+`editor_entity` accepts `expect_rejected=true` to assert invalid persisted
+entity values are rejected without publishing a revision.
+
+
 `kind` accepts `hinged_door`, `sliding_panel`, `window`, `camera`,
 `light_zone`, `mirror`, `furniture`, `articulated`, or `person`. Setting `locked=true`
 makes deletion
@@ -257,6 +351,9 @@ atomically establishes the two-sided zone/fixture mapping.
 `editor_managed_remove` accepts `property`, `section`, `portal`, `camera`,
 `zone`, or `fixture`. Deletion clears dependent references in the same
 transaction so the remaining schema stays valid.
+`editor_camera_edit id=front-camera principal_x=nan expect_rejected=true`
+checks that invalid camera intrinsics are rejected without publishing an edit;
+finite principal-point edits use the same command without `expect_rejected`.
 
 Select a whole entity for a later delete:
 
@@ -331,6 +428,10 @@ at 20ms editor_extrude id=workbench face=3 distance=0.5
 
 Exact voxel editing, object deletion, and history are also injectable:
 
+Voxel positions must be finite and fit the signed 64-bit voxel-coordinate
+range at the selected precision. `editor_voxel` accepts `expect_rejected=true`
+to verify invalid coordinates leave the world and revision unchanged.
+
 ```text
 at 40ms editor_voxel op=add pos=0,0,0 semantic=structure
 at 50ms editor_voxel op=paint pos=0,0,0 semantic=furniture
@@ -338,12 +439,17 @@ at 60ms editor_voxel op=erase pos=0,0,0
 at 70ms editor_delete
 at 80ms editor_undo
 at 90ms editor_redo
+at 100ms editor_accept_save
 ```
 
 Voxel positions are world-space points addressed at base precision. `op`
 accepts `add`, `paint`, or `erase`; `semantic` is optional for add and required
 for paint. Supported semantics are `unknown`, `structure`, `door`, `window`,
 `fixture`, `furniture`, and `clutter`.
+
+`editor_accept_save` acknowledges the current immutable snapshot as a successful
+managed save without filesystem or network I/O. Use `editor_dirty` to check
+save/undo/redo/branch behavior on the same deterministic timeline.
 
 ## Assertions
 
@@ -361,6 +467,10 @@ Supported keys:
 | --- | --- |
 | `light` | `zone:off`, `zone:pending_on`, `zone:on`, or `zone:pending_off` |
 | `visible` | comma-separated exact set of zones, or `-` for none |
+| `sight` | `zone:clear`, `zone:blocked`, `zone:uncertain`, `zone:out_of_view` or `zone:empty` |
+| `blocker` | first obstacle on the representative segment as `zone:obstacle`, or `zone:-` |
+| `eye_source` | source of the selected sight evidence as `zone:camera`, or `zone:-` |
+| `evidence_at` | latest section observation time as `section:time`, or zero if unavailable |
 | `occupied` | comma-separated exact set of zones demanded by blind occupancy, or `-` |
 | `tracks` | fused target count |
 | `source` | at least one winning camera ID |
@@ -391,6 +501,7 @@ Supported keys:
 | `graphics_render_scale` | Effective render-scale percentage |
 | `graphics_fallback` | Whether any requested graphics field was normalized or fell back: `true` or `false` |
 | `editor_revision` | Current editor world revision |
+| `editor_dirty` | Whether the current snapshot differs from the accepted save: `true` or `false` |
 | `editor_entities` | Exact entity count |
 | `editor_managed_records` | Exact `property,sections,portals,cameras,zones,fixtures` counts |
 | `editor_light_mapping` | Whether both sides of a mapping agree: `zone:fixture:true|false` |
@@ -415,6 +526,14 @@ Supported keys:
 
 Use separate `expect` lines to assert two lights at the same timestamp.
 
+To inspect the same per-zone decisions as the native edge process, run
+`lumen_sim scenarios/20_sight_apertures.sim --trace /tmp/apertures.jsonl`.
+Each JSON record contains a `sight` object keyed by zone ID. It includes
+the policy, state, track and camera IDs and error bound. Available geometry
+includes `origin`, `target`, `blocker_id` and a `reflection` point for legacy
+mirror paths. The track position remains the contact for eye observations.
+A synthetic scenario never dispatches a hardware command.
+
 ## Useful recipes
 
 - Blink/dropout: emit `frame`, then look back before the off deadline.
@@ -428,15 +547,15 @@ Use separate `expect` lines to assert two lights at the same timestamp.
 - Indoor uncertainty: allow a blind indoor token to pass
   `uncertain_after`, assert that it remains counted, then
   `clear_occupancy` or `reconcile_occupancy`.
-- Restart/expiry behavior: native unit tests serialize checkpoints; scenario
-  14 exercises deterministic outdoor expiry with a short configured duration.
+- Restart/expiry behavior: scenario 13 uses `restore_occupancy` to verify
+  uncertainty and subsequent exits; scenario 14 exercises outdoor expiry,
+  including a zero-duration token at time zero and mixed indoor/outdoor fixtures.
 - Stale door map: keep a dynamic door active and observe through it.
 - Confirmed open door: set the obstacle inactive.
 - Mirror ghost: report a person whose camera-to-person segment crosses a mirror.
 - Rest activity: use `posture=sitting` with a `category=rest` zone.
-- Thin structure: use a zero-thickness obstacle for the legacy visibility
-  engine; use `SurfacePrimitive` for arbitrary polygonal geometry in
-  `lumen_world`.
+- Use `surface` for zero-thickness planar structures, including concave
+  outlines and slanted walls.
 - Reconstruction evidence: submit weak and strong `patch` events, then
   `undo_patch`.
 - Editor topology: create an entity, select a face, extrude it, then assert the
@@ -452,9 +571,12 @@ Use separate `expect` lines to assert two lights at the same timestamp.
   `editor_snap_axes` to verify one-, two-, or three-axis constraints.
 - Editor lock policy: create a locked entity, select it, issue `editor_delete`,
   and assert that it still exists.
-- Partial zone visibility: sample the closest point, center, corners, and face
-  centers so a narrow center obstruction cannot hide the exposed remainder.
-  `scenarios/08_person_zone_visibility.sim` also verifies multi-person union.
+- `scenarios/08_person_zone_visibility.sim` checks legacy volume samples
+  and multi-person union. `scenarios/19_eye_visibility.sim` compares ground
+  and eye origins, posture fields, uncertainty and conflicting cameras.
+- `scenarios/20_sight_apertures.sim` tests a concave wall and a 50 mm slot.
+  `scenarios/21_sight_uncertainty.sim` checks sensor loss, recovery and
+  exact off deadlines.
 - Path transport: combine `person_path` and `waypoint` declarations with
   playback controls and exact pose assertions.
 - Path visibility: `scenarios/10_person_path_visibility.sim` demonstrates
@@ -484,3 +606,7 @@ Use separate `expect` lines to assert two lights at the same timestamp.
   `scenarios/16_managed_editor_authoring.sim` proves that an empty v3 project
   can author every managed record, maintain two-sided light mappings, cascade
   camera/fixture/section references, and undo the result deterministically.
+- Fixture mapping union: `scenarios/18_fixture_mapping_union.sim` preserves
+  portable-engine compatibility for mappings declared from either side, OR
+  demand, and pending-off behavior when static relationships are compiled.
+  Managed activation continues to require reciprocal confirmed assignments.

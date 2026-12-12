@@ -20,6 +20,10 @@
 # and cannot affect core state. The TypeScript adapter may report unavailable,
 # current, available, staging, installing, or failed update state; none of those
 # states can enter this scenario.
+# Native oracle readiness acknowledgements and recoverable project-save journals
+# are also adapter behavior. They cannot advance virtual time or alter world
+# revisions: their process-startup and interrupted-write requirements are tested
+# in the native/edge suites while this scenario preserves the runtime boundary.
 # Keeping this fast makes filtered runs useful as a first check.
 world min=0,0,0 max=10,3,10
 camera id=desk_camera pos=1,2,5

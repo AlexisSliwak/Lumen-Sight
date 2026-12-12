@@ -1,117 +1,15 @@
 import ARKit
 import AVFoundation
 import CryptoKit
-import Flutter
 import Security
 import UIKit
 
-final class MobilePlatformBridge {
-  static func register(with messenger: FlutterBinaryMessenger) {
-    let vault = DeviceVault()
-    SecureCredentialBridge(messenger: messenger, vault: vault)
-    CaptureCryptoBridge(messenger: messenger, vault: vault)
-    CaptureBridge(messenger: messenger)
-  }
-}
+struct PlatformCall { let method: String; let arguments: Any? }
+typealias PlatformResult = (Any?) -> Void
+struct PlatformFailure { let code: String; let message: String?; let details: Any? }
 
-private final class SecureCredentialBridge {
-  private let vault: DeviceVault
 
-  init(messenger: FlutterBinaryMessenger, vault: DeviceVault) {
-    self.vault = vault
-    FlutterMethodChannel(
-      name: "dev.lumensight/secure_credentials",
-      binaryMessenger: messenger
-    ).setMethodCallHandler(handle)
-  }
-
-  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
-    do {
-      switch call.method {
-      case "read":
-        result(try vault.readString(key: try key(call)))
-      case "write":
-        guard
-          let arguments = call.arguments as? [String: Any],
-          let value = arguments["value"] as? String
-        else {
-          throw BridgeError.invalidArgument("Credential value is required.")
-        }
-        try vault.writeString(key: try key(call), value: value)
-        result(nil)
-      case "delete":
-        try vault.delete(key: try key(call))
-        result(nil)
-      case "clear":
-        try vault.clearCredentials()
-        result(nil)
-      default:
-        result(FlutterMethodNotImplemented)
-      }
-    } catch {
-      result(FlutterError(
-        code: "secure_store_failed",
-        message: error.localizedDescription,
-        details: nil
-      ))
-    }
-  }
-
-  private func key(_ call: FlutterMethodCall) throws -> String {
-    guard
-      let arguments = call.arguments as? [String: Any],
-      let key = arguments["key"] as? String,
-      key.range(of: #"^[a-z0-9_]{1,80}$"#, options: .regularExpression) != nil
-    else {
-      throw BridgeError.invalidArgument("Credential key is invalid.")
-    }
-    return key
-  }
-}
-
-private final class CaptureCryptoBridge {
-  private let vault: DeviceVault
-
-  init(messenger: FlutterBinaryMessenger, vault: DeviceVault) {
-    self.vault = vault
-    FlutterMethodChannel(
-      name: "dev.lumensight/capture_crypto",
-      binaryMessenger: messenger
-    ).setMethodCallHandler(handle)
-  }
-
-  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
-    do {
-      guard
-        let arguments = call.arguments as? [String: Any],
-        let input = (arguments["input"] as? FlutterStandardTypedData)?.data,
-        let associatedData =
-          (arguments["associated_data"] as? FlutterStandardTypedData)?.data
-      else {
-        throw BridgeError.invalidArgument("Crypto input is required.")
-      }
-      let output: Data
-      switch call.method {
-      case "encrypt":
-        output = try vault.encrypt(input, authenticatedBy: associatedData)
-      case "decrypt":
-        output = try vault.decrypt(input, authenticatedBy: associatedData)
-      default:
-        result(FlutterMethodNotImplemented)
-        return
-      }
-      result(FlutterStandardTypedData(bytes: output))
-    } catch {
-      result(FlutterError(
-        code: "capture_crypto_failed",
-        message: error.localizedDescription,
-        details: nil
-      ))
-    }
-  }
-}
-
-private final class DeviceVault {
+final class DeviceVault {
   private let credentialService = "dev.lumensight.mobile.credentials"
   private let keyService = "dev.lumensight.mobile.capture-key"
   private let keyAccount = "aes-gcm-v1"
@@ -226,36 +124,58 @@ private final class DeviceVault {
   }
 }
 
-private final class CaptureBridge: NSObject, FlutterStreamHandler,
+/// One reserved payload spans encoding, main dispatch, and asynchronous JS delivery.
+private final class CaptureFrameDelivery {
+  private let lock = NSLock()
+  private var captureID: String?
+  private weak var source: AnyObject?
+  private var frameID: String?
+
+  func start(captureID: String, source: AnyObject) {
+    lock.lock(); defer { lock.unlock() }
+    self.captureID = captureID; self.source = source; frameID = nil
+  }
+  func stop() {
+    lock.lock(); defer { lock.unlock() }
+    captureID = nil; source = nil; frameID = nil
+  }
+  func reserve(source: AnyObject) -> String? {
+    lock.lock(); defer { lock.unlock() }
+    guard captureID != nil, self.source === source, frameID == nil else { return nil }
+    let id = UUID().uuidString.lowercased(); frameID = id; return id
+  }
+  func release(frameID: String, captureID: String? = nil) {
+    lock.lock(); defer { lock.unlock() }
+    guard self.frameID == frameID,
+      captureID == nil || self.captureID == captureID else { return }
+    self.frameID = nil
+  }
+}
+
+final class CaptureBridge: NSObject,
   ARSessionDelegate, AVCaptureVideoDataOutputSampleBufferDelegate
 {
-  private let methodChannel: FlutterMethodChannel
-  private let eventChannel: FlutterEventChannel
   private let queue = DispatchQueue(label: "dev.lumensight.capture")
   private let ciContext = CIContext(options: [.cacheIntermediates: false])
-  private var eventSink: FlutterEventSink?
+  var eventSink: (([String: Any]) -> Bool)?
   private var captureID: String?
   private var sequence: UInt64 = 0
+  private let delivery = CaptureFrameDelivery()
+  // Only the capture queue reads or writes the encoding throttle.
   private var lastFrameNanoseconds: UInt64 = 0
+  private var lastFrameSource: AnyObject?
   private var arSession: ARSession?
   private var avSession: AVCaptureSession?
+  private var avOutput: AVCaptureVideoDataOutput?
 
-  init(messenger: FlutterBinaryMessenger) {
-    methodChannel = FlutterMethodChannel(
-      name: "dev.lumensight/capture",
-      binaryMessenger: messenger
-    )
-    eventChannel = FlutterEventChannel(
-      name: "dev.lumensight/capture_events",
-      binaryMessenger: messenger
-    )
-    super.init()
-    methodChannel.setMethodCallHandler(handle)
-    eventChannel.setStreamHandler(self)
-  }
-
-  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+  func handle(_ call: PlatformCall, result: @escaping PlatformResult) {
     switch call.method {
+    case "acknowledgeFrame":
+      if let args = call.arguments as? [String: Any],
+        let id = args["capture_id"] as? String, let frame = args["frame_id"] as? String {
+        delivery.release(frameID: frame, captureID: id)
+      }
+      result(nil)
     case "capabilities":
       result(capabilities())
     case "durableStoragePath":
@@ -276,7 +196,7 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
         try mutableBase.setResourceValues(values)
         result(base.path)
       } catch {
-        result(FlutterError(
+        result(PlatformFailure(
           code: "storage_unavailable",
           message: error.localizedDescription,
           details: nil
@@ -293,8 +213,13 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
       stop(state: "cancelled")
       result(nil)
     default:
-      result(FlutterMethodNotImplemented)
+      result(PlatformFailure(code: "unsupported_operation", message: "Unsupported capture operation.", details: nil))
     }
+  }
+
+  func invalidate() {
+    stop(state: "interrupted")
+    eventSink = nil
   }
 
   private func capabilities() -> [String: Any] {
@@ -313,7 +238,7 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
     } else if metricDepth {
       reason = "ARKit pose and metric scene depth are available."
     } else if pose {
-      reason = "ARKit pose is available; RGB frames use edge depth estimation."
+      reason = "ARKit provides pose. Depth estimation requires a configured controller."
     } else {
       reason = "AVFoundation RGB capture is available without pose or metric depth."
     }
@@ -321,12 +246,12 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
       "platform": "ios",
       "camera_available": camera,
       "pose_tracking_available": pose,
-      "depth_mode": metricDepth ? "metric" : (camera ? "estimated" : "unavailable"),
+      "depth_mode": metricDepth ? "metric" : (camera && pose ? "pose_only" : "unavailable"),
       "reason": reason,
     ]
   }
 
-  private func requestPermission(_ result: @escaping FlutterResult) {
+  private func requestPermission(_ result: @escaping PlatformResult) {
     switch AVCaptureDevice.authorizationStatus(for: .video) {
     case .authorized:
       result(true)
@@ -339,9 +264,9 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
     }
   }
 
-  private func startPass(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+  private func startPass(_ call: PlatformCall, result: @escaping PlatformResult) {
     guard captureID == nil else {
-      result(FlutterError(
+      result(PlatformFailure(
         code: "already_capturing",
         message: "A mapping pass is already active.",
         details: nil
@@ -349,7 +274,7 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
       return
     }
     guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
-      result(FlutterError(
+      result(PlatformFailure(
         code: "permission_denied",
         message: "Camera permission has not been granted.",
         details: nil
@@ -359,10 +284,13 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
     guard
       let arguments = call.arguments as? [String: Any],
       let requestedCaptureID = arguments["capture_id"] as? String,
-      !requestedCaptureID.isEmpty,
-      let firstSequence = arguments["first_sequence"] as? NSNumber
+      requestedCaptureID.range(of: #"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"#, options: .regularExpression) != nil,
+      let firstSequence = arguments["first_sequence"] as? NSNumber,
+      firstSequence.doubleValue >= 0,
+      firstSequence.doubleValue <= 9_007_199_254_740_990,
+      firstSequence.doubleValue.rounded(.down) == firstSequence.doubleValue
     else {
-      result(FlutterError(
+      result(PlatformFailure(
         code: "invalid_capture",
         message: "Capture ID and first sequence are required.",
         details: nil
@@ -371,7 +299,6 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
     }
     captureID = requestedCaptureID
     sequence = firstSequence.uint64Value
-    lastFrameNanoseconds = 0
     if ARWorldTrackingConfiguration.isSupported {
       let configuration = ARWorldTrackingConfiguration()
       if #available(iOS 14.0, *),
@@ -384,6 +311,7 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
       session.delegateQueue = queue
       session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
       arSession = session
+      delivery.start(captureID: requestedCaptureID, source: session)
       emitStatus(
         "capturing",
         detail: "ARKit is supplying real camera, pose, and supported depth frames."
@@ -400,7 +328,7 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
       result(nil)
     } catch {
       captureID = nil
-      result(FlutterError(
+      result(PlatformFailure(
         code: "camera_start_failed",
         message: error.localizedDescription,
         details: nil
@@ -432,15 +360,23 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
     }
     session.addOutput(output)
     session.commitConfiguration()
+    avOutput = output
     avSession = session
+    if let captureID { delivery.start(captureID: captureID, source: output) }
+    NotificationCenter.default.addObserver(self, selector: #selector(avCaptureFailed(_:)),
+      name: AVCaptureSession.runtimeErrorNotification, object: session)
+    NotificationCenter.default.addObserver(self, selector: #selector(avCaptureFailed(_:)),
+      name: AVCaptureSession.wasInterruptedNotification, object: session)
     queue.async { session.startRunning() }
   }
 
   func session(_ session: ARSession, didUpdate frame: ARFrame) {
     let nanoseconds = UInt64(frame.timestamp * 1_000_000_000)
-    guard shouldAccept(timestamp: nanoseconds) else { return }
+    guard shouldAccept(timestamp: nanoseconds, source: session),
+      let frameID = delivery.reserve(source: session) else { return }
     guard let rgb = jpeg(pixelBuffer: frame.capturedImage) else {
-      emitStatus("degraded", detail: "An ARKit camera frame could not be encoded.")
+      delivery.release(frameID: frameID)
+      emitStatus("degraded", detail: "An ARKit camera frame could not be encoded.", source: session)
       return
     }
     var depthData: Data?
@@ -460,6 +396,8 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
     let transform = frame.camera.transform
     let intrinsics = frame.camera.intrinsics
     emitFrame(
+      source: session,
+      frameID: frameID,
       rgb: rgb,
       depth: depthData,
       timestamp: nanoseconds,
@@ -487,13 +425,17 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
   ) {
     let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
     let nanoseconds = UInt64(CMTimeGetSeconds(timestamp) * 1_000_000_000)
-    guard shouldAccept(timestamp: nanoseconds),
-      let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+    guard shouldAccept(timestamp: nanoseconds, source: output),
+      let frameID = delivery.reserve(source: output) else { return }
+    guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
       let rgb = jpeg(pixelBuffer: pixelBuffer)
     else {
+      delivery.release(frameID: frameID)
       return
     }
     emitFrame(
+      source: output,
+      frameID: frameID,
       rgb: rgb,
       depth: nil,
       timestamp: nanoseconds,
@@ -508,12 +450,13 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
     )
   }
 
-  private func shouldAccept(timestamp: UInt64) -> Bool {
-    guard lastFrameNanoseconds == 0 ||
-      timestamp >= lastFrameNanoseconds + 200_000_000
-    else {
-      return false
+  private func shouldAccept(timestamp: UInt64, source: AnyObject) -> Bool {
+    if lastFrameSource !== source {
+      lastFrameSource = source
+      lastFrameNanoseconds = 0
     }
+    guard lastFrameNanoseconds == 0 || timestamp >= lastFrameNanoseconds + 200_000_000
+    else { return false }
     lastFrameNanoseconds = timestamp
     return true
   }
@@ -529,61 +472,96 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
   }
 
   private func emitFrame(
+    source: AnyObject,
+    frameID: String,
     rgb: Data,
     depth: Data?,
     timestamp: UInt64,
     metadata: [String: Any]
   ) {
-    guard let captureID else { return }
-    let frameSequence = sequence
-    sequence += 1
-    var event: [String: Any] = [
-      "type": "frame",
-      "capture_id": captureID,
-      "frame_id": UUID().uuidString.lowercased(),
-      "sequence": NSNumber(value: frameSequence),
-      "timestamp_ns": NSNumber(value: timestamp),
-      "rgb_bytes": FlutterStandardTypedData(bytes: rgb),
-      "metadata": metadata,
-    ]
-    if let depth {
-      event["depth_bytes"] = FlutterStandardTypedData(bytes: depth)
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let captureID = self.captureID, let sink = self.eventSink,
+        source === self.arSession || source === self.avOutput
+      else { self?.delivery.release(frameID: frameID); return }
+      let frameSequence = self.sequence
+      var event: [String: Any] = [
+        "type": "frame",
+        "capture_id": captureID,
+        "frame_id": frameID,
+        "sequence": NSNumber(value: frameSequence),
+        "timestamp_ns": NSNumber(value: timestamp),
+        "rgb_bytes": rgb.base64EncodedString(),
+        "metadata": metadata,
+      ]
+      if let depth { event["depth_bytes"] = depth.base64EncodedString() }
+      if sink(event) { self.sequence += 1 }
+      else { self.delivery.release(frameID: frameID) }
     }
-    DispatchQueue.main.async { [weak self] in self?.eventSink?(event) }
   }
 
-  private func stop(state: String) {
+  func session(_ session: ARSession, didFailWithError error: Error) {
+    fail(session, detail: "ARKit capture failed. Finish this pass and start again.")
+  }
+
+  func sessionWasInterrupted(_ session: ARSession) {
+    fail(session, detail: "ARKit capture was interrupted. Start a new mapping pass.")
+  }
+
+  private func fail(_ session: ARSession, detail: String) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.arSession === session else { return }
+      self.stop(state: "failed", detail: detail)
+    }
+  }
+
+  @objc private func avCaptureFailed(_ notification: Notification) {
+    guard let session = notification.object as? AVCaptureSession else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.avSession === session else { return }
+      self.stop(state: "failed", detail: "Camera capture was interrupted. Start a new mapping pass.")
+    }
+  }
+
+  deinit { NotificationCenter.default.removeObserver(self) }
+
+  private func stop(state: String, detail: String? = nil) {
+    let stoppedID = captureID
+    delivery.stop()
     arSession?.pause()
     arSession = nil
     if let avSession {
+      NotificationCenter.default.removeObserver(self,
+        name: AVCaptureSession.runtimeErrorNotification, object: avSession)
+      NotificationCenter.default.removeObserver(self,
+        name: AVCaptureSession.wasInterruptedNotification, object: avSession)
       queue.async { avSession.stopRunning() }
     }
     avSession = nil
+    avOutput = nil
     captureID = nil
-    emitStatus(state, detail: nil)
+    queue.async { [weak self] in self?.lastFrameSource = nil }
+    emitStatus(state, detail: detail, capture: stoppedID)
   }
 
-  private func emitStatus(_ state: String, detail: String?) {
-    var event: [String: Any] = ["type": "status", "state": state]
-    if let detail { event["detail"] = detail }
-    DispatchQueue.main.async { [weak self] in self?.eventSink?(event) }
+  private func emitStatus(_ state: String, detail: String?, capture: String? = nil,
+                          source: ARSession? = nil) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      // Encoding can complete after the originating session has been replaced.
+      if let source, self.arSession !== source { return }
+      var event: [String: Any] = ["type": "status", "state": state]
+      if let capture = capture ?? (source == nil ? nil : self.captureID) {
+        event["capture_id"] = capture
+      }
+      if let detail { event["detail"] = detail }
+      _ = self.eventSink?(event)
+    }
   }
 
-  func onListen(
-    withArguments arguments: Any?,
-    eventSink events: @escaping FlutterEventSink
-  ) -> FlutterError? {
-    eventSink = events
-    return nil
-  }
 
-  func onCancel(withArguments arguments: Any?) -> FlutterError? {
-    eventSink = nil
-    return nil
-  }
 }
 
-private enum BridgeError: LocalizedError {
+enum BridgeError: LocalizedError {
   case invalidArgument(String)
   case storage(String)
   case capture(String)

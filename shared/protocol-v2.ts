@@ -135,7 +135,8 @@ function edgeStatus(value: DomainEdgeStatus): import('./generated/lumen_v2.js').
     homeId: value.homeId,
     edgeId: value.edgeId ?? value.id ?? '',
     connected: value.online ?? value.state === 'online',
-    activeLease: value.state === 'online',
+    activeLease: value.state === 'online' || value.state === 'degraded',
+    leaseExpiresAtUnixMs: unixMilliseconds(value.leaseExpiresAt) || undefined,
     version: value.version ?? '',
     observedAtUnixMs: unixMilliseconds(value.lastSeen ?? value.lastSeenAt),
     diagnostic: value.state,
@@ -143,20 +144,20 @@ function edgeStatus(value: DomainEdgeStatus): import('./generated/lumen_v2.js').
 }
 
 function cameraStatus(value: DomainCameraStatus): CameraStatus {
-  const adapterValue = value as DomainCameraStatus & {
-    readonly cloudInferenceActive?: boolean;
-    readonly diagnostic?: string;
-  };
   return {
     homeId: value.homeId,
     cameraId: value.id,
     name: value.name,
     connection: cameraConnection(value.state),
     calibrated: value.calibrated,
+    eyeCalibrated: value.eyeCalibrated ?? undefined,
     cloudInferenceEnabled: value.cloudInferenceEnabled,
-    cloudInferenceActive: adapterValue.cloudInferenceActive ?? false,
-    observedAtUnixMs: unixMilliseconds(value.lastFrameAt),
-    diagnostic: adapterValue.diagnostic ?? '',
+    cloudInferenceActive: value.cloudInferenceActive ?? undefined,
+    observedAtUnixMs: unixMilliseconds(value.lastHealthAt),
+    lastFrameAtUnixMs: unixMilliseconds(value.lastFrameAt),
+    calibrationStatus: value.calibrationStatus,
+    calibrationError: value.calibrationError ?? undefined,
+    diagnostic: '',
   };
 }
 
@@ -171,6 +172,9 @@ function sectionOccupancy(value: DomainSectionOccupancy): SectionOccupancy {
     outdoorExpiryMonotonicMs: 0,
     classification: sectionClassification(value.classification),
     inferredOccupancyEnabled: value.inferredOccupancyEnabled,
+    uncertainCount: value.uncertainCount,
+    coverageUncertain: value.coverageUncertain,
+    coverage: value.coverage,
   };
 }
 
@@ -187,6 +191,8 @@ function lightRuntime(value: DomainLightRuntimeState): LightRuntimeState {
   return {
     homeId: value.homeId,
     lightId: value.id,
+    entityId: value.entityId,
+    managed: value.managed,
     name: value.displayName,
     desiredOn: value.desiredOn,
     reported: reportedLight(value.reportedState),
@@ -209,6 +215,10 @@ export function runtimeSnapshotMessage(
     configRevision: value.configRevision,
     eventSequence: value.eventSequence,
     lifecycle: homeLifecycle(value.lifecycle),
+    lifecycleStatus: value.lifecycleStatus ?? 'unconfirmed',
+    appliedLifecycle: value.appliedLifecycle ? homeLifecycle(value.appliedLifecycle) : undefined,
+    appliedConfigRevision: value.appliedConfigRevision ?? undefined,
+    lifecycleError: value.lifecycleError ?? undefined,
     edge: edgeStatus(value.edge),
     cameras: value.cameras.map(cameraStatus),
     occupancy: value.occupancy.map(sectionOccupancy),
@@ -455,10 +465,11 @@ function decodedCamera(value: CameraStatus): Record<string, unknown> {
     name: value.name,
     state: states[value.connection] ?? 'offline',
     calibrated: value.calibrated,
+    eyeCalibrated: value.eyeCalibrated ?? null,
     cloudFallbackAllowed: value.cloudInferenceEnabled,
-    cloudFallbackActive: value.cloudInferenceActive,
+    cloudFallbackActive: value.cloudInferenceActive ?? null,
     observedAt: value.observedAtUnixMs,
-    diagnostic: value.diagnostic,
+    lastFrameAt: value.lastFrameAtUnixMs,
   };
 }
 
@@ -506,6 +517,10 @@ function decodedOccupancy(value: SectionOccupancy): Record<string, unknown> {
     outdoor:
       value.classification ===
       SectionClassification.SECTION_CLASSIFICATION_OUTDOOR_PROPERTY,
+    inferredOccupancyEnabled: value.inferredOccupancyEnabled,
+    uncertainCount: value.uncertainCount,
+    coverageUncertain: value.coverageUncertain,
+    coverage: value.coverage,
     lastEvidenceMonotonicMs: value.lastEvidenceMonotonicMs,
     expiresMonotonicMs: value.outdoorExpiryMonotonicMs || undefined,
   };
@@ -552,6 +567,11 @@ function decodedEventPayload(
 
 function decodedRuntimeSnapshot(value: RuntimeSnapshot): Record<string, unknown> {
   return {
+    ...(value.lifecycleStatus === 'local_pause' &&
+        value.appliedLifecycle === HomeLifecycle.HOME_LIFECYCLE_SHADOW
+      ? {lifecycleStatus: 'local_pause', appliedLifecycle: 'shadow',
+        appliedConfigRevision: value.appliedConfigRevision}
+      : {}),
     cameras: value.cameras.map(decodedCamera),
     lights: value.lights.map(decodedLight),
     occupancy: value.occupancy.map(decodedOccupancy),
@@ -560,10 +580,10 @@ function decodedRuntimeSnapshot(value: RuntimeSnapshot): Record<string, unknown>
 }
 
 export function edgeEnvelopeToControlMessage(
-  bytes: Uint8Array,
+  input: Uint8Array | EdgeEnvelope,
   expectedEdgeId: string,
 ): Record<string, unknown> {
-  const envelope = EdgeEnvelope.decode(bytes);
+  const envelope = input instanceof Uint8Array ? EdgeEnvelope.decode(input) : input;
   if (envelope.edgeId !== expectedEdgeId) {
     throw new Error('Binary edge envelope is scoped incorrectly.');
   }
@@ -593,6 +613,11 @@ export function edgeEnvelopeToControlMessage(
     ) {
       throw new Error('Binary edge runtime event metadata is inconsistent.');
     }
+    const payload = decodedEventPayload(event);
+    if (payload && typeof payload === 'object' && 'homeId' in payload &&
+        payload.homeId !== envelope.homeId) {
+      throw new Error('Binary edge event payload is scoped incorrectly.');
+    }
     return {
       type: 'runtime_events',
       events: [
@@ -601,7 +626,7 @@ export function edgeEnvelopeToControlMessage(
           homeId: envelope.homeId,
           eventSequence: event.sequence,
           eventType: event.kind,
-          payload: decodedEventPayload(event),
+          payload,
           observedAt: event.emittedAtUnixMs,
         },
       ],
@@ -611,7 +636,11 @@ export function edgeEnvelopeToControlMessage(
     const snapshot = envelope.payload.value;
     if (
       snapshot.homeId !== envelope.homeId ||
-      snapshot.eventSequence !== envelope.sequence
+      snapshot.eventSequence !== envelope.sequence ||
+      (snapshot.edge && (snapshot.edge.homeId !== envelope.homeId ||
+        snapshot.edge.edgeId !== expectedEdgeId)) ||
+      [snapshot.cameras, snapshot.lights, snapshot.occupancy, snapshot.zones]
+        .some((rows) => rows.some((row) => row.homeId !== envelope.homeId))
     ) {
       throw new Error('Binary edge runtime snapshot metadata is inconsistent.');
     }

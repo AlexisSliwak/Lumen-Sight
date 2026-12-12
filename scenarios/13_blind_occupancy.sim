@@ -108,3 +108,29 @@ at 10500ms expect occupancy=blind-room:2 uncertain=blind-room:0 \
     light=blind-zone:on reason=blind-zone:blind_occupancy
 at 10600ms reconcile_occupancy section=blind-room count=0
 at 10600ms expect occupancy=blind-room:0 light=blind-zone:pending_off
+
+# Checkpoints restore anonymous occupancy, not evidence linking a fresh track
+# to an old person. A nearby sighting cannot clear that uncertainty.
+at 11s observe camera=cam-a actor=before-restore pos=3.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 11100ms observe camera=cam-a actor=before-restore pos=4.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 11100ms expect occupancy=blind-room:1 uncertain=blind-room:0
+at 11200ms restore_occupancy
+at 11300ms observe camera=cam-a actor=after-restore pos=4.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 11300ms expect occupancy=blind-room:1 uncertain=blind-room:1
+at 11400ms observe camera=cam-a actor=after-restore pos=3.4,1.6,2 \
+    gaze=-1,0,0 confidence=0.9 posture=walking
+at 11400ms expect occupancy=blind-room:0 occupancy_uncertain=blind-room:true
+
+# An operator count is evidence at the time it was recorded. Restoring a
+# checkpoint after downtime preserves its age and never confirms a new visit.
+at 12s reconcile_occupancy section=blind-room count=1
+at 12s expect occupancy=blind-room:1 evidence_at=blind-room:12s
+at 12500ms restore_occupancy elapsed=2s
+at 12500ms expect occupancy=blind-room:1 uncertain=blind-room:1 evidence_at=blind-room:10s
+at 13s restore_occupancy elapsed=20s
+at 13s expect occupancy=blind-room:1 uncertain=blind-room:1 evidence_at=blind-room:0
+at 14s clear_occupancy section=blind-room
+at 14s expect occupancy=blind-room:0 occupancy_uncertain=blind-room:false

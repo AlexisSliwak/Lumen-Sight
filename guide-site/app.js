@@ -48,7 +48,8 @@ const scenarios = {
 document.querySelectorAll("[data-copy]").forEach((button) => {
   button.setAttribute("aria-live", "polite");
   button.addEventListener("click", async () => {
-    const value = button.dataset.copy;
+    const value = button.dataset.copy || button.nextElementSibling?.textContent;
+    if (!value) return;
     try {
       await navigator.clipboard.writeText(value);
       button.textContent = "COPIED";

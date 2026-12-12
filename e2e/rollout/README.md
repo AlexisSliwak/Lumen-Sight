@@ -36,7 +36,24 @@ runtime state. It never includes a source URL, credential, token, or raw frame.
 Lights exist only after the signed fixture picker selection.
 
 Pairing material, access tokens, the edge private key, and the offline outbox
-are AES-256-GCM encrypted in `e2e/rollout/.runtime/`. That directory is ignored
-and removed after every run. Test credentials are never placed in a command
+are AES-256-GCM encrypted in `e2e/rollout/.runtime/project-<name>/`. The default
+Compose project name is `lumensight-rollout-e2e`. Set `COMPOSE_PROJECT_NAME`
+to a distinct rollout-only name for each concurrent run. Runs sharing a name
+also share a Docker stack, volumes, and state directory. Each project's state
+directory is ignored and removed after a successful teardown. Test credentials are never placed in a command
 argument or printed. Set `LUMEN_E2E_KEEP_STACK=1` only while debugging; remove
-the Compose project and `.runtime` directory immediately afterward.
+the Compose project and its corresponding state directory afterward.
+
+Interrupting the command stops its active Docker command and prevents later
+rollout phases from starting. Once this run owns its runtime directory, cleanup runs
+after the current command exits;
+interrupted runs exit unsuccessfully without printing the success message.
+`LUMEN_E2E_KEEP_STACK=1` also preserves the debug stack on interruption.
+Protocol listeners are attached before the WebSocket handshake completes, so
+an immediate ready frame is retained. Connection and close deadlines are
+disposed when their operation completes; failed connections are terminated.
+
+If Docker is unavailable or the initial Compose teardown fails, the runner
+leaves the previous runtime directory in place. If final teardown fails,
+the command exits unsuccessfully and preserves the state key and encrypted
+files for cleanup after Docker is available again.

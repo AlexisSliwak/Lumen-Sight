@@ -1,5 +1,16 @@
-packages: []
+packages:
+  - packaging/desktop
+
+injectWorkspacePackages: true
+
+catalog:
+  '@bufbuild/protobuf': 2.10.2
+  commander: 15.0.0
+  ink: 7.1.1
+  react: 19.2.7
+  ws: 8.23.1
 
 allowBuilds:
+  # Buf runs the native binary supplied by its lockfile-pinned platform package.
+  '@bufbuild/buf': false
   esbuild: true
-  grpc-tools: true

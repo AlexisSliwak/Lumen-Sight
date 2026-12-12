@@ -3,17 +3,18 @@ import { stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { extname, isAbsolute, join, relative, resolve } from "node:path";
 
-const root = resolve(process.argv[2] ?? ".");
+const root = resolve(process.argv[2] ?? "dist");
 const preferredPort = Number(process.env.PORT ?? 4173);
 const types = {
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
+  ".png": "image/png",
 };
 
 const server = createServer(async (request, response) => {
-  const requested = request.url === "/" ? "/index.html" : request.url;
-  const path = resolve(join(root, requested.split("?")[0]));
+  const requested = request.url.split("?")[0];
+  const path = resolve(join(root, requested === "/" ? "/index.html" : requested));
   const pathFromRoot = relative(root, path);
   if (pathFromRoot.startsWith("..") || isAbsolute(pathFromRoot)) {
     response.writeHead(403).end("Forbidden");
@@ -26,7 +27,14 @@ const server = createServer(async (request, response) => {
       "Content-Type": types[extname(path)] ?? "application/octet-stream",
       "Cache-Control": "no-cache",
     });
-    createReadStream(path).pipe(response);
+    if (request.method === "HEAD") {
+      response.end();
+      return;
+    }
+    const source = createReadStream(path);
+    source.once("error", () => response.destroy());
+    response.once("close", () => source.destroy());
+    source.pipe(response);
   } catch {
     response.writeHead(404).end("Not found");
   }

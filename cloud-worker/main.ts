@@ -7,6 +7,7 @@ import {createServer, type IncomingMessage, type ServerResponse} from 'node:http
 import {InferenceSession, Tensor} from 'onnxruntime-node';
 import {decryptFrame} from './frame-crypto.js';
 import {AdmissionError, WorkerAdmission} from './admission.js';
+import {workerListener} from './listener.js';
 import {
   decodeRtmoOutputs,
   prepareRtmoInput,
@@ -80,8 +81,7 @@ async function main(): Promise<void> {
   server.headersTimeout = positiveInteger('LUMEN_WORKER_HEADERS_TIMEOUT_MS', 10_000);
   server.keepAliveTimeout = 5_000;
   server.maxRequestsPerSocket = 100;
-  const host = process.env.LUMEN_WORKER_HOST ?? '0.0.0.0';
-  const port = Number(process.env.PORT ?? process.env.LUMEN_WORKER_PORT ?? 8080);
+  const {host, port} = workerListener();
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => resolve());
@@ -151,10 +151,11 @@ async function handle(
         });
         const detections = decodeRtmoOutputs(
           outputs,
-          encrypted.width,
-          encrypted.height,
         );
-        return send(response, 200, {detections});
+        return send(response, 200, {
+          home_id: encrypted.home_id, camera_id: encrypted.camera_id,
+          frame_sequence: encrypted.frame_sequence, detections,
+        });
       } finally {
         input.fill(0);
       }

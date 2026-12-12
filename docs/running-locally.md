@@ -1,46 +1,49 @@
 # Running LumenSight locally
 
 This is the executable source-checkout runbook for LumenSight 0.9.0. It
-covers the guide, durable control plane, CLI, native editor, Linux edge,
-Flutter app, cameras, Home Assistant lights, lifecycle, tests, and shutdown.
+covers the guide, durable control plane, desktop workspace and editor, Linux edge,
+React Native app, cameras, Home Assistant lights, lifecycle, tests, and shutdown.
 
-## Command forms
+## Open the app
 
-A source checkout does **not** install a `lumen` executable on `PATH`.
-
-| Context | Form | Behavior |
-| --- | --- | --- |
-| Source checkout | `pnpm dev -- <command>` | Runs the TypeScript CLI; use this below |
-| Built source | `pnpm start -- <command>` | Runs `dist/cli/main.js` |
-| Source dashboard | `pnpm dev` | Blocking Ink UI; open after login/home creation |
-| Installed package | `lumen <command>` | Launcher supplied by MSI/PKG/DEB/RPM |
+Launch **LumenSight** from the desktop archive or run `bash scripts/activate.sh`
+from a fresh source checkout. The helper builds and opens Electron. Select
+**Light study** for an isolated example or **Model editor** for an offline
+layout. The native editor installer can also launch **LumenSight Editor**
+directly. Its **Workspace** uses the same private account and property services.
 
 ## Choose a route
 
 | Goal | Steps | Requirements |
 | --- | --- | --- |
-| Hardware-free proof | 1-3 | Node 24, pnpm 11.5.1, Docker |
-| Desktop backend + CLI | 1, 2, 4, 5, 6, 10 | Bundled loopback HTTP backend |
-| Standalone editor demo | Steps 1-2, then `pnpm dev -- editor` | Git, CMake 3.22+, C++20, graphics dependencies |
+| Hardware-free proof | 1, root install in 2, 3 | Node 24, pnpm 11.5.1, Docker |
+| Desktop backend and app | 1, 2, 4, 5, 6, 10 | Docker Compose and OS keyring |
+| Standalone editor demo | Steps 1-2, then **Model editor** | Git, CMake 3.22+, C++20, graphics dependencies |
 | Managed editor | Real-property Steps 1-8 | Trusted control plane and bound property edge |
 | Real property | All ten | Trusted HTTPS control plane, Linux edge, RTMO, edge TLS, cameras, HA |
-| Android/iOS | Add mobile in 8 | Flutter 3.44.7 and platform toolchain |
+| Android/iOS | Add mobile in 8 | React Native 0.87.1 and platform toolchain |
 
-> The production edge and physical phone cannot use the bundled HTTP control
-> plane. Both require a reachable, trusted HTTPS/WSS origin. Use Railway or an
-> equivalent correctly trusted TLS deployment for a real property.
+The desktop stack serves the Linux controller through a dedicated HTTPS
+gateway. Use a trusted HTTPS/WSS deployment for a phone or separate host.
+The standalone development Compose stack exposes only loopback HTTP.
 
 ## 1. Check prerequisites
 
-From the repository root:
+Use Bash from the repository root. On Windows, use WSL for Linux builds with
+Linux tools and a graphical session. Windows CI runs the same Bash scripts
+with native build tools. Node 24, pnpm 11.5.1 and Git are required for a
+source build. Linux sign-in requires `secret-tool` and an unlocked Secret
+Service collection. The Electron sandbox requires a supported desktop session.
+Linux verification uses GTK 3, NSS, OpenSSL, `secret-tool`, `dbus-run-session`,
+`gnome-keyring-daemon` and Xvfb for a headless run. The account test creates
+a disposable keyring. Check tools in the environment running the build.
 
-```text
+```bash
 node --version
 pnpm --version
 docker compose version
 git --version
 cmake --version
-flutter --version
 ```
 
 Only check tools needed by your route. Choose `http://127.0.0.1:8787` for
@@ -50,43 +53,75 @@ desktop-only work, or a trusted `https://...` origin for a property.
 
 ## 2. Restore and prove the source runner
 
-```text
+```bash
 corepack enable
 corepack prepare pnpm@11.5.1 --activate
 pnpm install --frozen-lockfile
+pnpm --dir desktop install --frozen-lockfile
 pnpm --dir edge install --frozen-lockfile
 pnpm --dir cloud-worker install --frozen-lockfile
 pnpm --dir guide-site install --frozen-lockfile
-pnpm dev -- --version
-pnpm dev -- --help
+pnpm --dir mobile install --frozen-lockfile
+pnpm run typecheck
 ```
 
-Expected CLI version: `0.9.0`. Build native tools only for editor/simulator:
+For rollout alone, the frozen root install and Docker suffice. Go to Step 3.
+For interactive work, build the editor, desktop services, Electron and guide together. The
+helper prompts before installing missing build tools. Use `--accept-downloads`
+for unattended setup on a prepared build machine.
 
-```powershell
-# Windows
-./scripts/activate.ps1 -BuildOnly -AcceptDownloads
+```bash
+bash scripts/activate.sh
 ```
 
-```sh
-# macOS/Linux
-bash ./scripts/activate.sh --build-only --accept-downloads
+Keep the app open for Step 5. To build without opening it, add `--build-only`
+and start it later from the repository root with `pnpm start`. During UI
+development `pnpm dev` rebuilds the services and Electron before launching.
+
+On Linux, a fresh graphical build uses Autoconf, Automake, Autoconf Archive
+and the libtool development macros to build the pinned dependencies. Activation
+offers to install these through the system package manager when needed.
+
+If the checkout was moved, activation preserves the old native build under
+`build/managed/*.relocated.*`, then
+configures a fresh build using the new source path.
+
+Renderer diagnostics use the built `lumen_editor_native` executable:
+`--graphics-info` reports the device, and `--smoke-test --renderer=portable`
+or `--smoke-test --renderer=vulkan` exercises presentation. Both smoke modes
+check software triangle coverage for transparent shared edges. Vulkan requires
+a presentation-capable driver. The Linux build enables X11 and Wayland
+surfaces, and Linux CI exercises X11 on a virtual display. Smoke tests use the
+default docking layout and leave the operator's saved layout intact.
+
+For Vulkan failure cleanup, run a fresh smoke process with
+`LUMEN_VULKAN_SMOKE_FAILURE` set to each of `reset-pool`, `reset-fence`,
+`record-end`, `submit`, `present`, and `present-suboptimal`. These smoke-only injections verify that
+failed frame resources cannot be reused and submitted work drains before
+cleanup. Use a process-scoped variable after a Linux Debug build.
+
+```bash
+LUMEN_VULKAN_SMOKE_FAILURE=submit \
+  ./build/managed/debug/lumen_editor_native --smoke-test --renderer=vulkan
 ```
 
-Run and keep the guide open:
+Linux CI runs all six cases. They do not simulate a physical GPU disconnect
+or replace validation on other adapters.
 
-```text
+Open the packaged guide in **Application**. For guide development, start the separate guide server in a new terminal.
+
+```bash
 pnpm --dir guide-site dev
 ```
 
 Use its exact `LUMEN_GUIDE_READY` URL. Later commands run in new root
 terminals.
 
-**Gate:** the source CLI responds and the guide is open.
+**Gate:** the desktop workspace and guide open.
 
 ## 3. Optional hardware-free proof
 
-```text
+```bash
 pnpm run test:e2e:rollout
 ```
 
@@ -94,16 +129,34 @@ This owns its Docker stack. It creates two homes, drives simulated camera/HA
 events, checks blind occupancy and protocol-client parity, interrupts cloud,
 restarts the simulated property adapter, and verifies recovery.
 
-It does not launch Flutter, the native editor executable, the production edge
+It does not launch React Native, the native editor executable, the production edge
 image, RTMO, or physical devices.
 
 **Gate:** exit 0 and `LumenSight rollout E2E passed`.
 
 ## 4. Start the chosen control plane
 
+### Private desktop stack
+
+Choose **Services → This computer → Private stack → Start**. This uses
+Docker Compose with the matching GHCR images and encrypted per-installation
+settings. Sign Docker in to GHCR with package read access for private packages.
+Use one coordinator on port 8787 at a time. Confirm five running services
+and a healthy gateway. The local endpoint is `http://127.0.0.1:8787`.
+The Linux controller reaches a separate HTTPS loopback gateway. The optional
+inference worker stays stopped until you start it explicitly. A phone or
+separate host needs its own trusted HTTPS path to the same coordinator.
+
+For an existing Railway deployment use **Services → Railway** with a token
+scoped to the intended project and environment. The token lives in memory
+until disconnect or quit. This controls deployments independently of your
+LumenSight account. Enter the public coordinator URL under **Account**.
+See [Deployment](deployment.md) for operator-managed hosting and recovery.
+
+
 ### Desktop-only local backend
 
-```text
+```bash
 docker compose -f server/docker-compose.yml up --build -d --wait
 docker compose -f server/docker-compose.yml ps
 ```
@@ -128,84 +181,38 @@ TLS. Set final HTTPS `PUBLIC_URL` before account creation. Production requires
 `S3_FORCE_PATH_STYLE` when required. See [Deployment](deployment.md). Verify
 `PUBLIC_URL/readyz` from the workstation, phone network, and Linux edge host.
 
+For a reverse proxy, also set `LUMEN_TRUSTED_PROXIES` to its actual IP addresses
+or CIDR ranges so authentication limits distinguish clients. Leave it unset
+for direct local access; see the deployment reference for proxy requirements.
+
 **Gate:** the exact client origin returns 200 from `/readyz`.
 
 ## 5. Create the first Owner
 
-Set the same CLI-facing origin in this terminal.
+In **Account → Change server**, enter the verified control-plane address, including any path prefix. Choose **Create owner account** and enter an email, household name, and password of at least 12 characters. Add the setup key to your authenticator, save the recovery codes offline, and select **Verify enrollment**. If interrupted after saving the key, choose **Finish authenticator enrollment**.
 
-```powershell
-# Windows desktop example
-$env:LUMEN_CONTROL_URL = "http://127.0.0.1:8787"
-pnpm run owner:setup
-```
+## 6. Sign in and create a property
 
-```sh
-# macOS/Linux desktop example
-export LUMEN_CONTROL_URL=http://127.0.0.1:8787
-pnpm run owner:setup
-```
-
-Use the trusted HTTPS origin for a property. The interactive helper prompts for
-email, household, hidden 12+ character password, displays the authenticator
-secret and eight recovery codes once, then verifies a hidden TOTP. Save
-recovery codes offline before continuing.
-
-`LUMEN_CONTROL_URL` is non-secret and selects the CLI/Owner-helper control
-plane. Set it again in each new terminal. It differs from edge
-`LUMEN_CONTROL_PLANE_URL`.
-
-**Gate:** `Owner created and TOTP verified` and recovery codes are safe.
-
-## 6. Login and create the home
-
-Run authentication sequentially:
-
-```text
-pnpm dev -- login
-pnpm dev -- whoami
-pnpm dev -- homes list
-```
-
-Create the home once. PowerShell can capture the returned identifiers without
-an invalid angle-bracket placeholder:
-
-```powershell
-$created = pnpm dev -- homes create --name "Main property" --json | ConvertFrom-Json
-$homeId = $created.home.id
-$created.edge_pairing
-pnpm dev -- home status --home $homeId --json
-```
-
-On macOS/Linux, run creation once, copy `home.id` from its JSON, and set a
-shell convenience variable:
-
-```sh
-pnpm dev -- homes create --name "Main property" --json
-export HOME_ID=PASTE_HOME_ID_FROM_JSON
-pnpm dev -- home status --home "$HOME_ID" --json
-```
-
-1. `login` opens device authorization. Copy the CLI code into the page, enter
-   Owner email/password/TOTP, and wait for `Signed in as`.
-2. `whoami` must show email, household, and `owner`.
-3. `homes list` shows authorized homes.
-4. `homes create` creates and selects an empty schema-v3 `draft`. Record
-   `home_id`, initial pairing code, and expiry.
-5. strict `home status --home` proves the intended scope.
-
-Do not immediately run `homes select` or `edge pair`: creation already does
-both jobs. Use `edge pair` only if the original code expires or is lost.
-Desktop-only users may jump to Step 10.
-
-**Gate:** status succeeds, lifecycle is `draft`, pairing code is unexpired.
+Choose **Sign in** for an existing account. **Account details** shows your household memberships. In **Properties**, open an authorized property or choose **Create property**. Supply a household ID if you own several households. A new property starts as an empty draft. Choose **Generate edge code** for Step 7.
 
 ## 7. Claim edge, bind HA, select initial lights
 
-This needs the trusted HTTPS control plane. On the Linux edge:
+In **Controller**, use **Set up this computer** on the host running the
+private stack, or on a Docker host with a trusted remote coordinator. Select
+the pinned model and matching trusted TLS files. Host networking must be
+available. A LAN address makes the API listen on all IPv4 interfaces.
+Limit access to your trusted network. Use **Bind local edge** for an existing
+controller. After signing back in choose **Reconnect this computer** to
+restore a paired controller’s local binding. Grant UID 1200 read access
+to the mounted files without exposing the private key to other accounts.
 
-```text
-cp edge/.env.example edge/.env
+For a separate Linux edge, run the following from the checkout on the edge.
+Create the environment once and keep existing settings when updating.
+
+```bash
+if [[ ! -e edge/.env ]]; then
+  (umask 077; set -o noclobber; cat edge/.env.example > edge/.env)
+fi
 chmod 600 edge/.env
 ```
 
@@ -217,109 +224,56 @@ Replace every `CHANGE_ME` and every site-specific path or hostname. Core variabl
 | `LUMEN_EDGE_LOCAL_TOKEN` | High-entropy local-admin bearer token |
 | `LUMEN_CONTROL_PLANE_URL` | Trusted HTTPS origin as seen from the edge |
 | `LUMEN_EDGE_PAIRING_CODE` | One-time code from Step 6 |
+| `LUMEN_EDGE_EXPECTED_HOME_ID` | Guard for the selected property ID |
 | `LUMEN_RTMO_MODEL_PATH` | Host model path mounted by Compose |
-| `LUMEN_EDGE_HOST` / `PORT` | LAN bind and API port, normally `0.0.0.0:7341` |
-| `LUMEN_EDGE_TLS_CERT_PATH` / `KEY_PATH` | Trusted TLS pair for exact hostname |
+| `LUMEN_EDGE_HOST` / `LUMEN_EDGE_PORT` | LAN bind and API port, normally `0.0.0.0:7341` |
+| `LUMEN_EDGE_TLS_CERT_PATH` / `LUMEN_EDGE_TLS_KEY_PATH` | Trusted TLS pair for exact hostname |
 
 Verify RTMO:
 
-```text
+```bash
 sha256sum /path/to/rtmo-s-body7-640.onnx
 ```
 
 Expected:
 `d0703d40d19f3921da51ae725402d5fdae4d2478c7442072d3101bd396f370d8`.
 
-```text
+```bash
 docker compose --env-file edge/.env -f edge/compose.yaml up --build -d --wait
 docker compose --env-file edge/.env -f edge/compose.yaml logs --tail 50 edge
 ```
 
-On the authenticated Windows workstation, continue using `$homeId` from Step
-6 and set the exact hostname covered by the trusted edge certificate:
+In **Controller**, check the lease state. After a successful claim, remove the pairing code from the edge environment and recreate the container with its persistent volume.
 
-```powershell
-$edgeEndpoint = "https://CHANGE_ME_EDGE_HOST:7341"
-pnpm dev -- edge status --home $homeId
-```
-
-Wait for online. Remove the pairing code from `edge/.env`, recreate the
-container, and preserve `lumen-edge-data`.
-
-Bind without argv secrets:
-
-```powershell
-Get-Content C:\secure\edge-admin-token.txt -Raw | pnpm dev -- edge connect-local --token-stdin --home $homeId --endpoint $edgeEndpoint
-```
-
-```sh
-export EDGE_ENDPOINT=https://CHANGE_ME_EDGE_HOST:7341
-pnpm dev -- edge connect-local --token-stdin --home "$HOME_ID" --endpoint "$EDGE_ENDPOINT" < /secure/edge-admin-token
-```
-
-Create protected HA JSON:
-
-```json
-{"base_url":"http://ha.local:8123","access_token":"..."}
-```
-
-```powershell
-Get-Content C:\secure\ha.json -Raw | pnpm dev -- edge home-assistant --config-stdin --home $homeId
-```
-
-Select each initial light explicitly:
-
-```powershell
-pnpm dev -- lights candidates --home $homeId
-pnpm dev -- lights add --entity light.hall --name "Hall sconces" --home $homeId --json
-pnpm dev -- home shadow --home $homeId
-```
-
-Record light IDs. Actual HA telemetry is initialized, but fixtures remain
-unassigned/unmanaged. Cameras/reconstruction never create lights or zones.
-
-**Gate:** edge online, local binding and HA connected, candidates show actual
-state, light IDs recorded, lifecycle `shadow`.
+Choose **Bind local edge** and enter the trusted HTTPS address and local administrator token. Then **Connect Home Assistant** validates the HA URL and access token at the edge. In **Lights → Choose Home Assistant lights**, select each required entity with **Add fixture**. Record the fixture IDs for authoring. Choose **Overview → Request Shadow**.
 
 ## 8. Map and author
 
-This managed-property step requires the claimed and locally bound edge from
-Step 7. For a standalone native editor demo instead, run `pnpm dev -- editor`
-after Step 2 and do not pass `--home`.
+This step uses the claimed and bound edge from Step 7. For standalone layouts, choose **Model editor**.
 
-Run Flutter against the same trusted HTTPS control plane:
+Run the phone app and choose the same trusted HTTPS control origin at sign-in.
 
-```text
+```bash
 cd mobile
-flutter pub get
-flutter analyze
-flutter test
-flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOST
+pnpm install --frozen-lockfile
+pnpm run typecheck
+pnpm run lint
+pnpm test
+pnpm start
 ```
 
-`LUMEN_API_ENDPOINT` is non-secret and build-time. It must be reachable/trusted
-by the phone; host localhost is wrong. Replace `CHANGE_ME_CONTROL_PLANE_HOST`
-before running it.
+Keep Metro running. In a second `mobile/` terminal, use `pnpm android` to install
+on a connected Android device/emulator. For iOS on macOS, install pods and run
+`pnpm ios` as described in [Mobile](mobile.md). The configured HTTPS origin must
+be reachable and trusted by the phone; host localhost is wrong.
 
-In another repository-root PowerShell terminal, restore the Step 6 home ID:
-
-```powershell
-$homeId = "PASTE_HOME_ID_FROM_STEP_6"
-pnpm dev -- edge mobile-pair --home $homeId
-```
-
-The remaining workstation examples use this PowerShell `$homeId`. On
-macOS/Linux, use `"$HOME_ID"` from Step 6 in the same argument positions.
+Choose **Controller → Pair a phone** on the desktop. Keep the local address, code, and fingerprint in view.
 
 In the app, log in/select home, choose **Map -> Pair Local Edge**, enter the
 trusted edge endpoint/code, compare fingerprint, finish the guided pass, and
 wait for exact acknowledgements.
 
-Open the editor:
-
-```powershell
-pnpm dev -- editor --home $homeId
-```
+Open **Overview → Open property model** in the desktop workspace.
 
 Author/confirm in order:
 
@@ -338,100 +292,30 @@ read-only.
 
 ## 9. Commission cameras and finalize lights
 
-Protected ONVIF JSON:
+In **Cameras**, use **Discover cameras** and **Bind authored camera**. Supply the authored ID, real ONVIF or RTSP address, and required credentials. Choose the profile or allow automatic selection. ONVIF requests have a 10-second deadline and a 4 MiB response limit. Use **Calibrate** to request a local 640 × 640 still. Enter at least four floor correspondences and three measured points above the floor for eye-height calibration. Each row contains image X Y in pixels, world X Z in metres and the optional elevation Y. Supply floor height and the camera forward vector. Choose **reachable** for unobstructed eye-to-zone paths or **in_view** to also require measured viewing direction. Reopen **Cameras** to check reported health and calibration.
 
-```json
-{"source_address":"http://camera.lan/onvif/device_service","username":"...","password":"...","profile_token":"..."}
-```
-
-```powershell
-pnpm dev -- cameras discover --home $homeId
-Get-Content C:\secure\camera.json -Raw | pnpm dev -- cameras connect front-camera --name "Front camera" --profile T --source-stdin --home $homeId
-```
-
-Manual RTSP uses `rtsp(s)://` and `--profile manual`. Submit at least four real
-points; these values only demonstrate syntax:
-
-```powershell
-pnpm dev -- cameras calibrate front-camera --home $homeId --point 100,500,0,0 --point 500,500,2,0 --point 100,300,0,2 --point 500,300,2,2 --floor-y 0 --forward 0,-0.2,1
-pnpm dev -- cameras list --home $homeId --json
-```
-
-Calibration queues work. Poll until online/calibrated and confirm coverage.
-
-```powershell
-$lightId = "CHANGE_ME_LIGHT_ID"
-$zoneId = "CHANGE_ME_ZONE_ID"
-pnpm dev -- lights classify $lightId indoor --home $homeId
-pnpm dev -- lights assign $lightId --zone $zoneId --home $homeId
-pnpm dev -- lights list --home $homeId --json
-```
-
-Eligible backyard fixture only:
-
-```powershell
-pnpm dev -- lights classify $lightId outdoor_property --inferred-occupancy --home $homeId
-```
-
-Without `--inferred-occupancy`, blind outdoor demand stays disabled.
-`lights list` separates reported Actual from Desired.
-
-**Gate:** cameras online/calibrated with confirmed coverage; managed lights
-classified, assigned, and reporting telemetry.
+In **Lights → Manage fixture**, confirm indoor or outdoor classification and use **Assign zones** to select published zones. Enable management explicitly. Outdoor inferred occupancy and per-camera cloud inference require separate Owner consent.
 
 ## 10. Review, activate, operate, verify, stop
 
-> **Desktop-only route:** an unpaired local-development home remains `draft`.
-> Use the status, dashboard, verification, and shutdown parts of this step.
-> Skip edge, camera, light, shadow, and activation commands.
+A desktop-only property can stay in draft. For a real property, review cameras, reported and desired light states, occupancy, and the published world in shadow. An Owner selects **Overview → Activate** when readiness checks pass. **Request Shadow** queues a pause. **Pause locally** can reach a bound controller when the coordinator is unavailable. Verify the edge has applied the change, especially after an outage. Use **Force on**, **Force off**, or **Resume auto** for a specific light.
 
-Review in shadow:
+Before full verification, follow the [mobile build setup](mobile.md#build-and-launch)
+to prepare JDK 17 and install the Android SDK packages. Run both commands from
+the repository root.
 
-```powershell
-pnpm dev -- home status --home $homeId --json
-pnpm dev -- edge status --home $homeId
-pnpm dev -- cameras list --home $homeId
-pnpm dev -- lights list --home $homeId
-pnpm dev -- occupancy list --home $homeId
-```
-
-Resolve blockers, then activate:
-
-```powershell
-pnpm dev -- home activate --home $homeId
-```
-
-Activation requires current lifecycle `shadow`; a draft cannot jump active.
-Test rollback:
-
-```powershell
-pnpm dev -- home shadow --home $homeId
-```
-
-Reactivate only when intended. Open long-running clients separately:
-
-```powershell
-pnpm dev
-pnpm dev -- editor --home $homeId
-```
-
-Dashboard uses arrows/Enter and `Q`. CLI/editor/mobile should agree on
-revisions, cameras, occupancy, and every light's Actual/Desired/timestamp.
-
-Run verification separately:
-
-```text
+```bash
 pnpm run test:e2e:rollout
-./scripts/verify.ps1
+bash scripts/verify.sh
 ```
 
-`verify.ps1` does not include rollout. It may skip Docker, builds iOS only on
+`verify.sh` does not include rollout. It may skip Docker, builds iOS only on
 macOS, and skips real RTMO golden inference unless
 `LUMEN_RTMO_GOLDEN_MODEL_PATH` points to the verified model.
 
 Stop while preserving volumes:
 
-```text
+```bash
 docker compose -f server/docker-compose.yml down
 docker compose --env-file edge/.env -f edge/compose.yaml down
 ```
@@ -444,17 +328,16 @@ Add `--volumes` only for an intentional destructive reset.
 
 | Variable | Secret? | Meaning |
 | --- | --- | --- |
-| `LUMEN_CONTROL_URL` | No | CLI/Owner-helper control-plane origin |
-| `LUMEN_EDGE_LOCAL_TOKEN` | Yes | Local-edge admin fallback; stdin preferred |
-| `LUMEN_API_ENDPOINT` | No | Flutter build-time HTTPS control origin |
-| `NO_COLOR` | No | Color-free CLI output |
+| `LUMEN_CONTROL_URL` | No | Default desktop control-plane address |
+| `LUMEN_EDGE_LOCAL_TOKEN` | Yes | Local-edge administrator secret used for **Bind local edge** |
+| Mobile sign-in server | No | Trusted HTTPS coordinator URL, chosen while signed out |
 | `LUMEN_NATIVE_ROOT` / `LUMEN_GUIDE_ROOT` | No | Activation source overrides |
 
 ### Services
 
 Production control plane needs HTTPS `PUBLIC_URL`, signing secret, PostgreSQL,
 Redis, and complete S3 credentials. Edge values are in `edge/.env.example`.
-Camera URLs/passwords and HA tokens use protected stdin or edge secret storage,
+Camera URLs/passwords and HA tokens use private desktop fields and edge secret storage,
 never argv, project files, logs, traces, or crash reports.
 
 Optional cloud inference needs verified RTMO, X25519 private key, the full
@@ -464,11 +347,28 @@ accepts only HTTPS worker; the local HTTP worker profile needs TLS termination.
 ## Troubleshooting order
 
 1. Check exact control-plane `/readyz`.
-2. Check `LUMEN_CONTROL_URL` in this terminal.
-3. Run `whoami` and strict `home status --home <id> --json`.
+2. Check the address shown in **Account**.
+3. Open **Account details** and the selected property’s **Overview**.
 4. Check cloud edge status, then trusted local binding.
 5. Test camera/HA reachability from Linux edge, not workstation.
 6. Poll calibration; submission is not completion.
 7. Treat reported state/timestamp as physical truth, not Desired.
 8. Return to shadow before changing live topology/devices.
-9. Use `pnpm dev -- doctor`; set `NO_COLOR=1` for stable logs.
+9. Open **Application → Installation diagnostics**.
+
+CLI and mobile HTTP requests time out after 30 seconds across headers and body.
+Retry after checking the endpoint and connectivity; a timeout does not prove a
+mutation failed. Capture retries retain the capture ID; other mutation retries
+must reuse the original idempotency key when that operation supports one.
+
+On macOS, unlock the login keychain and retry any session read failure.
+An older entry may have been truncated or deny access to the new helper.
+If it remains unusable, quit all LumenSight processes. Securely move
+`~/Library/Application Support/io.lumensight.lumen/session.json` aside,
+or `nightly/session.json` under that folder for a nightly. Keep the vault
+and old keychain items intact. Sign back in and rebind the local controller.
+
+If the updater reports a leftover lock, it prints the exact path and whether
+the recorded owner process still exists. Stop all Lumen updaters before manually
+removing that file, then retry. Automatic stale-lock deletion is deliberately
+avoided because concurrent recovery can remove another updater's live lock.

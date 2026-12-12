@@ -1,0 +1,333 @@
+import {app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, session, shell, type Session} from 'electron';
+import {mkdtempSync, rmSync} from 'node:fs';
+import {readFile, readdir} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import type {Feed, HomeLiveConnectionState, RuntimeSnapshot, StudioReply, StudioState} from './contracts';
+import {ServiceDesk} from './services';
+
+const version = app.getVersion();
+const nightly = /^\d+\.\d+\.\d+-nightly\.\d{12}\.\d+$/u.test(version);
+const productName = nightly ? 'LumenSight Nightly' : 'LumenSight';
+const icon = join(__dirname, nightly ? 'icon-nightly.png' : 'icon-stable.png');
+app.setName(productName);
+if (process.platform === 'win32') app.setAppUserModelId(nightly ? 'io.lumensight.studio.nightly' : 'io.lumensight.studio');
+// The editor and its private services inherit the same release channel.
+if (nightly) {
+  process.env.LUMEN_RELEASE_CHANNEL = 'nightly';
+  app.setPath('userData', join(app.getPath('appData'), productName));
+} else delete process.env.LUMEN_RELEASE_CHANNEL;
+const packagedSmoke = process.argv.includes('--desktop-smoke-test');
+const testing = packagedSmoke || (!app.isPackaged && process.argv.includes('--verify-studio'));
+const profile = testing ? mkdtempSync(join(tmpdir(), 'lumensight-ui-')) : undefined;
+if (profile) {
+  app.setPath('userData', profile);
+  for (const name of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'HOME', 'APPDATA', 'LOCALAPPDATA']) {
+    process.env[name] = profile;
+  }
+  app.setPath('home', profile);
+  process.env.LUMEN_CONTROL_URL = 'http://127.0.0.1:8787';
+}
+
+app.enableSandbox();
+protocol.registerSchemesAsPrivileged([{scheme: 'lumen', privileges: {standard: true, secure: true}}]);
+const base = 'lumen://studio/';
+const lab = 'lumen://study/';
+const problems: string[] = [];
+let study: BrowserWindow | undefined;
+
+async function serve(partition: Session, studyOnly: boolean) {
+  partition.setPermissionRequestHandler((_contents, _permission, respond) => respond(false));
+  partition.setPermissionCheckHandler(() => false);
+  partition.on('will-download', event => event.preventDefault());
+  const origin = studyOnly ? lab : base;
+  const files = new Map<string, [string, string]>();
+  files.set(origin, [studyOnly ? 'study.html' : 'index.html', 'text/html; charset=utf-8']);
+  if (!studyOnly) {
+    files.set(base + 'mark.svg', ['mark.svg', 'image/svg+xml']);
+    files.set(base + 'room.css', ['room.css', 'text/css']);
+    files.set(base + 'room.js', ['room.js', 'text/javascript']);
+    for (const f of await readdir(__dirname)) {
+      if (/^[a-z0-9-]+\.woff2$/u.test(f)) files.set(base + f, [f, 'font/woff2']);
+    }
+  }
+  partition.webRequest.onBeforeRequest((request, respond) => respond({cancel: !files.has(request.url)}));
+  partition.protocol.handle('lumen', async request => {
+    const asset = files.get(request.url);
+    if (request.method !== 'GET' || !asset) return new Response(null, {status: 404});
+    return new Response(new Uint8Array(await readFile(join(__dirname, asset[0]))),
+      {headers: {'Content-Type': asset[1], 'X-Content-Type-Options': 'nosniff'}});
+  });
+}
+
+function windowFor(studyOnly: boolean): BrowserWindow {
+  const win = new BrowserWindow({
+    title: studyOnly ? productName + ' · Light study' : productName,
+    icon,
+    width: 1440, height: 938, useContentSize: true, backgroundColor: '#101617',
+    show: false, minWidth: testing ? 320 : 800, minHeight: 560,
+    webPreferences: {
+      partition: studyOnly ? 'study' : 'studio',
+      ...(studyOnly ? {} : {preload: join(__dirname, 'preload.cjs')}),
+      devTools: false, sandbox: true, nodeIntegration: false, contextIsolation: true,
+      webSecurity: true, backgroundThrottling: !testing, spellcheck: false,
+    },
+  });
+  win.setMenu(null);
+  // Both channels share the static HTML title. Keep the native channel label.
+  win.on('page-title-updated', event => event.preventDefault());
+  win.webContents.setWindowOpenHandler(() => ({action: 'deny'}));
+  win.webContents.on('will-navigate', event => event.preventDefault());
+  win.webContents.on('will-attach-webview', event => event.preventDefault());
+  if (testing) {
+    win.webContents.on('console-message', details => {
+      if (details.level === 'error') problems.push(details.message);
+    });
+    win.webContents.on('render-process-gone', (_event, details) => {
+      console.error(details.reason);
+      app.exit(1);
+    });
+  }
+  return win;
+}
+
+async function openStudy() {
+  if (study && !study.isDestroyed()) {
+    study.focus();
+    return;
+  }
+  const win = windowFor(true);
+  study = win;
+  win.once('closed', () => { study = undefined; });
+  await win.loadURL(lab);
+  if (!testing) win.show();
+}
+
+function string(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim() || value.length > 4096 || /[\r\n\0]/u.test(value)) {
+    throw new Error('Enter a valid selection.');
+  }
+  return value;
+}
+
+async function start() {
+  if (process.platform === 'darwin') app.dock?.setIcon(icon);
+  const {createDesktopRuntime, decodeDesktopRequest} = await import('../../dist/cli/desktop-service.js');
+  await Promise.all([serve(session.fromPartition('study'), true), serve(session.fromPartition('studio'), false)]);
+  const runtime = await createDesktopRuntime(undefined, async () => {
+    await shell.openExternal('https://github.com/AlexisSliwak/Lumen-Sight/releases' + (nightly ? '' : '/latest'));
+    return 'The download page opened in your browser. Verify SHA256SUMS before replacing the desktop application.';
+  });
+  if (version.split('-')[0] !== runtime.version) throw new Error('Desktop and engine versions disagree.');
+  const {workspace} = runtime;
+  const win = windowFor(false);
+  const desk = new ServiceDesk(win, runtime.paths.config, version);
+  let subscription: {stop(): void} | undefined;
+  let activeHome = '';
+  let connection: HomeLiveConnectionState = 'stopped';
+  let last: RuntimeSnapshot | undefined;
+  let latest: NodeJS.Timeout | undefined;
+  let monitor: {home: string; expires: number; read: ReturnTypeOfMonitor} | undefined;
+  type ReturnTypeOfMonitor = Awaited<ReturnType<ReturnType<typeof runtime.property>['openSightMonitor']>>;
+  function send(feed: Feed) {
+    if (activeHome === feed.home && !win.isDestroyed()) win.webContents.send('feed', feed);
+  }
+  function stop() {
+    activeHome = '';
+    connection = 'stopped';
+    monitor = undefined;
+    subscription?.stop();
+    subscription = undefined;
+    last = undefined;
+    clearTimeout(latest);
+    latest = undefined;
+  }
+  function watch(snapshot: RuntimeSnapshot) {
+    stop();
+    const home = snapshot.homeId;
+    activeHome = home;
+    last = snapshot;
+    subscription = runtime.property(home).streamHome(home, snapshot, {
+      onSnapshot(next) {
+        if (home !== activeHome) return;
+        last = next;
+        latest ??= setTimeout(() => {
+          latest = undefined;
+          if (last) send({type: 'snapshot', home, snapshot: last});
+        }, 75);
+      },
+      onState(state) {
+        if (home !== activeHome) return;
+        connection = state;
+        send({type: 'state', home, state});
+      },
+    });
+  }
+  function handle(channel: string, handler: (...values: unknown[]) => Promise<unknown>) {
+    let pending = false;
+    ipcMain.handle(channel, async (event, ...values: unknown[]): Promise<StudioReply<unknown>> => {
+      if (win.isDestroyed() || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame ||
+          event.senderFrame.url !== base) return {ok:false, message:'Open the desktop studio to continue.'};
+      if (pending) return {ok:false, message:'Wait for the current request to finish.'};
+      pending = true;
+      // Electron logs rejected IPC handlers, including the native stack. Send
+      // operator-facing failures as values and reject only inside the preload.
+      try { return {ok:true, value:await handler(...values)}; }
+      catch (error) {
+        return {ok:false, message:error instanceof Error ? error.message : 'Could not complete the request.'};
+      }
+      finally { pending = false; }
+    });
+  }
+  handle('workspace', async (input): Promise<StudioState> => {
+    const {key, home, target, fields} = decodeDesktopRequest(JSON.stringify(input));
+    const prior = workspace.lastSnapshot;
+    if (key === 'logout' || key === 'server') desk.forgetRailway();
+    try {
+      const page = await workspace.request(key, home, target, fields);
+      const snapshot = workspace.lastSnapshot;
+      if (!page.home || page.home !== activeHome) stop();
+      if (snapshot && (snapshot !== prior || !subscription)) {
+        // A live event may arrive while the overview HTTP response is in flight.
+        if (!last || last.homeId !== snapshot.homeId ||
+            (snapshot.eventSequence >= last.eventSequence && snapshot.configRevision >= last.configRevision &&
+             snapshot.worldRevision >= last.worldRevision)) watch(snapshot);
+      }
+      return {version, page, connection, ...(last && page.home === last.homeId ? {snapshot: last} : {})};
+    } catch (error) {
+      const page = workspace.failure(error instanceof Error ? error.message : 'Request failed.');
+      if (activeHome !== page.home) stop();
+      return {page, version, connection, ...(last ? {snapshot: last} : {})};
+    }
+  });
+  handle('plan', async id => runtime.property(string(id), true).localPlan(string(id)));
+  handle('sight', async id => {
+    const home = string(id);
+    const client = runtime.property(home, true);
+    if (!testing && !win.isVisible()) throw new Error('Return to the room to resume live sight.');
+    if (!monitor || monitor.home !== home || performance.now() >= monitor.expires) {
+      monitor = {home, expires: performance.now() + 55_000, read: await client.openSightMonitor(home)};
+    }
+    try { return await monitor.read(); }
+    catch (err) { monitor = undefined; throw err; }
+  });
+  // Read the coordinator and local controller in parallel. Each transport
+  // retains its own one-request limit.
+  handle('readiness', async id => runtime.property(string(id)).readiness(string(id), false));
+  handle('local-readiness', async id => {
+    try { return await runtime.property(string(id), true).readiness(string(id), true); }
+    catch (error) {
+      // An unbound remote Owner may request activation. A bound controller
+      // that fails to respond is a separate, blocking state.
+      if (error instanceof Error && 'code' in error && error.code === 'local_edge_binding_required') return null;
+      throw error;
+    }
+  });
+  handle('frame', async (id, camera) => {
+    if (!testing && !win.isVisible()) throw new Error('Reopen the camera to get a new frame.');
+    return runtime.property(string(id), true).calibrationFrame(string(id), string(camera));
+  });
+  handle('pause', async (id, revision) => {
+    if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
+      throw new Error('Review the latest local revision first.');
+    }
+    return runtime.property(string(id), true).localPause(string(id), revision);
+  });
+  handle('restore', async (id, revision, digest) => {
+    if (typeof revision !== 'number') throw new Error('Review the current world before restoring.');
+    return runtime.property(string(id), true).restoreWorld(string(id), revision, string(digest));
+  });
+  handle('inspect', async provider => desk.inspect(string(provider)));
+  handle('operate', async (provider, identity, id, revision, operation) =>
+    desk.operate(string(provider), string(identity), string(id), string(revision), string(operation)));
+  handle('railway', async token => desk.connectRailway(string(token)));
+  handle('forget', async () => desk.forgetRailway());
+  async function controllerOwner(home: string) {
+    const client = runtime.property(home, true);
+    if ((await client.homeStatus(home)).home.role !== 'owner' || runtime.property(home, true) !== client) {
+      throw new Error('Reopen this property with an Owner account.');
+    }
+    return {
+      coordinator: client.endpoint,
+      bind: async (endpoint: string, token: string) => {
+        if (runtime.property(home, true) !== client) throw new Error('The account changed. Reconnect the controller.');
+        await client.connectLocalEdge(home, endpoint, token);
+      },
+    };
+  }
+  handle('edge-setup', async (id, code, url) => {
+    const home = string(id);
+    const {coordinator, bind} = await controllerOwner(home);
+    await desk.setupEdge(home, coordinator, string(code), string(url), bind);
+  });
+  handle('edge-rebind', async id => {
+    const home = string(id);
+    const {coordinator, bind} = await controllerOwner(home);
+    await desk.rebind(home, coordinator, bind);
+  });
+  handle('open', async tool => {
+    switch (tool) {
+      case 'editor': return runtime.localEditor();
+      case 'guide': await runtime.guide.start(); return;
+      case 'railway': return shell.openExternal('https://railway.com/dashboard');
+      case 'study': return openStudy();
+      default: throw new Error('Unknown tool.');
+    }
+  });
+  win.once('closed', () => {
+    stop();
+    desk.forgetRailway();
+    study?.close();
+    void runtime.guide.stop().finally(() => app.quit());
+  });
+  await win.loadURL(base);
+  if (!testing) { win.show(); return; }
+  if (win.getTitle() !== productName || nativeImage.createFromPath(icon).isEmpty()) {
+    throw new Error('Desktop channel title or icon missing.');
+  }
+  if (packagedSmoke) {
+    const healthy = await win.webContents.executeJavaScript(`
+      (async () => {
+        await document.fonts.ready;
+        for (let step = 0; step < 150; step++) {
+          if (document.querySelector('.welcome .interior')) {
+            return location.href === 'lumen://studio/' && typeof process === 'undefined' &&
+              typeof require === 'undefined' && typeof window.lumen?.request === 'function' &&
+              document.querySelector('.logo img')?.naturalWidth > 0 && document.fonts.check('16px Manrope');
+          }
+          await new Promise(resolve => setTimeout(resolve, 40));
+        }
+        return false;
+      })()
+    `);
+    const label = await win.webContents.executeJavaScript("document.querySelector('.version')?.title");
+    const expectedVersion = process.env.LUMEN_RELEASE_TAG?.slice(1) || version;
+    if (!healthy || label !== expectedVersion || problems.length) {
+      throw new Error('Installed workspace failed its startup or release channel check.');
+    }
+    console.log('LumenSight desktop smoke passed.');
+    win.close();
+    return;
+  }
+  // The test script is deliberately absent from release archives.
+  const verify = require(join(__dirname, '..', 'tests', 'verify.cjs'));
+  await verify(win, problems, () => study);
+  win.close();
+}
+
+app.on('quit', () => {
+  if (profile) rmSync(profile, {force: true, recursive: true, maxRetries: 3});
+});
+if (!testing && !app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on('second-instance', () => {
+    const win = BrowserWindow.getAllWindows().find(w => w.webContents.getURL() === base);
+    if (win?.isMinimized()) win.restore();
+    win?.focus();
+  });
+  void app.whenReady().then(start).catch(error => {
+    if (testing) console.error(error);
+    else dialog.showErrorBox('LumenSight could not start', 'Check the desktop installation and try again.');
+    app.exit(1);
+  });
+}

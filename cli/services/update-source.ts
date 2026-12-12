@@ -2,7 +2,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {
   createReadStream,
   createWriteStream,
-  type Stats,
+  type BigIntStats,
 } from 'node:fs';
 import {
   lstat,
@@ -225,10 +225,10 @@ async function sha256(path: string): Promise<string> {
   return digest.digest('hex');
 }
 
-async function verifyArtifact(
+async function checkArtifactSize(
   path: string,
   artifact: ReleaseArtifact,
-): Promise<Stats> {
+): Promise<void> {
   const metadata = await stat(path);
   if (!metadata.isFile()) {
     throw new Error(`Update artifact is not a regular file: ${path}`);
@@ -238,16 +238,23 @@ async function verifyArtifact(
       `Update artifact size mismatch: expected ${artifact.size}, received ${metadata.size}.`,
     );
   }
-  const actualDigest = await sha256(path);
+}
+
+function checkArtifactDigest(actualDigest: string, artifact: ReleaseArtifact): void {
   if (actualDigest !== artifact.sha256.toLowerCase()) {
     throw new Error('Update artifact SHA-256 verification failed.');
   }
-  return metadata;
+}
+
+async function verifyArtifact(path: string, artifact: ReleaseArtifact): Promise<void> {
+  await checkArtifactSize(path, artifact);
+  checkArtifactDigest(await sha256(path), artifact);
 }
 
 export class DirectoryUpdateSource implements UpdateSource {
   readonly #root: string;
   readonly #preferredKinds: readonly InstallerKind[];
+  #availability: {verified?: {identity: string; metadata: BigIntStats}} = {};
 
   constructor(
     root: string,
@@ -288,6 +295,9 @@ export class DirectoryUpdateSource implements UpdateSource {
     platform: SupportedPlatform,
     arch: SupportedArch,
   ): Promise<UpdateCandidate | undefined> {
+    const availability = this.#availability;
+    const previouslyVerified = availability.verified;
+    delete availability.verified;
     parseStableSemver(currentVersion);
     const manifest = await this.#manifest();
     const compatibleReleases = manifest.releases
@@ -317,7 +327,22 @@ export class DirectoryUpdateSource implements UpdateSource {
 
     const segments = safeArtifactSegments(compatible.artifact.path);
     const sourcePath = await assertNoSymlink(this.#root, segments);
-    await verifyArtifact(sourcePath, compatible.artifact);
+    const identity = JSON.stringify([
+      sourcePath, compatible.release.version, compatible.artifact,
+    ]);
+    const before = await stat(sourcePath, {bigint: true});
+    // Availability polling may reuse one prior verification of an unchanged
+    // file. This is not an installation trust boundary: stage always hashes
+    // both the source and the copied installer again.
+    if (!before.isFile() || previouslyVerified?.identity !== identity ||
+        !sameArtifactMetadata(previouslyVerified.metadata, before)) {
+      await verifyArtifact(sourcePath, compatible.artifact);
+      const after = await stat(sourcePath, {bigint: true});
+      if (!sameArtifactMetadata(before, after)) {
+        throw new Error('Update artifact changed during verification. Retry the update check.');
+      }
+    }
+    availability.verified = {identity, metadata: before};
     return {
       version: compatible.release.version,
       artifact: compatible.artifact,
@@ -330,12 +355,15 @@ export class DirectoryUpdateSource implements UpdateSource {
     destinationDirectory: string,
     onProgress?: (progress: StageProgress) => void,
   ): Promise<string> {
+    // An already-running poll may finish after staging discovers corruption.
+    // Its result belongs to the previous cache and must not repopulate this one.
+    this.#availability = {};
     const segments = safeArtifactSegments(candidate.artifact.path);
     const sourcePath = await assertNoSymlink(this.#root, segments);
     if (sourcePath !== candidate.sourcePath) {
       throw new Error('Update artifact path changed after it was selected.');
     }
-    await verifyArtifact(sourcePath, candidate.artifact);
+    await checkArtifactSize(sourcePath, candidate.artifact);
 
     const versionDirectory = join(destinationDirectory, candidate.version);
     await mkdir(versionDirectory, {recursive: true});
@@ -344,22 +372,38 @@ export class DirectoryUpdateSource implements UpdateSource {
     let copiedBytes = 0;
     const totalBytes = candidate.artifact.size;
     try {
-      const reader = createReadStream(sourcePath);
-      reader.on('data', (chunk: string | Buffer) => {
-        copiedBytes += Buffer.byteLength(chunk);
-        onProgress?.({copiedBytes, totalBytes});
-      });
-      await pipeline(reader, createWriteStream(temporary, {flags: 'wx'}));
+      const digest = createHash('sha256');
+      await pipeline(
+        createReadStream(sourcePath),
+        async function* (chunks: AsyncIterable<Buffer>) {
+          for await (const chunk of chunks) {
+            copiedBytes += chunk.length;
+            if (copiedBytes > totalBytes) throw new Error('Update artifact grew during staging.');
+            digest.update(chunk);
+            if (copiedBytes < totalBytes) onProgress?.({copiedBytes, totalBytes});
+            yield chunk;
+          }
+        },
+        createWriteStream(temporary, {flags: 'wx'}),
+      );
+      checkArtifactDigest(digest.digest('hex'), candidate.artifact);
       await verifyArtifact(temporary, candidate.artifact);
-      await rm(destination, {force: true});
-      await rename(temporary, destination);
+      // Keep the previous verified artifact until replacement commits.
       onProgress?.({copiedBytes: totalBytes, totalBytes});
+      await rename(temporary, destination);
       return destination;
     } catch (error) {
+      this.#availability = {};
       await rm(temporary, {force: true}).catch(() => undefined);
       throw error;
     }
   }
+}
+
+function sameArtifactMetadata(left: BigIntStats, right: BigIntStats): boolean {
+  return left.dev === right.dev && left.ino === right.ino &&
+    left.size === right.size && left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs && left.mode === right.mode;
 }
 
 export const updateSourceLimits = {

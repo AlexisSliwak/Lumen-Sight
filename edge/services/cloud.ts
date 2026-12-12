@@ -1,4 +1,4 @@
-import {randomUUID} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import WebSocket from 'ws';
 import {
@@ -7,7 +7,9 @@ import {
   encodeEdgeControlMessage,
   encodeEdgeHello,
   encodeEdgeRuntimeEvent,
-  encodeEdgeRuntimeSnapshot,
+  encodeEdgeSnapshotMessages,
+  cameraTelemetry,
+  publicEventPayload,
 } from '../protocol-v2.js';
 import type {RuntimeSnapshot} from '../types.js';
 import type {EdgeStore} from './store.js';
@@ -19,12 +21,15 @@ export interface CloudLinkOptions {
   readonly reconnectBeforeMs?: number;
   readonly reconnectDelayMs?: number;
   readonly outboxBatchSize?: number;
+  readonly outboxAckTimeoutMs?: number;
   readonly heartbeatIntervalMs?: number;
   readonly allowInsecureTransport?: boolean;
+  readonly worldRequestTimeoutMs?: number;
 }
 
 interface CloudMessage {
   readonly type?: string;
+  readonly edge_id?: string;
   readonly outbox_ids?: number[];
   readonly command?: unknown;
   readonly home_id?: string;
@@ -37,6 +42,19 @@ interface CloudMessage {
   }>;
 }
 
+const MAX_ACK_IDS_PER_TRANSACTION = 128;
+
+interface OutboxDelivery {
+  readonly socket: WebSocket;
+  readonly pending: Map<number, number>;
+  readonly acknowledged: Set<number>;
+  ackTask?: NodeJS.Immediate;
+  sending: boolean;
+  requested: boolean;
+  replay: number;
+  timer?: NodeJS.Timeout;
+}
+
 export class CloudLink extends EventEmitter {
   readonly #store: EdgeStore;
   readonly #options: Required<CloudLinkOptions>;
@@ -45,7 +63,7 @@ export class CloudLink extends EventEmitter {
   #rotationTimer: NodeJS.Timeout | undefined;
   #heartbeatTimer: NodeJS.Timeout | undefined;
   #stopped = true;
-  #sending = false;
+  #delivery: OutboxDelivery | undefined;
 
   constructor(store: EdgeStore, options: CloudLinkOptions) {
     super();
@@ -67,9 +85,22 @@ export class CloudLink extends EventEmitter {
       reconnectBeforeMs: options.reconnectBeforeMs ?? 12 * 60 * 1000,
       reconnectDelayMs: options.reconnectDelayMs ?? 2000,
       outboxBatchSize: options.outboxBatchSize ?? 128,
+      outboxAckTimeoutMs: options.outboxAckTimeoutMs ?? 5000,
       heartbeatIntervalMs: options.heartbeatIntervalMs ?? 20_000,
       allowInsecureTransport,
+      worldRequestTimeoutMs: options.worldRequestTimeoutMs ?? 30_000,
     };
+    if (!Number.isSafeInteger(this.#options.outboxBatchSize) || this.#options.outboxBatchSize < 1) {
+      throw new Error('Cloud outbox batch size must be a positive integer.');
+    }
+    if (!Number.isSafeInteger(this.#options.outboxAckTimeoutMs) ||
+        this.#options.outboxAckTimeoutMs < 1 || this.#options.outboxAckTimeoutMs > 2_147_483_647) {
+      throw new Error('Cloud outbox acknowledgement timeout is invalid.');
+    }
+    if (!Number.isSafeInteger(this.#options.worldRequestTimeoutMs) ||
+        this.#options.worldRequestTimeoutMs < 1 || this.#options.worldRequestTimeoutMs > 2_147_483_647) {
+      throw new Error('Cloud world request timeout is invalid.');
+    }
     if (
       !Number.isSafeInteger(this.#options.heartbeatIntervalMs) ||
       this.#options.heartbeatIntervalMs < 10 ||
@@ -95,6 +126,7 @@ export class CloudLink extends EventEmitter {
     clearTimeout(this.#rotationTimer);
     clearTimeout(this.#heartbeatTimer);
     const socket = this.#socket;
+    this.#releaseDelivery();
     this.#socket = undefined;
     socket?.close(1000, 'edge shutdown');
   }
@@ -136,38 +168,54 @@ export class CloudLink extends EventEmitter {
         world_revision: snapshot.home.worldRevision,
         config_revision: snapshot.home.configRevision,
         snapshot: {
-          cameras: snapshot.cameras,
+          ...(snapshot.lifecycleStatus ? {
+            lifecycleStatus: snapshot.lifecycleStatus,
+            appliedLifecycle: snapshot.appliedLifecycle,
+            appliedConfigRevision: snapshot.appliedConfigRevision,
+          } : {}),
+          cameras: snapshot.cameras.map(cameraTelemetry),
           lights: snapshot.lights,
           occupancy: snapshot.occupancy,
+          zones: snapshot.zones,
         },
       });
       return;
     }
-    await new Promise<void>((resolve, reject) => {
-      socket.send(encodeEdgeRuntimeSnapshot(snapshot), {binary: true}, (error) =>
-        error ? reject(error) : resolve(),
-      );
-    });
+    for (const message of encodeEdgeSnapshotMessages(snapshot)) {
+      if (socket !== this.#socket || socket.readyState !== WebSocket.OPEN || this.#stopped) {
+        throw new Error('Snapshot delivery was interrupted.');
+      }
+      await new Promise<void>((resolve, reject) => {
+        socket.send(message, {binary: true}, error => error ? reject(error) : resolve());
+      });
+    }
+  }
+
+  #controlUrl(path: string): URL {
+    const endpoint = new URL(this.#options.endpoint);
+    endpoint.protocol = endpoint.protocol === 'wss:' ? 'https:' : 'http:';
+    const prefix = /^(.*)\/api\/v2\/events(?:\/edge)?\/?$/u.exec(endpoint.pathname)?.[1] ?? '';
+    endpoint.pathname = `${prefix}/api/v2/${path}`;
+    endpoint.search = '';
+    endpoint.hash = '';
+    return endpoint;
   }
 
   async fetchWorld(homeId: string): Promise<Uint8Array> {
-    const endpoint = new URL(this.#options.endpoint);
-    endpoint.protocol = endpoint.protocol === 'wss:' ? 'https:' : 'http:';
-    endpoint.pathname =
-      `/api/v2/homes/${encodeURIComponent(homeId)}/world`;
-    endpoint.search = '';
-    endpoint.hash = '';
+    const endpoint = this.#controlUrl(`homes/${encodeURIComponent(homeId)}/world`);
     const response = await fetch(endpoint, {
       headers: {
         authorization: `Bearer ${this.#options.sessionToken}`,
         'x-lumen-edge-id': this.#options.edgeId,
         accept: 'application/octet-stream',
       },
+      signal: AbortSignal.timeout(this.#options.worldRequestTimeoutMs),
     });
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       throw new Error(`World snapshot download failed with HTTP ${response.status}.`);
     }
-    return new Uint8Array(await response.arrayBuffer());
+    return await boundedWorldResponse(response, 64 * 1024 * 1024);
   }
 
   async uploadWorld(
@@ -185,13 +233,9 @@ export class CloudLink extends EventEmitter {
     if (content.byteLength === 0 || content.byteLength > 64 * 1024 * 1024) {
       throw new Error('World snapshot size is invalid.');
     }
-    const endpoint = new URL(this.#options.endpoint);
-    endpoint.protocol = endpoint.protocol === 'wss:' ? 'https:' : 'http:';
-    endpoint.pathname =
-      `/api/v2/edges/${encodeURIComponent(this.#options.edgeId)}` +
-      `/homes/${encodeURIComponent(homeId)}/world`;
-    endpoint.search = '';
-    endpoint.hash = '';
+    const endpoint = this.#controlUrl(
+      `edges/${encodeURIComponent(this.#options.edgeId)}/homes/${encodeURIComponent(homeId)}/world`,
+    );
     const response = await fetch(endpoint, {
       method: 'PUT',
       headers: {
@@ -204,13 +248,16 @@ export class CloudLink extends EventEmitter {
         content_base64: Buffer.from(content).toString('base64'),
         expected_world_revision: expectedWorldRevision,
       }),
+      signal: AbortSignal.timeout(this.#options.worldRequestTimeoutMs),
     });
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       throw new Error(
         `World snapshot upload failed with HTTP ${response.status}.`,
       );
     }
-    const value = await response.json() as Record<string, unknown>;
+    const value = JSON.parse(Buffer.from(await boundedWorldResponse(response, 64 * 1024))
+      .toString('utf8')) as Record<string, unknown>;
     const digest = value.digest;
     const revision = value.world_revision ?? value.worldRevision;
     if (
@@ -220,6 +267,10 @@ export class CloudLink extends EventEmitter {
       !Number.isSafeInteger(revision)
     ) {
       throw new Error('World snapshot upload returned an invalid receipt.');
+    }
+    if (digest !== createHash('sha256').update(content).digest('hex') ||
+        revision !== expectedWorldRevision + 1) {
+      throw new Error('World snapshot receipt does not match the submitted content and revision.');
     }
     return {digest, worldRevision: revision};
   }
@@ -237,6 +288,10 @@ export class CloudLink extends EventEmitter {
       },
     );
     this.#socket = socket;
+    const delivery: OutboxDelivery = {
+      socket, pending: new Map(), acknowledged: new Set(), sending: false, requested: false, replay: 0,
+    };
+    this.#delivery = delivery;
     socket.on('open', () => {
       if (socket !== this.#socket || this.#stopped) return;
       this.emit('connected');
@@ -297,11 +352,16 @@ export class CloudLink extends EventEmitter {
         }
       }
       if (message.type === 'outbox_ack') {
-        this.#store.acknowledgeEvents(message.outbox_ids ?? []);
-        void this.#flush();
+        if (Array.isArray(message.outbox_ids)) this.#queueAcknowledgements(delivery, message.outbox_ids);
       } else if (message.type === 'command') {
         this.emit('command', message);
       } else if (message.type === 'edge_ready') {
+        if (message.edge_id !== this.#options.edgeId || !Array.isArray(message.homes) ||
+            message.homes.some(home => typeof home?.home_id !== 'string' || !home.home_id ||
+              !Number.isSafeInteger(home.expected_sequence) || home.expected_sequence < 1)) {
+          this.emit('diagnostic', 'Cloud readiness notification is invalid for this edge.');
+          return;
+        }
         this.emit('edge-ready', message);
       } else if (message.type === 'resync_required') {
         this.emit('resync-required', message.home_id, message.expected_sequence);
@@ -310,7 +370,13 @@ export class CloudLink extends EventEmitter {
       } else if (message.type === 'edge_error') {
         this.emit('diagnostic', 'Cloud rejected an edge control message.');
       } else if (message.type === 'runtime_snapshot_ack') {
+        this.#commitAcknowledgements(delivery);
+        delivery.pending.clear();
+        delivery.replay += 1;
         this.emit('runtime-snapshot-ack', message.home_id);
+        // The snapshot covers a compacted sequence gap. Replay the retained
+        // rows now so exact-ID acknowledgements can drain them even when idle.
+        void this.#flush();
       }
     });
     socket.on('error', (error) => {
@@ -318,13 +384,17 @@ export class CloudLink extends EventEmitter {
         this.emit('diagnostic', error.message);
       }
     });
-    socket.on('close', () => {
+    socket.on('close', code => {
       if (socket !== this.#socket) return;
       clearTimeout(this.#rotationTimer);
       clearTimeout(this.#heartbeatTimer);
       this.#socket = undefined;
-      this.#sending = false;
+      this.#releaseDelivery();
       this.emit('disconnected');
+      if (code === 4403) {
+        this.emit('lease-revoked');
+        return;
+      }
       if (!this.#stopped) {
         this.#reconnectTimer = setTimeout(
           () => this.#connect(),
@@ -332,6 +402,45 @@ export class CloudLink extends EventEmitter {
         );
       }
     });
+  }
+
+  #queueAcknowledgements(delivery: OutboxDelivery, ids: readonly number[]): void {
+    let received = false;
+    for (const id of ids) {
+      if (!Number.isSafeInteger(id) || id < 1) continue;
+      received = true;
+      delivery.acknowledged.add(id);
+      if (delivery.acknowledged.size === MAX_ACK_IDS_PER_TRANSACTION) this.#commitAcknowledgements(delivery);
+    }
+    if (!received || delivery.ackTask) return;
+    delivery.ackTask = setImmediate(() => {
+      if (this.#delivery !== delivery) return;
+      this.#commitAcknowledgements(delivery);
+      void this.#flush();
+    });
+  }
+
+  #commitAcknowledgements(delivery: OutboxDelivery): void {
+    clearImmediate(delivery.ackTask);
+    delete delivery.ackTask;
+    if (!delivery.acknowledged.size) return;
+    const ids = [...delivery.acknowledged];
+    delivery.acknowledged.clear();
+    try {
+      this.#store.acknowledgeEvents(ids);
+      for (const id of ids) delivery.pending.delete(id);
+    } catch (error) {
+      // The transaction rolled back. Its outstanding IDs retain their retry deadlines.
+      this.emit('diagnostic', error instanceof Error ? error.message : 'Cloud outbox acknowledgement failed.');
+    }
+  }
+
+  #releaseDelivery(): void {
+    const delivery = this.#delivery;
+    if (!delivery) return;
+    this.#delivery = undefined;
+    clearTimeout(delivery.timer);
+    this.#commitAcknowledgements(delivery);
   }
 
   #scheduleHeartbeat(socket: WebSocket): void {
@@ -358,12 +467,7 @@ export class CloudLink extends EventEmitter {
       return;
     }
     try {
-      const endpoint = new URL(this.#options.endpoint);
-      endpoint.protocol = endpoint.protocol === 'wss:' ? 'https:' : 'http:';
-      endpoint.pathname =
-        `/api/v2/edges/${encodeURIComponent(this.#options.edgeId)}/heartbeat`;
-      endpoint.search = '';
-      endpoint.hash = '';
+      const endpoint = this.#controlUrl(`edges/${encodeURIComponent(this.#options.edgeId)}/heartbeat`);
       const response = await fetch(endpoint, {
         method: 'POST',
         headers: {
@@ -380,6 +484,7 @@ export class CloudLink extends EventEmitter {
           ),
         ),
       });
+      if (this.#stopped || socket !== this.#socket || socket.readyState !== WebSocket.OPEN) return;
       if (!response.ok) {
         this.emit(
           'diagnostic',
@@ -393,6 +498,7 @@ export class CloudLink extends EventEmitter {
       }
       this.emit('heartbeat');
     } catch (error) {
+      if (this.#stopped || socket !== this.#socket || socket.readyState !== WebSocket.OPEN) return;
       this.emit(
         'diagnostic',
         error instanceof Error
@@ -405,46 +511,94 @@ export class CloudLink extends EventEmitter {
   }
 
   async #flush(): Promise<void> {
-    const socket = this.#socket;
-    if (this.#sending || !socket || socket.readyState !== WebSocket.OPEN) return;
-    this.#sending = true;
+    const delivery = this.#delivery;
+    if (!delivery || delivery.socket.readyState !== WebSocket.OPEN || this.#stopped) return;
+    delivery.requested = true;
+    if (delivery.sending) return;
+    delivery.sending = true;
+    clearTimeout(delivery.timer);
+    let retryAt: number | undefined;
     try {
-      const events = this.#store.pendingEvents(this.#options.outboxBatchSize);
-      if (events.length === 0) return;
-      if (socket.protocol === EDGE_PROTOBUF_SUBPROTOCOL) {
-        for (const event of events) {
-          const home = this.#store.home(event.homeId);
-          if (!home) continue;
+      do {
+        delivery.requested = false;
+        const replay = delivery.replay;
+        // The server queues 64 messages per socket. Each protobuf event is a message;
+        // reserve headroom for the hello, command results and snapshot recovery.
+        const protobuf = delivery.socket.protocol === EDGE_PROTOBUF_SUBPROTOCOL;
+        const window = protobuf ? Math.min(this.#options.outboxBatchSize, 32) : this.#options.outboxBatchSize;
+        const events = this.#store.pendingEvents(window);
+        const retained = new Set(events.map(event => event.id));
+        // Compaction can remove telemetry without a remote acknowledgement.
+        for (const id of delivery.pending.keys()) {
+          if (!retained.has(id)) delivery.pending.delete(id);
+        }
+        const now = performance.now();
+        const unsent = events.filter(event => (delivery.pending.get(event.id) ?? 0) <= now);
+        if (protobuf) {
+          for (const event of unsent) {
+            if (delivery !== this.#delivery || replay !== delivery.replay || this.#stopped) break;
+            const home = this.#store.home(event.homeId);
+            if (!home) continue;
+            delivery.pending.set(event.id, performance.now() + this.#options.outboxAckTimeoutMs);
+            await new Promise<void>((resolve, reject) => {
+              delivery.socket.send(encodeEdgeRuntimeEvent(event, this.#options.edgeId, home),
+                {binary: true}, error => error ? reject(error) : resolve());
+            });
+          }
+        } else if (unsent.length > 0) {
+          for (const event of unsent) delivery.pending.set(event.id, now + this.#options.outboxAckTimeoutMs);
           await new Promise<void>((resolve, reject) => {
-            socket.send(
-              encodeEdgeRuntimeEvent(event, this.#options.edgeId, home),
-              {binary: true},
-              (error) => (error ? reject(error) : resolve()),
-            );
+            delivery.socket.send(JSON.stringify({
+              type: 'runtime_events',
+              events: unsent.map(event => ({
+                outbox_id: event.id, home_id: event.homeId, event_sequence: event.sequence,
+                event_type: event.kind, payload: publicEventPayload(event.kind, event.payload),
+                observed_at: event.createdAt,
+              })),
+            }), error => error ? reject(error) : resolve());
           });
         }
-      } else {
-        await new Promise<void>((resolve, reject) => {
-          socket.send(JSON.stringify({
-            type: 'runtime_events',
-            events: events.map((event) => ({
-              outbox_id: event.id,
-              home_id: event.homeId,
-              event_sequence: event.sequence,
-              event_type: event.kind,
-              payload: JSON.parse(event.payload) as unknown,
-              observed_at: event.createdAt,
-            })),
-          }), (error) => error ? reject(error) : resolve());
-        });
-      }
+      } while (delivery.requested && delivery === this.#delivery && !this.#stopped);
     } catch (error) {
-      this.emit(
-        'diagnostic',
-        error instanceof Error ? error.message : 'Cloud outbox send failed.',
-      );
+      retryAt = performance.now() + this.#options.outboxAckTimeoutMs;
+      if (delivery === this.#delivery && !this.#stopped) {
+        this.emit('diagnostic', error instanceof Error ? error.message : 'Cloud outbox send failed.');
+      }
     } finally {
-      this.#sending = false;
+      delivery.sending = false;
+      if (delivery === this.#delivery && !this.#stopped &&
+          (delivery.pending.size > 0 || delivery.requested || retryAt !== undefined)) {
+        let deadline = retryAt ?? Infinity;
+        if (retryAt === undefined) {
+          for (const value of delivery.pending.values()) deadline = Math.min(deadline, value);
+        }
+        delivery.timer = setTimeout(() => {void this.#flush();}, Math.max(1, deadline - performance.now()));
+        delivery.timer.unref();
+      }
     }
+  }
+
+}
+
+async function boundedWorldResponse(response: Response, maximumBytes: number): Promise<Uint8Array> {
+  if (Number(response.headers.get('content-length')) > maximumBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error('Cloud world response exceeds its byte limit.');
+  }
+  const reader = response.body?.getReader();
+  if (!reader) return new Uint8Array();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) return Buffer.concat(chunks, length);
+      length += chunk.value.byteLength;
+      if (length > maximumBytes) throw new Error('Cloud world response exceeds its byte limit.');
+      chunks.push(chunk.value);
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
   }
 }

@@ -1,13 +1,80 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
+import {createServer} from 'node:http';
+import {once} from 'node:events';
 import {chooseInferenceProfile} from '../runtime.js';
 import {CameraAuthenticationError} from '../services/camera-errors.js';
 import {
   onvifResponseFailure,
   parseProbeMatches,
   parseProfiles,
+  OnvifClient,
 } from '../services/onvif.js';
+
+test('ONVIF bounds stalled and oversized bodies and honors cancellation', async () => {
+  let mode = 'stall';
+  let requests = 0;
+  const server = createServer((_request, response) => {
+    requests += 1;
+    response.writeHead(200);
+    if (mode === 'large') {
+      response.end('x'.repeat(4 * 1024 * 1024 + 1));
+    } else if (mode === 'healthy') {
+      response.end('<XAddr>http://camera/media</XAddr>');
+    } else {
+      response.write('<Envelope>');
+      const timer = setInterval(() => response.write(' '), 10);
+      response.once('close', () => clearInterval(timer));
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const client = new OnvifClient(`http://127.0.0.1:${address.port}`, {username: 'user', password: 'secret'}, {requestTimeoutMilliseconds: 200});
+  try {
+    await assert.rejects(client.mediaEndpoints());
+    mode = 'large';
+    await assert.rejects(client.mediaEndpoints(), /accepted size/);
+    const controller = new AbortController();
+    controller.abort();
+    const previous = requests;
+    await assert.rejects(client.mediaEndpoints(controller.signal));
+    assert.equal(requests, previous);
+    mode = 'stall';
+    const interrupted = new AbortController();
+    const cancellation = setTimeout(() => interrupted.abort(new Error('Capture stopped')), 30);
+    try {
+      await assert.rejects(client.mediaEndpoints(interrupted.signal));
+      assert.equal(interrupted.signal.aborted, true);
+    } finally {
+      clearTimeout(cancellation);
+    }
+    mode = 'healthy';
+    assert.deepEqual(await client.mediaEndpoints(), ['http://camera/media']);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+});
+
+test('ONVIF profile fallback remains available after a Profile T fault', async (context) => {
+  const actions: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (_url: unknown, options?: RequestInit) => {
+    const body = String(options?.body);
+    if (body.includes('GetCapabilities')) return new Response('<XAddr>http://camera/media</XAddr>');
+    if (body.includes('tr2:GetProfiles')) {
+      actions.push('T');
+      return new Response('<Fault><Text>Unsupported</Text></Fault>');
+    }
+    actions.push('S');
+    return new Response('<Profiles token="legacy"><Name>Legacy</Name></Profiles>');
+  });
+  const client = new OnvifClient('http://camera/device', {username: 'user', password: 'secret'});
+  assert.equal((await client.profiles())[0]?.profile, 'S');
+  assert.deepEqual(actions, ['T', 'S']);
+});
 
 function fixture(name: string): string {
   return readFileSync(
@@ -66,4 +133,21 @@ test('Profile T is selected before Profile S and lowest resolution wins', () => 
       </tr2:Profiles>`, 'T'),
   ];
   assert.equal(chooseInferenceProfile(profiles)?.token, 'profile-t-low');
+});
+
+test('Profile S and T stream URI requests use their respective ONVIF schemas', async (t) => {
+  const {OnvifClient} = await import('../services/onvif.js');
+  const bodies: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, options?: RequestInit) => {
+    bodies.push(String(options?.body));
+    return new Response('<Uri>rtsp://192.0.2.10/live</Uri>', {status: 200});
+  });
+  const client = new OnvifClient('http://192.0.2.10/onvif/device', {username: 'user', password: 'password'});
+  assert.equal(await client.streamUri('http://192.0.2.10/onvif/media', 'profile&one', 'S'), 'rtsp://192.0.2.10/live');
+  assert.equal(await client.streamUri('http://192.0.2.10/onvif/media2', 'profile&two', 'T'), 'rtsp://192.0.2.10/live');
+  assert.match(bodies[0]!, /<trt:StreamSetup><tt:Stream>RTP-Unicast<\/tt:Stream><tt:Transport><tt:Protocol>RTSP<\/tt:Protocol><\/tt:Transport><\/trt:StreamSetup>/u);
+  assert.match(bodies[0]!, /<trt:ProfileToken>profile&amp;one<\/trt:ProfileToken>/u);
+  assert.doesNotMatch(bodies[0]!, /<trt:Protocol>/u);
+  assert.match(bodies[1]!, /<tr2:Protocol>RTSP<\/tr2:Protocol>/u);
+  assert.doesNotMatch(bodies[1]!, /StreamSetup/u);
 });

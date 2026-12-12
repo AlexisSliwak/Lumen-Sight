@@ -526,17 +526,40 @@ std::vector<std::byte> ManagedWorldBundle::packTar(
     }
     const std::filesystem::path root =
         std::filesystem::weakly_canonical(projectDirectory);
+    if (std::filesystem::exists(root / ".save-journal")) {
+        throw std::runtime_error(
+            "Managed world has an unfinished save; reopen it before packaging");
+    }
     if (!std::filesystem::is_directory(root)
         || !std::filesystem::is_regular_file(
             root / "manifest.json")) {
         throw std::runtime_error(
             "Managed world project requires a regular root manifest.json");
     }
+    const auto readManifest = [&]() {
+        std::ifstream stream(root / "manifest.json", std::ios::binary);
+        if (!stream) {
+            throw std::runtime_error("Could not read managed world manifest");
+        }
+        std::string result{
+            std::istreambuf_iterator<char>(stream),
+            std::istreambuf_iterator<char>(),
+        };
+        if (stream.bad()) {
+            throw std::runtime_error("Could not read managed world manifest");
+        }
+        return result;
+    };
+    const std::string originalManifest = readManifest();
 
     std::vector<std::pair<std::string, std::filesystem::path>> files;
     std::uint64_t expandedBytes{};
     for (const auto& entry :
          std::filesystem::recursive_directory_iterator(root)) {
+        if (std::filesystem::exists(root / ".save-journal")) {
+            throw std::runtime_error(
+                "Managed world changed while packaging");
+        }
         const std::filesystem::file_status status =
             entry.symlink_status();
         if (std::filesystem::is_symlink(status)) {
@@ -627,6 +650,10 @@ std::vector<std::byte> ManagedWorldBundle::packTar(
     }
     appendBytes(archive, padding, limits);
     appendBytes(archive, padding, limits);
+    if (std::filesystem::exists(root / ".save-journal")
+        || readManifest() != originalManifest) {
+        throw std::runtime_error("Managed world changed while packaging");
+    }
     static_cast<void>(inspectTar(archive, limits));
     return archive;
 }

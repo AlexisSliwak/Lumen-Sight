@@ -4,6 +4,7 @@ import {resolve} from 'node:path';
 import type {EdgeRuntime} from '../runtime.js';
 import type {EdgeStore} from './store.js';
 import type {WorldCache} from './world-cache.js';
+import type {PreparedWorldActivation} from './active-world.js';
 
 export interface AuthoredWorldReceipt {
   readonly digest: string;
@@ -25,7 +26,7 @@ export interface AuthoredWorldOptions {
   readonly onWorldInstalled: (
     homeId: string,
     path: string,
-  ) => Promise<void>;
+  ) => Promise<PreparedWorldActivation | void>;
   readonly flushPending: () => Promise<void>;
 }
 
@@ -40,18 +41,29 @@ interface StoredWorldCommand {
  *
  * The portable core remains unaware of files, clocks, HTTP, and object
  * storage. This adapter validates and installs a content-addressed bundle,
- * activates it locally, and only then advances the edge revision and queues
- * the cloud commit.
+ * prepares its local activation, commits the edge revision and cloud outbox,
+ * and then switches the serving runtime to the prepared world.
  */
 export class AuthoredWorldService {
   readonly #options: AuthoredWorldOptions;
-  readonly #queues = new Map<string, Promise<void>>();
 
   constructor(options: AuthoredWorldOptions) {
     this.#options = options;
+    options.store.manageWorldCache(options.cache);
+  }
+
+  metadata(homeId: string) {
+    const home = this.#options.runtime.snapshot(homeId).home;
+    return {worldRevision: home.worldRevision, digest: this.#options.store.worldDigest(homeId),
+      previousDigest: this.#options.store.previousWorldDigest(homeId)};
   }
 
   async current(homeId: string): Promise<AuthoredWorldSnapshot> {
+    return await this.#options.store.serializeWorldMutation(homeId,
+      () => this.#current(homeId));
+  }
+
+  async #current(homeId: string): Promise<AuthoredWorldSnapshot> {
     const home = this.#options.runtime.snapshot(homeId).home;
     const digest = this.#options.store.worldDigest(homeId);
     if (!digest) {
@@ -75,9 +87,8 @@ export class AuthoredWorldService {
   async commit(input: {
     readonly homeId: string;
     readonly expectedWorldRevision: number;
-    readonly content: Uint8Array;
     readonly idempotencyKey: string;
-  }): Promise<AuthoredWorldReceipt> {
+  } & ({readonly content: Uint8Array} | {readonly previousDigest: string})): Promise<AuthoredWorldReceipt> {
     if (!/^[a-zA-Z0-9._:-]{8,200}$/u.test(input.idempotencyKey)) {
       throw new Error('A valid idempotency key is required.');
     }
@@ -89,17 +100,20 @@ export class AuthoredWorldService {
         'Expected world revision must be a non-negative integer.',
       );
     }
-    if (
+    if ('previousDigest' in input && !/^[0-9a-f]{64}$/u.test(input.previousDigest)) {
+      throw new Error('Invalid previous world digest.');
+    }
+    if ('content' in input && (
       input.content.byteLength === 0 ||
       input.content.byteLength > 64 * 1024 * 1024
-    ) {
+    )) {
       throw new Error('World snapshot size is invalid.');
     }
-    return await this.#serialized(input.homeId, async () => {
-      const requestDigest = createHash('sha256')
-        .update(input.content)
-        .digest('hex');
-      const ledgerKey = `authored-world:${input.idempotencyKey}`;
+    const authority = this.#options.store.authorityGeneration;
+    return await this.#options.store.serializeWorldMutation(input.homeId, async () => {
+      const restore = 'previousDigest' in input;
+      const requestDigest = restore ? input.previousDigest : createHash('sha256').update(input.content).digest('hex');
+      const ledgerKey = `authored-world:${JSON.stringify([input.homeId, input.idempotencyKey])}`;
       const stored = this.#options.store.commandResult(ledgerKey);
       if (stored !== undefined) {
         const command = parseStoredCommand(stored);
@@ -111,11 +125,16 @@ export class AuthoredWorldService {
             'The idempotency key was already used for another world commit.',
           );
         }
-        return command.receipt;
+        return {
+          ...command.receipt,
+          cloudSync: this.#options.store.pendingWorldCommits(input.homeId)
+            .some((value) => value.worldRevision === command.receipt.worldRevision)
+            ? 'queued' : 'complete',
+        };
       }
 
       const before = this.#options.runtime.snapshot(input.homeId);
-      if (!before.activeLease) {
+      if (!this.#options.store.activeLease(authority)) {
         throw new InactiveEdgeLeaseError();
       }
       if (before.home.worldRevision !== input.expectedWorldRevision) {
@@ -125,37 +144,66 @@ export class AuthoredWorldService {
         );
       }
 
-      const installed = await this.#options.cache.installContent(
-        requestDigest,
-        input.content,
-      );
-      // Starting the deterministic oracle is the final validation gate. Do
-      // this before changing durable revision metadata or the cloud outbox.
-      await this.#options.onWorldInstalled(input.homeId, installed);
-
+      if (restore && (before.home.lifecycle === 'active' ||
+          this.#options.store.previousWorldDigest(input.homeId) !== requestDigest)) {
+        throw new Error('Pause automation and review the retained world again before restoring.');
+      }
+      // Restore the checked archive as a new publication. Both paths share
+      // validation, outbox bounds, rollback and lost-response recovery.
+      const content = restore ? await this.#options.cache.bundle(requestDigest) : input.content;
+      if (!content) throw new WorldSnapshotUnavailableError('The retained world is no longer available.');
+      this.#options.store.assertWorldCapacity(content.byteLength);
+      const installed = await this.#options.cache.installContent(requestDigest, content);
       const archivePath = await this.#stageOutboxArchive(
         input.homeId,
         input.expectedWorldRevision + 1,
         requestDigest,
-        input.content,
+        content,
       );
-      const queued = this.#options.store.enqueueWorldCommit({
-        homeId: input.homeId,
-        baseRevision: input.expectedWorldRevision,
-        worldRevision: input.expectedWorldRevision + 1,
-        archivePath,
-      });
+      let activation: PreparedWorldActivation | void = undefined;
       try {
-        this.#options.runtime.syncWorldRevision(
-          input.homeId,
-          input.expectedWorldRevision + 1,
-        );
-        this.#options.store.setWorldDigest(input.homeId, requestDigest);
+        // Stage every fallible file write before replacing the serving world.
+        activation = await this.#options.onWorldInstalled(input.homeId, installed);
+        this.#options.store.transaction(() => {
+          // Release/revocation can arrive while the candidate is being prepared.
+          if (!this.#options.store.activeLease(authority)) throw new InactiveEdgeLeaseError();
+          const current = this.#options.store.home(input.homeId);
+          if (!current || current.worldRevision !== input.expectedWorldRevision) {
+            throw new WorldRevisionConflictError(input.expectedWorldRevision, current?.worldRevision ?? 0);
+          }
+          if (current.lifecycle !== before.home.lifecycle || current.configRevision !== before.home.configRevision) {
+            throw new Error('Configuration revision conflict while the world was being prepared.');
+          }
+          activation?.validate?.();
+          this.#options.runtime.assertWorldPublication(input.homeId, activation?.configuration);
+          if (activation?.configuration) this.#options.store.pruneWorldRuntime(input.homeId,
+            activation.configuration.zones.map((zone) => zone.id),
+            activation.configuration.sections.map((section) => section.id));
+          this.#options.store.enqueueWorldCommit({
+            homeId: input.homeId,
+            baseRevision: input.expectedWorldRevision,
+            worldRevision: input.expectedWorldRevision + 1,
+            archivePath,
+            archiveBytes: content.byteLength,
+            archiveDigest: requestDigest,
+          });
+          this.#options.runtime.syncWorldRevision(
+            input.homeId,
+            input.expectedWorldRevision + 1,
+          );
+          this.#options.store.setWorldDigest(input.homeId, requestDigest);
+          this.#options.store.recordCommand(ledgerKey, input.homeId, {
+            requestDigest,
+            expectedWorldRevision: input.expectedWorldRevision,
+            receipt: {digest: requestDigest, worldRevision: input.expectedWorldRevision + 1, cloudSync: 'queued'},
+          } satisfies StoredWorldCommand);
+        });
       } catch (error) {
-        this.#options.store.acknowledgeWorldCommit(queued.id);
+        await activation?.rollback();
         await rm(archivePath, {force: true});
         throw error;
       }
+      await activation?.commit();
 
       await this.#options.flushPending().catch(() => {
         // The durable commit stays queued and is retried on cloud reconnect.
@@ -173,15 +221,6 @@ export class AuthoredWorldService {
         worldRevision: input.expectedWorldRevision + 1,
         cloudSync,
       };
-      this.#options.store.recordCommand(
-        ledgerKey,
-        input.homeId,
-        {
-          requestDigest,
-          expectedWorldRevision: input.expectedWorldRevision,
-          receipt,
-        } satisfies StoredWorldCommand,
-      );
       return receipt;
     });
   }
@@ -203,8 +242,8 @@ export class AuthoredWorldService {
     );
     const temporary = `${target}.tmp-${process.pid}-${Date.now()}`;
     await rm(target, {force: true});
-    await writeFile(temporary, content, {mode: 0o600});
     try {
+      await writeFile(temporary, content, {mode: 0o600});
       await rename(temporary, target);
     } finally {
       await rm(temporary, {force: true});
@@ -212,27 +251,6 @@ export class AuthoredWorldService {
     return target;
   }
 
-  async #serialized<T>(
-    homeId: string,
-    operation: () => Promise<T>,
-  ): Promise<T> {
-    const prior = this.#queues.get(homeId) ?? Promise.resolve();
-    let release!: () => void;
-    const gate = new Promise<void>((resolvePromise) => {
-      release = resolvePromise;
-    });
-    const queued = prior.catch(() => undefined).then(() => gate);
-    this.#queues.set(homeId, queued);
-    await prior.catch(() => undefined);
-    try {
-      return await operation();
-    } finally {
-      release();
-      if (this.#queues.get(homeId) === queued) {
-        this.#queues.delete(homeId);
-      }
-    }
-  }
 }
 
 export class WorldRevisionConflictError extends Error {

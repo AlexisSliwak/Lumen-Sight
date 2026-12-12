@@ -1,6 +1,7 @@
-import {createCipheriv, createDecipheriv, randomBytes} from 'node:crypto';
-import {chmod, mkdir, readFile, writeFile} from 'node:fs/promises';
+import {createCipheriv, createDecipheriv, randomBytes, randomUUID} from 'node:crypto';
+import {mkdir, open, readFile, rename, rm} from 'node:fs/promises';
 import {dirname, resolve} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 
 interface SecretEnvelope {
   readonly nonce: string;
@@ -45,10 +46,33 @@ export class SecretStore {
       throw new Error('Secret path escaped the configured directory.');
     }
     await mkdir(this.#directory, {recursive: true, mode: 0o700});
-    await writeFile(path, JSON.stringify(envelope), {mode: 0o600});
-    // writeFile's mode applies only on creation. Re-assert the permission when
-    // rotating an existing credential as well.
-    await chmod(path, 0o600);
+    const temporary = `${path}.tmp-${randomUUID()}`;
+    try {
+      const file = await open(temporary, 'wx', 0o600);
+      try {
+        await file.writeFile(JSON.stringify(envelope));
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      // Publish only a complete encrypted envelope; a failed rotation preserves
+      // the prior credential, including when another reader is starting up.
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await rename(temporary, path);
+          break;
+        } catch (error) {
+          // Windows may briefly deny replacing a file opened by a reader.
+          // Keep the old file intact and retry only these transient locks.
+          const code = (error as NodeJS.ErrnoException).code;
+          if (process.platform !== 'win32' || attempt >= 10 ||
+              !['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '')) throw error;
+          await delay(10 * (attempt + 1));
+        }
+      }
+    } finally {
+      await rm(temporary, {force: true});
+    }
   }
 
   async get(reference: string): Promise<string> {
@@ -67,5 +91,14 @@ export class SecretStore {
       decipher.update(Buffer.from(envelope.ciphertext, 'base64')),
       decipher.final(),
     ]).toString('utf8');
+  }
+
+  async remove(reference: string): Promise<void> {
+    if (!/^[a-zA-Z0-9._-]{1,128}$/u.test(reference)) {
+      throw new Error('Secret reference is invalid.');
+    }
+    const path = resolve(this.#directory, `${reference}.secret`);
+    if (dirname(path) !== this.#directory) throw new Error('Secret path escaped the configured directory.');
+    await rm(path, {force: true});
   }
 }

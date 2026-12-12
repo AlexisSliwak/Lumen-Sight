@@ -100,18 +100,13 @@ export class LinuxInstallerAdapter extends BaseInstallerAdapter {
     installerPath: string,
     kind: InstallerKind,
   ): InstallerInvocation {
-    if (kind === 'deb') {
+    if (kind === 'deb' || kind === 'rpm') {
+      // Ask the desktop's registered package handler to own the interactive
+      // transaction. The private service pipes must remain one request/reply.
       return {
-        command: 'sudo',
-        args: ['apt-get', 'install', '-y', installerPath],
-        options: {detached: false, stdio: 'inherit'},
-      };
-    }
-    if (kind === 'rpm') {
-      return {
-        command: 'sudo',
-        args: ['dnf', 'install', '-y', installerPath],
-        options: {detached: false, stdio: 'inherit'},
+        command: 'xdg-open',
+        args: [installerPath],
+        options: {detached: false, stdio: 'ignore'},
       };
     }
     throw new Error(`Linux cannot install a ${kind} package.`);
@@ -136,8 +131,8 @@ export class LinuxInstallerAdapter extends BaseInstallerAdapter {
           reject(
             new Error(
               signal
-                ? `Installer terminated by signal ${signal}.`
-                : `Installer exited with code ${code ?? 'unknown'}.`,
+                ? `Package handler terminated by signal ${signal}.`
+                : `Package handler exited with code ${code ?? 'unknown'}.`,
             ),
           );
         }

@@ -1,3 +1,4 @@
+import {fileURLToPath} from 'node:url';
 import {EventEmitter} from 'node:events';
 import {createHash} from 'node:crypto';
 import {
@@ -19,6 +20,10 @@ import type {
   ZoneRuntimeState,
 } from '../shared/contracts.js';
 import type {PasswordHash} from './security.js';
+import {applyRecords, recordChanges, runtimeScope, type PersistedRow} from './control-records.js';
+import {databasePoolConfig} from './database.js';
+import {runMigrations} from './migration-runner.js';
+import type {ServerConfig} from './config.js';
 import type {AuthoredWorldConfiguration} from './world-configuration.js';
 
 export interface UserRecord {
@@ -101,9 +106,12 @@ export interface EdgeSequenceRecord {
   readonly edgeId: string;
   readonly homeId: string;
   readonly lastSequence: number;
+  readonly snapshotDigest?: string;
 }
 
 export interface EdgeCommandRecord {
+  /** Retains request identity after a completed command's payload is compacted. */
+  readonly payloadDigest?: string;
   readonly edgeId: string;
   readonly homeId: string;
   readonly idempotencyKey: string;
@@ -120,6 +128,11 @@ export interface EdgeCommandRecord {
 export interface HomeRecord {
   readonly summary: HomeSummary;
   readonly snapshotDigest: string | null;
+  /** The ordered edge outbox may retry its last commit after global receipt eviction. */
+  readonly publicationReceipt?: IdempotencyRecord | null;
+  readonly heartbeatReceipts?: readonly IdempotencyRecord[];
+  readonly lifecycleRequestedRevision?: number;
+  readonly localPause?: {readonly revision: number; readonly reviewed: boolean} | null;
   readonly worldConfiguration?: AuthoredWorldConfiguration | null;
   readonly edge: EdgeStatus;
   readonly cameras: readonly CameraStatus[];
@@ -144,7 +157,27 @@ export interface IdempotencyRecord {
   readonly requestHash: string;
   readonly statusCode: number;
   readonly response: unknown;
+  readonly event?: RuntimeEvent;
   readonly createdAt: string;
+}
+
+export function findEdgeReceipt(
+  state: Pick<ControlState, 'idempotency'>,
+  home: HomeRecord | undefined,
+  edgeId: string,
+  scope: string,
+  key: string,
+): IdempotencyRecord | undefined {
+  const actor = `edge:${edgeId}`;
+  const matches = (receipt: IdempotencyRecord) =>
+    receipt.userId === actor && receipt.scope === scope && receipt.key === key;
+  const publication = home?.publicationReceipt;
+  if (home && publication && matches(publication) &&
+      publication.event?.homeId === home.summary.id &&
+      publication.event.worldRevision === home.summary.worldRevision) {
+    return publication;
+  }
+  return home?.heartbeatReceipts?.find(matches) ?? state.idempotency.find(matches);
 }
 
 export interface AuditRecord {
@@ -195,10 +228,14 @@ export function emptyControlState(): ControlState {
 
 export interface StatePersistence {
   initialize(): Promise<void>;
-  load(): Promise<
+  /** Omit unchanged snapshots when refreshing. */
+  changes?(version: number, base: ControlState): Promise<
     {readonly state: ControlState; readonly version: number} | undefined
   >;
-  save(state: ControlState, expectedVersion: number): Promise<number>;
+  load(afterVersion?: number): Promise<
+    {readonly state: ControlState; readonly version: number} | undefined
+  >;
+  save(state: ControlState, expectedVersion: number, prior?: ControlState, edgeId?: string): Promise<number>;
   ready(): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -209,10 +246,10 @@ export class MemoryStatePersistence implements StatePersistence {
 
   async initialize(): Promise<void> {}
 
-  async load(): Promise<
+  async load(afterVersion?: number): Promise<
     {readonly state: ControlState; readonly version: number} | undefined
   > {
-    return this.#state
+    return this.#state && (afterVersion === undefined || this.#version > afterVersion)
       ? {state: structuredClone(this.#state), version: this.#version}
       : undefined;
   }
@@ -236,60 +273,108 @@ export class MemoryStatePersistence implements StatePersistence {
 export class PostgresStatePersistence implements StatePersistence {
   readonly #pool: Pool;
 
-  constructor(databaseUrl: string) {
-    this.#pool = new Pool({
-      connectionString: databaseUrl,
+  constructor(databaseUrl: string, options: {
+    readonly pool?: Pool;
+    readonly onError?: (error: Error) => void;
+    readonly environment?: ServerConfig['environment'];
+  } = {}) {
+    this.#pool = options.pool ?? new Pool({
+      ...databasePoolConfig(databaseUrl, options.environment ?? 'production'),
       max: 10,
-      ssl:
-        process.env.NODE_ENV === 'production'
-          ? {rejectUnauthorized: false}
-          : undefined,
     });
+    // Idle connections emit errors outside a query promise. Keep those failures
+    // observable without turning a recoverable outage into a process crash.
+    this.#pool.on('error', options.onError ?? (() => {}));
   }
 
   async initialize(): Promise<void> {
-    await this.#pool.query(`
-      CREATE TABLE IF NOT EXISTS control_state (
-        singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
-        state JSONB NOT NULL,
-        version BIGINT NOT NULL DEFAULT 0,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )
-    `);
-    await this.#pool.query(`
-      ALTER TABLE control_state
-      ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 0
-    `);
-    await this.#pool.query(
-      `INSERT INTO control_state(singleton, state, version, updated_at)
-       VALUES(TRUE, $1::jsonb, 0, NOW())
-       ON CONFLICT(singleton) DO NOTHING`,
-      [JSON.stringify(emptyControlState())],
-    );
+    // Direct development starts and production entrypoints use the same
+    // serialized migrations. Already migrated databases apply no SQL twice.
+    await runMigrations(this.#pool, fileURLToPath(new URL('./migrations', import.meta.url)));
   }
 
-  async load(): Promise<
-    {readonly state: ControlState; readonly version: number} | undefined
-  > {
-    const result = await this.#pool.query<{
-      state: ControlState;
-      version: string;
-    }>(
-      'SELECT state, version FROM control_state WHERE singleton = TRUE',
-    );
-    const row = result.rows[0];
-    return row
-      ? {state: row.state, version: Number(row.version)}
-      : undefined;
+  load(afterVersion?: number) {
+    return this.#read(afterVersion, undefined);
   }
 
-  async save(state: ControlState, expectedVersion: number): Promise<number> {
+  changes(version: number, base: ControlState) {
+    return this.#read(version, base);
+  }
+
+  async #read(afterVersion: number | undefined, base: ControlState | undefined) {
+    // One statement snapshot covers both the clock and its changed rows. A
+    // replica that missed intermediate commits needs only the latest values.
+    const result = await this.#pool.query<PersistedRow>(
+      `WITH head AS (
+         SELECT version, sizes FROM control_state WHERE singleton
+       )
+       SELECT version AS revision, 'sizes' AS collection, '' AS owner, 0 AS ordinal,
+              CASE WHEN version > $1 THEN sizes::json END AS body FROM head
+       UNION ALL
+       SELECT revision, collection, owner, ordinal, body
+       FROM control_records WHERE revision > $2 AND EXISTS (SELECT FROM head WHERE version > $1)`,
+      [afterVersion ?? -1, base ? afterVersion : -1],
+    );
+    const version = Number(result.rows.find(row => row.collection === 'sizes')?.revision);
+    if (!Number.isSafeInteger(version) || version < 0) throw new Error('Invalid repository version.');
+    if (afterVersion !== undefined && version <= afterVersion) {
+      if (base && version < afterVersion) throw new Error('Repository version regressed.');
+      return undefined;
+    }
+    return {state: applyRecords(base ?? emptyControlState(), result.rows), version};
+  }
+
+  async save(state: ControlState, expectedVersion: number, prior?: ControlState, edgeId?: string): Promise<number> {
+    const base = prior ?? (await this.load())?.state;
+    if (!base) throw new StateVersionConflict();
+    const changes = recordChanges(base, state);
+    // A replay found after a conflict needs fresh authority but no new revision.
+    if (edgeId && !changes.entries.length && !changes.trim.length) {
+      const current = await this.#pool.query(
+        'SELECT version FROM control_state WHERE singleton AND version = $1', [expectedVersion]);
+      if (current.rowCount === 1) return expectedVersion;
+      throw new StateVersionConflict();
+    }
+    const scope = edgeId ? runtimeScope(changes, base, edgeId) : undefined;
+    // Every write depends on the successful compare-and-swap. An empty
+    // advanced relation means a concurrent writer won and no records change.
     const result = await this.#pool.query<{version: string}>(
-      `UPDATE control_state
-       SET state=$1::jsonb, version=version + 1, updated_at=NOW()
-       WHERE singleton=TRUE AND version=$2
-       RETURNING version`,
-      [JSON.stringify(state), expectedVersion],
+      `WITH locked AS MATERIALIZED (
+         SELECT version, shared_version FROM control_state WHERE singleton LIMIT 1 FOR UPDATE
+       ), disjoint AS (
+         SELECT d.home_id FROM control_records d, locked
+         WHERE locked.shared_version <= $1 AND d.home_id = $5 AND d.revision <= $1
+         FOR UPDATE OF d
+       ), advanced AS (
+         UPDATE control_state c
+         SET sizes = $2::jsonb, version = c.version + 1, updated_at = NOW(),
+             shared_version = CASE WHEN $5::text IS NULL THEN c.version + 1 ELSE c.shared_version END
+         FROM locked
+         WHERE c.singleton AND (locked.version = $1 OR (locked.version > $1 AND EXISTS (SELECT FROM disjoint)))
+         RETURNING c.version
+       ), tails AS MATERIALIZED (
+         SELECT q.name, COALESCE((
+           SELECT ordinal + 1 FROM control_records d WHERE d.collection = q.name AND d.owner = ''
+           ORDER BY ordinal DESC LIMIT 1
+         ), 0) AS start
+         FROM (VALUES ('audit'), ('idempotency')) AS q(name)
+       ), trimmed AS (
+         DELETE FROM control_records d USING advanced,
+           jsonb_to_recordset($3::jsonb) AS t(collection text, owner text, first bigint, "end" bigint, keep bigint)
+           LEFT JOIN tails ON tails.name = t.collection
+         WHERE d.collection = t.collection AND d.owner = t.owner
+           AND (d.ordinal < COALESCE(t.first, tails.start - t.keep) OR d.ordinal >= t."end")
+       ), edited AS (
+         INSERT INTO control_records(collection, owner, ordinal, revision, body)
+         SELECT r.collection, r.owner, r.ordinal + COALESCE(tails.start, 0), advanced.version, r.body
+         FROM advanced,
+           json_to_recordset($4::json) AS r(collection text, owner text, ordinal bigint, body json)
+           LEFT JOIN tails ON tails.name = r.collection
+         ON CONFLICT (collection, owner, ordinal) DO UPDATE
+           SET revision = excluded.revision, body = excluded.body
+       )
+       SELECT version FROM advanced`,
+      [expectedVersion, JSON.stringify(changes.sizes), JSON.stringify(changes.trim), JSON.stringify(changes.entries), scope ?? null],
     );
     const version = result.rows[0]?.version;
     if (version === undefined) throw new StateVersionConflict();
@@ -298,8 +383,8 @@ export class PostgresStatePersistence implements StatePersistence {
 
   async ready(): Promise<boolean> {
     try {
-      await this.#pool.query('SELECT 1');
-      return true;
+      const result = await this.#pool.query('SELECT version, shared_version FROM control_state WHERE singleton');
+      return result.rowCount === 1;
     } catch {
       return false;
     }
@@ -310,11 +395,172 @@ export class PostgresStatePersistence implements StatePersistence {
   }
 }
 
+// Unchanged, immutable authorization lists need checking only at the next
+// expiry. Never cache mutable drafts or let the cache retain discarded lists.
+const expiry = new WeakMap<readonly {readonly expiresAt: string}[], number>();
+
+function unexpired<T extends {readonly expiresAt: string}>(records: T[], now: number): T[] {
+  if ((expiry.get(records) ?? -Infinity) > now) return records;
+  let first = Infinity;
+  const remaining = records.filter((record) => {
+    const deadline = Date.parse(record.expiresAt);
+    if (!(deadline > now)) return false;
+    first = Math.min(first, deadline);
+    return true;
+  });
+  if (remaining.length !== records.length) return remaining;
+  if (Object.isFrozen(records)) expiry.set(records, first);
+  return records;
+}
+
+/** Expired credentials cannot authorize a request; discard them on durable writes.
+ * Keep unexpired consumed/revoked records and independent idempotency receipts.
+ */
+export function pruneExpiredAuthorizations(state: ControlState, now: number): void {
+  state.refreshSessions = unexpired(state.refreshSessions, now);
+  state.deviceAuthorizations = unexpired(state.deviceAuthorizations, now);
+  state.totpChallenges = unexpired(state.totpChallenges, now);
+  state.invitations = unexpired(state.invitations, now);
+  state.edgePairings = unexpired(state.edgePairings, now);
+}
+
+export function edgeCommandPayloadDigest(payload: unknown): string {
+  return createHash('sha256').update(JSON.stringify(payload) ?? 'undefined').digest('base64url');
+}
+
+const compacted = new WeakSet<readonly EdgeCommandRecord[]>();
+
+/** Keep permanent retry identities without copying completed catalog snapshots. */
+export function compactCompletedEdgeCommands(state: ControlState): void {
+  const commands = state.edgeCommands;
+  if (compacted.has(commands)) return;
+  if (!commands.some(record => record.completedAt !== null && record.payloadDigest === undefined)) {
+    if (Object.isFrozen(commands)) compacted.add(commands);
+    return;
+  }
+  state.edgeCommands = commands.map((record) => {
+    if (record.completedAt === null || record.payloadDigest !== undefined) return record;
+    const result = record.result;
+    const failed = typeof result === 'object' && result !== null &&
+      'ok' in result && result.ok === false;
+    return {...record,
+      payloadDigest: edgeCommandPayloadDigest(record.command.payload),
+      command: {action: record.command.action, payload: null},
+      result: {ok: !failed},
+    };
+  });
+}
+
+export interface EdgeDispatchSnapshot {
+  readonly homeId: string;
+  readonly edge: EdgeStatus;
+  readonly commands: readonly EdgeCommandRecord[];
+}
+
+/** Data needed to authenticate a user and read one property's runtime. */
+export type RuntimeHomeRecord = Pick<HomeRecord,
+  'summary' | 'edge' | 'cameras' | 'occupancy' | 'zones' | 'lights'>;
+
+export type HomeAccessState<Home extends Pick<HomeRecord, 'summary'> = HomeRecord> =
+  Pick<ControlState, 'users' | 'refreshSessions' | 'memberships'> & {homes: Home[]};
+
+export type ActivationHome = Pick<HomeRecord, 'summary' | 'edge' | 'lights' | 'cameras' | 'worldConfiguration'>;
+
+export type WorldHome = Pick<HomeRecord, 'summary' | 'edge' | 'snapshotDigest'>;
+
+function worldHeader({summary, edge, snapshotDigest}: HomeRecord): WorldHome {
+  return {summary, edge, snapshotDigest};
+}
+
+/** Hot edge writes can replace records but never mutate a retained object.
+ * This permits structural sharing of immutable journals across queued reads. */
+export type EdgeDraft = Pick<ControlState, 'homes' | 'audit' | 'idempotency'> &
+  Readonly<Pick<ControlState, 'edgeCredentials' | 'edgeCommands' | 'edgeSequences'>>;
+
+function freezeRecord(value: unknown): void {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return;
+  Object.freeze(value);
+  const children: unknown[] = Array.isArray(value) ? value : Object.values(value);
+  for (const child of children) freezeRecord(child);
+}
+
+/** Commands replace immutable records. Retain unrelated histories by reference
+ * even during actor reauthorization and replay. */
+function commandDraft(base: ControlState, homeId: string | undefined): ControlState {
+  freezeRecord(base);
+  const draft = {...base};
+  for (const [name, records] of Object.entries(base)) {
+    Object.assign(draft, {[name]: records.slice()});
+  }
+  if (homeId !== undefined) draft.homes = base.homes.filter(home => home.summary.id === homeId);
+  return draft;
+}
+
+/** Only expose the selected writer's records. Keep untouched writers in
+ * their original order when a queue changes or its first cursor is created. */
+function edgeRows<T extends EdgeCommandRecord | EdgeSequenceRecord>(base: T[], matches: (row: T) => boolean) {
+  let edits: T[] | undefined;
+  return {
+    get records() { return edits ??= base.filter(matches); },
+    merge() {
+      if (!edits) return base;
+      if (!edits.every(matches)) {
+        throw new Error('Edge records belong to a different property.');
+      }
+      const merged: T[] = [];
+      let next = 0;
+      for (const row of base) {
+        const record = matches(row) ? edits[next++] : row;
+        if (record) merged.push(record);
+      }
+      return merged.concat(edits.slice(next));
+    },
+  };
+}
+
+async function updateEdge<T>(
+  base: ControlState, edgeId: string, operation: (draft: EdgeDraft) => T | Promise<T>,
+) {
+  freezeRecord(base);
+  const selected = base.homes.find(candidate => candidate.edge.id === edgeId);
+  // Ordinary sensor traffic touches neither the command log nor the account
+  // journals. Materialize these lists only when an operation actually needs them.
+  let audit: AuditRecord[] | undefined;
+  let idempotency: IdempotencyRecord[] | undefined;
+  const matches = (row: {edgeId: string; homeId: string}) =>
+    row.edgeId === edgeId && row.homeId === selected?.summary.id;
+  const commands = edgeRows(base.edgeCommands, matches);
+  const sequences = edgeRows(base.edgeSequences, matches);
+  const edit: EdgeDraft = {
+    homes: selected ? [selected] : [],
+    edgeCredentials: base.edgeCredentials.filter(matches),
+    get edgeSequences() { return sequences.records; },
+    get audit() { return audit ??= base.audit.slice(); },
+    set audit(records) { audit = records; },
+    get idempotency() { return idempotency ??= base.idempotency.slice(); },
+    set idempotency(records) { idempotency = records; },
+    get edgeCommands() { return commands.records; },
+  };
+  Object.freeze(edit.edgeCredentials);
+  const result = await operation(edit);
+  const home = edit.homes[0];
+  if (edit.homes.length !== 1 || !home || home.edge.id !== edgeId || selected?.summary.id !== home.summary.id ||
+      home.edge.homeId !== home.summary.id || home.summary.householdId !== selected.summary.householdId) {
+    throw new Error('Edge mutation cannot change property ownership.');
+  }
+  const draft = {...base, homes: base.homes.map(item => item === selected ? home : item),
+    edgeCommands: commands.merge(), edgeSequences: sequences.merge(),
+    audit: audit ?? base.audit, idempotency: idempotency ?? base.idempotency};
+  pruneExpiredAuthorizations(draft, Date.now());
+  return {draft, result, edgeId};
+}
+
 export class ControlRepository {
   readonly #persistence: StatePersistence;
   #state: ControlState = emptyControlState();
   #version = 0;
   #tail: Promise<void> = Promise.resolve();
+  #pendingRefresh: {tail: Promise<void>; work: Promise<void>} | undefined;
 
   constructor(persistence: StatePersistence = new MemoryStatePersistence()) {
     this.#persistence = persistence;
@@ -331,47 +577,201 @@ export class ControlRepository {
     return operation(structuredClone(this.#state));
   }
 
-  async mutate<T>(
-    operation: (draft: ControlState) => T | Promise<T>,
-  ): Promise<T> {
-    let resolveTurn!: () => void;
-    const turn = new Promise<void>((resolve) => {
-      resolveTurn = resolve;
+  readCommand<T>(homeId: string | undefined, operation: (state: ControlState) => T): T {
+    freezeRecord(this.#state);
+    const homes = homeId === undefined ? this.#state.homes
+      : this.#state.homes.filter(home => home.summary.id === homeId);
+    return structuredClone(operation({...this.#state, homes}));
+  }
+
+  userByEmail(email: string): UserRecord | undefined {
+    return structuredClone(this.#state.users.find((user) => user.email === email));
+  }
+
+  /** A lookup hint only: callers must still authenticate and match the actor. */
+  hasIdempotency(scope: string, key: string): boolean {
+    return this.#state.idempotency.some((receipt) => receipt.scope === scope && receipt.key === key);
+  }
+
+  #accessRecords() {
+    const {users, refreshSessions, memberships} = this.#state;
+    return {users, refreshSessions, memberships};
+  }
+
+  accountDirectory(): Pick<ControlState, 'users' | 'refreshSessions' | 'memberships' | 'households'> {
+    return structuredClone({...this.#accessRecords(), households: this.#state.households});
+  }
+
+  homeDirectory(): HomeAccessState<Pick<HomeRecord, 'summary' | 'edge'>> {
+    const homes = this.#state.homes.map(({summary, edge}) => ({summary, edge}));
+    return structuredClone({...this.#accessRecords(), homes});
+  }
+
+  worldAccess(homeId: string): HomeAccessState<WorldHome> {
+    const home = this.#state.homes.find((candidate) => candidate.summary.id === homeId);
+    return structuredClone({...this.#accessRecords(), homes: home ? [worldHeader(home)] : []});
+  }
+
+  edgeAccess(edgeId: string): Pick<ControlState, 'edgeCredentials'> & {homes: WorldHome[]} {
+    const edgeCredentials = this.#state.edgeCredentials.filter((record) => record.edgeId === edgeId);
+    const homes = this.#state.homes.filter((home) => home.edge.id === edgeId).map(worldHeader);
+    return structuredClone({edgeCredentials, homes});
+  }
+
+  edgeIdForCredentialHash(hash: string): string | undefined {
+    return this.#state.edgeCredentials.find((record) =>
+      record.credentialHash === hash && record.revokedAt === null)?.edgeId;
+  }
+
+  edgeReceipt(edgeId: string, scope: string, key: string): IdempotencyRecord | undefined {
+    const home = this.#state.homes.find((candidate) => candidate.edge.id === edgeId);
+    return structuredClone(findEdgeReceipt(this.#state, home, edgeId, scope, key));
+  }
+
+  /** Preserve detached reads without copying unrelated properties or journals. */
+  readHome<T>(homeId: string, operation: (state: HomeAccessState) => T): T {
+    const home = this.#state.homes.find((candidate) => candidate.summary.id === homeId);
+    return operation(structuredClone({
+      ...this.#accessRecords(),
+      homes: home ? [home] : [],
+    }));
+  }
+
+  /** Commissioning needs authored topology, but no event, discovery or command journals. */
+  activationAccess(homeId: string): HomeAccessState<ActivationHome> {
+    const home = this.#state.homes.find((candidate) => candidate.summary.id === homeId);
+    return structuredClone({...this.#accessRecords(), homes: home ? [{
+      summary: home.summary, edge: home.edge, cameras: home.cameras, lights: home.lights,
+      worldConfiguration: home.worldConfiguration ?? null,
+    }] : []});
+  }
+
+  /** Latest runtime snapshots do not consume retained replay or authored data. */
+  readHomeRuntime<T>(homeId: string, operation: (state: HomeAccessState<RuntimeHomeRecord>) => T): T {
+    const home = this.#state.homes.find((candidate) => candidate.summary.id === homeId);
+    const runtime = home && {
+      summary: home.summary, edge: home.edge, cameras: home.cameras,
+      occupancy: home.occupancy, zones: home.zones, lights: home.lights,
+    };
+    return operation(structuredClone({
+      ...this.#accessRecords(),
+      homes: runtime ? [runtime] : [],
+    }));
+  }
+
+  /** Limit each projection to what its socket can dispatch in this turn. */
+  edgeDispatch(edgeIds: readonly string[], limitPerEdge = Infinity): Map<string, EdgeDispatchSnapshot> {
+    const requested = new Set(edgeIds);
+    const snapshots = new Map<string, {
+      homeId: string; edge: EdgeStatus; commands: EdgeCommandRecord[];
+    }>();
+    if (requested.size === 0) return snapshots;
+    for (const home of this.#state.homes) {
+      const edgeId = home.edge.id;
+      if (edgeId && requested.has(edgeId) && !snapshots.has(edgeId)) {
+        snapshots.set(edgeId, {homeId: home.summary.id, edge: home.edge, commands: []});
+      }
+    }
+    for (const command of this.#state.edgeCommands) {
+      if (command.completedAt !== null) continue;
+      const snapshot = snapshots.get(command.edgeId);
+      if (snapshot && command.homeId === snapshot.homeId && snapshot.commands.length < limitPerEdge) {
+        snapshot.commands.push(command);
+      }
+    }
+    return structuredClone(snapshots);
+  }
+
+  /** Re-resolve the edge on each attempt. The operation must authenticate its
+   * credential and verify lease and revision before accepting any update. */
+  mutateEdge<T>(edgeId: string, operation: (draft: EdgeDraft) => T | Promise<T>): Promise<T> {
+    return this.#write(base => updateEdge(base, edgeId, operation));
+  }
+
+  mutateCommand<T>(homeId: string | undefined, operation: (draft: ControlState) => T | Promise<T>): Promise<T> {
+    return this.#write(async base => {
+      const draft = commandDraft(base, homeId);
+      pruneExpiredAuthorizations(draft, Date.now());
+      const result = await operation(draft);
+      if (homeId !== undefined) {
+        const home = draft.homes[0];
+        if (!home || home.summary.id !== homeId || draft.homes.length !== 1) {
+          throw new Error('Property commands cannot change property identity.');
+        }
+        draft.homes = base.homes.map(item => item.summary.id === homeId ? home : item);
+      }
+      return {draft, result};
     });
+  }
+
+  mutate<T>(operation: (draft: ControlState) => T | Promise<T>): Promise<T> {
+    return this.#write(async base => {
+      const draft = structuredClone(base);
+      pruneExpiredAuthorizations(draft, Date.now());
+      const result = await operation(draft);
+      return {draft, result};
+    });
+  }
+
+  async #write<T>(
+    operation: (base: ControlState) => Promise<{draft: ControlState; result: T; edgeId?: string}>,
+  ): Promise<T> {
+    const turn = Promise.withResolvers<void>();
     const previous = this.#tail;
-    this.#tail = previous.then(() => turn);
+    this.#tail = previous.then(() => turn.promise);
     await previous;
     try {
-      for (let attempt = 0; attempt < 8; attempt += 1) {
-        const loaded = await this.#persistence.load();
-        const base = loaded?.state ?? emptyControlState();
-        const version = loaded?.version ?? 0;
-        const draft = structuredClone(base);
-        const result = await operation(draft);
+      for (let attempt = 0; attempt < 8; ++attempt) {
+        const cached = {state: this.#state, version: this.#version};
+        const loaded = this.#persistence.changes
+          ? await this.#persistence.changes(cached.version, cached.state) ?? cached
+          : await this.#persistence.load() ?? {state: emptyControlState(), version: 0};
+        const {draft, result, edgeId} = await operation(loaded.state);
+        compactCompletedEdgeCommands(draft);
+        // A returned value or retained callback argument can alias the draft.
+        // Protect the incremental refresh base before any asynchronous I/O.
+        if (this.#persistence.changes) freezeRecord(draft);
         try {
-          const savedVersion = await this.#persistence.save(draft, version);
-          this.#state = draft;
-          this.#version = savedVersion;
+          const saved = await this.#persistence.save(draft, loaded.version, loaded.state, edgeId);
+          // A runtime-only write may commit after unrelated homes advanced.
+          // Never mark a cache current until it includes those commits too.
+          const merged = saved > loaded.version + 1
+            ? await this.#persistence.changes?.(loaded.version, loaded.state) : undefined;
+          if (saved > loaded.version + 1 && (!merged || merged.version < saved)) {
+            throw new Error('A concurrent commit could not be refreshed.');
+          }
+          if ((merged?.version ?? saved) > this.#version) {
+            this.#state = merged?.state ?? draft;
+            this.#version = merged?.version ?? saved;
+          }
           return result;
         } catch (error) {
           if (!(error instanceof StateVersionConflict)) throw error;
         }
       }
-      throw new Error(
-        'Control state changed too frequently; retry the request.',
-      );
+      throw new Error('Control state changed too frequently; retry the request.');
     } finally {
-      resolveTurn();
+      turn.resolve();
     }
   }
 
-  async refresh(): Promise<void> {
-    await this.#tail;
-    const loaded = await this.#persistence.load();
-    if (loaded && loaded.version > this.#version) {
-      this.#state = loaded.state;
-      this.#version = loaded.version;
-    }
+  refresh(): Promise<void> {
+    const tail = this.#tail;
+    if (this.#pendingRefresh?.tail === tail) return this.#pendingRefresh.work;
+    const work = tail.then(async () => {
+      // Batch waiting readers, never readers arriving after the query starts:
+      // a later request may need to observe a newly committed remote change.
+      if (this.#pendingRefresh?.work === work) this.#pendingRefresh = undefined;
+      const loaded = this.#persistence.changes
+        ? await this.#persistence.changes(this.#version, this.#state)
+        : await this.#persistence.load(this.#version);
+      if (loaded && loaded.version > this.#version) {
+        this.#state = loaded.state;
+        this.#version = loaded.version;
+      }
+    });
+    this.#pendingRefresh = {tail, work};
+    return work;
   }
 
   ready(): Promise<boolean> {
@@ -431,9 +831,15 @@ export class RedisEventBus implements EventBus {
   readonly #subscriber: RedisClientType;
   readonly #events = new EventEmitter();
 
-  constructor(redisUrl: string) {
-    this.#publisher = createClient({url: redisUrl});
+  constructor(redisUrl: string, options: {
+    readonly client?: RedisClientType;
+    readonly onError?: (error: Error) => void;
+  } = {}) {
+    this.#publisher = options.client ?? createClient({url: redisUrl});
     this.#subscriber = this.#publisher.duplicate();
+    const onError = options.onError ?? (() => {});
+    this.#publisher.on('error', onError);
+    this.#subscriber.on('error', onError);
   }
 
   async initialize(): Promise<void> {
@@ -469,8 +875,8 @@ export class RedisEventBus implements EventBus {
 
   async close(): Promise<void> {
     this.#events.removeAllListeners();
-    if (this.#subscriber.isOpen) await this.#subscriber.quit();
-    if (this.#publisher.isOpen) await this.#publisher.quit();
+    if (this.#subscriber.isOpen) this.#subscriber.destroy();
+    if (this.#publisher.isOpen) this.#publisher.destroy();
   }
 }
 
@@ -491,6 +897,12 @@ export interface RateLimiter {
 
 export class MemoryRateLimiter implements RateLimiter {
   readonly #values = new Map<string, {count: number; expiresAt: number}>();
+  #nextSweepAt = 0;
+
+  /** Retained windows, including expired entries awaiting the next request. */
+  get retainedKeyCount(): number {
+    return this.#values.size;
+  }
 
   async initialize(): Promise<void> {}
 
@@ -500,6 +912,12 @@ export class MemoryRateLimiter implements RateLimiter {
     windowSeconds: number,
   ): Promise<boolean> {
     const now = Date.now();
+    if (now >= this.#nextSweepAt) {
+      for (const [entryKey, entry] of this.#values) {
+        if (entry.expiresAt <= now) this.#values.delete(entryKey);
+      }
+      this.#nextSweepAt = now + 1_000;
+    }
     const current = this.#values.get(key);
     if (!current || current.expiresAt <= now) {
       this.#values.set(key, {
@@ -524,8 +942,12 @@ export class MemoryRateLimiter implements RateLimiter {
 export class RedisRateLimiter implements RateLimiter {
   readonly #client: RedisClientType;
 
-  constructor(redisUrl: string) {
-    this.#client = createClient({url: redisUrl});
+  constructor(redisUrl: string, options: {
+    readonly client?: RedisClientType;
+    readonly onError?: (error: Error) => void;
+  } = {}) {
+    this.#client = options.client ?? createClient({url: redisUrl});
+    this.#client.on('error', options.onError ?? (() => {}));
   }
 
   async initialize(): Promise<void> {
@@ -554,7 +976,7 @@ export class RedisRateLimiter implements RateLimiter {
   }
 
   async close(): Promise<void> {
-    if (this.#client.isOpen) await this.#client.quit();
+    if (this.#client.isOpen) this.#client.destroy();
   }
 }
 
@@ -630,7 +1052,7 @@ export class S3SnapshotStore implements SnapshotStore {
         }),
       );
       return result.Body
-        ? Uint8Array.from(await result.Body.transformToByteArray())
+        ? await result.Body.transformToByteArray()
         : undefined;
     } catch (error) {
       if (

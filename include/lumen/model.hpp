@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -16,6 +17,9 @@ using Millis = std::int64_t;
 enum class Material { Solid, Mirror };
 enum class ZoneCategory { Transit, Task, Rest };
 enum class Posture { Walking, Standing, Sitting, Lying };
+enum class SightPolicy { Legacy, Reachable, InView, Unknown };
+enum class SightState { Empty, Clear, Blocked, Uncertain, OutOfView };
+enum class FrameCoverage { Complete, Incomplete };
 enum class LightState { Off, PendingOn, On, PendingOff };
 enum class SectionKind { Indoor, OutdoorProperty };
 enum class SectionCoverage { Covered, Partial, Blind };
@@ -44,6 +48,8 @@ enum class ActivationReason {
 [[nodiscard]] std::string toString(Material value);
 [[nodiscard]] std::string toString(ZoneCategory value);
 [[nodiscard]] std::string toString(Posture value);
+[[nodiscard]] std::string toString(SightPolicy value);
+[[nodiscard]] std::string toString(SightState value);
 [[nodiscard]] std::string toString(LightState value);
 [[nodiscard]] std::string toString(SectionKind value);
 [[nodiscard]] std::string toString(SectionCoverage value);
@@ -56,6 +62,7 @@ enum class ActivationReason {
 [[nodiscard]] Material parseMaterial(const std::string& value);
 [[nodiscard]] ZoneCategory parseZoneCategory(const std::string& value);
 [[nodiscard]] Posture parsePosture(const std::string& value);
+[[nodiscard]] SightPolicy parseSightPolicy(const std::string& value);
 [[nodiscard]] LightState parseLightState(const std::string& value);
 [[nodiscard]] SectionKind parseSectionKind(const std::string& value);
 [[nodiscard]] SectionCoverage parseSectionCoverage(const std::string& value);
@@ -74,6 +81,8 @@ struct PropertyBoundary {
     double maxY{3.0};
     double offPropertyBufferM{2.0};
     bool confirmed{};
+
+    [[nodiscard]] bool operator==(const PropertyBoundary&) const = default;
 };
 
 struct Section {
@@ -89,6 +98,8 @@ struct Section {
     std::string floorId;
     bool confirmed{};
     Millis outdoorExpiryMs{600'000};
+
+    [[nodiscard]] bool operator==(const Section&) const = default;
 };
 
 struct Portal {
@@ -99,6 +110,8 @@ struct Portal {
     Aabb bounds;
     std::vector<std::string> expectedCameraIds;
     bool confirmed{};
+
+    [[nodiscard]] bool operator==(const Portal&) const = default;
 };
 
 struct CameraDefinition {
@@ -117,6 +130,8 @@ struct CameraDefinition {
     Aabb frustumBounds;
     std::vector<std::string> coveredSectionIds;
     bool cloudFallbackEnabled{};
+
+    [[nodiscard]] bool operator==(const CameraDefinition&) const = default;
 };
 
 struct Zone {
@@ -128,6 +143,8 @@ struct Zone {
     std::string sectionId;
     std::vector<std::string> fixtureIds;
     bool confirmed{};
+
+    [[nodiscard]] bool operator==(const Zone&) const = default;
 };
 
 struct LightFixture {
@@ -139,6 +156,14 @@ struct LightFixture {
     bool inferredOccupancyEligible{};
     bool managed{};
     AutomationMode automationMode{AutomationMode::Auto};
+
+    [[nodiscard]] bool operator==(const LightFixture&) const = default;
+};
+
+struct SurfaceOutline {
+    std::vector<Vec3> vertices;
+    Vec3 normal;
+    bool convex{};
 };
 
 struct Obstacle {
@@ -147,11 +172,32 @@ struct Obstacle {
     Material material{Material::Solid};
     bool dynamic{};
     bool active{true};
+    // A sheet's bounds only accelerate queries. The outline defines the solid.
+    std::shared_ptr<const SurfaceOutline> outline{};
 };
 
 struct Camera {
     std::string id;
     Vec3 position;
+};
+
+struct EyeEvidence {
+    // Legacy is reserved for explicitly supplied point-and-gaze observations.
+    SightPolicy policy{SightPolicy::Legacy};
+    Vec3 origin{};
+    double errorM{};
+};
+
+struct ZoneSight {
+    SightState state{SightState::Empty};
+    SightPolicy policy{SightPolicy::Unknown};
+    std::string trackId;
+    std::string cameraId;
+    std::optional<Vec3> origin;
+    std::optional<Vec3> target;
+    std::optional<Vec3> reflection;
+    std::string blockerId;
+    double errorM{};
 };
 
 struct Observation {
@@ -161,6 +207,7 @@ struct Observation {
     Vec3 gaze;
     double confidence{};
     Posture posture{Posture::Standing};
+    EyeEvidence eye{};
 };
 
 struct Track {
@@ -171,6 +218,9 @@ struct Track {
     Vec3 gaze;
     double confidence{};
     Posture posture{Posture::Standing};
+    EyeEvidence eye{};
+    // Body confidence and eye evidence can come from different cameras.
+    std::string eyeCamera{};
 };
 
 struct VisibilityCorridor {
@@ -202,6 +252,8 @@ struct SectionOccupancy {
     std::size_t count{};
     std::size_t uncertainCount{};
     bool uncertain{};
+    Millis expiresAtMs{};
+    bool coverageUncertain{};
 };
 
 struct OccupancyCheckpoint {
@@ -250,6 +302,7 @@ struct EngineConfig {
     Millis temporalAssociationGapMs{1000};
     Millis portalCrossingWindowMs{2000};
     Millis indoorUncertainAfterMs{2000};
+    Millis uncertainSightHoldMs{6000};
 };
 
 struct World {

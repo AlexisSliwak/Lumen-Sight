@@ -22,9 +22,14 @@ if (!stdin.isTTY || !stdout.isTTY) {
 const endpoint = new URL(
   process.env.LUMEN_CONTROL_URL ?? 'http://127.0.0.1:8787',
 );
+if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+  throw new Error('LUMEN_CONTROL_URL must not contain credentials, a query, or a fragment.');
+}
+endpoint.pathname = endpoint.pathname.replace(/\/+$/u, '') + '/';
 const loopback =
   endpoint.hostname === '127.0.0.1' ||
   endpoint.hostname === '::1' ||
+  endpoint.hostname === '[::1]' ||
   endpoint.hostname === 'localhost';
 if (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && loopback)) {
   throw new Error(
@@ -79,8 +84,9 @@ async function askSecret(label) {
 }
 
 async function request(path, body) {
-  const response = await fetch(new URL(`/api/v2${path}`, endpoint), {
+  const response = await fetch(new URL(`api/v2${path}`, endpoint), {
     method: 'POST',
+    redirect: 'error',
     headers: {'content-type': 'application/json'},
     body: JSON.stringify(body),
   });
@@ -93,7 +99,7 @@ async function request(path, body) {
 }
 
 async function main() {
-  stdout.write(`\nLumenSight first Owner · ${endpoint.origin}\n\n`);
+  stdout.write(`\nLumenSight first Owner · ${endpoint.href.replace(/\/$/u, '')}\n\n`);
   const email = await ask('Owner email: ');
   const householdName = await ask('Household name: ');
   const password = await askSecret('Password (12+ characters, hidden): ');
@@ -122,7 +128,7 @@ async function main() {
       stdout.write(`Verification failed: ${message}\nTry a fresh code or press Ctrl+C to cancel.\n`);
     }
   }
-  stdout.write('\nOwner created and TOTP verified. Next run `pnpm dev -- login`.\n');
+  stdout.write('\nOwner created and TOTP verified. Open LumenSight Editor and choose Sign in.\n');
 }
 
 main().catch((error) => {

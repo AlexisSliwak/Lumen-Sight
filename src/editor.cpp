@@ -1,3 +1,4 @@
+#include "detail/box_topology.hpp"
 #include "lumen/editor.hpp"
 
 #include <algorithm>
@@ -102,15 +103,11 @@ EditorMesh boxMesh(const Aabb& bounds) {
             (corner & 4) != 0 ? bounds.max.z : bounds.min.z,
         });
     }
-    mesh.edges = {
-        {0, 1}, {0, 2}, {0, 4}, {1, 3}, {1, 5}, {2, 3},
-        {2, 6}, {3, 7}, {4, 5}, {4, 6}, {5, 7}, {6, 7},
-    };
-    mesh.faces = {
-        {0, 2, 6, 4}, {1, 5, 7, 3},
-        {0, 4, 5, 1}, {2, 3, 7, 6},
-        {0, 1, 3, 2}, {4, 6, 7, 5},
-    };
+    mesh.edges.assign(detail::boxEdges.begin(), detail::boxEdges.end());
+    mesh.faces.reserve(detail::boxFaces.size());
+    for (const auto& face : detail::boxFaces) {
+        mesh.faces.emplace_back(face.begin(), face.end());
+    }
     return mesh;
 }
 
@@ -173,6 +170,13 @@ EditorPathPlot buildEditorPathPlot(
         bounds.min.y,
         bounds.center().z,
     };
+    // Density positions follow evaluatePersonPose's authored anchor, even if
+    // an entity also has an articulated transform used by the keyframe plot.
+    const Vec3 poseAnchor{
+        person.closedBounds.center().x,
+        person.closedBounds.min.y,
+        person.closedBounds.center().z,
+    };
     std::vector<double> segmentSpeeds;
     segmentSpeeds.reserve(path.keyframes.size() - 1);
     double minimumSpeed = std::numeric_limits<double>::infinity();
@@ -225,9 +229,11 @@ EditorPathPlot buildEditorPathPlot(
     }
 
     const std::int64_t duration = personPathDuration(path);
-    const std::int64_t minimumInterval =
-        (duration + static_cast<std::int64_t>(maximumSamples) - 2)
-        / static_cast<std::int64_t>(maximumSamples - 1);
+    const std::uint64_t sampleSegments = maximumSamples - 1;
+    const std::uint64_t unsignedDuration = static_cast<std::uint64_t>(duration);
+    const std::int64_t minimumInterval = static_cast<std::int64_t>(
+        unsignedDuration / sampleSegments
+        + (unsignedDuration % sampleSegments != 0 ? 1U : 0U));
     const std::int64_t interval = std::max(
         preferredSampleIntervalNs, minimumInterval);
     result.densitySamples.reserve(std::min<std::size_t>(
@@ -236,9 +242,20 @@ EditorPathPlot buildEditorPathPlot(
     for (std::int64_t atNs = 0; atNs < duration;) {
         const std::size_t segment = segmentForTime(atNs);
         const double speed = segmentSpeeds[segment];
+        const PersonPathKeyframe& first = path.keyframes[segment];
+        const PersonPathKeyframe& second = path.keyframes[segment + 1];
+        // The path was validated above and this segment is already known.
+        // Sampling only positions avoids revalidating every keyframe and
+        // interpolating an unused gaze for every density marker.
+        const double amount = static_cast<double>(atNs - first.atNs)
+            / static_cast<double>(second.atNs - first.atNs);
+        const Vec3 position = atNs == first.atNs
+            ? poseAnchor + first.positionOffset
+            : poseAnchor + first.positionOffset * (1.0 - amount)
+                + second.positionOffset * amount;
         result.densitySamples.push_back({
             atNs,
-            evaluatePersonPose(person, atNs).position,
+            position,
             speed,
             densityForSpeed(speed),
         });
@@ -251,7 +268,8 @@ EditorPathPlot buildEditorPathPlot(
     const double finalSpeed = segmentSpeeds[finalSegment];
     result.densitySamples.push_back({
         duration,
-        evaluatePersonPose(person, duration).position,
+        poseAnchor + (path.loop ? path.keyframes.front() : path.keyframes.back())
+            .positionOffset,
         finalSpeed,
         densityForSpeed(finalSpeed),
     });
@@ -719,6 +737,10 @@ World visibilityWorldForSpatial(const SpatialWorld& spatial) {
             std::max(world.bounds.max.z, bounds.max.z),
         };
     };
+    for (const Obstacle& obstacle : occupiedVoxelObstacles(spatial)) {
+        includeBounds(obstacle.bounds);
+        world.obstacles.emplace(obstacle.id, obstacle);
+    }
     for (const auto& [id, entity] : spatial.entities) {
         if (!entity.active) continue;
         const Aabb bounds = entity.kind == EntityKind::Person
@@ -746,17 +768,9 @@ World visibilityWorldForSpatial(const SpatialWorld& spatial) {
     }
     for (const auto& [id, surface] : spatial.surfaces) {
         if (!surface.active || surface.vertices.empty()) continue;
-        Aabb bounds = boundsForVertices(surface.vertices);
-        constexpr double sheetThickness = 0.005;
-        bounds.min = bounds.min
-            - Vec3{sheetThickness, sheetThickness, sheetThickness};
-        bounds.max = bounds.max
-            + Vec3{sheetThickness, sheetThickness, sheetThickness};
-        includeBounds(bounds);
-        world.obstacles.emplace(id, Obstacle{
-            id, bounds, surface.material,
-            surface.dynamic, true,
-        });
+        auto obstacle = obstacleForSurface(surface);
+        includeBounds(obstacle.bounds);
+        world.obstacles.emplace(id, std::move(obstacle));
     }
     if (!hasBounds) {
         world.bounds = {{-10.0, -2.0, -10.0}, {10.0, 6.0, 10.0}};
@@ -829,6 +843,10 @@ namespace {
         entity.controlEdges,
         entity.controlFaces,
     };
+}
+
+[[nodiscard]] std::size_t editableVertexCount(const SpatialEntity& entity) {
+    return entity.controlVertices.empty() ? 8U : entity.controlVertices.size();
 }
 
 [[nodiscard]] std::vector<std::uint16_t> verticesForElement(
@@ -1034,16 +1052,17 @@ struct CurrentEntityTransform {
     }
     const std::uint16_t referenceIndex =
         currentTargets.begin()->first;
+    // Residuals change only selected positions and the bounds-derived pivot.
+    // Keep topology and entity metadata out of the iterative scratch state.
+    std::vector<Vec3> candidateVertices = mesh.vertices;
+    CurrentEntityTransform candidateTransform = currentEntityTransform(entity);
     const auto residualFor = [&](const Vec3& correction) {
-        EditorMesh candidateMesh = mesh;
         for (const auto& [index, point] : baseClosedVertices) {
-            candidateMesh.vertices[index] = point + correction;
+            candidateVertices[index] = point + correction;
         }
-        SpatialEntity candidate = entity;
-        candidate.closedBounds =
-            boundsForVertices(candidateMesh.vertices);
+        candidateTransform.pivot = boundsForVertices(candidateVertices).min;
         return entityPointToCurrent(
-                   candidate, candidateMesh.vertices[referenceIndex])
+                   candidateTransform, candidateVertices[referenceIndex])
             - currentTargets.at(referenceIndex);
     };
 
@@ -1101,16 +1120,13 @@ struct CurrentEntityTransform {
     for (const auto& [index, point] : baseClosedVertices) {
         result[index] = point + correction;
     }
-    EditorMesh verifiedMesh = mesh;
     for (const auto& [index, point] : result) {
-        verifiedMesh.vertices[index] = point;
+        candidateVertices[index] = point;
     }
-    SpatialEntity verified = entity;
-    verified.closedBounds =
-        boundsForVertices(verifiedMesh.vertices);
+    candidateTransform.pivot = boundsForVertices(candidateVertices).min;
     for (const auto& [index, wanted] : currentTargets) {
         if (length(entityPointToCurrent(
-                       verified, verifiedMesh.vertices[index])
+                       candidateTransform, candidateVertices[index])
                    - wanted) > 1e-8) {
             throw std::runtime_error(
                 "Could not solve all current-space vertices exactly");
@@ -1147,6 +1163,39 @@ EditorMesh evaluatedEntityMesh(
     return mesh;
 }
 
+std::optional<Vec3> selectedEditorVertexPivot(
+    const SpatialWorld& world,
+    const std::set<EditorVertexRef>& selected,
+    std::int64_t playbackTimeNs,
+    const std::map<std::string, EditorMesh>& previewMeshes) {
+    Vec3 total{};
+    std::size_t count{};
+    EditorMesh evaluated;
+    const EditorMesh* mesh = nullptr;
+    const std::string* previousId = nullptr;
+    // The set orders by entity ID, so only one evaluated mesh is needed.
+    for (const EditorVertexRef& reference : selected) {
+        if (!previousId || *previousId != reference.entityId) {
+            previousId = &reference.entityId;
+            mesh = nullptr;
+            if (const auto preview = previewMeshes.find(reference.entityId);
+                preview != previewMeshes.end()) {
+                mesh = &preview->second;
+            } else if (const auto entity = world.entities.find(reference.entityId);
+                       entity != world.entities.end()) {
+                evaluated = evaluatedEntityMesh(entity->second, playbackTimeNs);
+                mesh = &evaluated;
+            }
+        }
+        if (mesh && reference.vertexIndex < mesh->vertices.size()) {
+            total = total + mesh->vertices[reference.vertexIndex];
+            ++count;
+        }
+    }
+    return count == 0 ? std::nullopt
+                      : std::optional<Vec3>{total / static_cast<double>(count)};
+}
+
 Aabb evaluatedEntityBounds(
     const SpatialEntity& entity,
     std::int64_t playbackTimeNs) {
@@ -1163,6 +1212,29 @@ Aabb evaluatedEntityBounds(
         evaluatePersonPose(entity, playbackTimeNs).position
         - baseAnchor;
     return {current.min + translation, current.max + translation};
+}
+
+std::optional<SpatialHit> firstEditorSceneHit(
+    const SpatialQuery& geometry, const SpatialWorld& world,
+    const Vec3& start, const Vec3& end, std::int64_t playbackTimeNs,
+    const std::vector<std::string>& ignoredObjects) {
+    if (!finite(start) || !finite(end)) return std::nullopt;
+    auto closest = geometry.firstGeometryHit(start, end, ignoredObjects);
+    for (const auto& [id, entity] : world.entities) {
+        if (!entity.active
+            || std::find(ignoredObjects.begin(), ignoredObjects.end(), id)
+                != ignoredObjects.end()) continue;
+        const auto hit = segmentAabbHit(
+            start, end, evaluatedEntityBounds(entity, playbackTimeNs));
+        if (hit && (!closest || *hit < closest->segmentT)) {
+            closest = SpatialHit{
+                *hit, start + (end - start) * *hit, {}, id,
+                entity.kind == EntityKind::Mirror ? Material::Mirror : Material::Solid,
+                entity.dynamic,
+            };
+        }
+    }
+    return closest;
 }
 
 EditorCameraBasis cameraBasis(const EditorCamera& camera) {
@@ -1456,8 +1528,7 @@ bool EditorSession::hasLoopingPersonPath() const {
 
 void EditorSession::refreshPathMetadata() const {
     const WorldSnapshot snapshot = store_.snapshot();
-    if (pathMetadataRevision_
-        && *pathMetadataRevision_ == snapshot.revision) {
+    if (pathMetadataWorld_ == snapshot.world) {
         return;
     }
     cachedPlaybackDurationNs_ = 0;
@@ -1472,7 +1543,7 @@ void EditorSession::refreshPathMetadata() const {
                 cachedLoopingPersonPath_ || entity.personPath->loop;
         }
     }
-    pathMetadataRevision_ = snapshot.revision;
+    pathMetadataWorld_ = snapshot.world;
 }
 
 void EditorSession::refreshPlaybackStatus() {
@@ -1490,7 +1561,7 @@ void EditorSession::reconcileSelection() {
         const auto found = snapshot.world->entities.find(reference.entityId);
         return found != snapshot.world->entities.end()
             && reference.vertexIndex
-                < editableMesh(found->second).vertices.size();
+                < editableVertexCount(found->second);
     };
     std::erase_if(
         status_.selectedVertexRefs,
@@ -1556,7 +1627,7 @@ void EditorSession::validateVertexSelection(
                 "Locked components cannot be transformed");
         }
         if (reference.vertexIndex
-            >= editableMesh(found->second).vertices.size()) {
+            >= editableVertexCount(found->second)) {
             throw std::out_of_range(
                 "Selected vertex is no longer editable");
         }
@@ -1581,9 +1652,11 @@ void EditorSession::applyVertexTransform(
             throw std::invalid_argument(
                 "Locked components cannot be transformed");
         }
-        auto [mesh, inserted] = changedMeshes.try_emplace(
-            reference.entityId, editableMesh(found->second));
-        static_cast<void>(inserted);
+        auto mesh = changedMeshes.find(reference.entityId);
+        if (mesh == changedMeshes.end()) {
+            mesh = changedMeshes.emplace(
+                reference.entityId, editableMesh(found->second)).first;
+        }
         if (reference.vertexIndex >= mesh->second.vertices.size()) {
             throw std::out_of_range(
                 "Selected vertex is no longer editable");
@@ -1632,10 +1705,12 @@ void EditorSession::applyCurrentSpaceTransform(
     for (const EditorVertexRef& reference : vertices) {
         const SpatialEntity& entity =
             snapshot.world->entities.at(reference.entityId);
-        const EditorMesh mesh = editableMesh(entity);
+        const Vec3 vertex = entity.controlVertices.empty()
+            ? boxMesh(entity.closedBounds).vertices.at(reference.vertexIndex)
+            : entity.controlVertices.at(reference.vertexIndex);
         targetsByEntity[reference.entityId][reference.vertexIndex] =
             transform(entityPointToCurrent(
-                entity, mesh.vertices[reference.vertexIndex]));
+                entity, vertex));
     }
     std::map<std::string, std::map<std::uint16_t, Vec3>>
         closedVerticesByEntity;
@@ -1812,8 +1887,16 @@ void EditorSession::setCamera(EditorCamera camera) {
     if (!finite(camera.position) || !finite(camera.rotationEulerDegrees)) {
         throw std::invalid_argument("Editor camera must be finite");
     }
-    if (camera.horizontalFovDegrees < 10.0 || camera.horizontalFovDegrees > 170.0) {
+    if (!std::isfinite(camera.horizontalFovDegrees)
+        || camera.horizontalFovDegrees < 10.0 || camera.horizontalFovDegrees > 170.0) {
         throw std::invalid_argument("Editor camera FOV must be in [10, 170] degrees");
+    }
+    if (!std::isfinite(camera.nearM) || !std::isfinite(camera.farM)
+        || camera.nearM <= 0.0 || camera.farM <= camera.nearM) {
+        throw std::invalid_argument("Editor camera clip distances must be finite and satisfy 0 < near < far");
+    }
+    if (!std::isfinite(camera.moveSpeedMps) || camera.moveSpeedMps < 0.0) {
+        throw std::invalid_argument("Editor camera movement speed must be finite and non-negative");
     }
     camera_ = camera;
     status_.message = "Camera updated";
@@ -2404,11 +2487,7 @@ void EditorSession::deleteSelection() {
     } else if (id.starts_with("voxel:")) {
         for (const auto& [key, cell] : snapshot.world->voxels) {
             static_cast<void>(cell);
-            const std::string candidate =
-                "voxel:" + std::to_string(key.chunk.x) + ','
-                + std::to_string(key.chunk.y) + ','
-                + std::to_string(key.chunk.z) + ':'
-                + std::to_string(key.localIndex);
+            const std::string candidate = voxelObjectId(key);
             if (candidate == id) {
                 store_.apply({transactionId(), "editor", 0,
                     {SetVoxelEdit{key, std::nullopt}}});
@@ -2895,7 +2974,7 @@ void EditorSession::stepSimulation(std::int64_t durationNs) {
 }
 
 void EditorSession::setObjectHidden(
-    const std::string& id,
+    std::string id,
     bool hidden) {
     const auto snapshot = store_.snapshot();
     if (!snapshot.world->entities.contains(id)
@@ -2915,6 +2994,27 @@ void EditorSession::setObjectHidden(
     }
     status_.message = hidden
         ? "Hidden " + id : "Shown " + id;
+    refreshRevision();
+}
+
+void EditorSession::showAllHidden() {
+    const auto snapshot = store_.snapshot();
+    std::vector<WorldEdit> edits;
+    // Hidden labels are unique even when an entity and surface share an ID.
+    // Publish one user action as one snapshot and one undo step.
+    constexpr std::string_view prefix = "editor.hidden.";
+    for (const auto& [key, value] : snapshot.world->labels) {
+        if (!key.starts_with(prefix)) continue;
+        const std::string id = key.substr(prefix.size());
+        if ((snapshot.world->entities.contains(id)
+             || snapshot.world->surfaces.contains(id))
+            && editorObjectHidden(*snapshot.world, id)) {
+            edits.emplace_back(SetLabelEdit{key, std::nullopt});
+        }
+    }
+    if (edits.empty()) return;
+    store_.apply({transactionId(), "editor", 0, std::move(edits)});
+    status_.message = "Shown all hidden objects";
     refreshRevision();
 }
 
@@ -3031,7 +3131,7 @@ void EditorSession::renameCollection(
 void EditorSession::worldReloaded() {
     storedSnapSelection_.reset();
     transport_.reset();
-    pathMetadataRevision_.reset();
+    pathMetadataWorld_.reset();
     status_.selection.reset();
     status_.selectedElement.reset();
     status_.selectedVertexRefs.clear();

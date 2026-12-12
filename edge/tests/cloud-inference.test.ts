@@ -69,7 +69,8 @@ test('cloud fallback encrypts one normalized frame directly to the worker', asyn
     plaintext.fill(0);
     key.fill(0);
     shared.fill(0);
-    return Response.json({detections: []});
+    assert.equal(init?.redirect, 'error');
+    return Response.json({home_id:'home-1', camera_id:'camera-1', frame_sequence:17, detections:[]});
   };
   try {
     const client = new CloudInferenceClient({
@@ -118,4 +119,49 @@ test('cloud fallback rejects non-RTMO shapes before transmitting', async () => {
     }),
     /normalized 640x640 frame/,
   );
+});
+
+test('worker replies must be opaque to logs, bounded and match the camera, frame and RTMO shape', async t => {
+  const key = generateKeyPairSync('x25519').publicKey;
+  const options = {endpoint:'https://worker.example/infer', edgeId:'controller',
+    accessToken:'fixture', workerPublicKeyPem:String(key.export({type:'spki',format:'pem'})),
+    maximumBytesPerMinute:64 * 1024 * 1024};
+  for (const endpoint of ['http://worker.example','https://user@worker.example','https://worker.example?secret=1']) {
+    assert.throws(() => new CloudInferenceClient({...options,endpoint}), /requires HTTPS/u);
+  }
+  const client = new CloudInferenceClient(options);
+  const frame = {cameraId:'cam', sequence:9, capturedAtMonotonicNs:0n,
+    width:640,height:640,rgb:new Uint8Array(640 * 640 * 3)};
+  const infer = () => client.infer('home','cam',frame);
+  const keypoint = {x:-0.25,y:20,confidence:0.96};
+  const detection = {score:0.8, bounds:[-0.5,0,300,320], keypoints:Array(17).fill(keypoint)};
+  const payload = {home_id:'home',camera_id:'cam',frame_sequence:9,detections:[detection]};
+  let reply = Response.json(payload);
+  const transport = t.mock.method(globalThis,'fetch',async () => reply);
+  await assert.rejects(client.infer('home','other',frame),/selected camera/u);
+  assert.equal(transport.mock.callCount(),0);
+  assert.deepEqual(await infer(), [detection]);
+  for (const body of [{...payload,home_id:'different'},{...payload,camera_id:'different'},
+    {...payload,frame_sequence:8},{...payload,detections:Array(257).fill(null)}]) {
+    reply = Response.json(body);
+    await assert.rejects(infer(),/did not match/u);
+  }
+  for (const change of [{bounds:[0,0,0,0]}, {score:2},{keypoints:[]},
+    {keypoints:Array(17).fill({...keypoint,confidence:-1})},
+    {keypoints:Array(17).fill({...keypoint,x:'10'})}]) {
+    reply = Response.json({...payload,detections:[{...detection,...change}]});
+    await assert.rejects(infer(),/cloud (detection|pose)/u);
+  }
+  reply = new Response('PRIVATE DIAGNOSTIC', {headers:{'content-type':'application/json'}});
+  await assert.rejects(infer(), error => error instanceof Error &&
+    error.message === 'Invalid cloud inference response.');
+  for (const announced of [false,true]) {
+    let cancelled = false;
+    reply = new Response(new ReadableStream<Uint8Array>({
+      pull(controller) { controller.enqueue(new Uint8Array(65537)); },
+      cancel() {cancelled=true;},
+    }),{headers:{'content-type':'application/json',...(announced ? {'content-length':'524289'} : {})}});
+    await assert.rejects(infer(),/oversized/iu);
+    assert.ok(cancelled);
+  }
 });

@@ -1,0 +1,211 @@
+'use strict';
+const assert = require('node:assert/strict');
+const {join} = require('node:path');
+const {writeFileSync} = require('node:fs');
+const {setTimeout: delay} = require('node:timers/promises');
+
+module.exports = async function verify(win, problems, getStudy) {
+  assert.equal(win.getTitle(), 'LumenSight');
+  const evaluate = code => win.webContents.executeJavaScript(code);
+  async function until(check, label) {
+    const deadline = Date.now() + 12_000;
+    while (Date.now() < deadline) {
+      if (await check()) return;
+      await delay(25);
+    }
+    throw new Error('Timed out waiting for ' + label + '. ' + problems.join(' '));
+  }
+  const visible = selector => until(() => evaluate(`!!document.querySelector(${JSON.stringify(selector)})`), selector);
+  const click = async selector => {
+    await visible(selector);
+    await visible('.scroll[aria-busy="false"]');
+    await evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  };
+  async function screenshot(file, width = 1440, height = 938) {
+    win.setContentSize(width,height);
+    await until(() => evaluate(`innerWidth === ${width} && innerHeight === ${height}`), 'window size');
+    await evaluate('document.fonts.ready.then(()=>true)');
+    await evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))');
+    const overflow = await evaluate(`Array.from(document.querySelectorAll('header,nav,.nav-section,.scroll,.content,.hero,.room-grid'))
+      .filter(el=>el.scrollWidth>el.clientWidth+1).map(el=>el.className || el.tagName)`);
+    if (process.env.LUMEN_UI_EVIDENCE) {
+      const frame = await win.webContents.capturePage(undefined, {stayHidden:true});
+      assert.ok(!frame.isEmpty());
+      writeFileSync(join(process.env.LUMEN_UI_EVIDENCE, file+'.png'), frame.toPNG());
+    }
+    assert.deepEqual(overflow, [], file + ' horizontal overflow');
+  }
+
+  await visible('.welcome');
+  assert.equal(await evaluate('typeof require'), 'undefined');
+  assert.equal(await evaluate('typeof process'), 'undefined');
+  assert.equal(await evaluate('typeof window.lumen.invoke'), 'undefined');
+  assert.equal(await evaluate('location.href'), 'lumen://studio/');
+  assert.equal(await evaluate('document.fonts.check("16px Manrope") || document.fonts.status === "loading"'),true);
+  await screenshot('welcome');
+  await click('[data-test="partition"]');
+  await visible('[data-test="partition"][aria-pressed=true]');
+  await screenshot('notebook',1152,736);
+  await screenshot('compact',824,690);
+  await click('[data-test="partition"]');
+  await click('[aria-label="Search commands"]');
+  await visible('dialog input');
+  await evaluate(`document.querySelector('dialog input').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter', bubbles:true}))`);
+  await until(() => evaluate('!document.querySelector("dialog")'), 'close palette');
+  await click('[aria-label="Account"]');
+  await click('[data-action="server"]');
+  await visible('dialog input[name="endpoint"]');
+  await evaluate(`document.querySelector('input[name="endpoint"]').value="http://outside.invalid"; document.querySelector('dialog form').requestSubmit()`);
+  await visible('dialog [role=alert]');
+  assert.match(await evaluate(`document.querySelector('dialog [role=alert]').textContent`), /HTTPS/);
+  await click('[aria-label="Close dialog"]');
+  await click('[aria-label="Services"]');
+  await visible('.provider');
+  await until(() => evaluate('!document.querySelector(".working")'), 'provider probe');
+  await click('.tabs button:last-child');
+  await visible('input[name="token"]');
+  await screenshot('railway',1280,805);
+  await click('[aria-label="Light study"]');
+  await until(() => getStudy() && !getStudy().webContents.isLoading(), 'light study');
+  const lab = getStudy().webContents;
+  assert.equal(await lab.executeJavaScript('location.href'), 'lumen://study/');
+  assert.equal(await lab.executeJavaScript('typeof window.lumen'), 'undefined');
+  await lab.executeJavaScript(`document.querySelector('[data-act="view-section"]').click();
+    document.querySelector('[data-act="origin-floor"]').click()`);
+  assert.match(await lab.executeJavaScript('document.body.innerText'), /blocked/i);
+  getStudy().close();
+
+  if (process.env.LUMEN_VERIFY_ACCOUNT === '1') {
+    const {randomBytes} = require('node:crypto');
+    const {spawn} = require('node:child_process');
+    const {once} = require('node:events');
+    const {generateTotp} = await import('../../dist/server/security.js');
+    const api = spawn('node',[join(__dirname, 'coordinator.mjs')],{stdio:['ignore','ignore','inherit','ipc']});
+    const exited = once(api,'exit');
+    const button = key => click(`[data-action="${key}"]`);
+    const nav = label => click(`nav [aria-label="${label}"]`);
+    async function submit(key, values) {
+      await button(key);
+      await visible('dialog form');
+      await evaluate(`(() => {
+        const form = document.querySelector('dialog form');
+        for (const [name, value] of Object.entries(${JSON.stringify(values)})) {
+          form.elements.namedItem(name).value=value;
+        }
+        form.requestSubmit();
+      })()`);
+      await until(() => evaluate('!document.querySelector("dialog") || !!document.querySelector("dialog [role=alert]")'),key);
+      const alert = await evaluate('document.querySelector("dialog [role=alert]")?.textContent');
+      if (alert) throw new Error(key + ' failed. ' + alert);
+    }
+    try {
+      const [endpoint] = await Promise.race([once(api,'message'),exited]);
+      assert.match(endpoint,/^http:\/\/127\.0\.0\.1:\d+$/u);
+      const email = 'studio@example.invalid';
+      const password = randomBytes(24).toString('hex');
+      await nav('Account');
+      await submit('server',{endpoint});
+      await submit('register',{email,password,household:'North House'});
+      await visible('.sensitive');
+      const secret = await evaluate(`document.querySelector('.sensitive').textContent.split('\\n')[1]`);
+      await submit('verify',{password,code:generateTotp(secret)});
+      await visible('[data-action="create"]');
+      assert.ok(!await evaluate('document.querySelector(".sensitive") !== null'));
+      await submit('create',{name:'South studio'});
+      await nav('Overview');
+      await visible('.room .blockers');
+      await visible('[title="Event stream · live"]');
+      assert.equal(await evaluate('document.querySelector(".preflight .primary").disabled'),true);
+      const room = await evaluate('document.querySelector(".room").innerText');
+      assert.match(room,/0 fixtures/u);
+      assert.match(room,/0 cameras/u);
+      assert.match(room,/Connect the property controller/u);
+      assert.match(room,/Confirm the property boundary/u);
+      assert.match(room,/Request Shadow and wait for confirmation/u);
+      assert.doesNotMatch(room,/edge lease inactive|shadow_review_required/u);
+      assert.doesNotMatch(room,/Wait for the current request|received invalid|undefined/u);
+      await screenshot('property');
+      await screenshot('small-property',842,690);
+      await screenshot('minimum-property',800,560);
+      assert.equal(await evaluate('document.querySelector("nav").scrollHeight <= document.querySelector("nav").clientHeight + 1'), true);
+      await nav('Cameras');
+      await visible('[data-action="connect"]');
+      await screenshot('cameras',1180,792);
+      await nav('Controller');
+      await visible('[data-action="pair"]');
+      await screenshot('controller',1240,788);
+      await button('pair');
+      await visible('.sensitive');
+      await visible('[data-action="setupEdge"]');
+      await nav('Properties');
+      await visible('[data-action="select"]');
+      await submit('create',{name:'Workshop'});
+      await nav('Overview');
+      await visible('.room .blockers');
+      assert.equal(await evaluate('document.querySelector("header .context").innerText.trim()'),'Workshop');
+      await nav('Properties');
+      await visible('[data-action="select"]');
+      await evaluate(`Array.from(document.querySelectorAll('.line')).find(item =>
+        item.querySelector('h3').textContent === 'South studio').querySelector('button').click()`);
+      await visible('.room .blockers');
+      assert.equal(await evaluate('document.querySelector("header .context").innerText.trim()'),'South studio');
+      await nav('Account');
+      await button('logout');
+      await visible('[data-action="login"]');
+      assert.equal(await evaluate('document.querySelector(".room,.sensitive,.room-map")'),null);
+      assert.equal(await evaluate(`window.lumen.plan('unknown').then(()=>false,()=>true)`),true);
+      console.log('Owner enrollment, keyring, pairing, isolated empty homes, live connection and logout passed.');
+    } finally {
+      if (api.connected) api.disconnect();
+      const [code] = await exited;
+      assert.equal(code,0);
+    }
+  }
+  const {outputFiles} = require('esbuild').buildSync({
+    entryPoints:[join(__dirname,'room.tsx')], bundle:true, platform:'browser', write:false,
+    format:'iife', jsx:'automatic', minify:true, define:{'window.lumen':'window.roomProbe'},
+  });
+  await evaluate(outputFiles[0].text);
+  await visible('.plan polyline');
+  await visible('.preflight .primary:enabled');
+  await screenshot('installed-plan',1320,850);
+  await evaluate(`const fixtures = document.querySelector('.selectors select');
+    fixtures.value = 'lamp'; fixtures.dispatchEvent(new Event('change',{bubbles:true}));`);
+  await until(() => evaluate('document.querySelector(".inspector h2").textContent === "Reading lamp"'), 'selected light');
+  await evaluate(`document.querySelector('.plan-zone[aria-label="Table"]').dispatchEvent(
+    new KeyboardEvent("keydown", {key:"Enter",bubbles:true}))`);
+  await visible('.plan-zone[aria-label="Table"][aria-pressed="true"]');
+  assert.equal(await evaluate('document.querySelector(".inspector h2").textContent'),'Reading lamp');
+  assert.match(await evaluate('document.querySelector(".inspector .evidence").innerText'), /Blocked by Partition/);
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.inspector dd')).slice(0,4).map(e=>e.textContent.toLowerCase())`),
+    ['off','on','on','off'], 'the other zone still demands light, the physical report stays off');
+  assert.match(await evaluate('document.querySelector(".inspector").innerText'),/Another assigned zone/);
+  await click('.inspector .controls .segmented button:last-child');
+  assert.equal(await evaluate('document.querySelector(".scroll").dataset.actionTarget'),'lamp');
+  await click('.room-map .segmented button:last-child');
+  await visible('svg[aria-label="Elevation along the measured path"]');
+  assert.match(await evaluate('document.querySelector(".plan").textContent'),/Eye · 1\.62 m/);
+  await screenshot('installed-elevation',960,790);
+  await evaluate('window.tryRoom("lost-feedback")');
+  await visible('.blockers [title="managed_fixture_unavailable"]');
+  assert.equal(await evaluate('document.querySelector(".preflight .primary").disabled'),true);
+  await evaluate('window.tryRoom("live")');
+  await visible('.preflight .primary:enabled');
+  await evaluate('window.tryRoom("offline")');
+  await until(() => evaluate('document.querySelector(".inspector").textContent.includes("Last known state")'), 'offline status');
+  assert.equal(await evaluate('document.querySelector(".preflight .primary").disabled'),true);
+  await evaluate('window.tryRoom("old-sight")');
+  await visible('.plan-zone');
+  assert.equal(await evaluate('document.querySelector(".plan polyline")'),null);
+  await evaluate('window.tryRoom("stale-plan")');
+  await until(() => evaluate('document.body.innerText.includes("different world revisions")'), 'stale geometry notice');
+  assert.equal(await evaluate('document.querySelector(".plan")'),null);
+  await visible('.blockers [title="revision_changed_refresh_before_activating"]');
+  assert.equal(await evaluate('document.querySelector(".preflight .primary").disabled'),true);
+  await evaluate('window.tryRoom("viewer")');
+  await until(() => evaluate('!document.querySelector(".preflight")'),'viewer controls');
+  assert.equal(await evaluate('document.querySelector(".plan, .inspector .controls")'),null);
+  console.log('Room plan, multi-zone demand, selected controls, elevation, feedback, disconnect and Viewer checks passed.');
+  assert.deepEqual(problems, []);
+  console.log('Desktop sandbox, navigation, sight study, server validation and layout checks passed.');
+};

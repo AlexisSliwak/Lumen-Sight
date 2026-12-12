@@ -124,6 +124,14 @@ bool reconstructionEditAllowed(
         [&](const auto& typed) {
             using Edit = std::decay_t<decltype(typed)>;
             if constexpr (std::is_same_v<Edit, SetVoxelEdit>) {
+                const auto existing = current.voxels.find(typed.key);
+                if (existing != current.voxels.end()
+                    && (existing->second.provenance
+                            != Provenance::Reconstructed
+                        || existing->second.locked)) {
+                    reason = "protected_voxel";
+                    return false;
+                }
                 if (typed.value) {
                     if (typed.value->provenance
                             != Provenance::Reconstructed
@@ -134,8 +142,6 @@ bool reconstructionEditAllowed(
                     reason.clear();
                     return true;
                 }
-                const auto existing =
-                    current.voxels.find(typed.key);
                 if (existing == current.voxels.end()
                     || existing->second.provenance
                         != Provenance::Reconstructed
@@ -147,6 +153,17 @@ bool reconstructionEditAllowed(
                 return true;
             } else if constexpr (
                 std::is_same_v<Edit, SetSurfaceEdit>) {
+                const auto existing = current.surfaces.find(typed.id);
+                if (existing != current.surfaces.end()
+                    && (existing->second.provenance
+                            != Provenance::Reconstructed
+                        || existing->second.semantic
+                            != SemanticClass::Structure
+                        || existing->second.locked
+                        || existing->second.dynamic)) {
+                    reason = "protected_surface";
+                    return false;
+                }
                 if (typed.value) {
                     std::string surfaceReason;
                     if (typed.id != typed.value->id
@@ -164,8 +181,6 @@ bool reconstructionEditAllowed(
                     reason.clear();
                     return true;
                 }
-                const auto existing =
-                    current.surfaces.find(typed.id);
                 if (existing == current.surfaces.end()
                     || existing->second.provenance
                         != Provenance::Reconstructed
@@ -274,7 +289,7 @@ SparseTsdfFusion::SparseTsdfFusion(
     }
 }
 
-void SparseTsdfFusion::integrate(
+std::size_t SparseTsdfFusion::integrate(
     const SyntheticFrame& frame,
     const Pose& camera,
     const CameraIntrinsics& intrinsics,
@@ -322,6 +337,7 @@ void SparseTsdfFusion::integrate(
         std::max<std::uint32_t>(1U, frame.width / 160U);
     const std::uint32_t stepY =
         std::max<std::uint32_t>(1U, frame.height / 90U);
+    std::size_t integratedRays{};
 
     for (std::uint32_t y = 0; y < frame.height; y += stepY) {
         for (std::uint32_t x = 0; x < frame.width; x += stepX) {
@@ -361,8 +377,10 @@ void SparseTsdfFusion::integrate(
                     accumulator.surfaceObserved = true;
                 }
             }
+            ++integratedRays;
         }
     }
+    return integratedRays;
 }
 
 void SparseTsdfFusion::clear() {
@@ -430,7 +448,9 @@ PatchAssessment ReconstructionCoordinator::submit(const WorldPatchPacket& patch)
             0,
             patch.edits,
         });
-        automaticRevisions_.push_back(committed.revision);
+        automaticWorlds_[committed.revision] = committed.world;
+        automaticWorlds_.erase(automaticWorlds_.upper_bound(committed.revision),
+                               automaticWorlds_.end());
         pending_.erase(patch.transactionId);
     } else if (assessment.decision == PatchDecision::Pending) {
         pending_[patch.transactionId] = patch;
@@ -439,13 +459,13 @@ PatchAssessment ReconstructionCoordinator::submit(const WorldPatchPacket& patch)
 }
 
 std::optional<WorldSnapshot> ReconstructionCoordinator::undoAutomaticPatch() {
-    if (automaticRevisions_.empty()
-        || !store_.canUndo()
-        || store_.snapshot().revision
-            != automaticRevisions_.back()) {
+    const WorldSnapshot current = store_.snapshot();
+    const auto automatic = automaticWorlds_.find(current.revision);
+    if (automatic == automaticWorlds_.end()
+        || current.world != automatic->second.lock()
+        || !store_.canUndo()) {
         return std::nullopt;
     }
-    automaticRevisions_.pop_back();
     return store_.undo();
 }
 

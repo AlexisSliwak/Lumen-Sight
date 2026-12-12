@@ -1,0 +1,1032 @@
+jest.mock('../specs/NativeLumenPlatform', () => ({
+  __esModule: true,
+  default: {},
+}));
+import {Buffer} from 'buffer';
+import {Mapping} from '../src/mapping';
+import {readPreview} from '../src/mapping-contract';
+import type {PassSummary} from '../src/spool';
+import {edgeKeys} from '../src/pairing';
+import type {Requester} from '../src/api';
+import {
+  deferred,
+  flush,
+  memoryCredentials,
+  nativeFixture,
+  response,
+} from './helpers';
+function uploadResponse(url: string) {
+  return url.endsWith('/start')
+    ? {home_id: 'home', capture_id: url.split('/').at(-2), state: 'open', next_sequence: 0}
+    : {};
+}
+async function setup() {
+  const f = nativeFixture(),
+    credentials = memoryCredentials();
+  const keys = await edgeKeys(f.native, 'home');
+  await credentials.write(keys.endpoint, 'https://edge.test');
+  await credentials.write(keys.token, 'edge-token');
+  const fetcher = jest.fn<ReturnType<Requester>, Parameters<Requester>>(
+    async () => response({}, 503),
+  );
+  const mapping = new Mapping(f.native, credentials, jest.fn(), fetcher);
+  await mapping.select('home');
+  await flush();
+  return {...f, credentials, fetcher, mapping};
+}
+const event = (id: string, sequence = 0) => ({
+  type: 'frame',
+  capture_id: id,
+  frame_id: `frame${sequence}`,
+  sequence,
+  rgb_bytes: Buffer.from([1, 2, 3]).toString('base64'),
+  depth_bytes: '',
+  timestamp_ns: 123,
+  metadata: {metric_depth: false, pose_confidence: 0},
+});
+
+test.each(['capabilities', 'journal'])('disposal during %s initialization cannot retain a native listener', async (stage) => {
+  const f = nativeFixture(), original = f.native.invoke, pending = deferred<unknown>();
+  const notify = jest.fn();
+  f.native.invoke = async (op, args) => {
+    if ((stage === 'capabilities' && op === 'capture.capabilities') ||
+        (stage === 'journal' && op === 'filesystem.read')) return pending.promise;
+    return original(op, args);
+  };
+  const mapping = new Mapping(f.native, memoryCredentials(), notify, jest.fn());
+  const selecting = mapping.select('home');
+  await flush();
+  await mapping.dispose();
+  pending.resolve(stage === 'capabilities' ? {camera_available: true} : null);
+  await selecting;
+  const before = notify.mock.calls.length;
+  f.emit({type: 'status', state: 'capturing', detail: 'Late native event'});
+  expect(notify).toHaveBeenCalledTimes(before);
+  expect(f.native.subscribe).not.toHaveBeenCalled();
+});
+
+test('disposed mapping cannot initialize or select another home', async () => {
+  const f = nativeFixture();
+  const mapping = new Mapping(f.native, memoryCredentials(), jest.fn(), jest.fn());
+  await mapping.dispose();
+  await mapping.initialize();
+  await mapping.select('home');
+  await expect(mapping.start('home')).rejects.toThrow();
+  expect(f.native.subscribe).not.toHaveBeenCalled();
+  expect(f.native.invoke).not.toHaveBeenCalled();
+});
+
+test('normal mapping disposal removes its listener exactly once', async () => {
+  const f = nativeFixture(), unsubscribe = jest.fn();
+  f.native.subscribe = jest.fn(() => unsubscribe);
+  const mapping = new Mapping(f.native, memoryCredentials(), jest.fn(), jest.fn());
+  await mapping.initialize();
+  await mapping.dispose();
+  await mapping.dispose();
+  expect(unsubscribe).toHaveBeenCalledTimes(1);
+});
+test('persists startup frames before native start completes', async () => {
+  const f = await setup(),
+    original = f.native.invoke,
+    ready = deferred<unknown>();
+  f.native.invoke = async (op, args) => {
+    if (op === 'capture.startPass') {
+      f.emit(event(String(args?.capture_id)));
+      return ready.promise;
+    }
+    return original(op, args);
+  };
+  const start = f.mapping.start('home');
+  await flush();
+  await flush();
+  expect(f.mapping.spool.pending).toBe(1);
+  ready.resolve(null);
+  await start;
+  await f.mapping.finish(false);
+  expect(f.mapping.active).toBeNull();
+  expect(f.mapping.spool.passes[0]?.state).toBe('finished');
+  expect(f.mapping.spool.pending).toBe(1);
+});
+test('cancel during native startup deletes the captured pass', async () => {
+  const f = await setup(),
+    original = f.native.invoke,
+    ready = deferred<unknown>();
+  f.native.invoke = async (op, args) => {
+    if (op === 'capture.startPass') return ready.promise;
+    if (op === 'capture.cancelPass') ready.reject(new Error('cancelled'));
+    return original(op, args);
+  };
+  const start = f.mapping.start('home'),
+    rejected = expect(start).rejects.toThrow('cancelled');
+  await flush();
+  await f.mapping.cancel();
+  await rejected;
+  expect(f.mapping.active).toBeNull();
+  expect(f.mapping.spool.passes).toEqual([]);
+});
+test('finish interrupts a pending native startup', async () => {
+  const f = await setup(),
+    original = f.native.invoke,
+    ready = deferred<unknown>();
+  f.native.invoke = async (op, args) => {
+    if (op === 'capture.startPass') return ready.promise;
+    if (op === 'capture.stopPass') ready.reject(new Error('stopped'));
+    return original(op, args);
+  };
+  const start = f.mapping.start('home'),
+    rejected = expect(start).rejects.toThrow('stopped');
+  await flush();
+  await f.mapping.finish(false);
+  await rejected;
+  expect(f.mapping.active).toBeNull();
+  expect(f.mapping.spool.passes[0]?.state).toBe('finished');
+});
+test('finish fences startup while camera permission is still pending', async () => {
+  const f = await setup(),
+    original = f.native.invoke,
+    permission = deferred<unknown>();
+  const invoke = jest.fn(async (op: string, args?: Record<string, unknown>) =>
+    op === 'capture.requestCameraPermission'
+      ? permission.promise
+      : original(op, args),
+  );
+  f.native.invoke = invoke;
+  const start = f.mapping.start('home'),
+    rejected = expect(start).rejects.toThrow('changed');
+  await flush();
+  const finished = f.mapping.finish(false);
+  permission.resolve(true);
+  await rejected;
+  await finished;
+  expect(invoke).not.toHaveBeenCalledWith(
+    'capture.startPass',
+    expect.anything(),
+  );
+  expect(f.mapping.spool.passes).toEqual([]);
+});
+test('late frames from another pass never enter storage', async () => {
+  const f = await setup();
+  await f.mapping.start('home');
+  f.emit(event('old-pass'));
+  await flush();
+  expect(f.mapping.spool.pending).toBe(0);
+  await f.mapping.finish(false);
+  f.emit(event('old-pass'));
+  await flush();
+  expect(f.mapping.spool.pending).toBe(0);
+});
+test('missing edge pairing blocks native camera startup', async () => {
+  const f = await setup();
+  await f.credentials.delete((await edgeKeys(f.native, 'home')).token);
+  await expect(f.mapping.start('home')).rejects.toThrow();
+  expect(f.native.invoke).not.toHaveBeenCalledWith(
+    'capture.startPass',
+    expect.anything(),
+  );
+});
+test('invalid frame sequence stops capture without advancing durable sequence', async () => {
+  const f = await setup();
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  if (!id) throw new Error('missing active');
+  f.emit({...event(id), sequence: 9});
+  await flush();
+  await flush();
+  expect(f.mapping.spool.pending).toBe(0);
+  expect(f.mapping.spool.passes[0]?.next_sequence).toBe(0);
+  expect(f.mapping.active).toBeNull();
+});
+test('home switch preserves pending frames scoped to their original home', async () => {
+  const f = await setup();
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  if (!id) throw new Error('missing');
+  f.emit(event(id));
+  await flush();
+  await f.mapping.select('other');
+  expect(f.mapping.spool.passes[0]?.home_id).toBe('home');
+  expect(f.mapping.spool.pending).toBe(1);
+  expect(
+    f.fetcher.mock.calls.every((call) => call[0].includes('/homes/home/')),
+  ).toBe(true);
+});
+test('upload packs real bytes and deletes only after exact local edge ACK', async () => {
+  const f = await setup();
+  f.fetcher.mockImplementation(async (url, options) => {
+    if (url.endsWith('/complete')) {
+      const body: unknown = JSON.parse(String(options.body));
+      return response({...Object(body), home_id: 'home', accepted: true});
+    }
+    if (url.endsWith('/finish')) {
+      return response({...JSON.parse(String(options.body)), home_id: 'home', state: 'complete'});
+    }
+    return response(uploadResponse(url));
+  });
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  if (!id) throw new Error('missing');
+  f.emit(event(id));
+  await flush();
+  await f.mapping.finish();
+  expect(f.mapping.spool.pending).toBe(0);
+  expect(f.mapping.spool.passes).toEqual([]);
+  const chunk = f.fetcher.mock.calls.find((call) =>
+    call[0].includes('/chunks/'),
+  );
+  expect(chunk?.[1].body).toEqual(
+    new Uint8Array([0, 0, 0, 3, 0, 0, 0, 0, 1, 2, 3]),
+  );
+  expect(
+    f.fetcher.mock.calls.every((call) =>
+      call[0].startsWith('https://edge.test/'),
+    ),
+  ).toBe(true);
+});
+
+test('retry resumes an already uploaded pass after reconstruction failed before its receipt', async () => {
+  const f = await setup();
+  let finishes = 0;
+  let available = false;
+  f.fetcher.mockImplementation(async (url, options) => {
+    const body = JSON.parse(String(options.body));
+    if (url.endsWith('/finish')) {
+      finishes++;
+      if (!available) return response({}, 503);
+      return response({...body, home_id: 'home', state: 'complete',
+        reconstruction: {decision: 'pending', reasons: ['more_depth_required']}});
+    }
+    return response({...body, home_id: 'home', next_sequence: 0, state: finishes ? 'complete' : 'open'});
+  });
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  await f.mapping.finish();
+  expect(f.mapping.spool.summaries).toEqual([expect.objectContaining({capture_id: id, state: 'finished', pending_frames: 0})]);
+  expect(f.mapping.detail).toContain('Upload paused');
+  const attempts = finishes;
+  available = true;
+  await f.mapping.sync();
+  expect(finishes).toBe(attempts + 1);
+  expect(f.mapping.spool.summaries).toEqual([]);
+  expect(f.mapping.detail).toContain('more_depth_required');
+  expect(jest.mocked(f.native.invoke).mock.calls.filter(([op]) => op === 'capture.startPass')).toHaveLength(1);
+});
+
+test.each([
+  ['commit', [], 'World updated to revision 4. Cloud synchronization queued.'],
+  ['pending', ['rgb_pose_quality_insufficient'], 'World unchanged. More mapping data required: rgb_pose_quality_insufficient.'],
+  ['reject', ['protected_geometry'], 'World unchanged. Mapping rejected: protected_geometry.'],
+] as const)('shows the edge reconstruction %s outcome after finishing', async (decision, reasons, detail) => {
+  const f = await setup();
+  f.fetcher.mockImplementation(async (url, options) => response(url.endsWith('/finish') ? {
+    ...JSON.parse(String(options.body)), home_id: 'home', state: 'complete',
+    reconstruction: {decision, reasons, world_revision: 4, cloud_sync: 'queued'},
+  } : uploadResponse(url)));
+  await f.mapping.start('home');
+  await f.mapping.finish();
+  expect(f.mapping.detail).toBe(detail);
+  expect(f.mapping.spool.summaries).toEqual([]);
+});
+
+test.each([
+  {home_id: 'other'}, {capture_id: 'other'}, {state: 'open'},
+  {reconstruction: {decision: 'unknown', reasons: []}},
+  {reconstruction: {decision: 'commit', reasons: [], world_revision: -1, cloud_sync: 'complete'}},
+])('retains the finished pass for retry after an invalid completion %p', async (invalid) => {
+  const f = await setup();
+  f.fetcher.mockImplementation(async (url, options) => response(url.endsWith('/finish') ? {
+    ...JSON.parse(String(options.body)), home_id: 'home', state: 'complete', ...invalid,
+  } : uploadResponse(url)));
+  await f.mapping.start('home');
+  await f.mapping.finish();
+  expect(f.mapping.spool.summaries).toHaveLength(1);
+  expect(f.mapping.detail).toContain('Upload paused');
+  f.fetcher.mockImplementation(async (url, options) => response(url.endsWith('/finish') ? {
+    ...JSON.parse(String(options.body)), home_id: 'home', state: 'complete',
+  } : uploadResponse(url)));
+  await f.mapping.sync();
+  expect(f.mapping.spool.summaries).toEqual([]);
+  expect(f.mapping.detail).toBe('Pass uploaded. The edge did not report a reconstruction result.');
+});
+
+test('a completion from a previous property cannot replace the current mapping status', async () => {
+  const f = await setup(), completed = deferred<Response>(), finishing = deferred<void>();
+  f.fetcher.mockImplementation(async (url) => {
+    if (url.endsWith('/finish')) { finishing.resolve(); return completed.promise; }
+    return response(uploadResponse(url));
+  });
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  const finish = f.mapping.finish();
+  await finishing.promise;
+  const select = f.mapping.select('other');
+  f.mapping.detail = 'Other property';
+  completed.resolve(response({home_id: 'home', capture_id: id, state: 'complete', final_sequence: 0,
+    reconstruction: {decision: 'pending', reasons: ['insufficient_depth']}}));
+  await Promise.all([finish, select]);
+  expect(f.mapping.detail).toBe('Other property');
+  expect(f.mapping.spool.summaries).toEqual([]);
+});
+
+test('a failed upload from a previous property cannot replace the current mapping status', async () => {
+  const f = await setup(), completed = deferred<Response>(), finishing = deferred<void>();
+  f.fetcher.mockImplementation(async (url) => {
+    if (url.endsWith('/finish')) { finishing.resolve(); return completed.promise; }
+    return response(uploadResponse(url));
+  });
+  await f.mapping.start('home');
+  const finish = f.mapping.finish();
+  await finishing.promise;
+  const select = f.mapping.select('other');
+  f.mapping.detail = 'Other property';
+  completed.reject(new Error('Old edge unavailable'));
+  await Promise.all([finish, select]);
+  expect(f.mapping.detail).toBe('Other property');
+  expect(f.mapping.spool.summaries).toHaveLength(1);
+});
+
+test.each(['failed', 'error'])('terminal camera %s finishes the matching pass and preserves pending frames', async (state) => {
+  const f = await setup();
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  if (!id) throw new Error('missing');
+  f.emit(event(id));
+  await flush();
+  f.emit({type: 'status', state, capture_id: id});
+  await flush();
+  await flush();
+  expect(f.mapping.active).toBeNull();
+  expect(f.mapping.spool.passes[0]).toMatchObject({state: 'finished', next_sequence: 1});
+  expect(f.mapping.spool.pending).toBe(1);
+  expect(f.mapping.detail).toContain('camera became unavailable');
+  await f.mapping.start('home');
+  expect(f.mapping.active).not.toBe(id);
+  await f.mapping.finish(false);
+});
+
+test('late or unscoped terminal camera events cannot stop another pass', async () => {
+  const f = await setup();
+  await f.mapping.start('home');
+  await f.mapping.sync();
+  const id = f.mapping.active;
+  const detail = f.mapping.detail;
+  f.emit({type: 'status', state: 'failed', capture_id: 'old'});
+  f.emit({type: 'status', state: 'failed'});
+  await flush();
+  expect(f.mapping.active).toBe(id);
+  expect(f.mapping.detail).toBe(detail);
+  await f.mapping.finish(false);
+});
+
+test('terminal camera failure interrupts native startup without leaving an active pass', async () => {
+  const f = await setup(), original = f.native.invoke, ready = deferred<unknown>();
+  f.native.invoke = async (op, args) => {
+    if (op === 'capture.startPass') return ready.promise;
+    if (op === 'capture.stopPass') ready.reject(new Error('camera unavailable'));
+    return original(op, args);
+  };
+  const start = f.mapping.start('home');
+  const rejected = expect(start).rejects.toThrow('camera unavailable');
+  await flush();
+  f.emit({type: 'status', state: 'failed', capture_id: f.mapping.active});
+  await rejected;
+  await flush();
+  await flush();
+  expect(f.mapping.active).toBeNull();
+  expect(f.mapping.spool.passes[0]?.state).toBe('finished');
+});
+
+test('delayed failure shutdown cannot stop a later pass or overwrite its status', async () => {
+  const f = await setup(), original = f.native.invoke, stopped = deferred<unknown>();
+  await f.mapping.start('home');
+  await f.mapping.sync();
+  let delayStop = true;
+  f.native.invoke = async (op, args) => {
+    if (op === 'capture.stopPass' && delayStop) {
+      delayStop = false;
+      return stopped.promise;
+    }
+    return original(op, args);
+  };
+  f.emit({type: 'status', state: 'failed', capture_id: f.mapping.active});
+  await flush();
+  let finished = false;
+  const finish = f.mapping.finish(false).then(() => { finished = true; });
+  await flush();
+  expect(finished).toBe(false);
+  stopped.resolve(null);
+  await finish;
+  await f.mapping.start('home');
+  await f.mapping.sync();
+  const id = f.mapping.active, detail = f.mapping.detail;
+  await flush();
+  expect(f.mapping.active).toBe(id);
+  expect(f.mapping.detail).toBe(detail);
+  await f.mapping.finish(false);
+});
+
+test('delayed camera diagnostics cannot replace another pass or property status', async () => {
+  const f = await setup();
+  await f.mapping.start('home');
+  const oldId = f.mapping.active;
+  const delayed = () => f.emit({type: 'status', state: 'degraded',
+    capture_id: oldId, detail: 'Old camera encoding failed'});
+  await f.mapping.finish(false);
+  await f.mapping.start('home');
+  await f.mapping.sync();
+  const detail = f.mapping.detail;
+  delayed();
+  expect(f.mapping.detail).toBe(detail);
+  f.emit({type: 'status', state: 'degraded', capture_id: f.mapping.active,
+    detail: 'Current camera needs more light'});
+  expect(f.mapping.detail).toBe('Current camera needs more light');
+  await f.mapping.select('another-home');
+  await f.mapping.sync();
+  const selectedDetail = f.mapping.detail;
+  delayed();
+  expect(f.mapping.detail).toBe(selectedDetail);
+  expect(f.mapping.active).toBeNull();
+  f.emit({type: 'status', state: 'preparing', detail: 'Camera setup guidance'});
+  expect(f.mapping.detail).toBe('Camera setup guidance');
+  await f.mapping.dispose();
+});
+
+test('terminal failure while capabilities are pending cannot report capture startup success', async () => {
+  const f = await setup(), original = f.native.invoke, capabilities = deferred<unknown>();
+  f.native.invoke = async (op, args) =>
+    op === 'capture.capabilities' ? capabilities.promise : original(op, args);
+  const start = f.mapping.start('home');
+  const rejected = expect(start).rejects.toThrow('changed');
+  await flush();
+  f.emit({type: 'status', state: 'failed', capture_id: f.mapping.active});
+  capabilities.resolve({camera_available: true});
+  await rejected;
+  await flush();
+  await flush();
+  expect(f.mapping.active).toBeNull();
+  expect(f.mapping.detail).not.toBe('Capturing real device frames');
+});
+test.each(['frame', 'pass', 'home'] as const)(
+  'keeps both encrypted frames when completion acknowledges another %s and drains on matching retry',
+  async (scope) => {
+    const {mapping, fetcher, files} = await setup();
+    const first = await mapping.spool.start('home');
+    const other = scope === 'frame' ? first :
+      await mapping.spool.start(scope === 'home' ? 'another-home' : 'home');
+    const otherSequence = scope === 'frame' ? 1 : 0;
+    const otherFrame = scope === 'frame' ? 'second' : 'first';
+    // Across passes, even the frame ID, sequence and payload hash can coincide.
+    const bytes = Uint8Array.of(1);
+    await mapping.spool.append(first.capture_id, 'first', 0, bytes, {});
+    await mapping.spool.append(other.capture_id, otherFrame, otherSequence, bytes, {});
+    await mapping.spool.finish(first.capture_id);
+    await mapping.spool.finish(other.capture_id);
+    const before = new Map(files);
+    let mismatch = true;
+    fetcher.mockImplementation(async (url, options) => {
+      if (url.endsWith('/complete')) {
+        const body = JSON.parse(String(options.body));
+        return response({
+          ...body, accepted: true, home_id: mismatch ? other.home_id : first.home_id,
+          ...(mismatch ? {capture_id: other.capture_id, frame_id: otherFrame, sequence: otherSequence} : {}),
+        });
+      }
+      if (url.endsWith('/finish'))
+        return response({...JSON.parse(String(options.body)), home_id: first.home_id, state: 'complete'});
+      return response(uploadResponse(url));
+    });
+    await mapping.sync();
+    expect(mapping.spool.pending).toBe(2);
+    expect(files).toEqual(before);
+    expect(mapping.detail).toContain('Upload paused');
+    mismatch = false;
+    await mapping.sync();
+    expect(mapping.spool.pending).toBe(scope === 'home' ? 1 : 0);
+    expect(mapping.spool.summaries.map(p => p.home_id)).toEqual(scope === 'home' ? ['another-home'] : []);
+    await mapping.dispose();
+  },
+);
+
+test.each([400, 409])('a capture rejected with %i cannot starve another pass after restart', async (status) => {
+  const f = await setup();
+  const first = await f.mapping.spool.start('home');
+  const second = await f.mapping.spool.start('home');
+  for (const pass of [first, second]) {
+    await f.mapping.spool.append(pass.capture_id, 'frame', 0, Uint8Array.of(1), {});
+    await f.mapping.spool.finish(pass.capture_id);
+  }
+  await f.mapping.dispose();
+  let rejectFirst = true;
+  f.fetcher.mockImplementation(async (url, options) => {
+    if (rejectFirst && url.includes(first.capture_id)) return response({}, status);
+    if (url.endsWith('/complete'))
+      return response({...JSON.parse(String(options.body)), accepted: true, home_id: 'home'});
+    if (url.endsWith('/finish'))
+      return response({...JSON.parse(String(options.body)), state: 'complete', home_id: 'home'});
+    return response(uploadResponse(url));
+  });
+  const restored = new Mapping(f.native, f.credentials, jest.fn(), f.fetcher);
+  await restored.select('home');
+  await restored.sync();
+  expect(restored.spool.summaries).toMatchObject([{capture_id: first.capture_id, pending_frames: 1}]);
+  expect(restored.detail).toContain('rejected');
+  rejectFirst = false;
+  await restored.sync();
+  expect(restored.spool.summaries).toEqual([]);
+  await restored.dispose();
+});
+
+test.each([401, 403, 429, 503])('a shared failure with %i pauses the batch after the first request', async (status) => {
+  const f = await setup();
+  for (let i = 0; i < 2; i++) {
+    const pass = await f.mapping.spool.start('home');
+    await f.mapping.spool.finish(pass.capture_id);
+  }
+  f.fetcher.mockImplementation(async () => response({}, status));
+  await f.mapping.sync();
+  expect(f.fetcher).toHaveBeenCalledTimes(1);
+  expect(f.mapping.spool.summaries).toHaveLength(2);
+  expect(f.mapping.detail).toContain('Upload paused');
+  await f.mapping.dispose();
+});
+
+test('only decrypts the chunk being sent and retries all chunks after a failed PUT', async () => {
+  const f = await setup();
+  const pass = await f.mapping.spool.start('home');
+  const chunkSize = 512 * 1024;
+  const payload = new Uint8Array(chunkSize * 2 + 1);
+  payload[0] = 1; payload[chunkSize] = 2; payload[2 * chunkSize] = 3;
+  await f.mapping.spool.append(pass.capture_id, 'frame', 0, payload, {});
+  await f.mapping.spool.finish(pass.capture_id);
+
+  const order: string[] = [];
+  const original = f.native.invoke;
+  f.native.invoke = async (op, args) => {
+    if (op === 'crypto.decrypt') order.push('decrypt');
+    return original(op, args);
+  };
+  let offline = true;
+  f.fetcher.mockImplementation(async (url, options) => {
+    if (options.method === 'PUT') {
+      order.push('put-' + url.split('/').pop());
+      if (offline) return response({}, 503);
+    }
+    if (url.endsWith('/complete'))
+      return response({...JSON.parse(String(options.body)), accepted: true, home_id: 'home'});
+    if (url.endsWith('/finish'))
+      return response({...JSON.parse(String(options.body)), state: 'complete', home_id: 'home'});
+    return response(uploadResponse(url));
+  });
+  await f.mapping.sync();
+  expect(order).toEqual(['decrypt', 'put-0']);
+  expect(f.mapping.spool.pending).toBe(1);
+  offline = false;
+  order.length = 0;
+  await f.mapping.sync();
+  expect(order).toEqual(['decrypt', 'put-0', 'decrypt', 'put-1', 'decrypt', 'put-2']);
+  expect(f.mapping.spool.summaries).toEqual([]);
+  await f.mapping.dispose();
+});
+
+test('replays finish after losing the response and restarting without sending acknowledged bytes again', async () => {
+  const f = await setup();
+  const pass = await f.mapping.spool.start('home');
+  await f.mapping.spool.append(pass.capture_id, 'frame', 0, Uint8Array.of(1), {});
+  await f.mapping.spool.finish(pass.capture_id);
+  const receipt = {home_id: 'home', capture_id: pass.capture_id, state: 'complete',
+    next_sequence: 1, final_sequence: 1};
+  let committed = false;
+  f.fetcher.mockImplementation(async (url, options) => {
+    if (url.endsWith('/complete'))
+      return response({...JSON.parse(String(options.body)), accepted: true, home_id: 'home'});
+    if (url.endsWith('/finish')) {
+      if (committed) return response(receipt);
+      committed = true;
+      throw new Error('response lost');
+    }
+    return response(committed ? receipt : uploadResponse(url));
+  });
+  await f.mapping.sync();
+  expect(f.mapping.spool.summaries).toMatchObject([{capture_id: pass.capture_id, state: 'finished', pending_frames: 0}]);
+  await f.mapping.dispose();
+  f.fetcher.mockClear();
+  const restored = new Mapping(f.native, f.credentials, jest.fn(), f.fetcher);
+  await restored.select('home');
+  await restored.sync();
+  expect(restored.spool.summaries).toEqual([]);
+  expect(f.fetcher.mock.calls.map(([url]) => url.split('/').pop())).toEqual(['start', 'finish']);
+  await restored.dispose();
+});
+
+test.each(['credentials', 'chunk response'] as const)('read-only selection fences an upload awaiting %s', async (stage) => {
+  const f = await setup();
+  const pass = await f.mapping.spool.start('home');
+  await f.mapping.spool.append(pass.capture_id, 'frame', 0, Uint8Array.of(1), {});
+  await f.mapping.spool.finish(pass.capture_id);
+  const waiting = deferred<void>(), resume = deferred<void>();
+  if (stage === 'credentials') {
+    const original = f.mapping.access.bind(f.mapping);
+    jest.spyOn(f.mapping, 'access').mockImplementationOnce(async (home) => {
+      waiting.resolve();
+      await resume.promise;
+      return original(home);
+    });
+  }
+  f.fetcher.mockImplementation(async (url, options) => {
+    if (stage === 'chunk response' && options.method === 'PUT') {
+      waiting.resolve();
+      await resume.promise;
+    }
+    return response(uploadResponse(url));
+  });
+  const uploading = f.mapping.sync();
+  await waiting.promise;
+  const deselected = f.mapping.select(null);
+  resume.resolve();
+  await Promise.all([deselected, uploading]);
+  expect(f.fetcher.mock.calls.map(([url]) => url.split('/').pop())).toEqual(
+    stage === 'credentials' ? [] : ['start', '0'],
+  );
+  expect(f.mapping.spool.summaries).toMatchObject([{capture_id: pass.capture_id, pending_frames: 1}]);
+  await f.mapping.dispose();
+});
+
+test('a chunk corrupted after the previous PUT is reported and cannot complete the frame', async () => {
+  const f = await setup();
+  const pass = await f.mapping.spool.start('home');
+  await f.mapping.spool.append(pass.capture_id, 'frame', 0, new Uint8Array(512 * 1024 + 1), {});
+  await f.mapping.spool.finish(pass.capture_id);
+  const frame = f.mapping.spool.nextFrame(pass.capture_id);
+  if (!frame?.chunks[1]) throw new Error('Missing second chunk');
+  const path = 'capture-spool/' + frame.chunks[1].file;
+  f.fetcher.mockImplementation(async (url) => {
+    if (url.endsWith('/chunks/0')) f.files.set(path, Buffer.from('corrupt').toString('base64'));
+    return response(uploadResponse(url));
+  });
+  await f.mapping.sync();
+  expect(f.fetcher.mock.calls.map(([url]) => url.split('/').pop())).toEqual(['start', '0']);
+  expect(f.mapping.detail).toContain('integrity check');
+  expect(f.mapping.spool.pending).toBe(1);
+  expect(f.files.has(path)).toBe(true);
+  await f.mapping.dispose();
+});
+
+test('cancelling another property while a camera is still stopping cannot erase the old pass', async () => {
+  const f = await setup();
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  if (!id) throw new Error('Missing pass');
+  f.emit(event(id));
+  await flush();
+  const stopping = deferred<void>(), stopped = deferred<void>();
+  const original = f.native.invoke;
+  f.native.invoke = jest.fn(async (op, args) => {
+    if (op === 'capture.stopPass') {
+      stopping.resolve();
+      await stopped.promise;
+    }
+    return original(op, args);
+  });
+  const selecting = f.mapping.select('other');
+  await stopping.promise;
+  expect(f.mapping.capturing('other')).toBe(false);
+  await f.mapping.cancel('other');
+  stopped.resolve();
+  await selecting;
+  expect(f.native.invoke).not.toHaveBeenCalledWith('capture.cancelPass');
+  expect(f.fetcher.mock.calls.some(([url]) => url.endsWith('/cancel'))).toBe(false);
+  expect(f.mapping.passes('home')).toMatchObject([{capture_id:id, pending_frames:1, state:'finished'}]);
+  expect(f.mapping.passes('other')).toEqual([]);
+});
+
+test('a selection change during a delayed edge cancellation fences local deletion', async () => {
+  const f = await setup();
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  if (!id) throw new Error('Missing pass');
+  f.emit(event(id));
+  await flush();
+  const request = deferred<void>(), answer = deferred<Response>();
+  f.fetcher.mockImplementation(async url => {
+    if (url.endsWith('/cancel')) {
+      request.resolve();
+      return answer.promise;
+    }
+    return response({},503);
+  });
+  const cancelling = f.mapping.cancel('home');
+  await request.promise;
+  const selecting = f.mapping.select('other');
+  answer.resolve(response({home_id:'home', capture_id:id, state:'cancelled'}));
+  await Promise.all([cancelling, selecting]);
+  expect(f.mapping.passes('home')).toMatchObject([{capture_id:id, pending_frames:1, state:'finished'}]);
+  expect(f.mapping.active).toBeNull();
+});
+
+test('the same home identifier on another coordinator cannot recover, upload or discard a private pass', async () => {
+  const f = await setup();
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  if (!id) throw new Error('Missing pass');
+  f.emit(event(id));
+  await flush();
+  await f.mapping.dispose();
+  const fetcher = jest.fn();
+  const other = new Mapping(f.native, f.credentials, jest.fn(), fetcher, 'https://other.test/path');
+  await other.select('home');
+  await other.sync();
+  expect(other.passes('home')).toEqual([]);
+  expect(other.spool.pending).toBe(1);
+  await expect(other.start('home')).rejects.toThrow('Pair the local edge');
+  await expect(other.resolvePass('home',id,'discard')).rejects.toThrow('changed');
+  expect(other.spool.pending).toBe(1);
+  expect(fetcher).not.toHaveBeenCalled();
+  await other.dispose();
+  const restored = new Mapping(f.native, f.credentials, jest.fn(), f.fetcher);
+  await restored.select('home');
+  expect(restored.passes('home')).toMatchObject([{capture_id:id,pending_frames:1}]);
+  await restored.dispose();
+});
+
+test.each([
+  [410,'capture_expired','expired on the controller'],
+  [409,'capture_gap','missing earlier frames'],
+  [401,'expired','Pair this phone again'],
+  [503,'unavailable','temporarily unavailable'],
+] as const)('preserves an encrypted tail on %s and explains recovery', async (status,code,detail) => {
+  const f = await setup();
+  f.fetcher.mockImplementation(async (url, options) => {
+    if (url.endsWith('/complete')) return response({
+      ...JSON.parse(String(options.body)),home_id:'home',accepted:true,
+    });
+    return response(uploadResponse(url));
+  });
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  if (!id) throw new Error('Missing pass');
+  f.emit(event(id));
+  await flush();
+  await f.mapping.sync();
+  expect(f.mapping.spool.pending).toBe(0);
+  f.fetcher.mockResolvedValue(response({},503));
+  f.emit(event(id,1));
+  await flush();
+  await f.mapping.finish(false);
+  await f.mapping.dispose();
+  f.fetcher.mockClear();
+  f.fetcher.mockResolvedValue(response({error:{code,message:'private diagnostic'}},status));
+  const resumed = new Mapping(f.native,f.credentials,jest.fn(), f.fetcher);
+  await resumed.select('home');
+  await resumed.sync();
+  expect(resumed.passes('home')).toMatchObject([{pending_frames:1,next_sequence:2}]);
+  expect(f.fetcher.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual(['start']);
+  expect(JSON.parse(String(f.fetcher.mock.calls[0]?.[1].body))).toEqual({
+    capture_id:id,first_sequence:0,acknowledged_frames:1,
+  });
+  expect(resumed.detail).toContain(detail);
+  expect(resumed.detail).not.toContain('private diagnostic');
+  await resumed.dispose();
+});
+
+test.each([
+  {home_id:'other'}, {capture_id:'other'}, {next_sequence:3}, {next_sequence:undefined},
+  {state:'cancelled'}, {state:'complete'}, {frame_count:4}, {next_sequence:1,frame_count:0},
+])('refuses an unrelated or unverifiable start checkpoint %p before sending bytes', async invalid => {
+  const f = await setup();
+  f.fetcher.mockImplementation(async url => response({...uploadResponse(url), ...invalid}));
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  if (!id) throw new Error('Missing pass');
+  f.emit(event(id));
+  await flush();
+  await f.mapping.finish();
+  expect(f.fetcher.mock.calls.every(([url]) => url.endsWith('/start'))).toBe(true);
+  expect(f.mapping.spool.pending).toBe(1);
+});
+
+test('lost finalization ACK replays exactly one frame and requires all hashes again', async () => {
+  const f = await setup();
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  if (!id) throw new Error('Missing pass');
+  f.emit(event(id));
+  await flush();
+  await f.mapping.finish(false);
+  let valid = false;
+  const frameIds: string[] = [];
+  f.fetcher.mockImplementation(async (url, options) => {
+    if (url.endsWith('/start')) return response({...uploadResponse(url),next_sequence:1});
+    if (url.includes('/chunks/')) return response({});
+    const body = JSON.parse(String(options.body));
+    if (url.endsWith('/complete')) {
+      frameIds.push(body.frame_id);
+      return response({...body, home_id:'home', accepted:true,
+        chunk_hashes:valid ? body.chunk_hashes : ['0'.repeat(64)]});
+    }
+    return response({...body,home_id:'home',state:'complete'});
+  });
+  await f.mapping.sync();
+  expect(f.mapping.spool.pending).toBe(1);
+  valid = true;
+  await f.mapping.sync();
+  expect(frameIds).toEqual(['frame0','frame0']);
+  expect(f.mapping.spool.pending).toBe(0);
+  expect(f.mapping.passes('home')).toEqual([]);
+});
+
+test('a survey mark belongs to the next steady frame and cannot be advanced by lost tracking', async () => {
+  const f = await setup();
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  if (!id) throw new Error('Missing pass');
+  const marker = {world_revision:3, position_m:[1,2,3] as [number,number,number]};
+  const tracked = (n:number) => ({...event(id,n),metadata:{
+    pose_confidence:1,pose_transform_column_major:[1,0,0,0,0,1,0,0,0,0,1,0,n,0,0,1],
+  }});
+  expect(() => f.mapping.mark('home',marker)).toThrow('steady');
+  f.emit(tracked(0));
+  await flush();
+  expect(f.mapping.tracked).toBe(true);
+  expect(() => f.mapping.mark('other',marker)).toThrow('steady');
+  f.mapping.mark('home',marker);
+  expect(() => f.mapping.mark('home',marker)).toThrow('steady');
+  f.emit(event(id,1));
+  await flush();
+  expect(f.mapping.surveyCount).toBe(0);
+  expect(f.mapping.surveyWaiting).toBe(false);
+  f.emit(tracked(2));
+  await flush();
+  f.emit(tracked(3));
+  f.mapping.mark('home',marker);
+  f.emit(tracked(4));
+  await f.mapping.finish(false);
+  expect(f.mapping.surveyCount).toBe(1);
+  expect(f.mapping.spool.passes[0]?.frames.map(frame => frame.metadata.survey_anchor))
+    .toEqual([undefined,undefined,undefined,undefined,marker]);
+});
+
+test('a stale capability reply cannot replace the next property’s mapping instructions', async () => {
+  const f = await setup();
+  const reply = {home_id:'home', world_revision:3, rgb_depth_fallback:true,
+    registration_required:true,active_lease:false};
+  f.fetcher.mockResolvedValueOnce(response(reply));
+  await f.mapping.checkCapabilities('home');
+  expect(f.mapping.status).toEqual({worldRevision:3,fallback:true,registrationRequired:true,activeLease:false});
+  const pending = deferred<Response>();
+  f.fetcher.mockReturnValueOnce(pending.promise);
+  const query = f.mapping.checkCapabilities('home');
+  await flush();
+  await f.mapping.select('other');
+  pending.resolve(response(reply));
+  await query;
+  expect(f.mapping.status).toBeNull();
+  expect(f.mapping.statusDetail).toBe('');
+});
+
+test.each(['apply','discard'] as const)('review waits for explicit %s and survives reconnect', async action => {
+  const f = await setup();
+  let digest = 'a'.repeat(64);
+  const approved: string[] = [];
+  f.fetcher.mockImplementation(async (url, options) => {
+    if (url.includes('/chunks/')) return response({});
+    const body = JSON.parse(String(options.body));
+    const identity = {capture_id:body.capture_id,home_id:'home'};
+    if (url.endsWith('/start')) return response({...identity,state:body.acknowledged_frames > 0 ? 'complete' : 'open',
+      next_sequence:body.acknowledged_frames});
+    if (url.endsWith('/complete')) return response({...body,...identity,accepted:true});
+    if (url.endsWith('/discard')) return response({...identity,state:'discarded'});
+    if (!body.review) throw new Error('Missing review');
+    if (body.review_digest) approved.push(body.review_digest);
+    return response({...identity,final_sequence:body.final_sequence,
+      ...(body.review_digest === digest ? {state:'complete',reconstruction:{
+        decision:'commit',reasons:[],world_revision:4,cloud_sync:'queued',
+      }} : {state:'review',reconstruction:{
+        decision:'pending',world_revision:3,review_digest:digest,qualified_frames:1,voxel_count:3,
+        registration_error_m:0.01,preview_points:[[1,2,3],[2,2,4]],
+      }})});
+  });
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  if (!id) throw new Error('Missing pass');
+  f.emit(event(id));
+  await f.mapping.finish();
+  const first = digest;
+  expect(f.mapping.previews.get(id)).toMatchObject({digest,base:3,frames:1,voxels:3,errorM:0.01,
+    points:[[1,2,3],[2,2,4]]});
+  expect(approved).toEqual([]);
+  await f.mapping.select(null);
+  expect(f.mapping.previews.size).toBe(0);
+  await f.mapping.select('home');
+  await f.mapping.sync();
+  expect(f.mapping.previews.get(id)?.digest).toBe(first);
+  digest = 'b'.repeat(64);
+  await f.mapping.resolvePass('home',id,'apply',first);
+  expect(f.mapping.previews.get(id)?.digest).toBe(digest);
+  await expect(f.mapping.resolvePass('home', id, action, first)).rejects.toThrow('changed');
+  expect(f.mapping.passes('home')).toHaveLength(1);
+  await f.mapping.resolvePass('home',id,action,digest);
+  expect(approved).toEqual(action === 'apply' ? [first,digest] : [first]);
+  expect(f.mapping.passes('home')).toEqual([]);
+  expect(f.mapping.detail).toContain(action === 'apply' ? 'revision 4' : 'discarded');
+});
+
+async function streamFrames(count: number, overlap = false) {
+  let waiting = deferred<void>(), release = deferred<void>();
+  const f = await setup();
+  const previous = await f.mapping.spool.start('home');
+  await f.mapping.spool.finish(previous.capture_id);
+  let starts = 0, previousStarts = 0, wireBytes = 0, finalized = 0, finishes = 0;
+  f.fetcher.mockImplementation(async (url, options) => {
+    if (url.includes('/chunks/')) return response({});
+    const body = JSON.parse(String(options.body));
+    if (url.endsWith('/start')) {
+      if (body.capture_id === previous.capture_id) {
+        previousStarts++;
+        return response({error:{code:'capture_gap'}},409);
+      }
+      const checkpoint = {...uploadResponse(url), next_sequence:finalized, frame_count:finalized};
+      starts++;
+      wireBytes += Buffer.byteLength(JSON.stringify(checkpoint));
+      return response(checkpoint);
+    }
+    if (url.endsWith('/complete')) {
+      if (overlap && finalized % 4 === 0) {
+        waiting.resolve();
+        await release.promise;
+      }
+      finalized++;
+      return response({...body,home_id:'home',accepted:true});
+    }
+    finishes++;
+    return response({...body,home_id:'home',state:'complete'});
+  });
+  await f.mapping.start('home');
+  const id = f.mapping.active;
+  if (!id) throw new Error('Missing pass');
+  for (let sequence = 0; sequence < count; sequence++) {
+    f.emit(event(id,sequence));
+    await flush();
+    if (overlap && sequence % 4 === 0) await waiting.promise;
+    if (!overlap || sequence % 4 === 3 || sequence === count - 1) {
+      release.resolve();
+      await f.mapping.sync(true);
+      waiting = deferred<void>();
+      release = deferred<void>();
+    }
+  }
+  await f.mapping.finish();
+  expect(f.mapping.passes('home')).toMatchObject([{capture_id:previous.capture_id}]);
+  await f.mapping.dispose();
+  return {count,starts,previousStarts,wireBytes,finalized,finishes};
+}
+
+test.each([false, true])('a continuous upload opens one session despite rejected siblings, overlap %s', async overlap => {
+  const result = await streamFrames(150, overlap);
+  expect(result).toMatchObject({starts:1, previousStarts:1, finalized:150, finishes:1});
+  expect(result.wireBytes).toBeLessThan(256);
+});
+
+test.each([
+  {review_digest:'bad'}, {decision:'commit'}, {qualified_frames:0}, {qualified_frames:3},
+  {voxel_count:0}, {registration_error_m:undefined}, {registration_error_m:0.1001},
+  {preview_points:[]}, {preview_points:[[1,2]]}, {preview_points:[[1,2,Number.MAX_VALUE]]},
+  {preview_points:Array.from({length:513}, () => [0,0,0])},
+])('rejects an unverifiable candidate before making approval available %#', invalid => {
+  const pass: PassSummary = {home_id:'home',capture_id:'pass',state:'finished',
+    next_sequence:2,pending_frames:0,created_at:new Date().toISOString()};
+  expect(() => readPreview(pass,{reconstruction:{decision:'pending',review_digest:'a'.repeat(64),
+    world_revision:1,qualified_frames:2,voxel_count:5,registration_error_m:0.01,
+    preview_points:[[0,1,2]],...invalid}})).toThrow();
+});
+
+test('re-pairing drains the previous connection before any part of a frame can move to a new controller', async () => {
+  const f = await setup();
+  const pass = await f.mapping.spool.start('home');
+  await f.mapping.spool.append(pass.capture_id,'pending',0,Uint8Array.of(1),{});
+  await f.mapping.spool.finish(pass.capture_id);
+  const entered = deferred<void>(), release = deferred<Response>();
+  f.fetcher.mockImplementationOnce(async () => {
+    entered.resolve();
+    return release.promise;
+  });
+  const syncing = f.mapping.sync();
+  await entered.promise;
+  const replacing = jest.fn(async (current:()=>boolean) => {
+    expect(current()).toBe(true);
+    const keys = await edgeKeys(f.native,'home');
+    await f.credentials.write(keys.endpoint,'https://replacement.test');
+    await f.credentials.write(keys.token,'replacement');
+  });
+  const pairing = f.mapping.replacePairing('home',replacing);
+  await flush();
+  expect(replacing).not.toHaveBeenCalled();
+  expect(f.mapping.available).toBe(false);
+  release.resolve(response({home_id:'home',capture_id:pass.capture_id,state:'open',next_sequence:0}));
+  await Promise.all([syncing,pairing]);
+  expect(replacing).toHaveBeenCalledTimes(1);
+  expect(f.fetcher).toHaveBeenCalledTimes(1);
+  expect(f.mapping.spool.pending).toBe(1);
+  await f.mapping.sync();
+  expect(f.fetcher.mock.calls[1]?.[0]).toBe(
+    'https://replacement.test/api/v2/homes/home/captures/' + pass.capture_id + '/start');
+  expect(f.fetcher.mock.calls[1]?.[1].headers).toMatchObject({authorization:'Bearer replacement'});
+});

@@ -1,0 +1,640 @@
+import {ApiError, request, nativeRequest, type Requester} from './api';
+import {readEdgeAccess} from './pairing';
+import {decode, type Credentials, type Platform} from './platform';
+import {Spool, type PassSummary} from './spool';
+import {
+  checkCheckpoint, completionDetail, mappingStatus, readPreview, uploadProblem,
+  type CapturePreview, type SurveyMarker,
+} from './mapping-contract';
+import {
+  integer,
+  object,
+  Serial,
+  string,
+  type Json,
+} from './validation';
+export class Mapping {
+  readonly spool: Spool;
+  capabilities: Json | null = null;
+  active: string | null = null;
+  private owner?: {home: string; id: string; generation: number};
+  private opened?: string;
+  private ready = false;
+  private reviewing = false;
+  private pairing = false;
+  private requestedMarker?: SurveyMarker;
+  private capabilityRequest = 0;
+  surveyCount = 0;
+  tracked: boolean | null = null;
+  metric: boolean | null = null;
+  surveyWaiting = false;
+  status: ReturnType<typeof mappingStatus> | null = null;
+  statusDetail = '';
+  readonly previews = new Map<string, CapturePreview>();
+  detail = '';
+  private selected: string | null = null;
+  private generation = 0;
+  private startFence = 0;
+  private lifecycle = new Serial();
+  private frames = new Serial();
+  private queued = 0;
+  private frameWork: Promise<unknown> = Promise.resolve();
+  private uploading?: Promise<void>;
+  private frameWaiting = false;
+  private initializing?: Promise<void>;
+  private initialized = false;
+  private disposed = false;
+  private unsubscribe?: () => void;
+  private failed = false;
+  private starting = false;
+  private cancelling = false;
+  constructor(
+    private native: Platform,
+    private credentials: Credentials,
+    private notify: () => void,
+    private fetcher: Requester = nativeRequest,
+    readonly coordinator?: string,
+  ) {
+    this.spool = new Spool(native);
+  }
+  passes(home: string): PassSummary[] {
+    return this.spool.summaries.filter(pass =>
+      pass.home_id === home && pass.coordinator === this.coordinator);
+  }
+  capturing(home: string): boolean {
+    return this.ready && this.selected === home && this.owner?.home === home &&
+      this.owner.generation === this.generation && this.owner.id === this.active;
+  }
+  get available(): boolean {
+    return this.ready && !this.cancelling && !this.reviewing && !this.pairing;
+  }
+  async checkCapabilities(home: string): Promise<void> {
+    if (!this.ready || this.selected !== home) return;
+    const generation = this.generation, requestId = ++this.capabilityRequest;
+    const current = () => this.generation === generation && this.capabilityRequest === requestId;
+    this.status = null;
+    this.statusDetail = 'Checking local controller…';
+    this.notify();
+    try {
+      const access = await this.access(home);
+      if (!current()) return;
+      const response = await request(
+        `${access.origin}/api/v2/homes/${encodeURIComponent(home)}/captures`,
+        {headers: {authorization: `Bearer ${access.token}`, 'x-lumen-home-id': home, 'x-lumen-api-version': '2'}},
+        this.fetcher,
+      );
+      if (!current()) return;
+      this.status = mappingStatus(response, home);
+      this.statusDetail = '';
+    } catch (error) {
+      if (!current()) return;
+      this.statusDetail = uploadProblem(error);
+    }
+    this.notify();
+  }
+  async replacePairing(home: string, replace: (current: () => boolean) => Promise<void>): Promise<void> {
+    const generation = this.generation;
+    const current = () => generation === this.generation && this.selected === home &&
+      !this.disposed && !this.active;
+    if (!this.available || !current()) throw new Error('Finish this pass before replacing the pairing.');
+    // A single frame may span several requests. Drain the old transport
+    // before replacing credentials or opening any session at the new address.
+    this.pairing = true;
+    this.notify();
+    try {
+      await this.uploading;
+      if (!current()) return;
+      await replace(current);
+      if (!current()) return;
+      this.opened = undefined;
+      this.status = null;
+      this.detail = 'Local edge paired securely.';
+    } finally {
+      this.pairing = false;
+      this.notify();
+    }
+  }
+  mark(home: string, marker: SurveyMarker): void {
+    if (!this.capturing(home) || this.surveyWaiting || this.surveyCount >= 3 ||
+        this.tracked !== true || marker.position_m.some(value =>
+          !Number.isFinite(value) || Math.abs(value) > 100_000))
+      throw new Error('Wait for steady tracking and check all three coordinates.');
+    this.requestedMarker = marker;
+    this.surveyWaiting = true;
+    this.notify();
+  }
+  initialize(): Promise<void> {
+    if (this.disposed || this.initialized) return Promise.resolve();
+    this.initializing ??= (async () => {
+      this.capabilities = object(
+        await this.native.invoke('capture.capabilities'),
+      );
+      if (this.disposed) return;
+      await this.spool.open();
+      if (this.disposed) return;
+      this.unsubscribe = this.native.subscribe((v) => this.event(v));
+      this.initialized = true;
+    })().finally(() => {
+      this.initializing = undefined;
+    });
+    return this.initializing;
+  }
+  async select(home: string | null): Promise<void> {
+    if (this.disposed && home !== null) return;
+    if (home !== this.selected) this.detail = '';
+    this.ready = false;
+    this.status = null;
+    this.statusDetail = '';
+    this.previews.clear();
+    this.opened = undefined;
+    this.selected = home;
+    const generation = ++this.generation;
+    if (this.starting) await this.native.invoke('capture.stopPass');
+    await this.finish(false);
+    await this.uploading;
+    if (generation === this.generation && home) {
+      await this.initialize();
+      if (generation !== this.generation || this.disposed) return;
+      this.ready = true;
+      this.notify();
+      void this.sync();
+    }
+  }
+  async access(home: string): Promise<{origin: string; token: string}> {
+    return readEdgeAccess(this.native, this.credentials, home, this.coordinator);
+  }
+  start(home: string): Promise<void> {
+    const generation = this.generation,
+      fence = this.startFence;
+    return this.lifecycle.run(async () => {
+      const check = () => {
+        if (
+          this.disposed || generation !== this.generation ||
+          fence !== this.startFence ||
+          !this.available || this.selected !== home
+        )
+          throw new Error('Selected property changed.');
+      };
+      check();
+      await this.initialize();
+      check();
+      if (this.active) throw new Error('A capture is already active.');
+      await this.access(home);
+      check();
+      if (
+        this.capabilities?.camera_available !== true ||
+        (await this.native.invoke('capture.requestCameraPermission')) !== true
+      )
+        throw new Error('Camera access is required.');
+      check();
+      const pass = await this.spool.start(home, this.coordinator);
+      this.owner = {home, id: pass.capture_id, generation};
+      this.requestedMarker = undefined;
+      this.surveyCount = 0;
+      this.tracked = this.metric = null;
+      this.surveyWaiting = false;
+      this.active = pass.capture_id;
+      this.failed = false;
+      this.starting = true;
+      // Camera initialization can wait for native tracking. Expose the
+      // pass-specific cancel action before waiting for the first frame.
+      this.notify();
+      try {
+        check();
+        await this.native.invoke('capture.startPass', {
+          home_id: home,
+          capture_id: pass.capture_id,
+          first_sequence: pass.next_sequence,
+        });
+        check();
+        this.capabilities = object(
+          await this.native.invoke('capture.capabilities'),
+        );
+        check();
+        this.detail = 'Capturing real device frames';
+      } catch (e) {
+        await this.native.invoke('capture.stopPass');
+        await this.frameWork;
+        // Cancellation owns destructive cleanup. Always finalize storage here
+        // so a concurrent property switch can still preserve this pass.
+        await this.spool.finish(pass.capture_id);
+        this.active = null;
+        throw e;
+      } finally {
+        this.starting = false;
+        this.notify();
+      }
+      void this.sync(true);
+    });
+  }
+  async finish(upload = true, expectedId?: string): Promise<void> {
+    if (expectedId !== undefined && this.active !== expectedId) return;
+    ++this.startFence;
+    if (this.starting) await this.native.invoke('capture.stopPass');
+    return this.lifecycle.run(async () => {
+      const id = this.active;
+      if (!id || (expectedId !== undefined && id !== expectedId)) return;
+      await this.native.invoke('capture.stopPass');
+      await this.frameWork;
+      await this.spool.finish(id);
+      this.active = null;
+      if (this.selected && this.passes(this.selected).some((pass) => pass.capture_id === id))
+        this.detail = 'Pass saved; frames stay encrypted until accepted.';
+      this.notify();
+      if (upload) {
+        await this.uploading;
+        await this.sync();
+      }
+    });
+  }
+  async cancel(home = this.selected): Promise<void> {
+    if (!home || !this.capturing(home) || this.cancelling) return;
+    const owner = this.owner;
+    if (!owner) return;
+    const current = () => this.owner === owner && this.generation === owner.generation &&
+      this.selected === home && !this.disposed;
+    this.cancelling = true;
+    ++this.startFence;
+    try {
+      if (this.starting) await this.native.invoke('capture.cancelPass');
+      await this.lifecycle.run(async () => {
+        if (!current()) return;
+        await this.native.invoke('capture.cancelPass');
+        await this.frameWork;
+        await this.uploading;
+        if (!current()) return;
+        const pass = this.passes(home).find(p => p.capture_id === owner.id);
+        if (!pass) return;
+        let confirmed = false;
+        try {
+          const receipt = await this.send(home, owner.id, 'cancel', {capture_id: owner.id});
+          confirmed = receipt.capture_id === owner.id && receipt.home_id === home && receipt.state === 'cancelled';
+        } catch {
+          // The user explicitly chose local deletion. The edge may be offline.
+        }
+        if (!current()) return;
+        await this.spool.removePass(pass, true, current);
+        this.opened = undefined;
+        this.active = null;
+        if (current()) this.detail = confirmed ? 'Mapping pass cancelled.'
+          : 'Local pass deleted. Edge cancellation could not be confirmed.';
+      });
+    } finally {
+      this.cancelling = false;
+      this.notify();
+    }
+  }
+  private event(raw: unknown): void {
+    if (this.disposed) return;
+    try {
+      const event = object(raw);
+      if (event.type !== 'frame') {
+        if (!this.ready || (event.capture_id !== undefined && event.capture_id !== this.active))
+          return;
+        if (event.state === 'degraded') this.tracked = false;
+        if (event.state === 'failed' || event.state === 'error') {
+          if (this.active && event.capture_id === this.active)
+            this.fail(
+              'Capture stopped because the camera became unavailable. Encrypted frames are preserved.',
+            );
+          return;
+        }
+        this.detail =
+          typeof event.detail === 'string' ? event.detail : string(event.state);
+        this.notify();
+        return;
+      }
+      if (
+        !this.active ||
+        event.capture_id !== this.active ||
+        this.failed ||
+        this.cancelling
+      )
+        return;
+      if (this.queued >= 8)
+        throw new Error('Storage cannot keep up; capture stopped.');
+      // Snapshot the request on delivery. A queued older frame must never
+      // become the observation for a marker tapped after that frame arrived.
+      const marker = this.requestedMarker;
+      this.requestedMarker = undefined;
+      this.queued++;
+      this.frameWork = this.frames
+        .run(async () => {
+          if (
+            this.failed ||
+            this.cancelling ||
+            event.capture_id !== this.active
+          )
+            return;
+          const rgb = decode(event.rgb_bytes),
+            depth = event.depth_bytes
+              ? decode(event.depth_bytes)
+              : new Uint8Array();
+          if (rgb.length + depth.length > 32 * 1024 * 1024)
+            throw new Error('Capture frame exceeds the size limit.');
+          const bytes = new Uint8Array(8 + rgb.length + depth.length);
+          const view = new DataView(bytes.buffer);
+          view.setUint32(0, rgb.length);
+          view.setUint32(4, depth.length);
+          bytes.set(rgb, 8);
+          bytes.set(depth, 8 + rgb.length);
+          const metadata = object(event.metadata);
+          const tracked = typeof metadata.pose_confidence === 'number' &&
+            metadata.pose_confidence >= 0.8 && metadata.pose_confidence <= 1 &&
+            Array.isArray(metadata.pose_transform_column_major) &&
+            metadata.pose_transform_column_major.length === 16 &&
+            metadata.pose_transform_column_major.every(Number.isFinite);
+          await this.spool.append(
+            string(event.capture_id),
+            string(event.frame_id),
+            integer(event.sequence),
+            bytes,
+            {
+              ...metadata,
+              ...(marker && tracked ? {survey_anchor: marker} : {}),
+              schema: 2,
+              timestamp_ns: event.timestamp_ns,
+              rgb_bytes: rgb.length,
+              depth_bytes: depth.length,
+              payload_format: 'lumen.capture-frame.v2',
+            },
+          );
+          if (!this.ready) return;
+          this.tracked = tracked;
+          this.metric = metadata.metric_depth === true && depth.byteLength > 0;
+          if (marker) {
+            this.surveyWaiting = false;
+            if (tracked) this.surveyCount++;
+            else this.detail = 'Tracking was lost. Hold still and mark this position again.';
+          }
+          this.notify();
+          void this.sync(true);
+        })
+        .catch(() => this.fail())
+        .finally(() => {
+          this.queued--;
+        });
+    } catch {
+      this.fail();
+    }
+  }
+  private fail(
+    detail = 'Capture stopped because frame storage failed. Encrypted frames are preserved.',
+  ): void {
+    if (this.failed) return;
+    this.failed = true;
+    const id = this.active,
+      generation = this.generation;
+    this.detail = detail;
+    this.notify();
+    if (!id) return;
+    const shutdown = this.finish(false, id),
+      fence = this.startFence;
+    const current = () =>
+      generation === this.generation && fence === this.startFence;
+    void shutdown
+      .then(() => {
+        if (current() && this.failed && !this.active) {
+          this.detail = detail;
+          this.notify();
+        }
+      })
+      .catch(() => {
+        if (!current()) return;
+        this.detail =
+          'Capture shutdown failed. Close the app to release the camera.';
+        this.notify();
+      });
+  }
+  sync(activeOnly = false): Promise<void> {
+    if (this.disposed || !this.initialized || this.starting || !this.available || !this.selected)
+      return Promise.resolve();
+    const generation = this.generation;
+    if (this.uploading) {
+      // A frame can finish being written just after the uploader saw an empty
+      // queue. Coalesce those wakes, and never retry every old rejected pass
+      // at the frame rate of a new capture.
+      if (activeOnly) this.frameWaiting = true;
+      return this.uploading;
+    }
+    this.frameWaiting = false;
+    this.uploading = this.upload(activeOnly)
+      .catch((error: unknown) => {
+        if (generation !== this.generation) return;
+        this.opened = undefined;
+        this.detail = `Upload paused. ${uploadProblem(error)} Encrypted frames are retained.`;
+        this.notify();
+      })
+      .finally(() => {
+        this.uploading = undefined;
+        if (generation === this.generation && this.frameWaiting && this.active)
+          void this.sync(true);
+      });
+    return this.uploading;
+  }
+  private async upload(activeOnly: boolean): Promise<void> {
+    const generation = this.generation,
+      home = this.selected;
+    const valid = () => generation === this.generation && this.available;
+    if (!home) return;
+    let rejected = 0, reason = '';
+    for (const pass of this.passes(home)) {
+      if (!valid()) return;
+      if (this.previews.has(pass.capture_id) ||
+          (activeOnly && pass.capture_id !== this.active)) continue;
+      try {
+        await this.uploadPass(pass, valid);
+      } catch (error) {
+        // The edge can reject a single capture while accepting its siblings.
+        // Transport, authorization, and receipt-integrity failures stop the batch.
+        if (
+          !(error instanceof ApiError) ||
+          ![400, 404, 409, 410, 413, 415, 422].includes(error.status)
+        ) throw error;
+        if (this.opened === pass.capture_id) this.opened = undefined;
+        if (error.code) reason = uploadProblem(error);
+        rejected++;
+      }
+    }
+    if (valid() && rejected) {
+      this.detail = `The edge rejected ${rejected} capture ${rejected === 1 ? 'pass' : 'passes'}. ${reason} Encrypted data is retained for retry.`;
+      this.notify();
+    }
+  }
+  private async uploadPass(p: PassSummary, valid: () => boolean): Promise<void> {
+    const home = p.home_id;
+    if (this.opened !== p.capture_id) {
+      const checkpoint = await this.send(home, p.capture_id, 'start', {
+        capture_id: p.capture_id,
+        first_sequence: 0,
+        acknowledged_frames: p.next_sequence - p.pending_frames,
+      });
+      if (!valid()) return;
+      checkCheckpoint(checkpoint, p);
+      this.opened = p.capture_id;
+    }
+    while (valid()) {
+      const frame = this.spool.nextFrame(p.capture_id);
+      if (!frame) break;
+      for (const [index, descriptor] of frame.chunks.entries()) {
+        if (!valid()) return;
+        const chunk = await this.spool.readChunk(p, frame, index);
+        if (!valid()) return;
+        await this.send(
+          home,
+          p.capture_id,
+          `frames/${encodeURIComponent(frame.frame_id)}/chunks/${index}`,
+          undefined,
+          chunk,
+          {
+            'x-lumen-frame-sequence': String(frame.sequence),
+            'x-lumen-chunk-sha256': descriptor.plain_sha256,
+          },
+        );
+      }
+      if (!valid()) return;
+      const ack = await this.send(
+        home,
+        p.capture_id,
+        `frames/${encodeURIComponent(frame.frame_id)}/complete`,
+        {
+          capture_id: p.capture_id,
+          frame_id: frame.frame_id,
+          sequence: frame.sequence,
+          chunk_hashes: frame.chunks.map((c) => c.plain_sha256),
+          metadata: frame.metadata,
+        },
+      );
+      await this.spool.acknowledge(p, frame, ack);
+      this.notify();
+    }
+    if (!valid()) return;
+    const latest = this.passes(home).find(pass => pass.capture_id === p.capture_id);
+    if (latest && latest.state !== 'active' && !latest.pending_frames) {
+      await this.complete(latest, valid);
+    }
+  }
+  private async complete(p: PassSummary, valid: () => boolean, digest?: string): Promise<void> {
+    const result = await this.send(p.home_id, p.capture_id, 'finish', {
+      capture_id: p.capture_id,
+      final_sequence: p.next_sequence,
+      review: true,
+      ...(digest ? {review_digest: digest} : {}),
+    });
+    if (result.home_id !== p.home_id || result.capture_id !== p.capture_id ||
+        result.final_sequence !== p.next_sequence)
+      throw new Error('Capture completion does not match the pass.');
+    this.opened = undefined;
+    if (result.state === 'review') {
+      const preview = readPreview(p, result);
+      if (!valid()) return;
+      this.previews.set(p.capture_id, preview);
+      this.detail = digest ? 'The model changed. Inspect the updated preview.'
+        : 'Preview ready. Review before applying the map.';
+      this.notify();
+      return;
+    }
+    if (result.state !== 'complete') throw new Error('The controller has not completed the pass.');
+    const detail = completionDetail(result);
+    await this.spool.removePass(p);
+    if (valid()) {
+      this.previews.delete(p.capture_id);
+      if (!this.active) this.detail = detail;
+      const reconstruction = result.reconstruction === undefined ? undefined : object(result.reconstruction);
+      if (reconstruction?.decision === 'commit') {
+        const worldRevision = integer(reconstruction.world_revision);
+        if (this.status && this.status.worldRevision < worldRevision) {
+          this.status = {...this.status, worldRevision, registrationRequired: true};
+        }
+      }
+      this.notify();
+    }
+  }
+  async resolvePass(home: string, captureId: string, action: 'apply' | 'discard', digest?: string): Promise<void> {
+    if (!this.available || this.selected !== home || this.active) return;
+    const generation = this.generation;
+    const valid = () => generation === this.generation && this.selected === home && !this.disposed;
+    this.reviewing = true;
+    try {
+      await this.lifecycle.run(async () => {
+        await this.uploading;
+        if (!valid()) return;
+        const pass = this.passes(home).find(p => p.capture_id === captureId);
+        const preview = this.previews.get(captureId);
+        if (!pass || pass.state === 'active' || preview?.digest !== digest)
+          throw new Error('This mapping pass changed. Review it again.');
+        if (action === 'apply') {
+          if (!digest || pass.pending_frames) throw new Error('Review the full pass first.');
+          try {
+            await this.complete(pass, valid, digest);
+          } catch (error) {
+            if (!(error instanceof ApiError) || error.code !== 'revision_conflict' || !valid()) throw error;
+            await this.complete(pass, valid);
+            if (valid() && this.previews.has(captureId))
+              this.detail = 'The property changed during approval. Review the refreshed candidate.';
+          }
+          return;
+        }
+        const suffix = preview ? 'discard' : 'cancel';
+        let confirmed = false;
+        try {
+          const receipt = await this.send(home, captureId, suffix, {capture_id: captureId});
+          confirmed = receipt.home_id === home && receipt.capture_id === captureId &&
+            receipt.state === (preview ? 'discarded' : 'cancelled');
+        } catch (error) {
+          if (preview && (!(error instanceof ApiError) || error.status !== 404)) throw error;
+        }
+        if (!valid()) return;
+        await this.spool.removePass(pass, true, valid);
+        if (valid()) {
+          this.previews.delete(captureId);
+          this.detail = confirmed ? 'Pass discarded.' : 'Local pass deleted. Edge cleanup is unconfirmed.';
+        }
+      });
+    } finally {
+      this.reviewing = false;
+      this.notify();
+    }
+  }
+  private async send(
+    home: string,
+    capture: string,
+    suffix: string,
+    body?: Json,
+    bytes?: Uint8Array,
+    headers: Record<string, string> = {},
+  ): Promise<Json> {
+    const generation = this.generation;
+    const access = await this.access(home);
+    if (generation !== this.generation || home !== this.selected)
+      throw new Error('Mapping access changed.');
+    return request(
+      `${access.origin}/api/v2/homes/${encodeURIComponent(home)}/captures/${encodeURIComponent(capture)}/${suffix}`,
+      {
+        method: bytes ? 'PUT' : 'POST',
+        headers: {
+          authorization: `Bearer ${access.token}`,
+          'x-lumen-api-version': '2',
+          'x-lumen-home-id': home,
+          'content-type': bytes
+            ? 'application/octet-stream'
+            : 'application/json',
+          ...headers,
+        },
+        body: bytes ? bytes : JSON.stringify(body),
+      },
+      this.fetcher,
+    );
+  }
+  async dispose(): Promise<void> {
+    // Fence initialization before awaiting camera/upload shutdown: recovery may
+    // still finish, but it must never acquire another native subscription.
+    this.disposed = true;
+    try {
+      await this.select(null);
+    } finally {
+      this.unsubscribe?.();
+      this.unsubscribe = undefined;
+    }
+  }
+}

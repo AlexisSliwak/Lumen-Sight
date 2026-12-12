@@ -2,8 +2,81 @@ import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import {dirname, join} from 'node:path';
 import test from 'node:test';
+import fs from 'node:fs';
+import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {PassThrough} from 'node:stream';
 import type {ChildProcess, SpawnOptions} from 'node:child_process';
-import {ApplicationProcesses, type SpawnProcess} from '../services/processes.js';
+import {ApplicationProcesses, GuideServer, type SpawnProcess} from '../services/processes.js';
+
+test('guide read failures return an error and leave the server available', async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), 'lumen-guide-read-'));
+  await writeFile(join(directory, 'index.html'), 'Healthy guide');
+  const server = new GuideServer(directory, {preferredPort: 0});
+  try {
+    const url = await server.start(false);
+    const original = fs.createReadStream;
+    const failed = new PassThrough();
+    const mocked = context.mock.method(fs, 'createReadStream', () => {
+      queueMicrotask(() => failed.destroy(new Error('Read failed')));
+      return failed;
+    });
+    const response = await fetch(url);
+    assert.equal(response.status, 500);
+    assert.equal(await response.text(), 'Unable to read guide');
+    mocked.mock.restore();
+    assert.equal(fs.createReadStream, original);
+    assert.equal(await (await fetch(url)).text(), 'Healthy guide');
+  } finally {
+    await server.stop();
+    await rm(directory, {recursive: true, force: true});
+  }
+});
+
+test('a pending start finishes before stop and failed starts can be retried', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'lumen-guide-lifecycle-'));
+  const server = new GuideServer(directory, {preferredPort: 0});
+  try {
+    await assert.rejects(server.start(false));
+    await writeFile(join(directory, 'index.html'), 'Guide');
+    const starting = server.start(false);
+    const stopping = server.stop();
+    const url = await starting;
+    await stopping;
+    assert.equal(server.running, false);
+    await assert.rejects(fetch(url));
+    const [first, second] = await Promise.all([server.start(false), server.start(false)]);
+    assert.equal(first, second);
+    assert.equal(await (await fetch(first)).text(), 'Guide');
+  } finally {
+    await server.stop();
+    await rm(directory, {recursive: true, force: true});
+  }
+});
+
+test('guide HEAD requests return asset headers without opening a body stream', async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), 'lumen-guide-head-'));
+  await writeFile(join(directory, 'index.html'), 'Guide');
+  await writeFile(join(directory, 'image.png'), 'sample');
+  const server = new GuideServer(directory, {preferredPort: 0});
+  try {
+    const url = await server.start(false);
+    const reader = context.mock.method(fs, 'createReadStream');
+    const head = await fetch(url + '/image.png', {method: 'HEAD'});
+    assert.equal(head.status, 200);
+    assert.equal(head.headers.get('content-type'), 'image/png');
+    assert.equal(await head.text(), '');
+    assert.equal(reader.mock.callCount(), 0);
+    const get = await fetch(url + '/image.png');
+    assert.equal(get.headers.get('content-type'), head.headers.get('content-type'));
+    assert.equal(await get.text(), 'sample');
+    assert.equal(reader.mock.callCount(), 1);
+    assert.equal((await fetch(url + '/missing', {method: 'HEAD'})).status, 404);
+  } finally {
+    await server.stop();
+    await rm(directory, {recursive: true, force: true});
+  }
+});
 
 class FakeChild extends EventEmitter {
   exitCode: number | null = null;

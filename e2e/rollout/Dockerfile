@@ -6,6 +6,7 @@ RUN pnpm install --frozen-lockfile
 COPY cli ./cli
 COPY server/security.ts ./server/security.ts
 COPY shared ./shared
+COPY edge/generated ./edge/generated
 COPY e2e/rollout ./e2e/rollout
 RUN pnpm exec tsc -p e2e/rollout/tsconfig.json \
     && pnpm prune --prod

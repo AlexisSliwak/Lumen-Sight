@@ -28,6 +28,7 @@ const healthyDoctor: DoctorReport = {
   guide: {path: 'guide/index.html', ready: true},
   update: {status: 'current', version: '0.8.0'},
   healthy: true,
+  credentials: {path: 'windows-dpapi-current-user', ready: true},
   node: {version: '24.0.0', executable: 'node.exe', supported: true},
   updateFeed: {path: 'feed/manifest.json', ready: true},
   directories: {app: 'app', config: 'config', state: 'state', cache: 'cache'},
@@ -343,13 +344,9 @@ test('signed-in dashboard flows from the home list to a complete live snapshot',
       return {
         sectionId,
         homeId: home.id,
-        name: 'Hall',
-        kind: 'indoor' as const,
-        classification: 'indoor' as const,
-        count: 0,
-        confidence: 'confirmed' as const,
-        inferredOccupancyEnabled: true,
-        updatedAt: home.updatedAt,
+        requestId: 'reconciliation-request',
+        requestedCount: 0,
+        status: 'queued' as const,
       };
     },
     setHomeLifecycle: async (lifecycle: 'shadow' | 'active') => {
@@ -461,6 +458,26 @@ test('signed-in dashboard flows from the home list to a complete live snapshot',
     instance.lastFrame() ?? '',
     /Kitchen · actual on · desired on · auto/,
   );
+  const originalHomeStatus = control.homeStatus.bind(control);
+  const refresh = Promise.withResolvers<RuntimeSnapshot>();
+  control.homeStatus = () => refresh.promise;
+  instance.stdin.write('r');
+  await tick();
+  const newer: RuntimeSnapshot = {
+    ...streamed, eventSequence: 8, worldRevision: 4, configRevision: 5,
+    lights: streamed.lights.map(light => ({...light, reportedState: 'on'})),
+  };
+  liveHandlers?.onSnapshot(newer);
+  refresh.resolve(streamed);
+  for (let index = 0; index < 4; index++) await tick();
+  assert.match(instance.lastFrame() ?? '', /Kitchen · actual on · desired on · auto/);
+  for (const counter of ['eventSequence', 'worldRevision', 'configRevision'] as const) {
+    liveHandlers?.onSnapshot({...newer, [counter]: newer[counter] - 1, lights: streamed.lights});
+    await tick();
+    await tick();
+    assert.match(instance.lastFrame() ?? '', /Kitchen · actual on · desired on · auto/, counter);
+  }
+  control.homeStatus = originalHomeStatus;
   assert.match(
     instance.lastFrame() ?? '',
     /C cameras · L lights · M map · O reconcile · A active\/shadow/,
@@ -470,6 +487,10 @@ test('signed-in dashboard flows from the home list to a complete live snapshot',
     instance.stdin.write(key);
     await tick();
     await tick();
+    if (key === 'o') {
+      assert.match(instance.lastFrame() ?? '', /Reconciliation requested for Hall/);
+      assert.doesNotMatch(instance.lastFrame() ?? '', /Reconciled Hall/);
+    }
   }
   assert.deepEqual(actions, [
     'stream:home-1',
@@ -479,6 +500,8 @@ test('signed-in dashboard flows from the home list to a complete live snapshot',
     'occupancy:section-hall',
     'lifecycle:active',
   ]);
+  assert.match(instance.lastFrame() ?? '', /Activation requested. Current property state is shown above/);
+  assert.doesNotMatch(instance.lastFrame() ?? '', /physical automation is active/);
   instance.stdin.write('s');
   await tick();
   assert.equal(streamStops, 1);

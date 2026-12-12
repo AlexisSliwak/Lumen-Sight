@@ -1,5 +1,8 @@
+import {openQuietStream} from './editor_live_websocket_fixture.mjs';
 import {createHash, randomUUID} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
 import {
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -13,11 +16,11 @@ import {tmpdir} from 'node:os';
 import {join, relative} from 'node:path';
 import {spawn, spawnSync} from 'node:child_process';
 
-const [nativeEditor, portableEditor, openssl, tar] =
+const [nativeEditor, portableEditor, openssl, tar, dpapi] =
   process.argv.slice(2);
-if (!nativeEditor || !portableEditor || !openssl || !tar) {
+if (!nativeEditor || !portableEditor || !openssl || !tar || !dpapi) {
   throw new Error(
-    'Expected native editor, portable editor, openssl, and tar paths.',
+    'Expected native editor, portable editor, openssl, tar, and DPAPI helper paths.',
   );
 }
 
@@ -30,7 +33,18 @@ const world = join(temporary, 'source.lumenworld');
 const archive = join(temporary, 'source.tar');
 const certificate = join(temporary, 'localhost.pem');
 const privateKey = join(temporary, 'localhost-key.pem');
-const sessionPath = join(temporary, 'session.json');
+const stableProfile = process.platform === 'win32'
+  ? join(temporary, 'LumenSight','Lumen')
+  : process.platform === 'darwin'
+    ? join(temporary,'Library','Application Support','io.lumensight.lumen')
+    : join(temporary,'lumensight');
+const cacheProfile = process.platform === 'darwin'
+  ? join(temporary,'Library','Caches','io.lumensight.lumen') : stableProfile;
+const nightlyCache = join(cacheProfile,'nightly',process.platform === 'win32' ? 'editor-cache' : 'editor');
+const sessionPath = join(stableProfile,'nightly','session.json');
+const stableSession = join(stableProfile,'session.json');
+mkdirSync(join(stableProfile,'nightly'), {recursive:true,mode:0o700});
+writeFileSync(stableSession, '{"endpoint":"https://stable.invalid"}', {mode:0o600});
 
 function command(executable, arguments_, options = {}) {
   const result = spawnSync(executable, arguments_, {
@@ -114,7 +128,23 @@ function runEditor(arguments_, environment) {
 
 let localServer;
 let cloudServer;
+const upgradedSockets = new Set();
 try {
+  const managedConsole = command(portableEditor, [
+    '--snapshot', '--home', homeId, '--endpoint', 'https://localhost',
+  ]);
+  if (!managedConsole.stdout.includes('components 0')
+      || !managedConsole.stdout.includes('no authenticated local writer adapter')) {
+    throw new Error('Managed console must expose an honest empty, read-only world.');
+  }
+  for (const input of ['seek 9223372036854775807\n', 'seek -1\n', 'seek invalid\n']) {
+    const result = spawnSync(portableEditor, [], {
+      encoding: 'utf8', windowsHide: true, input,
+    });
+    if (result.status !== 2 || !result.stderr.includes('Time must be non-negative')) {
+      throw new Error('Console must reject invalid time before nanosecond conversion.');
+    }
+  }
   command(portableEditor, [], {
     input: `save ${world}\nquit\n`,
   });
@@ -125,7 +155,7 @@ try {
   if (worldFiles.length === 0) {
     throw new Error('Portable editor created an empty world project.');
   }
-  command(tar, ['-cf', archive, '-C', world, ...worldFiles]);
+  command(tar, ['--format', 'ustar', '-cf', archive, '-C', world, ...worldFiles]);
   const initialBundle = readFileSync(archive);
   const initialDigest = createHash('sha256')
     .update(initialBundle)
@@ -155,7 +185,20 @@ try {
 
   let localGets = 0;
   let localPuts = 0;
+  let metadataReads = 0;
+  let metadataRevision = '0';
+  let metadataDigest = initialDigest;
   let cloudPuts = 0;
+  let cloudRequests = 0;
+  let refreshReplacement;
+  let refreshResponses = 0;
+  let oversizedRuntime = false;
+  let quietRecovery = false;
+  let sightGets = 0;
+  let resumeCursor;
+  let runtimeGets = 0;
+  let stallBackgroundRuntime = false;
+  let stalledRuntimeResponses = 0;
   localServer = createHttpsServer(
     {
       cert: readFileSync(certificate),
@@ -169,6 +212,12 @@ try {
       const runtimePath = `/api/v2/homes/${homeId}/runtime`;
       const worldPath = `/api/v2/homes/${homeId}/world`;
       if (request.method === 'GET' && request.url === runtimePath) {
+        runtimeGets += 1;
+        if (stallBackgroundRuntime && runtimeGets === 3) {
+          // Initial load reads twice; the worker's read must cancel on shutdown.
+          stalledRuntimeResponses += 1;
+          return;
+        }
         json(response, 200, {
           home: {
             id: homeId,
@@ -176,7 +225,7 @@ try {
             lifecycle: 'shadow',
             world_revision: 0,
             config_revision: 0,
-            event_sequence: 0,
+            event_sequence: quietRecovery ? 71 : 0,
           },
           edge_id: 'edge-native',
           connected_to_cloud: false,
@@ -186,6 +235,20 @@ try {
           occupancy: [],
           zones: [],
         });
+        return;
+      }
+      if (request.method === 'GET' && request.url === `/api/v2/homes/${homeId}/sight`) {
+        sightGets += 1;
+        json(response, 200, {home_id: homeId, world_revision: 0, age_ms: 0, zones: []});
+        return;
+      }
+      if (request.method === 'HEAD' && request.url === worldPath) {
+        metadataReads += 1;
+        response.writeHead(200, {
+          etag: '"' + metadataDigest + '"',
+          'x-lumen-world-revision': metadataRevision,
+        });
+        response.end();
         return;
       }
       if (request.method === 'GET' && request.url === worldPath) {
@@ -233,15 +296,55 @@ try {
   const localPort = await listen(localServer, 'localhost');
 
   cloudServer = createHttpServer((request, response) => {
+    cloudRequests += 1;
+    if (quietRecovery && request.url === '/api/v2/homes/' + homeId + '/runtime') {
+      json(response, 200, {home_id: homeId, event_sequence: 7, world_revision: 0,
+        config_revision: 2, lifecycle: 'shadow', edge: {state: 'online'}});
+      return;
+    }
+    if (oversizedRuntime && request.url === `/api/v2/homes/${homeId}/runtime`) {
+      // Chunked responses have no declared size: enforce the byte budget while
+      // receiving, independently of the installed curl executable's version.
+      response.writeHead(200, {'content-type': 'application/json'});
+      for (let index = 0; index < 144; ++index) response.write(Buffer.alloc(65536, 32));
+      response.end();
+      return;
+    }
+    if (request.url === '/api/v2/auth/refresh' && refreshReplacement) {
+      // The response is in flight while another CLI process replaces storage.
+      writeFileSync(sessionPath, JSON.stringify(refreshReplacement), {mode: 0o600});
+      refreshResponses += 1;
+      json(response, 200, {
+        accessToken: 'rotated-access-token',
+        refreshToken: 'rotated-refresh-token',
+        accessTokenExpiresAt: '2099-01-01T00:00:00.000Z',
+        refreshTokenExpiresAt: '2099-01-02T00:00:00.000Z',
+      });
+      return;
+    }
     if (request.method === 'PUT') cloudPuts += 1;
     json(response, 503, {error: {code: 'cloud_offline'}});
   });
+  cloudServer.on('upgrade', (request, socket) => {
+    const key = request.headers['sec-websocket-key'];
+    if (!quietRecovery || typeof key !== 'string'
+        || request.headers.authorization !== 'Bearer native-access-token-123456789'
+        || request.headers['sec-websocket-protocol'] !== 'lumen.v2.protobuf') {
+      socket.destroy();
+      return;
+    }
+    resumeCursor = new URL(request.url, 'http://localhost').searchParams.get('after_sequence');
+    upgradedSockets.add(socket);
+    socket.once('close', () => upgradedSockets.delete(socket));
+    openQuietStream(socket, key, homeId, 7);
+    socket.on('error', () => socket.destroy());
+  });
   const cloudPort = await listen(cloudServer);
-  const cloudEndpoint = `http://127.0.0.1:${cloudPort}`;
+  const cloudEndpoint = `http://localhost:${cloudPort}`;
   writeFileSync(
     sessionPath,
     `${JSON.stringify({
-      endpoint: cloudEndpoint,
+      endpoint: `http://LOCALHOST:${cloudPort}///`,
       tokens: {
         accessToken: 'native-access-token-123456789',
         accessTokenExpiresAt: '2099-01-01T00:00:00.000Z',
@@ -256,7 +359,30 @@ try {
         },
       },
     }, null, 2)}\n`,
+    {mode: 0o600},
   );
+
+  const environment = {
+    ...process.env,
+    CURL_CA_BUNDLE: certificate,
+    SSL_CERT_FILE: certificate,
+    LUMEN_FORCE_SOFTWARE_RENDERER: '1',
+    HOME: temporary, APPDATA: temporary, LOCALAPPDATA: temporary,
+    XDG_CONFIG_HOME: temporary, XDG_CACHE_HOME: temporary,
+    LUMEN_RELEASE_CHANNEL: 'nightly',
+    LUMEN_SESSION_FILE: '',
+  };
+  const originalSession = readFileSync(sessionPath, 'utf8');
+  for (const endpoint of [`http://127.0.0.1:${cloudPort}`, `${cloudEndpoint}/other`]) {
+    const mismatch = await runEditor([
+      '--home', homeId, '--endpoint', endpoint,
+      '--managed-save-smoke-test', '--renderer=portable',
+    ], environment);
+    if (mismatch.code === 0 || localGets || localPuts || cloudRequests
+        || readFileSync(sessionPath, 'utf8') !== originalSession) {
+      throw new Error('A different endpoint reused or migrated the saved CLI credential.');
+    }
+  }
 
   const result = await runEditor(
     [
@@ -267,13 +393,7 @@ try {
       '--managed-save-smoke-test',
       '--renderer=portable',
     ],
-    {
-      ...process.env,
-      CURL_CA_BUNDLE: certificate,
-      SSL_CERT_FILE: certificate,
-      LUMEN_FORCE_SOFTWARE_RENDERER: '1',
-      LUMEN_SESSION_FILE: sessionPath,
-    },
+    environment,
   );
   if (
     result.code !== 0 ||
@@ -284,18 +404,116 @@ try {
       `Native editor failed (${result.code ?? result.signal}): ${result.stderr}\n${result.stdout}`,
     );
   }
-  if (localGets !== 1 || localPuts !== 1 || cloudPuts !== 0) {
+  if (metadataReads < 1 || localGets !== 1 || localPuts !== 1 || cloudPuts !== 0) {
     throw new Error(
       `Unexpected writer routing: local GET=${localGets}, local PUT=${localPuts}, cloud PUT=${cloudPuts}.`,
     );
   }
+  // A newer revision may contain identical bytes after an explicit rollback.
+  // A changed ETag on an unchanged revision can indicate a replacement writer.
+  for (const [revision, digest] of [['1', initialDigest], ['0', 'a'.repeat(64)]]) {
+    metadataRevision = revision;
+    metadataDigest = digest;
+    const previousReads = metadataReads;
+    const stale = await runEditor([
+      '--home', homeId, '--endpoint', cloudEndpoint,
+      '--managed-save-smoke-test', '--renderer=portable',
+    ], environment);
+    if (stale.code !== 5 || metadataReads <= previousReads || localPuts !== 1 || cloudPuts !== 0
+        || !stale.stderr.includes('active layout changed')) {
+      throw new Error('A stale editor must reject publication and retain the local draft. ' + stale.stderr);
+    }
+  }
+  metadataRevision = '0';
+  metadataDigest = initialDigest;
   const protectedSession = readFileSync(sessionPath, 'utf8');
+  runtimeGets = 0;
+  stallBackgroundRuntime = true;
+  const cloudBeforeShutdown = cloudRequests;
+  const shutdownStarted = Date.now();
+  const shutdownResult = await runEditor([
+    '--home', homeId, '--endpoint', cloudEndpoint, '--smoke-test', '--renderer=portable',
+  ], environment);
+  stallBackgroundRuntime = false;
+  if (shutdownResult.code !== 0 || stalledRuntimeResponses !== 1
+      || Date.now() - shutdownStarted > 5000 || cloudRequests !== cloudBeforeShutdown) {
+    throw new Error('Editor shutdown must cancel the background HTTP read without beginning fallback or upgrade.');
+  }
   if (
     !protectedSession.includes('"version": 2') ||
     protectedSession.includes(edgeToken) ||
     protectedSession.includes('native-access-token')
   ) {
     throw new Error('Native editor did not protect the migrated CLI session.');
+  }
+  quietRecovery = true;
+  const quiet = await runEditor([
+    '--home', homeId, '--endpoint', cloudEndpoint, '--runtime-smoke-test', '--renderer=portable',
+  ], environment);
+  if (sightGets !== 0) throw new Error('Local sight must be opt-in, including after an authenticated reconnect.');
+  if (quiet.code !== 0 || resumeCursor !== '7' || !quiet.stdout.includes('event=7 world=0 config=2')) {
+    throw new Error('Quiet stream failed to resume and display its cloud baseline: ' + quiet.stdout + quiet.stderr);
+  }
+  const sight = await runEditor([
+    '--home', homeId, '--endpoint', cloudEndpoint, '--sight-smoke-test', '--renderer=portable',
+  ], environment);
+  quietRecovery = false;
+  if (sight.code !== 0 || sightGets === 0 || !sight.stdout.includes('Local sight summary presented')
+      || !sight.stdout.includes('event=7 world=0 config=2')) {
+    throw new Error('Authenticated local sight should coexist with a quiet cloud stream. ' + sight.stdout + sight.stderr);
+  }
+  const originalTokens = {
+    accessToken: 'original-access-token',
+    refreshToken: 'original-refresh-token',
+    accessTokenExpiresAt: '2099-01-01T00:00:00.000Z',
+    refreshTokenExpiresAt: '2099-01-02T00:00:00.000Z',
+  };
+  writeFileSync(sessionPath, JSON.stringify({endpoint: cloudEndpoint, tokens: originalTokens}), {mode: 0o600});
+  oversizedRuntime = true;
+  const oversized = await runEditor([
+    '--home', homeId, '--endpoint', cloudEndpoint, '--graphics-info', '--renderer=portable',
+  ], environment);
+  oversizedRuntime = false;
+  if (oversized.code !== 2 || !oversized.stderr.includes('response exceeded the client byte limit')) {
+    throw new Error('Native editor did not reject an oversized chunked runtime response at its byte boundary.');
+  }
+  for (const replacement of [
+    {endpoint: 'https://new-account.invalid', tokens: originalTokens},
+    {endpoint: cloudEndpoint},
+    {endpoint: cloudEndpoint, tokens: {...originalTokens, refreshToken: 'new-account-refresh'}},
+    {endpoint: cloudEndpoint, tokens: originalTokens, selectedHomeId: 'new-selection',
+      localEdges: {'other-home': {endpoint: 'https://other-edge.invalid', token: edgeToken}}},
+  ]) {
+    writeFileSync(sessionPath, JSON.stringify({endpoint: cloudEndpoint, tokens: originalTokens}), {mode: 0o600});
+    refreshReplacement = replacement;
+    const previousResponses = refreshResponses;
+    const failedRuntime = await runEditor([
+      '--home', homeId, '--endpoint', cloudEndpoint, '--graphics-info', '--renderer=portable',
+    ], environment);
+    if (failedRuntime.code !== 2 || refreshResponses !== previousResponses + 1) {
+      throw new Error('Session race fixture did not execute exactly one refresh.');
+    }
+    let persisted = JSON.parse(readFileSync(sessionPath, 'utf8'));
+    if (persisted.version === 2) {
+      const decoded = command(dpapi, ['unprotect'], {
+        input: Buffer.from(persisted.protected_payload, 'base64'),
+      });
+      persisted = JSON.parse(decoded.stdout);
+    }
+    if (replacement.selectedHomeId) {
+      if (persisted.selectedHomeId !== replacement.selectedHomeId
+          || persisted.localEdges?.['other-home']?.token !== edgeToken
+          || persisted.tokens?.refreshToken !== 'rotated-refresh-token') {
+        throw new Error('Native refresh lost a concurrent selection/binding update.');
+      }
+    } else if (!isDeepStrictEqual(persisted, replacement)) {
+      throw new Error('Native refresh restored a signed-out or replaced account.');
+    }
+  }
+  refreshReplacement = undefined;
+  if (readFileSync(stableSession,'utf8') !== '{"endpoint":"https://stable.invalid"}'
+      || !statSync(join(nightlyCache,homeId)).isDirectory()) {
+    throw new Error('Nightly must isolate its managed sessions and editor cache.');
   }
   console.log(
     `native editor local-edge writer integration passed (${randomUUID()})`,
@@ -305,7 +523,10 @@ try {
     await new Promise((resolve) => localServer.close(resolve));
   }
   if (cloudServer) {
-    await new Promise((resolve) => cloudServer.close(resolve));
+    const closed = new Promise((resolve) => cloudServer.close(resolve));
+    // HTTP server shutdown leaves upgraded WebSocket connections to the caller.
+    for (const socket of upgradedSockets) socket.destroy();
+    await closed;
   }
   rmSync(temporary, {recursive: true, force: true});
 }

@@ -4,6 +4,7 @@
 #include <exception>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -24,6 +25,41 @@ void testSegmentAabb() {
     require(std::abs(*hit - 0.5) < 1e-9, "intersection should occur at t=0.5");
     require(!lumen::segmentAabbHit({0.0, 2.0, 0.5}, {4.0, 2.0, 0.5}, box),
             "parallel segment should miss box");
+}
+
+void testDeadlineNumericBounds() {
+    const auto maximum = std::numeric_limits<lumen::Millis>::max();
+    lumen::Zone zone;
+    zone.id = "zone";
+    zone.onDelayMs = maximum;
+    lumen::StateController delayed({{"zone", zone}});
+    require(delayed.observe(1, {"zone"}, {}).empty(), "large on delay must not wrap");
+    require(delayed.advanceBefore(maximum).empty(), "saturated deadline remains pending");
+    require(delayed.settleAt(maximum).size() == 1, "saturated deadline settles at maximum");
+    zone.onDelayMs = 0;
+    zone.offDelayMs = maximum;
+    for (double multiplier : {0.0, 1.0, 10.0, std::numeric_limits<double>::max()}) {
+        lumen::StateController controller({{"zone", zone}});
+        static_cast<void>(controller.observe(0, {"zone"}, {}));
+        const auto commands = controller.observe(1, {}, {{"zone", multiplier}});
+        require(commands.size() == (multiplier == 0.0 ? 1U : 0U),
+                "scaled off delay must remain representable");
+        if (multiplier > 0.0) {
+            require(controller.observe(maximum, {"zone"}, {}).empty()
+                        && controller.state("zone") == lumen::LightState::On,
+                    "visibility at saturated off deadline still cancels transition");
+        }
+    }
+    for (double invalid : {-1.0, std::numeric_limits<double>::infinity(),
+                            std::numeric_limits<double>::quiet_NaN()}) {
+        lumen::StateController controller({{"zone", zone}});
+        static_cast<void>(controller.observe(0, {"zone"}, {}));
+        bool rejected = false;
+        try { static_cast<void>(controller.observe(1, {}, {{"zone", invalid}})); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected && controller.state("zone") == lumen::LightState::On,
+                "invalid multiplier must reject before state mutation");
+    }
 }
 
 void testHysteresisDeadlineCancellation() {
@@ -68,6 +104,66 @@ void testHighestConfidenceCameraWins() {
     require(result.tracks[0].sourceCamera == "b", "highest-confidence camera should win");
 }
 
+void testFramesSettleEarlierDeadlines() {
+    lumen::World world;
+    world.cameras.emplace("cam", lumen::Camera{"cam", {0.0, 2.0, 0.0}});
+    world.zones.emplace("zone", lumen::Zone{
+        "zone", {{4.0, 0.0, 0.0}, {5.0, 2.0, 1.0}},
+        lumen::ZoneCategory::Task, 0, 1000,
+        {}, {}, false,
+    });
+    const std::vector<lumen::Observation> observations{
+        {"cam", "person", {2.0, 1.0, 0.5}, {1.0, 0.0, 0.0}, 0.9,
+         lumen::Posture::Standing},
+    };
+    lumen::SpatialEngine engine(world);
+    static_cast<void>(engine.processFrame(0, observations));
+    static_cast<void>(engine.processFrame(100, {}));
+    const auto boundary = engine.processFrame(1100, observations);
+    require(boundary.commands.empty()
+                && engine.lightState("zone") == lumen::LightState::On,
+            "a frame at the exact off deadline must cancel the transition");
+    static_cast<void>(engine.processFrame(1200, {}));
+    const auto late = engine.processFrame(1100, observations);
+    require(late.commands.empty() && late.rejected.size() == 1,
+            "late frames must not settle or cancel pending deadlines");
+    const auto overdue = engine.processFrame(2201, observations);
+    require(overdue.commands.size() == 2
+                && !overdue.commands[0].on
+                && overdue.commands[0].atMs == 2200
+                && overdue.commands[1].on
+                && overdue.commands[1].atMs == 2201,
+            "direct frame callers must receive the elapsed off command "
+            "before demand can turn the light back on");
+
+    world.obstacles.emplace("wall", lumen::Obstacle{
+        "wall", {{3.0, 0.0, 0.0}, {3.1, 3.0, 2.0}},
+        lumen::Material::Solid, false, false,
+    });
+    lumen::SpatialEngine reevaluated(world);
+    static_cast<void>(reevaluated.processFrame(0, observations));
+    reevaluated.setObstacleActive("wall", true);
+    static_cast<void>(reevaluated.reevaluate(100));
+    reevaluated.setObstacleActive("wall", false);
+    const auto reopened = reevaluated.reevaluate(1101);
+    require(reopened.commands.size() == 2
+                && !reopened.commands[0].on
+                && reopened.commands[0].atMs == 1100
+                && reopened.commands[1].on,
+            "reevaluation must settle strictly earlier deadlines too");
+
+    world.zones.at("zone").onDelayMs = 100;
+    lumen::SpatialEngine delayed(world);
+    static_cast<void>(delayed.processFrame(0, observations));
+    const auto absent = delayed.processFrame(200, {});
+    require(absent.commands.size() == 1
+                && absent.commands.front().on
+                && absent.commands.front().atMs == 100
+                && delayed.lightState("zone")
+                    == lumen::LightState::PendingOff,
+            "an elapsed on deadline must settle before later loss of demand");
+}
+
 void testTransitiveCameraFusionPreservesElectionOrder() {
     lumen::World world;
     world.bounds = {{-2.0, 0.0, -2.0}, {8.0, 4.0, 8.0}};
@@ -90,6 +186,359 @@ void testTransitiveCameraFusionPreservesElectionOrder() {
     require(result.tracks.front().sourceCamera == "b"
                 && result.tracks.front().actorHint == "middle",
             "the first highest-confidence observation should win a tie");
+}
+
+void testMirrorActivationAfterEngineCopy() {
+    lumen::World world;
+    world.bounds = {{0, 0, 0}, {12, 3, 10}};
+    world.cameras.emplace("cam", lumen::Camera{"cam", {5, 2, 0}});
+    world.zones.emplace("behind", lumen::Zone{
+        "behind", {{3, 0, 2}, {4, 2.5, 4}}, lumen::ZoneCategory::Rest,
+        0, 2000, {}, {}, false,
+    });
+    world.obstacles.emplace("mirror", lumen::Obstacle{
+        "mirror", {{7.98, 0, 2}, {8.02, 3, 4}},
+        lumen::Material::Mirror, false, false,
+    });
+    lumen::SpatialEngine original(std::move(world));
+    const auto frame = original.processFrame(0, {
+        {"cam", "person", {5, 1.5, 3}, {1, 0, 0}, 0.9,
+         lumen::Posture::Standing},
+    });
+    require(frame.tracks.size() == 1 && frame.visibleZones.empty(),
+            "inactive mirror must not expose a zone outside direct gaze");
+    lumen::SpatialEngine copy = original;
+    copy.setObstacleActive("mirror", true);
+    require(copy.reevaluate(1).visibleZones == std::vector<std::string>{"behind"}
+                && original.reevaluate(1).visibleZones.empty(),
+            "each engine copy must use its own current mirror state");
+    require(copy.sight("behind").reflection.has_value()
+                && !original.sight("behind").reflection,
+            "the legacy reflected path must have its own provenance");
+    lumen::SpatialEngine direct = copy;
+    const auto lookingAway = direct.processFrame(2, {
+        {"cam", "person", {5, 0, 3}, {1, 0, 0}, 0.9, lumen::Posture::Standing,
+            {lumen::SightPolicy::InView, {5, 1.5, 3}, 0.01}},
+    });
+    require(lookingAway.visibleZones.empty() && !direct.sight("behind").reflection,
+            "a legacy mirror path cannot substitute for direct eye evidence");
+    copy.setObstacleActive("mirror", false);
+    require(copy.reevaluate(2).visibleZones.empty(),
+            "deactivated mirror must stop providing reflected visibility");
+}
+
+lumen::World eyeWorld() {
+    lumen::World world;
+    world.bounds = {{0, -1, 0}, {10, 3, 10}};
+    world.cameras.emplace("cam", lumen::Camera{"cam", {0.5, 2, 2}});
+    world.zones.emplace("desk", lumen::Zone{
+        "desk", {{5, 1.2, 1.5}, {6, 1.7, 2.5}}, lumen::ZoneCategory::Task,
+        0, 250, {}, {}, true,
+    });
+    return world;
+}
+
+lumen::Observation eyeObservation(double height = 1.6, double error = 0.01) {
+    return {"cam", "person", {2, 0, 2}, {}, 0.9, lumen::Posture::Standing,
+            {lumen::SightPolicy::Reachable, {2, height, 2}, error}};
+}
+
+void testEyeCalibrationAndSupport() {
+    auto world = eyeWorld();
+    world.obstacles.emplace("floor", lumen::Obstacle{
+        "floor", {{0, -0.1, 0}, {8, 0, 5}},
+    });
+    lumen::SpatialEngine engine(world);
+    auto person = eyeObservation();
+    const auto frame = engine.processFrame(0, {person});
+    const auto& sight = engine.sight("desk");
+    require(frame.tracks.size() == 1 && frame.tracks.front().position.y == 0
+                && sight.origin && sight.origin->y == 1.6 && sight.target
+                && sight.state == lumen::SightState::Clear
+                && world.zones.at("desk").bounds.contains(*sight.target)
+                && engine.directVisibleZoneTargets(frame.tracks.front()).contains("desk"),
+            "tracking must retain a legal floor anchor and sight must use a real eye");
+    person.position.y = -0.01;
+    auto rejected = engine.processFrame(1, {person});
+    require(rejected.tracks.empty() && rejected.rejected.at(0).reason == "inside_solid",
+            "the floor exception cannot admit a contact inside a slab");
+    person.position.y = -0.1;
+    rejected = engine.processFrame(2, {person});
+    require(rejected.tracks.empty() && rejected.rejected.at(0).reason == "inside_solid",
+            "the underside of a slab cannot support a ground contact");
+    world.obstacles.at("floor").material = lumen::Material::Mirror;
+    require(lumen::SpatialEngine(world).processFrame(0, {eyeObservation()})
+                .rejected.at(0).reason == "reflection_inside_mirror",
+            "a mirror is not a support");
+    world.obstacles.clear();
+    world.obstacles.emplace("eye-mirror", lumen::Obstacle{
+        "eye-mirror", {{1.1, 1.7, 1.9}, {1.2, 1.95, 2.1}},
+        lumen::Material::Mirror, true,
+    });
+    const auto ghost = lumen::SpatialEngine(world).processFrame(0, {eyeObservation()});
+    require(ghost.tracks.empty() && ghost.rejected.at(0).reason == "camera_ray_hits_mirror",
+            "a valid floor ray cannot hide a reflected eye, including a dynamic mirror");
+    world.obstacles.clear();
+    lumen::CameraDefinition camera;
+    camera.id = "cam";
+    camera.position = world.cameras.at(camera.id).position;
+    camera.focalX = camera.focalY = 300;
+    camera.imageWidth = camera.imageHeight = 640;
+    camera.calibration = lumen::CameraCalibrationState::Calibrated;
+    camera.frustumBounds = {{0, 0, 0}, {5, 1.5, 5}};
+    world.cameraDefinitions.emplace(camera.id, camera);
+    const auto outside = lumen::SpatialEngine(world).processFrame(0, {eyeObservation()});
+    require(outside.tracks.empty() && outside.rejected.at(0).reason == "outside_camera_frustum",
+            "an eye outside an authored camera frustum cannot enter fusion");
+}
+
+void testEyeEvidenceValidation() {
+    lumen::SpatialEngine engine(eyeWorld());
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    auto invalidOffset = eyeObservation();
+    invalidOffset.eye.origin.x = 4.001;
+    for (const auto& invalid : {eyeObservation(0.099), eyeObservation(2.501),
+             eyeObservation(nan), eyeObservation(1.6, -0.01), eyeObservation(1.6, 0.251),
+             eyeObservation(1.6, nan), invalidOffset}) {
+        const auto frame = engine.processFrame(0, {invalid});
+        require(frame.tracks.empty() && frame.rejected.at(0).reason == "invalid_eye_evidence"
+                    && frame.commands.empty()
+                    && engine.sight("desk").state == lumen::SightState::Uncertain,
+                "invalid eye evidence must be rejected before it creates demand");
+    }
+    auto person = eyeObservation();
+    person.eye.policy = lumen::SightPolicy::InView;
+    require(engine.processFrame(1, {person}).rejected.at(0).reason == "non_finite_or_zero_vector",
+            "the directional policy needs an explicit nonzero direction");
+    person.eye = {lumen::SightPolicy::Unknown};
+    person.gaze = {1, 0, 0};
+    const auto unknown = engine.processFrame(2, {person});
+    require(unknown.tracks.size() == 1 && unknown.visibleZones.empty()
+                && !engine.sight("desk").origin
+                && engine.directVisibleZoneTargets(unknown.tracks.front()).empty(),
+            "a high body confidence and camera-like direction cannot substitute for eyes");
+    const auto agreement = engine.processFrame(3, {person, eyeObservation(0.1, 0.0)});
+    require(agreement.tracks.size() == 1 && agreement.visibleZones.size() == 1,
+            "a lower eye boundary remains valid in the absence of a conflicting measurement");
+    const auto upper = engine.processFrame(4, {eyeObservation(2.5, 0.25)});
+    require(upper.tracks.size() == 1 && upper.visibleZones.size() == 1,
+            "the declared upper height and error boundaries are inclusive");
+    const auto late = engine.processFrame(3, {}, lumen::FrameCoverage::Incomplete);
+    require(late.commands.empty() && engine.sight("desk").state == lumen::SightState::Clear,
+            "a late loss marker must not overwrite an accepted witness");
+
+    const auto conflicting = engine.processFrame(5, {
+        eyeObservation(1.50, 0.10), eyeObservation(1.35, 0.10), eyeObservation(1.65, 0.10),
+    });
+    require(conflicting.tracks.size() == 1 && conflicting.visibleZones.empty()
+                && engine.sight("desk").state == lumen::SightState::Uncertain,
+            "matching the middle estimate is insufficient if the group has no common eye region");
+}
+
+void testEyesAcrossFloorsAndDynamicDoors() {
+    auto world = eyeWorld();
+    world.bounds.max.y = 6;
+    world.cameras.emplace("upper", lumen::Camera{"upper", {0.5, 5, 2}});
+    world.obstacles.emplace("upper-slab", lumen::Obstacle{
+        "upper-slab", {{0, 2.8, 0}, {10, 3, 10}},
+    });
+    auto upper = world.zones.at("desk");
+    upper.id = "upper-desk";
+    upper.bounds.min.y += 3;
+    upper.bounds.max.y += 3;
+    world.zones.emplace(upper.id, upper);
+    lumen::SpatialEngine engine(world);
+    auto upstairs = eyeObservation(4.6);
+    upstairs.position.y = 3;
+    const auto below = engine.processFrame(0, {upstairs});
+    require(below.tracks.empty() && below.rejected.at(0).reason == "inside_solid",
+            "a lower camera cannot use support contact to see through the floor above it");
+    upstairs.cameraId = "upper";
+    const auto above = engine.processFrame(1, {upstairs});
+    require(above.visibleZones == std::vector<std::string>{"upper-desk"}
+                && engine.sight("desk").state == lumen::SightState::Blocked
+                && engine.sight("desk").blockerId == "upper-slab",
+            "a floor may support a local contact while blocking the lower room");
+
+    world = eyeWorld();
+    world.zones.at("desk").bounds = {{0.7, 1.8, 1.95}, {1, 2, 2.05}};
+    world.obstacles.emplace("door", lumen::Obstacle{
+        "door", {{1.5, 0, 0}, {1.55, 3, 4}}, lumen::Material::Solid, true,
+    });
+    lumen::SpatialEngine door(world);
+    const auto transient = door.processFrame(0, {eyeObservation()});
+    require(transient.visibleZones.size() == 1 && door.corridors().size() == 2,
+            "camera-to-ground and camera-to-eye paths may independently carve a dynamic door");
+    const auto reevaluated = door.reevaluate(100);
+    require(door.corridors().empty() && reevaluated.visibleZones.empty()
+                && door.sight("desk").blockerId == "door",
+            "a scene-only reevaluation cannot reuse either observation corridor");
+    const auto returned = door.processFrame(350, {eyeObservation()});
+    require(returned.commands.empty() && door.lightState("desk") == lumen::LightState::On,
+            "fresh eye evidence at the exact off deadline still cancels the transition");
+    world.obstacles.at("door").dynamic = false;
+    const auto staticWall = lumen::SpatialEngine(world).processFrame(0, {eyeObservation()});
+    require(staticWall.rejected.at(0).reason == "camera_ray_occluded",
+            "the same geometry as a static wall must never be carved");
+    world.obstacles.at("door").bounds = {{2, 0, 0}, {2.1, 3, 4}};
+    const auto boundary = lumen::SpatialEngine(world).processFrame(0, {eyeObservation()});
+    require(boundary.rejected.at(0).reason == "inside_solid",
+            "the vertical edge of a wall must not receive the floor exception");
+
+    // Both rays first hit the cabinet inside the observed corridor. Only
+    // the one aimed back at the camera also leaves inside that corridor.
+    world = eyeWorld();
+    world.obstacles.emplace("cabinet", lumen::Obstacle{
+        "cabinet", {{0.7, 0, 0}, {1.9, 3, 4}}, lumen::Material::Solid, true,
+    });
+    world.zones.at("desk").bounds = {{0.4, 1.95, 1.95}, {0.6, 2.05, 2.05}};
+    auto offset = world.zones.at("desk");
+    offset.id = "offset";
+    offset.bounds = {{0.4, 1.95, 3.05}, {0.6, 2.05, 3.15}};
+    world.zones.emplace(offset.id, offset);
+    lumen::SpatialEngine cabinet(std::move(world));
+    for (const double error : {0.0, 0.02}) {
+        const auto result = cabinet.processFrame(error == 0.0 ? 0 : 100, {eyeObservation(1.6, error)});
+        require(result.visibleZones == std::vector<std::string>{"desk"}
+                    && cabinet.sight("offset").state == lumen::SightState::Uncertain
+                    && cabinet.sight("offset").blockerId == "cabinet",
+                "a camera corridor cannot erase the far face of a dynamic solid");
+    }
+}
+
+void testNarrowDirectionalWitness() {
+    auto world = eyeWorld();
+    lumen::EngineConfig config;
+    config.standingFovDeg = 0.5;
+    world.obstacles.emplace("left", lumen::Obstacle{
+        "left", {{3, 0, 0}, {3.05, 3, 2.05}},
+    });
+    world.obstacles.emplace("right", lumen::Obstacle{
+        "right", {{3, 0, 2.1}, {3.05, 3, 5}},
+    });
+    lumen::SpatialEngine engine(world, config);
+    auto directed = eyeObservation(1.6, 0.0);
+    directed.eye.policy = lumen::SightPolicy::InView;
+    directed.gaze = {3, 0, 0.225};
+    const auto seen = engine.processFrame(0, {directed});
+    const auto& sight = engine.sight("desk");
+    require(seen.visibleZones.size() == 1 && sight.target
+                && lumen::distance(*sight.target, {5, 1.6, 2.225}) <= 1e-9,
+            "a narrow gaze ray must test the actual volume entry point through the aperture");
+    directed.gaze = {1, 0, 0};
+    require(engine.processFrame(1, {directed}).visibleZones.empty(),
+            "a clear path outside the accepted direction is not a directional witness");
+    directed.eye.policy = lumen::SightPolicy::Reachable;
+    const auto reachable = engine.processFrame(2, {directed});
+    const auto& ray = engine.sight("desk");
+    require(reachable.visibleZones.size() == 1 && ray.target && ray.origin
+                && !lumen::segmentAabbHit(*ray.origin, *ray.target, world.obstacles.at("left").bounds)
+                && !lumen::segmentAabbHit(*ray.origin, *ray.target, world.obstacles.at("right").bounds),
+            "the aperture search must supply a real witness, not just a success flag");
+}
+
+void testCounterClearanceEnvelope() {
+    auto world = eyeWorld();
+    const lumen::Aabb counter{{3, 0, 0}, {3.2, 0.95, 5}};
+    world.obstacles.emplace("counter", lumen::Obstacle{"counter", counter});
+    lumen::SpatialEngine engine(world);
+    // At the highest near edge (5, 1.7, z), x=3 is the limiting plane.
+    // In millimetres the zero-error threshold is 575. Applying an error e
+    // on all axes moves the horizon by exactly (1 + 750/2000) * e.
+    lumen::Millis time{};
+    for (const int error : {0, 10, 100, 250}) {
+        for (int height = 100; height <= 1600; ++height) {
+            const auto frame = engine.processFrame(
+                ++time, {eyeObservation(height / 1000.0, error / 1000.0)});
+            const int margin = 8 * (height - 575);
+            const auto expected = margin > 11 * error ? lumen::SightState::Clear
+                : (margin <= -11 * error ? lumen::SightState::Blocked
+                                         : lumen::SightState::Uncertain);
+            const auto& sight = engine.sight("desk");
+            require(sight.state == expected && frame.tracks.size() == 1
+                        && (!frame.visibleZones.empty()) == (expected == lumen::SightState::Clear),
+                    "counter envelope disagreement at " + std::to_string(height)
+                        + " mm, error " + std::to_string(error) + " mm");
+            if (expected == lumen::SightState::Clear) {
+                require(sight.origin && sight.target && sight.blockerId.empty()
+                            && !lumen::segmentAabbHit(*sight.origin, *sight.target, counter),
+                        "a clear decision requires a real unobstructed segment");
+            } else if (expected == lumen::SightState::Blocked) {
+                require(sight.origin && sight.target && sight.blockerId == "counter"
+                            && lumen::segmentAabbHit(*sight.origin, *sight.target, counter),
+                        "a blockage needs a representative segment through its named blocker");
+            }
+        }
+    }
+}
+
+void testIndexedSightNearestHitParity() {
+    for (const bool reverse : {false, true}) {
+        auto world = eyeWorld();
+        if (reverse) world.cameras.at("cam").position.x = 9.5;
+        const double targetX = reverse ? 1.0 : 9.0;
+        world.zones.at("desk").bounds = {{targetX, 1.6, 4.9}, {targetX + 0.1, 1.7, 5.1}};
+        const double wallX = reverse ? 2.0 : 7.8;
+        world.obstacles.emplace("wall", lumen::Obstacle{
+            "wall", {{wallX, 0, 0}, {wallX + 0.01, 3, 10}},
+        });
+        for (int i = 0; i < 800; ++i) {
+            const double x = 2.5 + (i * 13 % 100) * 0.05;
+            const double z = (i * 37 % 113) * 0.08;
+            const std::string id = "box-" + std::to_string(i);
+            world.obstacles.emplace(id, lumen::Obstacle{
+                id, {{x, 0, z}, {x + 0.025, 2, z + 0.07}},
+                lumen::Material::Solid, i % 3 == 0, i % 5 != 0,
+            });
+        }
+        // Identical bounds must honor the same ID order as a map scan.
+        for (const std::string& id : {std::string{"first"}, std::string{"second"}}) {
+            const double x = reverse ? 7.7 : 2.2;
+            world.obstacles.emplace(id, lumen::Obstacle{
+                id, {{x, 0, 4.8}, {x + 0.01, 2, 5.2}},
+            });
+        }
+        lumen::SpatialEngine engine(std::move(world));
+        for (int i = 0; i < 101; ++i) {
+            auto person = eyeObservation(1.6, i % 2 ? 0.05 : 0.0);
+            person.position.x = person.eye.origin.x = reverse ? 8.0 : 2.0;
+            person.position.z = person.eye.origin.z = 0.5 + i * 0.09;
+            if (i == 51) engine.setObstacleActive("first", false);
+            const auto frame = engine.processFrame(i, {person});
+            const auto& sight = engine.sight("desk");
+            require(frame.rejected.empty() && frame.visibleZones.empty()
+                        && sight.state == lumen::SightState::Blocked && sight.target,
+                    "a complete partition behind partial blockers must certify blockage");
+            double earliest = 2.0;
+            std::string expected;
+            for (const auto& [id, obstacle] : engine.world().obstacles) {
+                if (!obstacle.active) continue;
+                const auto t = lumen::segmentAabbHit(
+                    person.eye.origin, *sight.target, obstacle.bounds);
+                if (t && *t < earliest) {
+                    earliest = *t;
+                    expected = id;
+                }
+            }
+            require(sight.blockerId == expected,
+                    "indexed nearest hit differs from an independent ordered map scan");
+            if (i == 50 || i == 51) {
+                require(expected == (i == 50 ? "first" : "second"),
+                        "tied nearest blockers must respond to activation changes");
+            }
+        }
+    }
+}
+
+void testLegacyRejectionKeepsOffDeadline() {
+    lumen::SpatialEngine engine(eyeWorld());
+    lumen::Observation legacy{"cam", "old", {2, 1.6, 2}, {1, 0, 0}, 0.8};
+    static_cast<void>(engine.processFrame(0, {legacy}));
+    legacy.gaze = {};
+    const auto invalid = engine.processFrame(100, {legacy});
+    require(invalid.rejected.size() == 1 && engine.settleAt(350).size() == 1
+                && engine.lightState("desk") == lumen::LightState::Off,
+            "invalid legacy samples must retain their existing off-delay behavior");
 }
 
 void testMirrorGhostRejected() {
@@ -264,6 +713,58 @@ lumen::World blindSectionWorld(
     return world;
 }
 
+void testRestoreAcrossMonotonicOrigins() {
+    const lumen::OccupancyCheckpoint checkpoint{
+        9000, {{"before-reboot", "room", "old-person", 8000, 8200, 0, false}},
+    };
+    lumen::SpatialEngine engine(blindSectionWorld());
+    engine.restoreOccupancy(checkpoint, 250, 100);
+    const auto& restored = engine.occupancyTokens().at("before-reboot");
+    require(restored.enteredAtMs == -1150 && restored.lastObservedAtMs == 0
+                && restored.trackId.empty() && restored.uncertain,
+            "a lower clock origin must not turn restored evidence into a new sighting");
+    const auto observe = [&](lumen::Millis time, double x, double z) {
+        auto person = eyeObservation();
+        person.cameraId = "cam-a";
+        person.position = {x, 0, z};
+        person.eye = {lumen::SightPolicy::Unknown};
+        return engine.processFrame(time, {person});
+    };
+    static_cast<void>(observe(110, 3.4, 1));
+    const auto entered = observe(210, 4.4, 1);
+    require(entered.sectionOccupancy.at("room").count == 2
+                && entered.visibleZones.empty()
+                && entered.activationReasons.at("blind-zone")
+                    == lumen::ActivationReason::BlindOccupancy,
+            "a ground crossing after reboot adds separate, explicit blind-occupancy demand");
+    static_cast<void>(observe(310, 4.4, 3));
+    const auto exited = observe(410, 3.4, 3);
+    require(exited.sectionOccupancy.at("room").count == 1
+                && exited.sectionOccupancy.at("room").uncertain
+                && !engine.occupancyTokens().contains("before-reboot")
+                && engine.occupancyTokens().begin()->second.enteredAtMs == 210,
+            "the pre-reboot token must be consumed before a fresh arrival on anonymous exit");
+
+    engine.restoreOccupancy(checkpoint, 250, 20'000);
+    const auto& later = engine.occupancyTokens().at("before-reboot");
+    require(later.enteredAtMs == 18'750 && later.lastObservedAtMs == 18'950,
+            "a higher clock origin must retain elapsed age");
+    lumen::SpatialEngine outdoor(blindSectionWorld(true, true));
+    auto saved = checkpoint;
+    saved.tokens.front().expiresAtMs = 10'000;
+    outdoor.restoreOccupancy(saved, 250, 100);
+    require(outdoor.occupancyTokens().at("before-reboot").expiresAtMs == 850
+                && outdoor.sectionOccupancy().at("room").expiresAtMs == 850
+                && outdoor.reevaluate(849).sectionOccupancy.at("room").count == 1
+                && outdoor.reevaluate(850).sectionOccupancy.at("room").count == 0,
+            "restoring a clock domain cannot refresh the outdoor lifetime");
+    saved.tokens.front().enteredAtMs = std::numeric_limits<lumen::Millis>::min();
+    engine.restoreOccupancy(saved, std::numeric_limits<lumen::Millis>::max(), 0);
+    require(engine.occupancyTokens().at("before-reboot").enteredAtMs
+                == std::numeric_limits<lumen::Millis>::min(),
+            "a pre-boot entry cannot wrap into the future at the numeric boundary");
+}
+
 void testBlindOccupancyCountsAndDuplicateEvidence() {
     lumen::SpatialEngine engine(blindSectionWorld());
     static_cast<void>(engine.processFrame(0, {
@@ -369,6 +870,87 @@ void testIndoorUncertaintyPersistsAndRestores() {
             "operator reconciliation should clear section uncertainty");
 }
 
+void testRestoredOccupancyDoesNotReuseTrackIdentity() {
+    lumen::SpatialEngine engine(blindSectionWorld());
+    lumen::OccupancyCheckpoint checkpoint;
+    checkpoint.capturedAtMs = 200;
+    checkpoint.tokens = {
+        {"oldest", "room", "target-2", 100, 100, 0, true},
+        {"newer", "room", "target-1", 200, 200, 0, true},
+    };
+    engine.restoreOccupancy(checkpoint, 100, 0);
+    const auto seen = engine.processFrame(0, {
+        {"cam-a", "new-person", {4.4, 1.6, 2.0},
+         {-1.0, 0.0, 0.0}, 0.9, lumen::Posture::Walking},
+    });
+    require(seen.sectionOccupancy.at("room").uncertainCount == 2,
+            "a fresh track must not confirm an unrelated restored token");
+    const auto exited = engine.processFrame(100, {
+        {"cam-a", "new-person", {3.4, 1.6, 2.0},
+         {-1.0, 0.0, 0.0}, 0.9, lumen::Posture::Walking},
+    });
+    require(exited.sectionOccupancy.at("room").count == 1
+                && engine.occupancyTokens().contains("newer")
+                && !engine.occupancyTokens().contains("oldest"),
+            "a restored anonymous exit must consume the oldest compatible token");
+    engine.restoreOccupancy(checkpoint, 100, 200);
+    const auto restoredAgain = engine.processFrame(200, {
+        {"cam-a", "new-person", {4.4, 1.6, 2.0},
+         {-1.0, 0.0, 0.0}, 0.9, lumen::Posture::Walking},
+    });
+    require(restoredAgain.sectionOccupancy.at("room").uncertainCount == 2,
+            "restoring on a running engine must not resurrect token identities");
+}
+
+void testZeroOutdoorExpiryAtEpochOrigin() {
+    for (const lumen::Millis now : {0, 100}) {
+        lumen::SpatialEngine engine(blindSectionWorld(true, true, 0));
+        engine.reconcileOccupancy("room", 1, now);
+        const auto expired = engine.reevaluate(now);
+        require(expired.sectionOccupancy.at("room").count == 0
+                    && !expired.fixtureStates.at("fixture").desiredOn,
+                "zero-duration outdoor reconciliation must expire immediately");
+        require(engine.processFrame(now + 1000, {}).sectionOccupancy.at("room").count == 0,
+                "expired occupancy must remain absent");
+    }
+    lumen::SpatialEngine engine(blindSectionWorld(true, true, 0));
+    static_cast<void>(engine.processFrame(0, {
+        {"cam-a", "person", {3.4, 1.6, 2.0},
+         {-1.0, 0.0, 0.0}, 0.9, lumen::Posture::Walking},
+    }));
+    const auto entered = engine.processFrame(0, {
+        {"cam-a", "person", {4.4, 1.6, 2.0},
+         {-1.0, 0.0, 0.0}, 0.9, lumen::Posture::Walking},
+    });
+    require(entered.sectionOccupancy.at("room").count == 0,
+            "zero-duration portal occupancy must expire at time zero too");
+}
+
+void testOutdoorDeadlineNumericBounds() {
+    const auto maximum = std::numeric_limits<lumen::Millis>::max();
+    lumen::SpatialEngine engine(blindSectionWorld(true, true, maximum));
+    engine.reconcileOccupancy("room", 1, 1);
+    require(engine.reevaluate(2).sectionOccupancy.at("room").count == 1,
+            "large outdoor expiry must not remove freshly reconciled occupancy");
+    auto checkpoint = engine.occupancyCheckpoint(2);
+    engine.restoreOccupancy(checkpoint, 0, maximum - 1);
+    require(engine.occupancyTokens().begin()->second.expiresAtMs == maximum,
+            "restore rebasing must saturate expiry");
+    require(engine.reevaluate(maximum).sectionOccupancy.at("room").count == 0,
+            "saturated outdoor expiry must settle at maximum");
+    checkpoint.capturedAtMs = maximum;
+    checkpoint.tokens.front().expiresAtMs = 0;
+    engine.restoreOccupancy(checkpoint, maximum, 0);
+    require(engine.occupancyTokens().empty(), "expired restore must not underflow into lifetime");
+    engine.reconcileOccupancy("room", 1, maximum);
+    checkpoint.capturedAtMs = -1;
+    bool rejected = false;
+    try { engine.restoreOccupancy(checkpoint, 0, 0); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected && engine.occupancyTokens().size() == 1,
+            "invalid restore time must preserve occupancy");
+}
+
 void testOutdoorOptInExitAndExpiry() {
     lumen::SpatialEngine disabled(
         blindSectionWorld(true, false, 1000));
@@ -433,6 +1015,115 @@ void testOutdoorOptInExitAndExpiry() {
     });
     require(propertyExit.sectionOccupancy.at("room").count == 0,
             "a confirmed property-exit crossing should clear immediately");
+}
+
+void testOutdoorOccupancyRespectsEachFixtureLocation() {
+    lumen::World world = blindSectionWorld(true, true);
+    lumen::LightFixture indoor = world.fixtures.at("fixture");
+    indoor.id = "indoor";
+    indoor.location = lumen::FixtureLocation::Indoor;
+    world.fixtures.emplace(indoor.id, indoor);
+    lumen::LightFixture disabled = world.fixtures.at("fixture");
+    disabled.id = "disabled";
+    disabled.inferredOccupancyEligible = false;
+    world.fixtures.emplace(disabled.id, disabled);
+    world.zones.at("blind-zone").fixtureIds = {
+        "fixture", "indoor", "disabled",
+    };
+    lumen::SpatialEngine engine(world);
+    engine.reconcileOccupancy("room", 1, 0);
+    const auto occupied = engine.reevaluate(0);
+    require(occupied.fixtureStates.at("fixture").desiredOn
+                && !occupied.fixtureStates.at("indoor").desiredOn
+                && !occupied.fixtureStates.at("disabled").desiredOn,
+            "outdoor occupancy must activate only eligible outdoor fixtures "
+            "even when an indoor fixture shares the zone");
+    const auto visible = engine.processFrame(100, {
+        {"cam-a", "visible", {5.0, 1.6, 2.0},
+         {1.0, 0.0, 0.0}, 0.9, lumen::Posture::Standing},
+    });
+    require(visible.fixtureStates.at("indoor").desiredOn
+                && visible.fixtureStates.at("disabled").desiredOn,
+            "direct visibility should still activate every mapped fixture");
+    const auto hidden = engine.processFrame(200, {});
+    require(!hidden.fixtureStates.at("indoor").desiredOn
+                && !hidden.fixtureStates.at("disabled").desiredOn,
+            "outdoor occupancy alone must not retain direct fixture demand");
+    engine.setFixtureAutomationMode("indoor", lumen::AutomationMode::ForcedOn);
+    require(engine.fixtureStates().at("indoor").desiredOn,
+            "explicit manual control must remain available");
+    engine.setFixtureAutomationMode("indoor", lumen::AutomationMode::Auto);
+    engine.clearOccupancy("room");
+    const auto pending = engine.reevaluate(300);
+    require(pending.fixtureStates.at("fixture").desiredOn
+                && !pending.fixtureStates.at("indoor").desiredOn,
+            "the outdoor off delay must retain its fixture eligibility");
+}
+
+void testFixtureMappingUnionAndModes() {
+    for (const bool outdoor : {false, true}) {
+        for (const int mapping : {0, 1, 2}) {
+            lumen::World world = blindSectionWorld(outdoor, true);
+            auto& fixture = world.fixtures.at("fixture");
+            auto& zone = world.zones.at("blind-zone");
+            fixture.zoneIds = mapping == 0
+                ? std::vector<std::string>{}
+                : std::vector<std::string>{zone.id, zone.id};
+            zone.fixtureIds = mapping == 1
+                ? std::vector<std::string>{}
+                : std::vector<std::string>{fixture.id, fixture.id};
+            lumen::LightFixture unmapped = fixture;
+            unmapped.id = "unmapped";
+            unmapped.zoneIds.clear();
+            world.fixtures.emplace(unmapped.id, unmapped);
+            lumen::SpatialEngine engine(std::move(world));
+            engine.reconcileOccupancy("room", 1, 0);
+            const auto occupied = engine.reevaluate(0);
+            require(occupied.fixtureStates.at("fixture").desiredOn
+                        && !occupied.fixtureStates.at("unmapped").desiredOn,
+                    "either mapping direction and duplicate links preserve demand");
+            engine.setFixtureAutomationMode("fixture", lumen::AutomationMode::ForcedOff);
+            require(!engine.fixtureStates().at("fixture").desiredOn,
+                    "compiled mappings must respect a later forced-off override");
+            engine.setFixtureAutomationMode("fixture", lumen::AutomationMode::Auto);
+            require(engine.fixtureStates().at("fixture").desiredOn,
+                    "Resume Auto must reuse the current mapped demand");
+            engine.clearOccupancy("room");
+            static_cast<void>(engine.reevaluate(100));
+            require(engine.fixtureStates().at("fixture").desiredOn,
+                    "mapped fixture retains pending-off demand");
+            static_cast<void>(engine.settleAt(1100));
+            require(!engine.fixtureStates().at("fixture").desiredOn,
+                    "mapped fixture clears at the off deadline");
+        }
+    }
+}
+
+void testFixtureMappingOrAndReasonPriority() {
+    lumen::World world = blindSectionWorld();
+    lumen::Zone direct = world.zones.at("blind-zone");
+    direct.id = "direct-zone";
+    direct.sectionId.clear();
+    direct.fixtureIds = {"fixture"};
+    world.zones.at("blind-zone").bounds = {{-8, 0, 0}, {-7, 2, 1}};
+    world.zones.at("blind-zone").fixtureIds.clear();
+    world.zones.emplace(direct.id, direct);
+    lumen::SpatialEngine engine(std::move(world));
+    engine.reconcileOccupancy("room", 1, 0);
+    const auto visible = engine.processFrame(0, {
+        {"cam-a", "visible", {5.0, 1.6, 2.0},
+         {1.0, 0.0, 0.0}, 0.9, lumen::Posture::Standing},
+    });
+    require(visible.fixtureStates.at("fixture").desiredOn
+                && visible.fixtureStates.at("fixture").lastReason
+                    == lumen::ActivationReason::DirectVisibility,
+            "mapping union preserves OR demand and direct-visibility priority");
+    static_cast<void>(engine.processFrame(100, {}));
+    static_cast<void>(engine.processFrame(1100, {}));
+    require(engine.fixtureStates().at("fixture").desiredOn
+                && engine.fixtureStates().at("fixture").lastReason
+                    == lumen::ActivationReason::BlindOccupancy,
+            "one mapped zone stays active after the other zone turns off");
 }
 
 void testOccupancyCancelsOffDeadlineAndFixtureTelemetry() {
@@ -530,11 +1221,23 @@ void testUncalibratedManagedCameraRejected() {
 int main() {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"segment_aabb", testSegmentAabb},
+        {"deadline_numeric_bounds", testDeadlineNumericBounds},
+        {"outdoor_deadline_numeric_bounds", testOutdoorDeadlineNumericBounds},
         {"hysteresis_deadline_cancellation", testHysteresisDeadlineCancellation},
         {"highest_confidence_camera_wins", testHighestConfidenceCameraWins},
+        {"frames_settle_earlier_deadlines", testFramesSettleEarlierDeadlines},
         {"transitive_camera_fusion_preserves_election_order",
          testTransitiveCameraFusionPreservesElectionOrder},
+        {"mirror_activation_after_engine_copy", testMirrorActivationAfterEngineCopy},
         {"mirror_ghost_rejected", testMirrorGhostRejected},
+        {"eye_calibration_and_support", testEyeCalibrationAndSupport},
+        {"eye_evidence_validation", testEyeEvidenceValidation},
+        {"eyes_across_floors_and_dynamic_doors", testEyesAcrossFloorsAndDynamicDoors},
+        {"narrow_directional_witness", testNarrowDirectionalWitness},
+        {"counter_clearance_envelope", testCounterClearanceEnvelope},
+        {"indexed_sight_nearest_hit_parity", testIndexedSightNearestHitParity},
+        {"legacy_rejection_keeps_off_deadline", testLegacyRejectionKeepsOffDeadline},
+        {"restore_across_monotonic_origins", testRestoreAcrossMonotonicOrigins},
         {"partially_visible_zone_uses_volume_samples",
          testPartiallyVisibleZoneUsesVolumeSamples},
         {"reevaluation_clears_frame_local_carving",
@@ -543,10 +1246,17 @@ int main() {
          testBlindOccupancyCountsAndDuplicateEvidence},
         {"indoor_uncertainty_persists_and_restores",
          testIndoorUncertaintyPersistsAndRestores},
+        {"restored_occupancy_does_not_reuse_track_identity",
+         testRestoredOccupancyDoesNotReuseTrackIdentity},
+        {"zero_outdoor_expiry_at_epoch_origin", testZeroOutdoorExpiryAtEpochOrigin},
         {"outdoor_opt_in_exit_and_expiry",
          testOutdoorOptInExitAndExpiry},
+        {"outdoor_occupancy_respects_each_fixture_location",
+         testOutdoorOccupancyRespectsEachFixtureLocation},
         {"occupancy_cancels_off_deadline_and_fixture_telemetry",
          testOccupancyCancelsOffDeadlineAndFixtureTelemetry},
+        {"fixture_mapping_union_and_modes", testFixtureMappingUnionAndModes},
+        {"fixture_mapping_or_and_reason_priority", testFixtureMappingOrAndReasonPriority},
         {"rejected_ghost_cannot_increment_occupancy",
          testRejectedGhostCannotIncrementOccupancy},
         {"uncalibrated_managed_camera_rejected",

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
+import filesystem from 'node:fs/promises';
+import streams from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
 import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -70,6 +73,34 @@ test('stable SemVer comparison is numeric and rejects prereleases', () => {
   assert.equal(compareVersions('1.0.0', '1.0.0'), 0);
   assert.equal(compareVersions('1.0.0', '2.0.0'), -1);
   assert.throws(() => compareVersions('1.0.0-beta.1', '1.0.0'), /stable/);
+});
+
+test('staging preserves the previous installer if atomic replacement fails', async (context) => {
+  const root = await temporaryDirectory();
+  const cache = await temporaryDirectory();
+  const artifact = {platform: 'win32', arch: 'x64', kind: 'msi', path: 'installer.msi'} as const;
+  await writeFeed(root, [{version: '0.9.1', artifacts: [artifact]}]);
+  const source = new DirectoryUpdateSource(root);
+  const candidate = await source.check('0.9.0', 'win32', 'x64');
+  assert.ok(candidate);
+  const destination = await source.stage(candidate, cache);
+  const before = await readFile(destination);
+  const rename = filesystem.rename;
+  const mocked = context.mock.method(filesystem, 'rename', async (...args: Parameters<typeof rename>) => {
+    if (args[1] === destination) throw new Error('Synthetic publication failure');
+    return rename(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(source.stage(candidate, cache), /publication failure/);
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(await readFile(destination), before);
+  assert.deepEqual(await filesystem.readdir(join(destination, '..')), ['installer.msi']);
+  assert.equal(await source.stage(candidate, cache), destination);
+  assert.deepEqual(await readFile(destination), before);
 });
 
 test('manifest parser rejects malformed schemas and duplicate releases', () => {
@@ -257,4 +288,158 @@ test('staging reports progress and verifies the copied artifact', async () => {
   assert.deepEqual(await readFile(staged), payload);
   assert.equal(progress.at(-1), payload.length);
   assert.ok(progress.every((value, index) => index === 0 || value >= progress[index - 1]!));
+});
+
+test('unchanged availability polls reuse verification and staging reads source and copy once each', async (context) => {
+  const root = await temporaryDirectory();
+  const destination = await temporaryDirectory();
+  await writeFeed(root, [{version: '0.9.1', artifacts: [
+    {platform: 'win32', arch: 'x64', kind: 'msi', path: 'installer.msi'},
+  ]}]);
+  const source = new DirectoryUpdateSource(root);
+  const original = streams.createReadStream;
+  let reads = 0;
+  const mocked = context.mock.method(streams, 'createReadStream', (...args: Parameters<typeof original>) => {
+    reads++;
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const candidate = await source.check('0.9.0', 'win32', 'x64');
+    assert.ok(candidate);
+    for (let index = 0; index < 5; index++) {
+      assert.deepEqual(await source.check('0.9.0', 'win32', 'x64'), candidate);
+    }
+    assert.equal(reads, 1, 'idle polls must not reread unchanged installer bytes');
+    await source.stage(candidate, destination);
+    assert.equal(reads, 3, 'stage must hash during copy and independently reread staged bytes');
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('availability invalidates same-size rewrites even when modification time is restored', async () => {
+  const root = await temporaryDirectory();
+  const path = join(root, 'installer.msi');
+  await writeFeed(root, [{version: '0.9.1', artifacts: [
+    {platform: 'win32', arch: 'x64', kind: 'msi', path: 'installer.msi'},
+  ]}]);
+  // Whole-second timestamps allow exact restoration on every supported filesystem.
+  await filesystem.utimes(path, 1_700_000_000, 1_700_000_000);
+  const before = await filesystem.stat(path, {bigint: true});
+  const source = new DirectoryUpdateSource(root);
+  const candidate = await source.check('0.9.0', 'win32', 'x64');
+  assert.ok(candidate);
+  await writeFile(path, 'corrupted');
+  await filesystem.utimes(path, 1_700_000_000, 1_700_000_000);
+  const after = await filesystem.stat(path, {bigint: true});
+  assert.equal(after.size, before.size);
+  assert.equal(after.mtimeNs, before.mtimeNs);
+  // A rewrite within the same filesystem clock tick can preserve every cache key.
+  if (after.ctimeNs !== before.ctimeNs) {
+    await assert.rejects(source.check('0.9.0', 'win32', 'x64'), /SHA-256/);
+  }
+  await assert.rejects(source.stage(candidate, await temporaryDirectory()), /SHA-256/);
+  await assert.rejects(source.check('0.9.0', 'win32', 'x64'), /SHA-256/);
+  await writeFile(path, 'installer');
+  assert.ok(await source.check('0.9.0', 'win32', 'x64'), 'failed verification must not be cached');
+  await rm(path);
+  await assert.rejects(source.check('0.9.0', 'win32', 'x64'), /ENOENT/);
+});
+
+test('availability rereads manifest identity and rejects changed digests and unsafe paths after cache hit', async () => {
+  const root = await temporaryDirectory();
+  const artifact = {platform: 'win32', arch: 'x64', kind: 'msi', path: 'installer.msi',
+    size: 9, sha256: digest(Buffer.from('installer'))} as const;
+  await writeFeed(root, [{version: '0.9.1', artifacts: [artifact]}]);
+  const source = new DirectoryUpdateSource(root);
+  assert.ok(await source.check('0.9.0', 'win32', 'x64'));
+  const manifest = (changed: ReleaseArtifact) => JSON.stringify({schemaVersion: 1,
+    releases: [{version: '0.9.1', artifacts: [changed]}]});
+  await writeFile(join(root, 'manifest.json'), manifest({...artifact, sha256: '0'.repeat(64)}));
+  await assert.rejects(source.check('0.9.0', 'win32', 'x64'), /SHA-256/);
+  await writeFile(join(root, 'manifest.json'), manifest({...artifact, path: '../installer.msi'}));
+  await assert.rejects(source.check('0.9.0', 'win32', 'x64'), /unsafe/);
+});
+
+test('replacement after hash bytes are read cannot be cached as verified metadata', async (context) => {
+  const root = await temporaryDirectory();
+  const path = join(root, 'installer.msi');
+  await writeFeed(root, [{version: '0.9.1', artifacts: [
+    {platform: 'win32', arch: 'x64', kind: 'msi', path: 'installer.msi'},
+  ]}]);
+  // The injected rewrite must change observable metadata even within one clock tick.
+  await filesystem.utimes(path, 1_700_000_000, 1_700_000_000);
+  const original = streams.createReadStream;
+  const mocked = context.mock.method(streams, 'createReadStream', (...args: Parameters<typeof original>) => {
+    const reader = original(...args);
+    reader.once('end', () => streams.writeFileSync(path, 'corrupted'));
+    return reader;
+  });
+  syncBuiltinESMExports();
+  const source = new DirectoryUpdateSource(root);
+  try {
+    await assert.rejects(source.check('0.9.0', 'win32', 'x64'), /changed during verification/);
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+  await assert.rejects(source.check('0.9.0', 'win32', 'x64'), /SHA-256/);
+});
+
+test('a failed streaming copy preserves the staged installer and removes its partial file', async () => {
+  const root = await temporaryDirectory();
+  const destination = await temporaryDirectory();
+  await writeFeed(root, [{version: '0.9.1', artifacts: [
+    {platform: 'win32', arch: 'x64', kind: 'msi', path: 'installer.msi'},
+  ]}]);
+  const source = new DirectoryUpdateSource(root);
+  const candidate = await source.check('0.9.0', 'win32', 'x64');
+  assert.ok(candidate);
+  const staged = await source.stage(candidate, destination);
+  await writeFile(candidate.sourcePath, 'corrupted');
+  await assert.rejects(source.stage(candidate, destination), /SHA-256/);
+  assert.equal(await readFile(staged, 'utf8'), 'installer');
+  assert.deepEqual(await filesystem.readdir(join(destination, candidate.version)), ['installer.msi']);
+});
+
+test('staging invalidates availability even when a rewrite has identical stat metadata', async (context) => {
+  const root = await temporaryDirectory();
+  await writeFeed(root, [{version: '0.9.1', artifacts: [
+    {platform: 'win32', arch: 'x64', kind: 'msi', path: 'installer.msi'},
+  ]}]);
+  const path = join(root, 'installer.msi');
+  const metadata = await filesystem.stat(path, {bigint: true});
+  const original = filesystem.stat;
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let pausePoll = false;
+  const mocked = context.mock.method(filesystem, 'stat', async (...args: Parameters<typeof original>) => {
+    if (args[0] !== path || !args[1]?.bigint) return original(...args);
+    if (pausePoll) {
+      started.resolve();
+      await release.promise;
+    }
+    return metadata;
+  });
+  syncBuiltinESMExports();
+  try {
+    const source = new DirectoryUpdateSource(root);
+    const candidate = await source.check('0.9.0', 'win32', 'x64');
+    assert.ok(candidate);
+    pausePoll = true;
+    const overlappingPoll = source.check('0.9.0', 'win32', 'x64');
+    await started.promise;
+    await writeFile(path, 'corrupted');
+    await assert.rejects(source.stage(candidate, await temporaryDirectory()), /SHA-256/);
+    pausePoll = false;
+    release.resolve();
+    await overlappingPoll;
+    await assert.rejects(source.check('0.9.0', 'win32', 'x64'), /SHA-256/);
+  } finally {
+    release.resolve();
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
 });

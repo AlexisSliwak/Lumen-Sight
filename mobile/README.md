@@ -1,27 +1,29 @@
 # LumenSight Mobile
 
-This is the Android and iOS client for LumenSight 0.9.0. It manages a selected
+This is the React Native 0.87.1 Android and iOS client for LumenSight 0.9.0. It manages a selected
 property and performs guided mapping passes with real device frames. It does
 not show synthetic frame counts or a simulated 3D preview.
 
 ## User flows
 
-- Sign in with password and complete a TOTP challenge when required.
+- Choose a trusted HTTPS coordinator while signed out, then sign in and
+  complete a TOTP challenge when required.
 - List the homes available to the account and select one explicitly.
 - See edge health, camera connection/calibration state, and whether encrypted
   cloud inference is active.
-- See every managed light with separate **Actual** and **Desired** state,
+- See every managed light with separate **Reported** and **Desired** state,
   connectivity, Auto/Forced On/Forced Off/external override mode, zones, and
   activation reason.
 - Resume Auto, force a light on or off, and classify a light as indoor or
   outside. Outside classification asks separately whether blind outdoor
   occupancy may activate that fixture; the default is off.
 - See confirmed or uncertain section counts and reconcile a count manually.
-- Capture a guided mapping pass when the device and a directly paired local
-  edge are available.
+- Capture a guided mapping pass with a paired local controller. Survey three
+  real lens positions to align later passes and approve a preview before
+  applying a reconstruction.
 
-Lights are authored explicitly through the CLI/editor after
-`lumen lights candidates` lists selectable Home Assistant entities from the
+Lights are authored explicitly in the desktop workspace after
+**Lights → Choose Home Assistant lights** lists selectable Home Assistant entities from the
 bound property edge. There is no import-all path. Mobile camera frames never
 discover or create lights or light zones.
 
@@ -29,20 +31,37 @@ discover or create lights or light zones.
 
 The versioned REST client uses `/api/v2` for authentication, home catalogs,
 runtime snapshots, and mutations. Each home request carries its `home_id`;
-mutations carry an idempotency key. Runtime state reconnects before Railway's
-connection limit and resumes from `event_sequence`, fetching a full snapshot
+mutations carry an idempotency key. The client reconnects before the server’s
+12-minute rotation and resumes from `event_sequence`, fetching a full snapshot
 if a sequence gap is detected.
 
-Access and refresh tokens are held behind `SecureCredentialStore`. The Android
+Returning to the foreground resumes live state after any busy operation completes.
+If a live event arrives during a refresh, the next connection resumes from the
+newest snapshot already displayed.
+An authorization close is checked through HTTPS so an expired access token can
+refresh without misreporting revoked property access.
+
+Access and refresh tokens are held behind the Codegen TurboModule secure-storage API. The Android
 implementation uses Android Keystore-backed AES-GCM; iOS uses Keychain entries
 restricted to the device. Tokens and camera credentials are never command-line
 arguments.
 
+Saved account tokens are bound to the canonical control-plane endpoint. Changing
+the endpoint, or upgrading from an older unbound session, requires signing in
+again before HTTP requests, token refresh, or live subscriptions can use stored
+credentials. Rejected sessions do not clear encrypted mapping data or local edge
+pairings.
+
+If local sign-out cleanup fails, choose **Retry sign out** before sharing the
+device. Sign-in remains disabled until account cleanup and capture shutdown
+succeed. Unconfirmed server revocation while offline is reported separately
+after local cleanup completes.
+
 Mapping uploads never use the cloud API endpoint. A mapping pass requires a
 per-home local edge HTTPS endpoint and bearer token stored through the same
-device-secure boundary. After `lumen edge connect-local`, an Owner creates a
-code with `lumen edge mobile-pair --home <home-id>`. The operator pairs in the
-Map screen with the exact returned endpoint and code,
+device-secure boundary. After **Bind local edge**, an Owner creates a
+code with **Property edge → Pair a phone**. The operator pairs in the
+mapping screen with the exact returned endpoint and code,
 then compares the edge fingerprint. The app creates one durable per-device
 Ed25519 identity, requests a
 short-lived challenge, signs the domain-separated challenge message, derives
@@ -50,12 +69,24 @@ and verifies the edge's SHA-256 fingerprint, and rejects endpoint or identity
 substitution. Only the claimed endpoint and access token are saved under
 per-home keys derived from a SHA-256 digest of the home ID. The Ed25519 private
 seed remains in Keychain/Android Keystore-backed storage. If local pairing is
-absent or invalid, mapping is disabled with a clear reason; there is no cloud
+absent or invalid, starting mapping fails with a clear reason; there is no cloud
 upload fallback.
+
+If initial device identity creation was interrupted between secure writes, the
+next pairing attempt recreates the incomplete identity. Complete identities and
+existing home pairings are preserved.
 
 ## Capture durability
 
-`CaptureSpool` is a versioned, restart-safe journal:
+`src/spool.ts` is a versioned, restart-safe journal:
+
+The schema-3 journal references hashed segments of at most 64 frames. Each
+append or acknowledgement replaces only its affected segment and the journal
+root; the root commits before obsolete files are removed. Recovery validates
+all referenced segments and ciphertext before cleanup. Existing schema-2 journals
+migrate automatically without re-encrypting captures. This local migration is
+forward-only: older apps cannot open schema-3 journals, including drained ones.
+
 
 - Each pass has a unique `capture_id`; every frame has a unique `frame_id` and
   strict sequence.
@@ -67,10 +98,31 @@ upload fallback.
 - Uploads use bounded batches. A frame is deleted only after the local edge
   returns the exact capture ID, frame ID, sequence, and ordered chunk hashes.
 - Finish and cancel are explicit. Cancel removes the local encrypted payload.
+- Switching homes or signing out finishes the active pass and preserves its
+  encrypted pending frames. Uploads run only for the selected home.
+- The native-frame queue and upload wait are bounded. A spool failure stops
+  the pass without creating a sequence gap, and late callbacks cannot enter
+  another pass.
 
-The app reports only frames received from CameraX, ARKit, or AVFoundation.
-Pending numbers are read from the durable journal and uploaded numbers advance
+Native producers admit one frame at a time before encoding and wait for its
+exact JavaScript receipt acknowledgement. Up to eight received frames may wait
+for encryption. A terminal camera failure finishes the interrupted pass and
+preserves its committed frames so the operator can start a new pass.
+
+Closing the application view releases its mapping subscription, including when
+initial camera capability checks or journal recovery are still pending.
+
+The app reports only frames received from ARCore, CameraX, ARKit, or AVFoundation.
+Pending numbers are read from the durable journal and decrease
 only through exact acknowledgements.
+
+After upload, check the sampled geometry, survey and base revision before
+selecting **Apply reviewed map**. Approval is tied to the exact candidate.
+An expired pass missing previously acknowledged frames requires a fresh scan.
+See the [mapping guide](../docs/mobile.md#guided-mapping-pass). A committed
+pass shows the new world revision and cloud synchronization state; insufficient
+or rejected data shows that the world is unchanged and includes the edge's
+quality reasons. Upload acceptance alone does not mean the world was updated.
 
 ## Native capture adapters
 
@@ -88,34 +140,42 @@ only through exact acknowledgements.
   session use CameraX RGB at up to 5 fps with `metric_depth=false` and no pose
   claim.
   Starting a pass may request installation or an update of Google Play
-  Services for AR; capture resumes after that system flow. Declining it keeps
-  the CameraX fallback available. Backgrounding the app pauses ARCore and
-  foregrounding resumes the same pass.
+  Services for AR. If the system setup takes the app into the background,
+  finish setup, return to LumenSight, and start a new mapping pass. Declining
+  setup keeps the CameraX fallback available. Backgrounding the app finishes the current pass and preserves its encrypted
+  pending frames. Start a new pass when returning to capture.
 - iOS uses ARKit when world tracking is available and sends pose plus real
   scene-depth bytes only when `sceneDepth` is supported. It falls back to
   AVFoundation RGB on devices without ARKit.
 - Both shells expose camera permission, capability, durable-storage,
-  device-crypto, and capture event channels.
-- `native/light_capture.h` is the stable exported C ABI for shared deterministic
-  capture-quality thresholds. Android links it as
-  `liblight_engine_capture.so`; iOS links the same C++ source into Runner.
+  device-crypto, and typed TurboModule capture events.
+
 
 Raw frames exist in memory only long enough to enter the encrypted journal.
 The phone camera is not a permanent occupancy camera.
 
 ## Build and test
 
-Use Flutter 3.44.7 with an Android SDK. iOS builds require macOS and
-Xcode.
+Use Node 24 and pnpm 11.5.1. The mobile package installs independently. Android
+requires JDK 17 and the packages in [the SDK list](android/sdk-packages.txt).
+See [platform setup](../docs/mobile.md#build-and-launch) for the install command.
+iOS requires macOS, Xcode, Ruby, Bundler and CocoaPods. The app uses strict
+TypeScript, hooks, Hermes and the New Architecture. Native APIs live in `specs/`.
+
+From `mobile/`:
 
 ```text
-flutter pub get
-flutter analyze
-flutter test
-flutter build apk --debug
-# Windows: .\android\gradlew.bat -p android testDebugUnitTest
-# macOS/Linux: ./android/gradlew -p android testDebugUnitTest
+pnpm install --frozen-lockfile
+pnpm run typecheck
+pnpm run lint
+pnpm test
+pnpm run build:android
+pnpm run test:android
 ```
+
+For iOS, run `bundle install`, `bundle exec pod install --project-directory=ios`,
+and `pnpm run build:ios` on macOS. This is an unsigned device build, not a release
+signing or hardware capture test.
 
 Android release packages are never signed with the shared debug key. A release
 build must run in a protected packaging environment that sets
@@ -124,11 +184,11 @@ build must run in a protected packaging environment that sets
 when those values are absent or only partially configured; do not store them in
 the repository.
 
-Select the control-plane endpoint at build time:
-
-```text
-flutter run --dart-define=LUMEN_API_ENDPOINT=https://control.example.com
-```
+Choose **Use this coordinator** at sign-in with the trusted HTTPS address.
+The shipped placeholder prompts for an address. Each coordinator has separate
+device pairings and saved passes.
+Keep `pnpm start` running for Metro, then use `pnpm android` or `pnpm ios` in a
+second mobile terminal. See [the mobile runbook](../docs/mobile.md) for setup.
 
 The default endpoint is intentionally invalid so a build cannot silently send
 account data to an unintended server. Android requests camera access only when

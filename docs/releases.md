@@ -1,0 +1,92 @@
+# Release operations
+
+## Install and verify
+
+Choose a [GitHub release](https://github.com/AlexisSliwak/Lumen-Sight/releases).
+Use the stable version for a property. Nightlies are prereleases for testing.
+Download the `LumenSight-Desktop` archive for your OS and CPU, `build.json`
+and `SHA256SUMS` from the same release. Linux uses `tar.gz`. Windows and
+macOS use ZIP. The platform names are `linux`, `win32` and `darwin`.
+Architectures are `x64` and `arm64`.
+
+For example, in a fresh Linux x64 download directory run
+
+```bash
+archive=LumenSight-Desktop-0.9.0-linux-x64.tar.gz
+test -s "$archive" && test -s build.json &&
+  grep -F "  $archive" SHA256SUMS &&
+  sha256sum --check --strict --ignore-missing SHA256SUMS
+```
+
+Look for `OK` for **both** files. Compare the full commit in `build.json`
+with the release tag in GitHub. Stop on missing files or a mismatch.
+Hashes detect corruption. They cannot authenticate the publisher if an
+attacker can replace the files and hashes together. The release workflow
+produces unsigned or ad hoc signed builds. It does not provide Developer ID,
+notarization or Windows publisher certification. Keep OS security controls
+enabled. Use a trusted source build where local policy requires it.
+
+Extract the entire archive to a fresh directory. Launch `LumenSight`,
+`LumenSight.exe` or the app bundle. On Linux use a desktop session supporting
+the Chromium sandbox, GTK 3, NSS and an unlocked Secret Service keyring
+with `secret-tool`. If startup fails, check those prerequisites in
+[Running locally](running-locally.md). Keep a verified prior archive for
+rollback. Close the current instance before replacing it.
+
+Stable releases also include separate native editor installers for Windows
+(MSI), macOS (PKG) and Linux (DEB and RPM). The stable `manifest.json`
+describes the local editor installer feed. Its relative paths require the
+`artifacts/<version>/` layout. It is unsigned. The Electron workspace links
+to GitHub for manual archive updates.
+
+## Channels
+
+- Stable uses `v<version>` from the root manifest, becomes GitHub’s latest
+  release and promotes the tested container versions to `latest`.
+- Nightly uses `v<version>-nightly.<UTC YYYYMMDDHHmm>.<run number>`. It
+  has a separate profile, a purple icon and a **LumenSight Nightly** window
+  title. It leaves the stable feed and GitHub’s latest release alone.
+  The container alias is `nightly`.
+- The daily workflow runs at 08:17 UTC and skips a commit already published
+  as the last nightly. Set the repository variable `PAUSE_NIGHTLY` to `true`
+  to pause scheduled builds. Manual nightlies can rebuild the same commit.
+
+Use a test account and property in Shadow for prereleases. Separate profiles
+do not isolate a shared server or physical hardware. The default local ports
+also conflict if two private stacks run together. Keep production controllers
+on their verified version.
+
+## Publish from the default branch
+
+The studio ships with rendered channel icons. After changing the vector mark,
+run `bash scripts/render-icons.sh` with `rsvg-convert` installed and commit
+both generated PNGs. Regular builds use the checked-in files.
+
+1. Match the version and package manager in all six manifests. Update the
+   corresponding heading in [the changelog](../CHANGELOG.md), retain the
+   frozen lockfiles and review the [upgrade path](deployment.md#coordinator-upgrades).
+2. Run `bash scripts/verify.sh` and `pnpm run test:e2e:rollout` from the root.
+   Review the staged diff, commit and push. Confirm branch checks complete.
+3. Select **Actions → Release LumenSight → Run workflow** on the current
+   default branch. Choose **stable** or **nightly**. The repository must
+   allow the workflow token to publish releases and GHCR packages.
+   Do not create a tag in advance. A running publication holds the channel
+   lock. Keep the default branch at that commit through publication.
+4. Verify the published tag, `build.json`, checksums and release channel.
+   Smoke-test extracted archives before deployment. The containers
+   `ghcr.io/alexissliwak/lumensight-{server,edge,worker}` use the same tag.
+   Private packages require GHCR access. Pin deployments to the release tag.
+
+[Release LumenSight](../.github/workflows/release.yml) calls native and
+service CI, mobile builds, model and image tests and the installer matrix.
+The workflow checks the current default branch before publishing versioned
+containers. It reserves a new Git tag, uploads a draft and checks every asset
+against the returned SHA-256 digest before publishing. Container aliases
+advance only after publication.
+
+A failure before publication may leave versioned images, a tag or a draft.
+Inspect the workflow logs, tag target and uploaded digests before recovery.
+Never overwrite a published tag. Use a new version for changed source.
+If only promotion failed, confirm the release assets and container digests,
+then rerun the failed promotion job. Do not change a property’s active
+controller until you have verified its upgrade and rollback paths.

@@ -86,7 +86,18 @@ export function Dashboard({
   >(control ? 'homes' : 'tools');
   const [homes, setHomes] = useState<readonly HomeSummary[]>([]);
   const [homeIndex, setHomeIndex] = useState(0);
-  const [snapshot, setSnapshot] = useState<RuntimeSnapshot | undefined>();
+  const [snapshot, setCurrentSnapshot] = useState<RuntimeSnapshot | undefined>();
+  const setSnapshot = (runtime: RuntimeSnapshot | undefined): void => {
+    setCurrentSnapshot((current) => {
+      if (current && runtime && (
+        runtime.homeId !== current.homeId ||
+        runtime.eventSequence < current.eventSequence ||
+        runtime.worldRevision < current.worldRevision ||
+        runtime.configRevision < current.configRevision
+      )) return current;
+      return runtime;
+    });
+  };
   const [liveState, setLiveState] =
     useState<HomeLiveConnectionState>('connecting');
   const [confirmActivation, setConfirmActivation] = useState(false);
@@ -376,7 +387,7 @@ export function Dashboard({
               if (mounted.current) {
                 setSnapshot(runtime);
                 setNotice(
-                  'Owner review accepted; physical automation is active.',
+                  'Activation requested. Current property state is shown above.',
                 );
               }
             })
@@ -513,7 +524,7 @@ export function Dashboard({
               const runtime = await control.homeStatus(snapshot.home.id);
               if (mounted.current) {
                 setSnapshot(runtime);
-                setNotice(`Reconciled ${uncertain.name}.`);
+                setNotice(`Reconciliation requested for ${uncertain.name}; awaiting edge telemetry.`);
               }
             })
             .catch((error: unknown) => {
@@ -544,7 +555,7 @@ export function Dashboard({
               if (mounted.current) {
                 setSnapshot(runtime);
                 setNotice(
-                  'Physical automation stopped; shadow mode is active.',
+                  'Shadow mode requested. Current property state is shown above.',
                 );
               }
             })

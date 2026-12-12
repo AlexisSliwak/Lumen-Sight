@@ -42,8 +42,8 @@ struct EditorViewport {
 struct EditorRenderFrame {
     // Framebuffer-pixel coordinates, not SDL logical window coordinates.
     EditorViewport viewport;
-    // A non-zero version is stable while the two vertex arrays are unchanged.
-    // Renderers use it to avoid uploads on camera/UI-only redraws.
+    // A non-zero version is stable while all three vertex arrays are unchanged.
+    // Renderers use it to avoid uploads on redraws with unchanged geometry.
     std::uint64_t batchVersion{};
     float horizontalTangent{1.0F};
     float verticalTangent{1.0F};

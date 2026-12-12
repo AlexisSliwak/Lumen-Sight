@@ -4,21 +4,23 @@ import type {CameraCalibration, WorldPoseObservation} from './calibration.js';
 import {poseToWorld} from './calibration.js';
 import type {CloudInferenceClient} from './cloud-inference.js';
 import type {PoseInference} from './inference.js';
-import {OnvifClient} from './onvif.js';
-import {FfmpegDecoder} from './rtsp.js';
+import {cameraStreamUri} from './camera-source.js';
+import {FfmpegDecoder, type DecoderOptions} from './rtsp.js';
 import type {SecretStore} from './secret-store.js';
 import {CameraAuthenticationError} from './camera-errors.js';
 
 export interface CoreObservationFrame {
   readonly homeId: string;
   readonly monotonicMs: number;
+  /** Omitted for a complete epoch. Partial epochs retain usable observations. */
+  readonly coverage?: 'missing' | 'partial';
   readonly observations: readonly (WorldPoseObservation & {
     readonly cameraId: string;
   })[];
 }
 
 export interface CoreObservationSink {
-  submit(frame: CoreObservationFrame): Promise<void>;
+  submit(frame: CoreObservationFrame, isCurrent?: () => boolean): Promise<void>;
 }
 
 export interface CalibrationProvider {
@@ -26,6 +28,7 @@ export interface CalibrationProvider {
 }
 
 export interface CameraSupervisorOptions {
+  readonly homeId?: string;
   readonly runtime: EdgeRuntime;
   readonly secrets: SecretStore;
   readonly inference: PoseInference;
@@ -34,122 +37,173 @@ export interface CameraSupervisorOptions {
   readonly cloudInference?: CloudInferenceClient;
   readonly ffmpegPath?: string;
   readonly epochMs?: number;
+  readonly nowMonotonicMs?: () => number;
+  readonly decoderFactory?: (
+    cameraId: string,
+    streamUri: string,
+    options: DecoderOptions,
+  ) => {frames(signal?: AbortSignal): AsyncIterable<RawVideoFrame>};
 }
 
-interface CameraSecret {
-  readonly endpoint?: string;
-  readonly stream_uri?: string;
-  readonly username?: string;
-  readonly password?: string;
+interface CameraRun {
+  readonly camera: EdgeCamera;
+  readonly signal: AbortSignal;
+  revision: number;
+  failedRevision: number;
+  lastDecodedMs: number;
+  lastHealthMs: number;
+}
+
+interface Contribution {
+  readonly run: CameraRun;
+  readonly revision: number;
+  readonly cloud?: EdgeCamera;
+  readonly unlocalized: boolean;
 }
 
 interface EpochEntry {
   readonly homeId: string;
   readonly monotonicMs: number;
-  readonly observations: Array<WorldPoseObservation & {readonly cameraId: string}>;
+  readonly cameraObservations: Map<string, Array<WorldPoseObservation & {readonly cameraId: string}>>;
+  readonly runs: Map<string, Contribution>;
 }
 
 export class CameraSupervisor {
   readonly #options: CameraSupervisorOptions;
   readonly #controllers = new Map<string, AbortController>();
+  readonly #runs = new Map<string, CameraRun>();
+  // Inventory survives a decoder stop. Only reconciliation can retire a source.
+  readonly #calibrated = new Map<string, Set<string>>();
   readonly #epochs = new Map<string, EpochEntry>();
   readonly #epochMs: number;
   readonly #lastFlushedEpoch = new Map<string, number>();
+  readonly #lastObservedMs = new Map<string, number>();
+  #clockTimer: NodeJS.Timeout | undefined;
+  #startedAtMs = 0;
   #flushTimer: NodeJS.Timeout | undefined;
   #reconcileTimer: NodeJS.Timeout | undefined;
+  #generation = 0;
+  readonly #submissions: EpochEntry[] = [];
+  #submitting = false;
 
   constructor(options: CameraSupervisorOptions) {
     this.#options = options;
     this.#epochMs = options.epochMs ?? 200;
+    if (!Number.isSafeInteger(this.#epochMs) || this.#epochMs < 1) {
+      throw new Error('Camera fusion epoch must be a positive integer.');
+    }
   }
 
   start(): void {
+    if (this.#reconcileTimer) return;
+    this.#startedAtMs = this.#now();
     this.#reconcile();
     this.#reconcileTimer = setInterval(() => this.#reconcile(), 5000);
+    this.#clockTimer = setInterval(() => this.#advanceIdleHomes(), this.#epochMs);
   }
 
   startHome(homeId: string): void {
-    for (const camera of this.#options.runtime.snapshot(homeId).cameras) {
+    for (const camera of this.#options.runtime.cameras(homeId)) {
       this.startCamera(camera);
     }
   }
 
   startCamera(camera: EdgeCamera): void {
+    if (this.#options.homeId && camera.homeId !== this.#options.homeId) return;
+    if (!camera.calibrated) return;
+    const expected = this.#calibrated.get(camera.homeId) ?? new Set<string>();
+    expected.add(camera.id);
+    this.#calibrated.set(camera.homeId, expected);
     const key = `${camera.homeId}:${camera.id}`;
-    if (this.#controllers.has(key)) return;
+    if (this.#controllers.has(key)) {
+      const run = this.#runs.get(key);
+      if (run && this.#currentRun(run) && sameSource(run.camera, camera)) return;
+      this.stopCamera(camera.homeId, camera.id);
+    }
     const controller = new AbortController();
     this.#controllers.set(key, controller);
     void this.#runCamera(camera, controller.signal).finally(() => {
-      this.#controllers.delete(key);
+      if (this.#controllers.get(key) === controller) this.#controllers.delete(key);
     });
   }
 
   stopCamera(homeId: string, cameraId: string): void {
-    this.#controllers.get(`${homeId}:${cameraId}`)?.abort();
+    const key = `${homeId}:${cameraId}`;
+    this.#controllers.get(key)?.abort();
+    this.#controllers.delete(key);
+    this.#runs.delete(key);
   }
 
   stop(): void {
+    this.#generation += 1;
     for (const controller of this.#controllers.values()) controller.abort();
     this.#controllers.clear();
+    this.#runs.clear();
+    this.#calibrated.clear();
+    this.#epochs.clear();
+    this.#submissions.length = 0;
+    this.#lastFlushedEpoch.clear();
+    this.#lastObservedMs.clear();
     clearTimeout(this.#flushTimer);
     clearInterval(this.#reconcileTimer);
+    clearInterval(this.#clockTimer);
     this.#flushTimer = undefined;
     this.#reconcileTimer = undefined;
+    this.#clockTimer = undefined;
   }
 
   async #runCamera(camera: EdgeCamera, signal: AbortSignal): Promise<void> {
-    await this.#options.runtime.updateCameraState(
-      camera.homeId,
-      camera.id,
-      'connecting',
-      undefined,
-      false,
-    );
+    const run: CameraRun = {camera, signal, revision: 0, failedRevision: 0,
+      lastDecodedMs: this.#now(), lastHealthMs: 0};
+    this.#runs.set(`${camera.homeId}:${camera.id}`, run);
     try {
+      if (!this.#currentRun(run)) return;
+      await this.#options.runtime.updateCameraState(
+        camera.homeId,
+        camera.id,
+        'connecting',
+        undefined,
+        false,
+      );
       const calibration = await this.#options.calibrations.calibration(
         camera.homeId,
         camera.id,
       );
+      if (!this.#currentRun(run)) return;
       if (!calibration) throw new Error('Camera has no confirmed world calibration.');
-      const streamUri = await this.#streamUri(camera, signal);
-      const decoder = new FfmpegDecoder(camera.id, streamUri, {
+      const streamUri = await cameraStreamUri(camera, this.#options.secrets, signal);
+      if (!this.#currentRun(run)) return;
+      const createDecoder = this.#options.decoderFactory ??
+        ((id: string, uri: string, options: DecoderOptions) => new FfmpegDecoder(id, uri, options));
+      const decoder = createDecoder(camera.id, streamUri, {
         ...(this.#options.ffmpegPath ? {ffmpegPath: this.#options.ffmpegPath} : {}),
         fps: camera.sampleFps,
         width: 640,
         height: 640,
         queueCapacity: 3,
       });
-      await this.#options.runtime.updateCameraState(
-        camera.homeId,
-        camera.id,
-        'online',
-        undefined,
-        false,
-      );
-      let usingCloudFallback = false;
       for await (const frame of decoder.frames(signal)) {
+        if (!this.#currentRun(run)) return;
+        const currentCamera = this.#options.runtime.camera(camera.homeId, camera.id);
+        if (!currentCamera?.calibrated) return;
+        if (this.#rejectLate(run, frame)) continue;
+        run.lastDecodedMs = Number(frame.capturedAtMonotonicNs / 1_000_000n);
+        this.#options.runtime.noteDecodedFrame(currentCamera,
+          Date.now() - Math.max(0, this.#now() - run.lastDecodedMs));
+        let cloud: EdgeCamera | undefined;
         let detections: readonly PoseDetection[];
         try {
           detections = await this.#options.inference.infer(frame);
-          if (usingCloudFallback) {
-            usingCloudFallback = false;
-            await this.#options.runtime.updateCameraState(
-              camera.homeId,
-              camera.id,
-              'online',
-              'Local inference restored.',
-              false,
-            );
-          }
+          if (!this.#currentRun(run)) return;
         } catch (localError) {
-          const current = this.#options.runtime
-            .snapshot(camera.homeId)
-            .cameras.find((candidate) => candidate.id === camera.id);
-          if (!current?.cloudFallbackAllowed || !this.#options.cloudInference) {
-            throw localError;
-          }
-          if (!usingCloudFallback) {
-            usingCloudFallback = true;
+          if (!this.#currentRun(run)) return;
+          const current = this.#options.runtime.camera(camera.homeId, camera.id);
+          const inference = this.#options.cloudInference;
+          if (!inference || !current || !this.#options.runtime.fallbackCurrent(current)) throw localError;
+          cloud = current;
+          if (!current.cloudFallbackActive || this.#now() - run.lastHealthMs >= 10_000) {
+            run.failedRevision = ++run.revision;
+            run.lastHealthMs = this.#now();
             await this.#options.runtime.updateCameraState(
               camera.homeId,
               camera.id,
@@ -158,16 +212,28 @@ export class CameraSupervisor {
               true,
             );
           }
-          detections = await this.#options.cloudInference.infer(
-            camera.homeId,
-            camera.id,
-            frame,
-          );
+          if (!this.#currentRun(run)) return;
+          try {
+            detections = await this.#options.runtime.withCloudConsent(current, signal,
+              active => inference.infer(camera.homeId, camera.id, frame, active));
+          } catch (error) {
+            if (!this.#currentRun(run)) return;
+            if (!this.#options.runtime.fallbackCurrent(current)) continue;
+            throw error;
+          }
         }
-        this.#enqueue(camera, frame, detections, calibration);
+        if (!this.#currentRun(run)) return;
+        const current = this.#options.runtime.camera(camera.homeId, camera.id);
+        if (!current?.calibrated) return;
+        const latestCalibration = await this.#options.calibrations.calibration(camera.homeId, camera.id);
+        if (!this.#currentRun(run)) return;
+        if (!latestCalibration) throw new Error('Camera has no confirmed world calibration.');
+        if (cloud && !this.#options.runtime.fallbackCurrent(cloud)) continue;
+        this.#enqueue(current, frame, detections, latestCalibration, run, cloud);
       }
     } catch (error) {
-      if (signal.aborted) return;
+      if (!this.#currentRun(run)) return;
+      run.failedRevision = ++run.revision;
       await this.#options.runtime.updateCameraState(
         camera.homeId,
         camera.id,
@@ -176,7 +242,7 @@ export class CameraSupervisor {
           : 'degraded',
         error instanceof Error ? error.message : 'Camera processing failed.',
         false,
-      );
+      ).catch(() => undefined);
     }
   }
 
@@ -185,35 +251,37 @@ export class CameraSupervisor {
     frame: RawVideoFrame,
     detections: readonly PoseDetection[],
     calibration: CameraCalibration,
+    run: CameraRun,
+    cloud: EdgeCamera | undefined,
   ): void {
     const monotonicMs = Number(frame.capturedAtMonotonicNs / 1_000_000n);
     const epoch = Math.floor(monotonicMs / this.#epochMs);
-    const lastFlushed = this.#lastFlushedEpoch.get(camera.homeId) ?? -1;
-    if (epoch <= lastFlushed) {
-      void this.#options.runtime.updateCameraState(
-        camera.homeId,
-        camera.id,
-        'degraded',
-        'Rejected late or out-of-order frame.',
-      );
-      return;
-    }
+    if (this.#rejectLate(run, frame)) return;
+    this.#lastObservedMs.set(camera.homeId,
+      Math.max(this.#lastObservedMs.get(camera.homeId) ?? 0, monotonicMs));
     const epochKey = `${camera.homeId}:${epoch}`;
-    const entry = this.#epochs.get(epochKey) ?? {
+    const entry: EpochEntry = this.#epochs.get(epochKey) ?? {
       homeId: camera.homeId,
       monotonicMs: epoch * this.#epochMs,
-      observations: [],
+      cameraObservations: new Map(),
+      runs: new Map(),
     };
-    for (let index = 0; index < detections.length; index += 1) {
+    const observations: Array<WorldPoseObservation & {readonly cameraId: string}> = [];
+    for (const [index, detection] of detections.entries()) {
       const observation = poseToWorld(
         camera.id,
         frame.sequence,
         index,
-        detections[index]!,
+        detection,
         calibration,
       );
-      if (observation) entry.observations.push({...observation, cameraId: camera.id});
+      if (observation) observations.push({...observation, cameraId: camera.id});
     }
+    // A frame is a complete observation, including an empty scene. Retain only
+    // the latest frame per camera so a burst cannot create duplicate people.
+    entry.runs.set(camera.id, {run, revision: ++run.revision, ...(cloud ? {cloud} : {}),
+      unlocalized: detections.length > observations.length});
+    entry.cameraObservations.set(camera.id, observations);
     this.#epochs.set(epochKey, entry);
     for (const pending of [...this.#epochs.keys()]
       .filter((key) => key.startsWith(`${camera.homeId}:`))
@@ -221,73 +289,170 @@ export class CameraSupervisor {
       .sort((a, b) => a - b)) {
       if (pending < epoch) void this.#flush(camera.homeId, pending);
     }
-    clearTimeout(this.#flushTimer);
+    if (this.#flushTimer) return;
     this.#flushTimer = setTimeout(() => {
-      const oldestKey = [...this.#epochs.keys()].sort((left, right) => {
+      this.#flushTimer = undefined;
+      const pendingKeys = [...this.#epochs.keys()].sort((left, right) => {
         const leftEpoch = Number(left.slice(left.lastIndexOf(':') + 1));
         const rightEpoch = Number(right.slice(right.lastIndexOf(':') + 1));
         return leftEpoch - rightEpoch || left.localeCompare(right);
-      })[0];
-      if (oldestKey !== undefined) {
-        const separator = oldestKey.lastIndexOf(':');
+      });
+      for (const pendingKey of pendingKeys) {
+        const separator = pendingKey.lastIndexOf(':');
         void this.#flush(
-          oldestKey.slice(0, separator),
-          Number(oldestKey.slice(separator + 1)),
+          pendingKey.slice(0, separator),
+          Number(pendingKey.slice(separator + 1)),
         );
       }
     }, this.#epochMs);
   }
 
-  async #flush(homeId: string, epoch: number): Promise<void> {
+  #flush(homeId: string, epoch: number): void {
     const key = `${homeId}:${epoch}`;
     const entry = this.#epochs.get(key);
     if (!entry || epoch <= (this.#lastFlushedEpoch.get(homeId) ?? -1)) return;
     this.#epochs.delete(key);
     this.#lastFlushedEpoch.set(homeId, epoch);
-    await this.#options.sink.submit(entry);
+    // Match the decoder's bound and retain recent evidence when the core stalls.
+    const dropped = this.#submissions.length >= 3 ? this.#submissions.shift() : undefined;
+    if (dropped) void this.#degrade(dropped, 'Dropped stale frame while the native core was busy.');
+    this.#submissions.push(entry);
+    void this.#drainSubmissions();
+  }
+
+  async #drainSubmissions(): Promise<void> {
+    if (this.#submitting) return;
+    this.#submitting = true;
+    const generation = this.#generation;
+    try {
+      while (generation === this.#generation) {
+        const entry = this.#submissions.shift();
+        if (!entry) break;
+        try {
+          // A captured empty image is negative evidence. Loss, an invalidated
+          // source or an unlocalizable detection is a missing observation.
+          const accepted = [...entry.runs.values()].filter(value => this.#currentContribution(value));
+          const observations = accepted.flatMap(value => entry.cameraObservations.get(value.run.camera.id) ?? []);
+          const expected = this.#calibrated.get(entry.homeId);
+          const incomplete = !expected || !accepted.length || accepted.length !== expected.size ||
+            accepted.some(value => value.unlocalized || !expected.has(value.run.camera.id));
+          const currentFrame = () => generation === this.#generation &&
+            accepted.every(value => this.#currentContribution(value));
+          await this.#options.sink.submit({
+            homeId: entry.homeId,
+            monotonicMs: entry.monotonicMs,
+            observations,
+            ...(incomplete ? {coverage: observations.length ? 'partial' : 'missing'} : {}),
+          }, currentFrame);
+          if (generation !== this.#generation) return;
+          for (const {run, revision, cloud} of accepted) {
+            if (cloud || !this.#currentRun(run) || revision <= run.failedRevision) continue;
+            const current = this.#options.runtime.camera(run.camera.homeId, run.camera.id);
+            if (!current?.calibrated || (current.state === 'online' && !current.cloudFallbackActive &&
+                this.#now() - run.lastHealthMs < 10_000)) continue;
+            run.lastHealthMs = this.#now();
+            await this.#options.runtime.updateCameraState(run.camera.homeId, run.camera.id,
+              'online', 'Local camera processing restored.', false);
+          }
+        } catch {
+          if (generation !== this.#generation) return;
+          await this.#degrade(entry, 'Native core rejected the camera frame.');
+        }
+      }
+    } finally {
+      this.#submitting = false;
+      if (this.#submissions.length > 0) void this.#drainSubmissions();
+    }
+  }
+
+  async #degrade(entry: EpochEntry, diagnostic: string): Promise<void> {
+    await Promise.allSettled([...entry.runs.values()].map(({run, revision}) => {
+      if (!this.#currentRun(run) || revision < run.failedRevision) return;
+      run.failedRevision = revision;
+      return this.#options.runtime.updateCameraState(entry.homeId, run.camera.id, 'degraded', diagnostic);
+    }));
+  }
+
+  #currentContribution(value: Contribution): boolean {
+    return this.#currentRun(value.run) &&
+      (!value.cloud || this.#options.runtime.fallbackCurrent(value.cloud));
+  }
+
+  #currentRun(run: CameraRun): boolean {
+    if (run.signal.aborted ||
+        this.#runs.get(`${run.camera.homeId}:${run.camera.id}`) !== run) return false;
+    const current = this.#options.runtime.camera(run.camera.homeId, run.camera.id);
+    return current?.calibrated === true && sameSource(run.camera, current);
+  }
+
+  #rejectLate(run: CameraRun, frame: RawVideoFrame): boolean {
+    const epoch = Math.floor(Number(frame.capturedAtMonotonicNs / 1_000_000n) / this.#epochMs);
+    if (epoch > (this.#lastFlushedEpoch.get(run.camera.homeId) ?? -1)) return false;
+    run.failedRevision = ++run.revision;
+    void this.#options.runtime.updateCameraState(run.camera.homeId, run.camera.id,
+      'degraded', 'Rejected late or out-of-order frame.').catch(() => undefined);
+    return true;
+  }
+
+  #now(): number {
+    return this.#options.nowMonotonicMs?.() ?? Number(process.hrtime.bigint() / 1_000_000n);
+  }
+
+  #advanceIdleHomes(): void {
+    const now = this.#now();
+    const epoch = Math.floor(now / this.#epochMs) - 1;
+    for (const run of this.#runs.values()) {
+      const {camera} = run;
+      if (now - run.lastDecodedMs < Math.max(3_000, 3_000 / camera.sampleFps) ||
+          !this.#currentRun(run)) continue;
+      // A decoder may remain open forever without producing another frame.
+      this.stopCamera(camera.homeId, camera.id);
+      void this.#options.runtime.updateCameraState(camera.homeId, camera.id, 'offline',
+        'Camera stopped delivering frames. Retrying locally.', false).catch(() => undefined);
+    }
+    for (const home of this.#options.runtime.listHomes()) {
+      if (this.#options.homeId && home.id !== this.#options.homeId) continue;
+      // Retain normal inter-frame visibility; a silent camera cannot freeze time.
+      if (epoch * this.#epochMs - (this.#lastObservedMs.get(home.id) ?? this.#startedAtMs) < 1000) continue;
+      for (const entry of [...this.#epochs.values()]
+        .filter((value) => value.homeId === home.id && value.monotonicMs <= epoch * this.#epochMs)
+        .sort((left, right) => left.monotonicMs - right.monotonicMs)) {
+        void this.#flush(home.id, entry.monotonicMs / this.#epochMs);
+      }
+      if (epoch <= (this.#lastFlushedEpoch.get(home.id) ?? -1)) continue;
+      this.#epochs.set(`${home.id}:${epoch}`, {
+        homeId: home.id, monotonicMs: epoch * this.#epochMs,
+        cameraObservations: new Map(), runs: new Map(),
+      });
+      void this.#flush(home.id, epoch);
+    }
   }
 
   #reconcile(): void {
+    const eligible = new Set<string>();
+    this.#calibrated.clear();
     for (const home of this.#options.runtime.listHomes()) {
-      for (const camera of this.#options.runtime.snapshot(home.id).cameras) {
-        if (camera.calibrated) this.startCamera(camera);
+      if (this.#options.homeId && home.id !== this.#options.homeId) continue;
+      for (const camera of this.#options.runtime.cameras(home.id)) {
+        if (camera.calibrated) {
+          eligible.add(`${home.id}:${camera.id}`);
+          this.startCamera(camera);
+        }
       }
     }
+    for (const [key, controller] of this.#controllers) {
+      if (!eligible.has(key)) controller.abort();
+    }
+    for (const key of this.#runs.keys()) {
+      if (!eligible.has(key)) this.#runs.delete(key);
+    }
   }
 
-  async #streamUri(camera: EdgeCamera, signal: AbortSignal): Promise<string> {
-    const secret = JSON.parse(
-      await this.#options.secrets.get(camera.secretRef),
-    ) as CameraSecret;
-    if (camera.sourceKind === 'rtsp') {
-      if (!secret.stream_uri) throw new Error('RTSP camera secret has no stream URI.');
-      return withCredentials(secret.stream_uri, secret.username, secret.password);
-    }
-    if (!secret.endpoint || !secret.username || secret.password === undefined) {
-      throw new Error('ONVIF camera secret is incomplete.');
-    }
-    const client = new OnvifClient(secret.endpoint, {
-      username: secret.username,
-      password: secret.password,
-    });
-    const profiles = await client.profiles(signal);
-    const profile = profiles.find((value) => value.token === camera.profileToken);
-    if (!profile) throw new Error('Configured ONVIF profile is no longer available.');
-    const endpoints = await client.mediaEndpoints(signal);
-    const endpoint = endpoints[0];
-    if (!endpoint) throw new Error('ONVIF camera returned no media service endpoint.');
-    const uri = await client.streamUri(endpoint, profile.token, profile.profile, signal);
-    return withCredentials(uri, secret.username, secret.password);
-  }
+
 }
 
-function withCredentials(
-  address: string,
-  username?: string,
-  password?: string,
-): string {
-  const url = new URL(address);
-  if (username && !url.username) url.username = username;
-  if (password && !url.password) url.password = password;
-  return url.toString();
+function sameSource(left: EdgeCamera, right: EdgeCamera): boolean {
+  return left.secretRef === right.secretRef && left.sourceKind === right.sourceKind &&
+    left.calibrationId === right.calibrationId &&
+    left.profileToken === right.profileToken && left.sampleFps === right.sampleFps;
 }

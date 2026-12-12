@@ -1,0 +1,18 @@
+# Portable mappings accept either direction, and fixture demand is their union.
+world min=-1,0,-1 max=10,3,5
+section id=room polygon=0,0,0;8,0,0;8,0,4;0,0,4 max_y=3 coverage=blind occupancy=infer_from_portals
+zone id=zone-side min=1,0,1 max=2,2,2 section=room fixtures=zone-fixture off_ms=1000ms
+zone id=fixture-side min=3,0,1 max=4,2,2 section=room off_ms=1000ms
+fixture id=zone-fixture managed=true
+fixture id=fixture-fixture zones=fixture-side managed=true
+fixture id=unmapped managed=true
+at 0 reconcile_occupancy section=room count=1
+at 0 expect fixture_desired=zone-fixture:on
+at 0 expect fixture_desired=fixture-fixture:on
+at 0 expect fixture_desired=unmapped:off
+at 100ms reconcile_occupancy section=room count=0
+at 100ms expect fixture_desired=zone-fixture:on
+at 100ms expect fixture_desired=fixture-fixture:on
+at 1100ms frame
+at 1100ms expect fixture_desired=zone-fixture:off
+at 1100ms expect fixture_desired=fixture-fixture:off

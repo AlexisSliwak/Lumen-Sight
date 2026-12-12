@@ -1,0 +1,48 @@
+# The ground anchor stays on a supporting surface. Only the eye can see
+# over the counter, and reachable ignores a person's direction.
+world min=0,-1,0 max=8,3,5
+config sight_hold=0
+camera id=hall pos=0.5,2,2
+camera id=second pos=0.5,2.5,2
+camera id=reflected pos=7,2,2
+zone id=desk min=5,1.2,1.5 max=6,1.7,2.5 on_ms=0 off_ms=0 fixtures=lamp confirmed=true
+fixture id=lamp entity=light.desk zones=desk managed=true
+surface id=floor polygon=0,0,0;8,0,0;8,0,5;0,0,5 normal=0,1,0
+obstacle id=slab min=0,-0.16,0 max=8,0,5
+obstacle id=counter min=3,0,0 max=3.2,0.95,5
+obstacle id=mirror min=6.5,0,0 max=6.55,3,5 material=mirror
+
+at 0 observe camera=hall pos=2,0,2 gaze=1,0,0
+at 0 expect tracks=1 rejected=0 visible=- light=desk:off
+at 100 observe camera=hall pos=2,0,2 gaze=-1,0,0 sight=reachable eye=2,1.6,2 error_m=0.1
+at 100 expect sight=desk:clear fixture_desired=lamp:on fixture_reported=lamp:unknown
+at 200 observe camera=hall pos=2,0,2 gaze=-1,0,0 sight=in_view eye=2,1.6,2 error_m=0.1
+at 200 expect sight=desk:out_of_view light=desk:off
+
+# The upper edge of the volume just grazes the counter at 575 mm.
+at 300 observe camera=hall pos=2,0,2 sight=reachable eye=2,0.575,2 error_m=0
+at 300 expect sight=desk:blocked blocker=desk:counter fixture_desired=lamp:off
+at 400 observe camera=hall pos=2,0,2 sight=reachable eye=2,0.576,2 error_m=0
+at 400 expect sight=desk:clear visible=desk
+at 500 observe camera=hall pos=2,0,2 sight=reachable eye=2,0.576,2 error_m=0.1
+at 500 expect sight=desk:uncertain visible=- fixture_desired=lamp:off
+
+# A body fit may outrank an eye fit. Neither elects a mirror ghost.
+at 600 observe camera=hall pos=2,0,2 sight=unknown confidence=0.95
+at 600 observe camera=second pos=2.01,0,2 sight=reachable eye=2,1.6,2 error_m=0.05 confidence=0.8
+at 600 observe camera=reflected pos=2,0,2 sight=reachable eye=2,0.4,2 error_m=0.05 confidence=1
+at 600 expect tracks=1 source=hall eye_source=desk:second rejected=1 sight=desk:clear
+at 700 observe camera=hall pos=2,0,2 sight=reachable eye=2,1.6,2 error_m=0.05
+at 700 observe camera=second pos=2.01,0,2 sight=reachable eye=2,0.4,2 error_m=0.05
+at 700 expect tracks=1 sight=desk:uncertain fixture_desired=lamp:off
+
+# The same head bearing can miss the standing field yet enter the wider
+# seated field. A missing facial fit or unusable depth never supplies eyes.
+at 800 observe camera=hall pos=2,0,2 gaze=1,0,1 posture=standing sight=in_view eye=2,1.6,2 error_m=0.01
+at 800 expect sight=desk:out_of_view visible=-
+at 900 observe camera=hall pos=2,0,2 gaze=1,0,1 posture=sitting sight=in_view eye=2,1.15,2 error_m=0.01
+at 900 expect sight=desk:clear visible=desk command=desk:on
+at 1s observe camera=hall actor=obscured-face pos=2,0,2 gaze=1,0,0 confidence=0.99 sight=unknown
+at 1s expect tracks=1 sight=desk:uncertain visible=- command=desk:off
+at 1100 observe camera=hall actor=missing-depth pos=2,0,2 sight=unknown
+at 1100 expect tracks=1 sight=desk:uncertain fixture_desired=lamp:off

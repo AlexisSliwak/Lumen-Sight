@@ -1,0 +1,963 @@
+import assert from 'node:assert/strict';
+import {createHash, generateKeyPairSync, randomUUID} from 'node:crypto';
+import {once} from 'node:events';
+import {test, type TestContext} from 'node:test';
+import {setTimeout as delay} from 'node:timers/promises';
+import type {FastifyInstance} from 'fastify';
+import WebSocket from 'ws';
+import {fnv1a64} from '../../edge/managed-records.js';
+import {
+  CameraConnectionState, EdgeEnvelope, HomeLifecycle, LightOverrideMode, ReportedLightState,
+  type EdgeCommand,
+} from '../../shared/generated/lumen_v2.js';
+import {decodeLiveEnvelope, EDGE_PROTOBUF_SUBPROTOCOL, LIVE_PROTOBUF_SUBPROTOCOL} from '../../shared/protocol-v2.js';
+import {createControlPlane} from '../app.js';
+import {
+  EDGE_MESSAGE_BYTES, EdgeSnapshotAssembler, SNAPSHOT_CHUNK_BYTES, SNAPSHOT_LIMIT_BYTES, SNAPSHOT_TIMEOUT_MS,
+} from '../edge-snapshot.js';
+import {managedHomeTemplateBundle} from '../managed-world-template.js';
+import {sha256} from '../security.js';
+import {ControlRepository, MemorySnapshotStore, MemoryStatePersistence} from '../store.js';
+import {inspectWorldConfiguration} from '../world-configuration.js';
+import {
+  authenticated, collectBinaryEdgeEnvelopes, edgeClaimProof, edgeReleaseAttestation, registerOwner,
+} from './control-fixtures.js';
+
+const writer = {id: 'controller-1', credential: 'control-fixture'};
+const api = '/api/v2';
+
+class ControlledSnapshots extends MemorySnapshotStore {
+  puts = 0;
+  beforePut: (() => Promise<void>) | undefined;
+  override async put(content: Uint8Array): Promise<string> {
+    this.puts++;
+    await this.beforePut?.();
+    return super.put(content);
+  }
+}
+
+async function coordinator(
+  t: TestContext,
+  persistence = new MemoryStatePersistence(),
+  snapshots = new ControlledSnapshots(),
+) {
+  const repository = new ControlRepository(persistence);
+  const app = await createControlPlane({
+    repository, snapshots,
+    config: {
+      host: '127.0.0.1', port: 0, publicUrl: 'http://127.0.0.1:8787',
+      signingSecret: 'test-signing-secret-with-at-least-32-bytes',
+      environment: 'test', allowInMemoryDependencies: true,
+    },
+  });
+  t.after(async () => app.close());
+  return {app, repository, persistence, snapshots};
+}
+
+/** A minimal valid checksummed assignment in an otherwise empty managed archive. */
+function authoredBundle(confirmed = true): Buffer {
+  const records = Buffer.from([
+    'property 1 0 3 1 3 0 0 0 5 0 0 0 0 5',
+    'section "entry" "Entry" 0 3 indoor covered direct_visibility_only "floor-1" 1 600000 3 0 0 0 5 0 0 0 0 5',
+    'camera "camera-1" 0 2 0 0 0 0 640 480 500 500 320 240 "camera-1" calibrated -1 0 -1 1 3 5 0 0',
+    `zone "zone-entry" 0 0 0 5 3 5 general 0 5000 "entry" ${confirmed ? 1 : 0} 1 "fixture-1"`,
+    'fixture "fixture-1" "Entry light" "light.entry" indoor 0 1 auto 1 "zone-entry"',
+    '',
+  ].join('\n'));
+  const bundle = managedHomeTemplateBundle();
+  const offset = bundle.indexOf(Buffer.from('managed.lmc\0'));
+  assert.ok(offset >= 0 && offset % 512 === 0);
+  const header = bundle.subarray(offset, offset + 512);
+  header.write(records.length.toString(8).padStart(11, '0'), 124, 'ascii');
+  header.fill(0x20, 148, 156);
+  const sum = header.reduce((a, b) => a + b, 0);
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii');
+  const field = '"managed.lmc": "';
+  const checksum = bundle.indexOf(field);
+  assert.ok(checksum > 0);
+  bundle.write(fnv1a64(records), checksum + field.length, 'ascii');
+  return Buffer.concat([bundle.subarray(0, offset + 512), records,
+    Buffer.alloc((512 - records.length % 512) % 512), bundle.subarray(offset + 512)]);
+}
+
+async function property(t: TestContext, active = false) {
+  const control = await coordinator(t);
+  const {app, repository} = control;
+  const {accessToken} = await registerOwner(app);
+  const created = await app.inject({method: 'POST', url: `${api}/homes`,
+    headers: authenticated(accessToken, randomUUID()), payload: {name: 'Studio'}});
+  assert.equal(created.statusCode, 201, created.body);
+  const homeId = created.json<{home_id: string}>().home_id;
+  const identity = generateKeyPairSync('ed25519');
+  const lifecycle = active ? 'active' : 'shadow';
+  await repository.mutate((state) => {
+    const now = new Date().toISOString();
+    state.edgeCredentials.push({
+      edgeId: writer.id, homeId, credentialHash: sha256(writer.credential), revokedAt: null,
+      publicKey: identity.publicKey.export({format: 'pem', type: 'spki'}).toString(), createdAt: now,
+    });
+    state.homes = state.homes.map((home) => ({
+      ...home,
+      summary: {...home.summary, lifecycle, lifecycleStatus: 'applied',
+        appliedLifecycle: lifecycle, appliedConfigRevision: home.summary.configRevision},
+      edge: {...home.edge, id: writer.id, state: 'online', lastSeenAt: now,
+        leaseExpiresAt: new Date(Date.now() + 60_000).toISOString()},
+      worldConfiguration: inspectWorldConfiguration(authoredBundle()),
+      cameras: [{
+        id: 'camera-1', homeId, name: 'Entry', sourceKind: 'rtsp', profile: 'manual',
+        state: 'online', calibrated: true, eyeCalibrated: true, reprojectionError: 0.5, inferenceFps: 5,
+        cloudInferenceEnabled: true, cloudInferenceActive: false, lastFrameAt: null, lastHealthAt: now,
+      }],
+      lights: [{
+        id: 'selected-light', homeId, entityId: 'light.entry', displayName: 'Entry',
+        classification: 'indoor', zoneIds: ['zone-entry'], managed: true,
+        inferredOccupancyEligible: false, overrideMode: 'auto', desiredOn: true,
+        connected: true, reportedState: 'on', lastReason: 'direct_visibility', observedAt: now,
+      }],
+    }));
+  });
+  const path = `${api}/homes/${homeId}`;
+  const post = (suffix: string, payload: Record<string, unknown>, key: string = randomUUID()) =>
+    app.inject({method: 'POST', url: path + suffix, headers: authenticated(accessToken, key), payload});
+  const upload = (content: Uint8Array, revision: number, key: string, instance = app, edge = writer) =>
+    instance.inject({method: 'PUT', url: `${api}/edges/${edge.id}/homes/${homeId}/world`,
+      headers: {authorization: `Edge ${edge.credential}`, 'idempotency-key': key},
+      payload: {content_base64: Buffer.from(content).toString('base64'), expected_world_revision: revision}});
+  const read = async (instance = app) => {
+    const result = await instance.inject({url: path + '/runtime', headers: authenticated(accessToken)});
+    assert.equal(result.statusCode, 200, result.body);
+    return result.json<{
+      lifecycle: string; lifecycle_status: string; applied_lifecycle: string | null;
+      lifecycle_error: string | null; applied_config_revision: number | null;
+      config_revision: number; world_revision: number; event_sequence: number;
+      edge: {state: string; lease_expires_at: string | null};
+      cameras: Array<{calibrated: boolean; eye_calibrated: boolean | null;
+        calibration_status: string; calibration_error: string | null;
+        cloud_inference_active: boolean | null; cloud_inference_enabled: boolean; state: string;
+        last_health_at: string | null; last_frame_at: string | null; reprojection_error: number | null}>;
+      lights: Array<{desired_on: boolean; connected: boolean; reported_state: string;
+        last_reason: string | null; override_mode: string}>;
+    }>();
+  };
+  return {...control, homeId, identity, accessToken, path, post, upload, read};
+}
+
+async function connect(
+  t: TestContext, app: FastifyInstance, homeId: string, edge = writer, cursor = 0, configRevision = 1,
+) {
+  if (!app.server.listening) await app.listen({host: '127.0.0.1', port: 0});
+  const address = app.server.address();
+  assert.ok(address && typeof address !== 'string');
+  const url = `ws://127.0.0.1:${address.port}${api}`;
+  const socket = new WebSocket(url + '/events', EDGE_PROTOBUF_SUBPROTOCOL,
+    {headers: {'x-lumen-edge-id': edge.id, authorization: `Edge ${edge.credential}`}});
+  t.after(() => socket.terminate());
+  const next = collectBinaryEdgeEnvelopes(socket);
+  const send = (envelope: EdgeEnvelope) => socket.send(EdgeEnvelope.encode(envelope).finish());
+  await once(socket, 'open');
+  send(EdgeEnvelope.create({edgeId: edge.id, payload: {$case: 'hello', value: {
+    protocolVersion: 2, edgeId: edge.id, homes: [{homeId, eventSequence: cursor, configRevision}],
+  }}}));
+  const ready = await next();
+  assert.equal(ready.payload?.$case, 'ready');
+  const command = async (action: string) => {
+    const result = (await next()).payload;
+    assert.ok(result?.$case === 'command');
+    assert.equal(result.value.action, action);
+    return result.value;
+  };
+  const respond = (request: EdgeCommand, ok: boolean, revision: number, result: object, scope = homeId) => {
+    const {idempotencyKey} = request;
+    send(EdgeEnvelope.create({
+      homeId: scope, edgeId: edge.id, idempotencyKey,
+      payload: {$case: 'commandResult', value: {
+        homeId: scope, idempotencyKey, ok, configRevision: revision, resultJson: Buffer.from(JSON.stringify(result)),
+        errorMessage: ok ? '' : 'Local failure at rtsp://PRIVATE_SOURCE_MARKER',
+      }},
+    }));
+  };
+  return {socket, url, next, command, send, respond};
+}
+
+async function committed(repository: ControlRepository, key: string) {
+  for (let i = 0; i < 200; i++) {
+    const saved = repository.read((state) => state.edgeCommands.find((row) =>
+      row.idempotencyKey === key && row.completedAt !== null));
+    if (saved) return saved;
+    await delay(5);
+  }
+  assert.fail('Timed out waiting for a committed edge receipt.');
+}
+
+test('active world writes recheck commissioning at publication, including a pause in flight', async (t) => {
+  const f = await property(t, true);
+  const initial = await f.read();
+  const before = f.snapshots.puts;
+  for (const content of [managedHomeTemplateBundle(), authoredBundle(false), Buffer.from('uninspectable')]) {
+    const response = await f.upload(content, 0, randomUUID());
+    assert.equal(response.statusCode, 409, response.body);
+    assert.equal(response.json<{error: {code: string}}>().error.code, 'activation_not_ready');
+  }
+  assert.equal(f.snapshots.puts, before);
+  assert.deepEqual(await f.read(), initial);
+
+  const valid = await f.upload(authoredBundle(), 0, 'valid-world');
+  assert.equal(valid.statusCode, 200, valid.body);
+  assert.equal((await f.read()).lifecycle, 'active');
+  const digest = valid.json<{digest: string}>().digest;
+  f.snapshots.beforePut = async () => f.repository.mutate((state) => {
+    state.homes = state.homes.map((home) => ({...home,
+      cameras: home.cameras.map((camera) => ({...camera, calibrated: false}))}));
+  });
+  const raced = await f.upload(authoredBundle(), 1, 'world-during-rebind');
+  assert.equal(raced.statusCode, 409, raced.body);
+  assert.equal(f.repository.read((state) => state.homes[0]?.snapshotDigest), digest);
+  assert.equal((await f.read()).world_revision, 1);
+  f.snapshots.beforePut = undefined;
+  const queued = await f.post('/lifecycle', {lifecycle: 'shadow', expected_config_revision: 1});
+  assert.equal(queued.statusCode, 200, queued.body);
+  assert.equal((await f.upload(authoredBundle(false), 1, 'while-pausing')).statusCode, 409);
+  assert.equal((await f.post('/cameras/camera-1/calibrate', calibration(2))).statusCode, 409);
+  const edge = await connect(t, f.app, f.homeId);
+  const request = await edge.command('lifecycle.set');
+  edge.respond(request, true, 2, {lifecycle: 'shadow', config_revision: 2});
+  await committed(f.repository, request.idempotencyKey);
+  assert.equal((await f.upload(authoredBundle(false), 1, 'after-pause')).statusCode, 200);
+});
+
+test('a committed world survives eviction, heartbeat churn and restart without accepting different content', async (t) => {
+  const f = await property(t);
+  const bundle = authoredBundle();
+  const initial = await f.upload(bundle, 0, 'published-first');
+  assert.equal(initial.statusCode, 200, initial.body);
+  const puts = f.snapshots.puts;
+  await f.repository.mutate((state) => {
+    const sample = state.idempotency[0];
+    assert.ok(sample);
+    while (state.idempotency.length < 10_000) {
+      state.idempotency.push({...sample, key: String(state.idempotency.length), scope: 'other'});
+    }
+  });
+  const evict = await f.post('/lifecycle', {lifecycle: 'shadow', expected_config_revision: 1});
+  assert.equal(evict.statusCode, 200);
+  assert.ok(!f.repository.edgeReceipt(writer.id, 'unrelated', 'published-first'));
+  assert.ok(!f.repository.read((state) => state.idempotency.some((row) => row.key === 'published-first')));
+  const reopened = await coordinator(t, f.persistence, f.snapshots);
+  const replay = await f.upload(bundle, 0, 'published-first', reopened.app);
+  assert.equal(replay.statusCode, 200, replay.body);
+  assert.deepEqual(replay.json(), initial.json());
+  assert.equal(replay.headers['idempotency-replayed'], 'true');
+  assert.equal(f.snapshots.puts, puts);
+  const conflict = await f.upload(authoredBundle(false), 0, 'published-first', reopened.app);
+  assert.equal(conflict.statusCode, 409, conflict.body);
+  assert.equal(conflict.json<{error: {code: string}}>().error.code, 'idempotency_conflict');
+  assert.equal((await f.upload(bundle, 0, 'stale-identity', reopened.app)).statusCode, 409);
+  const next = await f.upload(authoredBundle(false), 1, 'published-second', reopened.app);
+  assert.equal(next.statusCode, 200, next.body);
+  assert.equal(next.json<{world_revision: number}>().world_revision, 2);
+  assert.equal(f.snapshots.puts, puts + 1);
+});
+
+test('heartbeat deduplication is bounded per writer and independent of the shared receipt budget', async (t) => {
+  const f = await property(t);
+  const count = f.repository.read((state) => state.idempotency.length);
+  const heartbeat = (key: string) => f.app.inject({method: 'POST', url: `${api}/edges/${writer.id}/heartbeat`,
+    headers: {authorization: `Edge ${writer.credential}`, 'idempotency-key': key}, payload: {}});
+  for (let i = 0; i < 20; i++) {
+    assert.equal((await heartbeat(`heartbeat-${i}`)).statusCode, 200);
+  }
+  const snapshot = await f.read();
+  const duplicate = await heartbeat('heartbeat-19');
+  assert.equal(duplicate.headers['idempotency-replayed'], 'true');
+  assert.deepEqual(await f.read(), snapshot);
+  assert.equal(f.repository.read((state) => state.idempotency.length), count);
+  assert.equal(f.repository.read((state) => state.homes[0]?.heartbeatReceipts?.length), 16);
+});
+
+test('offline lifecycle requests retain effective state across restart and only accept matching proof', async (t) => {
+  const f = await property(t, true);
+  await f.repository.mutate((state) => {
+    state.homes = state.homes.map((home) => ({...home, edge: {...home.edge,
+      leaseExpiresAt: new Date(Date.now() - 1).toISOString()}}));
+  });
+  const queued = await f.post('/lifecycle', {lifecycle: 'shadow', expected_config_revision: 1}, 'pause-studio');
+  assert.equal(queued.statusCode, 200, queued.body);
+  assert.equal(queued.json<{lifecycle_status: string}>().lifecycle_status, 'queued');
+  const second = await coordinator(t, f.persistence, f.snapshots);
+  const offline = await f.read(second.app);
+  assert.equal(offline.edge.state, 'offline');
+  assert.equal(offline.lifecycle, 'shadow');
+  assert.equal(offline.applied_lifecycle, 'active');
+  assert.equal(offline.applied_config_revision, 1);
+  assert.equal(offline.lifecycle_status, 'queued');
+  assert.equal(offline.cameras[0]?.cloud_inference_active, null);
+
+  const edge = await connect(t, second.app, f.homeId);
+  const request = await edge.command('lifecycle.set');
+  edge.respond(request, true, 2, {lifecycle: 'shadow', config_revision: 2}, 'wrong-home');
+  assert.equal((await edge.next()).payload?.$case, 'error');
+  assert.equal((await f.read(second.app)).lifecycle_status, 'queued');
+  edge.respond(request, true, 1, {lifecycle: 'shadow', config_revision: 2});
+  const repair = await edge.command('home.sync');
+  const rejected = await f.read(second.app);
+  assert.equal(rejected.lifecycle_status, 'rejected');
+  assert.equal(rejected.lifecycle_error, 'invalid_edge_receipt');
+  assert.equal(rejected.applied_lifecycle, 'active');
+  edge.respond(repair, true, 2, {lifecycle: 'shadow', config_revision: 2});
+  await committed(second.repository, repair.idempotencyKey);
+  const settled = await f.read(second.app);
+  assert.equal(settled.lifecycle_status, 'applied');
+  assert.equal(settled.applied_lifecycle, 'shadow');
+  assert.equal(settled.applied_config_revision, 2);
+  const replay = await f.post('/lifecycle', {lifecycle: 'shadow', expected_config_revision: 1}, 'pause-studio');
+  assert.equal(replay.headers['idempotency-replayed'], 'true');
+  assert.deepEqual(replay.json(), queued.json());
+  assert.deepEqual(await f.read(second.app), settled);
+});
+
+test('an earlier controller receipt cannot acknowledge a later lifecycle request', async (t) => {
+  const f = await property(t, true);
+  const edge = await connect(t, f.app, f.homeId);
+  assert.equal((await f.post('/lifecycle', {lifecycle: 'shadow', expected_config_revision: 1})).statusCode, 200);
+  const earlier = await edge.command('lifecycle.set');
+  assert.equal((await f.post('/lifecycle', {lifecycle: 'draft', expected_config_revision: 2})).statusCode, 200);
+  edge.respond(earlier, true, 2, {lifecycle: 'shadow', config_revision: 2});
+  const later = await edge.command('lifecycle.set');
+  const pending = await f.read();
+  assert.equal(pending.applied_lifecycle, 'shadow');
+  assert.equal(pending.lifecycle, 'draft');
+  assert.equal(pending.lifecycle_status, 'queued');
+  edge.respond(later, true, 3, {lifecycle: 'draft', config_revision: 3});
+  await committed(f.repository, later.idempotencyKey);
+  const applied = await f.read();
+  assert.equal(applied.applied_lifecycle, 'draft');
+  assert.equal(applied.lifecycle_status, 'applied');
+});
+
+function calibration(revision: number, bad = false) {
+  return {
+    expected_config_revision: revision, floor_y: 0, forward_world: [0, 0, 1],
+    image_space: 'source', image_width: 1280, image_height: 720, sight_policy: 'in_view',
+    correspondences: [[0, 0, 0], [1280, 0, 0], [1280, 720, 0], [0, 720, 0],
+      [0, 120, 1], [600, 120, 1], [1280, 120, 1]].map(([x, z, y]) =>
+      ({image_x: bad ? 0 : x, image_y: bad ? 0 : z, world_x: x, world_y: y, world_z: z})),
+  };
+}
+
+test('a rejected calibration retains the working fit, serializes repair before correction and replays on restart', async (t) => {
+  const f = await property(t);
+  const endpoint = '/cameras/camera-1/calibrate';
+  const edge = await connect(t, f.app, f.homeId);
+  for (const invalid of [
+    {image_space: 'source', image_width: 0},
+    {image_space: 'rtmo_640'},
+    {sight_policy: 'unrecognized'},
+    {image_width: 1279},
+    {correspondences: calibration(1).correspondences.slice(0, 5)},
+    {correspondences: Array(257).fill(calibration(1).correspondences[0])},
+  ]) {
+    const invalidReply = await f.post(endpoint, {...calibration(1), ...invalid});
+    assert.equal(invalidReply.statusCode, 400, invalidReply.body);
+  }
+  const queued = await f.post(endpoint, calibration(1, true), 'calibrate-degenerate');
+  assert.equal(queued.statusCode, 202, queued.body);
+  const initial = (await f.read()).cameras[0];
+  assert.equal(initial?.calibrated, true);
+  assert.equal(initial.calibration_status, 'queued');
+  assert.equal(initial.reprojection_error, 0.5);
+  const request = await edge.command('camera.calibrate');
+  assert.equal(request.expectedConfigRevision, 1);
+  const body = JSON.parse(Buffer.from(request.payloadJson).toString()) as Record<string, unknown>;
+  assert.equal(body.sight_policy, 'in_view');
+  assert.equal(body.image_width, 1280);
+  assert.deepEqual(body.correspondences, calibration(1, true).correspondences);
+  edge.respond(request, false, 1, {});
+  const repair = await edge.command('config.reconcile');
+  assert.equal(repair.expectedConfigRevision, 1);
+  assert.equal(repair.idempotencyKey,
+    'config-reconcile:' + createHash('sha256').update(request.idempotencyKey).digest('hex'));
+  assert.deepEqual(JSON.parse(Buffer.from(repair.payloadJson).toString()), {
+    reason: 'calibration_rejected', config_revision: 2, rejected_command_key: request.idempotencyKey,
+  });
+  const rejected = await f.read();
+  const camera = rejected.cameras[0];
+  assert.equal(rejected.config_revision, 2);
+  assert.equal(camera?.calibration_status, 'rejected');
+  assert.equal(camera.calibration_error, 'calibration_rejected');
+  assert.equal(camera.state, 'online');
+  assert.equal(camera.calibrated, true);
+  assert.equal(camera.reprojection_error, 0.5);
+  assert.equal(camera.last_frame_at, null);
+  assert.equal((await f.post(endpoint, calibration(2), 'calibrate-corrected')).statusCode, 202);
+  edge.socket.terminate();
+  const next = await coordinator(t, f.persistence, f.snapshots);
+  const reopened = await connect(t, next.app, f.homeId);
+  const duplicate = await reopened.command('config.reconcile');
+  assert.deepEqual(duplicate, repair);
+  reopened.respond(duplicate, true, 2, {config_revision: 2});
+  const correction = await reopened.command('camera.calibrate');
+  assert.equal(correction.expectedConfigRevision, 2);
+  reopened.respond(correction, true, 3, {calibrated: true, eye_calibrated: true, reprojection_error: 0.2});
+  await committed(next.repository, correction.idempotencyKey);
+  const resolved = await f.read(next.app);
+  assert.equal(resolved.config_revision, 3);
+  assert.equal(resolved.applied_config_revision, 3);
+  assert.equal(resolved.cameras[0]?.calibration_status, 'applied');
+  assert.equal(resolved.cameras[0]?.calibration_error, null);
+  assert.equal(resolved.cameras[0]?.reprojection_error, 0.2);
+  assert.equal(resolved.cameras[0]?.eye_calibrated, true);
+  const replay = await f.post(endpoint, calibration(2), 'calibrate-corrected');
+  assert.equal(replay.headers['idempotency-replayed'], 'true');
+  assert.deepEqual(await f.read(next.app), resolved);
+  assert.doesNotMatch(next.repository.read((state) => JSON.stringify(state)), /PRIVATE_SOURCE_MARKER/u);
+});
+
+test('camera receipt allowlists reject unexpected local metadata without copying it into the journal', async (t) => {
+  const f = await property(t);
+  const edge = await connect(t, f.app, f.homeId);
+  assert.equal((await f.post('/cameras/camera-1/calibrate', calibration(1))).statusCode, 202);
+  const request = await edge.command('camera.calibrate');
+  edge.respond(request, true, 2, {calibrated: true, source_address: 'rtsp://PRIVATE_SOURCE_MARKER'});
+  const repair = await edge.command('config.reconcile');
+  const failed = await f.read();
+  assert.equal(failed.cameras[0]?.calibration_error, 'invalid_edge_receipt');
+  assert.equal(failed.cameras[0]?.reprojection_error, 0.5);
+  assert.doesNotMatch(f.repository.read((state) => JSON.stringify(state)), /PRIVATE_SOURCE_MARKER/u);
+  edge.respond(repair, true, 2, {config_revision: 2});
+  await committed(f.repository, repair.idempotencyKey);
+  assert.equal((await f.post('/cameras/camera-1/cloud-inference',
+    {expected_config_revision: 2, enabled: false})).statusCode, 200);
+  const consent = await edge.command('camera.cloud_inference');
+  edge.respond(consent, true, 3, {enabled: false});
+  await committed(f.repository, consent.idempotencyKey);
+  assert.equal((await f.read()).cameras[0]?.cloud_inference_enabled, false);
+});
+
+test('signed release resets proof and private bindings, then replacement bootstraps only in Shadow', async (t) => {
+  const f = await property(t, true);
+  assert.equal((await f.upload(authoredBundle(), 0, 'old-publication')).statusCode, 200);
+  const released = await f.post('/edge/release', {
+    release_attestation: edgeReleaseAttestation(f.identity, f.homeId, writer.id),
+    expected_config_revision: 1,
+  }, 'release-active');
+  assert.equal(released.statusCode, 200, released.body);
+  const after = await f.read();
+  assert.equal(after.lifecycle, 'shadow');
+  assert.equal(after.lifecycle_status, 'unconfirmed');
+  assert.equal(after.applied_lifecycle, null);
+  assert.equal(after.cameras[0]?.calibrated, false);
+  assert.equal(after.cameras[0]?.eye_calibrated, false);
+  assert.equal(after.cameras[0]?.cloud_inference_enabled, false);
+  assert.equal(after.cameras[0]?.last_frame_at, null);
+  assert.equal(after.lights[0]?.reported_state, 'unknown');
+  assert.equal(after.lights[0]?.connected, false);
+  const pairing = await f.post('/edge/pair', {expected_config_revision: after.config_revision});
+  assert.equal(pairing.statusCode, 201);
+  const {pairing_code} = pairing.json<{pairing_code: string}>();
+  const claim = await f.app.inject({method: 'POST', url: api + '/edges/claim',
+    headers: {'idempotency-key': 'replacement-claim'}, payload: {
+      pairing_code, version: '1.0.0', architecture: 'linux-x64',
+      ...edgeClaimProof(pairing_code, '1.0.0', 'linux-x64'),
+    }});
+  assert.equal(claim.statusCode, 201, claim.body);
+  const replacement = claim.json<{edge_id: string; edge_credential: string}>();
+  const peer = {id: replacement.edge_id, credential: replacement.edge_credential};
+  const edge = await connect(t, f.app, f.homeId, peer);
+  const sync = await edge.command('home.sync');
+  const payload = JSON.parse(Buffer.from(sync.payloadJson).toString()) as {
+    home: {lifecycle: string}; cameras: {calibrated: boolean}[];
+    lights: {connected: boolean; managed: boolean}[];
+  };
+  assert.equal(payload.home.lifecycle, 'shadow');
+  assert.equal(payload.cameras[0]?.calibrated, false);
+  assert.equal(payload.lights[0]?.connected, false);
+  assert.equal(payload.lights[0]?.managed, true);
+  assert.equal((await f.read()).lifecycle_status, 'queued');
+  edge.respond(sync, true, 3, {lifecycle: 'shadow', config_revision: 3});
+  await committed(f.repository, sync.idempotencyKey);
+  assert.equal((await f.read()).applied_lifecycle, 'shadow');
+  const blocked = await f.post('/lifecycle', {expected_config_revision: 3, lifecycle: 'active'});
+  assert.equal(blocked.statusCode, 409, blocked.body);
+  const {blockers} = blocked.json<{error: {details: {blockers: string[]}}}>().error.details;
+  assert.ok(blockers.includes('camera_calibration_incomplete'));
+  assert.ok(blockers.includes('managed_fixture_unavailable'));
+  assert.equal((await f.upload(authoredBundle(), 0, 'old-publication')).statusCode, 401);
+  assert.equal((await f.upload(authoredBundle(), 0, 'old-publication', f.app, peer)).statusCode, 409);
+});
+
+function runtimeMessage(homeId: string, sequence: number, count: number, label = 'Entry') {
+  return EdgeEnvelope.create({homeId, edgeId: writer.id, sequence,
+    payload: {$case: 'runtimeSnapshot', value: {
+      homeId, configRevision: 1, eventSequence: sequence, lifecycle: HomeLifecycle.HOME_LIFECYCLE_SHADOW,
+      cameras: [{homeId, cameraId: 'camera-1', calibrated: true,
+        connection: CameraConnectionState.CAMERA_CONNECTION_STATE_ONLINE,
+        observedAtUnixMs: Date.now(), lastFrameAtUnixMs: 0,
+        cloudInferenceEnabled: false, cloudInferenceActive: true}],
+      lights: Array.from({length: count}, (_, index) => ({
+        homeId, lightId: index === 0 ? 'selected-light' : randomUUID(),
+        name: index === 0 ? label : 'Large property corridor lighting group ' + index,
+        zoneIds: [randomUUID()], overrideMode: LightOverrideMode.LIGHT_OVERRIDE_MODE_AUTO,
+        connected: true, reported: ReportedLightState.REPORTED_LIGHT_STATE_OFF,
+        desiredOn: false, lastReason: 'no_active_zone', observedAtUnixMs: Date.now(),
+      })),
+    }},
+  });
+}
+
+function fragments(envelope: EdgeEnvelope) {
+  const bytes = EdgeEnvelope.encode(envelope).finish();
+  const contentSha256 = createHash('sha256').update(bytes).digest('hex');
+  const count = Math.ceil(bytes.length / SNAPSHOT_CHUNK_BYTES);
+  return Array.from({length: count}, (_, index) => EdgeEnvelope.create({
+    homeId: envelope.homeId, edgeId: envelope.edgeId, sequence: envelope.sequence,
+    payload: {$case: 'snapshotChunk', value: {
+      contentSha256, count, index, data: bytes.subarray(index * SNAPSHOT_CHUNK_BYTES, (index + 1) * SNAPSHOT_CHUNK_BYTES),
+    }},
+  }));
+}
+
+test('chunked runtime transfer expires, rejects mixed identities and enforces the cumulative byte limit', (t) => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const homeId = randomUUID();
+  const snapshot = runtimeMessage(homeId, 9, 512);
+  const parts = fragments(snapshot);
+  const [first, second] = parts;
+  assert.ok(first && second && first.payload?.$case === 'snapshotChunk' && second.payload?.$case === 'snapshotChunk');
+  let expiries = 0;
+  const assembly = new EdgeSnapshotAssembler(homeId, writer.id, () => { expiries++; });
+  assert.equal(assembly.accept(first), undefined);
+  t.mock.timers.tick(SNAPSHOT_TIMEOUT_MS - 1);
+  assert.equal(expiries, 0);
+  t.mock.timers.tick(1);
+  assert.equal(expiries, 1);
+  assert.throws(() => assembly.accept(second), /order/u);
+  for (const change of [{sequence: 10}, {homeId: 'other'}, {edgeId: 'other'}]) {
+    assert.equal(assembly.accept(first), undefined);
+    assert.throws(() => assembly.accept({...second, ...change}));
+  }
+  const tooLarge = structuredClone(first);
+  assert.ok(tooLarge.payload?.$case === 'snapshotChunk');
+  tooLarge.payload.value.count = Math.ceil(SNAPSHOT_LIMIT_BYTES / SNAPSHOT_CHUNK_BYTES) + 1;
+  assert.throws(() => assembly.accept(tooLarge));
+  const valid = fragments(runtimeMessage(homeId, 9, 1, 'x'.repeat(EDGE_MESSAGE_BYTES)));
+  const corrupt = valid.at(-1);
+  assert.ok(corrupt?.payload?.$case === 'snapshotChunk');
+  corrupt.payload.value.data.fill(0);
+  assert.throws(() => valid.forEach((part) => assembly.accept(part)), /checksum/u);
+  let complete;
+  for (const part of parts) {
+    assert.ok(EdgeEnvelope.encode(part).finish().length <= EDGE_MESSAGE_BYTES);
+    complete = assembly.accept(part);
+  }
+  assert.deepEqual(complete, snapshot);
+  t.mock.timers.tick(SNAPSHOT_TIMEOUT_MS);
+  assert.equal(expiries, 1);
+});
+
+test('a large binary resync commits once after complete validation, never across disconnected sockets', async (t) => {
+  const f = await property(t);
+  const old = await connect(t, f.app, f.homeId);
+  const parts = fragments(runtimeMessage(f.homeId, 7, 512));
+  assert.ok(parts.length >= 2);
+  const [first, ...remaining] = parts;
+  assert.ok(first);
+  old.send(first);
+  old.socket.close();
+  await once(old.socket, 'close');
+  const next = await connect(t, f.app, f.homeId);
+  const last = remaining.at(-1);
+  assert.ok(last);
+  next.send(last);
+  assert.equal((await next.next()).payload?.$case, 'error');
+  const before = await f.read();
+  assert.equal(before.lights[0]?.reported_state, 'on');
+  next.send(first);
+  next.send({...last, sequence: 8});
+  assert.equal((await next.next()).payload?.$case, 'error');
+  assert.deepEqual(await f.read(), before);
+  for (const part of parts) next.send(part);
+  const ack = (await next.next()).payload;
+  assert.ok(ack?.$case === 'runtimeSnapshotAck');
+  assert.equal(ack.value.eventSequence, 7);
+  const installed = await f.read();
+  assert.equal(installed.event_sequence, before.event_sequence + 1);
+  assert.equal(installed.lights.length, 1, 'An edge inventory cannot enroll unselected lamps.');
+  assert.equal(installed.lights[0]?.reported_state, 'off');
+  assert.equal(installed.lights[0]?.last_reason, null);
+  assert.equal(installed.cameras[0]?.last_frame_at, null);
+  assert.equal(installed.cameras[0]?.cloud_inference_enabled, true);
+  assert.equal(installed.cameras[0]?.cloud_inference_active, true);
+  for (const part of parts) next.send(part);
+  assert.deepEqual((await next.next()).payload, ack);
+  assert.deepEqual(await f.read(), installed);
+});
+
+test('the ordinary binary size boundary and transfers larger than the socket work queue both succeed', async (t) => {
+  const f = await property(t);
+  const edge = await connect(t, f.app, f.homeId);
+  const frame = runtimeMessage(f.homeId, 1, 1, 'x'.repeat(EDGE_MESSAGE_BYTES));
+  assert.ok(frame.payload?.$case === 'runtimeSnapshot');
+  const light = frame.payload.value.lights[0];
+  assert.ok(light);
+  const excess = EdgeEnvelope.encode(frame).finish().length - EDGE_MESSAGE_BYTES;
+  light.name = light.name.slice(excess);
+  assert.equal(EdgeEnvelope.encode(frame).finish().length, EDGE_MESSAGE_BYTES);
+  edge.send(frame);
+  assert.equal((await edge.next()).payload?.$case, 'runtimeSnapshotAck');
+  const parts = fragments(runtimeMessage(f.homeId, 2, 1, 'x'.repeat(64 * SNAPSHOT_CHUNK_BYTES)));
+  assert.ok(parts.length > 64);
+  for (const part of parts) edge.send(part);
+  const ack = (await edge.next()).payload;
+  assert.ok(ack?.$case === 'runtimeSnapshotAck');
+  assert.equal(ack.value.eventSequence, 2);
+});
+
+test('camera activity, accepted frames, light causes and lease freshness survive HTTP and live projections', async (t) => {
+  const f = await property(t);
+  const edge = await connect(t, f.app, f.homeId);
+  const viewer = new WebSocket(`${edge.url}/homes/${f.homeId}/events`, LIVE_PROTOBUF_SUBPROTOCOL,
+    {headers: authenticated(f.accessToken)});
+  t.after(() => viewer.terminate());
+  const live: ReturnType<typeof decodeLiveEnvelope>[] = [];
+  viewer.on('message', (data) => {
+    assert.ok(Buffer.isBuffer(data));
+    live.push(decodeLiveEnvelope(data));
+  });
+  await once(viewer, 'message');
+  const send = async (message: EdgeEnvelope) => {
+    edge.send(message);
+    assert.equal((await edge.next()).payload?.$case, 'outboxAck');
+    const current = await f.read();
+    for (let received = 0; received < 5; received++) {
+      const packet = live.find((event) => event.sequence === current.event_sequence)?.payload;
+      if (packet?.$case === 'runtimeEvent' && packet.value.payload?.$case === 'snapshot') {
+        return {current, wire: packet.value.payload.value};
+      }
+      await once(viewer, 'message', {signal: AbortSignal.timeout(2_000)});
+    }
+    assert.fail('Missing live update');
+  };
+  const now = Date.now();
+  let sequence = 0;
+  const homeId = f.homeId;
+  const camera = (active?: boolean, frame?: number) => send(EdgeEnvelope.create({
+    edgeId: writer.id, homeId, sequence: ++sequence, outboxId: sequence,
+    payload: {$case: 'runtimeEvent', value: {
+      homeId, sequence, kind: 'camera_state', payload: {$case: 'camera', value: {
+        homeId, cameraId: 'camera-1', calibrated: true, eyeCalibrated: true, cloudInferenceEnabled: false,
+        cloudInferenceActive: active, observedAtUnixMs: now, lastFrameAtUnixMs: frame,
+        connection: CameraConnectionState.CAMERA_CONNECTION_STATE_ONLINE,
+      }},
+    }},
+  }));
+  const first = await camera(true, 0);
+  assert.equal(first.current.cameras[0]?.cloud_inference_active, true);
+  assert.equal(first.current.cameras[0]?.cloud_inference_enabled, true);
+  assert.equal(first.current.cameras[0]?.last_frame_at, null);
+  assert.equal(first.wire.cameras[0]?.cloudInferenceActive, true);
+  assert.equal(first.wire.cameras[0]?.eyeCalibrated, true);
+  assert.equal(first.wire.cameras[0]?.lastFrameAtUnixMs, 0);
+  assert.equal(first.wire.cameras[0]?.observedAtUnixMs, now);
+  assert.equal(first.wire.edge?.leaseExpiresAtUnixMs, Date.parse(first.current.edge.lease_expires_at ?? ''));
+  assert.equal(first.wire.appliedLifecycle, HomeLifecycle.HOME_LIFECYCLE_SHADOW);
+  assert.equal(first.wire.appliedConfigRevision, 1);
+  assert.equal(first.wire.lifecycleStatus, 'applied');
+  const second = await camera(false, now - 200);
+  assert.equal(second.current.cameras[0]?.last_frame_at, new Date(now - 200).toISOString());
+  assert.equal(second.current.cameras[0]?.cloud_inference_active, false);
+  assert.equal(second.wire.cameras[0]?.cloudInferenceActive, false);
+  const unknown = await camera();
+  assert.equal(unknown.current.cameras[0]?.cloud_inference_active, null);
+  assert.equal(unknown.wire.cameras[0]?.cloudInferenceActive, undefined);
+  assert.equal(unknown.wire.cameras[0]?.lastFrameAtUnixMs, now - 200);
+  for (const [cause, external, expected] of [
+    ['direct_visibility', false, 'direct_visibility'], ['no_active_zone', false, null],
+    ['external_override', true, 'manual_override'], ['resume_auto', false, null],
+    ['blind_occupancy', false, 'blind_occupancy'], ['other', false, null],
+  ] as const) {
+    const next = await send(EdgeEnvelope.create({
+      homeId, edgeId: writer.id, sequence: ++sequence, outboxId: sequence,
+      payload: {$case: 'runtimeEvent', value: {homeId, sequence, kind: 'light_runtime',
+        payload: {$case: 'light', value: {
+          homeId, lightId: 'selected-light', lastReason: cause, connected: true, observedAtUnixMs: now,
+          overrideMode: external ? LightOverrideMode.LIGHT_OVERRIDE_MODE_EXTERNAL : LightOverrideMode.LIGHT_OVERRIDE_MODE_AUTO,
+          reported: ReportedLightState.REPORTED_LIGHT_STATE_ON, desiredOn: true,
+        }},
+      }},
+    }));
+    assert.equal(next.current.lights[0]?.last_reason, expected);
+    assert.equal(next.wire.lights[0]?.lastReason, expected ?? '');
+    assert.equal(next.wire.lights[0]?.managed, true);
+    assert.equal(next.wire.lights[0]?.entityId, 'light.entry');
+  }
+});
+
+test('readiness is scoped, role-gated and reports the same evidence as the activation transaction', async (t) => {
+  const f = await property(t);
+  const readiness = (token = f.accessToken, path = f.path) =>
+    f.app.inject({url: path + '/readiness', headers: authenticated(token)});
+  const before = await f.read();
+  const allowed = await readiness();
+  assert.equal(allowed.statusCode, 200, allowed.body);
+  assert.deepEqual(allowed.json(), {home_id: f.homeId, active_lease: true,
+    config_revision: before.config_revision, world_revision: before.world_revision, can_activate: true, blockers: []});
+  assert.deepEqual(await f.read(), before, 'Preview is read-only.');
+  const outsider = await registerOwner(f.app, 'outsider@example.test');
+  assert.equal((await readiness(outsider.accessToken)).statusCode, 403);
+  assert.equal((await readiness('no-session')).statusCode, 401);
+  assert.equal((await readiness(f.accessToken, api + '/homes/other')).statusCode, 404);
+  await f.repository.mutate((state) => {
+    state.homes = state.homes.map((home) => {
+      const world = home.worldConfiguration;
+      assert.ok(world);
+      const fixture = world.fixtures[0];
+      assert.ok(fixture);
+      return {
+        ...home,
+        cameras: home.cameras.map((camera) => ({...camera, eyeCalibrated: false})),
+        worldConfiguration: {...world,
+          fixtures: [...world.fixtures, {...fixture, id: 'distinct-id-same-entity'}]},
+      };
+    });
+  });
+  const evidence = (await readiness()).json<{can_activate: boolean; blockers: string[]}>();
+  assert.equal(evidence.can_activate, false);
+  assert.ok(evidence.blockers.includes('eye_calibration_required'));
+  assert.ok(evidence.blockers.includes('fixture_binding_ambiguous'));
+  const rejected = await f.post('/lifecycle', {lifecycle: 'active', expected_config_revision: 1});
+  assert.equal(rejected.statusCode, 409, rejected.body);
+  assert.deepEqual(rejected.json<{error: {details: {blockers: string[]}}}>().error.details.blockers,
+    evidence.blockers);
+  for (const role of ['manager', 'viewer'] as const) {
+    await f.repository.mutate((state) => {
+      state.memberships = state.memberships.map((row) =>
+        row.householdId === outsider.householdId ? row : {...row, role});
+    });
+    assert.equal((await readiness()).statusCode, role === 'manager' ? 200 : 403);
+    assert.equal((await f.post('/lifecycle', {lifecycle: 'active', expected_config_revision: 1})).statusCode, 403);
+  }
+});
+
+test('a local pause fences a queued activation, stale results and replay until a new owner review', async (t) => {
+  const f = await property(t);
+  const homeId = f.homeId;
+  const activate = (expected: number) => f.post('/lifecycle', {
+    lifecycle: 'active', expected_config_revision: expected,
+  });
+  assert.equal((await activate(1)).statusCode, 200);
+  const edge = await connect(t, f.app, homeId);
+  const stale = await edge.command('lifecycle.set');
+  const pause = (sequence: number, origin = 'local') => edge.send(EdgeEnvelope.create({
+    homeId, edgeId: writer.id, sequence, outboxId: sequence,
+    payload: {$case: 'runtimeEvent', value: {
+      homeId, sequence, kind: 'home_lifecycle', payload: {$case: 'adapterPayloadJson',
+        value: Buffer.from(JSON.stringify({origin, lifecycle: 'shadow', config_revision: 2}))},
+    }},
+  }));
+  pause(1);
+  assert.equal((await edge.next()).payload?.$case, 'outboxAck');
+  const safety = await edge.command('home.sync');
+  assert.equal(safety.expectedConfigRevision, 3);
+  const paused = await f.read();
+  assert.equal(paused.lifecycle, 'shadow');
+  assert.equal(paused.applied_lifecycle, 'shadow');
+  assert.equal(paused.lifecycle_status, 'applied');
+  assert.equal(paused.config_revision, 3);
+  assert.equal(paused.applied_config_revision, 2);
+  assert.equal((await activate(2)).statusCode, 409);
+  edge.respond(stale, true, 2, {lifecycle: 'active', config_revision: 2});
+  edge.respond(safety, true, 3, {lifecycle: 'shadow', config_revision: 3});
+  await committed(f.repository, safety.idempotencyKey);
+  assert.equal((await f.read()).applied_lifecycle, 'shadow');
+
+  assert.equal((await activate(3)).statusCode, 200);
+  const fresh = await edge.command('lifecycle.set');
+  assert.deepEqual(JSON.parse(Buffer.from(fresh.payloadJson).toString()), {
+    lifecycle: 'active', acknowledged_local_pause_revision: 2,
+  });
+  edge.respond(fresh, true, 4, {lifecycle: 'active', config_revision: 4});
+  await committed(f.repository, fresh.idempotencyKey);
+  pause(2);
+  assert.equal((await edge.next()).payload?.$case, 'outboxAck');
+  pause(3, 'coordinator');
+  assert.equal((await edge.next()).payload?.$case, 'outboxAck');
+  const active = await f.read();
+  assert.equal(active.applied_lifecycle, 'active');
+  assert.equal(active.lifecycle, 'active');
+  assert.equal(active.config_revision, 4);
+  assert.deepEqual(f.repository.read((state) => state.homes[0]?.localPause), {revision: 2, reviewed: true});
+});
+
+test('a missing pause event can be recovered by snapshot at the same event cursor', async (t) => {
+  const f = await property(t, true);
+  const edge = await connect(t, f.app, f.homeId, writer, 0, 2);
+  const resync = (await edge.next()).payload;
+  assert.ok(resync?.$case === 'resyncRequired');
+  assert.equal(resync.value.reason, 'configuration_ahead');
+  const snapshot = runtimeMessage(f.homeId, 0, 1);
+  assert.ok(snapshot.payload?.$case === 'runtimeSnapshot');
+  const status = snapshot.payload.value;
+  status.configRevision = 2;
+  status.lifecycleStatus = 'local_pause';
+  status.appliedLifecycle = HomeLifecycle.HOME_LIFECYCLE_SHADOW;
+  status.appliedConfigRevision = 2;
+  edge.send(snapshot);
+  assert.equal((await edge.next()).payload?.$case, 'runtimeSnapshotAck');
+  const paused = await f.read();
+  assert.equal(paused.applied_lifecycle, 'shadow');
+  assert.equal(paused.lifecycle, 'shadow');
+  assert.equal(paused.applied_config_revision, 2);
+  assert.equal(paused.config_revision, 2);
+  const restart = await coordinator(t, f.persistence, f.snapshots);
+  assert.deepEqual(restart.repository.read((state) => state.homes[0]?.localPause), {revision: 2, reviewed: false});
+  assert.deepEqual(await f.read(restart.app), paused);
+});
+
+test('a failed safety synchronization is retried once per reconnect until proven', async (t) => {
+  const f = await property(t, true);
+  const pause = await f.post('/lifecycle', {lifecycle: 'shadow', expected_config_revision: 1});
+  assert.equal(pause.statusCode, 200);
+  // A requested Shadow mode is insufficient evidence of a physical pause.
+  const activate = await f.post('/lifecycle', {lifecycle: 'active', expected_config_revision: 2});
+  assert.equal(activate.statusCode, 409);
+  assert.ok(activate.json<{error: {details: {blockers: string[]}}}>().error.details.blockers
+    .includes('shadow_review_required'));
+  const edge = await connect(t, f.app, f.homeId);
+  const request = await edge.command('lifecycle.set');
+  edge.respond(request, false, 1, {});
+  const repair = await edge.command('home.sync');
+  edge.respond(repair, false, 1, {});
+  await committed(f.repository, repair.idempotencyKey);
+  assert.equal((await f.read()).lifecycle_status, 'rejected');
+  assert.equal(f.repository.read((state) => state.edgeCommands.filter((command) => !command.completedAt).length), 0);
+  edge.socket.terminate();
+  const reconnected = await connect(t, f.app, f.homeId);
+  const recovered = await reconnected.command('home.sync');
+  assert.notEqual(recovered.idempotencyKey, repair.idempotencyKey);
+  assert.equal(recovered.expectedConfigRevision, 2);
+  reconnected.respond(recovered, true, 2, {lifecycle: 'shadow', config_revision: 2});
+  await committed(f.repository, recovered.idempotencyKey);
+  const current = await f.read();
+  assert.equal(current.lifecycle_status, 'applied');
+  assert.equal(current.applied_lifecycle, 'shadow');
+  assert.equal(current.applied_config_revision, 2);
+});
+
+
+test('expired lease at the same cursor and idle renewal reach live clients, then queued work resumes', async (t) => {
+  const f = await property(t, true);
+  const edge = await connect(t, f.app, f.homeId);
+  const before = await f.read();
+  await f.repository.mutate((state) => {
+    state.homes = state.homes.map((home) => ({...home, edge: {...home.edge,
+      leaseExpiresAt: new Date(Date.now() - 1).toISOString()}}));
+  });
+  const viewer = new WebSocket(
+    `${edge.url}/homes/${f.homeId}/events?after_sequence=${before.event_sequence}`,
+    LIVE_PROTOBUF_SUBPROTOCOL, {headers: authenticated(f.accessToken)},
+  );
+  t.after(() => viewer.terminate());
+  const live: ReturnType<typeof decodeLiveEnvelope>[] = [];
+  viewer.on('message', (data) => {
+    assert.ok(Buffer.isBuffer(data));
+    live.push(decodeLiveEnvelope(data));
+  });
+  const next = async () => {
+    if (!live.length) await once(viewer, 'message', {signal: AbortSignal.timeout(2_000)});
+    const received = live.shift();
+    assert.ok(received);
+    return received;
+  };
+  assert.equal((await next()).payload?.$case, 'ready');
+  const expired = await next();
+  assert.equal(expired.sequence, before.event_sequence);
+  assert.ok(expired.payload?.$case === 'runtimeSnapshot');
+  assert.equal(expired.payload.value.edge?.activeLease, false);
+  assert.equal(expired.payload.value.appliedLifecycle, HomeLifecycle.HOME_LIFECYCLE_ACTIVE);
+
+  assert.equal((await f.post('/lifecycle', {lifecycle: 'shadow', expected_config_revision: 1})).statusCode, 200);
+  const queued = (await next()).payload;
+  assert.ok(queued?.$case === 'runtimeEvent' && queued.value.payload?.$case === 'snapshot');
+  assert.equal(queued.value.payload.value.edge?.activeLease, false);
+  assert.equal(queued.value.payload.value.lifecycleStatus, 'queued');
+
+  const heartbeat = await f.app.inject({method: 'POST', url: `${api}/edges/${writer.id}/heartbeat`,
+    headers: {authorization: `Edge ${writer.credential}`, 'idempotency-key': 'lease-renewal'}, payload: {}});
+  assert.equal(heartbeat.statusCode, 200, heartbeat.body);
+  const renewed = await next();
+  assert.equal(renewed.sequence, before.event_sequence + 2);
+  const packet = renewed.payload;
+  assert.ok(packet?.$case === 'runtimeEvent' && packet.value.payload?.$case === 'snapshot');
+  assert.equal(packet.value.kind, 'edge.changed');
+  assert.equal(packet.value.payload.value.edge?.activeLease, true);
+  assert.equal(packet.value.payload.value.edge?.leaseExpiresAtUnixMs,
+    Date.parse(heartbeat.json<{lease_expires_at: string}>().lease_expires_at));
+  const resumed = await edge.command('lifecycle.set');
+  edge.respond(resumed, true, 2, {lifecycle: 'shadow', config_revision: 2});
+  await committed(f.repository, resumed.idempotencyKey);
+  assert.equal((await f.read()).applied_lifecycle, 'shadow');
+});
+
+
+test('HTTP reports are property-atomic and cannot invent catalog entries or alter camera consent', async (t) => {
+  const f = await property(t);
+  const report = (payload: Record<string, unknown>) => f.app.inject({
+    method: 'POST', url: `${api}/edges/${writer.id}/runtime`,
+    headers: {authorization: `Edge ${writer.credential}`, 'idempotency-key': randomUUID()}, payload,
+  });
+  const before = await f.read();
+  const now = new Date().toISOString();
+  const cameras = [
+    {id: 'camera-1', home_id: f.homeId, state: 'degraded', observed_at: now,
+      cloud_inference_enabled: false, cloud_inference_active: true, calibrated: false},
+    {id: 'unknown', home_id: f.homeId, state: 'online'},
+  ];
+  for (const invalid of [
+    {home_id: 'other'}, {lights: [{home_id: 'other'}]}, {occupancy: [{home_id: 'other'}]},
+    {cameras: [{id: 'camera-1', state: 'offline', home_id: 'other'}]},
+  ]) {
+    assert.equal((await report({cameras, ...invalid})).statusCode, 403);
+    assert.deepEqual(await f.read(), before);
+  }
+  const result = await report({home_id: f.homeId, cameras,
+    lights: [
+      {id: 'unknown', reported_state: 'on'},
+      {id: 'selected-light', reported_state: 'off', last_reason: 'no_active_zone'},
+    ]});
+  assert.equal(result.statusCode, 200, result.body);
+  const current = await f.read();
+  assert.equal(current.cameras.length, 1);
+  assert.equal(current.cameras[0]?.calibrated, true);
+  assert.equal(current.cameras[0]?.state, 'degraded');
+  assert.equal(current.cameras[0]?.cloud_inference_enabled, true);
+  assert.equal(current.cameras[0]?.cloud_inference_active, true);
+  assert.equal(current.cameras[0]?.last_health_at, now);
+  assert.equal(current.cameras[0]?.last_frame_at, null);
+  assert.equal(current.lights.length, 1);
+  assert.equal(current.lights[0]?.reported_state, 'off');
+  assert.equal(current.lights[0]?.desired_on, true);
+  assert.equal(current.lights[0]?.last_reason, null);
+});
+
+
+test('a rejected activation cannot be reapplied by an older catalog repair in the queue', async (t) => {
+  const f = await property(t);
+  const edge = await connect(t, f.app, f.homeId);
+  assert.equal((await f.post('/cameras/camera-1/cloud-inference',
+    {enabled: false, expected_config_revision: 1})).statusCode, 200);
+  const consent = await edge.command('camera.cloud_inference');
+  assert.equal((await f.post('/lifecycle', {lifecycle: 'active', expected_config_revision: 2})).statusCode, 200);
+  edge.respond(consent, false, 1, {});
+  const active = await edge.command('lifecycle.set');
+  edge.respond(active, false, 1, {});
+  const safety = await edge.command('home.sync');
+  assert.equal(safety.expectedConfigRevision, 4);
+  const payload: unknown = JSON.parse(Buffer.from(safety.payloadJson).toString());
+  assert.ok(payload && typeof payload === 'object' && 'home' in payload &&
+    payload.home && typeof payload.home === 'object' && 'lifecycle' in payload.home);
+  assert.equal(payload.home.lifecycle, 'shadow');
+  edge.respond(safety, true, 4, {lifecycle: 'shadow', config_revision: 4});
+  await committed(f.repository, safety.idempotencyKey);
+  assert.equal((await f.read()).applied_lifecycle, 'shadow');
+  assert.equal(f.repository.read((state) => state.edgeCommands.filter((entry) => !entry.completedAt).length), 0);
+});

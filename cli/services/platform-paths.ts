@@ -137,6 +137,8 @@ export function stateDirectory(
 export function resolveRuntimePaths(context: PlatformContext): RuntimePaths {
   const {platform, env, home} = context;
   const root = resolve(context.appRoot);
+  const profile = (path: string) =>
+    env.LUMEN_RELEASE_CHANNEL === 'nightly' ? join(path, 'nightly') : path;
   const executable = platform === 'win32'
     ? 'lumen_editor_native.exe'
     : 'lumen_editor_native';
@@ -147,31 +149,20 @@ export function resolveRuntimePaths(context: PlatformContext): RuntimePaths {
     ? resolve(env.LUMEN_GUIDE_ROOT)
     : undefined;
 
-  const editorCandidates = platform === 'darwin'
-    ? [
-        ...(configuredNativeRoot
-          ? [join(configuredNativeRoot, executable)]
-          : []),
-        '/Applications/LumenSight Editor.app/Contents/MacOS/lumen_editor_native',
-        join(root, 'native', executable),
-        join(root, executable),
-      ]
-    : [
-        ...(configuredNativeRoot
-          ? [
-              join(configuredNativeRoot, executable),
-              join(configuredNativeRoot, 'Release', executable),
-              join(configuredNativeRoot, 'Debug', executable),
-            ]
-          : []),
-        join(root, 'native', executable),
-        join(root, executable),
-        join(root, 'bin', executable),
-        join(root, 'build', 'managed', 'release', 'Release', executable),
-        join(root, 'build', 'managed', 'release', executable),
-        join(root, 'build', 'managed', 'debug', 'Debug', executable),
-        join(root, 'build', 'managed', 'debug', executable),
-      ];
+  const editorCandidates = [
+    ...(configuredNativeRoot ? [
+      join(configuredNativeRoot, executable),
+      join(configuredNativeRoot, 'Release', executable),
+      join(configuredNativeRoot, 'Debug', executable),
+    ] : []),
+    join(root, 'native', executable),
+    join(root, executable),
+    join(root, 'bin', executable),
+    join(root, 'build', 'managed', 'release', 'Release', executable),
+    join(root, 'build', 'managed', 'release', executable),
+    join(root, 'build', 'managed', 'debug', 'Debug', executable),
+    join(root, 'build', 'managed', 'debug', executable),
+  ];
   const guideCandidates = [
     ...(configuredGuideRoot ? [configuredGuideRoot] : []),
     join(root, 'guide'),
@@ -181,10 +172,10 @@ export function resolveRuntimePaths(context: PlatformContext): RuntimePaths {
 
   return {
     appRoot: root,
-    cache: cacheDirectory(platform, env, home),
-    config: configDirectory(platform, env, home),
-    state: stateDirectory(platform, env, home),
-    updateFeed: defaultUpdateFeed(platform, env),
+    cache: profile(cacheDirectory(platform, env, home)),
+    config: profile(configDirectory(platform, env, home)),
+    state: profile(stateDirectory(platform, env, home)),
+    updateFeed: profile(defaultUpdateFeed(platform, env)),
     guide: firstExisting(guideCandidates),
     editor: firstExisting(editorCandidates),
   };

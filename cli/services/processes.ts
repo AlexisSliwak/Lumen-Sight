@@ -1,5 +1,5 @@
 import {spawn, type ChildProcess, type SpawnOptions} from 'node:child_process';
-import {createReadStream} from 'node:fs';
+import fs from 'node:fs';
 import {stat} from 'node:fs/promises';
 import {createServer, type Server} from 'node:http';
 import {dirname, extname, isAbsolute, relative, resolve} from 'node:path';
@@ -57,6 +57,7 @@ export class GuideServer {
   readonly #root: string;
   readonly #preferredPort: number;
   readonly #openBrowser: (url: string) => void;
+  #lifecycle: Promise<void> = Promise.resolve();
   #server: Server | undefined;
   #url: string | undefined;
 
@@ -80,7 +81,17 @@ export class GuideServer {
     return this.#url;
   }
 
-  async start(shouldOpen = true): Promise<string> {
+  #enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.#lifecycle.then(operation);
+    this.#lifecycle = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  start(shouldOpen = true): Promise<string> {
+    return this.#enqueue(() => this.#start(shouldOpen));
+  }
+
+  async #start(shouldOpen: boolean): Promise<string> {
     if (this.#url && this.running) {
       if (shouldOpen) this.#openBrowser(this.#url);
       return this.#url;
@@ -115,14 +126,25 @@ export class GuideServer {
       void stat(filePath)
         .then((file) => {
           if (!file.isFile()) throw new Error('Not a regular file');
-          response.writeHead(200, {
-            'Cache-Control': 'no-cache',
-            'Content-Type':
+          response.setHeader('Cache-Control', 'no-cache');
+          response.setHeader('Content-Type',
               MIME_TYPES[extname(filePath).toLowerCase()] ??
-              'application/octet-stream',
-            'X-Content-Type-Options': 'nosniff',
+              'application/octet-stream');
+          response.setHeader('X-Content-Type-Options', 'nosniff');
+          if (request.method === 'HEAD') {
+            response.end();
+            return;
+          }
+          const source = fs.createReadStream(filePath);
+          source.once('error', () => {
+            if (response.headersSent) {
+              response.destroy();
+            } else {
+              response.writeHead(500).end('Unable to read guide');
+            }
           });
-          createReadStream(filePath).pipe(response);
+          response.once('close', () => source.destroy());
+          source.pipe(response);
         })
         .catch(() => response.writeHead(404).end('Not found'));
     });
@@ -166,7 +188,11 @@ export class GuideServer {
     this.#openBrowser(this.#url);
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    return this.#enqueue(() => this.#stop());
+  }
+
+  async #stop(): Promise<void> {
     const server = this.#server;
     this.#server = undefined;
     this.#url = undefined;

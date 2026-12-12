@@ -9,9 +9,10 @@ async function readJson(path: string): Promise<Record<string, unknown>> {
 }
 
 test('root package version governs guide, native, package, and changelog metadata', async () => {
-  const [guidePackage, vcpkg, changelog, guide, cmake, editor] =
+  const [guidePackage, desktop, vcpkg, changelog, guide, cmake, editor] =
     await Promise.all([
       readJson(join(packageRoot, 'guide-site', 'package.json')),
+      readJson(join(packageRoot, 'desktop', 'package.json')),
       readJson(join(packageRoot, 'vcpkg.json')),
       readFile(join(packageRoot, 'CHANGELOG.md'), 'utf8'),
       readFile(join(packageRoot, 'guide-site', 'index.html'), 'utf8'),
@@ -20,6 +21,7 @@ test('root package version governs guide, native, package, and changelog metadat
     ]);
 
   assert.equal(guidePackage.version, packageMetadata.version);
+  assert.equal(desktop.version, packageMetadata.version);
   assert.equal(vcpkg['version-string'], packageMetadata.version);
   assert.equal(
     /^## ([^\r\n]+)/m.exec(changelog)?.[1],

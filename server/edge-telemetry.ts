@@ -1,0 +1,245 @@
+import {occupancyDetails} from '../shared/occupancy.js';
+import type {
+  ActivationReason,
+  CameraStatus,
+  LightRuntimeState,
+  SectionOccupancy,
+  ZoneRuntimeState,
+} from '../shared/contracts.js';
+import type {RuntimeHomeRecord} from './store.js';
+
+type Observation = Record<string, unknown>;
+type Catalog = Pick<RuntimeHomeRecord, 'cameras' | 'lights' | 'occupancy' | 'zones'>;
+
+function observation(value: unknown): value is Observation {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function timestamp(value: unknown): string | null {
+  const time = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isSafeInteger(time) && time > 0 && time <= 8_640_000_000_000_000
+    ? new Date(time).toISOString() : null;
+}
+
+function activationReason(value: unknown): value is ActivationReason {
+  return value === 'direct_visibility' || value === 'blind_occupancy' || value === 'manual_override';
+}
+
+function cameraObservation(
+  camera: CameraStatus,
+  payload: Observation,
+  kind: string,
+): CameraStatus {
+  const state = payload.state;
+  const calibrated = typeof payload.calibrated === 'boolean' ? payload.calibrated
+    : kind === 'camera_calibrated' || camera.calibrated;
+  const error = payload.reprojectionErrorPixels;
+  const calibration = {
+    calibrated,
+    eyeCalibrated: !calibrated ? false
+      : typeof payload.eyeCalibrated === 'boolean' ? payload.eyeCalibrated
+        : payload.eyeCalibrated === null || kind === 'camera_calibrated' ? null : camera.eyeCalibrated ?? null,
+    reprojectionError: !calibrated ? null
+      : typeof error === 'number' && Number.isFinite(error) && error >= 0
+        ? error : camera.reprojectionError,
+  };
+  // A solve supplies geometry, never evidence of a decoded image or connection.
+  if (kind === 'camera_calibrated') return {...camera, ...calibration};
+
+  const active = payload.cloudInferenceActive ?? payload.cloudFallbackActive;
+  const health = timestamp(payload.lastHealthAt ?? payload.observedAt);
+  return {
+    ...camera,
+    ...calibration,
+    state: state === 'discovering' || state === 'connecting' || state === 'online' ||
+      state === 'degraded' || state === 'offline' || state === 'auth_error'
+      ? state : camera.state,
+    // Owner consent is deliberately absent from this merge.
+    cloudInferenceActive: typeof active === 'boolean' && health ? active : null,
+    lastHealthAt: health ?? camera.lastHealthAt ?? null,
+    lastFrameAt: payload.lastFrameAt === undefined ? camera.lastFrameAt : timestamp(payload.lastFrameAt),
+  };
+}
+
+function lightObservation(light: LightRuntimeState, payload: Observation): LightRuntimeState {
+  const reported = payload.reportedState;
+  const reportedState = reported === 'on' || reported === 'off' ||
+    reported === 'unknown' || reported === 'unavailable' ? reported : light.reportedState;
+  const external = payload.source === 'external';
+  const mode = external ? 'external_override' : payload.overrideMode;
+  const overrideMode = mode === 'auto' || mode === 'forced_on' || mode === 'forced_off' ||
+    mode === 'external_override' ? mode : light.overrideMode;
+  // Explicit empty, no_active_zone, resume_auto and unrecognized causes clear
+  // a previous sightline. A partial report without a cause preserves it.
+  const cause = payload.lastReason;
+  const lastReason = overrideMode !== 'auto' || cause === 'external_override' ? 'manual_override'
+    : activationReason(cause) ? cause
+      : cause === undefined && overrideMode === light.overrideMode ? light.lastReason : null;
+  return {
+    ...light,
+    desiredOn: external ? reportedState === 'on'
+      : typeof payload.desiredOn === 'boolean' ? payload.desiredOn : light.desiredOn,
+    reportedState,
+    connected: typeof payload.connected === 'boolean' ? payload.connected : light.connected,
+    overrideMode,
+    lastReason,
+    observedAt: timestamp(payload.observedAt) ?? light.observedAt,
+  };
+}
+
+/** Merge a batch in linear time. Only the operator owns the camera and lamp catalogs. */
+export class EdgeTelemetry {
+  readonly #cameras: Map<string, CameraStatus>;
+  readonly #lights: Map<string, LightRuntimeState>;
+  readonly #sections: Map<string, SectionOccupancy>;
+  readonly #zones: Map<string, ZoneRuntimeState>;
+  readonly #homeId: string;
+
+  constructor(home: RuntimeHomeRecord) {
+    this.#homeId = home.summary.id;
+    this.#cameras = new Map(home.cameras.map((row) => [row.id, row]));
+    this.#lights = new Map(home.lights.map((row) => [row.id, row]));
+    this.#sections = new Map(home.occupancy.map((row) => [row.sectionId, row]));
+    this.#zones = new Map(home.zones.map((row) => [row.id, row]));
+  }
+
+  observe(kind: string, payload: unknown): string | undefined {
+    if (!observation(payload)) return;
+    if (payload.homeId !== undefined && payload.homeId !== this.#homeId) {
+      throw new Error('Telemetry is scoped to a different home.');
+    }
+    const id = payload.id ?? payload.cameraId ?? payload.lightId ?? payload.zoneId ?? payload.sectionId;
+    if (typeof id !== 'string' || !id) return;
+    switch (kind) {
+      case 'camera_state':
+      case 'camera_connected':
+      case 'camera_calibrated': {
+        const camera = this.#cameras.get(id);
+        if (camera) this.#cameras.set(id, cameraObservation(camera, payload, kind));
+        break;
+      }
+      case 'light_runtime':
+      case 'light_configuration': {
+        const light = this.#lights.get(id);
+        if (light) this.#lights.set(id, lightObservation(light, payload));
+        break;
+      }
+      case 'zone_runtime': {
+        const transition = payload.transition;
+        if (transition !== 'off' && transition !== 'turning_on' &&
+            transition !== 'on' && transition !== 'pending_off') return;
+        const previous = this.#zones.get(id);
+        this.#zones.set(id, {
+          id, homeId: this.#homeId, name: previous?.name ?? id,
+          sectionId: previous?.sectionId ?? null, transition,
+          active: transition === 'on' || transition === 'pending_off',
+          reasons: Array.isArray(payload.reasons)
+            ? [...new Set(payload.reasons.filter(activationReason))] : previous?.reasons ?? [],
+        });
+        break;
+      }
+      case 'section_occupancy': {
+        const {count, confidence} = payload;
+        if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 ||
+            (confidence !== 'confirmed' && confidence !== 'uncertain')) return;
+        const previous = this.#sections.get(id);
+        const classification = payload.outdoor === true ? 'outdoor_property' : 'indoor';
+        this.#sections.set(id, {
+          sectionId: id, homeId: this.#homeId,
+          name: typeof payload.name === 'string' ? payload.name : previous?.name ?? id,
+          kind: classification, classification, count, confidence,
+          ...occupancyDetails(payload, count, confidence === 'confirmed', previous),
+          updatedAt: timestamp(payload.observedAt) ?? new Date().toISOString(),
+        });
+        break;
+      }
+    }
+    return id;
+  }
+
+  /** Legacy HTTP reports are partial and cannot commission a source or create a lamp. */
+  report(body: Observation): Catalog | undefined {
+    const scoped = (entry: Observation) => entry.homeId === undefined || entry.homeId === this.#homeId;
+    if (!scoped(body)) return;
+    const rows = (value: unknown): Observation[] => Array.isArray(value) ? value.filter(observation) : [];
+    for (const update of rows(body.cameras)) {
+      if (!scoped(update)) return;
+      const {id, state} = update;
+      if (typeof id !== 'string' || (state !== 'discovering' && state !== 'connecting' &&
+          state !== 'online' && state !== 'degraded' && state !== 'offline' && state !== 'auth_error')) continue;
+      const camera = this.#cameras.get(id);
+      if (camera) this.#cameras.set(id, cameraObservation(camera, {
+        state, lastFrameAt: update.lastFrameAt, observedAt: update.observedAt, lastHealthAt: update.lastHealthAt,
+        cloudInferenceActive: update.cloudInferenceActive ?? update.cloudFallbackActive,
+      }, 'camera_state'));
+    }
+    const now = new Date().toISOString();
+    for (const update of rows(body.lights)) {
+      if (!scoped(update)) return;
+      const {id, reportedState} = update;
+      if (typeof id !== 'string' || (reportedState !== 'on' && reportedState !== 'off' &&
+          reportedState !== 'unknown' && reportedState !== 'unavailable')) continue;
+      const light = this.#lights.get(id);
+      if (light) this.#lights.set(id, lightObservation(light, {
+        ...update,
+        connected: update.connected === undefined ? reportedState !== 'unavailable' : update.connected === true,
+        observedAt: update.observedAt ?? now,
+      }));
+    }
+    for (const update of rows(body.occupancy)) {
+      if (!scoped(update)) return;
+      const {sectionId, count, kind, confidence} = update;
+      if (typeof sectionId !== 'string' || !sectionId || typeof count !== 'number' ||
+          !Number.isSafeInteger(count) || count < 0 || (kind !== 'indoor' && kind !== 'outdoor_property') ||
+          (confidence !== 'confirmed' && confidence !== 'uncertain')) continue;
+      this.#sections.set(sectionId, {
+        sectionId, homeId: this.#homeId, name: typeof update.name === 'string' ? update.name : sectionId,
+        kind, classification: kind, count, confidence,
+        ...occupancyDetails(update, count, confidence === 'confirmed', this.#sections.get(sectionId)),
+        updatedAt: timestamp(update.updatedAt) ?? now,
+      });
+    }
+    return this.catalog();
+  }
+
+  replace(snapshot: Observation): Catalog {
+    if (snapshot.homeId !== undefined && snapshot.homeId !== this.#homeId) {
+      throw new Error('Snapshot is scoped to a different home.');
+    }
+    // Omitted inventories are legacy partial snapshots. Explicit arrays replace
+    // the runtime observations, while authored metadata survives for matching IDs.
+    const inventory = (entries: unknown, kind: string) => {
+      if (!Array.isArray(entries)) return;
+      const seen = new Set<string>();
+      for (const entry of entries) {
+        const id = this.observe(kind, entry);
+        if (!id || seen.has(id)) throw new Error('Invalid or duplicate snapshot row.');
+        seen.add(id);
+      }
+      return seen;
+    };
+    const cameras = inventory(snapshot.cameras, 'camera_state');
+    const lights = inventory(snapshot.lights, 'light_runtime');
+    const sections = inventory(snapshot.occupancy, 'section_occupancy');
+    const zones = inventory(snapshot.zones, 'zone_runtime');
+    if (sections) for (const id of this.#sections.keys()) if (!sections.has(id)) this.#sections.delete(id);
+    if (zones) for (const id of this.#zones.keys()) if (!zones.has(id)) this.#zones.delete(id);
+    if (cameras) for (const [id, camera] of this.#cameras) {
+      if (!cameras.has(id)) this.#cameras.set(id, {...camera, state: 'offline',
+        calibrated: false, eyeCalibrated: false, reprojectionError: null, cloudInferenceActive: null});
+    }
+    if (lights) for (const [id, light] of this.#lights) {
+      if (!lights.has(id)) this.#lights.set(id, {...light, connected: false, reportedState: 'unknown'});
+    }
+    return this.catalog();
+  }
+
+  catalog(): Catalog {
+    return {
+      cameras: [...this.#cameras.values()],
+      lights: [...this.#lights.values()],
+      occupancy: [...this.#sections.values()],
+      zones: [...this.#zones.values()],
+    };
+  }
+}

@@ -1,6 +1,8 @@
-import {randomUUID} from 'node:crypto';
+import {fetchBoundedBytes, fetchBoundedText} from './bounded-http.js';
+import {createHash, randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import type {
+  ActivationReadiness,
   AuthTokens,
   CameraStatus,
   CurrentUser,
@@ -12,7 +14,11 @@ import type {
   RuntimeSnapshot,
   SectionKind,
   SectionOccupancy,
+  OccupancyReconciliationReceipt,
 } from '../../shared/contracts.js';
+import {observeFreshness} from './live-freshness.js';
+import {decodePlan, decodeSight, type RoomPlan, type SightReport} from './room-plan.js';
+import {performance} from 'node:perf_hooks';
 import {fromWire, toWire} from '../../shared/wire.js';
 import {
   HomeLiveStream,
@@ -29,6 +35,12 @@ import {
 } from './session-store.js';
 
 const API_PREFIX = '/api/v2';
+
+function assertSessionIdentity(current: CliSession, expected: CliSession): void {
+  if (current.endpoint !== expected.endpoint || current.authGeneration !== expected.authGeneration || !current.tokens || !expected.tokens) {
+    throw new ControlPlaneError(401, 'session_changed', 'The session changed while the request was pending.');
+  }
+}
 
 export class ControlPlaneError extends Error {
   readonly statusCode: number;
@@ -115,6 +127,22 @@ export interface HomeAssistantConnectionStatus {
   readonly reconnectAttempt: number;
 }
 
+export interface CameraAlignment {
+  readonly correspondences: readonly {
+    readonly imageX: number;
+    readonly imageY: number;
+    readonly worldX: number;
+    readonly worldY?: number;
+    readonly worldZ: number;
+  }[];
+  readonly floorY: number;
+  readonly forwardWorld: readonly [number, number, number];
+  readonly imageSpace?: 'rtmo_640' | 'source';
+  readonly imageWidth?: number;
+  readonly imageHeight?: number;
+  readonly sightPolicy?: 'reachable' | 'in_view';
+}
+
 export interface ManagedHomeClient {
   readonly endpoint: string;
   authenticated(): Promise<boolean>;
@@ -133,6 +161,7 @@ export interface ManagedHomeClient {
   setHomeLifecycle(
     lifecycle: 'shadow' | 'active',
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<HomeSummary>;
   selectHome(homeId: string): Promise<HomeSummary>;
   selectedHome(explicit?: string): Promise<string>;
@@ -143,13 +172,13 @@ export interface ManagedHomeClient {
     handlers: HomeLiveStreamHandlers,
   ): HomeLiveSubscription;
   edgeStatus(homeId?: string): Promise<EdgeStatus>;
-  pairEdge(homeId?: string): Promise<{
+  pairEdge(homeId?: string, reviewedRevision?: number): Promise<{
     readonly pairingId: string;
     readonly pairingCode: string;
     readonly expiresAt: string;
     readonly home: HomeSummary;
   }>;
-  releaseEdge(homeId?: string): Promise<HomeSummary>;
+  releaseEdge(homeId?: string, reviewedRevision?: number): Promise<HomeSummary>;
   connectLocalEdge(
     homeId: string,
     endpoint: string,
@@ -172,26 +201,20 @@ export interface ManagedHomeClient {
   ): Promise<CameraConnectionResult>;
   calibrateCamera(
     cameraId: string,
-    calibration: {
-      readonly correspondences: readonly {
-        readonly imageX: number;
-        readonly imageY: number;
-        readonly worldX: number;
-        readonly worldZ: number;
-      }[];
-      readonly floorY: number;
-      readonly forwardWorld: readonly [number, number, number];
-    },
+    calibration: CameraAlignment,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<CameraStatus>;
   removeCamera(
     cameraId: string,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<{readonly removed: boolean; readonly cameraId: string}>;
   setCameraCloudInference(
     cameraId: string,
     enabled: boolean,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<CameraStatus>;
   lightCandidates(homeId?: string): Promise<LightCandidateResult>;
   listLights(homeId?: string): Promise<readonly LightRuntimeState[]>;
@@ -207,24 +230,27 @@ export interface ManagedHomeClient {
     zoneIds: readonly string[],
     managed: boolean,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<LightRuntimeState>;
   classifyLight(
     lightId: string,
     classification: SectionKind,
     inferredOccupancyEligible: boolean,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<LightRuntimeState>;
   setLight(
     lightId: string,
     mode: Extract<LightOverrideMode, 'forced_on' | 'forced_off'>,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<LightRuntimeState>;
-  resumeAuto(lightId: string, homeId?: string): Promise<LightRuntimeState>;
+  resumeAuto(lightId: string, homeId?: string, reviewedRevision?: number): Promise<LightRuntimeState>;
   listOccupancy(homeId?: string): Promise<readonly SectionOccupancy[]>;
   clearOccupancy(
     sectionId: string,
     homeId?: string,
-  ): Promise<SectionOccupancy>;
+  ): Promise<OccupancyReconciliationReceipt>;
 }
 
 interface RequestOptions {
@@ -233,13 +259,16 @@ interface RequestOptions {
   readonly authenticated?: boolean;
   readonly mutation?: boolean;
   readonly retry?: boolean;
+  readonly idempotencyKey?: string;
 }
 
 interface LocalRequestOptions {
+  readonly timeoutMilliseconds?: number;
   readonly method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   readonly body?: unknown;
   readonly mutation?: boolean;
   readonly expectedConfigRevision?: number;
+  readonly idempotencyKey?: string;
 }
 
 function normalizedEndpoint(endpoint: string): string {
@@ -247,7 +276,10 @@ function normalizedEndpoint(endpoint: string): string {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('LUMEN_CONTROL_URL must use http or https.');
   }
-  return parsed.toString().replace(/\/$/u, '');
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('LUMEN_CONTROL_URL cannot contain credentials, a query, or a fragment.');
+  }
+  return parsed.toString().replace(/\/+$/u, '');
 }
 
 function normalizedLocalEdgeEndpoint(endpoint: string): string {
@@ -316,33 +348,70 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   readonly endpoint: string;
   readonly #sessions: SessionStore;
   readonly #fetch: typeof fetch;
+  readonly #requestTimeoutMilliseconds: number;
   readonly #liveSocketFactory: HomeLiveSocketFactory | undefined;
   readonly #liveReconnectDelayMilliseconds: number | undefined;
   #refreshInFlight: Promise<CliSession> | undefined;
+  #sessionChanges: Promise<void> = Promise.resolve();
+  #authGeneration = 0;
 
   constructor(options: {
     readonly endpoint: string;
     readonly sessionStore: SessionStore;
     readonly fetchImplementation?: typeof fetch;
+    readonly requestTimeoutMilliseconds?: number;
     readonly liveSocketFactory?: HomeLiveSocketFactory;
     readonly liveReconnectDelayMilliseconds?: number;
   }) {
     this.endpoint = normalizedEndpoint(options.endpoint);
     this.#sessions = options.sessionStore;
     this.#fetch = options.fetchImplementation ?? fetch;
+    this.#requestTimeoutMilliseconds = options.requestTimeoutMilliseconds ?? 30_000;
     this.#liveSocketFactory = options.liveSocketFactory;
     this.#liveReconnectDelayMilliseconds =
       options.liveReconnectDelayMilliseconds;
   }
 
   async #session(): Promise<CliSession> {
-    return this.#sessions.load(this.endpoint);
+    const session = await this.#sessions.load(this.endpoint);
+    try {
+      if (normalizedEndpoint(session.endpoint) === this.endpoint) return session;
+    } catch {
+      // An invalid saved endpoint cannot authorize the configured control plane.
+    }
+    return {endpoint: this.endpoint};
+  }
+
+  #updateSession(
+    update: (session: CliSession) => CliSession,
+    resetCorruptMetadata = false,
+  ): Promise<CliSession> {
+    const result = this.#sessionChanges.then(async () => {
+      return this.#sessions.update(this.endpoint, (saved) => {
+        let session: CliSession = {endpoint: this.endpoint};
+        try {
+          if (normalizedEndpoint(saved.endpoint) === this.endpoint) session = saved;
+        } catch { /* Invalid endpoint cannot authorize this client. */ }
+        return update(session);
+      }, {resetCorruptMetadata});
+    });
+    this.#sessionChanges = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   async #refresh(session: CliSession): Promise<CliSession> {
-    if (this.#refreshInFlight) return this.#refreshInFlight;
+    if (this.#refreshInFlight) {
+      const refreshed = await this.#refreshInFlight;
+      assertSessionIdentity(refreshed, session);
+      return refreshed;
+    }
     const current = await this.#session();
-    if (this.#refreshInFlight) return this.#refreshInFlight;
+    assertSessionIdentity(current, session);
+    if (this.#refreshInFlight) {
+      const refreshed = await this.#refreshInFlight;
+      assertSessionIdentity(refreshed, session);
+      return refreshed;
+    }
     if (
       session.tokens &&
       current.tokens &&
@@ -362,8 +431,9 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   }
 
   async #performRefresh(session: CliSession): Promise<CliSession> {
+    const generation = this.#authGeneration;
     if (!session.tokens) {
-      throw new ControlPlaneError(401, 'signed_out', 'Run `lumen login` first.');
+      throw new ControlPlaneError(401, 'signed_out', 'Sign in to LumenSight first.');
     }
     const tokens = await this.#request<AuthTokens>('/auth/refresh', {
       method: 'POST',
@@ -371,22 +441,33 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       authenticated: false,
       retry: false,
     });
-    const updated: CliSession = {...session, endpoint: this.endpoint, tokens};
-    await this.#sessions.save(updated);
-    return updated;
+    return this.#updateSession((current) => {
+      if (generation !== this.#authGeneration || current.authGeneration !== session.authGeneration ||
+          current.tokens?.refreshToken !== session.tokens?.refreshToken) {
+        throw new ControlPlaneError(401, 'signed_out', 'The session was signed out.');
+      }
+      return {...current, endpoint: this.endpoint, tokens};
+    });
   }
 
   async #request<T>(
     path: string,
     options: RequestOptions = {},
+    expectedSession?: CliSession,
+    reservedSession?: CliSession,
   ): Promise<T> {
-    let session = await this.#session();
     const authenticated = options.authenticated !== false;
+    // Public auth calls carry their own proof. Session identity is checked by
+    // login/refresh publication, without reopening the OS provider on each poll.
+    let session: CliSession = authenticated
+      ? reservedSession ?? await this.#session()
+      : {endpoint: this.endpoint};
+    if (expectedSession) assertSessionIdentity(session, expectedSession);
     if (authenticated && session.tokens && tokensExpired(session.tokens)) {
       session = await this.#refresh(session);
     }
     if (authenticated && !session.tokens) {
-      throw new ControlPlaneError(401, 'signed_out', 'Run `lumen login` first.');
+      throw new ControlPlaneError(401, 'signed_out', 'Sign in to LumenSight first.');
     }
     const headers: Record<string, string> = {
       Accept: 'application/json',
@@ -395,15 +476,17 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     if (authenticated && session.tokens) {
       headers.Authorization = `Bearer ${session.tokens.accessToken}`;
     }
-    if (options.mutation) headers['Idempotency-Key'] = randomUUID();
-    const response = await this.#fetch(`${this.endpoint}${API_PREFIX}${path}`, {
+    const idempotencyKey = options.mutation
+      ? options.idempotencyKey ?? randomUUID()
+      : undefined;
+    if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+    const {response, text: raw} = await fetchBoundedText(this.#fetch, `${this.endpoint}${API_PREFIX}${path}`, {
       method: options.method ?? 'GET',
       headers,
       ...(options.body !== undefined
         ? {body: JSON.stringify(toWire(options.body))}
         : {}),
-    });
-    const raw = await response.text();
+    }, this.#requestTimeoutMilliseconds);
     let decoded: unknown;
     try {
       decoded = raw.length > 0 ? fromWire(JSON.parse(raw) as unknown) : undefined;
@@ -418,7 +501,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       const error =
         typeof decoded === 'object' && decoded !== null && 'error' in decoded
           ? (decoded as {
-              error?: {code?: unknown; message?: unknown};
+              error?: {code?: unknown; message?: unknown; details?: {blockers?: unknown}};
             }).error
           : undefined;
       const code =
@@ -434,9 +517,18 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         session.tokens
       ) {
         await this.#refresh(session);
-        return this.#request<T>(path, {...options, retry: false});
+        return this.#request<T>(path, {
+          ...options,
+          retry: false,
+          ...(idempotencyKey ? {idempotencyKey} : {}),
+        }, expectedSession ?? session);
       }
-      throw new ControlPlaneError(response.status, code, message);
+      const blockers = error?.details?.blockers;
+      const reasons = Array.isArray(blockers)
+        ? blockers.filter((item): item is string => typeof item === 'string').slice(0, 24)
+        : [];
+      throw new ControlPlaneError(response.status, code,
+        reasons.length ? `${message}\n${reasons.map(item => item.replaceAll('_', ' ')).join('\n')}` : message);
     }
     return decoded as T;
   }
@@ -451,13 +543,15 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       Authorization: `Bearer ${binding.token}`,
     };
     if (options.body !== undefined) headers['Content-Type'] = 'application/json';
-    if (options.mutation) headers['Idempotency-Key'] = randomUUID();
+    if (options.mutation) headers['Idempotency-Key'] = options.idempotencyKey ?? randomUUID();
     if (options.expectedConfigRevision !== undefined) {
       headers['If-Config-Revision'] = String(options.expectedConfigRevision);
     }
     let response: Response;
+    let raw: string;
     try {
-      response = await this.#fetch(
+      const received = await fetchBoundedText(
+        this.#fetch,
         `${binding.endpoint}${API_PREFIX}${path}`,
         {
           method: options.method ?? 'GET',
@@ -466,7 +560,10 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
             ? {body: JSON.stringify(toWire(options.body))}
             : {}),
         },
+        options.timeoutMilliseconds ?? this.#requestTimeoutMilliseconds,
       );
+      response = received.response;
+      raw = received.text;
     } catch {
       throw new ControlPlaneError(
         503,
@@ -474,7 +571,6 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         'The bound local edge could not be reached securely.',
       );
     }
-    const raw = await response.text();
     let decoded: unknown;
     try {
       decoded = raw.length > 0 ? fromWire(JSON.parse(raw) as unknown) : undefined;
@@ -509,7 +605,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       throw new ControlPlaneError(
         428,
         'local_edge_binding_required',
-        `Bind this home's HTTPS edge with \`lumen edge connect-local --home ${homeId} --endpoint <https-origin>\`.`,
+        'An Owner must bind this property’s local HTTPS controller on this device first.',
       );
     }
     return binding;
@@ -565,6 +661,29 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     return (await this.#session()).tokens !== undefined;
   }
 
+  async registerOwner(email: string, password: string, householdName: string) {
+    await this.#sessions.verifyProtection();
+    return this.#request<{totpSecret: string; recoveryCodes: readonly string[]}>(
+      '/auth/register', {method: 'POST', authenticated: false, body: {email, password, householdName}},
+    );
+  }
+
+  async signInFromDesktop(email: string, password: string, code: string, enroll: boolean): Promise<void> {
+    const starting = await this.#session();
+    if (starting.tokens) throw new Error('Sign out before signing in to another account.');
+    await this.#sessions.verifyProtection();
+    const tokens = await this.#request<AuthTokens>(enroll ? '/auth/totp/verify' : '/auth/login', {
+      method: 'POST', authenticated: false, body: enroll ? {email, password, code} : {email, password, totpCode: code},
+    });
+    if (!tokens?.accessToken || !tokens.refreshToken) throw new Error('Sign-in did not return a session.');
+    await this.#updateSession((current) => {
+      if (current.tokens || current.authGeneration !== starting.authGeneration) {
+        throw new Error('The desktop session changed during sign-in. Refresh the account.');
+      }
+      return {endpoint: this.endpoint, authGeneration: randomUUID(), tokens};
+    });
+  }
+
   beginDeviceLogin(): Promise<DeviceAuthorization> {
     return this.#request('/auth/device/start', {
       method: 'POST',
@@ -576,6 +695,8 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     authorization: DeviceAuthorization,
     timeoutSeconds = authorization.expiresIn,
   ): Promise<void> {
+    const generation = ++this.#authGeneration;
+    const startingSession = await this.#session();
     const deadline = Date.now() + timeoutSeconds * 1000;
     while (Date.now() < deadline) {
       try {
@@ -584,11 +705,11 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
           body: {deviceCode: authorization.deviceCode},
           authenticated: false,
         });
-        const existing = await this.#session();
-        await this.#sessions.save({
-          ...existing,
-          endpoint: this.endpoint,
-          tokens,
+        await this.#updateSession((existing) => {
+          if (generation !== this.#authGeneration || existing.authGeneration !== startingSession.authGeneration) {
+            throw new ControlPlaneError(401, 'signed_out', 'The sign-in request is no longer active.');
+          }
+          return {...existing, endpoint: this.endpoint, authGeneration: randomUUID(), tokens};
         });
         return;
       } catch (error) {
@@ -611,10 +732,19 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   }
 
   async logout(): Promise<void> {
-    if (await this.authenticated()) {
-      await this.#request('/auth/logout', {method: 'POST', mutation: true});
+    ++this.#authGeneration;
+    let accessToken: string | undefined;
+    await this.#updateSession((current) => {
+      accessToken = current.tokens?.accessToken;
+      return {endpoint: this.endpoint, authGeneration: randomUUID()};
+    }, true);
+    if (accessToken) {
+      const {response} = await fetchBoundedText(this.#fetch, `${this.endpoint}${API_PREFIX}/auth/logout`, {
+        method: 'POST',
+        headers: {Authorization: `Bearer ${accessToken}`, 'Idempotency-Key': randomUUID()},
+      }, this.#requestTimeoutMilliseconds);
+      if (!response.ok) throw new ControlPlaneError(response.status, 'logout_failed', 'Local credentials were removed, but server logout failed.');
     }
-    await this.#sessions.clear(this.endpoint);
   }
 
   whoami(): Promise<CurrentUser> {
@@ -625,20 +755,51 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     return (await this.#request<{homes: readonly HomeSummary[]}>('/homes')).homes;
   }
 
-  createHome(input: {
+  async createHome(input: {
     readonly name: string;
     readonly householdId?: string;
   }): Promise<RuntimeSnapshot> {
-    return this.#request('/homes', {
-      method: 'POST',
-      body: input,
-      mutation: true,
+    const intent = createHash('sha256').update(JSON.stringify([input.householdId ?? null, input.name])).digest('hex');
+    const starting = await this.#session();
+    if (!starting.tokens) throw new ControlPlaneError(401, 'signed_out', 'Sign in to LumenSight first.');
+    // Publish the operation ID under the cross-process session lock before any
+    // network I/O. Lost replies and process restarts must reuse the same receipt.
+    const reserved = await this.#updateSession(current => {
+      assertSessionIdentity(current, starting);
+      const pending = {...current.pendingHomeCreations};
+      if (!pending[intent] && Object.keys(pending).length >= 32) {
+        throw new Error('Too many unresolved property requests. Retry one of the original names first.');
+      }
+      pending[intent] ??= randomUUID();
+      return {...current, pendingHomeCreations: pending};
     });
+    const key = reserved.pendingHomeCreations?.[intent];
+    if (!key) throw new Error('Could not reserve the property request.');
+    const finish = () => this.#updateSession(current => {
+      assertSessionIdentity(current, starting);
+      if (current.pendingHomeCreations?.[intent] !== key) return current;
+      const pending = {...current.pendingHomeCreations};
+      delete pending[intent];
+      return {...current, pendingHomeCreations: pending};
+    });
+    let home: RuntimeSnapshot;
+    try {
+      home = await this.#request<RuntimeSnapshot>('/homes', {
+        method: 'POST', body: input, mutation: true, idempotencyKey: key,
+      }, starting, reserved);
+    } catch (error) {
+      if (error instanceof ControlPlaneError && [400, 403, 404, 422].includes(error.statusCode)) await finish();
+      throw error;
+    }
+    if (!home?.homeId) throw new Error('Property creation returned an incomplete receipt. Retry the same name.');
+    await finish();
+    return home;
   }
 
   async setHomeLifecycle(
     lifecycle: 'shadow' | 'active',
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<HomeSummary> {
     const id = await this.selectedHome(homeId);
     const home = await this.#requireCloudHomeRole(id, 'owner');
@@ -646,16 +807,19 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       method: 'POST',
       body: {
         lifecycle,
-        expectedConfigRevision: home.configRevision,
+        expectedConfigRevision: reviewedRevision ?? home.configRevision,
       },
       mutation: true,
     });
   }
 
   async selectHome(homeId: string): Promise<HomeSummary> {
+    const startingSession = await this.#session();
     const home = await this.#request<HomeSummary>(`/homes/${homeId}`);
-    const session = await this.#session();
-    await this.#sessions.save({...session, selectedHomeId: home.id});
+    await this.#updateSession((session) => {
+      assertSessionIdentity(session, startingSession);
+      return {...session, selectedHomeId: home.id};
+    });
     return home;
   }
 
@@ -671,13 +835,17 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     throw new ControlPlaneError(
       400,
       'home_required',
-      'Select a home with `lumen homes select <home-id>` or pass --home.',
+      'Select a property first.',
     );
   }
 
   async homeStatus(homeId?: string): Promise<RuntimeSnapshot> {
     const id = await this.selectedHome(homeId);
-    return this.#request(`/homes/${id}/runtime`);
+    const report = await this.#request<RuntimeSnapshot>(`/homes/${id}/runtime`);
+    if (report.homeId !== id || report.home.id !== id || report.edge.homeId !== id) {
+      throw new Error('The runtime belongs to another property.');
+    }
+    return observeFreshness(report, Date.now()).snapshot;
   }
 
   streamHome(
@@ -695,7 +863,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
           throw new ControlPlaneError(
             401,
             'signed_out',
-            'Run `lumen login` first.',
+            'Sign in to LumenSight first.',
           );
         }
         if (forceRefresh || tokensExpired(session.tokens)) {
@@ -705,7 +873,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
           throw new ControlPlaneError(
             401,
             'signed_out',
-            'Run `lumen login` first.',
+            'Sign in to LumenSight first.',
           );
         }
         return session.tokens.accessToken;
@@ -724,12 +892,93 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     });
   }
 
+  async readiness(homeId: string, local: boolean): Promise<ActivationReadiness> {
+    const route = `/homes/${encodeURIComponent(homeId)}/readiness`;
+    if (local) await this.#requireCloudHomeRole(homeId, 'owner');
+    const result = local
+      ? await this.#localRequest<ActivationReadiness>(await this.#requiredLocalBinding(homeId), route)
+      : await this.#request<ActivationReadiness>(route);
+    if (result?.homeId !== homeId || !Number.isSafeInteger(result.configRevision) || result.configRevision < 0 ||
+        !Number.isSafeInteger(result.worldRevision) || result.worldRevision < 0 ||
+        typeof result.activeLease !== 'boolean' || (!local && typeof result.canActivate !== 'boolean') ||
+        !Array.isArray(result.blockers) || !result.blockers.every(reason => typeof reason === 'string')) {
+      throw new Error('Unexpected activation readiness. Refresh this property.');
+    }
+    return {...result, canActivate: (local || result.canActivate) && result.activeLease && result.blockers.length === 0};
+  }
+
+  async localPause(homeId: string, revision: number): Promise<void> {
+    // The per-account Owner-only binding is the local capability. An outage
+    // must not turn an emergency stop into a request for a remote token.
+    const binding = await this.#requiredLocalBinding(homeId);
+    const result = await this.#localRequest<{id: string; lifecycle: string}>(binding,
+      `/homes/${encodeURIComponent(homeId)}/lifecycle`, {
+        method: 'PUT', mutation: true, expectedConfigRevision: revision,
+        idempotencyKey: `pause-${homeId}-${revision}`, body: {lifecycle: 'shadow'},
+      });
+    if (result.id !== homeId || result.lifecycle !== 'shadow') throw new Error('Local pause was not confirmed.');
+  }
+
+  async restoreWorld(homeId: string, revision: number, digest: string): Promise<'queued' | 'complete'> {
+    if (!/^[a-f0-9]{64}$/u.test(digest) || !Number.isSafeInteger(revision) || revision < 0) {
+      throw new Error('Review the current world and its retained copy.');
+    }
+    await this.#requireCloudHomeRole(homeId, 'owner');
+    const result = await this.#localRequest<{worldRevision: number; digest: string; cloudSync: string}>(
+      await this.#requiredLocalBinding(homeId), `/homes/${encodeURIComponent(homeId)}/world`, {
+        method: 'PUT', mutation: true, timeoutMilliseconds: 90_000,
+        idempotencyKey: `restore-${revision}-${digest}`,
+        body: {previousDigest: digest, expectedWorldRevision: revision},
+      });
+    if (result.worldRevision !== revision + 1 || result.digest !== digest ||
+        (result.cloudSync !== 'queued' && result.cloudSync !== 'complete')) {
+      throw new Error('The controller did not confirm the expected world. Refresh before retrying.');
+    }
+    return result.cloudSync;
+  }
+
+  async localPlan(homeId: string): Promise<RoomPlan> {
+    await this.#requireCloudHomeRole(homeId, 'owner');
+    return decodePlan(await this.#localRequest(await this.#requiredLocalBinding(homeId),
+      `/homes/${encodeURIComponent(homeId)}/plan`), homeId);
+  }
+
+  async openSightMonitor(homeId: string): Promise<() => Promise<SightReport>> {
+    await this.#requireCloudHomeRole(homeId, 'owner');
+    const binding = await this.#requiredLocalBinding(homeId);
+    const path = `/homes/${encodeURIComponent(homeId)}/sight`;
+    // A short-lived foreground monitor reuses one local capability rather
+    // than unlocking the OS keyring or polling the coordinator per frame.
+    const expires = performance.now() + 60_000;
+    return async () => {
+      if (performance.now() >= expires) throw new Error('Reopen the sight monitor.');
+      return decodeSight(await this.#localRequest(binding, path, {timeoutMilliseconds: 3500}), homeId);
+    };
+  }
+
+  async calibrationFrame(homeId: string, cameraId: string): Promise<Uint8Array> {
+    const session = await this.#session();
+    await this.#requireCloudHomeRole(homeId, 'owner');
+    const binding = await this.#requiredLocalBinding(homeId);
+    const size = 640 * 640 * 3;
+    const {response, bytes} = await fetchBoundedBytes(this.#fetch,
+      `${binding.endpoint}${API_PREFIX}/homes/${encodeURIComponent(homeId)}/cameras/${encodeURIComponent(cameraId)}/calibration-frame`,
+      {cache: 'no-store', headers: {Authorization: `Bearer ${binding.token}`, Accept: 'application/octet-stream'}},
+      Math.min(15_000, this.#requestTimeoutMilliseconds), size);
+    assertSessionIdentity(await this.#session(), session);
+    if (!response.ok || bytes.length !== size || response.headers.get('x-lumen-image-space') !== 'rtmo_640' ||
+        response.headers.get('content-type') !== 'application/octet-stream') {
+      throw new Error('No complete local frame. Check the controller lease and camera source.');
+    }
+    return bytes;
+  }
+
   async edgeStatus(homeId?: string): Promise<EdgeStatus> {
     const id = await this.selectedHome(homeId);
     return this.#request(`/homes/${id}/edge`);
   }
 
-  async pairEdge(homeId?: string): Promise<{
+  async pairEdge(homeId?: string, reviewedRevision?: number): Promise<{
     readonly pairingId: string;
     readonly pairingCode: string;
     readonly expiresAt: string;
@@ -738,14 +987,18 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     const id = await this.selectedHome(homeId);
     return this.#request(`/homes/${id}/edge/pair`, {
       method: 'POST',
-      body: {expectedConfigRevision: await this.#revision(id)},
+      body: {expectedConfigRevision: reviewedRevision ?? await this.#revision(id)},
       mutation: true,
     });
   }
 
-  async releaseEdge(homeId?: string): Promise<HomeSummary> {
+  async releaseEdge(homeId?: string, reviewedRevision?: number): Promise<HomeSummary> {
+    const startingSession = await this.#session();
     const id = await this.selectedHome(homeId);
     const home = await this.#requireCloudHomeRole(id, 'owner');
+    if (reviewedRevision !== undefined && home.configRevision !== reviewedRevision) {
+      throw new Error('Configuration changed. Review this controller before releasing it.');
+    }
     const binding = await this.#requiredLocalBinding(id);
     await this.#localHome(binding, id);
     const released = await this.#localRequest<{
@@ -770,12 +1023,12 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       },
       mutation: true,
     });
-    const session = await this.#session();
-    const localEdges = {...session.localEdges};
-    delete localEdges[id];
-    await this.#sessions.save({
-      ...session,
-      localEdges,
+    await this.#updateSession((session) => {
+      assertSessionIdentity(session, startingSession);
+      if (session.localEdges?.[id]?.endpoint !== binding.endpoint || session.localEdges?.[id]?.token !== binding.token) return session;
+      const localEdges = {...session.localEdges};
+      delete localEdges[id];
+      return {...session, localEdges};
     });
     return result.home;
   }
@@ -785,20 +1038,23 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     endpoint: string,
     token: string,
   ): Promise<LocalEdgeBinding> {
+    const startingSession = await this.#session();
     await this.#requireCloudHomeRole(homeId, 'owner');
     const binding: LocalEdgeSessionBinding = {
       endpoint: normalizedLocalEdgeEndpoint(endpoint),
       token: normalizedLocalEdgeToken(token),
     };
     await this.#localHome(binding, homeId);
-    const session = await this.#session();
-    await this.#sessions.save({
-      ...session,
-      endpoint: this.endpoint,
-      localEdges: {
-        ...session.localEdges,
-        [homeId]: binding,
-      },
+    await this.#updateSession((session) => {
+      assertSessionIdentity(session, startingSession);
+      return {
+        ...session,
+        endpoint: this.endpoint,
+        localEdges: {
+          ...session.localEdges,
+          [homeId]: binding,
+        },
+      };
     });
     return {homeId, endpoint: binding.endpoint};
   }
@@ -1044,24 +1300,16 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
 
   async calibrateCamera(
     cameraId: string,
-    calibration: {
-      readonly correspondences: readonly {
-        readonly imageX: number;
-        readonly imageY: number;
-        readonly worldX: number;
-        readonly worldZ: number;
-      }[];
-      readonly floorY: number;
-      readonly forwardWorld: readonly [number, number, number];
-    },
+    calibration: CameraAlignment,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<CameraStatus> {
     const id = await this.selectedHome(homeId);
     return this.#request(`/homes/${id}/cameras/${cameraId}/calibrate`, {
       method: 'POST',
       body: {
         ...calibration,
-        expectedConfigRevision: await this.#revision(id),
+        expectedConfigRevision: reviewedRevision ?? await this.#revision(id),
       },
       mutation: true,
     });
@@ -1070,11 +1318,12 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   async removeCamera(
     cameraId: string,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<{readonly removed: boolean; readonly cameraId: string}> {
     const id = await this.selectedHome(homeId);
     return this.#request(`/homes/${id}/cameras/${cameraId}`, {
       method: 'DELETE',
-      body: {expectedConfigRevision: await this.#revision(id)},
+      body: {expectedConfigRevision: reviewedRevision ?? await this.#revision(id)},
       mutation: true,
     });
   }
@@ -1083,6 +1332,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     cameraId: string,
     enabled: boolean,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<CameraStatus> {
     const id = await this.selectedHome(homeId);
     const home = await this.#requireCloudHomeRole(id, 'owner');
@@ -1092,7 +1342,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         method: 'POST',
         body: {
           enabled,
-          expectedConfigRevision: home.configRevision,
+          expectedConfigRevision: reviewedRevision ?? home.configRevision,
         },
         mutation: true,
       },
@@ -1161,11 +1411,12 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     zoneIds: readonly string[],
     managed: boolean,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<LightRuntimeState> {
     const id = await this.selectedHome(homeId);
     return this.#request(`/homes/${id}/lights/${lightId}/assign`, {
       method: 'POST',
-      body: {zoneIds, managed, expectedConfigRevision: await this.#revision(id)},
+      body: {zoneIds, managed, expectedConfigRevision: reviewedRevision ?? await this.#revision(id)},
       mutation: true,
     });
   }
@@ -1175,6 +1426,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     classification: SectionKind,
     inferredOccupancyEligible: boolean,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<LightRuntimeState> {
     const id = await this.selectedHome(homeId);
     return this.#request(`/homes/${id}/lights/${lightId}/classify`, {
@@ -1182,7 +1434,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       body: {
         classification,
         inferredOccupancyEligible,
-        expectedConfigRevision: await this.#revision(id),
+        expectedConfigRevision: reviewedRevision ?? await this.#revision(id),
       },
       mutation: true,
     });
@@ -1192,11 +1444,12 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     lightId: string,
     mode: Extract<LightOverrideMode, 'forced_on' | 'forced_off'>,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<LightRuntimeState> {
     const id = await this.selectedHome(homeId);
     return this.#request(`/homes/${id}/lights/${lightId}/set`, {
       method: 'POST',
-      body: {mode, expectedConfigRevision: await this.#revision(id)},
+      body: {mode, expectedConfigRevision: reviewedRevision ?? await this.#revision(id)},
       mutation: true,
     });
   }
@@ -1204,11 +1457,12 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   async resumeAuto(
     lightId: string,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<LightRuntimeState> {
     const id = await this.selectedHome(homeId);
     return this.#request(`/homes/${id}/lights/${lightId}/resume-auto`, {
       method: 'POST',
-      body: {expectedConfigRevision: await this.#revision(id)},
+      body: {expectedConfigRevision: reviewedRevision ?? await this.#revision(id)},
       mutation: true,
     });
   }
@@ -1225,7 +1479,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   async clearOccupancy(
     sectionId: string,
     homeId?: string,
-  ): Promise<SectionOccupancy> {
+  ): Promise<OccupancyReconciliationReceipt> {
     const id = await this.selectedHome(homeId);
     return this.#request(`/homes/${id}/occupancy/${sectionId}/clear`, {
       method: 'POST',

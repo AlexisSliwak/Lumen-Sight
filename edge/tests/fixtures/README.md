@@ -1,6 +1,6 @@
 # Adapter regression fixtures
 
-`rtmo_project_owned_person.png` and its deterministic 640×640 PPM rendering
+`rtmo_project_owned_person.png` and its losslessly Brotli-compressed 640×640 PPM rendering
 were generated specifically for this repository. They depict one fictional
 person and contain no imported photo, real-person identity, or customer data.
 The expected JSON was recorded with the exact hash-pinned RTMO-s artifact in

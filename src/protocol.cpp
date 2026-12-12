@@ -1,28 +1,11 @@
 #include "lumen/protocol.hpp"
+#include "detail/json.hpp"
 
 #include <cmath>
 #include <iomanip>
 #include <sstream>
 
 namespace lumen {
-namespace {
-
-[[nodiscard]] std::string escapeJson(const std::string& value) {
-    std::ostringstream output;
-    for (const char character : value) {
-        switch (character) {
-        case '\\': output << "\\\\"; break;
-        case '"': output << "\\\""; break;
-        case '\n': output << "\\n"; break;
-        case '\r': output << "\\r"; break;
-        case '\t': output << "\\t"; break;
-        default: output << character; break;
-        }
-    }
-    return output.str();
-}
-
-} // namespace
 
 double CameraIntrinsics::horizontalFovDegrees() const {
     if (width == 0 || focalX <= 0.0) return 0.0;
@@ -39,13 +22,13 @@ double CameraIntrinsics::verticalFovDegrees() const {
 std::string serializeJson(const FramePacket& frame) {
     std::ostringstream output;
     output << std::setprecision(17)
-           << "{\"schema\":1,\"session_id\":\"" << escapeJson(frame.sessionId)
-           << "\",\"capture_id\":\"" << escapeJson(frame.captureId)
-           << "\",\"camera_id\":\"" << escapeJson(frame.cameraId)
-           << "\",\"timestamp_ns\":" << frame.monotonicTimestampNs
-           << ",\"rgb\":\"" << escapeJson(frame.rgbPath.generic_string()) << '"';
+           << "{\"schema\":1,\"session_id\":" << detail::quoteJsonString(frame.sessionId)
+           << ",\"capture_id\":" << detail::quoteJsonString(frame.captureId)
+           << ",\"camera_id\":" << detail::quoteJsonString(frame.cameraId)
+           << ",\"timestamp_ns\":" << frame.monotonicTimestampNs
+           << ",\"rgb\":" << detail::quoteJsonString(frame.rgbPath.generic_string());
     if (frame.depthPath) {
-        output << ",\"depth\":\"" << escapeJson(frame.depthPath->generic_string()) << '"';
+        output << ",\"depth\":" << detail::quoteJsonString(frame.depthPath->generic_string());
     }
     output << ",\"metric_depth\":" << (frame.metricDepth ? "true" : "false")
            << ",\"intrinsics\":{\"width\":" << frame.intrinsics.width
@@ -60,9 +43,9 @@ std::string serializeJson(const FramePacket& frame) {
 std::string serializeJson(const WorldPatchPacket& patch) {
     std::ostringstream output;
     output << std::setprecision(17)
-           << "{\"schema\":1,\"transaction_id\":\""
-           << escapeJson(patch.transactionId)
-           << "\",\"base_revision\":" << patch.baseRevision
+           << "{\"schema\":1,\"transaction_id\":"
+           << detail::quoteJsonString(patch.transactionId)
+           << ",\"base_revision\":" << patch.baseRevision
            << ",\"confidence\":" << patch.confidence
            << ",\"qualified_frames\":" << patch.qualifiedFrames
            << ",\"evidence_span_ns\":" << patch.evidenceSpanNs
@@ -75,12 +58,12 @@ std::string serializeJson(const WorldPatchPacket& patch) {
 
 std::string serializeJson(const LightCommandPacket& command) {
     std::ostringstream output;
-    output << "{\"schema\":1,\"idempotency_key\":\""
-           << escapeJson(command.idempotencyKey)
-           << "\",\"timestamp_ns\":" << command.monotonicTimestampNs
-           << ",\"zone_id\":\"" << escapeJson(command.zoneId)
-           << "\",\"on\":" << (command.on ? "true" : "false")
-           << ",\"reason\":\"" << escapeJson(command.reason) << "\"}";
+    output << "{\"schema\":1,\"idempotency_key\":"
+           << detail::quoteJsonString(command.idempotencyKey)
+           << ",\"timestamp_ns\":" << command.monotonicTimestampNs
+           << ",\"zone_id\":" << detail::quoteJsonString(command.zoneId)
+           << ",\"on\":" << (command.on ? "true" : "false")
+           << ",\"reason\":" << detail::quoteJsonString(command.reason) << '}';
     return output.str();
 }
 

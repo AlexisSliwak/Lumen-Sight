@@ -2,10 +2,12 @@
 FROM node:24-bookworm-slim AS node-build
 WORKDIR /src/edge
 RUN corepack enable && corepack prepare pnpm@11.5.1 --activate
+COPY packaging/patches/onnxruntime-node-1.21.1.patch /src/packaging/patches/onnxruntime-node-1.21.1.patch
 COPY edge/package.json edge/pnpm-lock.yaml edge/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY edge/ ./
-RUN pnpm run build && pnpm prune --prod
+COPY scripts/stage-inference-runtime.sh /src/
+RUN pnpm run build && pnpm prune --prod && bash /src/stage-inference-runtime.sh
 
 FROM debian:bookworm-slim AS native-build
 RUN apt-get update \
@@ -19,12 +21,16 @@ COPY src ./src
 RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DLUMEN_BUILD_GRAPHICAL_EDITOR=OFF \
       -DBUILD_TESTING=OFF \
-    && cmake --build build --target lumen_edge_oracle lumen_reconstruct
+    && cmake --build build --target lumen_edge_oracle lumen_reconstruct --parallel 2
 
-FROM node:24-bookworm-slim AS runtime
+FROM debian:bookworm-slim AS runtime
+COPY --from=node-build /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-build /usr/local/LICENSE /usr/share/doc/node/LICENSE
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg ca-certificates unzip \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends libstdc++6 libatomic1 ffmpeg ca-certificates unzip \
     && rm -rf /var/lib/apt/lists/* \
+    && node --version \
     && groupadd --system --gid 1200 lumen \
     && useradd --system --uid 1200 --gid lumen --home-dir /var/lib/lumensight lumen \
     && mkdir -p /opt/lumensight/edge /opt/lumensight/models /var/lib/lumensight \
@@ -45,5 +51,5 @@ ENV NODE_ENV=production \
 EXPOSE 7341
 USER lumen
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-  CMD NODE_TLS_REJECT_UNAUTHORIZED=0 node -e "fetch((process.env.LUMEN_EDGE_TLS_CERT_PATH?'https':'http')+'://127.0.0.1:'+(process.env.LUMEN_EDGE_PORT||'7341')+'/health/live').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
+  CMD ["node", "edge/dist/health.js"]
 CMD ["node", "edge/dist/main.js"]

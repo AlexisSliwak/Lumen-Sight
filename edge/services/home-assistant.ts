@@ -177,7 +177,11 @@ export class HomeAssistantClient extends EventEmitter {
 
   async states(): Promise<readonly HaState[]> {
     if (this.connected) {
-      return await this.#request<HaState[]>({type: 'get_states'});
+      const states = await this.#request<unknown>({type: 'get_states'});
+      if (!Array.isArray(states)) {
+        throw new Error('Home Assistant returned malformed state data.');
+      }
+      return states.filter(isHaState);
     }
     return await this.#restStates();
   }
@@ -220,8 +224,16 @@ export class HomeAssistantClient extends EventEmitter {
   #handleMessage(message: HaMessage): void {
     if (message.type === 'event' && message.id === this.#subscriptionId) {
       const state = message.event?.data?.new_state;
-      if (state?.entity_id.startsWith('light.')) {
+      if (state !== undefined && state !== null && !isHaState(state)) {
+        this.emit('diagnostic', 'Home Assistant returned malformed state data.');
+      } else if (isHaState(state) && state.entity_id.startsWith('light.')) {
         this.emit('light-state', toLightState(state));
+      } else if (state === null) {
+        const entityId = message.event?.data?.entity_id;
+        if (typeof entityId === 'string' && entityId.startsWith('light.')) {
+          this.emit('light-state', {entityId, name: entityId,
+            reportedState: 'unavailable', connected: false, observedAt: Date.now()} satisfies HaLightState);
+        }
       }
       return;
     }
@@ -274,6 +286,7 @@ export class HomeAssistantClient extends EventEmitter {
   async #restStates(): Promise<HaState[]> {
     const response = await fetch(new URL('/api/states', this.#baseUrl), {
       headers: {authorization: `Bearer ${this.#accessToken}`},
+      signal: AbortSignal.timeout(this.#requestTimeoutMs),
     });
     if (!response.ok) {
       throw new Error(`Home Assistant state bootstrap failed with HTTP ${response.status}.`);

@@ -1,59 +1,90 @@
 # Mobile app
 
-The LumenSight 0.9.0 Flutter app is an Android/iOS management client and guided
-mapping tool. It uses the same account and home-scoped runtime state as the CLI
+The LumenSight 0.9.0 React Native app is an Android/iOS management client and guided
+mapping tool. It uses the same account and home-scoped runtime state as the Electron workspace
 and editor. The phone camera is active only during a mapping pass; fixed ONVIF
 cameras provide ongoing occupancy observations.
 
 ## Build and launch
 
-Requirements:
+Install Node 24 and pnpm 11.5.1. The mobile package installs independently
+and pins React Native 0.87.1. iOS builds require macOS, Xcode, Ruby, Bundler
+and CocoaPods. The deployment target is in `mobile/ios/Podfile`.
 
-- Flutter 3.44.7;
-- Android SDK, JDK 17, CMake, and the Android NDK for Android builds;
-- macOS, Xcode, and an iOS 14 or newer deployment target for iOS builds; and
-- a reachable HTTPS control plane.
+For Android, point `JAVA_HOME` at JDK 17 and `ANDROID_HOME` at your Android
+SDK. Put the SDK command-line tools on your Bash path and accept the SDK
+licenses. From `mobile/`, install the same set of packages used by CI.
+The Gradle plugin also requests Build Tools 36 alongside version 37.
 
-From `mobile/`:
-
-```text
-flutter pub get
-flutter analyze
-flutter test
-flutter run --dart-define=LUMEN_API_ENDPOINT=https://control.example.com
+```bash
+sdkmanager --package_file=android/sdk-packages.txt
 ```
 
-The default API endpoint is intentionally invalid. A build cannot silently
-send account data to an unintended server.
+The initial `https://control.example.invalid` address prompts for a
+coordinator at sign-in. Supply a trusted, device-reachable HTTPS URL. It may
+include a reverse proxy path. A physical phone resolves `localhost` to itself.
+Local Docker and Railway can serve the same client. No rebuild is needed to
+switch coordinators. Keep credentials out of `mobile/src/config.ts`.
+
+Start the app from `mobile/`.
+
+```bash
+pnpm install --frozen-lockfile
+pnpm run typecheck
+pnpm run lint
+pnpm test
+pnpm start
+```
+
+Keep Metro running, then use `pnpm android` in another mobile terminal to install
+on an Android emulator/device. On macOS, run `bundle install` once from `mobile/`,
+then `bundle exec pod install --project-directory=ios` before `pnpm ios`.
+The native projects are checked in; do not initialize a replacement app over them.
+
+`pnpm run build:android` builds the debug APK and `pnpm run test:android` runs the
+Android JVM adapters. On macOS, `pnpm run build:ios` performs an unsigned debug
+build. CI requires both platform builds as well as typecheck, lint and tests.
+Unsigned/debug builds do not validate release signing or real-camera behavior.
+
+The app uses strict TypeScript, function components and hooks, Hermes, and React
+Native's New Architecture. Codegen TurboModule specs define the capture and secure
+storage boundary. Camera lifecycle, ARCore/ARKit, and device-backed secrets remain
+native; the JS layer owns UI and home-scoped coordination. Preserve accessibility,
+safe areas, background cleanup and bounded queues when extending it. See the
+[official environment setup](https://reactnative.dev/docs/set-up-your-environment)
+and [TurboModule guide](https://reactnative.dev/docs/turbo-native-modules-introduction).
 
 Android requests camera permission only when mapping starts. iOS declares
 camera and local-network use in `Info.plist`.
 
 ## Sign in and select a property
 
-1. Open the app and enter the account email and password.
-2. Enter the TOTP code when the server requests two-factor verification.
-3. Choose a property from **Your properties**.
-4. Pull to refresh or use the refresh action if a new CLI-created home is not
-   yet visible.
+1. While signed out, choose **Change coordinator** if the address needs
+   updating. Check **HTTPS address** and choose **Use this coordinator**.
+   Each coordinator keeps its own local pairings and saved passes.
+2. Enter your email and password. Supply an authenticator code when requested.
+3. Select the property. Choose **Refresh properties** to find a new home.
 
 Owners, Managers, and Viewers see only homes available through their household
 memberships. Role restrictions are applied by the control plane, not just by
 disabled app buttons.
 
-The selected home opens five views:
+The selected home shows lifecycle, edge state and observation time above four tabs.
+Returning to the foreground refreshes live state once any busy operation finishes.
+When the stream rejects an expired token, an HTTPS authorization check refreshes
+the session; actual property revocation remains an explicit stopped state.
+Owners can request **Shadow** or confirm **Enable automation** when ready.
+Compare the requested mode with the applied one. A queued or rejected change
+does not confirm that the controller switched modes. If the coordinator is
+offline, use **Pause locally** from the bound desktop.
 
-- **Home**: lifecycle, edge state, online cameras, reported lights on, and
-  people counted. Owners can complete the readiness review to enable
-  automation or return it immediately to shadow mode.
-- **Lights**: complete fixture list with Actual, Desired, connectivity, zones,
-  last reason, and override mode.
-- **Cameras**: fixed-camera connection, calibration, last frame, inference
-  rate, and cloud-fallback state. Owners can enable or disable encrypted cloud
-  inference per camera through an explicit confirmation.
-- **People**: section counts, indoor/outdoor classification, confirmation or
-  uncertainty, and reconciliation.
-- **Map**: local edge pairing, capture capability, encrypted pending frames,
+- **lights**: fixture list with Reported, Desired, connectivity, zones,
+  observation time, last reason and override mode.
+- **cameras**: connection, calibration, last frame and cloud-inference state.
+  Owners enable encrypted cloud inference through explicit confirmation.
+- **occupancy**: section counts, indoor/outdoor classification, uncertainty
+  and manual reconciliation.
+- **mapping**: local edge pairing, capture capability, encrypted pending frames
   and pass controls.
 
 The app negotiates the binary `lumen.v2.protobuf` runtime stream and reconnects
@@ -67,18 +98,18 @@ that snapshot.
 
 Lifecycle, outside-light classification, and camera cloud-consent actions send
 the snapshot's `expected_config_revision`. A stale view receives a conflict
-rather than overwriting newer configuration; the app refreshes state before
-the operator retries.
+rather than overwriting newer configuration; use **Refresh** before
+retrying the action.
 
 ## Light controls
 
 The app never creates or imports Home Assistant fixtures. Use
-`lumen lights candidates --home <home-id>` against the bound property edge,
-then add each chosen entity explicitly through the CLI/editor flow.
+**Lights → Choose Home Assistant lights** against the bound property edge,
+then add each chosen entity explicitly with **Add fixture**.
 
 For each fixture:
 
-- **Actual** is Home Assistant telemetry:
+- **Reported** is Home Assistant telemetry:
   `on`, `off`, `unknown`, or `unavailable`.
 - **Desired** is LumenSight demand.
 - **Force On** and **Force Off** persist.
@@ -86,7 +117,7 @@ For each fixture:
 - A physical or third-party Home Assistant change appears as an external
   override rather than being immediately reversed.
 
-Classifying a light as **Outside** opens a separate choice:
+Classifying a light as outside reveals a separate inferred-occupancy switch:
 
 - keep inferred outdoor occupancy disabled (default); or
 - allow confirmed blind occupancy in its bounded outdoor-property section to
@@ -95,18 +126,20 @@ Classifying a light as **Outside** opens a separate choice:
 This permission is per fixture. Classifying a backyard does not implicitly
 enable every outdoor light.
 
-Outside inferred occupancy and encrypted cloud inference require Owner access.
+Enabling outside inferred occupancy and changing encrypted cloud inference require Owner access. Managers can disable outside inferred occupancy.
 Managers may perform ordinary device configuration and light control; Viewers
 remain read-only. The server enforces these rules even if a client is modified.
 
 ## Occupancy reconciliation
 
-The **People** view lists each confirmed section and its count. An indoor token
+The **occupancy** view lists each confirmed section and its count. An indoor token
 that loses evidence becomes uncertain after two seconds but stays counted and
 continues to demand eligible zones.
 
 After checking the property, an Owner or Manager may enter the corrected count
-for the section. Reconciliation is audited. Do not clear a count merely because
+for the section. Reconciliation queues a request for the paired edge and is
+audited. The reported count stays unchanged until the edge confirms its state,
+including when the edge is offline or rejects the request. Do not clear a count merely because
 a fixed camera is temporarily offline.
 
 An observed property-exit portal clears outdoor occupancy immediately. A missed
@@ -125,18 +158,16 @@ Prerequisites:
 - an Owner has created a short-lived mobile pairing code on that edge; and
 - the displayed endpoint is the same endpoint the phone will use.
 
-With the CLI already bound by `lumen edge connect-local`, create the code:
+In the desktop workspace, choose **Controller → Bind local edge**, then **Pair a phone**.
 
-```text
-lumen edge mobile-pair --home <home-id>
-```
+In **mapping**:
 
-In **Map**:
-
-1. Choose **Pair Local Edge**.
-2. Enter the exact HTTPS endpoint returned by the CLI, including its port.
+1. Choose **Pair local edge**.
+2. Enter the exact HTTPS endpoint shown on the desktop, including its port. Use a bare origin without a path.
 3. Enter the one-time mobile pairing code.
-4. Compare the app fingerprint with the fingerprint printed by the CLI.
+4. Compare the app fingerprint with the fingerprint shown on the desktop.
+5. Choose **Confirm** only after comparing the complete value;
+   cancelling leaves the code unclaimed and stores no edge session.
 
 The phone creates a persistent Ed25519 device identity in secure storage. It
 requests a challenge, signs:
@@ -148,6 +179,13 @@ lumensight-mobile-pair-v2\0<pairing-id>\0<home-id>\0<challenge>
 and claims a single-use code. Only then does it store the home-scoped capture
 token and endpoint. Android protects these values through Keystore-backed
 AES-GCM; iOS uses device-only Keychain entries.
+An interrupted initial identity write is recovered on the next pairing attempt;
+complete identities and existing home pairings remain intact.
+Background upload reads and pairing replacement commits share a local credential
+queue, so an upload receives an endpoint and token from the same pairing. Network
+requests do not hold that queue; already-started requests keep their original pair.
+Fingerprint confirmation happens before the claim. Pairing and control HTTP
+requests have a 30-second deadline covering both response headers and body.
 
 The mobile token can access capture routes for exactly its paired home. It
 cannot read runtime state, configure devices, control lights, or act as an edge
@@ -175,28 +213,53 @@ disabled.
 
 ## Guided mapping pass
 
-1. Stand at a stable starting point and choose **Start Mapping Pass**.
-2. Move slowly through the property while keeping textured walls, corners,
-   doors, and floor boundaries visible.
-3. Follow the pose/depth quality guidance. Avoid fast turns, featureless walls,
-   and covering the camera.
-4. The app shows real frames captured, encrypted frames pending, and upload
-   state. It does not display a synthetic live room.
-5. Choose **Finish This Pass** when coverage is complete, or **Cancel and
-   Delete Pass** to remove the local spool.
-6. If the edge becomes unavailable, stay on the property network and choose
-   **Retry Upload** later. Closing and reopening the app also resumes the
-   durable pass.
+1. Choose **Check controller**. Verify the base world revision and whether
+   metric depth or a supported fallback is available. Keep the controller
+   paused during mapping. Select **Start mapping pass**.
+2. For an empty first world the pass establishes the origin. When **Three
+   surveyed positions required** appears, use the modeled coordinates of
+   three real rear-lens positions. Separate A and B horizontally by at least
+   1 m. Place C at least 0.5 m to the side of that line.
+3. At each mark, hold the rear camera lens at the measured location. Enter
+   X, height Y and Z in metres, select **Mark position A**, **B** or **C**
+   and stay still until the counter advances. Tracking must be available.
+   The controller checks C independently within 10 cm. A new world revision
+   invalidates an earlier survey.
+4. Move slowly. Keep textured walls, corners and floor boundaries visible.
+   Watch pose, depth and the pending encrypted frame count. Select
+   **Finish this pass** once coverage and any required survey are complete.
+5. Review the sampled geometry, extent, survey check and base revision.
+   Choose **Apply reviewed map** and confirm only if the result matches the
+   property. For a bad pass, use **Discard saved pass**. During capture,
+   **Cancel and delete pass** removes the local spool.
+6. A commit reports the new revision and sync status. Pending or rejected
+   results explain the quality issue and leave the world unchanged. On a
+   disconnect return to the property network and choose **Retry upload**.
+   The phone retains pending encrypted frames across restarts. An expired
+   upload whose acknowledged prefix is missing needs a fresh pass.
+
+Switching properties or signing out finishes the current pass and preserves
+its encrypted pending frames. Selecting the property as an Owner or Manager
+resumes uploads. Selecting it as a Viewer keeps queued captures on the device
+and stops further upload requests. The mapping screen shows the selected property's
+pending count. Switching properties clears unfinished pairing entries.
+Native callbacks from an earlier pass cannot enter a later one.
 
 Android uses ARCore at up to 5 fps when a usable ARCore installation is
-present. It creates a stable pass origin and sends the physical camera pose in
-that right-handed metric frame, unrotated CPU-image intrinsics, JPEG RGB, and
+present. It creates a stable pass origin at the first camera position while
+retaining ARCore's world axes, so initial phone tilt does not tilt the property.
+It sends the physical camera pose in that right-handed metric frame,
+unrotated CPU-image intrinsics, JPEG RGB, and
 Depth API data when supported and available. Metric depth is converted from
 the API's unsigned 16-bit millimeters to tightly packed little-endian float32
 meters. Metadata includes depth dimensions, row size, timestamp, and the
 depth-UV-to-RGB-pixel transform needed when ARCore crops depth relative to the
 CPU image. Transform corners are ordered top-left, top-right, bottom-right,
 then bottom-left.
+
+The edge applies this crop to camera intrinsics before reconstruction. Axial
+depth becomes calibrated ray range in the native adapter. Rotated, sheared,
+reflected, or degenerate crop transforms are rejected explicitly.
 
 Depth from motion can be temporarily unavailable while the user is stationary
 or tracking lacks features. Those individual frames are marked
@@ -205,14 +268,15 @@ ARCore device lacks automatic metric depth, it still sends real world pose,
 intrinsics, and RGB so the edge can apply the gated monocular-depth fallback.
 Only a missing, unsupported, or failed ARCore session moves Android to CameraX
 RGB at up to 5 fps with `pose_confidence=0` and no metric-depth claim.
-Backgrounding pauses the ARCore session and foregrounding resumes the same
-capture pass. iOS uses ARKit world tracking and real scene-depth bytes on
+Backgrounding finishes the current capture pass and preserves its encrypted
+pending frames. Start a new pass when returning to capture. iOS uses ARKit world tracking and real scene-depth bytes on
 supported hardware, with AVFoundation RGB fallback.
 
 Because LumenSight is AR Optional, starting an Android pass can open the system
-installation/update flow for Google Play Services for AR. The pending capture
-continues automatically when the app resumes. If the user declines or setup is
-unavailable, the same pass starts with CameraX RGB fallback instead.
+installation/update flow for Google Play Services for AR. If that system flow
+backgrounds LumenSight, it ends the pending pass just like other background
+transitions. Complete setup, return to the app, and choose **Start mapping pass**
+again. If setup is declined or unavailable, CameraX RGB fallback remains available.
 
 RGB-only data must pass the shared pose and multi-view quality gates. Optional
 Depth Anything V2 Small is an edge-side, operator-supplied, hash-pinned
@@ -229,6 +293,14 @@ with a concrete reason: `rgb_pose_quality_insufficient`,
 
 ## Encrypted durable spool
 
+The schema-3 journal references hashed segments of at most 64 frames. Each
+append or acknowledgement replaces only its affected segment and the journal
+root; the root commits before obsolete files are removed. Recovery validates
+all referenced segments and ciphertext before cleanup. Existing schema-2 journals
+migrate automatically without re-encrypting captures. This local migration is
+forward-only: older apps cannot open schema-3 journals, including drained ones.
+
+
 Each mapping pass has a unique `capture_id`; each frame has a unique
 `frame_id` and strict sequence. Before upload, the app:
 
@@ -239,16 +311,43 @@ Each mapping pass has a unique `capture_id`; each frame has a unique
   and
 - keeps keys outside the journal.
 
-The edge acknowledges the exact capture ID, frame ID, sequence, and ordered
-chunk hashes. The phone deletes a frame only when every value matches. A
+The edge acknowledges the exact home ID, capture ID, frame ID, sequence, and
+ordered chunk hashes, with an explicit `accepted: true`. The phone deletes a
+frame only when every value matches. A
 partial or mismatched acknowledgement leaves the encrypted frame available for
-retry.
+retry. The phone decrypts and verifies one chunk at a time before sending it.
+If a stored chunk fails its integrity check, the app stops the upload and keeps
+the frame. If the edge refuses an individual pass, the app retains it for retry
+and continues uploading other passes for the selected property. Connection and
+authorization failures pause the batch.
+
+Journal writes, frame appends, acknowledgements, and deletion are serialized.
+Frames delivered during camera startup are retained. Finish and cancel wait
+for capture work already in progress; cancel also interrupts pending native
+startup so an AR installation prompt cannot leave the pass stuck.
+
+At most eight native frames wait for encryption. A persistence failure
+interrupts the pass and preserves committed frames rather than skipping a
+sequence. Each local HTTP request has a 30-second total deadline and aborts stalled
+connections so finishing, cancelling, or leaving a property can complete.
+
+Before encoding, native capture reserves a single delivery slot. It releases
+that slot only when JavaScript acknowledges the exact capture and frame IDs,
+so a stalled app cannot accumulate raw frames in the native event queue. This
+receipt does not delete encrypted data: deletion still requires edge acceptance.
+A terminal camera failure finishes the interrupted pass, preserves committed
+frames, and allows a new pass to start; late failures and encoding diagnostics from an older pass/session are ignored.
 
 Raw frames exist in app memory only long enough to enter the encrypted spool.
 They are not uploaded to the cloud control plane. Preview interruption does not
 stop capture.
 
 ## Privacy and troubleshooting
+
+If sign-out reports incomplete local cleanup, choose **Retry sign out** before
+sharing the device. Sign-in stays disabled until account cleanup and capture
+shutdown succeed. If only server sign-out could not be confirmed, the app
+reports that it has signed out locally; this does not block a new sign-in.
 
 - The app performs no facial recognition.
 - The phone is not a permanent occupancy camera.
@@ -266,9 +365,16 @@ If **Mapping unavailable** appears:
 4. confirm the phone is on the property network;
 5. confirm the HTTPS certificate is valid and trusted;
 6. pair again with a fresh mobile code; and
-7. use **Retry Upload** before cancelling, because pending frames remain
+7. use **Retry upload** before cancelling, because pending frames remain
    encrypted on the device.
 
 If account state is stale but mapping is already paired, refresh the home. If
 the cloud is offline, local capture can continue; management state resumes when
 the runtime stream reconnects.
+
+If the edge reports conflicting capture directory identities, stop
+the edge and preserve its capture SQLite database (including WAL/SHM files) and
+entire capture directory together. Investigate a copy, retaining indexed IDs,
+paths, and payload hashes. Do not delete an aliased directory or merge IDs to
+clear the error: it may contain another capture's acknowledged frames. Startup
+stops before cleanup rather than guessing which payload belongs to which ID.

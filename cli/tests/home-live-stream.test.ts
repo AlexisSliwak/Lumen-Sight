@@ -193,6 +193,37 @@ function socketHarness(): {
   };
 }
 
+for (const endpoint of [
+  'https://control.example.test',
+  'https://control.example.test/lumen',
+  'https://control.example.test/lumen/',
+  'http://[::1]:8787/proxy/lumen%20sight/',
+]) {
+  test(`live stream preserves the REST endpoint path for ${endpoint}`, async () => {
+    const harness = socketHarness();
+    const stream = new HomeLiveStream({
+      endpoint,
+      homeId: 'home-1',
+      initialSnapshot: runtimeSnapshot(),
+      accessToken: async () => 'token',
+      fullResync: async () => runtimeSnapshot(),
+      handlers: {onSnapshot: () => undefined},
+      socketFactory: harness.factory,
+    });
+    try {
+      await tick();
+      const connection = harness.connections[0];
+      assert.ok(connection);
+      const expected = new URL(endpoint.replace(/\/+$/u, '') + '/api/v2/homes/home-1/events?after_sequence=1');
+      expected.protocol = expected.protocol === 'https:' ? 'wss:' : 'ws:';
+      assert.equal(connection.url, expected.toString());
+      assert.equal(connection.authorization, 'Bearer token');
+    } finally {
+      stream.stop();
+    }
+  });
+}
+
 test('binary home stream resumes exact sequences and refreshes authentication on reconnect', async () => {
   const harness = socketHarness();
   const states: HomeLiveConnectionState[] = [];
@@ -230,6 +261,12 @@ test('binary home stream resumes exact sequences and refreshes authentication on
   const baseUpdate = runtimeSnapshot(2);
   const updated: RuntimeSnapshot = {
     ...baseUpdate,
+    occupancy: baseUpdate.occupancy.flatMap(section => [
+      {...section, count: 2, confidence: 'uncertain', coverage: 'blind',
+        uncertainCount: 1, coverageUncertain: false, inferredOccupancyEnabled: true},
+      {...section, sectionId: 'courtyard', count: 0, confidence: 'uncertain', coverage: 'partial',
+        uncertainCount: 0, coverageUncertain: true, inferredOccupancyEnabled: false},
+    ]),
     lights: [{
       ...baseUpdate.lights[0]!,
       reportedState: 'on',
@@ -245,6 +282,9 @@ test('binary home stream resumes exact sequences and refreshes authentication on
   assert.equal(snapshots[0]!.eventSequence, 2);
   assert.equal(snapshots[0]!.lights[0]!.reportedState, 'on');
   assert.equal(snapshots[0]!.lights[0]!.entityId, 'light.hall');
+  assert.deepEqual(snapshots[0]?.occupancy.map(o =>
+    [o.count, o.uncertainCount, o.coverageUncertain, o.coverage, o.inferredOccupancyEnabled]),
+    [[2, 1, false, 'blind', true], [0, 0, true, 'partial', false]]);
   assert.ok(states.includes('live'));
 
   harness.sockets[0]!.serverClose(4401);
@@ -322,6 +362,43 @@ test('sequence, revision, and home-scope violations force complete resyncs', asy
   assert.equal(snapshots.at(-1)?.eventSequence, 12);
   assert.match(errors[2]?.message ?? '', /different home/u);
   stream.stop();
+});
+
+test('live zone activity excludes Pending On and preserves Pending Off demand', async () => {
+  const harness = socketHarness();
+  const snapshots: RuntimeSnapshot[] = [];
+  const stream = new HomeLiveStream({
+    endpoint: 'https://control.example.test',
+    homeId: 'home-1',
+    initialSnapshot: runtimeSnapshot(),
+    accessToken: async () => 'access-token',
+    fullResync: async () => { throw new Error('Unexpected resync'); },
+    handlers: {onSnapshot: (snapshot) => snapshots.push(snapshot)},
+    socketFactory: harness.factory,
+  });
+  try {
+    await tick();
+    const socket = harness.sockets[0];
+    assert.ok(socket);
+    socket.open();
+    const cases = [
+      ['off', false], ['turning_on', false], ['on', true], ['pending_off', true],
+    ] as const;
+    for (const [index, [transition, active]] of cases.entries()) {
+      const base = runtimeSnapshot(index + 2);
+      const zone = base.zones[0];
+      assert.ok(zone);
+      const snapshot: RuntimeSnapshot = {
+        ...base, zones: [{...zone, transition, active}],
+      };
+      socket.binary(encodeLiveRuntimeEvent(runtimeEvent(snapshot), snapshot));
+      assert.equal(snapshots.at(-1)?.zones[0]?.transition, transition);
+      assert.equal(snapshots.at(-1)?.zones[0]?.active, active, transition);
+      assert.deepEqual(snapshots.at(-1)?.zones[0]?.reasons, ['blind_occupancy']);
+    }
+  } finally {
+    stream.stop();
+  }
 });
 
 class TestSessionProtector implements SessionProtector {
@@ -411,4 +488,112 @@ test('ManagedHomeClient refreshes an expired token before opening its live socke
     'rotated-refresh',
   );
   stream.stop();
+});
+
+for (const counter of ['eventSequence', 'worldRevision', 'configRevision'] as const) {
+  test(`resync rejects regressing ${counter} and retries HTTP before reopening stream`, async () => {
+    const harness = socketHarness();
+    const initial = runtimeSnapshot(10, 5, 6);
+    const snapshots: RuntimeSnapshot[] = [];
+    const errors: Error[] = [];
+    const stale = {...initial, [counter]: initial[counter] - 1};
+    let attempts = 0;
+    const pending = Promise.withResolvers<RuntimeSnapshot>();
+    const stream = new HomeLiveStream({
+      endpoint: 'https://control.example.test', homeId: 'home-1', initialSnapshot: initial,
+      accessToken: async () => 'token',
+      fullResync: async () => ++attempts === 1 ? stale : pending.promise,
+      handlers: {onSnapshot: value => snapshots.push(value), onError: value => errors.push(value)},
+      socketFactory: harness.factory, reconnectDelayMilliseconds: 1,
+    });
+    try {
+      await tick();
+      harness.sockets[0]!.binary(encodeLiveReady('wrong-home', 10));
+      await delay(15);
+      assert.equal(attempts, 2);
+      assert.equal(harness.sockets.length, 1);
+      assert.equal(snapshots.length, 0);
+      assert.match(errors.at(-1)?.message ?? '', /regressed/);
+      pending.resolve(runtimeSnapshot(12, 6, 7));
+      await delay(15);
+      assert.equal(snapshots.at(-1)?.eventSequence, 12);
+      assert.equal(harness.sockets.length, 2);
+      assert.equal(new URL(harness.connections[1]!.url).searchParams.get('after_sequence'), '12');
+    } finally { stream.stop(); }
+  });
+}
+
+test('failed resync retains HTTP recovery and stop fences its late completion', async () => {
+  const harness = socketHarness();
+  const snapshots: RuntimeSnapshot[] = [];
+  const pending = Promise.withResolvers<RuntimeSnapshot>();
+  let attempts = 0;
+  const stream = new HomeLiveStream({
+    endpoint: 'https://control.example.test', homeId: 'home-1', initialSnapshot: runtimeSnapshot(),
+    accessToken: async () => 'token',
+    fullResync: async () => {
+      if (++attempts === 1) throw new Error('HTTP unavailable');
+      return pending.promise;
+    },
+    handlers: {onSnapshot: value => snapshots.push(value)},
+    socketFactory: harness.factory, reconnectDelayMilliseconds: 1,
+  });
+  await tick();
+  harness.sockets[0]!.binary(encodeLiveReady('wrong-home', 1));
+  await delay(15);
+  assert.equal(attempts, 2);
+  assert.equal(harness.sockets.length, 1);
+  stream.stop();
+  pending.resolve(runtimeSnapshot(9));
+  await delay(15);
+  assert.equal(snapshots.length, 0);
+  assert.equal(harness.sockets.length, 1);
+});
+
+test('an idle viewer expires health and lease independently, without inventing an event or a frame', async t => {
+  const now = Date.parse('2026-07-20T00:00:00Z');
+  t.mock.timers.enable({apis: ['Date', 'setTimeout'], now});
+  const harness = socketHarness();
+  const snapshots: RuntimeSnapshot[] = [];
+  const stream = new HomeLiveStream({
+    endpoint: 'https://control.example.test', homeId: 'home-1',
+    initialSnapshot: runtimeSnapshot(), accessToken: async () => 'token',
+    fullResync: async () => { throw new Error('No resync required.'); },
+    handlers: {onSnapshot: value => snapshots.push(value)}, socketFactory: harness.factory,
+  });
+  t.after(() => stream.stop());
+  await tick();
+  const socket = harness.sockets[0];
+  assert.ok(socket);
+  socket.open();
+  socket.binary(encodeLiveReady('home-1', 1));
+  const fresh = runtimeSnapshot(2);
+  const updated: RuntimeSnapshot = {
+    ...fresh, lifecycleStatus: 'queued', appliedLifecycle: 'active', appliedConfigRevision: 1,
+    edge: {...fresh.edge, leaseExpiresAt: new Date(now + 70_000).toISOString()},
+    cameras: fresh.cameras.map(camera => ({...camera, lastFrameAt: null,
+      eyeCalibrated: true, cloudInferenceEnabled: true, cloudInferenceActive: true,
+      lastHealthAt: new Date(now).toISOString()})),
+    lights: fresh.lights.map(light => ({...light, managed: true, entityId: 'light.rebound'})),
+  };
+  socket.binary(encodeLiveRuntimeEvent(runtimeEvent(updated), updated));
+  const first = snapshots[0];
+  assert.ok(first);
+  assert.equal(first.home.appliedLifecycle, 'active');
+  assert.equal(first.lifecycleStatus, 'queued');
+  assert.equal(first.cameras[0]?.lastFrameAt, null);
+  assert.equal(first.cameras[0]?.eyeCalibrated, true);
+  assert.equal(first.cameras[0]?.cloudInferenceActive, true);
+  assert.equal(first.lights[0]?.entityId, 'light.rebound');
+  t.mock.timers.tick(59_999);
+  assert.equal(snapshots.length, 1);
+  t.mock.timers.tick(1);
+  assert.equal(snapshots.at(-1)?.cameras[0]?.cloudInferenceActive, null);
+  assert.equal(snapshots.at(-1)?.edge.state, 'online');
+  t.mock.timers.tick(10_000);
+  assert.equal(snapshots.at(-1)?.edge.state, 'offline');
+  assert.equal(snapshots.at(-1)?.eventSequence, 2);
+  stream.stop();
+  t.mock.timers.tick(180_000);
+  assert.equal(snapshots.length, 3);
 });

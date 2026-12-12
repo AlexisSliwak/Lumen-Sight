@@ -56,9 +56,15 @@ export default {
       });
     }
     if (pathname === "/og-v2.png") {
-      const bytes = Uint8Array.from(atob(SOCIAL_CARD), (character) =>
-        character.charCodeAt(0),
-      );
+      let bytes;
+      if (request.method !== "HEAD") {
+        const decoded = atob(SOCIAL_CARD);
+        bytes = new Uint8Array(decoded.length);
+        // Copy binary characters directly without the iterable mapper's overhead.
+        for (let index = 0; index < decoded.length; index++) {
+          bytes[index] = decoded.charCodeAt(index);
+        }
+      }
       return new Response(request.method === "HEAD" ? null : bytes, {
         headers: {
           ...securityHeaders,

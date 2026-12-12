@@ -43,7 +43,7 @@ import {
   type SupportedPlatform,
 } from './services/platform-paths.js';
 import {DirectoryUpdateSource} from './services/update-source.js';
-import {UpdateService, type UpdateState} from './services/update-service.js';
+import {UpdateService} from './services/update-service.js';
 import {lumenVersion, packageRoot} from './runtime.js';
 
 interface JsonOption {
@@ -324,16 +324,6 @@ async function confirmUpdate(dependencies: CliDependencies): Promise<boolean> {
   }
 }
 
-function stateProgressText(state: UpdateState): string | undefined {
-  if (state.status !== 'staging') return undefined;
-  const percentage = state.progress.totalBytes === 0
-    ? 100
-    : Math.round(
-        (state.progress.copiedBytes / state.progress.totalBytes) * 100,
-      );
-  return `Staging v${state.version} · ${percentage}%`;
-}
-
 export function createProgram(
   dependencies: CliDependencies,
   result: {exitCode: number},
@@ -549,13 +539,13 @@ export function createProgram(
       else {
         writeLine(
           dependencies.stdout,
-          `${updated.name} is active; physical automation is enabled.`,
+          `Activation requested for ${updated.name}; current property state: ${updated.lifecycle}.`,
         );
       }
     });
   home
     .command('shadow')
-    .description('immediately stop physical automation while retaining live decisions')
+    .description('request shadow mode while retaining live decisions')
     .option('--home <id>', 'home id')
     .option('--json', 'emit machine-readable JSON')
     .action(async (options: ManagedOptions) => {
@@ -567,7 +557,7 @@ export function createProgram(
       else {
         writeLine(
           dependencies.stdout,
-          `${updated.name} is in shadow mode; physical commands are disabled.`,
+          `Shadow mode requested for ${updated.name}; current property state: ${updated.lifecycle}.`,
         );
       }
     });
@@ -1113,12 +1103,12 @@ export function createProgram(
     .option('--home <id>', 'home id')
     .option('--json', 'emit machine-readable JSON')
     .action(async (sectionId: string, options: ManagedOptions) => {
-      const section = await controlPlane(dependencies).clearOccupancy(
+      const receipt = await controlPlane(dependencies).clearOccupancy(
         sectionId,
         options.home,
       );
-      if (options.json) writeJson(dependencies.stdout, section);
-      else writeLine(dependencies.stdout, occupancyLine(section));
+      if (options.json) writeJson(dependencies.stdout, receipt);
+      else writeLine(dependencies.stdout, `Occupancy reconciliation queued for ${receipt.sectionId} (${receipt.requestId}).`);
     });
 
   program
@@ -1179,8 +1169,9 @@ export function createProgram(
           return confirmed;
         },
         onState: (state) => {
-          const progress = stateProgressText(state);
-          if (progress && progress !== lastProgress) {
+          if (state.status !== 'staging') return;
+          const progress = updateStatusText(state);
+          if (progress !== lastProgress) {
             lastProgress = progress;
             writeLine(dependencies.stdout, progress);
           }

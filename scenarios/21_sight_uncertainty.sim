@@ -1,0 +1,50 @@
+# A failed sensor cannot turn on a light or refresh a loss timer forever.
+world min=0,0,0 max=8,3,5
+config sight_hold=6s
+camera id=hall pos=0.5,2,2
+zone id=desk min=5,1.2,1.5 max=6,1.7,2.5 on_ms=100 off_ms=500
+
+at 0 observe camera=hall pos=2,0,2 sight=unknown
+at 0 expect tracks=1 sight=desk:uncertain light=desk:off
+at 100 observe camera=hall pos=2,0,2 sight=reachable eye=2,1.6,2 error_m=0.05
+at 100 expect light=desk:pending_on
+at 200 frame missing=true
+at 200 expect sight=desk:uncertain light=desk:off
+at 300 observe camera=hall pos=2,0,2 sight=reachable eye=2,1.6,2 error_m=0.05
+at 400 observe camera=hall pos=2,0,2 sight=reachable eye=2,1.6,2 error_m=0.05
+at 400 expect command=desk:on
+at 500 frame missing=true
+at 500 expect tracks=0 sight=desk:uncertain light=desk:pending_off
+at 1s observe camera=hall pos=2,0,2 sight=unknown
+at 1s expect tracks=1 sight=desk:uncertain light=desk:pending_off
+at 6499 frame missing=true
+at 6499 expect light=desk:pending_off
+at 6500 observe camera=hall pos=2,0,2 sight=reachable eye=2,1.6,2 error_m=0.05
+at 6500 expect light=desk:on sight=desk:clear
+at 6600 frame missing=true
+at 12000 frame missing=true
+at 12600 frame missing=true
+at 12600 expect command=desk:off sight=desk:uncertain light=desk:off
+at 12700 observe camera=hall pos=2,0,2 sight=reachable eye=2,1.6,2 error_m=0.05
+at 12800 observe camera=hall pos=2,0,2 sight=reachable eye=2,1.6,2 error_m=0.05
+at 12800 expect command=desk:on
+at 12900 frame missing=true
+at 13000 frame
+at 13000 expect sight=desk:empty light=desk:pending_off
+at 13400 frame
+at 13400 expect sight=desk:empty light=desk:off command=desk:off
+
+# A working camera can still prove visibility under partial coverage. Looking
+# away cannot prove that the person seen by a missing camera also looked away.
+at 14s frame missing=true
+at 14s observe camera=hall pos=2,0,2 sight=reachable eye=2,1.6,2 error_m=0.05
+at 14100 frame missing=true
+at 14100 observe camera=hall pos=2,0,2 sight=reachable eye=2,1.6,2 error_m=0.05
+at 14100 expect sight=desk:clear light=desk:on command=desk:on
+at 14200 frame missing=true
+at 14200 observe camera=hall pos=2,0,2 gaze=-1,0,0 sight=in_view eye=2,1.6,2 error_m=0.05
+at 14200 expect sight=desk:uncertain light=desk:pending_off
+at 14700 frame missing=true
+at 14700 expect light=desk:pending_off
+at 20200 frame missing=true
+at 20200 expect light=desk:off command=desk:off

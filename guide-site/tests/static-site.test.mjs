@@ -7,6 +7,35 @@ import { fileURLToPath } from "node:url";
 
 const root = new URL("../", import.meta.url);
 
+test("generated worker serves exact image bytes without decoding HEAD requests", async (t) => {
+  const worker = (await import("../dist/server/index.js")).default;
+  const original = await readFile(new URL("public/og-v2.png", root));
+  const decode = t.mock.method(globalThis, "atob");
+  const request = (path, method = "GET") => worker.fetch(
+    new Request(`https://guide.test${path}`, { method }),
+  );
+  const head = await request("/og-v2.png", "HEAD");
+  assert.equal(head.status, 200);
+  assert.equal((await head.arrayBuffer()).byteLength, 0);
+  assert.equal(decode.mock.callCount(), 0, "HEAD must not materialize the image");
+  for (const path of ["/", "/missing"]) {
+    const response = await request(path, "HEAD");
+    assert.equal(response.status, path === "/" ? 200 : 404);
+  }
+  assert.equal(decode.mock.callCount(), 0, "other routes must not decode the image");
+  // Preserve the worker's existing behavior for non-HEAD methods as well.
+  for (const method of ["GET", "GET", "POST"]) {
+    const response = await request("/og-v2.png", method);
+    assert.equal(response.status, 200);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), original);
+    assert.deepEqual([...response.headers], [...head.headers]);
+  }
+  assert.equal(head.headers.get("content-type"), "image/png");
+  assert.equal(head.headers.get("cache-control"), "public, max-age=86400");
+  assert.equal(head.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(head.headers.get("x-frame-options"), "DENY");
+});
+
 test("builds a complete static Light Engine walkthrough", async () => {
   const [html, css, script, threeModule, packageText, appPackageText, edgeEnv, ownerSetup] = await Promise.all([
     readFile(new URL("dist/index.html", root), "utf8"),
@@ -41,21 +70,20 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /Build it\. Scan it\.<br><em>Simulate everything\.<\/em>/);
   assert.match(html, /id="run-local"/);
   assert.match(html, /Ten explicit gates/);
-  assert.match(html, /pnpm dev -- &lt;command&gt;/);
-  assert.match(html, /A clone does not put <code>lumen<\/code> on PATH/);
+  assert.match(html, /Open LumenSight Editor from your applications menu/);
+  assert.doesNotMatch(html, /pnpm dev --|<code>lumen (?:login|homes|edge|lights|cameras|editor|doctor)/);
+
   assert.match(html, /pnpm@11\.5\.1/);
   assert.match(html, /docker compose -f server\/docker-compose\.yml up --build -d/);
-  assert.match(html, /pnpm run owner:setup/);
-  assert.match(html, /Owner created and TOTP verified/);
-  assert.match(html, /homes create --name &quot;Main property&quot; --json/);
-  assert.match(html, /\$created = pnpm dev -- homes create/);
-  assert.match(html, /ConvertFrom-Json/);
-  assert.match(html, /already selects the home and creates its initial pairing code/);
+  for (const step of ["Change server", "Create owner account", "Verify enrollment", "Account → Sign in", "Create property", "Generate edge code"]) {
+    assert.ok(html.includes(step), step);
+  }
+
   assert.match(html, /lifecycle is <code>draft<\/code>/);
-  assert.match(html, /pnpm dev -- home shadow --home/);
+  assert.match(html, /Use shadow mode/);
   assert.match(html, /trusted HTTPS\/WSS/);
-  assert.match(html, /pnpm dev -- editor --home/);
-  assert.match(html, /flutter run --dart-define=LUMEN_API_ENDPOINT/);
+  assert.match(html, /Open property model/);
+  assert.match(html, /mobile\/src\/config\.ts/);
   assert.match(html, /docker compose --env-file edge\/\.env -f edge\/compose\.yaml/);
   assert.match(html, /pnpm run test:e2e:rollout/);
   assert.match(html, /LUMEN_SIGNING_SECRET/);
@@ -70,12 +98,10 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.doesNotMatch(canonicalRunbook, /control\.example\.com|edge\.home\.arpa/);
   assert.match(html, /id="quickstart"/);
   assert.match(html, /Home creation is intentionally empty/);
-  assert.match(html, /lumen edge release --home/);
-  assert.match(html, /lumen edge home-assistant/);
-  assert.match(html, /\{base_url, access_token\}/);
-  assert.match(html, /lumen home activate --home/);
-  assert.match(html, /lumen home shadow --home/);
-  assert.match(html, /lumen cameras cloud-inference/);
+  for (const action of ["Release edge", "Bind local edge", "Connect Home Assistant", "Activate automation", "Use shadow mode", "Allow cloud inference"]) {
+    assert.ok(html.includes(action), action);
+  }
+
   assert.match(html, /expected_config_revision/);
   assert.match(html, /expires after 30 days/);
   assert.match(html, /\/mobile-sessions/);
@@ -101,24 +127,13 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /x64 or ARM64/);
   assert.match(html, /private Node runtime/);
   assert.match(html, /do not need pnpm, CMake, vcpkg, or a compiler/);
-  assert.match(html, /lumen status \[--json\]/);
-  assert.match(html, /lumen doctor \[--json\]/);
-  assert.match(html, /never builds the source tree/);
-  assert.match(html, /Choose Guide/);
+  for (const action of ["Installation diagnostics", "Open operator guide", "Stop guide", "Check for updates", "Open update installer"]) {
+    assert.ok(html.includes(action), action);
+  }
   assert.match(html, /127\.0\.0\.1/);
-  assert.match(html, /persistent green/);
-  assert.match(html, /Guide running · address/);
-  assert.match(html, /choose <code>Stop Guide<\/code> to stop it/i);
-  assert.match(html, /processes it owns/);
+  assert.match(html, /never builds the source tree/);
+
   assert.match(html, /avoiding incompatible DLLs from <code>PATH<\/code>/);
-  assert.match(
-    html,
-    new RegExp(
-      `Already at the latest version · v${packageVersion.replaceAll(".", "\\.")}`,
-    ),
-  );
-  assert.match(html, /Update to vX\.Y\.Z/);
-  assert.match(html, /every 60 seconds/);
   assert.match(html, /%ProgramData%\\LumenSight\\UpdateFeed/);
   assert.match(html, /\/Library\/Application Support\/LumenSight\/UpdateFeed/);
   assert.match(html, /\/var\/lib\/lumensight\/update-feed/);
@@ -129,10 +144,18 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /signed\/notarized platform packages/);
   assert.match(html, /intentionally unsigned/);
   assert.match(html, /START WALKTHROUGH/);
-  assert.match(html, /Finish This Pass/);
+  assert.match(html, /Finish this pass/);
+  for (const step of [
+    "Light study", "Set up this computer", "Reconnect this computer", "Request Shadow",
+    "Pause locally", "Use this coordinator", "Apply reviewed map", "Retry upload",
+    "SHA256SUMS", "Nightly", "Railway", "three raised points",
+  ]) {
+    assert.ok(html.includes(step), step);
+  }
+  assert.doesNotMatch(canonicalRunbook, /set the control-plane origin in|cp edge\/\.env\.example/);
   assert.match(html, /FULL-QUALITY FRAMES ARE SAFE ON THIS DEVICE/);
-  assert.match(html, /flutter pub get/);
-  assert.match(html, /flutter run/);
+  assert.match(html, /pnpm install --frozen-lockfile/);
+  assert.match(html, /pnpm start/);
   assert.match(html, /Current scope:/);
   assert.match(html, /Camera pixels, production pairing credentials/);
   assert.match(html, /lumen_editor_native/);
@@ -173,7 +196,9 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /LIGHT ON.*LIGHT OFF/s);
   assert.match(html, /bottom deterministic timeline/i);
   assert.match(html, /0\.25x.*0\.5x.*1x.*2x.*4x/s);
-  assert.match(html, /play, pause, resume, seek, reset, step/i);
+  assert.match(html, /play, pause, resume, seek, reset, and select/i);
+  assert.match(html, /Drag <b>Playhead<\/b> to seek to a time/);
+  assert.doesNotMatch(html, /Step one virtual frame|jump between keyframes|Previous keyframe|Next keyframe/);
   assert.match(html, /fixed 120 Hz virtual steps/);
   assert.match(html, /paths\.lvp/);
   assert.match(html, /Schema v2/);
@@ -316,7 +341,8 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(script, /new THREE\.TubeGeometry/);
   assert.match(script, /createStaticThreeScene/);
   assert.ok(threeModule.length > 300_000, "bundled Three.js module must be present");
-  assert.doesNotMatch(html + css + script, /codex-preview|database|Sign in/);
+  assert.doesNotMatch(html + css + script, /codex-preview|database/);
+  assert.doesNotMatch(html, /<form[^>]*action=[^>]*auth|type="password"/i);
 });
 
 test("contains only local static assets and no application backend", async () => {
@@ -346,7 +372,7 @@ test("serves the guide privately and reports its actual address", async () => {
 
   const child = spawn(
     process.execPath,
-    [fileURLToPath(new URL("scripts/serve.mjs", root)), "dist"],
+    [fileURLToPath(new URL("scripts/serve.mjs", root))],
     {
       cwd: fileURLToPath(root),
       env: {...process.env, PORT: String(occupiedAddress.port)},
@@ -403,6 +429,14 @@ test("serves the guide privately and reports its actual address", async () => {
     const response = await fetch(url);
     assert.equal(response.status, 200);
     assert.match(await response.text(), /Light Engine/);
+    const imageHead = await fetch(url + "/og-v2.png", {method: "HEAD"});
+    assert.equal(imageHead.status, 200);
+    assert.equal(imageHead.headers.get("content-type"), "image/png");
+    assert.equal((await imageHead.arrayBuffer()).byteLength, 0);
+    const imageGet = await fetch(url + "/og-v2.png");
+    assert.equal(imageGet.headers.get("content-type"), imageHead.headers.get("content-type"));
+    assert.deepEqual(Buffer.from(await imageGet.arrayBuffer()), await readFile(new URL("public/og-v2.png", root)));
+
     const threeModule = await fetch(`${url}/vendor/three.module.min.js`);
     const threeCore = await fetch(`${url}/vendor/three.core.min.js`);
     assert.equal(threeModule.status, 200);

@@ -82,6 +82,8 @@ struct VoxelKey {
     auto operator<=>(const VoxelKey&) const = default;
 };
 
+[[nodiscard]] std::string voxelObjectId(const VoxelKey& key);
+
 struct VoxelAddress {
     VoxelKey key;
     std::int32_t localX{};
@@ -98,10 +100,14 @@ struct VoxelCell {
     std::uint64_t lastObservedRevision{};
     Provenance provenance{Provenance::Reconstructed};
     bool locked{};
+
+    [[nodiscard]] bool operator==(const VoxelCell&) const = default;
 };
 
 struct SurfacePrimitive {
     std::string id;
+    // Planar outline with finite nonzero signed area. Spatial queries use
+    // even-odd containment, including concave outlines and either winding.
     std::vector<Vec3> vertices;
     Vec3 normal;
     Material material{Material::Solid};
@@ -111,17 +117,23 @@ struct SurfacePrimitive {
     bool dynamic{};
     bool active{true};
     bool locked{};
+
+    [[nodiscard]] bool operator==(const SurfacePrimitive&) const = default;
 };
 
 struct PersonPathKeyframe {
     std::int64_t atNs{};
     Vec3 positionOffset;
     Vec3 gazeDirection{0.0, 0.0, 1.0};
+
+    [[nodiscard]] bool operator==(const PersonPathKeyframe&) const = default;
 };
 
 struct PersonPath {
     std::vector<PersonPathKeyframe> keyframes;
     bool loop{};
+
+    [[nodiscard]] bool operator==(const PersonPath&) const = default;
 };
 
 struct EvaluatedPersonPose {
@@ -148,6 +160,8 @@ struct SpatialEntity {
     std::optional<PersonPath> personPath{};
 
     [[nodiscard]] Aabb currentBounds() const;
+
+    [[nodiscard]] bool operator==(const SpatialEntity&) const = default;
 };
 
 [[nodiscard]] bool validatePersonPath(
@@ -189,7 +203,7 @@ private:
 
 struct SpatialWorld {
     std::string id{"untitled"};
-    double baseVoxelSizeM{kBaseVoxelSizeM};
+    double baseVoxelSizeM{kBaseVoxelSizeM}; // The persisted grid must remain 0.05m.
     std::map<VoxelKey, VoxelCell> voxels;
     std::map<std::string, SurfacePrimitive> surfaces;
     std::map<std::string, SpatialEntity> entities;
@@ -289,12 +303,7 @@ public:
     void reset(SpatialWorld world);
 
 private:
-    struct Entry {
-        WorldSnapshot snapshot;
-        WorldTransaction transaction;
-    };
-
-    std::vector<Entry> history_;
+    std::vector<WorldSnapshot> history_;
     std::size_t cursor_{};
 };
 
@@ -305,6 +314,8 @@ struct SpatialHit {
     std::string objectId;
     Material material{Material::Solid};
     bool dynamic{};
+    // Exact grid identity for voxel hits; absent for surfaces and entities.
+    std::optional<VoxelKey> voxelKey{};
 };
 
 class ISpatialQuery {
@@ -324,11 +335,15 @@ public:
         const Vec3& start, const Vec3& end,
         const std::vector<std::string>& ignoredObjects = {}) const override;
     [[nodiscard]] bool occupied(const Vec3& point) const override;
+    // Geometry-only query for adapters that evaluate entity poses separately.
+    [[nodiscard]] std::optional<SpatialHit> firstGeometryHit(
+        const Vec3& start, const Vec3& end,
+        const std::vector<std::string>& ignoredObjects = {}) const;
 
 private:
     struct CompiledVoxel {
         Aabb bounds;
-        std::string id;
+        VoxelKey key;
         Material material{Material::Solid};
     };
 
@@ -339,8 +354,18 @@ private:
         bool dynamic{};
     };
 
+    struct CompiledVoxelNode {
+        Aabb bounds;
+        std::size_t first{};
+        std::size_t count{};
+        std::size_t endNode{};
+    };
+
+    void compileVoxelRange(std::size_t first, std::size_t count);
+
     WorldSnapshot snapshot_;
     std::vector<CompiledVoxel> occupiedVoxels_;
+    std::vector<CompiledVoxelNode> voxelNodes_;
     std::vector<const SurfacePrimitive*> activeSurfaces_;
     std::vector<CompiledEntity> activeEntities_;
 };
@@ -348,6 +373,10 @@ private:
 [[nodiscard]] VoxelAddress addressFor(
     const Vec3& point, PrecisionLevel precision = PrecisionLevel::Base);
 [[nodiscard]] Aabb voxelBounds(const VoxelKey& key);
+// Compile once per snapshot. Adjacent occupied cells in a chunk row share an
+// obstacle only when their material matches; unobserved gaps remain clear.
+[[nodiscard]] std::vector<Obstacle> occupiedVoxelObstacles(const SpatialWorld& world);
+[[nodiscard]] Obstacle obstacleForSurface(const SurfacePrimitive& surface);
 [[nodiscard]] bool validateSurface(const SurfacePrimitive& surface, std::string& reason);
 [[nodiscard]] bool validateManagedConfiguration(
     const SpatialWorld& world, std::string& reason);

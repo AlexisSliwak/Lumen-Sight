@@ -3,28 +3,32 @@
 This directory contains the backend-free guide packaged with LumenSight 0.9.0.
 It is part of the root repository; do not create a nested Git repository.
 
-For guide development:
+For guide development, run these commands from `guide-site/`.
 
-```powershell
+```bash
+pnpm install --frozen-lockfile
 pnpm test
 pnpm run dev
 ```
+
+`pnpm run dev` rebuilds and serves `dist/`, including the local vendor modules.
+Restart it after editing source files to rebuild the served guide.
 
 `pnpm test` builds the reviewed HTML, CSS, JavaScript, and image into `dist/`,
 then validates content, accessibility hooks, local-only assets, private
 loopback serving, and automatic fallback from an occupied port. The build uses
 Node.js built-ins and makes no network request.
+The generated HTTP handler leaves image data undecoded for HEAD requests and
+copies decoded image bytes directly for body responses, without a persistent
+binary cache. The local development and packaged servers also answer HEAD
+from file metadata without reading the asset body.
 
-Operators do not run these pnpm commands. The installed CLI action **Guide**
-serves the packaged `dist/` directory on `127.0.0.1`, opens the browser, and
-returns to the dashboard. The dashboard shows the active loopback address;
-**Stop Guide** ends the owned process. CLI shutdown stops only children it
-owns.
+Open **Application → Open operator guide** in LumenSight. The workspace serves the packaged guide on loopback and opens it in the browser. **Stop guide** closes the local server.
 
 The 0.9 guide covers:
 
 - a ten-gate ordered local source runbook for prerequisites, pnpm restore, the
-  control-plane backend, CLI, Linux edge, native editor, Flutter app, device
+  control-plane backend, desktop workspace, Linux edge, native editor, React Native app, device
   commissioning, per-step environment values and success criteria, health
   checks, verification, and clean shutdown;
 - focused, keyboard-accessible Layout, Path, and Live State editor views that
@@ -32,8 +36,9 @@ The 0.9 guide covers:
   Three.js WebGL model with orbit and zoom controls;
 - Three.js world and elevation diagrams that replace every perspective-styled
   3D mockup in the guide with geometry rendered in a shared coordinate system;
-- multi-home account, CLI, edge, mobile, and editor operation;
-- stdin-only, property-local Home Assistant setup, explicit candidate
+- the Electron workspace, private services, Railway deployments and property setup,
+  including protected controller reconnection and local pause during outages;
+- private, property-local Home Assistant setup, explicit candidate
   selection, and actual-versus-desired state;
 - ONVIF/RTSP fixed cameras and phone-assisted calibration;
 - blind indoor occupancy, property/backyard exits, and outside-light opt-in;
@@ -42,7 +47,8 @@ The 0.9 guide covers:
   import;
 - deterministic empty managed-home seeds and edge-authoritative, offline-safe
   world revisions;
-- local Ed25519 mobile pairing and encrypted resumable mapping;
+- local Ed25519 mobile pairing, three-point survey, encrypted resumable mapping
+  and explicit approval of a reviewed candidate;
 - shadow-mode review and safe activation;
 - the established spatial editor, graphics, path, and scenario workflows; and
 - Railway/local Compose deployment and privacy boundaries.
@@ -52,12 +58,14 @@ remote JavaScript. It never receives camera frames, credentials, or runtime
 state.
 
 LumenSight desktop installers include the private Node 24 runtime, compiled
-Commander/Ink CLI, native tools, runtime libraries, and this prebuilt guide.
+desktop services, native tools, runtime libraries, and this prebuilt guide.
 They do not include compilers, CMake, vcpkg, source trees, or development
 dependencies.
 
-The repository's desktop update feed is still a local unsigned emulator.
-Before installer handoff, the CLI rechecks its schema-versioned manifest,
+The [release workflow](../docs/releases.md) produces separate stable and
+nightly Electron archives. Verify `SHA256SUMS` and `build.json` from the
+same GitHub release. The separate native editor uses an unsigned local feed.
+Before installer handoff, the app rechecks its schema-versioned manifest,
 takes a single-update lock, stages into the OS-standard user cache, and
 verifies declared size and SHA-256. Public updates require signed manifests
 and signed/notarized packages.

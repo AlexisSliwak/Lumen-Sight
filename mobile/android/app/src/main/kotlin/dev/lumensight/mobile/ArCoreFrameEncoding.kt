@@ -1,9 +1,14 @@
 package dev.lumensight.mobile
 
+import com.google.ar.core.Pose
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 internal object ArCoreFrameEncoding {
+    // Fix the origin at the first camera position without making the phone's
+    // initial pitch/roll the axes of the reconstructed property.
+    fun passOrigin(cameraPose: Pose): Pose = cameraPose.extractTranslation()
+
     fun depthMillimetersToFloatMeters(
         width: Int,
         height: Int,

@@ -2,6 +2,7 @@ name: Mobile Capture CI
 
 on:
   workflow_dispatch:
+  workflow_call:
   push:
     paths:
       - "mobile/**"
@@ -13,8 +14,15 @@ on:
       - "protocol/**"
       - ".github/workflows/mobile.yml"
 
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  flutter:
+  react-native:
     strategy:
       fail-fast: false
       matrix:
@@ -26,23 +34,51 @@ jobs:
     runs-on: ${{ matrix.os }}
     defaults:
       run:
+        shell: bash
         working-directory: mobile
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          channel: stable
-          flutter-version: "3.44.7"
-          cache: true
-      - run: flutter pub get
-      - run: flutter analyze
-      - run: flutter test
+          node-version: 24
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.5.1
+      - name: Set up Java
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        if: matrix.platform == 'android'
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      - name: Set up Ruby
+        if: matrix.platform == 'ios'
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+          working-directory: mobile
+      - name: Install the exact Android SDK packages
+        if: matrix.platform == 'android'
+        run: sdkmanager --package_file=android/sdk-packages.txt
+      - run: pnpm install --frozen-lockfile
+      - name: Audit mobile dependencies
+        if: matrix.platform == 'android'
+        run: pnpm audit --audit-level high
+      - run: pnpm run typecheck
+      - run: pnpm run lint
+      - run: pnpm test
       - name: Build Android
         if: matrix.platform == 'android'
-        run: flutter build apk --debug
+        run: pnpm run build:android
       - name: Test Android JVM adapters
         if: matrix.platform == 'android'
-        run: ./android/gradlew -p android testDebugUnitTest
+        run: pnpm run test:android
+      - name: Install iOS pods
+        if: matrix.platform == 'ios'
+        run: bundle exec pod install --project-directory=ios
       - name: Build iOS without signing
         if: matrix.platform == 'ios'
-        run: flutter build ios --debug --no-codesign
+        run: pnpm run build:ios

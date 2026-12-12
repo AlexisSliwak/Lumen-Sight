@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {mkdtemp, readFile, rm, stat} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm, stat, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, test} from 'node:test';
@@ -9,10 +9,49 @@ import {
 } from '../services/control-plane.js';
 import {
   SessionStore,
+  type CliSession,
   type SessionProtector,
 } from '../services/session-store.js';
 
 const roots: string[] = [];
+
+for (const operation of ['login', 'bind'] as const) {
+test(`cross-client logout fences pending ${operation} credential publication`, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-pending-identity-'));
+  roots.push(root);
+  const path = join(root, 'session.json');
+  const sessions = new SessionStore(path, new TestSessionProtector());
+  await sessions.save({endpoint: 'https://control.test', tokens: {
+    accessToken: 'old', refreshToken: 'old-refresh',
+    accessTokenExpiresAt: '2099-01-01T00:00:00Z', refreshTokenExpiresAt: '2099-01-01T00:00:00Z',
+  }});
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const client = new HttpControlPlaneClient({endpoint: 'https://control.test', sessionStore: sessions,
+    fetchImplementation: async (input) => {
+      const url = String(input);
+      if (url.endsWith('/auth/device/token') || url.startsWith('https://edge.test')) {
+        entered.resolve(); await resume.promise;
+        return operation === 'login' ? jsonResponse({access_token: 'new', refresh_token: 'new-refresh',
+          access_token_expires_at: '2099-01-01T00:00:00Z', refresh_token_expires_at: '2099-01-01T00:00:00Z'})
+          : jsonResponse({homes: [{id: 'home-1', config_revision: 0}]});
+      }
+      return jsonResponse({id: 'home-1', role: 'owner'});
+    }});
+  const pending = assert.rejects(operation === 'login'
+    ? client.pollDeviceLogin({deviceCode: 'device', userCode: 'user', verificationUri: 'https://control.test', interval: 1, expiresIn: 60})
+    : client.connectLocalEdge('home-1', 'https://edge.test', 'private-edge-token'), /no longer active|session changed/);
+  await entered.promise;
+  await new HttpControlPlaneClient({endpoint: client.endpoint,
+    sessionStore: new SessionStore(path, new TestSessionProtector()),
+    fetchImplementation: async () => jsonResponse({})}).logout();
+  resume.resolve();
+  await pending;
+  const result = await sessions.load(client.endpoint);
+  assert.equal(result.tokens, undefined);
+  assert.equal(result.localEdges, undefined);
+});
+}
 
 class TestSessionProtector implements SessionProtector {
   readonly protection = 'windows-dpapi-current-user' as const;
@@ -45,6 +84,252 @@ function jsonResponse(value: unknown, status = 200): Response {
     headers: {'content-type': 'application/json'},
   });
 }
+
+for (const replacement of ['login', 'logout-login', 'rotation'] as const) {
+test(`a delayed unauthorized mutation preserves account identity across ${replacement}`, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-retry-account-'));
+  roots.push(root);
+  const path = join(root, 'session.json');
+  const endpoint = 'https://control.example.test';
+  const sessions = new SessionStore(path, new TestSessionProtector());
+  await sessions.save({endpoint, authGeneration: 'account-a', tokens: {
+    accessToken: 'account-a', refreshToken: 'account-a-refresh',
+    accessTokenExpiresAt: '2099-01-01T00:00:00Z', refreshTokenExpiresAt: '2099-01-01T00:00:00Z',
+  }});
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const authorizations: (string | null)[] = [];
+  const keys: (string | null)[] = [];
+  const client = new HttpControlPlaneClient({endpoint, sessionStore: sessions,
+    fetchImplementation: async (_input, init) => {
+      authorizations.push(new Headers(init?.headers).get('authorization'));
+      keys.push(new Headers(init?.headers).get('idempotency-key'));
+      if (authorizations.length === 1) {
+        entered.resolve(); await release.promise;
+        return jsonResponse({error: {code: 'expired', message: 'Expired'}}, 401);
+      }
+      return jsonResponse({home_id: 'same-account-home'});
+    }});
+  const work = client.createHome({name: 'Account A intended home'});
+  const settled = replacement === 'rotation' ? work : assert.rejects(work, /session changed/);
+  await entered.promise;
+  const otherStore = new SessionStore(path, new TestSessionProtector());
+  if (replacement === 'rotation') {
+    await otherStore.update(endpoint, session => ({...session, tokens: {
+      accessToken: 'account-a-rotated', refreshToken: 'account-a-refresh-rotated',
+      accessTokenExpiresAt: '2099-01-01T00:00:00Z', refreshTokenExpiresAt: '2099-01-01T00:00:00Z',
+    }}));
+  } else {
+    const other = new HttpControlPlaneClient({endpoint, sessionStore: otherStore,
+      fetchImplementation: async () => jsonResponse({access_token: 'account-b', refresh_token: 'account-b-refresh',
+        access_token_expires_at: '2099-01-01T00:00:00Z', refresh_token_expires_at: '2099-01-01T00:00:00Z'})});
+    if (replacement === 'logout-login') await other.logout();
+    await other.pollDeviceLogin({deviceCode: 'device', userCode: 'user', verificationUri: endpoint, interval: 1, expiresIn: 30});
+  }
+  release.resolve();
+  await settled;
+  assert.deepEqual(authorizations, replacement === 'rotation'
+    ? ['Bearer account-a', 'Bearer account-a-rotated'] : ['Bearer account-a']);
+  if (replacement === 'rotation') assert.equal(keys[0], keys[1]);
+});
+}
+
+for (const boundary of ['expired-preflight', 'retry-load'] as const) {
+test(`account changes at the ${boundary} await boundary cannot adopt replacement credentials`, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-retry-boundary-'));
+  roots.push(root);
+  const endpoint = 'https://control.example.test';
+  const replacement: CliSession = {endpoint, authGeneration: 'account-b', tokens: {
+    accessToken: 'account-b', refreshToken: 'account-b-refresh',
+    accessTokenExpiresAt: '2099-01-01T00:00:00Z', refreshTokenExpiresAt: '2099-01-01T00:00:00Z',
+  }};
+  class SwitchingStore extends SessionStore {
+    reads = 0;
+    override async load(fallback: string): Promise<CliSession> {
+      const previous = await super.load(fallback);
+      this.reads++;
+      if (boundary === 'expired-preflight' && this.reads === 1) {
+        await super.save(replacement);
+        return previous;
+      }
+      if (boundary === 'retry-load' && this.reads === 3) {
+        await super.save(replacement);
+        return super.load(fallback);
+      }
+      return previous;
+    }
+  }
+  const sessions = new SwitchingStore(join(root, 'session.json'), new TestSessionProtector());
+  await sessions.save({endpoint, authGeneration: 'account-a', tokens: {
+    accessToken: 'account-a', refreshToken: 'account-a-refresh',
+    accessTokenExpiresAt: boundary === 'expired-preflight' ? '2000-01-01T00:00:00Z' : '2099-01-01T00:00:00Z',
+    refreshTokenExpiresAt: '2099-01-01T00:00:00Z',
+  }});
+  const requests: {url: string; authorization: string | null}[] = [];
+  const client = new HttpControlPlaneClient({endpoint, sessionStore: sessions,
+    fetchImplementation: async (input, init) => {
+      const url = String(input);
+      requests.push({url, authorization: new Headers(init?.headers).get('authorization')});
+      return url.endsWith('/auth/refresh')
+        ? jsonResponse({access_token: 'account-a-rotated', refresh_token: 'account-a-rotated-refresh',
+            access_token_expires_at: '2099-01-01T00:00:00Z', refresh_token_expires_at: '2099-01-01T00:00:00Z'})
+        : jsonResponse({error: {code: 'expired', message: 'Expired'}}, 401);
+    }});
+  await assert.rejects(client.createHome({name: 'Account A intended home'}), /session changed/);
+  assert.equal(requests.length, boundary === 'expired-preflight' ? 0 : 2);
+  assert.ok(requests.every(request => request.authorization !== 'Bearer account-b'));
+  assert.equal((await sessions.load(endpoint)).authGeneration, 'account-b');
+});
+}
+
+test('an expired request cannot join another account refresh already in flight', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-refresh-join-'));
+  roots.push(root);
+  const endpoint = 'https://control.example.test';
+  const path = join(root, 'session.json');
+  const published = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const readReplacement = Promise.withResolvers<void>();
+  class PausedStore extends SessionStore {
+    override async load(defaultEndpoint: string): Promise<CliSession> {
+      const saved = await super.load(defaultEndpoint);
+      if (saved.authGeneration === 'account-b') readReplacement.resolve();
+      return saved;
+    }
+    override async update(defaultEndpoint: string, update: (session: CliSession) => CliSession,
+      options: {readonly resetCorruptMetadata?: boolean} = {}): Promise<CliSession> {
+      const saved = await super.update(defaultEndpoint, update, options);
+      published.resolve(); await release.promise;
+      return saved;
+    }
+  }
+  const sessions = new PausedStore(path, new TestSessionProtector());
+  const expired = {accessToken: 'account-a', refreshToken: 'account-a-refresh',
+    accessTokenExpiresAt: '2000-01-01T00:00:00Z', refreshTokenExpiresAt: '2099-01-01T00:00:00Z'};
+  await sessions.save({endpoint, authGeneration: 'account-a', tokens: expired});
+  const authorizations: (string | null)[] = [];
+  const client = new HttpControlPlaneClient({endpoint, sessionStore: sessions,
+    fetchImplementation: async (input, init) => {
+      if (String(input).endsWith('/auth/refresh')) return jsonResponse({
+        access_token: 'account-a-rotated', refresh_token: 'account-a-refresh-rotated',
+        access_token_expires_at: '2099-01-01T00:00:00Z', refresh_token_expires_at: '2099-01-01T00:00:00Z'});
+      authorizations.push(new Headers(init?.headers).get('authorization'));
+      return jsonResponse({id: 'account-a', memberships: []});
+    }});
+  const original = client.whoami();
+  await published.promise;
+  await new SessionStore(path, new TestSessionProtector()).save({endpoint,
+    authGeneration: 'account-b', tokens: {...expired, accessToken: 'account-b', refreshToken: 'account-b-refresh'}});
+  // Hold the first refresh after its durable commit while the second request reads B.
+  const joined = client.whoami();
+  const rejected = assert.rejects(joined, /session changed/);
+  await readReplacement.promise;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  release.resolve();
+  await Promise.all([original, rejected]);
+  assert.deepEqual(authorizations, ['Bearer account-a-rotated']);
+});
+
+test('refresh publication respects a new generation even when replacement token strings match', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-refresh-generation-'));
+  roots.push(root);
+  const endpoint = 'https://control.example.test';
+  const sessions = new SessionStore(join(root, 'session.json'), new TestSessionProtector());
+  await sessions.save({endpoint, authGeneration: 'before', tokens: {
+    accessToken: 'expired', refreshToken: 'same-token', accessTokenExpiresAt: '2000-01-01T00:00:00Z',
+    refreshTokenExpiresAt: '2099-01-01T00:00:00Z',
+  }});
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const client = new HttpControlPlaneClient({endpoint, sessionStore: sessions,
+    fetchImplementation: async () => {
+      started.resolve(); await release.promise;
+      return jsonResponse({access_token: 'rotated', refresh_token: 'rotated-refresh',
+        access_token_expires_at: '2099-01-01T00:00:00Z', refresh_token_expires_at: '2099-01-01T00:00:00Z'});
+    }});
+  const pending = assert.rejects(client.whoami(), /signed out/);
+  await started.promise;
+  await sessions.update(endpoint, session => ({...session, authGeneration: 'after'}));
+  release.resolve();
+  await pending;
+  assert.equal((await sessions.load(endpoint)).tokens?.refreshToken, 'same-token');
+});
+
+test('public device authorization avoids reopening secure storage for every request', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-public-auth-'));
+  roots.push(root);
+  let reads = 0;
+  class CountingProtector extends TestSessionProtector {
+    override async unprotect(reference: string, payload?: string): Promise<string> {
+      reads++;
+      return super.unprotect(reference, payload);
+    }
+  }
+  const sessions = new SessionStore(join(root, 'session.json'), new CountingProtector());
+  await sessions.save({endpoint: 'https://control.test', authGeneration: 'signed-out'});
+  let polls = 0;
+  const client = new HttpControlPlaneClient({
+    endpoint: 'https://control.test', sessionStore: sessions,
+    fetchImplementation: async (input, options) => {
+      assert.equal(new Headers(options?.headers).get('authorization'), null);
+      if (String(input).endsWith('/auth/device/start')) {
+        return jsonResponse({device_code: 'device', user_code: 'user',
+          verification_uri: 'https://control.test/authorize', interval: 1, expires_in: 60});
+      }
+      assert.ok(String(input).endsWith('/auth/device/token'));
+      polls++;
+      assert.deepEqual(JSON.parse(String(options?.body)), {device_code: 'device'});
+      if (polls < 3) return jsonResponse({error: {code: 'authorization_pending'}}, 428);
+      return jsonResponse({access_token: 'new', refresh_token: 'new-refresh',
+        access_token_expires_at: '2099-01-01T00:00:00Z', refresh_token_expires_at: '2099-01-01T00:00:00Z'});
+    },
+  });
+  const authorization = await client.beginDeviceLogin();
+  assert.equal(reads, 0, 'a public device challenge does not need saved account credentials');
+  await client.pollDeviceLogin(authorization);
+  assert.equal(polls, 3);
+  assert.equal(reads, 2, 'only capture the initial identity and recheck it at publication');
+  const saved = await sessions.load(client.endpoint);
+  assert.equal(saved.tokens?.accessToken, 'new');
+  assert.notEqual(saved.authGeneration, 'signed-out');
+});
+
+test('changing the control endpoint fences account and local-edge credentials', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-endpoint-session-'));
+  roots.push(root);
+  const path = join(root, 'session.json');
+  const sessions = new SessionStore(path, new TestSessionProtector());
+  for (const accessTokenExpiresAt of ['2000-01-01T00:00:00Z', '2099-01-01T00:00:00Z']) {
+    const stored = {
+      endpoint: 'https://control.example.test',
+      tokens: {accessToken: 'account-access', accessTokenExpiresAt,
+        refreshToken: 'account-refresh', refreshTokenExpiresAt: '2099-01-01T00:00:00Z'},
+      selectedHomeId: 'home-1',
+      localEdges: {'home-1': {endpoint: 'https://edge.example.test', token: 'edge-secret'}},
+    };
+    await sessions.save(stored);
+    const before = await readFile(path, 'utf8');
+    let requests = 0;
+    const client = new HttpControlPlaneClient({
+      endpoint: 'https://other-control.example.test', sessionStore: sessions,
+      fetchImplementation: async () => { requests++; return jsonResponse({homes: []}); },
+    });
+    await assert.rejects(client.listHomes(), /Sign in to LumenSight first/);
+    await assert.rejects(client.createMobilePairing('home-1'), /Sign in to LumenSight first/);
+    assert.equal(requests, 0);
+    assert.equal(await readFile(path, 'utf8'), before);
+    assert.deepEqual(await sessions.load(stored.endpoint), stored);
+  }
+
+  const client = new HttpControlPlaneClient({
+    endpoint: 'HTTPS://CONTROL.EXAMPLE.TEST:443/', sessionStore: sessions,
+    fetchImplementation: async (_url, options) => {
+      assert.equal(new Headers(options?.headers).get('authorization'), 'Bearer account-access');
+      return jsonResponse({homes: []});
+    },
+  });
+  assert.deepEqual(await client.listHomes(), []);
+});
 
 test('concurrent expired-token requests share one rotating refresh', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lumen-refresh-client-'));
@@ -108,6 +393,178 @@ test('concurrent expired-token requests share one rotating refresh', async () =>
     (await sessions.load('https://control.example.test')).tokens?.refreshToken,
     'rotated-refresh-token',
   );
+});
+
+test('authentication retries preserve the mutation idempotency key', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-mutation-retry-'));
+  roots.push(root);
+  const sessions = new SessionStore(
+    join(root, 'session.json'),
+    new TestSessionProtector(),
+  );
+  await sessions.save({
+    endpoint: 'https://control.example.test',
+    tokens: {
+      accessToken: 'revoked-access',
+      accessTokenExpiresAt: '2099-01-01T00:00:00.000Z',
+      refreshToken: 'refresh-token',
+      refreshTokenExpiresAt: '2099-01-01T00:00:00.000Z',
+    },
+  });
+  const mutationKeys: (string | null)[] = [];
+  const fakeFetch = (async (input, init = {}): Promise<Response> => {
+    if (String(input).endsWith('/api/v2/auth/refresh')) {
+      return jsonResponse({
+        access_token: 'fresh-access',
+        access_token_expires_at: '2099-01-01T00:00:00.000Z',
+        refresh_token: 'fresh-refresh',
+        refresh_token_expires_at: '2099-01-01T00:00:00.000Z',
+      });
+    }
+    mutationKeys.push(new Headers(init.headers).get('idempotency-key'));
+    return mutationKeys.length === 1
+      ? jsonResponse({error: {code: 'expired', message: 'Expired'}}, 401)
+      : jsonResponse({home_id: 'home-1'});
+  }) as typeof fetch;
+  const client = new HttpControlPlaneClient({
+    endpoint: 'https://control.example.test',
+    sessionStore: sessions,
+    fetchImplementation: fakeFetch,
+  });
+
+  await client.createHome({name: 'My home'});
+
+  assert.equal(mutationKeys.length, 2);
+  assert.ok(mutationKeys[0]);
+  assert.equal(mutationKeys[0], mutationKeys[1]);
+});
+
+test('offline logout still removes the local account and edge credentials', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-offline-logout-'));
+  roots.push(root);
+  const sessions = new SessionStore(join(root, 'session.json'), new TestSessionProtector());
+  await sessions.save({
+    endpoint: 'https://control.example.test',
+    tokens: {
+      accessToken: 'access-token',
+      accessTokenExpiresAt: '2099-01-01T00:00:00.000Z',
+      refreshToken: 'refresh-token',
+      refreshTokenExpiresAt: '2099-01-01T00:00:00.000Z',
+    },
+    localEdges: {'home-1': {endpoint: 'https://edge.test', token: 'edge-token'}},
+  });
+  const client = new HttpControlPlaneClient({
+    endpoint: 'https://control.example.test',
+    sessionStore: sessions,
+    fetchImplementation: (async () => {throw new Error('offline');}) as typeof fetch,
+  });
+
+  await assert.rejects(client.logout(), /offline/);
+  const signedOut = await sessions.load(client.endpoint);
+  assert.equal(signedOut.endpoint, client.endpoint);
+  assert.equal(signedOut.tokens, undefined);
+  assert.equal(signedOut.localEdges, undefined);
+  assert.equal(typeof signedOut.authGeneration, 'string');
+});
+
+for (const separateClient of [false, true]) {
+test(`logout prevents an in-flight refresh from restoring the CLI session (separate client: ${separateClient})`, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-logout-refresh-'));
+  roots.push(root);
+  const sessions = new SessionStore(join(root, 'session.json'), new TestSessionProtector());
+  await sessions.save({
+    endpoint: 'https://control.example.test',
+    tokens: {
+      accessToken: 'expired-access',
+      accessTokenExpiresAt: '2099-01-01T00:00:00.000Z',
+      refreshToken: 'refresh-token',
+      refreshTokenExpiresAt: '2099-01-01T00:00:00.000Z',
+    },
+  });
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const client = new HttpControlPlaneClient({
+    endpoint: 'https://control.example.test',
+    sessionStore: sessions,
+    fetchImplementation: (async (input) => {
+      const url = String(input);
+      if (url.endsWith('/auth/refresh')) {
+        started.resolve();
+        await resume.promise;
+        return jsonResponse({
+          access_token: 'fresh-access',
+          access_token_expires_at: '2099-01-01T00:00:00.000Z',
+          refresh_token: 'fresh-refresh',
+          refresh_token_expires_at: '2099-01-01T00:00:00.000Z',
+        });
+      }
+      if (url.endsWith('/auth/logout')) return jsonResponse({});
+      return jsonResponse({error: {code: 'expired', message: 'Expired'}}, 401);
+    }) as typeof fetch,
+  });
+
+  const pending = assert.rejects(client.whoami(), /signed out/);
+  await started.promise;
+  const logoutClient = separateClient ? new HttpControlPlaneClient({
+    endpoint: client.endpoint,
+    sessionStore: new SessionStore(join(root, 'session.json'), new TestSessionProtector()),
+    fetchImplementation: async () => jsonResponse({}),
+  }) : client;
+  await logoutClient.logout();
+  resume.resolve();
+  await pending;
+  const signedOut = await sessions.load(client.endpoint);
+  assert.equal(signedOut.endpoint, client.endpoint);
+  assert.equal(signedOut.tokens, undefined);
+  assert.equal(signedOut.localEdges, undefined);
+  assert.equal(typeof signedOut.authGeneration, 'string');
+});
+}
+
+test('a rotating refresh preserves home selection changed while it was pending', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-refresh-selection-'));
+  roots.push(root);
+  const sessions = new SessionStore(join(root, 'session.json'), new TestSessionProtector());
+  await sessions.save({
+    endpoint: 'https://control.example.test',
+    selectedHomeId: 'home-1',
+    tokens: {
+      accessToken: 'expired-access',
+      accessTokenExpiresAt: '2099-01-01T00:00:00.000Z',
+      refreshToken: 'refresh-token',
+      refreshTokenExpiresAt: '2099-01-01T00:00:00.000Z',
+    },
+  });
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const client = new HttpControlPlaneClient({
+    endpoint: 'https://control.example.test',
+    sessionStore: sessions,
+    fetchImplementation: (async (input, init = {}) => {
+      const url = String(input);
+      if (url.endsWith('/auth/refresh')) {
+        started.resolve();
+        await resume.promise;
+        return jsonResponse({
+          access_token: 'fresh-access',
+          access_token_expires_at: '2099-01-01T00:00:00.000Z',
+          refresh_token: 'fresh-refresh',
+          refresh_token_expires_at: '2099-01-01T00:00:00.000Z',
+        });
+      }
+      if (url.endsWith('/homes/home-2')) return jsonResponse({id: 'home-2'});
+      return new Headers(init.headers).get('authorization') === 'Bearer fresh-access'
+        ? jsonResponse({id: 'user-1', memberships: []})
+        : jsonResponse({error: {code: 'expired', message: 'Expired'}}, 401);
+    }) as typeof fetch,
+  });
+
+  const pending = client.whoami();
+  await started.promise;
+  await client.selectHome('home-2');
+  resume.resolve();
+  await pending;
+  assert.equal((await sessions.load(client.endpoint)).selectedHomeId, 'home-2');
 });
 
 test('local edge binding is home-scoped, persisted privately, and preferred for physical operations', async () => {
@@ -555,7 +1012,9 @@ test('local edge binding is home-scoped, persisted privately, and preferred for 
     assert.equal(request.headers.get('authorization'), `Bearer ${localToken}`);
   }
 
-  const releasedHome = await client.releaseEdge('home-1');
+  await assert.rejects(client.releaseEdge('home-1', 8), /Configuration changed/);
+  assert.ok(!requests.some(request => request.url.endsWith('/lease/release')));
+  const releasedHome = await client.releaseEdge('home-1', 9);
   assert.equal(releasedHome.configRevision, 10);
   const releaseRequest = requests.find((request) =>
     request.url.endsWith('/homes/home-1/edge/release'),
@@ -891,4 +1350,130 @@ test('Owner lifecycle and camera consent mutations carry optimistic revisions', 
         mutation.idempotencyKey.length > 0,
     ),
   );
+});
+
+for (const metadata of ['{broken', '{"version":2}', 'null']) {
+  test(`explicit logout recovers corrupt session metadata: ${metadata}`, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'lumen-corrupt-logout-'));
+    roots.push(root);
+    const path = join(root, 'session.json');
+    await writeFile(path, metadata);
+    const sessions = new SessionStore(path, new TestSessionProtector());
+    let requests = 0;
+    const client = new HttpControlPlaneClient({endpoint: 'https://control.test', sessionStore: sessions,
+      fetchImplementation: async () => { requests += 1; throw new Error('Unexpected request'); }});
+    await assert.rejects(client.authenticated(), /corrupt|invalid/);
+    assert.equal(await readFile(path, 'utf8'), metadata, 'ordinary reads cannot reset corrupt state');
+    await client.logout();
+    const session = await sessions.load(client.endpoint);
+    assert.equal(session.endpoint, client.endpoint);
+    assert.equal(session.tokens, undefined);
+    assert.equal(session.localEdges, undefined);
+    assert.equal(typeof session.authGeneration, 'string');
+    assert.equal(requests, 0);
+    assert.equal(await client.authenticated(), false);
+  });
+}
+
+test('logout preserves metadata when the credential provider fails', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-logout-provider-'));
+  roots.push(root);
+  const path = join(root, 'session.json');
+  await new SessionStore(path, new TestSessionProtector()).save({endpoint: 'https://control.test'});
+  const original = await readFile(path, 'utf8');
+  const provider: SessionProtector = {protection: 'windows-dpapi-current-user',
+    protect: async () => { throw new Error('Provider must not be called for replacement'); },
+    unprotect: async () => { throw new Error('Provider unavailable'); }};
+  const client = new HttpControlPlaneClient({endpoint: 'https://control.test', sessionStore: new SessionStore(path, provider)});
+  await assert.rejects(client.logout(), /Provider unavailable/);
+  assert.equal(await readFile(path, 'utf8'), original);
+});
+
+test('logout preserves unreadable filesystem state and failed replacement metadata', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-logout-failure-'));
+  roots.push(root);
+  const directory = join(root, 'session-directory');
+  await mkdir(directory);
+  const unreadable = new HttpControlPlaneClient({endpoint: 'https://control.test',
+    sessionStore: new SessionStore(directory, new TestSessionProtector())});
+  await assert.rejects(unreadable.logout(), /could not be read/);
+  assert.equal((await stat(directory)).isDirectory(), true);
+  const path = join(root, 'session.json');
+  await writeFile(path, '{broken');
+  const provider: SessionProtector = {protection: 'windows-dpapi-current-user',
+    protect: async () => { throw new Error('Provider unavailable'); },
+    unprotect: async () => { throw new Error('Unexpected read'); }};
+  const replacement = new HttpControlPlaneClient({endpoint: 'https://control.test', sessionStore: new SessionStore(path, provider)});
+  await assert.rejects(replacement.logout(), /Provider unavailable/);
+  assert.equal(await readFile(path, 'utf8'), '{broken');
+});
+
+test('lost create response survives a process restart and a later deliberate create gets its own identity', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-restart-create-'));
+  roots.push(root);
+  const endpoint = 'https://control.example.test';
+  const path = join(root, 'session.json');
+  const sessions = () => new SessionStore(path, new TestSessionProtector());
+  await sessions().save({endpoint, authGeneration: 'first', tokens: {
+    accessToken: 'demo-access', refreshToken: 'demo-refresh',
+    accessTokenExpiresAt: '2099-01-01T00:00:00Z', refreshTokenExpiresAt: '2099-01-01T00:00:00Z',
+  }});
+  const keys: string[] = [];
+  const create = () => new HttpControlPlaneClient({endpoint, sessionStore: sessions(),
+    fetchImplementation: async (_url, init) => {
+      const key = new Headers(init?.headers).get('idempotency-key');
+      assert.ok(key);
+      keys.push(key);
+      if (keys.length === 1) throw new Error('Lost after commit');
+      return jsonResponse({home_id: 'home-' + new Set(keys).size});
+    },
+  }).createHome({name: 'The observatory', householdId: 'family'});
+  await assert.rejects(create(), /Lost after commit/);
+  assert.equal(Object.keys((await sessions().load(endpoint)).pendingHomeCreations ?? {}).length, 1);
+  assert.equal((await create()).homeId, 'home-1');
+  assert.equal((await create()).homeId, 'home-2');
+  assert.equal(keys[0], keys[1]);
+  assert.notEqual(keys[0], keys[2]);
+  assert.deepEqual((await sessions().load(endpoint)).pendingHomeCreations, {});
+});
+
+test('a calibration frame uses only the selected local binding and the reviewed revision cannot drift', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-frame-client-'));
+  roots.push(root);
+  const endpoint = 'https://control.example.test/prefix';
+  const sessions = new SessionStore(join(root, 'session.json'), new TestSessionProtector());
+  await sessions.save({endpoint, localEdges: {'home-1': {endpoint: 'https://edge.test', token: 'local-only'}},
+    tokens: {accessToken: 'remote-only', refreshToken: 'refresh',
+      accessTokenExpiresAt: '2099-01-01T00:00:00Z', refreshTokenExpiresAt: '2099-01-01T00:00:00Z'}});
+  let role = 'owner';
+  let frameCalls = 0;
+  let frameBytes = 640 * 640 * 3;
+  const client = new HttpControlPlaneClient({endpoint, sessionStore: sessions,
+    fetchImplementation: async (url, init) => {
+      const headers = new Headers(init?.headers);
+      if (String(url).startsWith('https://edge.test')) {
+        assert.equal(headers.get('authorization'), 'Bearer local-only');
+        assert.equal(init?.redirect, 'error');
+        assert.equal(init?.cache, 'no-store');
+        assert.match(String(url), /home-1\/cameras\/entry\/calibration-frame$/u);
+        frameCalls++;
+        return new Response(new Uint8Array(frameBytes), {headers: {
+          'content-type': 'application/octet-stream', 'x-lumen-image-space': 'rtmo_640'}});
+      }
+      assert.equal(headers.get('authorization'), 'Bearer remote-only');
+      if (String(url).endsWith('/lifecycle')) {
+        assert.equal(JSON.parse(String(init?.body)).expected_config_revision, 3);
+        return jsonResponse({error: {code: 'activation_not_ready', message: 'Review the room.',
+          details: {blockers: ['eye_calibration_required']}}}, 409);
+      }
+      return jsonResponse({id: 'home-1', role, config_revision: 9});
+    },
+  });
+  assert.equal((await client.calibrationFrame('home-1', 'entry')).byteLength, frameBytes);
+  frameBytes++;
+  await assert.rejects(client.calibrationFrame('home-1', 'entry'), /too large/);
+  await assert.rejects(client.setHomeLifecycle('active', 'home-1', 3), /eye calibration required/);
+  role = 'manager';
+  await assert.rejects(client.calibrationFrame('home-1', 'entry'), /Owner/);
+  assert.equal(frameCalls, 2);
 });

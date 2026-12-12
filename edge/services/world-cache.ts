@@ -1,6 +1,6 @@
 import {spawn} from 'node:child_process';
 import {isUtf8} from 'node:buffer';
-import {createHash} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {
   lstat,
   mkdir,
@@ -50,6 +50,8 @@ export class WorldCache {
   readonly #root: string;
   readonly #download: WorldDownload;
   readonly #limits: RequiredWorldCacheLimits;
+  #dirty = true;
+  #retained: string | undefined;
 
   constructor(
     root: string,
@@ -59,6 +61,34 @@ export class WorldCache {
     this.#root = resolve(root);
     this.#download = download;
     this.#limits = requiredLimits(limits);
+  }
+
+  /**
+   * Only the store's idle barrier calls this. Retain the active and preceding
+   * world for each property. An older pending upload needs its verified bundle
+   * and separate durable archive, not a second expanded tree.
+   */
+  async prune(installed: ReadonlySet<string>, queued: ReadonlySet<string>): Promise<void> {
+    const retained = JSON.stringify([[...installed].sort(), [...queued].sort()]);
+    if (!this.#dirty && this.#retained === retained) return;
+    this.#dirty = true;
+    await mkdir(this.#root, {recursive: true, mode: 0o700});
+    for (const entry of await readdir(this.#root, {withFileTypes: true})) {
+      const match = /^([a-f0-9]{64})([.]bundle)?$/u.exec(entry.name);
+      const digest = match?.[1];
+      const temporary = /^[.](?:install|bundle)-[a-f0-9]{64}-[a-f0-9-]{36}(?:[.]lumenworld)?$/u.test(entry.name);
+      if (entry.isSymbolicLink() || (!digest && !temporary)) continue;
+      if (digest && (installed.has(digest) || (match?.[2] && queued.has(digest)))) continue;
+      // The strict single-component grammar excludes arbitrary files, path traversal
+      // and the world outbox. A partially removed entry remains eligible next run.
+      if (entry.isDirectory() && !match?.[2]) {
+        await rm(join(this.#root, entry.name), {recursive: true, force: true});
+      } else if (entry.isFile() && (match?.[2] || temporary)) {
+        await rm(join(this.#root, entry.name), {force: true});
+      }
+    }
+    this.#retained = retained;
+    this.#dirty = false;
   }
 
   async cached(expectedSha256: string): Promise<string | undefined> {
@@ -97,6 +127,7 @@ export class WorldCache {
     if (actual !== digest) {
       throw new Error(`World snapshot digest mismatch (expected ${digest}, got ${actual}).`);
     }
+    this.#dirty = true;
     const cached = await this.cached(digest);
     if (cached) {
       await this.#persistBundle(digest, content);
@@ -107,13 +138,13 @@ export class WorldCache {
     await mkdir(this.#root, {recursive: true, mode: 0o700});
     const temporary = join(
       this.#root,
-      `.install-${digest}-${process.pid}-${Date.now()}`,
+      `.install-${digest}-${randomUUID()}`,
     );
     const bundle = `${temporary}.lumenworld`;
     await rm(temporary, {recursive: true, force: true});
-    await mkdir(temporary, {recursive: true, mode: 0o700});
-    await writeFile(bundle, content, {mode: 0o600});
     try {
+      await mkdir(temporary, {recursive: true, mode: 0o700});
+      await writeFile(bundle, content, {mode: 0o600});
       const zip = isZip(content);
       if (zip) inspectZip(content, this.#limits);
       else await inspectTar(bundle, this.#limits);
@@ -123,18 +154,12 @@ export class WorldCache {
       await inspectExtractedWorldTree(temporary, this.#limits);
 
       const root = await locateManifestRoot(temporary);
-      if (root !== temporary) {
-        const staged = `${temporary}.root`;
-        await rename(root, staged);
-        await rm(temporary, {recursive: true, force: true});
-        await rename(staged, temporary);
-      }
-      const manifest = await lstat(join(temporary, 'manifest.json'));
+      const manifest = await lstat(join(root, 'manifest.json'));
       if (!manifest.isFile() || manifest.isSymbolicLink()) {
         throw new Error('World snapshot archive contains no regular manifest.json.');
       }
       try {
-        await rename(temporary, target);
+        await rename(root, target);
       } catch (error) {
         const concurrentlyInstalled = await this.cached(digest);
         if (concurrentlyInstalled) {
@@ -177,13 +202,15 @@ export class WorldCache {
     if (existing) return;
     const temporary = join(
       this.#root,
-      `.bundle-${digest}-${process.pid}-${Date.now()}`,
+      `.bundle-${digest}-${randomUUID()}`,
     );
-    await writeFile(temporary, content, {mode: 0o600});
     try {
-      await rename(temporary, target);
-    } catch (error) {
-      if (!(await this.bundle(digest))) throw error;
+      await writeFile(temporary, content, {mode: 0o600});
+      try {
+        await rename(temporary, target);
+      } catch (error) {
+        if (!(await this.bundle(digest))) throw error;
+      }
     } finally {
       await rm(temporary, {force: true});
     }
@@ -202,55 +229,35 @@ async function inspectTar(
   limits: RequiredWorldCacheLimits,
 ): Promise<void> {
   const budget = archiveBudget(limits);
-  let inspectionError: Error | undefined;
   await listTar({
     file: bundle,
     strict: true,
-    onentry: (entry) => {
-      if (entry.meta || inspectionError) return;
-      try {
-        assertTarFilesystemEntry(entry);
-        addArchiveEntry(budget, entry.path, entry.type === 'Directory', entry.size);
-      } catch (error) {
-        inspectionError =
-          error instanceof Error ? error : new Error('World archive inspection failed.');
-      }
+    onEntry: (entry) => {
+      assertTarFilesystemEntry(entry);
+      addArchiveEntry(budget, entry.path, entry.type === 'Directory', entry.size);
     },
   });
-  if (inspectionError) throw inspectionError;
   if (budget.entries === 0) {
     throw new Error('World snapshot archive is empty.');
   }
 }
 
 async function safeExtractTar(bundle: string, directory: string): Promise<void> {
-  let extractionError: Error | undefined;
   await extractTar({
     file: bundle,
     cwd: directory,
     strict: true,
     preservePaths: false,
     preserveOwner: false,
-    noChmod: true,
+    chmod: false,
     noMtime: true,
     unlink: false,
-    filter: (path, rawEntry) => {
-      if (extractionError) return false;
-      try {
-        validateArchivePath(path);
-        const entry = rawEntry as ReadEntry;
-        if (typeof entry.type === 'string' && !entry.meta) {
-          assertTarFilesystemEntry(entry);
-        }
-        return true;
-      } catch (error) {
-        extractionError =
-          error instanceof Error ? error : new Error('World archive extraction failed.');
-        return false;
-      }
+    filter: (path, entry) => {
+      validateArchivePath(path);
+      assertTarFilesystemEntry(entry);
+      return true;
     },
   });
-  if (extractionError) throw extractionError;
 }
 
 function assertTarFilesystemEntry(entry: ReadEntry): void {
@@ -483,6 +490,9 @@ async function inspectExtractedWorldTree(
   while (pending.length > 0) {
     const current = pending.pop()!;
     for (const entry of await readdir(current, {withFileTypes: true})) {
+      if (entry.name === '.save-journal') {
+        throw new Error('World snapshot contains an unfinished save journal.');
+      }
       const path = join(current, entry.name);
       const metadata = await lstat(path);
       entries += 1;

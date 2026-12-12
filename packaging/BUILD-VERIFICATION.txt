@@ -1,0 +1,10 @@
+LumenSight build verification
+
+Download releases from https://github.com/AlexisSliwak/Lumen-Sight/releases.
+Check the release tag, build.json commit and SHA256SUMS before installing.
+Checksums detect changes to a download. Verify the source separately.
+Unless the release explicitly states otherwise, the desktop and installers
+are unsigned or ad hoc signed. The native updater reads a local directory
+controlled by your administrator. Keep that directory private.
+
+Nightly builds are prereleases for testing. Use a separate test property.

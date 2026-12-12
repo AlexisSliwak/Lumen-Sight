@@ -6,7 +6,6 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
-#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -73,23 +72,53 @@ struct EditorLiveTrack {
     std::vector<std::string> sourceCameraIds;
 };
 
+// Anonymous, local-only evidence. The shell expires it independently of
+// WebSocket activity and never writes it into a project or session.
+struct EditorZoneSight {
+    std::string zoneId;
+    std::string state;
+    std::string policy;
+    std::string blockerId;
+    bool calibrated{};
+    std::optional<Vec3> origin;
+    std::optional<Vec3> target;
+    std::optional<Vec3> reflection;
+    [[nodiscard]] bool operator==(const EditorZoneSight&) const = default;
+};
+
+struct EditorSightFrame {
+    std::string homeId;
+    std::uint64_t worldRevision{};
+    std::vector<EditorZoneSight> zones;
+    [[nodiscard]] bool operator==(const EditorSightFrame&) const = default;
+};
+
 struct EditorLiveCameraState {
     std::string id;
     std::string displayName;
     EditorCameraHealth health{EditorCameraHealth::Offline};
     bool calibrated{};
     std::optional<double> reprojectionErrorPixels;
-    bool cloudInferenceEnabled{};
+    std::optional<bool> cloudInferenceEnabled;
+    std::optional<bool> cloudInferenceActive;
+    std::optional<std::int64_t> healthObservedAtUnixMs;
+    std::optional<bool> eyeCalibrated;
+    std::string lastFrameAt;
+    std::string calibrationStatus;
+    std::string calibrationError;
 };
 
 struct EditorLiveSectionState {
     std::string id;
     std::string displayName;
     SectionKind kind{SectionKind::Indoor};
-    SectionCoverage coverage{SectionCoverage::Covered};
+    std::optional<SectionCoverage> coverage;
     std::size_t occupancyCount{};
-    std::size_t uncertainCount{};
-    bool confirmed{};
+    std::optional<std::size_t> uncertainCount;
+    std::optional<bool> coverageUncertain;
+    std::optional<bool> inferredOccupancyEnabled;
+    // Older controllers may have only the aggregate confidence.
+    std::optional<bool> uncertain;
 };
 
 struct EditorLiveZoneState {
@@ -114,12 +143,19 @@ struct EditorLiveLightState {
 // Runtime state is intentionally separate from SpatialWorld. Instances are
 // replaced as whole immutable values on the editor event thread, so transient
 // tracks, device telemetry, and occupancy never dirty an authored project.
+enum class EditorRuntimeSource { ControlPlane, LocalEdge };
+
 struct EditorLiveRuntimeSnapshot {
     std::string homeId;
     std::uint64_t worldRevision{};
     std::uint64_t configRevision{};
     std::uint64_t eventSequence{};
     std::string lifecycle{"draft"};
+    std::string appliedLifecycle;
+    std::string lifecycleStatus;
+    std::string lifecycleError;
+    std::optional<std::uint64_t> appliedConfigRevision;
+    std::optional<std::int64_t> leaseExpiresAtUnixMs;
     bool cloudReachable{};
     bool edgeReachable{};
     std::vector<EditorLiveTrack> tracks;
@@ -127,6 +163,7 @@ struct EditorLiveRuntimeSnapshot {
     std::vector<EditorLiveSectionState> sections;
     std::vector<EditorLiveZoneState> zones;
     std::vector<EditorLiveLightState> lights;
+    EditorRuntimeSource source{EditorRuntimeSource::ControlPlane};
 };
 
 struct EditorRuntimeEvent {
@@ -200,6 +237,7 @@ struct EditorPickResult {
     std::string objectId;
     Vec3 worldPoint;
     double distance{};
+    std::optional<VoxelKey> voxel;
 };
 
 // Platform-neutral state and command boundary for the graphical editor. It is
@@ -225,7 +263,8 @@ public:
     [[nodiscard]] std::string windowTitle() const;
     [[nodiscard]] const std::string& lastError() const;
 
-    void attachManagedHome(EditorManagedTarget target);
+    void attachManagedHome(EditorManagedTarget target,
+                           std::optional<std::uint64_t> worldRevision = std::nullopt);
     void detachManagedHome();
     [[nodiscard]] bool managed() const;
     [[nodiscard]] const std::optional<EditorManagedTarget>&
@@ -242,16 +281,34 @@ public:
     EditorRuntimeIngestResult ingestRuntimeEvent(
         const EditorRuntimeEvent& event);
     void setRuntimeConnectivity(bool cloudReachable, bool edgeReachable);
+    // Called by the adapter when evidence changes or the returned deadline is reached.
+    [[nodiscard]] std::optional<std::int64_t> expireRuntimeObservations(std::int64_t nowUnixMs);
+    // Only the local transport can establish writer reachability. Cloud edge
+    // telemetry is not evidence that this editor can reach its bound writer.
+    void setLocalWriterReachable(bool reachable);
+    void setLocalSight(std::optional<EditorSightFrame> frame);
+    [[nodiscard]] const EditorSightFrame* localSight() const;
 
     void newDefaultHome();
     [[nodiscard]] bool openProject(const std::filesystem::path& path);
     [[nodiscard]] bool saveProject();
     [[nodiscard]] bool saveProjectAs(const std::filesystem::path& path);
+    // A recovery copy never changes the open project, clears dirty state or
+    // acknowledges a managed publication. The caller chooses a private path.
+    [[nodiscard]] bool saveDraft(const std::filesystem::path& path);
     // The managed transport first exports, uploads, and receives an
     // authoritative world revision. Only then may it acknowledge the local
     // snapshot as saved; failed uploads must leave the editor dirty.
-    void acceptManagedSave(const std::filesystem::path& cachedProjectPath);
+    void acceptManagedSave(const std::filesystem::path& cachedProjectPath,
+                           std::optional<std::uint64_t> worldRevision = std::nullopt);
     void requireManagedWorldReload();
+    [[nodiscard]] bool managedWorldReloadRequired() const;
+    // Reapply only edits whose authored record is unchanged on the writer.
+    // A rejected merge leaves the old world, draft and history untouched.
+    [[nodiscard]] bool reviewManagedWorld(
+        const std::filesystem::path& verifiedProject,
+        std::shared_ptr<const EditorLiveRuntimeSnapshot> writer,
+        bool keepDraft);
 
     void undo();
     void redo();
@@ -271,6 +328,8 @@ public:
     [[nodiscard]] std::optional<Vec3> groundPoint(
         EditorPoint viewportPoint) const;
     void primaryAction(EditorPoint viewportPoint, bool additive = false);
+    // Click and drag both route managed tools through schema transactions.
+    [[nodiscard]] bool placeManagedTool(const Aabb& bounds);
 
     [[nodiscard]] const EditorSceneFrame& renderFrame();
     void invalidateRenderFrame();
@@ -280,7 +339,7 @@ private:
     EditorSession editor_;
     std::filesystem::path projectPath_;
     std::optional<std::filesystem::path> legacyImportSource_;
-    std::uint64_t savedRevision_{};
+    std::shared_ptr<const SpatialWorld> savedWorld_;
     std::string lastError_;
     EditorMovementInput movement_;
     double pendingLookX_{};
@@ -290,17 +349,23 @@ private:
     std::uint64_t nextObjectId_{1};
     std::uint64_t nextFrameVersion_{1};
     std::optional<EditorSceneFrame> cachedFrame_;
+    std::shared_ptr<const SpatialWorld> renderedWorld_;
     bool renderFrameDirty_{true};
     std::uint64_t cachedCameraHash_{};
+    EditorSelectionMode cachedSelectionMode_{EditorSelectionMode::Object};
     std::unique_ptr<SpatialEngine> lightingEngine_;
-    std::uint64_t lightingWorldRevision_{
-        std::numeric_limits<std::uint64_t>::max()};
+    std::shared_ptr<const SpatialWorld> lightingWorld_;
     std::int64_t lightingTimeNs_{-1};
     std::map<std::string, LightState> lightingStates_;
     std::optional<EditorManagedTarget> managedTarget_;
     std::shared_ptr<const EditorLiveRuntimeSnapshot> liveRuntime_;
+    std::optional<std::uint64_t> cloudSequence_;
+    std::optional<std::uint64_t> edgeSequence_;
     bool runtimeResyncRequired_{};
     bool managedWorldReloadRequired_{};
+    std::optional<std::uint64_t> managedBaseRevision_;
+    std::optional<EditorSightFrame> localSight_;
+    bool localWriterReachable_{};
 
     [[nodiscard]] std::uint64_t cameraHash() const;
     [[nodiscard]] std::pair<Vec3, Vec3> viewportRay(
@@ -314,5 +379,11 @@ private:
 };
 
 [[nodiscard]] std::uint32_t packEditorRgba(EditorRgba color);
+
+// Ray endpoints lie on the camera's axial near/far planes. The supplied
+// direction must be finite, nonzero and point forward through the viewport.
+[[nodiscard]] std::pair<Vec3, Vec3> editorViewSegment(
+    const EditorCamera& camera,
+    const Vec3& direction);
 
 } // namespace lumen

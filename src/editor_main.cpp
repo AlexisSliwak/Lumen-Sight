@@ -6,6 +6,7 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -34,6 +35,15 @@ struct ConsoleOptions {
     std::optional<std::string> homeId;
     std::optional<std::string> endpoint;
 };
+
+std::int64_t readTimeNs() {
+    lumen::Millis atMs{};
+    if (!(std::cin >> atMs) || atMs < 0
+        || atMs > std::numeric_limits<std::int64_t>::max() / 1'000'000) {
+        throw std::invalid_argument("Time must be non-negative milliseconds within range");
+    }
+    return atMs * 1'000'000;
+}
 
 void validateManagedTarget(
     const std::string& homeId,
@@ -133,7 +143,8 @@ ConsoleOptions parseOptions(int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
         const ConsoleOptions options = parseOptions(argc, argv);
-        lumen::SpatialWorld initial = demoWorld();
+        lumen::SpatialWorld initial = options.homeId
+            ? lumen::SpatialWorld{} : demoWorld();
         if (options.worldPath) {
             initial = lumen::WorldProjectStore::load(*options.worldPath);
         }
@@ -146,8 +157,8 @@ int main(int argc, char** argv) {
         if (options.homeId) {
             std::cout
                 << "Managed home: " << *options.homeId << '\n'
-                << "Mode: read-only until an authenticated cloud or local "
-                   "edge runtime adapter is reachable\n"
+                << "Mode: read-only; the console has no authenticated local "
+                   "writer adapter\n"
                 << "Credentials: platform secure storage (never argv)\n";
         }
         printHelp();
@@ -230,11 +241,10 @@ int main(int argc, char** argv) {
                         throw std::invalid_argument(
                             "path begin is required before keyframes");
                     }
-                    lumen::Millis atMs{};
+                    const std::int64_t atNs = readTimeNs();
                     lumen::Vec3 position;
                     lumen::Vec3 gaze;
-                    std::cin >> atMs
-                             >> position.x >> position.y >> position.z
+                    std::cin >> position.x >> position.y >> position.z
                              >> gaze.x >> gaze.y >> gaze.z;
                     const auto& entity =
                         store.snapshot().world->entities.at(*draftPerson);
@@ -245,11 +255,11 @@ int main(int argc, char** argv) {
                         bounds.center().z,
                     };
                     draftPath.keyframes.push_back({
-                        atMs * 1'000'000,
+                        atNs,
                         position - anchor,
                         lumen::normalized(gaze),
                     });
-                    std::cout << "Keyframe added at " << atMs << " ms\n";
+                    std::cout << "Keyframe added at " << atNs / 1'000'000 << " ms\n";
                 } else if (action == "commit") {
                     if (!draftPerson) {
                         throw std::invalid_argument(
@@ -285,9 +295,7 @@ int main(int argc, char** argv) {
                 editor.resetSimulation();
                 std::cout << editor.renderStatus();
             } else if (command == "seek") {
-                lumen::Millis atMs{};
-                std::cin >> atMs;
-                editor.seekSimulation(atMs * 1'000'000);
+                editor.seekSimulation(readTimeNs());
                 std::cout << editor.renderStatus();
             } else if (command == "rate") {
                 double rate{};

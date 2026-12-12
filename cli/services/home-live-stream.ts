@@ -1,3 +1,5 @@
+import {occupancyDetails} from '../../shared/occupancy.js';
+import {observeFreshness} from './live-freshness.js';
 import WebSocket, {type RawData} from 'ws';
 import type {
   ActivationReason,
@@ -68,7 +70,7 @@ function liveEndpoint(endpoint: string, homeId: string, sequence: number): strin
   const result = new URL(endpoint);
   result.protocol = result.protocol === 'https:' ? 'wss:' : 'ws:';
   result.pathname =
-    `/api/v2/homes/${encodeURIComponent(homeId)}/events`;
+    `${result.pathname.replace(/\/+$/u, '')}/api/v2/homes/${encodeURIComponent(homeId)}/events`;
   result.search = new URLSearchParams({
     after_sequence: String(sequence),
   }).toString();
@@ -243,6 +245,21 @@ function snapshotFromWire(
   );
   const zoneById = new Map(previous.zones.map((zone) => [zone.id, zone]));
   const lightById = new Map(previous.lights.map((light) => [light.id, light]));
+  const status = wire.lifecycleStatus ?? 'unconfirmed';
+  if (status !== 'unconfirmed' && status !== 'queued' && status !== 'applied' && status !== 'rejected') {
+    throw new Error('Live snapshot contains an invalid lifecycle receipt.');
+  }
+  const applied = wire.appliedLifecycle === undefined ? null : lifecycle(wire.appliedLifecycle);
+  const appliedRevision = wire.appliedConfigRevision ?? null;
+  if ((appliedRevision !== null && (!validRevision(appliedRevision) || appliedRevision > wire.configRevision)) ||
+      (status === 'applied' && (appliedRevision === null || applied !== lifecycle(wire.lifecycle)))) {
+    throw new Error('Live snapshot contains inconsistent lifecycle evidence.');
+  }
+  const proof: Pick<DomainRuntimeSnapshot, 'lifecycleStatus' | 'appliedLifecycle' | 'appliedConfigRevision' | 'lifecycleError'> = {
+    lifecycleStatus: status, appliedLifecycle: applied, appliedConfigRevision: appliedRevision,
+    lifecycleError: wire.lifecycleError || null,
+  };
+  const sameEdge = previous.edge.id === wire.edge.edgeId;
 
   return {
     homeId: expectedHomeId,
@@ -250,17 +267,21 @@ function snapshotFromWire(
     configRevision: wire.configRevision,
     eventSequence: wire.eventSequence,
     lifecycle: lifecycle(wire.lifecycle),
+    ...proof,
     home: {
       ...previous.home,
       lifecycle: lifecycle(wire.lifecycle),
+      edgeOnline: wire.edge.connected,
+      ...proof,
       worldRevision: wire.worldRevision,
       configRevision: wire.configRevision,
       eventSequence: wire.eventSequence,
       updatedAt: updateTime,
     },
     edge: {
-      ...previous.edge,
       id: wire.edge.edgeId || null,
+      architecture: sameEdge ? previous.edge.architecture : null,
+      leaseExpiresAt: timestamp(wire.edge.leaseExpiresAtUnixMs ?? 0),
       ...(wire.edge.edgeId ? {edgeId: wire.edge.edgeId} : {}),
       homeId: expectedHomeId,
       state: edgeState(wire.edge.connected, wire.edge.diagnostic),
@@ -273,6 +294,10 @@ function snapshotFromWire(
       requireScoped(camera.homeId, expectedHomeId, 'Live camera');
       if (!camera.cameraId) throw new Error('Live camera ID is missing.');
       const prior = cameraById.get(camera.cameraId);
+      const receipt = camera.calibrationStatus;
+      if (receipt !== undefined && receipt !== 'queued' && receipt !== 'applied' && receipt !== 'rejected') {
+        throw new Error('Live snapshot contains an invalid calibration status.');
+      }
       return {
         id: camera.cameraId,
         homeId: expectedHomeId,
@@ -282,10 +307,15 @@ function snapshotFromWire(
         profile: prior?.profile ?? 'manual',
         ...(prior?.discoveryId ? {discoveryId: prior.discoveryId} : {}),
         calibrated: camera.calibrated,
+        ...(camera.eyeCalibrated === undefined ? {} : {eyeCalibrated: camera.eyeCalibrated}),
+        ...(receipt ? {calibrationStatus: receipt} : {}),
+        calibrationError: camera.calibrationError || null,
         reprojectionError: prior?.reprojectionError ?? null,
         cloudInferenceEnabled: camera.cloudInferenceEnabled,
+        cloudInferenceActive: camera.cloudInferenceActive ?? null,
         inferenceFps: prior?.inferenceFps ?? 5,
-        lastFrameAt: timestamp(camera.observedAtUnixMs),
+        lastFrameAt: timestamp(camera.lastFrameAtUnixMs ?? 0),
+        lastHealthAt: timestamp(camera.observedAtUnixMs),
       };
     }),
     occupancy: wire.occupancy.map((section) => {
@@ -314,7 +344,8 @@ function snapshotFromWire(
                     'Live snapshot contains invalid occupancy confidence.',
                   );
                 })(),
-        inferredOccupancyEnabled: section.inferredOccupancyEnabled,
+        ...occupancyDetails(section, section.count,
+          section.confidence === SectionOccupancyConfidence.SECTION_OCCUPANCY_CONFIDENCE_CONFIRMED, prior),
         updatedAt: updateTime || prior?.updatedAt || previous.home.updatedAt,
       };
     }),
@@ -329,7 +360,7 @@ function snapshotFromWire(
         name: prior?.name ?? zone.zoneId,
         sectionId: prior?.sectionId ?? null,
         transition,
-        active: transition !== 'off',
+        active: transition === 'on' || transition === 'pending_off',
         reasons: activationReasons(zone.activationReasons),
       };
     }),
@@ -348,11 +379,11 @@ function snapshotFromWire(
         id: light.lightId,
         homeId: expectedHomeId,
         displayName: light.name,
-        entityId: prior?.entityId ?? '',
+        entityId: light.entityId ?? prior?.entityId ?? '',
         classification,
         zoneIds: [...light.zoneIds],
         inferredOccupancyEligible: light.inferredOccupancyEligible,
-        managed: prior?.managed ?? false,
+        managed: light.managed ?? prior?.managed ?? false,
         desiredOn: light.desiredOn,
         reportedState: reportedState(light.reported),
         connected: light.connected,
@@ -391,8 +422,10 @@ export class HomeLiveStream implements HomeLiveSubscription {
   #socket: WebSocket | undefined;
   #reconnectTimer: NodeJS.Timeout | undefined;
   #rotationTimer: NodeJS.Timeout | undefined;
+  #freshnessTimer: NodeJS.Timeout | undefined;
   #stopped = false;
   #resyncing = false;
+  #needsResync = false;
   #generation = 0;
   #forceRefresh = false;
 
@@ -420,6 +453,7 @@ export class HomeLiveStream implements HomeLiveSubscription {
       options.reconnectDelayMilliseconds ?? DEFAULT_RECONNECT_DELAY_MS;
     this.#snapshot = options.initialSnapshot;
     this.#sequence = options.initialSnapshot.eventSequence;
+    this.#trackFreshness();
     this.#options.handlers.onState?.('connecting');
     void this.#connect();
   }
@@ -427,6 +461,7 @@ export class HomeLiveStream implements HomeLiveSubscription {
   stop(): void {
     if (this.#stopped) return;
     this.#stopped = true;
+    clearTimeout(this.#freshnessTimer);
     this.#generation += 1;
     clearTimeout(this.#reconnectTimer);
     clearTimeout(this.#rotationTimer);
@@ -440,6 +475,10 @@ export class HomeLiveStream implements HomeLiveSubscription {
 
   async #connect(): Promise<void> {
     if (this.#stopped || this.#socket) return;
+    if (this.#needsResync) {
+      await this.#fullResync();
+      return;
+    }
     const generation = ++this.#generation;
     try {
       const token = await this.#options.accessToken(this.#forceRefresh);
@@ -619,7 +658,23 @@ export class HomeLiveStream implements HomeLiveSubscription {
   #applySnapshot(snapshot: DomainRuntimeSnapshot): void {
     this.#snapshot = snapshot;
     this.#sequence = snapshot.eventSequence;
-    this.#options.handlers.onSnapshot(snapshot);
+    this.#trackFreshness();
+    this.#options.handlers.onSnapshot(this.#snapshot);
+  }
+
+  #trackFreshness(): void {
+    clearTimeout(this.#freshnessTimer);
+    const now = Date.now();
+    const {snapshot, nextAt} = observeFreshness(this.#snapshot, now);
+    this.#snapshot = snapshot;
+    if (nextAt === undefined || this.#stopped) return;
+    this.#freshnessTimer = setTimeout(() => {
+      if (this.#stopped) return;
+      const previous = this.#snapshot;
+      this.#trackFreshness();
+      if (this.#snapshot !== previous) this.#options.handlers.onSnapshot(this.#snapshot);
+    }, Math.min(nextAt - now, 2_147_483_647));
+    this.#freshnessTimer.unref();
   }
 
   #contractFailure(error: Error): void {
@@ -629,6 +684,7 @@ export class HomeLiveStream implements HomeLiveSubscription {
 
   async #fullResync(): Promise<void> {
     if (this.#stopped || this.#resyncing) return;
+    this.#needsResync = true;
     this.#resyncing = true;
     this.#options.handlers.onState?.('resyncing');
     clearTimeout(this.#reconnectTimer);
@@ -650,7 +706,15 @@ export class HomeLiveStream implements HomeLiveSubscription {
       ) {
         throw new Error('Resync snapshot revisions are invalid.');
       }
+      if (
+        snapshot.eventSequence < this.#sequence ||
+        snapshot.worldRevision < this.#snapshot.worldRevision ||
+        snapshot.configRevision < this.#snapshot.configRevision
+      ) {
+        throw new Error('Resync snapshot revisions regressed.');
+      }
       this.#applySnapshot(snapshot);
+      this.#needsResync = false;
     } catch (error) {
       if (!this.#stopped) {
         this.#options.handlers.onError?.(

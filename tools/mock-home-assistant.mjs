@@ -7,8 +7,15 @@ let failuresRemaining = Number(process.env.FAIL_FIRST ?? 0);
 
 createServer(async (request, response) => {
   const chunks = [];
-  for await (const chunk of request) chunks.push(chunk);
-  const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
+  let body;
+  try {
+    for await (const chunk of request) chunks.push(chunk);
+    body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error();
+  } catch {
+    response.writeHead(400).end("A JSON object is required");
+    return;
+  }
 
   if (request.method === "GET" && request.url === "/api/states") {
     response.writeHead(200, { "content-type": "application/json" });
@@ -25,12 +32,13 @@ createServer(async (request, response) => {
       response.writeHead(400).end("idempotency_key and zone_id are required");
       return;
     }
-    if (!seen.has(body.idempotency_key)) {
+    const duplicate = seen.has(body.idempotency_key);
+    if (!duplicate) {
       seen.add(body.idempotency_key);
       states.set(body.zone_id, Boolean(body.on));
     }
     response.writeHead(202, { "content-type": "application/json" });
-    response.end(JSON.stringify({ accepted: true, duplicate: seen.has(body.idempotency_key) }));
+    response.end(JSON.stringify({ accepted: true, duplicate }));
     return;
   }
   response.writeHead(404).end("Not found");

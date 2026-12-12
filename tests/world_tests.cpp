@@ -4,6 +4,7 @@
 #include "lumen/mobile_capture.hpp"
 #include "lumen/reconstruction.hpp"
 #include "lumen/world.hpp"
+#include "../src/detail/json.hpp"
 
 #include <cmath>
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -82,6 +84,52 @@ void testPrecisionLevels() {
             "detail precision must be 1.25cm");
 }
 
+void testVoxelCoordinateRange() {
+    for (const auto precision : {lumen::PrecisionLevel::Base,
+             lumen::PrecisionLevel::Fine, lumen::PrecisionLevel::Detail}) {
+        const double boundary = std::ldexp(1.0, 63) * lumen::voxelSize(precision);
+        for (const double value : {boundary, std::nextafter(-boundary,
+                 -std::numeric_limits<double>::infinity()), 1e300, -1e300,
+                 std::numeric_limits<double>::infinity(),
+                 std::numeric_limits<double>::quiet_NaN()}) {
+            for (const lumen::Vec3 point : {lumen::Vec3{value, 0, 0},
+                     lumen::Vec3{0, value, 0}, lumen::Vec3{0, 0, value}}) {
+                bool rejected{};
+                try { static_cast<void>(lumen::addressFor(point, precision)); }
+                catch (const std::invalid_argument&) { rejected = true; }
+                require(rejected, "unrepresentable voxel coordinates must be rejected on every axis");
+            }
+        }
+        const auto minimum = lumen::addressFor({-boundary, 0, 0}, precision);
+        require(minimum.key.chunk.x == std::numeric_limits<std::int64_t>::min()
+                    / lumen::kVoxelsPerChunk && minimum.localX == 0,
+                "the inclusive minimum voxel coordinate must remain addressable");
+        const auto maximum = lumen::addressFor(
+            {std::nextafter(boundary, 0.0), 0, 0}, precision);
+        require(maximum.key.chunk.x > 0 && maximum.key.chunk.precision == precision,
+                "the last representable point below the upper boundary must remain addressable");
+    }
+
+    lumen::InMemoryWorldStore store;
+    lumen::EditorSession editor(store);
+    const auto before = store.snapshot();
+    bool rejected{};
+    try { editor.addVoxel({1e300, 0, 0}); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected && store.snapshot().world == before.world && !store.canUndo(),
+            "an out-of-range editor voxel must not publish a transaction");
+
+    lumen::SparseTsdfFusion fusion;
+    lumen::SyntheticFrame frame;
+    frame.width = frame.height = 1;
+    frame.depthM = {1.0F};
+    rejected = false;
+    try { fusion.integrate(frame, {{1e300, 0, 0}, {}}, {}, 0); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected && fusion.voxels().empty(),
+            "an out-of-range capture pose must not manufacture a voxel address");
+}
+
 lumen::SurfacePrimitive thinSheet() {
     return {
         "thin-horizontal-divider",
@@ -126,6 +174,112 @@ void testWorldHistory() {
     require(store.snapshot().world->voxels.empty(), "undo should restore immutable snapshot");
     store.redo();
     require(store.snapshot().world->voxels.contains(key), "redo should restore edit");
+
+    const lumen::WorldSnapshot retained = store.snapshot();
+    store.undo();
+    store.apply({"branch", "test", 0, {lumen::SetLabelEdit{"note", "branch"}}});
+    require(!store.canRedo() && store.snapshot().revision == retained.revision
+                && store.snapshot().world != retained.world
+                && store.snapshot().world->voxels.empty(),
+            "a new branch must discard redo while keeping its own snapshot identity");
+    require(retained.world->voxels.contains(key) && retained.world->labels.empty(),
+            "discarding redo must preserve snapshots retained by consumers");
+
+    const lumen::WorldSnapshot branch = store.snapshot();
+    bool rejected{};
+    try {
+        store.apply({"", "test", 0, {lumen::SetLabelEdit{"note", "invalid"}}});
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected && store.snapshot().world == branch.world && store.canUndo(),
+            "a rejected transaction must leave the current history intact");
+    lumen::SpatialWorld replacement;
+    replacement.id = "replacement";
+    store.reset(std::move(replacement));
+    require(!store.canUndo() && !store.canRedo()
+                && store.snapshot().revision == 0
+                && store.snapshot().world->id == "replacement"
+                && branch.world->labels.at("note") == "branch"
+                && retained.world->voxels.contains(key),
+            "reset must replace history without invalidating external snapshots");
+}
+
+void testSurfaceGeometryValidation() {
+    lumen::InMemoryWorldStore store;
+    const auto original = store.snapshot();
+    const auto path = std::filesystem::temp_directory_path()
+        / "lumen_surface_geometry.lumenworld";
+    lumen::WorldProjectStore::save(path, original);
+    for (int invalidKind = 0; invalidKind < 5; ++invalidKind) {
+        lumen::SurfacePrimitive surface = thinSheet();
+        if (invalidKind == 0) surface.vertices = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+        if (invalidKind == 1) surface.vertices = {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}};
+        if (invalidKind == 2) surface.normal = {0, 1e300, 0};
+        if (invalidKind == 3) surface.vertices = {{1e300, 0, 0}, {-1e300, 0, 0}, {0, 0, 1e300}};
+        if (invalidKind == 4) surface.vertices = {{0, 0, 0}, {1, 0, 1}, {0, 0, 1}, {1, 0, 0}};
+        std::string reason;
+        require(!lumen::validateSurface(surface, reason),
+            "degenerate or numerically unrepresentable surfaces must be rejected");
+        bool rejected{};
+        try {
+            store.apply({"invalid-surface", "test", 0,
+                {lumen::SetLabelEdit{"partial", "must not publish"},
+                 lumen::SetSurfaceEdit{surface.id, surface}}});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected && store.snapshot().world == original.world && !store.canUndo(),
+            "invalid surface transaction must preserve the snapshot and history");
+        lumen::SpatialWorld invalid;
+        invalid.surfaces.emplace(surface.id, surface);
+        rejected = false;
+        try {
+            lumen::WorldProjectStore::save(path, {1, std::make_shared<lumen::SpatialWorld>(invalid)});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected && lumen::WorldProjectStore::load(path).surfaces.empty(),
+            "invalid surface save must preserve the previous committed project");
+        surface.provenance = lumen::Provenance::Reconstructed;
+        surface.locked = false;
+        lumen::WorldPatchPacket patch;
+        patch.transactionId = "invalid-surface-patch";
+        patch.confidence = 0.99;
+        patch.qualifiedFrames = 30;
+        patch.evidenceSpanNs = 3'000'000'000LL;
+        patch.distinctViewpoints = 2;
+        patch.poseStable = true;
+        patch.edits = {lumen::SetSurfaceEdit{surface.id, surface}};
+        lumen::ReconstructionCoordinator coordinator(store);
+        require(coordinator.submit(patch).decision == lumen::PatchDecision::Reject
+                && store.snapshot().world == original.world,
+            "invalid reconstructed surfaces must not become spatial blockers");
+    }
+    for (const bool reverse : {false, true}) {
+        auto surface = thinSheet();
+        if (reverse) std::reverse(surface.vertices.begin(), surface.vertices.end());
+        surface.normal = {0, 2, 0};
+        store.apply({"valid-surface", "test", 0, {lumen::SetSurfaceEdit{surface.id, surface}}});
+        const lumen::SpatialQuery query(store.snapshot());
+        require(query.firstHit({0, 0, 0}, {0, 3, 0}).has_value()
+                && !query.firstHit({100, 0, 100}, {100, 3, 100}),
+            "valid surfaces in either winding must retain bounded ray intersections");
+    }
+    for (const bool reverse : {false, true}) {
+        lumen::SurfacePrimitive surface;
+        surface.id = "concave";
+        surface.normal = {0, 0, 1};
+        surface.vertices = {{0, 0, 0}, {3, 0, 0}, {3, 1, 0},
+            {1, 1, 0}, {1, 3, 0}, {0, 3, 0}};
+        if (reverse) std::reverse(surface.vertices.begin(), surface.vertices.end());
+        lumen::InMemoryWorldStore concave;
+        concave.apply({"concave", "test", 0, {lumen::SetSurfaceEdit{surface.id, surface}}});
+        const lumen::SpatialQuery query(concave.snapshot());
+        require(query.firstHit({0.5, 2, -1}, {0.5, 2, 1}).has_value()
+                && query.occupied({0.5, 2, 0})
+                && !query.firstHit({2, 2, -1}, {2, 2, 1})
+                && !query.occupied({2, 2, 0})
+                && query.occupied({1, 2, 0}),
+            "concave surfaces must include both arms and edges while excluding the notch");
+    }
+    std::filesystem::remove_all(path);
 }
 
 void testProjectRoundTrip() {
@@ -188,6 +342,260 @@ void testProjectChecksumRejectsCorruption() {
     }
     require(rejected, "loader should reject a corrupt checksummed file");
     std::filesystem::remove_all(path, error);
+}
+
+void testProjectVoxelScaleValidation() {
+    const auto path = std::filesystem::temp_directory_path()
+        / "lumen_voxel_scale.lumenworld";
+    lumen::InMemoryWorldStore store;
+    const auto original = store.snapshot();
+    lumen::WorldProjectStore::save(path, original);
+    for (const double scale : {0.0, -0.05, 0.1,
+             std::numeric_limits<double>::quiet_NaN(),
+             std::numeric_limits<double>::infinity()}) {
+        lumen::SpatialWorld invalid;
+        invalid.baseVoxelSizeM = scale;
+        lumen::InMemoryWorldStore invalidStore(invalid);
+        const auto invalidSnapshot = invalidStore.snapshot();
+        bool transactionRejected{};
+        try {
+            invalidStore.apply({"invalid-scale", "test", 0,
+                {lumen::SetLabelEdit{"partial", "must not publish"}}});
+        } catch (const std::invalid_argument&) { transactionRejected = true; }
+        require(transactionRejected && invalidStore.snapshot().world == invalidSnapshot.world
+                && !invalidStore.canUndo(),
+            "unsupported voxel scales must not publish transactions");
+        bool rejected{};
+        try {
+            lumen::WorldProjectStore::save(path, {1, std::make_shared<lumen::SpatialWorld>(invalid)});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected && lumen::WorldProjectStore::load(path).baseVoxelSizeM
+                == lumen::kBaseVoxelSizeM,
+            "unsupported voxel scales must not replace the committed manifest");
+    }
+    std::ifstream input(path / "manifest.json", std::ios::binary);
+    const std::string manifest{std::istreambuf_iterator<char>(input), {}};
+    input.close();
+    const std::string field = "\"base_voxel_size_m\": 0.05";
+    const auto offset = manifest.find(field);
+    require(offset != std::string::npos, "saved manifest must describe the fixed voxel grid");
+    for (const std::string scale : {"0", "-0.05", "0.1", "\"0.05\"", "null"}) {
+        auto changed = manifest;
+        changed.replace(offset, field.size(), "\"base_voxel_size_m\": " + scale);
+        {
+            std::ofstream output(path / "manifest.json", std::ios::binary | std::ios::trunc);
+            output << changed;
+        }
+        bool rejected{};
+        try { static_cast<void>(lumen::WorldProjectStore::load(path)); }
+        catch (const std::runtime_error&) { rejected = true; }
+        require(rejected, "incompatible manifest scales must not silently change world geometry");
+    }
+    auto legacy = manifest;
+    legacy.erase(offset, field.size() + 1U);
+    {
+        std::ofstream output(path / "manifest.json", std::ios::binary | std::ios::trunc);
+        output << legacy;
+    }
+    require(lumen::WorldProjectStore::load(path).baseVoxelSizeM == lumen::kBaseVoxelSizeM,
+        "legacy manifests without scale metadata retain the fixed-grid default");
+    std::filesystem::remove_all(path);
+}
+
+void testProjectSaveRecoveryAndFailure() {
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / "lumen_world_save_recovery";
+    std::filesystem::remove_all(root);
+    const std::filesystem::path project = root / "project.lumenworld";
+    const std::filesystem::path nextProject = root / "next.lumenworld";
+    const std::array<const char*, 7> files{
+        "chunks/voxels.lvx", "surfaces.lvs", "entities.lve", "labels.lvl",
+        "paths.lvp", "managed.lmc", "manifest.json",
+    };
+    const auto readFile = [](const std::filesystem::path& path) {
+        std::ifstream input(path, std::ios::binary);
+        require(static_cast<bool>(input), "could not read recovery fixture");
+        return std::string{
+            std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    };
+    const auto writeFile = [](const std::filesystem::path& path, const std::string& text) {
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output << text;
+        output.close();
+        require(static_cast<bool>(output), "could not write recovery fixture");
+    };
+    const auto checksum = [](const std::string& text) {
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const unsigned char value : text) {
+            hash = (hash ^ value) * 1099511628211ULL;
+        }
+        return hash;
+    };
+    lumen::SpatialWorld initial;
+    initial.id = "saved-world";
+    initial.labels["generation"] = "old";
+    lumen::VoxelCell cell;
+    cell.occupancy = 1.0F;
+    initial.voxels.emplace(lumen::addressFor({0.0, 0.0, 0.0}).key, cell);
+    lumen::InMemoryWorldStore store(initial);
+    const lumen::WorldSnapshot oldSnapshot = store.snapshot();
+    const auto firstProject = root / "first.lumenworld";
+    const auto blocked = firstProject / "entities.lve.tmp";
+    std::filesystem::create_directories(blocked);
+    bool firstSaveFailed = false;
+    try { lumen::WorldProjectStore::save(firstProject, oldSnapshot); }
+    catch (const std::runtime_error&) { firstSaveFailed = true; }
+    require(firstSaveFailed && !std::filesystem::exists(firstProject / ".save-journal"),
+            "failed first save must finish rollback even without previous records");
+    for (const auto* name : files) {
+        require(!std::filesystem::exists(firstProject / name),
+                "failed first save must remove partial canonical files");
+    }
+    std::filesystem::remove(blocked);
+    lumen::WorldProjectStore::save(firstProject, oldSnapshot);
+    require(lumen::WorldProjectStore::load(firstProject).labels.at("generation") == "old",
+            "an interrupted first save must allow retry");
+
+    lumen::WorldProjectStore::save(project, oldSnapshot);
+    const lumen::WorldSnapshot nextSnapshot = store.apply({
+        "next-generation", "editor", 0,
+        {
+            lumen::SetLabelEdit{"generation", "new"},
+            lumen::SetVoxelEdit{lumen::addressFor({1.0, 0.0, 0.0}).key, cell},
+        },
+    });
+    lumen::WorldProjectStore::save(nextProject, nextSnapshot);
+    std::array<std::string, 7> previous;
+    std::array<std::string, 7> next;
+    for (std::size_t index = 0; index < files.size(); ++index) {
+        previous[index] = readFile(project / files[index]);
+        next[index] = readFile(nextProject / files[index]);
+    }
+    writeFile(project / "captures" / "operator-capture.bin", "keep capture bytes");
+
+    // Recreate abrupt termination at every canonical publication boundary,
+    // including the fully committed manifest before journal cleanup.
+    for (const bool legacyStaging : {false, true}) {
+        for (std::size_t published = 0; published <= files.size(); ++published) {
+            std::ostringstream metadata;
+            metadata << "LUMEN_SAVE_JOURNAL 1\n";
+            for (std::size_t index = 0; index < files.size(); ++index) {
+                writeFile(project / files[index],
+                    index < published ? next[index] : previous[index]);
+                writeFile(project / ".save-journal" / "previous" / files[index], previous[index]);
+                if (legacyStaging) {
+                    writeFile(project / ".save-journal" / "next" / files[index], next[index]);
+                }
+                metadata << "1 " << std::hex << checksum(previous[index])
+                         << ' ' << checksum(next[index]) << std::dec << '\n';
+            }
+            writeFile(project / ".save-journal" / "ready", metadata.str());
+            require(lumen::WorldProjectStore::schemaVersion(project) == 3,
+                    "schema inspection must recover an interrupted save first");
+            const lumen::SpatialWorld recovered = lumen::WorldProjectStore::load(project);
+            const bool committed = published == files.size();
+            require(recovered.labels.at("generation") == (committed ? "new" : "old")
+                        && recovered.voxels.size() == (committed ? 2U : 1U),
+                    "an interrupted save must recover a complete old or new world");
+            for (std::size_t index = 0; index < files.size(); ++index) {
+                require(readFile(project / files[index])
+                            == (committed ? next[index] : previous[index]),
+                        "recovery must restore every canonical record consistently");
+            }
+            require(!std::filesystem::exists(project / ".save-journal")
+                        && readFile(project / "captures" / "operator-capture.bin")
+                            == "keep capture bytes",
+                    "recovery must finish its journal and preserve ancillary captures");
+        }
+    }
+
+    lumen::WorldProjectStore::save(project, oldSnapshot);
+    writeFile(project / ".save-journal" / "next" / "labels.lvl", "incomplete staging");
+    require(lumen::WorldProjectStore::load(project).labels.at("generation") == "old"
+                && !std::filesystem::exists(project / ".save-journal"),
+            "interruption before the ready marker must preserve the old world");
+
+    // Fail the third replacement after earlier records have already changed.
+    // Its untouched old target must survive and earlier replacements roll back.
+    std::filesystem::create_directory(project / "entities.lve.tmp");
+    bool failed = false;
+    try {
+        lumen::WorldProjectStore::save(project, nextSnapshot);
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    require(failed, "blocked destination temporary file must fail the save");
+    const lumen::SpatialWorld preserved = lumen::WorldProjectStore::load(project);
+    require(preserved.labels.at("generation") == "old" && preserved.voxels.size() == 1,
+            "failed replacement must leave the previous saved world readable");
+    std::filesystem::remove(project / "entities.lve.tmp");
+    lumen::WorldProjectStore::save(project, nextSnapshot);
+    require(lumen::WorldProjectStore::load(project).labels.at("generation") == "new",
+            "a recovered world must support a later successful save");
+    std::filesystem::remove_all(root);
+}
+
+void testProjectRejectsChecksummedMalformedRecords() {
+    const auto project = std::filesystem::temp_directory_path()
+        / "lumen_world_malformed_records.lumenworld";
+    lumen::InMemoryWorldStore store;
+    const auto write = [](const std::filesystem::path& path, const std::string& value) {
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output << value;
+        output.close();
+        require(static_cast<bool>(output), "write malformed fixture");
+    };
+    const std::vector<std::pair<std::string, std::string>> fixtures{
+        {"chunks/voxels.lvx", "0 0"},
+        {"chunks/voxels.lvx", "0 0 0 base 32768 1 0 0 unknown solid 0 reconstructed 0\n"},
+        {"chunks/voxels.lvx", "0 0 0 base 0 1 2 0 unknown solid 0 reconstructed 0\n"},
+        {"chunks/voxels.lvx", "9223372036854775807 0 0 base 0 1 0 0 unknown solid 0 reconstructed 0\n"},
+        {"surfaces.lvs", "\"wall\" 3"},
+        {"surfaces.lvs", "\"wall\" 18446744073709551615 0 1 0 solid structure 1 authored 0 1 0\n"},
+        {"surfaces.lvs", "\"wall\" 3 0 0 0 solid structure 1 authored 0 1 0 0 0 0 1 0 0 0 0 1\n"},
+        {"surfaces.lvs", "\"wall\" 3 0 0 1 solid structure 1 authored 0 1 0 0 0 0 0 0 0 0 0 0\n"},
+        {"surfaces.lvs", "\"wall\" 3 0 0 1 solid structure 1 authored 0 1 0 0 0 0 1 0 0 2 0 0\n"},
+        {"entities.lve", "\"wall\" furniture 0 0"},
+        {"entities.lve", "\"wall\" furniture 1 0 0 0 1 1 0 0 0 0 0 0 0 1 0 1 0\n"},
+        {"entities.lve", "\"wall\" furniture 0 0 0 1 1 1 0 0 0 0 0 0 0 1 0 1 0 broken\n"},
+        {"entities.lve", "\"wall\" furniture 0 0 0 1 1 1 0 0 0 0 0 0 0 1 0 1 0 0 0 0 \"box\" 1\n"},
+        {"paths.lvp", "\"walker\" 0"},
+        {"labels.lvl", "\"name\""},
+        {"labels.lvl", "\"name\" \"one\"\n\"name\" \"two\"\n"},
+        {"managed.lmc", "section \"unterminated\nname\\\"\n"},
+        {"managed.lmc", "section \"closed\" \"unterminated\nname"},
+        {"entities.lve", "\"wall\" furniture 0 0 0 1 1 1 0 0 0 0 0 0 0 1 0 1 0 0 0 0 \"unterminated\nname"},
+    };
+    for (const auto& [file, contents] : fixtures) {
+        lumen::WorldProjectStore::save(project, store.snapshot());
+        write(project / file, contents);
+        std::ifstream input(project / "manifest.json", std::ios::binary);
+        std::string manifest{std::istreambuf_iterator<char>(input), {}};
+        input.close();
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const unsigned char value : contents) hash = (hash ^ value) * 1099511628211ULL;
+        std::ostringstream checksum;
+        checksum << std::hex << hash;
+        const auto key = manifest.find('"' + file + '"');
+        const auto start = manifest.find('"', key + file.size() + 2U);
+        const auto end = manifest.find('"', start + 1U);
+        require(key != std::string::npos && start != std::string::npos
+            && end != std::string::npos, "fixture checksum field exists");
+        manifest.replace(start + 1U, end - start - 1U, checksum.str());
+        write(project / "manifest.json", manifest);
+        bool rejected{};
+        try {
+            static_cast<void>(lumen::WorldProjectStore::load(project));
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        require(rejected, "hash-valid malformed record must fail: " + file + " " + contents);
+    }
+    lumen::WorldProjectStore::save(project, store.snapshot());
+    require(lumen::WorldProjectStore::load(project).voxels.empty(),
+        "valid empty records remain supported after a rejected load");
+    std::filesystem::remove_all(project);
 }
 
 void testPersonPathSamplingAndValidation() {
@@ -736,6 +1144,108 @@ void testReconstructionProtectedEditAllowlist() {
     }));
     require(!coordinator.undoAutomaticPatch(),
             "automatic undo must never roll back a newer manual edit");
+    static_cast<void>(store.undo());
+    static_cast<void>(store.undo());
+    static_cast<void>(store.apply({
+        "manual-on-new-branch", "manual", 0,
+        {lumen::SetLabelEdit{"operator-note", "new branch"}},
+    }));
+    require(store.snapshot().revision == 1
+                && !coordinator.undoAutomaticPatch()
+                && store.snapshot().world->labels.at("operator-note")
+                    == "new branch",
+            "automatic undo must not mistake a reused revision number "
+            "for its original reconstruction transaction");
+}
+
+void testReconstructionCannotOverwriteProtectedGeometry() {
+    const lumen::VoxelKey protectedKey =
+        lumen::addressFor({1.0, 1.0, 1.0}).key;
+    const lumen::VoxelKey newKey =
+        lumen::addressFor({2.0, 1.0, 1.0}).key;
+    lumen::VoxelCell replacement;
+    replacement.occupancy = 0.98F;
+    replacement.semantic = lumen::SemanticClass::Structure;
+    lumen::WorldPatchPacket patch;
+    patch.transactionId = "protected-collision";
+    patch.confidence = 0.99;
+    patch.qualifiedFrames = 30;
+    patch.evidenceSpanNs = 3'000'000'000LL;
+    patch.distinctViewpoints = 2;
+    patch.poseStable = true;
+
+    for (const lumen::Provenance provenance : {
+             lumen::Provenance::Authored,
+             lumen::Provenance::Imported,
+             lumen::Provenance::Reconstructed}) {
+        lumen::VoxelCell protectedCell;
+        protectedCell.occupancy = 1.0F;
+        protectedCell.semantic = lumen::SemanticClass::Furniture;
+        protectedCell.provenance = provenance;
+        protectedCell.locked =
+            provenance == lumen::Provenance::Reconstructed;
+        lumen::SpatialWorld initial;
+        initial.voxels.emplace(protectedKey, protectedCell);
+        lumen::InMemoryWorldStore store(initial);
+        lumen::ReconstructionCoordinator coordinator(store);
+        for (const bool erase : {false, true}) {
+            patch.edits = {
+                lumen::SetVoxelEdit{newKey, replacement},
+                lumen::SetVoxelEdit{
+                    protectedKey,
+                    erase ? std::nullopt
+                          : std::optional<lumen::VoxelCell>{replacement}},
+            };
+            require(coordinator.submit(patch).decision
+                        == lumen::PatchDecision::Reject
+                        && store.snapshot().revision == 0
+                        && store.snapshot().world->voxels.size() == 1
+                        && store.snapshot().world->voxels.at(protectedKey)
+                               .semantic == lumen::SemanticClass::Furniture,
+                    "replacement payloads must not erase provenance or locks "
+                    "on existing voxels, and must reject atomically");
+        }
+    }
+
+    for (int protection = 0; protection < 5; ++protection) {
+        lumen::SurfacePrimitive protectedSurface = thinSheet();
+        protectedSurface.provenance = lumen::Provenance::Reconstructed;
+        if (protection == 0) {
+            protectedSurface.provenance = lumen::Provenance::Authored;
+        } else if (protection == 1) {
+            protectedSurface.provenance = lumen::Provenance::Imported;
+        } else if (protection == 2) {
+            protectedSurface.locked = true;
+        } else if (protection == 3) {
+            protectedSurface.dynamic = true;
+        } else {
+            protectedSurface.semantic = lumen::SemanticClass::Door;
+        }
+        lumen::SurfacePrimitive replacementSurface = thinSheet();
+        replacementSurface.provenance = lumen::Provenance::Reconstructed;
+        replacementSurface.locked = false;
+        lumen::SpatialWorld initial;
+        initial.surfaces.emplace(protectedSurface.id, protectedSurface);
+        lumen::InMemoryWorldStore store(initial);
+        lumen::ReconstructionCoordinator coordinator(store);
+        for (const bool erase : {false, true}) {
+            patch.edits = {
+                lumen::SetVoxelEdit{newKey, replacement},
+                lumen::SetSurfaceEdit{
+                    protectedSurface.id,
+                    erase ? std::nullopt
+                          : std::optional<lumen::SurfacePrimitive>{
+                                replacementSurface}},
+            };
+            require(coordinator.submit(patch).decision
+                        == lumen::PatchDecision::Reject
+                        && store.snapshot().revision == 0
+                        && store.snapshot().world->voxels.empty()
+                        && store.snapshot().world->surfaces.size() == 1,
+                    "replacement payloads must preserve existing authored, "
+                    "imported, locked, dynamic, or nonstructural surfaces");
+        }
+    }
 }
 
 void testClutterPolicy() {
@@ -805,8 +1315,9 @@ void testSparseTsdfFusion() {
     intrinsics.nearM = 0.05;
     intrinsics.farM = 5.0;
     lumen::SparseTsdfFusion fusion(0.10);
-    fusion.integrate(
-        frame, {{0.0, 1.0, 0.0}, {}}, intrinsics, 7);
+    require(fusion.integrate(
+                frame, {{0.0, 1.0, 0.0}, {}}, intrinsics, 7) == 16,
+            "fusion must report the number of sampled rays contributing evidence");
     fusion.integrate(
         frame, {{0.05, 1.0, 0.0}, {}}, intrinsics, 8);
     const std::map<lumen::VoxelKey, lumen::VoxelCell> voxels =
@@ -826,9 +1337,101 @@ void testSparseTsdfFusion() {
             "surface samples should produce reconstructed structural cells");
     require(fusion.edits().size() == voxels.size(),
             "TSDF output should become a voxel-only reconstruction patch");
+    for (const float invalid : {std::numeric_limits<float>::quiet_NaN(),
+             0.0F, 0.01F, 6.0F}) {
+        frame.depthM.assign(16, invalid);
+        require(fusion.integrate(frame, {}, intrinsics, 9) == 0,
+                "empty or out-of-range depth must not qualify as frame evidence");
+        const auto unchanged = fusion.voxels();
+        require(unchanged.size() == voxels.size(),
+                "rejected depth must not create geometry");
+        for (const auto& [key, cell] : voxels) {
+            const auto& actual = unchanged.at(key);
+            require(actual.tsdf == cell.tsdf && actual.occupancy == cell.occupancy
+                    && actual.confidence == cell.confidence
+                    && actual.lastObservedRevision == cell.lastObservedRevision,
+                "rejected depth must preserve the accumulated geometry and evidence");
+        }
+    }
+    frame.depthM.assign(16, 0.0F);
+    frame.depthM[1] = 2.0F;
+    require(fusion.integrate(frame, {}, intrinsics, 10) == 1,
+            "mixed depth frames count only contributing rays");
     fusion.clear();
     require(fusion.voxels().empty(),
             "clearing fusion should remove all accumulated state");
+    frame.width = 320;
+    frame.height = 1;
+    frame.depthM.assign(320, 0.0F);
+    frame.depthM[1] = 2.0F;
+    require(fusion.integrate(frame, {}, intrinsics, 11) == 0
+                && fusion.voxels().empty(),
+            "unsampled depth pixels must not be counted as reconstruction evidence");
+}
+
+void testSparseTsdfFusionOrderedOutputAndClear() {
+    const lumen::CameraIntrinsics calibration{1, 1, 1, 1, 0.5, 0.5, 0.05, 30};
+    lumen::SyntheticFrame frame;
+    frame.width = 1;
+    frame.height = 1;
+    frame.depthM = {2.0F};
+    for (const auto precision : {lumen::PrecisionLevel::Base,
+             lumen::PrecisionLevel::Fine, lumen::PrecisionLevel::Detail}) {
+        lumen::SparseTsdfFusion fusion(0.10, precision);
+        struct Expected {
+            double sum{};
+            std::size_t samples{};
+            std::uint64_t revision{};
+            bool surface{};
+        };
+        std::map<lumen::VoxelKey, Expected> expected;
+        const double step = lumen::voxelSize(precision);
+        const auto populate = [&] {
+            for (std::uint64_t index = 0; index < 200; ++index) {
+                const lumen::Vec3 position{
+                    (static_cast<int>(index % 20) - 10) * 0.17,
+                    (static_cast<int>(index / 20) - 5) * 0.17, -2.1};
+                require(fusion.integrate(frame, {position, {}}, calibration, index) == 1,
+                        "each calibrated center ray must contribute exactly once");
+            }
+        };
+        for (std::uint64_t index = 0; index < 200; ++index) {
+            const lumen::Vec3 position{
+                (static_cast<int>(index % 20) - 10) * 0.17,
+                (static_cast<int>(index / 20) - 5) * 0.17, -2.1};
+            for (double range = 1.9; range <= 2.1 + step * 0.25; range += step) {
+                auto& cell = expected[lumen::addressFor(
+                    {position.x, position.y, position.z + range}, precision).key];
+                cell.sum += std::clamp((2.0 - range) / 0.10, -1.0, 1.0);
+                ++cell.samples;
+                cell.revision = index;
+                cell.surface = cell.surface || std::abs(2.0 - range) <= step * 0.75;
+            }
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            populate();
+            const auto actual = fusion.voxels();
+            const auto edits = fusion.edits();
+            require(actual.size() == expected.size() && edits.size() == expected.size(),
+                    "fusion growth and clear must preserve every distinct grid key");
+            std::size_t editIndex{};
+            for (const auto& [key, reference] : expected) {
+                const auto& cell = actual.at(key);
+                const auto& edit = std::get<lumen::SetVoxelEdit>(edits[editIndex++]);
+                require(cell.tsdf == static_cast<float>(
+                            reference.sum / static_cast<double>(reference.samples))
+                            && cell.confidence == static_cast<float>(std::min(
+                                1.0, static_cast<double>(reference.samples) / 30.0))
+                            && cell.occupancy == (reference.surface ? 0.98F : 0.0F)
+                            && cell.lastObservedRevision == reference.revision
+                            && cell.provenance == lumen::Provenance::Reconstructed
+                            && edit.key == key && edit.value->tsdf == cell.tsdf,
+                        "all precisions and negative coordinates must retain exact values and sorted edits");
+            }
+            fusion.clear();
+            require(fusion.voxels().empty(), "clear must remove every accumulated cell");
+        }
+    }
 }
 
 void testEntityTransformBoundsAgreement() {
@@ -885,25 +1488,346 @@ void testCompiledSpatialQueryHitSemantics() {
     lumen::InMemoryWorldStore store(std::move(world));
     lumen::SpatialQuery query(store.snapshot());
 
-    const std::string voxelId =
-        "voxel:" + std::to_string(voxel.chunk.x) + ','
-        + std::to_string(voxel.chunk.y) + ','
-        + std::to_string(voxel.chunk.z) + ':'
-        + std::to_string(voxel.localIndex);
+    const std::string voxelId = lumen::voxelObjectId(voxel);
     const lumen::Vec3 start{0.0, 0.5, 0.5};
     const lumen::Vec3 end{4.0, 0.5, 0.5};
     const auto first = query.firstHit(start, end);
     require(first && first->objectId == voxelId
+                && first->voxelKey == voxel
                 && first->material == lumen::Material::Mirror,
             "compiled queries should retain occupied voxel order and material");
     const auto second = query.firstHit(start, end, {voxelId});
-    require(second && second->objectId == "sheet",
+    require(second && second->objectId == "sheet" && !second->voxelKey,
             "ignored compiled voxels should reveal the next surface");
     const auto third = query.firstHit(start, end, {voxelId, "sheet"});
     require(third && third->objectId == "dynamic"
+                && !third->voxelKey
                 && third->dynamic
                 && third->material == lumen::Material::Mirror,
             "compiled entities should retain dynamic and mirror metadata");
+    lumen::SpatialWorld tied = *store.snapshot().world;
+    for (auto& vertex : tied.surfaces.at("sheet").vertices) vertex.x = 1.0;
+    tied.entities.at("dynamic").closedBounds = {{1.0, 0.0, 0.0}, {1.5, 1.0, 1.0}};
+    const lumen::SpatialQuery ties({0, std::make_shared<lumen::SpatialWorld>(tied)});
+    require(ties.firstHit(start, end)->voxelKey == voxel
+                && ties.firstHit(start, end, {voxelId})->objectId == "sheet"
+                && ties.firstHit(start, end, {voxelId, "sheet"})->objectId == "dynamic",
+            "equal-distance ties must retain voxel, surface, entity priority");
+    const auto editorFirst = lumen::firstEditorSceneHit(ties, tied, start, end, 0);
+    const auto editorSecond = lumen::firstEditorSceneHit(ties, tied, start, end, 0, {voxelId});
+    const auto editorThird = lumen::firstEditorSceneHit(
+        ties, tied, start, end, 0, {voxelId, "sheet"});
+    require(editorFirst && editorFirst->voxelKey == voxel
+                && editorSecond && editorSecond->objectId == "sheet"
+                && editorThird && editorThird->objectId == "dynamic"
+                && editorThird->material == lumen::Material::Mirror
+                && editorThird->dynamic,
+            "editor pose queries must retain geometry ties and entity metadata");
+}
+
+void testSpatialVoxelIdentityAndSnapshotParity() {
+    lumen::SpatialWorld world;
+    for (const auto precision : {lumen::PrecisionLevel::Base,
+             lumen::PrecisionLevel::Fine, lumen::PrecisionLevel::Detail}) {
+        for (int x = -3; x <= 3; ++x) {
+            for (int z = -3; z <= 3; ++z) {
+                lumen::VoxelCell cell;
+                cell.occupancy = (x + z) % 3 == 0 ? 0.49F : 0.5F;
+                cell.material = x % 2 == 0
+                    ? lumen::Material::Mirror : lumen::Material::Solid;
+                world.voxels.emplace(lumen::addressFor(
+                    {x * 0.05 + 0.001, 0.001, z * 0.05 + 0.001}, precision).key,
+                    cell);
+            }
+        }
+    }
+    lumen::InMemoryWorldStore store(world);
+    const auto retained = store.snapshot();
+    const lumen::SpatialQuery original(retained);
+    lumen::SpatialQuery copied = original;
+    const lumen::SpatialQuery moved = std::move(copied);
+    store.reset({});
+    require(!lumen::SpatialQuery(store.snapshot()).firstHit({0, 1, 0}, {0, -1, 0}),
+            "reset should publish an empty query without invalidating retained queries");
+    for (int ray = 0; ray < 90; ++ray) {
+        const double x = (ray % 9 - 4) * 0.025;
+        const double z = (ray / 9 - 4) * 0.025;
+        const lumen::Vec3 start{x, ray % 2 == 0 ? 1.0 : 0.0, z};
+        const lumen::Vec3 end{x, -1.0, z};
+        std::vector<std::string> ignored;
+        for (int layer = 0; layer < 4; ++layer) {
+            std::optional<lumen::SpatialHit> expected;
+            for (const auto& [key, cell] : retained.world->voxels) {
+                if (cell.occupancy < 0.5F) continue;
+                const std::string id = lumen::voxelObjectId(key);
+                if (std::find(ignored.begin(), ignored.end(), id) != ignored.end()) continue;
+                const auto amount = lumen::segmentAabbHit(start, end, lumen::voxelBounds(key));
+                if (amount && (!expected || *amount < expected->segmentT)) {
+                    expected = lumen::SpatialHit{*amount, start + (end - start) * *amount,
+                        {}, id, cell.material, false, key};
+                }
+            }
+            const auto actual = moved.firstHit(start, end, ignored);
+            require(actual.has_value() == expected.has_value(),
+                    "compiled queries should match reference voxel intersection existence");
+            if (!expected) break;
+            require(actual->objectId == expected->objectId
+                        && actual->voxelKey == expected->voxelKey
+                        && actual->segmentT == expected->segmentT
+                        && actual->material == expected->material,
+                    "voxel ties, precision, threshold, ignores and identity must match map order");
+            ignored.push_back(expected->objectId);
+        }
+    }
+    require(!moved.firstHit({std::numeric_limits<double>::quiet_NaN(), 0, 0}, {}),
+            "invalid rays must remain non-hits after query compilation");
+}
+
+void testSpatialChunkBroadPhaseParity() {
+    lumen::SpatialWorld world;
+    std::uint32_t randomState = 0x7341U;
+    const auto next = [&]() {
+        randomState = randomState * 1664525U + 1013904223U;
+        return randomState;
+    };
+    for (const auto precision : {lumen::PrecisionLevel::Base,
+             lumen::PrecisionLevel::Fine, lumen::PrecisionLevel::Detail}) {
+        for (int index = 0; index < 350; ++index) {
+            const auto coordinate = [&]() {
+                return (static_cast<int>(next() % 200U) - 100) * 0.05;
+            };
+            lumen::VoxelCell cell;
+            cell.occupancy = index % 7 == 0 ? 0.49F : 0.5F;
+            cell.material = index % 2 == 0
+                ? lumen::Material::Mirror : lumen::Material::Solid;
+            world.voxels.emplace(lumen::addressFor(
+                {coordinate(), coordinate(), coordinate()}, precision).key, cell);
+        }
+        // Adjacent chunks, coincident precision layers, and exact boundaries.
+        for (const double x : {-1.6, -0.05, 0.0, 1.6}) {
+            lumen::VoxelCell cell;
+            cell.occupancy = 1.0F;
+            world.voxels.emplace(lumen::addressFor({x, 0, 0}, precision).key, cell);
+        }
+    }
+    const auto snapshot = lumen::InMemoryWorldStore(std::move(world)).snapshot();
+    const lumen::SpatialQuery query(snapshot);
+    const auto check = [&](const lumen::Vec3& start, const lumen::Vec3& end) {
+        std::vector<std::string> ignored;
+        for (int layer = 0; layer < 4; ++layer) {
+            std::optional<lumen::SpatialHit> expected;
+            for (const auto& [key, cell] : snapshot.world->voxels) {
+                if (cell.occupancy < 0.5F) continue;
+                const auto amount = lumen::segmentAabbHit(start, end, lumen::voxelBounds(key));
+                if (!amount || (expected && *amount >= expected->segmentT)) continue;
+                const std::string id = lumen::voxelObjectId(key);
+                if (std::find(ignored.begin(), ignored.end(), id) != ignored.end()) continue;
+                expected = lumen::SpatialHit{*amount, start + (end - start) * *amount,
+                    {}, id, cell.material, false, key};
+            }
+            const auto actual = query.firstHit(start, end, ignored);
+            require(actual.has_value() == expected.has_value(),
+                    "chunk broad phase must preserve hit and miss existence");
+            if (!expected) break;
+            require(actual->voxelKey == expected->voxelKey
+                        && actual->objectId == expected->objectId
+                        && actual->segmentT == expected->segmentT
+                        && actual->material == expected->material
+                        && actual->point.x == expected->point.x
+                        && actual->point.y == expected->point.y
+                        && actual->point.z == expected->point.z,
+                    "chunk broad phase must exactly match ordered brute-force hits");
+            ignored.push_back(expected->objectId);
+        }
+    };
+    for (int index = 0; index < 300; ++index) {
+        const auto coordinate = [&]() {
+            return (static_cast<int>(next() % 240U) - 120) * 0.05;
+        };
+        check({coordinate(), coordinate(), coordinate()},
+              {coordinate(), coordinate(), coordinate()});
+    }
+    for (const auto& [key, cell] : snapshot.world->voxels) {
+        static_cast<void>(cell);
+        const auto bounds = lumen::voxelBounds(key);
+        check(bounds.min, bounds.min);
+        check(bounds.max, bounds.max);
+        check(bounds.min - lumen::Vec3{0, 1, 0}, bounds.min);
+        check(bounds.max, bounds.max + lumen::Vec3{0, 1, 0});
+    }
+    check({20, 20, 20}, {30, 30, 30});
+    require(!query.firstHit({}, {std::numeric_limits<double>::infinity(), 0, 0})
+                && !query.firstHit({std::numeric_limits<double>::quiet_NaN(), 0, 0}, {}),
+            "invalid rays must reject before chunk traversal");
+    require(!lumen::SpatialQuery(lumen::InMemoryWorldStore{}.snapshot())
+                .firstHit({}, {}),
+            "empty chunk indices must remain empty");
+}
+
+void testDenseSpatialHierarchyParity() {
+    // A populated chunk must exercise several hierarchy levels, with gaps,
+    // mixed materials, negative coordinates and coincident precision layers.
+    lumen::SpatialWorld world;
+    for (const auto precision : {lumen::PrecisionLevel::Base,
+             lumen::PrecisionLevel::Fine, lumen::PrecisionLevel::Detail}) {
+        for (std::uint16_t index = 0; index < 2049; ++index) {
+            lumen::VoxelCell cell;
+            cell.occupancy = index % 11 == 0 ? 0.49F : 1.0F;
+            cell.material = index % 3 == 0
+                ? lumen::Material::Mirror : lumen::Material::Solid;
+            world.voxels.emplace(lumen::VoxelKey{{-1, 0, 0, precision}, index}, cell);
+        }
+    }
+    const auto snapshot = lumen::InMemoryWorldStore(std::move(world)).snapshot();
+    const lumen::SpatialQuery query(snapshot);
+    std::uint32_t randomState = 31;
+    const auto coordinate = [&]() {
+        randomState = randomState * 1664525U + 1013904223U;
+        return (static_cast<int>(randomState % 401U) - 200) * 0.01;
+    };
+    for (int ray = 0; ray < 300; ++ray) {
+        const lumen::Vec3 start{coordinate(), coordinate(), coordinate()};
+        const lumen::Vec3 end = ray % 7 == 0 ? start
+            : lumen::Vec3{coordinate(), coordinate(), coordinate()};
+        std::vector<std::string> ignored;
+        for (int layer = 0; layer < 5; ++layer) {
+            std::optional<lumen::SpatialHit> expected;
+            for (const auto& [key, cell] : snapshot.world->voxels) {
+                if (cell.occupancy < 0.5F) continue;
+                const auto hit = lumen::segmentAabbHit(start, end, lumen::voxelBounds(key));
+                if (!hit || (expected && *hit >= expected->segmentT)) continue;
+                const std::string id = lumen::voxelObjectId(key);
+                if (std::find(ignored.begin(), ignored.end(), id) != ignored.end()) continue;
+                expected = lumen::SpatialHit{*hit, start + (end - start) * *hit,
+                    {}, id, cell.material, false, key};
+            }
+            const auto actual = query.firstHit(start, end, ignored);
+            require(actual.has_value() == expected.has_value(),
+                    "dense hierarchy must preserve misses and degenerate rays");
+            if (!expected) break;
+            require(actual->voxelKey == expected->voxelKey
+                        && actual->objectId == expected->objectId
+                        && actual->segmentT == expected->segmentT
+                        && actual->material == expected->material
+                        && actual->point.x == expected->point.x
+                        && actual->point.y == expected->point.y
+                        && actual->point.z == expected->point.z,
+                    "dense hierarchy must preserve exact ordered hits through ignored layers");
+            ignored.push_back(expected->objectId);
+        }
+    }
+}
+
+void testEditorScenePickingAtPlayhead() {
+    lumen::SpatialWorld world;
+    lumen::SpatialEntity person;
+    person.id = "walker";
+    person.kind = lumen::EntityKind::Person;
+    person.closedBounds = {{-0.25, 0, -0.25}, {0.25, 1.8, 0.25}};
+    person.personPath = lumen::PersonPath{{
+        {0, {0, 0, 0}, {0, 0, 1}},
+        {1'000'000'000LL, {4, 0, 0}, {0, 0, 1}},
+    }, false};
+    world.entities.emplace(person.id, person);
+    lumen::InMemoryWorldStore store(std::move(world));
+    const auto current = store.snapshot();
+    const lumen::SpatialQuery query(current);
+    const auto pick = [&](double x, std::int64_t time,
+                          const std::vector<std::string>& ignored = {}) {
+        return lumen::firstEditorSceneHit(query, *current.world,
+            {x, 1, -2}, {x, 1, 2}, time, ignored);
+    };
+    require(pick(0, 0) && pick(0, 0)->objectId == "walker",
+            "person must be selectable at the initial playhead");
+    require(pick(4, 1'000'000'000LL)
+                && pick(4, 1'000'000'000LL)->objectId == "walker"
+                && !pick(0, 1'000'000'000LL),
+            "seeking a person must move its hit and remove the old hit");
+    require(pick(2, 500'000'000LL) && !pick(4, 500'000'000LL)
+                && pick(0, 0),
+            "backward seeks must evaluate the current pose without stale cache");
+    require(!pick(4, 1'000'000'000LL, {"walker"}),
+            "ignored/hidden entities must remain excluded during hit cycling");
+    require(!query.firstGeometryHit({0, 1, -2}, {0, 1, 2}),
+            "geometry-only queries must exclude entities at their authored origin");
+    lumen::VoxelCell occupied;
+    occupied.occupancy = 1.0F;
+    const auto voxel = lumen::addressFor({4.001, 1.001, -0.501}).key;
+    const auto changed = store.apply({"occluder", "test", 0,
+        {lumen::SetVoxelEdit{voxel, occupied}}});
+    const lumen::SpatialQuery blocked(changed);
+    const auto first = lumen::firstEditorSceneHit(blocked, *changed.world,
+        {4.025, 1.025, -2}, {4.025, 1.025, 2}, 1'000'000'000LL);
+    require(first && first->voxelKey == voxel,
+            "stationary geometry must occlude the moved person");
+    const auto second = lumen::firstEditorSceneHit(blocked, *changed.world,
+        {4.025, 1.025, -2}, {4.025, 1.025, 2}, 1'000'000'000LL,
+        {lumen::voxelObjectId(voxel)});
+    require(second && second->objectId == "walker",
+            "cycling past geometry must reveal the moved person");
+    const auto restored = store.undo();
+    require(restored.world == current.world && pick(4, 1'000'000'000LL),
+            "undo must restore the original reusable scene query");
+}
+
+void testLargeMeshSelectionTransformPreservesTopology() {
+    lumen::SpatialWorld world;
+    lumen::SpatialEntity detailed;
+    detailed.id = "detailed";
+    detailed.kind = lumen::EntityKind::Furniture;
+    for (std::uint16_t index = 0; index < 1024; ++index) {
+        detailed.controlVertices.push_back({
+            static_cast<double>(index % 32) * 0.1,
+            static_cast<double>(index / 32) * 0.1, 0});
+        if (index >= 2) {
+            detailed.controlFaces.push_back({0,
+                static_cast<std::uint16_t>(index - 1), index});
+            detailed.controlEdges.push_back({
+                static_cast<std::uint16_t>(index - 1), index});
+        }
+    }
+    detailed.closedBounds = lumen::boundsForVertices(detailed.controlVertices);
+    world.entities.emplace(detailed.id, detailed);
+    lumen::SpatialEntity legacy;
+    legacy.id = "legacy";
+    legacy.closedBounds = {{5, 0, 0}, {6, 1, 1}};
+    world.entities.emplace(legacy.id, legacy);
+    lumen::InMemoryWorldStore store(std::move(world));
+    lumen::EditorSession editor(store);
+    editor.selectEntityElement("detailed", lumen::EditorSelectionMode::Object, 0);
+    editor.selectEntityElement("legacy", lumen::EditorSelectionMode::Object, 0, true);
+    require(editor.status().selectedVertexRefs.size() == 1032,
+            "large explicit and legacy box selections must retain all vertices");
+    const auto original = store.snapshot();
+    const lumen::Vec3 delta{1, 2, 3};
+    editor.transformSelectedVertices(delta);
+    const auto changed = store.snapshot();
+    require(changed.revision == original.revision + 1
+                && changed.world->entities.at("detailed").controlFaces == detailed.controlFaces
+                && changed.world->entities.at("detailed").controlEdges == detailed.controlEdges,
+            "one multi-entity translation must preserve detailed topology");
+    for (const auto& [id, entity] : original.world->entities) {
+        const auto previous = lumen::evaluatedEntityMesh(entity, 0);
+        const auto transformed = lumen::evaluatedEntityMesh(changed.world->entities.at(id), 0);
+        require(previous.vertices.size() == transformed.vertices.size(),
+                "transform must preserve explicit and fallback vertex counts");
+        for (std::size_t index = 0; index < previous.vertices.size(); ++index) {
+            require(lumen::distance(previous.vertices[index] + delta,
+                                    transformed.vertices[index]) < 1e-9,
+                    "every selected vertex must move once with unchanged ordering");
+        }
+    }
+    require(store.undo().world == original.world && store.redo().world == changed.world,
+            "optimized transforms must retain atomic undo and redo snapshots");
+    lumen::SpatialEntity locked = changed.world->entities.at("legacy");
+    locked.locked = true;
+    const auto lockedSnapshot = store.apply({"lock", "test", 0,
+        {lumen::SetEntityEdit{"legacy", locked}}});
+    bool rejected = false;
+    try { editor.transformSelectedVertices(delta); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected && store.snapshot().world == lockedSnapshot.world,
+            "one locked entity must reject the whole selection before mutation");
 }
 
 void testSimulatedWorkerUsesBoundedFrameState() {
@@ -929,6 +1853,120 @@ void testSimulatedWorkerUsesBoundedFrameState() {
             "bounded worker state should preserve the exact 30-frame patch");
     require(!worker.pollPatch(),
             "the simulated worker should emit only the original patch");
+}
+
+void testSelectedVertexPivot() {
+    lumen::SpatialWorld world;
+    lumen::SpatialEntity door;
+    door.id = "door";
+    door.closedBounds = {{0, 0, 0}, {1, 2, 0.2}};
+    door.openRotationDegrees = {0, 90, 0};
+    door.parameter = 0.5;
+    world.entities.emplace(door.id, door);
+    lumen::SpatialEntity person = door;
+    person.id = "person";
+    person.kind = lumen::EntityKind::Person;
+    person.personPath = lumen::PersonPath{{
+        {0, {}, {0, 0, 1}}, {100, {4, 0, 0}, {0, 0, 1}},
+    }, false};
+    world.entities.emplace(person.id, person);
+    const std::set<lumen::EditorVertexRef> selected{
+        {"door", 0}, {"door", 7}, {"door", 99},
+        {"missing", 0}, {"person", 0}, {"person", 7},
+    };
+    for (const std::int64_t time : {0, 50, 100, 0}) {
+        lumen::Vec3 expected{};
+        for (const auto& id : {"door", "person"}) {
+            const auto mesh = lumen::evaluatedEntityMesh(world.entities.at(id), time);
+            expected = expected + mesh.vertices[0] + mesh.vertices[7];
+        }
+        const auto actual = lumen::selectedEditorVertexPivot(world, selected, time);
+        require(actual && lumen::distance(*actual, expected / 4.0) < 1e-12,
+                "pivot must include mixed articulated and playback poses and ignore stale refs");
+    }
+    std::map<std::string, lumen::EditorMesh> previews;
+    previews["door"].vertices = {{20, 30, 40}};
+    previews["missing"].vertices = {{4, 5, 6}};
+    previews["person"] = {};
+    const auto preview = lumen::selectedEditorVertexPivot(world, selected, 50, previews);
+    require(preview && lumen::distance(*preview, {12, 17.5, 23}) < 1e-12,
+            "previews override authored poses including empty meshes and removed entities");
+    const std::set<lumen::EditorVertexRef> stale{{"missing", 0}};
+    require(!lumen::selectedEditorVertexPivot(world, {}, 0)
+                && !lumen::selectedEditorVertexPivot(world, stale, 0),
+            "no valid selected vertices must yield no pivot");
+    const auto detailed = lumen::sphereMesh({{-1, -1, -1}, {1, 1, 1}}, 128);
+    door.controlVertices = detailed.vertices;
+    door.controlEdges = detailed.edges;
+    door.controlFaces = detailed.faces;
+    world.entities[door.id] = door;
+    std::set<lumen::EditorVertexRef> all;
+    lumen::Vec3 total{};
+    const auto evaluated = lumen::evaluatedEntityMesh(door, 0);
+    for (std::size_t index = 0; index < detailed.vertices.size(); ++index) {
+        all.insert({door.id, static_cast<std::uint16_t>(index)});
+        total = total + evaluated.vertices[index];
+    }
+    const auto actual = lumen::selectedEditorVertexPivot(world, all, 0);
+    const auto expected = total / static_cast<double>(all.size());
+    require(actual && actual->x == expected.x && actual->y == expected.y
+                && actual->z == expected.z,
+            "maximum-detail selection must retain exact summation order");
+}
+
+void testEditorCameraValidation() {
+    lumen::InMemoryWorldStore store;
+    lumen::EditorSession editor(store);
+    const auto original = editor.camera();
+    const auto unchanged = [&]() {
+        const auto& current = editor.camera();
+        return lumen::distance(current.position, original.position) == 0
+            && current.horizontalFovDegrees == original.horizontalFovDegrees
+            && current.nearM == original.nearM && current.farM == original.farM
+            && current.moveSpeedMps == original.moveSpeedMps;
+    };
+    for (const double value : {std::numeric_limits<double>::quiet_NaN(),
+             std::numeric_limits<double>::infinity(),
+             -std::numeric_limits<double>::infinity()}) {
+        for (int field = 0; field < 4; ++field) {
+            auto camera = original;
+            camera.position.x += 1;
+            const std::array<double*, 4> fields{&camera.horizontalFovDegrees,
+                &camera.nearM, &camera.farM, &camera.moveSpeedMps};
+            *fields[static_cast<std::size_t>(field)] = value;
+            bool rejected{};
+            try { editor.setCamera(camera); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            require(rejected && unchanged(),
+                    "invalid camera scalars must not replace any camera state");
+        }
+        bool rejected{};
+        try { editor.setCameraFov(value); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected && unchanged(), "FOV convenience setter must share validation");
+    }
+    for (int invalid = 0; invalid < 6; ++invalid) {
+        auto camera = original;
+        if (invalid == 0) camera.nearM = 0;
+        if (invalid == 1) camera.nearM = -1;
+        if (invalid == 2) camera.farM = camera.nearM;
+        if (invalid == 3) camera.farM = camera.nearM / 2;
+        if (invalid == 4) camera.moveSpeedMps = -1;
+        if (invalid == 5) camera.horizontalFovDegrees = 171;
+        bool rejected{};
+        try { editor.setCamera(camera); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected && unchanged(), "invalid camera ranges must reject atomically");
+    }
+    for (const double fov : {10.0, 170.0}) {
+        auto camera = original;
+        camera.horizontalFovDegrees = fov;
+        camera.moveSpeedMps = 0;
+        editor.setCamera(camera);
+        require(std::isfinite(lumen::cameraFocalLengthPixels(editor.camera(), 1280)),
+                "valid FOV endpoints and stationary cameras remain supported");
+    }
+    require(store.snapshot().revision == 0, "camera edits must not dirty authored world state");
 }
 
 void testEditorAndDoor() {
@@ -1843,6 +2881,254 @@ void testEditorPathMetadataTracksExternalRevision() {
             "external metadata coverage should preserve the authored anchor");
 }
 
+void testEditorPathMetadataTracksBranchIdentity() {
+    lumen::InMemoryWorldStore store(lumen::defaultEditorHome());
+    lumen::EditorSession editor(store);
+    auto person = store.snapshot().world->entities.at("detected-person");
+    person.personPath = lumen::PersonPath{{
+        {0, {}, {1, 0, 0}},
+        {3'000'000'000LL, {3, 0, 0}, {1, 0, 0}},
+    }, false};
+    store.apply({"first", "test", 0, {lumen::SetEntityEdit{person.id, person}}});
+    editor.advanceSimulation(0);
+    require(editor.status().playbackDurationNs == 3'000'000'000LL,
+            "initial path metadata must be available");
+    const auto first = store.snapshot();
+    store.undo();
+    person.personPath->keyframes.back().atNs = 5'000'000'000LL;
+    person.personPath->loop = true;
+    store.apply({"branch", "test", 0, {lumen::SetEntityEdit{person.id, person}}});
+    require(store.snapshot().revision == first.revision,
+            "regression must exercise a reused numeric revision");
+    editor.playSimulation();
+    editor.advanceSimulation(6'000'000'000LL);
+    require(editor.status().playbackDurationNs == 5'000'000'000LL
+                && editor.status().simulationPlaying,
+            "branch snapshot must refresh both duration and looping metadata");
+    store.undo();
+    editor.advanceSimulation(0);
+    require(editor.status().playbackDurationNs == 0,
+            "external undo must discard removed path metadata");
+    store.redo();
+    editor.advanceSimulation(0);
+    require(editor.status().playbackDurationNs == 5'000'000'000LL,
+            "external redo must restore branch path metadata");
+}
+
+void testProtocolJsonStringRoundTrip() {
+    std::string text = "quote\" slash\\ UTF-8 \xc3\xa9";
+    for (char value = 0; value < 32; ++value) text.push_back(value);
+    const auto field = [](const std::string& json, const std::string& key) {
+        const auto document = lumen::detail::JsonParser(json).parse();
+        return std::get<std::string>(document.object()->at(key).value);
+    };
+    lumen::FramePacket frame;
+    frame.sessionId = frame.captureId = frame.cameraId = text;
+    frame.rgbPath = "rgb.png";
+    frame.depthPath = "depth.bin";
+    const auto frameJson = lumen::serializeJson(frame);
+    require(field(frameJson, "session_id") == text && field(frameJson, "capture_id") == text
+                && field(frameJson, "camera_id") == text && field(frameJson, "rgb") == "rgb.png"
+                && field(frameJson, "depth") == "depth.bin",
+            "frame metadata and optional paths must survive JSON serialization");
+    lumen::WorldPatchPacket patch;
+    patch.transactionId = text;
+    require(field(lumen::serializeJson(patch), "transaction_id") == text,
+            "patch IDs must preserve every escaped byte");
+    lumen::LightCommandPacket command;
+    command.idempotencyKey = command.zoneId = command.reason = text;
+    const auto commandJson = lumen::serializeJson(command);
+    require(field(commandJson, "idempotency_key") == text
+                && field(commandJson, "zone_id") == text && field(commandJson, "reason") == text,
+            "command metadata must survive JSON serialization");
+}
+
+void testQuotedWorldStringsRoundTrip() {
+    const std::string text = "first\\\"\r\nsecond\nlast\\";
+    lumen::SpatialWorld world;
+    world.id = text;
+    lumen::Section section;
+    section.id = "section" + text;
+    section.name = section.floorId = text;
+    section.polygon = {{0, 0, 0}, {4, 0, 0}, {4, 0, 4}, {0, 0, 4}};
+    section.maxY = 3;
+    world.sections.emplace(section.id, section);
+    lumen::CameraDefinition camera;
+    camera.id = "camera" + text;
+    camera.coveredSectionIds = {section.id};
+    world.cameraDefinitions.emplace(camera.id, camera);
+    lumen::Portal portal;
+    portal.id = "portal" + text;
+    portal.fromSectionId = section.id;
+    portal.bounds = {{0, 0, 0}, {1, 2, 1}};
+    portal.expectedCameraIds = {camera.id};
+    world.portals.emplace(portal.id, portal);
+    lumen::Zone zone;
+    zone.id = "zone" + text;
+    zone.bounds = {{0, 0, 0}, {1, 2, 1}};
+    zone.sectionId = section.id;
+    lumen::LightFixture fixture;
+    fixture.id = "fixture" + text;
+    fixture.displayName = text;
+    fixture.zoneIds = {zone.id};
+    zone.fixtureIds = {fixture.id};
+    world.lightZones.emplace(zone.id, zone);
+    world.lightFixtures.emplace(fixture.id, fixture);
+    auto surface = thinSheet();
+    surface.id = "surface" + text;
+    world.surfaces.emplace(surface.id, surface);
+    lumen::SpatialEntity person;
+    person.id = "person" + text;
+    person.editorType = text;
+    person.kind = lumen::EntityKind::Person;
+    person.closedBounds = {{0, 0, 0}, {1, 2, 1}};
+    person.personPath = lumen::PersonPath{{
+        {0, {}, {1, 0, 0}}, {1, {1, 0, 0}, {1, 0, 0}},
+    }, false};
+    world.entities.emplace(person.id, person);
+    world.labels.emplace(text, text);
+    lumen::InMemoryWorldStore store(world);
+    const auto path = std::filesystem::temp_directory_path()
+        / "lumen_quoted_strings_round_trip.lumenworld";
+    lumen::WorldProjectStore::save(path, store.snapshot());
+    std::ifstream manifest(path / "manifest.json", std::ios::binary);
+    const std::string bytes{std::istreambuf_iterator<char>(manifest), {}};
+    require(bytes.find("\\u000d\\u000a") != std::string::npos,
+            "manifest must preserve the persisted Unicode control byte spelling");
+    manifest.close();
+    const auto loaded = lumen::WorldProjectStore::load(path);
+    require(loaded.id == text && loaded.labels.at(text) == text
+                && loaded.sections.at(section.id).name == text
+                && loaded.sections.at(section.id).floorId == text
+                && loaded.cameraDefinitions.at(camera.id).coveredSectionIds == camera.coveredSectionIds
+                && loaded.portals.at(portal.id).expectedCameraIds == portal.expectedCameraIds
+                && loaded.portals.at(portal.id).fromSectionId == section.id
+                && loaded.lightZones.at(zone.id).fixtureIds == zone.fixtureIds
+                && loaded.lightZones.at(zone.id).sectionId == section.id
+                && loaded.lightFixtures.at(fixture.id).displayName == text
+                && loaded.lightFixtures.at(fixture.id).zoneIds == fixture.zoneIds
+                && loaded.surfaces.contains(surface.id)
+                && loaded.entities.at(person.id).editorType == text
+                && loaded.entities.at(person.id).personPath.has_value(),
+            "quoted newlines, carriage returns, quotes and backslashes must survive all world records");
+    std::filesystem::remove_all(path);
+}
+
+void testPersistedValuesRejectedAtomically() {
+    lumen::InMemoryWorldStore store;
+    const auto original = store.snapshot();
+    const auto path = std::filesystem::temp_directory_path()
+        / "lumen_persisted_values.lumenworld";
+    lumen::WorldProjectStore::save(path, original);
+    const auto check = [&](const lumen::WorldEdit& edit, const lumen::SpatialWorld& invalid) {
+        bool rejected{};
+        try {
+            store.apply({"invalid", "test", 0,
+                {lumen::SetLabelEdit{"partial", "must not publish"}, edit}});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected && store.snapshot().world == original.world && !store.canUndo(),
+            "invalid persisted value must reject the complete transaction");
+        rejected = false;
+        try {
+            lumen::WorldProjectStore::save(path, {1, std::make_shared<lumen::SpatialWorld>(invalid)});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        const auto loaded = lumen::WorldProjectStore::load(path);
+        require(rejected && loaded.voxels.empty() && loaded.entities.empty()
+                && loaded.surfaces.empty() && loaded.labels.empty(),
+            "invalid direct save must preserve the committed project");
+    };
+    for (const float value : {std::numeric_limits<float>::quiet_NaN(),
+             std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+             -2.0F, 2.0F}) {
+        for (int field = 0; field < 3; ++field) {
+            lumen::VoxelCell cell;
+            std::array<float*, 3> fields{&cell.tsdf, &cell.occupancy, &cell.confidence};
+            *fields[static_cast<std::size_t>(field)] = value;
+            lumen::SpatialWorld invalid;
+            invalid.voxels[{}] = cell;
+            check(lumen::SetVoxelEdit{{}, cell}, invalid);
+        }
+    }
+    for (const lumen::VoxelKey key : {
+             lumen::VoxelKey{{}, 32768},
+             lumen::VoxelKey{{std::numeric_limits<std::int64_t>::max(), 0, 0}, 0}}) {
+        lumen::SpatialWorld invalid;
+        invalid.voxels[key] = {};
+        check(lumen::SetVoxelEdit{key, lumen::VoxelCell{}}, invalid);
+    }
+    for (int field = 0; field < 12; ++field) {
+        lumen::SpatialEntity entity;
+        entity.id = "entity";
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        switch (field) {
+        case 0: entity.confidence = nan; break;
+        case 1: entity.confidence = -0.1; break;
+        case 2: entity.confidence = 1.1; break;
+        case 3: entity.parameter = nan; break;
+        case 4: entity.closedBounds.min.x = nan; break;
+        case 5: entity.closedBounds.min.x = 1; break;
+        case 6: entity.openOffset.y = nan; break;
+        case 7: entity.openRotationDegrees.z = nan; break;
+        case 8: entity.gazeDirection = {}; break;
+        case 9: entity.controlVertices = {{nan, 0, 0}}; break;
+        case 10: entity.controlEdges = {{0, 1}}; break;
+        case 11: entity.controlFaces = {{0, 1}}; break;
+        }
+        lumen::SpatialWorld invalid;
+        invalid.entities[entity.id] = entity;
+        check(lumen::SetEntityEdit{entity.id, entity}, invalid);
+    }
+    for (const double confidence : {std::numeric_limits<double>::quiet_NaN(), -0.1, 1.1}) {
+        lumen::SurfacePrimitive surface;
+        surface.id = "surface";
+        surface.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+        surface.normal = {0, 0, 1};
+        surface.confidence = confidence;
+        lumen::SpatialWorld invalid;
+        invalid.surfaces[surface.id] = surface;
+        check(lumen::SetSurfaceEdit{surface.id, surface}, invalid);
+    }
+    lumen::VoxelCell boundary;
+    boundary.tsdf = -1; boundary.occupancy = 1; boundary.confidence = 1;
+    store.apply({"valid", "test", 0, {lumen::SetVoxelEdit{{}, boundary}}});
+    lumen::WorldProjectStore::save(path, store.snapshot());
+    require(lumen::WorldProjectStore::load(path).voxels.at({}).tsdf == -1,
+        "valid numeric boundary must remain serializable");
+    std::filesystem::remove_all(path);
+}
+
+void testCameraNonFiniteFieldsRejected() {
+    lumen::InMemoryWorldStore store;
+    lumen::EditorSession editor(store);
+    const auto original = store.snapshot();
+    for (const auto state : {lumen::CameraCalibrationState::Calibrated,
+             lumen::CameraCalibrationState::Uncalibrated}) {
+        for (const double value : {std::numeric_limits<double>::quiet_NaN(),
+                 std::numeric_limits<double>::infinity(),
+                 -std::numeric_limits<double>::infinity()}) {
+            for (int field = 0; field < 10; ++field) {
+                lumen::CameraDefinition camera;
+                camera.id = "camera";
+                camera.calibration = state;
+                camera.imageWidth = camera.imageHeight = 1;
+                camera.focalX = camera.focalY = 1;
+                std::array<double*, 10> fields{&camera.focalX, &camera.focalY,
+                    &camera.principalX, &camera.principalY,
+                    &camera.frustumBounds.min.x, &camera.frustumBounds.min.y,
+                    &camera.frustumBounds.min.z, &camera.frustumBounds.max.x,
+                    &camera.frustumBounds.max.y, &camera.frustumBounds.max.z};
+                *fields[static_cast<std::size_t>(field)] = value;
+                bool rejected{};
+                try { editor.setCameraDefinition(camera); }
+                catch (const std::invalid_argument&) { rejected = true; }
+                require(rejected && store.snapshot().world == original.world
+                            && !store.canUndo(),
+                        "all nonfinite camera fields must reject atomically before publication");
+            }
+        }
+    }
+}
+
 void testMobileSpoolAndPreviewRecovery() {
     lumen::CaptureSpool spool;
     for (int index = 0; index < 4; ++index) {
@@ -1871,6 +3157,161 @@ void testMobileSpoolAndPreviewRecovery() {
             "preview world and preview revisions should be independent");
 }
 
+void testManifestJsonValidation() {
+    const auto path = std::filesystem::temp_directory_path() / "lumen_manifest_json.lumenworld";
+    lumen::SpatialWorld world;
+    world.id = "quoted \"home\"\\wing\nsecond floor";
+    lumen::InMemoryWorldStore store(world);
+    lumen::WorldProjectStore::save(path, store.snapshot());
+    require(lumen::WorldProjectStore::load(path).id == world.id,
+            "manifest IDs must round-trip JSON quotes, slashes and controls");
+    const auto manifestPath = path / "manifest.json";
+    std::ifstream source(manifestPath);
+    const std::string original((std::istreambuf_iterator<char>(source)), {});
+    source.close();
+    const auto writeManifest = [&](const std::string& text) {
+        std::ofstream output(manifestPath); output << text;
+    };
+    std::string compact = original;
+    const auto versionPosition = compact.find("\"schema_version\": 3");
+    compact.replace(versionPosition, std::string("\"schema_version\": 3").size(), "\"schema_version\":3");
+    writeManifest(compact);
+    require(lumen::WorldProjectStore::schemaVersion(path) == 3
+                && lumen::WorldProjectStore::load(path).id == world.id,
+            "manifest JSON whitespace must not alter schema recognition");
+    for (const std::string schema : {"30", "3.1", "3.", "\"3\""}) {
+        std::string invalid = original;
+        invalid.replace(versionPosition, std::string("\"schema_version\": 3").size(),
+                        "\"schema_version\": " + schema);
+        writeManifest(invalid);
+        bool rejected{};
+        try { static_cast<void>(lumen::WorldProjectStore::load(path)); }
+        catch (const std::exception&) { rejected = true; }
+        require(rejected, "unsupported schema must not match a valid prefix");
+    }
+    for (const std::string& invalid : {
+            std::string("{\"schema_version\":3,\"schema_version\":1}"),
+            std::string("{\"schema_version\":3,\"world_id\":\"\\uDC00\"}"),
+            std::string(65, '[') + "0" + std::string(65, ']'),
+        }) {
+        writeManifest(invalid);
+        bool rejected{};
+        try { static_cast<void>(lumen::WorldProjectStore::schemaVersion(path)); }
+        catch (const std::exception&) { rejected = true; }
+        require(rejected, "ambiguous, invalid Unicode or deeply nested manifests must fail");
+    }
+    std::filesystem::remove_all(path);
+}
+
+void testOccupiedVoxelVisibilityCompilation() {
+    lumen::SpatialWorld world;
+    lumen::VoxelCell solid;
+    solid.occupancy = 0.5F;
+    for (std::uint16_t index = 0; index < 32; ++index) {
+        world.voxels[{{0, 0, 0, lumen::PrecisionLevel::Base}, index}] = solid;
+    }
+    auto compiled = lumen::occupiedVoxelObstacles(world);
+    require(compiled.size() == 1 && compiled.front().bounds.max.z == 1.6,
+            "a dense chunk row must compile to one exact obstacle");
+    world.voxels.begin()->second.occupancy = 0.49F;
+    auto mirror = solid;
+    mirror.material = lumen::Material::Mirror;
+    world.voxels[{{0, 0, 0, lumen::PrecisionLevel::Base}, 16}] = mirror;
+    world.voxels[{{0, 0, 0, lumen::PrecisionLevel::Fine}, 0}] = solid;
+    compiled = lumen::occupiedVoxelObstacles(world);
+    require(compiled.size() == 4,
+            "compilation must preserve gaps, material boundaries and precision");
+    const auto engineWorld = lumen::visibilityWorldForSpatial(world);
+    require(engineWorld.obstacles.size() == compiled.size(),
+            "editor visibility must include compiled occupied voxels");
+    for (const auto& obstacle : compiled) {
+        require(!obstacle.dynamic && obstacle.active
+                    && engineWorld.obstacles.at(obstacle.id).material == obstacle.material,
+                "reconstructed voxels must retain material and resist person carving");
+    }
+    lumen::InMemoryWorldStore store(world);
+    lumen::SpatialQuery query(store.snapshot());
+    const auto first = query.firstHit({0.01, 0.01, -1.0}, {0.01, 0.01, 0.02});
+    require(first && first->objectId == lumen::voxelObjectId(
+                {{0, 0, 0, lumen::PrecisionLevel::Fine}, 0}),
+            "spatial hit identity must distinguish the fine occupied cell");
+}
+
+void testCurrentSpaceTransformScratchParity() {
+    for (const bool dense : {false, true}) {
+        for (const bool selectAll : {false, true}) {
+            lumen::SpatialEntity entity;
+            entity.id = "opened-mesh";
+            entity.kind = lumen::EntityKind::Furniture;
+            entity.closedBounds = {{0, 0, 0}, {2, 3, 2}};
+            const auto mesh = dense
+                ? lumen::sphereMesh(entity.closedBounds, 64)
+                : lumen::boxMesh(entity.closedBounds);
+            entity.controlVertices = mesh.vertices;
+            entity.controlEdges = mesh.edges;
+            entity.controlFaces = mesh.faces;
+            entity.openRotationDegrees = {17, 29, 11};
+            entity.openOffset = {0.5, -0.2, 0.7};
+            entity.parameter = 0.6;
+            lumen::SpatialWorld world;
+            world.entities.emplace(entity.id, entity);
+            lumen::InMemoryWorldStore store(world);
+            lumen::EditorSession editor(store);
+            editor.selectEntityElement(entity.id, selectAll
+                ? lumen::EditorSelectionMode::Object
+                : lumen::EditorSelectionMode::Vertex, 0);
+            const auto original = store.snapshot();
+            auto before = lumen::evaluatedEntityMesh(entity, 0);
+            constexpr double angle = 0.15;
+            editor.rotateSelectedVertices({0, 1, 0}, angle, {});
+            auto rotated = store.snapshot();
+            auto actual = lumen::evaluatedEntityMesh(
+                rotated.world->entities.at(entity.id), 0);
+            const auto count = selectAll ? before.vertices.size() : 1U;
+            for (std::size_t index = 0; index < count; ++index) {
+                const auto point = before.vertices[index];
+                const lumen::Vec3 expected{
+                    point.x * std::cos(angle) + point.z * std::sin(angle),
+                    point.y,
+                    -point.x * std::sin(angle) + point.z * std::cos(angle)};
+                require(lumen::distance(actual.vertices[index], expected) < 1e-8,
+                    "opened mesh rotation must reach every current-space target");
+            }
+            before = actual;
+            editor.scaleSelectedVertices({1.1, 0.9, 1.2}, {});
+            const auto scaled = store.snapshot();
+            const auto& changed = scaled.world->entities.at(entity.id);
+            actual = lumen::evaluatedEntityMesh(changed, 0);
+            for (std::size_t index = 0; index < count; ++index) {
+                const auto point = before.vertices[index];
+                require(lumen::distance(actual.vertices[index],
+                    {point.x * 1.1, point.y * 0.9, point.z * 1.2}) < 1e-8,
+                    "opened mesh scale must reach every current-space target");
+            }
+            require(changed.controlEdges == entity.controlEdges
+                    && changed.controlFaces == entity.controlFaces
+                    && changed.parameter == entity.parameter
+                    && lumen::distance(changed.openOffset, entity.openOffset) == 0,
+                "scratch transforms must preserve topology and entity metadata");
+            bool rejected = false;
+            try { editor.scaleSelectedVertices({1, 0, 1}, {}); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            require(rejected && store.snapshot().world == scaled.world,
+                "invalid transform must not publish partial scratch state");
+            store.undo();
+            require(store.snapshot().world == rotated.world,
+                "undo must restore the complete rotated snapshot");
+            store.undo();
+            require(store.snapshot().world == original.world,
+                "undo must restore authored positions and metadata");
+            store.redo();
+            store.redo();
+            require(store.snapshot().world == scaled.world,
+                "redo must restore the exact transformed snapshot");
+        }
+    }
+}
+
 void testPairingAndIdempotentOutput() {
     lumen::PairingAuthority authority("test-secret");
     const std::string token = authority.issue("phone", 1000);
@@ -1893,10 +3334,22 @@ int main() {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"negative_chunk_coordinates", testNegativeChunkCoordinates},
         {"precision_levels", testPrecisionLevels},
+        {"voxel_coordinate_range", testVoxelCoordinateRange},
+        {"editor_camera_validation", testEditorCameraValidation},
+        {"selected_vertex_pivot", testSelectedVertexPivot},
+        {"protocol_json_string_round_trip", testProtocolJsonStringRoundTrip},
+        {"quoted_world_strings_round_trip", testQuotedWorldStringsRoundTrip},
+        {"camera_non_finite_fields_rejected", testCameraNonFiniteFieldsRejected},
+        {"persisted_values_rejected_atomically", testPersistedValuesRejectedAtomically},
+        {"editor_path_metadata_tracks_branch_identity", testEditorPathMetadataTracksBranchIdentity},
         {"thin_surface", testThinSurface},
+        {"surface_geometry_validation", testSurfaceGeometryValidation},
         {"world_history", testWorldHistory},
         {"project_round_trip", testProjectRoundTrip},
         {"project_checksum_rejects_corruption", testProjectChecksumRejectsCorruption},
+        {"project_voxel_scale_validation", testProjectVoxelScaleValidation},
+        {"project_rejects_checksummed_malformed_records", testProjectRejectsChecksummedMalformedRecords},
+        {"project_save_recovery_and_failure", testProjectSaveRecoveryAndFailure},
         {"person_path_sampling_and_validation",
          testPersonPathSamplingAndValidation},
         {"timeline_transport", testTimelineTransport},
@@ -1907,13 +3360,23 @@ int main() {
         {"patch_policy_and_undo", testPatchPolicyAndUndo},
         {"reconstruction_protected_edit_allowlist",
          testReconstructionProtectedEditAllowlist},
+        {"reconstruction_cannot_overwrite_protected_geometry",
+         testReconstructionCannotOverwriteProtectedGeometry},
         {"clutter_policy", testClutterPolicy},
         {"synthetic_renderer", testSyntheticRenderer},
         {"sparse_tsdf_fusion", testSparseTsdfFusion},
+        {"sparse_tsdf_ordered_output_and_clear", testSparseTsdfFusionOrderedOutputAndClear},
         {"entity_transform_bounds_agreement",
          testEntityTransformBoundsAgreement},
         {"compiled_spatial_query_hit_semantics",
          testCompiledSpatialQueryHitSemantics},
+        {"spatial_voxel_identity_and_snapshot_parity",
+         testSpatialVoxelIdentityAndSnapshotParity},
+        {"spatial_chunk_broad_phase_parity", testSpatialChunkBroadPhaseParity},
+        {"dense_spatial_hierarchy_parity", testDenseSpatialHierarchyParity},
+        {"editor_scene_picking_at_playhead", testEditorScenePickingAtPlayhead},
+        {"large_mesh_selection_transform_preserves_topology",
+         testLargeMeshSelectionTransformPreservesTopology},
         {"simulated_worker_uses_bounded_frame_state",
          testSimulatedWorkerUsesBoundedFrameState},
         {"editor_and_door", testEditorAndDoor},
@@ -1925,6 +3388,9 @@ int main() {
          testEditorPathMetadataTracksExternalRevision},
         {"mobile_spool_and_preview_recovery", testMobileSpoolAndPreviewRecovery},
         {"pairing_and_idempotent_output", testPairingAndIdempotentOutput},
+        {"current_space_transform_scratch_parity", testCurrentSpaceTransformScratchParity},
+        {"occupied_voxel_visibility_compilation", testOccupiedVoxelVisibilityCompilation},
+        {"manifest_json_validation", testManifestJsonValidation},
     };
 
     int failures{};

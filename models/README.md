@@ -21,7 +21,9 @@ file to the installed filename and mount it read-only at the path configured by
 `LUMEN_RTMO_MODEL_PATH`.
 
 The edge decodes low-resolution fixed-camera streams and runs this artifact
-through ONNX Runtime. Calibration converts validated floor-contact keypoints to
+on the CPU through ONNX Runtime. Both the edge and the cloud worker use the
+bundled CPU bindings; their package installs skip the optional CUDA download.
+Calibration converts validated floor-contact keypoints to
 world observations before they enter the deterministic filter/fusion engine.
 There is no facial identity model or recognition.
 
@@ -31,6 +33,10 @@ converted to planar BGR floats in the original 0–255 range (`mean=0`, `std=1`,
 discarded before calibration. Release CI downloads the pinned archive
 explicitly, verifies both hashes, and checks the output against the
 repository-owned fictional-person golden in `edge/tests/fixtures/`.
+
+Bounding boxes and keypoints are in input-image pixels. Both decoders preserve
+fractional coordinates, including values between zero and one; those values are
+not normalized fractions of the image dimensions.
 
 The optional cloud worker loads the same hash-pinned artifact. It is used only
 after per-camera Owner consent and receives application-encrypted frames that

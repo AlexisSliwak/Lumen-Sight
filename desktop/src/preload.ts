@@ -1,0 +1,31 @@
+import {contextBridge, ipcRenderer, type IpcRendererEvent} from 'electron';
+import type {Dashboard, Feed, StudioReply} from './contracts';
+
+async function invoke<T>(channel: string, ...values: unknown[]): Promise<T> {
+  const reply: StudioReply<T> = await ipcRenderer.invoke(channel, ...values);
+  if (!reply.ok) throw new Error(reply.message);
+  return reply.value;
+}
+
+const lumen: Dashboard = {
+  request: input => invoke('workspace', input),
+  watch: listener => {
+    const receive = (_event: IpcRendererEvent, feed: Feed) => listener(feed);
+    ipcRenderer.on('feed', receive);
+    return () => { ipcRenderer.removeListener('feed', receive); };
+  },
+  plan: home => invoke('plan', home),
+  sight: home => invoke('sight', home),
+  readiness: (home, local) => invoke(local ? 'local-readiness' : 'readiness', home),
+  frame: (home, camera) => invoke('frame', home, camera),
+  pause: (home, revision) => invoke('pause', home, revision),
+  restore: (home, revision, digest) => invoke('restore', home, revision, digest),
+  inspect: provider => invoke('inspect', provider),
+  operate: (...args) => invoke('operate', ...args),
+  connectRailway: token => invoke('railway', token),
+  forgetRailway: () => invoke('forget'),
+  setupEdge: (home, pairingCode, url) => invoke('edge-setup', home, pairingCode, url),
+  rebind: home => invoke('edge-rebind', home),
+  open: tool => invoke('open', tool),
+};
+contextBridge.exposeInMainWorld('lumen', lumen);

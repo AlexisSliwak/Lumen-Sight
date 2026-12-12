@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import {
   CameraConnectionState,
   EdgeEnvelope,
@@ -60,6 +61,38 @@ function connection(value: EdgeCamera['state']): CameraConnectionState {
   }
 }
 
+/** Legacy JSON uses the same allowlist as binary camera telemetry. */
+export function cameraTelemetry(value: EdgeCamera) {
+  return {
+    homeId: value.homeId,
+    id: value.id,
+    name: value.name,
+    state: value.state,
+    calibrated: value.calibrated,
+    eyeCalibrated: value.calibrated && value.eyeCalibrated === true,
+    cloudFallbackAllowed: value.cloudFallbackAllowed,
+    cloudFallbackActive: value.cloudFallbackActive,
+    observedAt: value.observedAt,
+    lastFrameAt: value.lastFrameAt ?? 0,
+    ...(value.reprojectionErrorPixels === undefined ? {} : {reprojectionErrorPixels: value.reprojectionErrorPixels}),
+  };
+}
+
+/** Re-project historical outbox rows too. Local source records never cross the edge boundary. */
+export function publicEventPayload(kind: string, payload: string): unknown {
+  const value: unknown = JSON.parse(payload);
+  if (!kind.startsWith('camera_')) return value;
+  const source = record(value);
+  if (!source) return {};
+  const fields = ['homeId', 'cameraId', 'id', 'name', 'state', 'calibrated', 'eyeCalibrated', 'cloudFallbackAllowed',
+    'cloudFallbackActive', 'lastFrameAt', 'observedAt', 'reprojectionErrorPixels', 'allowed'];
+  return Object.fromEntries(fields.flatMap(key => {
+    const field = source[key];
+    return typeof field === 'string' || typeof field === 'number' || typeof field === 'boolean'
+      ? [[key, field]] : [];
+  }));
+}
+
 function camera(value: EdgeCamera): CameraStatus {
   return {
     homeId: value.homeId,
@@ -67,10 +100,12 @@ function camera(value: EdgeCamera): CameraStatus {
     name: value.name,
     connection: connection(value.state),
     calibrated: value.calibrated,
+    eyeCalibrated: value.calibrated && value.eyeCalibrated === true,
     cloudInferenceEnabled: value.cloudFallbackAllowed,
     cloudInferenceActive: value.cloudFallbackActive,
     observedAtUnixMs: value.observedAt,
-    diagnostic: value.diagnostic ?? '',
+    lastFrameAtUnixMs: value.lastFrameAt ?? 0,
+    diagnostic: '',
   };
 }
 
@@ -109,7 +144,10 @@ function light(value: EdgeLight): LightRuntimeState {
     reported: reported(value.reportedState),
     overrideMode: overrideMode(value.overrideMode),
     connected: value.connected,
-    lastReason: value.lastReason,
+    lastReason: value.overrideMode !== 'auto' ? 'manual_override'
+      : value.lastReason === 'direct_visibility' || value.lastReason === 'blind_occupancy' ? value.lastReason : '',
+    managed: value.managed,
+    entityId: value.entityId,
     observedAtUnixMs: value.observedAt,
     zoneIds: [...value.zoneIds],
     outside: value.outside,
@@ -132,7 +170,10 @@ function occupancy(value: EdgeOccupancy): SectionOccupancy {
     classification: value.outdoor
       ? SectionClassification.SECTION_CLASSIFICATION_OUTDOOR_PROPERTY
       : SectionClassification.SECTION_CLASSIFICATION_INDOOR,
-    inferredOccupancyEnabled: !value.outdoor,
+    inferredOccupancyEnabled: value.inferredOccupancyEnabled ?? false,
+    uncertainCount: value.uncertainCount,
+    coverageUncertain: value.coverageUncertain,
+    coverage: value.coverage,
   };
 }
 
@@ -179,6 +220,9 @@ function runtimeSnapshot(value: RuntimeSnapshot): ProtocolRuntimeSnapshot {
     configRevision: value.home.configRevision,
     eventSequence: value.home.eventSequence,
     lifecycle: lifecycle(value.home.lifecycle),
+    ...(value.appliedLifecycle ? {appliedLifecycle: lifecycle(value.appliedLifecycle)} : {}),
+    lifecycleStatus: value.lifecycleStatus,
+    appliedConfigRevision: value.appliedConfigRevision,
     edge: edgeStatus(value),
     cameras: value.cameras.map(camera),
     occupancy: value.occupancy.map(occupancy),
@@ -243,7 +287,7 @@ export function encodeEdgeRuntimeEvent(
   edgeId: string,
   home: EdgeHome,
 ): Uint8Array {
-  const value = JSON.parse(event.payload) as unknown;
+  const value = publicEventPayload(event.kind, event.payload);
   const runtimeEvent: RuntimeEvent = {
     homeId: event.homeId,
     sequence: event.sequence,
@@ -274,6 +318,27 @@ export function encodeEdgeRuntimeSnapshot(
     outboxId: 0,
     payload: {$case: 'runtimeSnapshot', value: runtimeSnapshot(value)},
   }).finish();
+}
+
+export function* encodeEdgeSnapshotMessages(snapshot: RuntimeSnapshot): Generator<Uint8Array> {
+  const bytes = encodeEdgeRuntimeSnapshot(snapshot);
+  if (bytes.byteLength <= 64 * 1024) {
+    yield bytes;
+    return;
+  }
+  if (bytes.byteLength > 8 * 1024 * 1024) throw new Error('Edge snapshot exceeds the 8 MiB limit.');
+  const chunkBytes = 48 * 1024;
+  const contentSha256 = createHash('sha256').update(bytes).digest('hex');
+  const count = Math.ceil(bytes.byteLength / chunkBytes);
+  for (let index = 0; index < count; ++index) {
+    yield EdgeEnvelope.encode({
+      homeId: snapshot.home.id, edgeId: snapshot.edgeId, sequence: snapshot.home.eventSequence,
+      idempotencyKey: '', outboxId: 0,
+      payload: {$case: 'snapshotChunk', value: {
+        contentSha256, index, count, data: bytes.subarray(index * chunkBytes, (index + 1) * chunkBytes),
+      }},
+    }).finish();
+  }
 }
 
 export function encodeEdgeHello(
@@ -379,6 +444,9 @@ export function decodeEdgeServerControl(
   }
   switch (envelope.payload?.$case) {
     case 'ready':
+      if (envelope.payload.value.edgeId !== expectedEdgeId) {
+        throw new Error('Cloud ready confirmation is scoped incorrectly.');
+      }
       return {
         type: 'edge_ready',
         edge_id: envelope.payload.value.edgeId,
@@ -392,6 +460,10 @@ export function decodeEdgeServerControl(
       };
     case 'command': {
       const command = envelope.payload.value;
+      if (!command.homeId || envelope.homeId !== command.homeId ||
+          envelope.idempotencyKey !== command.idempotencyKey) {
+        throw new Error('Cloud edge command is scoped incorrectly.');
+      }
       let payload: unknown;
       try {
         payload = command.payloadJson.length > 0

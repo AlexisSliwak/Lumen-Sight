@@ -3,8 +3,90 @@ import {createHash} from 'node:crypto';
 import {existsSync, mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
 import {CaptureSpool} from '../services/capture.js';
+
+test('empty chunks cannot consume unmetered spool rows or files', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-empty-chunks-'));
+  const spool = new CaptureSpool(join(directory, 'capture.sqlite'), join(directory, 'frames'));
+  try {
+    spool.start('capture-empty', 'home-1');
+    const data = Buffer.alloc(0);
+    assert.throws(() => spool.acceptChunk({captureId: 'capture-empty', frameId: 'empty',
+      frameSequence: 0, chunkIndex: 0, sha256: createHash('sha256').update(data).digest('hex'), data}), /empty/u);
+    assert.deepEqual(spool.resume('capture-empty').acknowledged, []);
+    assert.equal(existsSync(join(directory, 'frames', 'capture-empty')), false);
+  } finally { spool.close(); rmSync(directory, {recursive: true, force: true}); }
+});
+
+test('completed frame metadata is immutable across retry, finish and restart', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-frame-metadata-'));
+  const database = join(directory, 'capture.sqlite');
+  const frames = join(directory, 'frames');
+  let spool = new CaptureSpool(database, frames);
+  try {
+    spool.start('capture-metadata', 'home-1');
+    const data = Buffer.from('frame');
+    const hash = createHash('sha256').update(data).digest('hex');
+    spool.acceptChunk({captureId: 'capture-metadata', frameId: 'frame', frameSequence: 0,
+      chunkIndex: 0, chunkCount: 1, sha256: hash, data});
+    const input = {captureId: 'capture-metadata', frameId: 'frame', frameSequence: 0,
+      chunkSha256: [hash], metadata: {pose_confidence: 0.9, nested: {x: 1, y: 2}}};
+    const ack = spool.completeFrame(input);
+    assert.throws(() => spool.acceptChunk({captureId: input.captureId, frameId: input.frameId,
+      frameSequence: 0, chunkIndex: 1, sha256: hash, data}), /additional chunks/u);
+    assert.deepEqual(spool.completeFrame({...input,
+      metadata: {nested: {y: 2, x: 1}, pose_confidence: 0.9}}), ack);
+    assert.throws(() => spool.completeFrame({...input, metadata: {pose_confidence: 0.1}}), /metadata conflicts/u);
+    spool.finish(input.captureId);
+    spool.close();
+    spool = new CaptureSpool(database, frames);
+    assert.deepEqual(spool.completeFrame(input), ack);
+    assert.throws(() => spool.completeFrame({...input, metadata: {}}), /metadata conflicts/u);
+    assert.deepEqual(spool.completedFrames(input.captureId)[0]?.metadata, input.metadata);
+  } finally { spool.close(); rmSync(directory, {recursive: true, force: true}); }
+});
+
+test('finishing a classic capture freezes metadata even before explicit frame completion', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-finished-frame-'));
+  const spool = new CaptureSpool(join(directory, 'capture.sqlite'), join(directory, 'frames'));
+  try {
+    spool.start('capture-classic', 'home-1');
+    const data = Buffer.from('frame');
+    const hash = createHash('sha256').update(data).digest('hex');
+    spool.acceptChunk({captureId: 'capture-classic', frameId: 'frame', frameSequence: 0,
+      chunkIndex: 0, chunkCount: 1, sha256: hash, data});
+    spool.finish('capture-classic');
+    assert.throws(() => spool.completeFrame({captureId: 'capture-classic', frameId: 'frame',
+      frameSequence: 0, chunkSha256: [hash], metadata: {pose_confidence: 1}}), /Finished captures/u);
+    assert.deepEqual(spool.completedFrames('capture-classic')[0]?.metadata, {});
+  } finally { spool.close(); rmSync(directory, {recursive: true, force: true}); }
+});
+
+test('legacy completed metadata remains frozen after capture schema migration', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-legacy-metadata-'));
+  const database = join(directory, 'capture.sqlite');
+  const frames = join(directory, 'frames');
+  let spool = new CaptureSpool(database, frames);
+  try {
+    spool.start('capture-legacy', 'home-1');
+    const data = Buffer.from('frame');
+    const hash = createHash('sha256').update(data).digest('hex');
+    spool.acceptChunk({captureId: 'capture-legacy', frameId: 'frame', frameSequence: 0,
+      chunkIndex: 0, chunkCount: 1, sha256: hash, data});
+    const input = {captureId: 'capture-legacy', frameId: 'frame', frameSequence: 0,
+      chunkSha256: [hash], metadata: {pose_confidence: 0.9}};
+    spool.completeFrame(input);
+    spool.close();
+    const legacy = new DatabaseSync(database);
+    try { legacy.exec('ALTER TABLE capture_frames DROP COLUMN metadata_finalized'); }
+    finally { legacy.close(); }
+    spool = new CaptureSpool(database, frames);
+    assert.equal(spool.completeFrame(input).accepted, true);
+    assert.throws(() => spool.completeFrame({...input, metadata: {}}), /metadata conflicts/u);
+  } finally { spool.close(); rmSync(directory, {recursive: true, force: true}); }
+});
 
 test('capture spool returns exact durable acknowledgements and resumes', () => {
   const directory = mkdtempSync(join(tmpdir(), 'lumen-capture-'));
@@ -74,6 +156,49 @@ test('capture spool rejects a mismatched hash before acknowledging', () => {
       data: Buffer.from('not-the-declared-hash'),
     }), /hash mismatch/i);
     assert.deepEqual(spool.resume('capture-2').acknowledged, []);
+  } finally {
+    spool.close();
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
+test('duplicate chunk acknowledgements remain bound to their original frame metadata', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-capture-replay-'));
+  const spool = new CaptureSpool(join(directory, 'capture.sqlite'), join(directory, 'frames'));
+  try {
+    spool.start('capture-replay', 'home-1');
+    const data = Buffer.from('original-frame');
+    const input = {
+      captureId: 'capture-replay', frameId: 'frame-1', frameSequence: 7,
+      chunkIndex: 0, chunkCount: 1,
+      sha256: createHash('sha256').update(data).digest('hex'), data,
+    };
+    spool.acceptChunk(input);
+    assert.throws(() => spool.acceptChunk({...input, frameSequence: 8}), /metadata conflicts/u);
+    assert.throws(() => spool.acceptChunk({...input, chunkCount: 2}), /metadata conflicts/u);
+    assert.equal(spool.acceptChunk(input).frameSequence, 7);
+    assert.deepEqual(spool.readFrame(input.captureId, input.frameId), data);
+  } finally {
+    spool.close();
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
+test('capture and frame dot segments cannot alias another spool payload', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-capture-path-'));
+  const spool = new CaptureSpool(join(directory, 'capture.sqlite'), join(directory, 'frames'));
+  try {
+    spool.start('capture-safe', 'home-1');
+    const data = Buffer.from('mapping-frame');
+    for (const id of ['.', '..']) {
+      assert.throws(() => spool.start(id, 'home-1'), /unsupported characters/u);
+      assert.throws(() => spool.acceptChunk({
+        captureId: 'capture-safe', frameId: id, frameSequence: 0,
+        chunkIndex: 0, chunkCount: 1,
+        sha256: createHash('sha256').update(data).digest('hex'), data,
+      }), /unsupported characters/u);
+    }
+    assert.deepEqual(spool.resume('capture-safe').acknowledged, []);
   } finally {
     spool.close();
     rmSync(directory, {recursive: true, force: true});

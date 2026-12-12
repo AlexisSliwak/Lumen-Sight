@@ -1,5 +1,6 @@
 import {access, stat} from 'node:fs/promises';
 import {join} from 'node:path';
+import {createPlatformSessionProtector, verifySessionProtection, type SessionProtector} from './session-store.js';
 import type {RuntimePaths, SupportedArch, SupportedPlatform} from './platform-paths.js';
 import type {UpdateService, UpdateState} from './update-service.js';
 
@@ -21,6 +22,7 @@ export interface LumenStatus {
 
 export interface DoctorReport extends LumenStatus {
   readonly healthy: boolean;
+  readonly credentials: PayloadCheck;
   readonly node: {
     readonly version: string;
     readonly executable: string;
@@ -89,22 +91,43 @@ export async function collectStatus(options: {
   };
 }
 
+export async function credentialCheck(
+  provider: SessionProtector = createPlatformSessionProtector(),
+): Promise<PayloadCheck> {
+  const path = provider.protection;
+  try {
+    await verifySessionProtection(provider);
+    return {path, ready: true};
+  } catch {
+    // Provider diagnostics may echo input. Keep a bounded, actionable remedy.
+    const detail = path === 'linux-secret-service'
+      ? 'Install secret-tool (libsecret-tools on Debian), start Secret Service and unlock the desktop keyring.'
+      : path === 'windows-dpapi-current-user'
+        ? 'Check the DPAPI helper installation and sign in to your interactive Windows profile.'
+        : 'Unlock the login keychain and allow LumenSight to use it.';
+    return {path, ready: false, detail};
+  }
+}
+
 export async function collectDoctor(options: {
   version: string;
   platform: SupportedPlatform;
   arch: SupportedArch;
   paths: RuntimePaths;
   updates: UpdateService;
+  credentials?: SessionProtector;
 }): Promise<DoctorReport> {
-  const [status, updateFeed] = await Promise.all([
+  const [status, updateFeed, credentials] = await Promise.all([
     collectStatus(options),
     readableManifest(options.paths.updateFeed),
+    credentialCheck(options.credentials),
   ]);
   const major = Number(process.versions.node.split('.')[0]);
   const nodeSupported = Number.isInteger(major) && major >= 24;
   return {
     ...status,
-    healthy: status.editor.ready && status.guide.ready && nodeSupported,
+    healthy: status.editor.ready && status.guide.ready && nodeSupported && credentials.ready,
+    credentials,
     node: {
       version: process.versions.node,
       executable: process.execPath,
@@ -129,9 +152,9 @@ export function updateStatusText(state: UpdateState): string {
     case 'available':
       return `Update available · v${state.version}`;
     case 'staging': {
-      const percent = state.progress.totalBytes === 0
+      const percent = state.progress.copiedBytes === state.progress.totalBytes
         ? 100
-        : Math.round(
+        : Math.floor(
             (state.progress.copiedBytes / state.progress.totalBytes) * 100,
           );
       return `Staging v${state.version} · ${percent}%`;
@@ -165,6 +188,7 @@ export function renderDoctor(report: DoctorReport): string {
     `Node runtime: ${report.node.supported ? 'ready' : 'unsupported'} · v${report.node.version} · ${report.node.executable}`,
     `Native editor: ${report.editor.ready ? 'ready' : 'missing'} · ${report.editor.path}`,
     `Packaged guide: ${report.guide.ready ? 'ready' : 'missing'} · ${report.guide.path}`,
+    `Secure sign-in: ${report.credentials.ready ? 'ready' : report.credentials.detail} · ${report.credentials.path}`,
     `Update feed: ${report.updateFeed.ready ? 'ready' : 'unavailable'} · ${report.updateFeed.path}`,
     `Update: ${updateStatusText(report.update)}`,
     `Application: ${report.directories.app}`,

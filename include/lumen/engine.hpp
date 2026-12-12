@@ -24,7 +24,8 @@ public:
         Millis timeMs,
         const std::set<std::string>& demandedZones,
         const std::map<std::string, double>& offDelayMultipliers,
-        const std::map<std::string, ActivationReason>& reasons);
+        const std::map<std::string, ActivationReason>& reasons,
+        const std::map<std::string, Millis>& uncertainHolds = {});
     [[nodiscard]] std::vector<LightCommand> settleAt(Millis timeMs);
     [[nodiscard]] LightState state(const std::string& zoneId) const;
     [[nodiscard]] ActivationReason activationReason(
@@ -37,6 +38,7 @@ private:
     struct ZoneState {
         LightState state{LightState::Off};
         Millis deadlineMs{};
+        Millis ordinaryOffMs{};
         ActivationReason reason{ActivationReason::None};
     };
 
@@ -51,7 +53,8 @@ public:
     SpatialEngine(World world, EngineConfig config = {});
 
     [[nodiscard]] FrameResult processFrame(
-        Millis timeMs, const std::vector<Observation>& observations);
+        Millis timeMs, const std::vector<Observation>& observations,
+        FrameCoverage coverage = FrameCoverage::Complete);
     [[nodiscard]] FrameResult reevaluate(Millis timeMs);
     [[nodiscard]] std::vector<LightCommand> advanceBefore(Millis timeMs);
     [[nodiscard]] std::vector<LightCommand> settleAt(Millis timeMs);
@@ -82,6 +85,9 @@ public:
     [[nodiscard]] const std::vector<Track>& tracks() const { return tracks_; }
     [[nodiscard]] const std::vector<VisibilityCorridor>& corridors() const { return corridors_; }
     [[nodiscard]] const std::set<std::string>& visibleZones() const { return visibleZones_; }
+    [[nodiscard]] const ZoneSight& sight(const std::string& zoneId) const {
+        return zoneSight_.at(zoneId);
+    }
     [[nodiscard]] const std::set<std::string>& occupiedZones() const {
         return occupiedZones_;
     }
@@ -115,9 +121,38 @@ private:
     std::vector<Track> tracks_;
     std::vector<VisibilityCorridor> corridors_;
     std::set<std::string> visibleZones_;
+    std::map<std::string, ZoneSight> zoneSight_;
+    FrameCoverage coverage_{FrameCoverage::Complete};
     std::set<std::string> occupiedZones_;
     std::map<std::string, double> lastOffMultipliers_;
     std::map<std::string, FixtureRuntimeState> fixtureStates_;
+    // Topology is immutable for this engine. Preserve mappings declared on
+    // either side, without rediscovering the relationship on every frame.
+    std::map<std::string, std::vector<std::string>> fixtureZoneIds_;
+    std::set<std::string> outdoorEligibleZoneIds_;
+    std::vector<std::string> mirrorObstacleIds_;
+    // Flat, depth-first tree. Index by ID so copying an engine never leaves
+    // references into its previous world. Activation changes need no rebuild.
+    struct ObstacleNode {
+        Aabb bounds;
+        std::size_t end{};
+        std::size_t firstKey{};
+    };
+    std::vector<ObstacleNode> obstacleNodes_;
+    std::vector<std::string> obstacleKeys_;
+    struct RayResult {
+        const Obstacle* blocker{};
+        double parameter{1.0};
+        bool uncertain{};
+    };
+    void indexObstacles();
+    template <typename Visitor>
+    void visitObstacles(
+        const Vec3& start, const Vec3& end, double margin, Visitor visit,
+        const RayResult* nearest = nullptr) const;
+    [[nodiscard]] bool partitionBehind(
+        const Obstacle& first, const Vec3& eye, double error,
+        const Aabb& zone, bool legacy) const;
     std::map<std::string, OccupancyToken> occupancyTokens_;
     std::set<std::string> uncertainSections_;
     std::size_t nextTrackId_{1};
@@ -148,7 +183,7 @@ private:
 
     [[nodiscard]] bool isObservationValid(
         const Observation& observation, std::string& reason,
-        VisibilityCorridor& corridor) const;
+        std::array<VisibilityCorridor, 2>& corridors) const;
     [[nodiscard]] std::vector<Track> fuse(
         const std::vector<Observation>& observations,
         std::vector<RejectedObservation>& rejected);
@@ -165,11 +200,13 @@ private:
     void updateFixtureRuntime(
         Millis timeMs,
         const std::map<std::string, ActivationReason>& zoneReasons);
-    [[nodiscard]] bool zoneVisibleFrom(const Zone& zone, const Track& track) const;
-    [[nodiscard]] bool zoneVisibleViaMirror(const Zone& zone, const Track& track) const;
-    [[nodiscard]] bool segmentBlocked(
-        const Vec3& start, const Vec3& end,
-        const std::string& ignoredObstacle = {}) const;
+    [[nodiscard]] ZoneSight zoneSightFrom(
+        const Zone& zone, const Track& track, bool allowMirror) const;
+    [[nodiscard]] bool zoneVisibleViaMirror(
+        const Zone& zone, const Track& track, ZoneSight& sight) const;
+    [[nodiscard]] RayResult traceSight(
+        const Vec3& start, const Vec3& end, double errorM,
+        bool legacy, const Obstacle* ignored = nullptr) const;
     [[nodiscard]] bool withinGaze(const Track& track, const Vec3& target) const;
     [[nodiscard]] double offDelayMultiplier(
         const Zone& zone, const std::vector<Track>& tracks) const;

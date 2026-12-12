@@ -3,12 +3,65 @@ import {mkdtemp, readFile, rm, stat, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, test} from 'node:test';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import filesystem from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
 import {
+  createPlatformSessionProtector,
   SessionStore,
   type SessionProtector,
 } from '../services/session-store.js';
 
 const roots: string[] = [];
+
+test('session transactions serialize across processes and recover a crashed holder', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-session-process-'));
+  roots.push(root);
+  const path = join(root, 'session.json');
+  const moduleUrl = new URL('../services/session-store.js', import.meta.url).href;
+  const script = `
+    import {SessionStore} from ${JSON.stringify(moduleUrl)};
+    const mode = process.argv[2];
+    const provider = {
+      protection: 'windows-dpapi-current-user',
+      async protect(_, value) {
+        if (mode === 'crash') { process.stdout.write('locked'); await new Promise(() => {}); }
+        return Buffer.from(value).toString('base64');
+      },
+      async unprotect(_, value) { return Buffer.from(value, 'base64').toString(); }
+    };
+    const store = new SessionStore(process.argv[1], provider);
+    if (mode === 'crash') setInterval(() => {}, 1000);
+    for (let i = 0; i < (mode === 'crash' ? 1 : 10); i++) {
+      await store.update('https://control.test', current => ({...current,
+        selectedHomeId: String(Number(current.selectedHomeId ?? 0) + 1)}));
+    }
+  `;
+  const run = (mode: string) => spawn(process.execPath, ['--input-type=module', '-e', script, path, mode], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']});
+  const children = [run('increment'), run('increment')];
+  await Promise.all(children.map(async child => {
+    let diagnostic = '';
+    child.stderr.on('data', value => { diagnostic += String(value); });
+    const [code] = await once(child, 'exit');
+    assert.equal(code, 0, diagnostic);
+  }));
+  const crashed = run('crash');
+  try {
+    await once(crashed.stdout, 'data');
+  } finally {
+    const stopped = once(crashed, 'exit');
+    crashed.kill();
+    await stopped;
+  }
+  const resumed = run('increment');
+  const [code] = await once(resumed, 'exit');
+  assert.equal(code, 0);
+  const metadata = JSON.parse(await readFile(path, 'utf8')) as {protected_payload: string};
+  const session = JSON.parse(Buffer.from(metadata.protected_payload, 'base64').toString()) as {selectedHomeId: string};
+  assert.equal(session.selectedHomeId, '30');
+  await assert.rejects(stat(`${path}.lock`), {code: 'ENOENT'});
+});
 
 afterEach(async () => {
   await Promise.all(
@@ -23,13 +76,17 @@ class MemorySecretService implements SessionProtector {
   readonly values = new Map<string, string>();
   fail = false;
 
+  async delete(reference: string): Promise<void> {
+    this.values.delete(reference);
+  }
+
   async protect(
     reference: string,
     plaintext: string,
   ): Promise<undefined> {
     if (this.fail) {
       throw new Error(
-        'Secure CLI session storage failed. Secret Service is unavailable.',
+        'Secure session storage failed. Secret Service is unavailable.',
       );
     }
     this.values.set(reference, plaintext);
@@ -65,6 +122,42 @@ const signedInSession = {
     },
   },
 } as const;
+
+test('immutable provider publication preserves the current secret on failure and orphan writes', async (context) => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-provider-publication-'));
+  roots.push(root);
+  const path = join(root, 'session.json');
+  const provider = new MemorySecretService();
+  const store = new SessionStore(path, provider);
+  await store.save(signedInSession);
+  const before = await readFile(path, 'utf8');
+  const initial = JSON.parse(before) as {reference: string};
+  const rename = filesystem.rename;
+  const mocked = context.mock.method(filesystem, 'rename', async (...args: Parameters<typeof rename>) => {
+    if (args[1] === path) throw new Error('Synthetic metadata failure');
+    return rename(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(store.save({...signedInSession, selectedHomeId: 'failed'}), /atomically replace/);
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(await readFile(path, 'utf8'), before);
+  assert.deepEqual(await store.load(signedInSession.endpoint), signedInSession);
+  assert.deepEqual([...provider.values.keys()], [initial.reference]);
+  await store.save({...signedInSession, selectedHomeId: 'new'});
+  const current = JSON.parse(await readFile(path, 'utf8')) as {reference: string};
+  assert.notEqual(current.reference, initial.reference);
+  assert.deepEqual([...provider.values.keys()], [current.reference]);
+  // Model a provider child completing after its parent died and another
+  // process published a newer session. Its old reference cannot be current.
+  await provider.protect(initial.reference, JSON.stringify(signedInSession));
+  assert.equal((await store.load(signedInSession.endpoint)).selectedHomeId, 'new');
+  for (let index = 0; index < 5; index += 1) await store.save({...signedInSession, selectedHomeId: String(index)});
+  assert.equal(provider.values.size, 2, 'ordinary saves retain only current plus the simulated orphan');
+});
 
 test('session metadata contains only an OS credential reference', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lumen-session-v2-'));
@@ -130,7 +223,7 @@ test('legacy migration fails closed when secure storage is unavailable', async (
 
   await assert.rejects(
     store.load('https://fallback.example.test'),
-    /Secure CLI session storage failed.*Secret Service is unavailable/u,
+    /Secure session storage failed.*Secret Service is unavailable/u,
   );
   assert.equal(await readFile(path, 'utf8'), legacy);
 });
@@ -144,15 +237,49 @@ test('logout replaces stored credentials with a protected signed-out session', a
   await store.save(signedInSession);
 
   await store.clear('https://control.example.test');
-  assert.deepEqual(
-    await store.load('https://fallback.example.test'),
-    {endpoint: 'https://control.example.test'},
-  );
+  const signedOut = await store.load('https://fallback.example.test');
+  assert.equal(signedOut.endpoint, 'https://control.example.test');
+  assert.equal(signedOut.tokens, undefined);
+  assert.equal(signedOut.localEdges, undefined);
+  assert.equal(typeof signedOut.authGeneration, 'string');
   assert.doesNotMatch(
     await readFile(path, 'utf8'),
     /access-secret|refresh-secret|edge-secret/u,
   );
 });
+
+test(
+  'macOS Keychain preserves a large signed-in session across service restarts',
+  {skip: process.platform !== 'darwin'},
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), 'lumen-session-keychain-'));
+    roots.push(root);
+    const path = join(root, 'session.json');
+    const session = {
+      ...signedInSession,
+      tokens: {...signedInSession.tokens, accessToken: 'access-secret'.repeat(160)},
+      selectedHomeId: 'café-夜',
+    };
+    const store = new SessionStore(path);
+    await store.verifyProtection();
+    await store.save(session);
+    const text = await readFile(path, 'utf8');
+    const metadata: unknown = JSON.parse(text);
+    assert.ok(typeof metadata === 'object' && metadata !== null &&
+      'reference' in metadata && typeof metadata.reference === 'string');
+    const provider = createPlatformSessionProtector();
+    try {
+      assert.deepEqual(metadata, {
+        version: 2, protection: 'macos-keychain', reference: metadata.reference,
+      });
+      assert.doesNotMatch(text, /access-secret|refresh-secret|edge-secret/u);
+      assert.deepEqual(await new SessionStore(path).load(session.endpoint), session);
+    } finally {
+      await provider.delete?.(metadata.reference);
+    }
+    await assert.rejects(new SessionStore(path).load(session.endpoint), /macOS Keychain/u);
+  },
+);
 
 test(
   'Windows DPAPI CurrentUser round-trips without plaintext metadata',

@@ -1,0 +1,64 @@
+{
+  "name": "@lumensight/mobile",
+  "version": "0.9.0",
+  "private": true,
+  "packageManager": "pnpm@11.5.1",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "react-native start",
+    "android": "react-native run-android",
+    "ios": "react-native run-ios",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src specs --max-warnings=0",
+    "test": "jest --runInBand",
+    "build:android": "node scripts/build.mjs android",
+    "test:android": "node scripts/build.mjs android-test",
+    "build:ios": "node scripts/build.mjs ios"
+  },
+  "dependencies": {
+    "@babel/runtime": "7.29.7",
+    "@bufbuild/protobuf": "2.10.2",
+    "buffer": "6.0.3",
+    "react": "19.2.7",
+    "react-native": "0.87.1",
+    "react-native-safe-area-context": "5.9.1"
+  },
+  "devDependencies": {
+    "@babel/core": "7.29.7",
+    "@react-native-community/cli": "20.2.0",
+    "@react-native-community/cli-platform-android": "20.2.0",
+    "@react-native-community/cli-platform-ios": "20.2.0",
+    "@react-native/babel-preset": "0.87.1",
+    "@react-native/codegen": "0.87.1",
+    "@react-native/gradle-plugin": "0.87.1",
+    "@react-native/jest-preset": "0.87.1",
+    "@react-native/metro-config": "0.87.1",
+    "@react-native/typescript-config": "0.87.1",
+    "@types/jest": "30.0.0",
+    "@types/node": "24.10.1",
+    "@types/react": "19.2.14",
+    "@types/react-test-renderer": "19.1.0",
+    "babel-jest": "30.5.2",
+    "eslint": "9.39.1",
+    "eslint-plugin-react-hooks": "7.0.1",
+    "jest": "30.5.2",
+    "react-test-renderer": "19.2.7",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.75.0"
+  },
+  "codegenConfig": {
+    "name": "LumenPlatformSpec",
+    "type": "modules",
+    "jsSrcsDir": "specs",
+    "android": {
+      "javaPackageName": "dev.lumensight.mobile"
+    },
+    "ios": {
+      "modulesProvider": {
+        "LumenPlatform": "RCTNativeLumenPlatform"
+      }
+    }
+  }
+}

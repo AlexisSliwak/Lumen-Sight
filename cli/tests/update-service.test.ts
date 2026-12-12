@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
 import {EventEmitter} from 'node:events';
-import {access, mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {access, mkdir, mkdtemp, open, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, test} from 'node:test';
@@ -67,17 +68,17 @@ test('installer adapters construct exact argument-vector handoffs', () => {
   assert.deepEqual(
     new LinuxInstallerAdapter().invocation('/cache/lumen.deb', 'deb'),
     {
-      command: 'sudo',
-      args: ['apt-get', 'install', '-y', '/cache/lumen.deb'],
-      options: {detached: false, stdio: 'inherit'},
+      command: 'xdg-open',
+      args: ['/cache/lumen.deb'],
+      options: {detached: false, stdio: 'ignore'},
     },
   );
   assert.deepEqual(
     new LinuxInstallerAdapter().invocation('/cache/lumen.rpm', 'rpm'),
     {
-      command: 'sudo',
-      args: ['dnf', 'install', '-y', '/cache/lumen.rpm'],
-      options: {detached: false, stdio: 'inherit'},
+      command: 'xdg-open',
+      args: ['/cache/lumen.rpm'],
+      options: {detached: false, stdio: 'ignore'},
     },
   );
 });
@@ -132,6 +133,41 @@ test('single-update lock rejects a concurrent updater and releases cleanly', asy
   await first.release();
   await second.acquire();
   await second.release();
+});
+
+test('failed lock metadata write closes its handle and permits a later update', async () => {
+  const cache = await cacheDirectory();
+  let closed = false;
+  const lock = new UpdateLock(cache, async (path) => {
+    const handle = await open(path, 'wx');
+    return {
+      writeFile: async () => { throw new Error('simulated disk full'); },
+      close: async () => { await handle.close(); closed = true; },
+    };
+  });
+  await assert.rejects(lock.acquire(), /simulated disk full/);
+  assert.equal(closed, true);
+  await assert.rejects(access(join(cache, 'update.lock')), {code: 'ENOENT'});
+  const retry = new UpdateLock(cache);
+  await retry.acquire();
+  await retry.release();
+});
+
+test('crash lock gives an exact recovery path without unsafe automatic deletion', async () => {
+  const cache = await cacheDirectory();
+  const exited = spawnSync(process.execPath, ['-e', '']);
+  assert.equal(exited.status, 0);
+  const path = join(cache, 'update.lock');
+  const content = JSON.stringify({pid: exited.pid, acquiredAt: new Date().toISOString()});
+  await writeFile(path, content);
+  await assert.rejects(new UpdateLock(cache).acquire(), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.ok(error.message.includes(path));
+    assert.match(error.message, /no longer present/);
+    assert.match(error.message, /Stop all Lumen updaters/);
+    return true;
+  });
+  assert.equal(await readFile(path, 'utf8'), content);
 });
 
 test('update installs recheck, stage, report state, stop services, and hand off', async () => {
@@ -283,4 +319,24 @@ test('poller checks immediately and each minute, pauses, and suppresses unchange
     'a manifest update must appear on the next minute tick',
   );
   poller.stop();
+});
+
+test('poller discards an in-flight result when staging pauses or closes it', async () => {
+  for (const transition of ['pause', 'stop'] as const) {
+    const pending = Promise.withResolvers<{status: 'current'; version: string}>();
+    const states: string[] = [];
+    const poller = new UpdatePoller({
+      updates: {check: () => pending.promise},
+      onState: (state) => states.push(state.status),
+      scheduleInterval: () => ({fake: true}) as unknown as NodeJS.Timeout,
+      clearInterval: () => undefined,
+    });
+    poller.start();
+    if (transition === 'pause') poller.setPaused(true);
+    else poller.stop();
+    pending.resolve({status: 'current', version: '0.9.0'});
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(states, [], `an in-flight check must honor ${transition}`);
+    poller.stop();
+  }
 });

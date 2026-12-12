@@ -7,6 +7,7 @@ services:
       NODE_ENV: development
       PORT: 8787
       PUBLIC_URL: http://localhost:8787
+      LUMEN_TRUSTED_PROXIES: ${LUMEN_TRUSTED_PROXIES:-}
       LUMEN_SIGNING_SECRET: local-development-only-change-me-32-bytes
       LUMEN_INFERENCE_WORKER_SECRET: local-inference-worker-change-me
       DATABASE_URL: postgresql://lumen:lumen@postgres:5432/lumen

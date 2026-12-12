@@ -3,8 +3,17 @@
 *.hpp text eol=lf
 *.proto text eol=lf
 *.sim text eol=lf
-*.ps1 text eol=crlf
+*.sh text eol=lf
+*.patch text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+gradlew text eol=lf
+*.bat text eol=crlf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.jar binary
 *.png binary
+*.ppm.br binary
 *.ppm binary
 *.jpg binary
 *.heic binary

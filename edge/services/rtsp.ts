@@ -51,11 +51,13 @@ export class FfmpegDecoder {
   }
 
   async *frames(signal?: AbortSignal): AsyncGenerator<RawVideoFrame> {
+    signal?.throwIfAborted();
     if (this.#process) throw new Error('Decoder is already running.');
-    const queue: Buffer[] = [];
+    const queue: Array<{readonly rgb: Buffer; readonly capturedAtMonotonicNs: bigint}> = [];
     const waiting: Array<() => void> = [];
     const frameBytes = this.#options.width * this.#options.height * 3;
-    let buffered = Buffer.alloc(0);
+    let buffered: Buffer = Buffer.allocUnsafe(frameBytes);
+    let bufferedBytes = 0;
     let ended = false;
     let failure: Error | undefined;
     let authenticationFailure = false;
@@ -70,7 +72,7 @@ export class FfmpegDecoder {
       '-safe', '0',
       '-i', 'pipe:3',
       '-an',
-      '-vf', `fps=${this.#options.fps},scale=${this.#options.width}:${this.#options.height}:force_original_aspect_ratio=decrease,pad=${this.#options.width}:${this.#options.height}:(ow-iw)/2:(oh-ih)/2`,
+      '-vf', `fps=${this.#options.fps},scale=${this.#options.width}:${this.#options.height}:force_original_aspect_ratio=decrease,format=rgb24,pad=${this.#options.width}:${this.#options.height}:(ow-iw)/2:(oh-ih)/2`,
       '-pix_fmt', 'rgb24',
       '-f', 'rawvideo',
       'pipe:1',
@@ -82,7 +84,6 @@ export class FfmpegDecoder {
       throw new Error('FFmpeg did not create the required private pipes.');
     }
     const descriptor = child.stdio[3] as Writable;
-    descriptor.end(input);
     this.#process = child;
 
     const wake = (): void => {
@@ -93,12 +94,19 @@ export class FfmpegDecoder {
     };
     signal?.addEventListener('abort', abort, {once: true});
     stdout.on('data', (chunk: Buffer) => {
-      buffered = Buffer.concat([buffered, chunk]);
-      while (buffered.length >= frameBytes) {
-        const frame = buffered.subarray(0, frameBytes);
-        buffered = buffered.subarray(frameBytes);
-        if (queue.length >= this.#options.queueCapacity) queue.shift();
-        queue.push(Buffer.from(frame));
+      let offset = 0;
+      while (offset < chunk.length) {
+        const length = Math.min(frameBytes - bufferedBytes, chunk.length - offset);
+        chunk.copy(buffered, bufferedBytes, offset, offset + length);
+        offset += length;
+        bufferedBytes += length;
+        if (bufferedBytes === frameBytes) {
+          const dropped = queue.length >= this.#options.queueCapacity ? queue.shift() : undefined;
+          queue.push({rgb: buffered, capturedAtMonotonicNs: process.hrtime.bigint()});
+          // Completed frames own their bytes while consumers await inference.
+          buffered = dropped?.rgb ?? Buffer.allocUnsafe(frameBytes);
+          bufferedBytes = 0;
+        }
       }
       wake();
     });
@@ -111,8 +119,16 @@ export class FfmpegDecoder {
       if (clean) this.#diagnostic?.({cameraId: this.#cameraId, message: clean});
     });
     child.on('error', (error) => {
-      failure = error;
+      failure ??= error;
       ended = true;
+      wake();
+    });
+    descriptor.on('error', () => {
+      // A missing/rejecting decoder can close fd3 before consuming its private
+      // input. Contain the stream error without exposing that input in a log.
+      failure ??= new Error('FFmpeg private input pipe failed.');
+      ended = true;
+      child.kill('SIGTERM');
       wake();
     });
     child.on('close', (code) => {
@@ -124,22 +140,23 @@ export class FfmpegDecoder {
       ended = true;
       wake();
     });
+    descriptor.end(input);
 
     try {
       while (!ended || queue.length > 0) {
         if (signal?.aborted) break;
-        const rgb = queue.shift();
-        if (!rgb) {
+        const frame = queue.shift();
+        if (!frame) {
           await new Promise<void>((resolve) => waiting.push(resolve));
           continue;
         }
         yield {
           cameraId: this.#cameraId,
           sequence: sequence++,
-          capturedAtMonotonicNs: process.hrtime.bigint(),
+          capturedAtMonotonicNs: frame.capturedAtMonotonicNs,
           width: this.#options.width,
           height: this.#options.height,
-          rgb,
+          rgb: frame.rgb,
         };
       }
       if (failure) throw failure;

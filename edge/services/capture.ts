@@ -1,14 +1,20 @@
 import {createHash} from 'node:crypto';
+import {constants as bufferConstants} from 'node:buffer';
 import {
+  closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
-  readFileSync,
+  openSync,
+  readSync,
+  readdirSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import {dirname, resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
+import {isDeepStrictEqual} from 'node:util';
 
 export type CaptureState = 'open' | 'finishing' | 'complete' | 'cancelled';
 
@@ -34,15 +40,24 @@ export interface ChunkAcknowledgement {
   readonly frameComplete: boolean;
 }
 
-export interface CaptureResume {
+export interface CaptureSession {
   readonly captureId: string;
   readonly homeId: string;
   readonly state: CaptureState;
+}
+
+export interface CaptureResume extends CaptureSession {
   readonly acknowledged: ReadonlyArray<{
     readonly frameId: string;
     readonly frameSequence: number;
     readonly chunkIndexes: readonly number[];
   }>;
+}
+
+export interface CaptureCheckpoint extends CaptureSession {
+  /** Number of contiguous, hash- and metadata-finalized frames from zero. */
+  readonly nextSequence: number;
+  readonly frameCount: number;
 }
 
 export interface CompletedCaptureFrame {
@@ -52,7 +67,7 @@ export interface CompletedCaptureFrame {
 }
 
 function safeIdentifier(value: string, label: string): string {
-  if (!/^[a-zA-Z0-9._-]{1,128}$/u.test(value)) {
+  if (!/^[a-zA-Z0-9._-]{1,128}$/u.test(value) || value === '.' || value === '..') {
     throw new Error(`${label} contains unsupported characters.`);
   }
   return value;
@@ -63,6 +78,9 @@ function valueText(value: unknown): string {
 }
 
 export class CaptureSpool {
+  // The edge runtime owns one spool instance. These are process-local reader
+  // lifetimes, not distributed locks or persistent recovery state.
+  readonly #retained = new Map<string, number>();
   readonly #database: DatabaseSync;
   readonly #directory: string;
   readonly #options: Required<CaptureSpoolOptions>;
@@ -98,6 +116,20 @@ export class CaptureSpool {
     mkdirSync(dirname(absoluteDatabase), {recursive: true, mode: 0o700});
     mkdirSync(this.#directory, {recursive: true, mode: 0o700});
     this.#database = new DatabaseSync(absoluteDatabase);
+    try {
+      this.#initialize();
+      this.#initializeDirectoryIdentities();
+      this.#recoverLegacyCleanup();
+      const pending = this.#database.prepare('SELECT capture_id FROM capture_cleanup').all();
+      for (const row of pending) this.#completeCleanup(valueText(row.capture_id));
+      this.#removeUnindexedChunks();
+    } catch (error) {
+      this.#database.close();
+      throw error;
+    }
+  }
+
+  #initialize(): void {
     this.#database.exec(`
       PRAGMA foreign_keys=ON;
       PRAGMA journal_mode=WAL;
@@ -114,6 +146,7 @@ export class CaptureSpool {
         frame_sequence INTEGER NOT NULL,
         chunk_count INTEGER NOT NULL,
         metadata TEXT NOT NULL DEFAULT '{}',
+        metadata_finalized INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(capture_id, frame_id),
         UNIQUE(capture_id, frame_sequence)
       );
@@ -128,6 +161,10 @@ export class CaptureSpool {
         FOREIGN KEY(capture_id, frame_id)
           REFERENCES capture_frames(capture_id, frame_id) ON DELETE CASCADE
       );
+      CREATE TABLE IF NOT EXISTS capture_cleanup (
+        capture_id TEXT PRIMARY KEY REFERENCES capture_sessions(capture_id) ON DELETE CASCADE,
+        remove_session INTEGER NOT NULL
+      );
     `);
     const frameColumns = this.#database.prepare(
       'PRAGMA table_info(capture_frames)',
@@ -137,21 +174,103 @@ export class CaptureSpool {
         "ALTER TABLE capture_frames ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'",
       );
     }
+    if (!frameColumns.some((column) => valueText(column.name) === 'metadata_finalized')) {
+      this.#database.exec('BEGIN IMMEDIATE');
+      try {
+        // Legacy complete-count frames may already have been acknowledged.
+        // Freeze their existing metadata conservatively, including empty objects.
+        this.#database.exec(`
+          ALTER TABLE capture_frames ADD COLUMN metadata_finalized INTEGER NOT NULL DEFAULT 0;
+          UPDATE capture_frames SET metadata_finalized=1
+          WHERE chunk_count > 0 AND chunk_count=(
+            SELECT COUNT(*) FROM capture_chunks c
+            WHERE c.capture_id=capture_frames.capture_id AND c.frame_id=capture_frames.frame_id
+          );
+          COMMIT;
+        `);
+      } catch (error) {
+        this.#database.exec('ROLLBACK');
+        throw error;
+      }
+    }
+    this.#database.exec('BEGIN IMMEDIATE');
+    try {
+      const sessionColumns = this.#database.prepare('PRAGMA table_info(capture_sessions)').all();
+      if (!sessionColumns.some((column) => valueText(column.name) === 'byte_count')) {
+        this.#database.exec(`
+          ALTER TABLE capture_sessions ADD COLUMN byte_count INTEGER NOT NULL DEFAULT 0;
+          UPDATE capture_sessions SET byte_count=(
+            SELECT COALESCE(SUM(size), 0) FROM capture_chunks
+            WHERE capture_chunks.capture_id=capture_sessions.capture_id
+          );
+        `);
+      }
+      // Charge immutable chunks in their own transaction, including rollback and
+      // cascading cleanup. Aggregate admission then scans only bounded sessions.
+      this.#database.exec(`
+        CREATE TRIGGER IF NOT EXISTS capture_chunk_insert_usage
+        AFTER INSERT ON capture_chunks BEGIN
+          UPDATE capture_sessions SET byte_count=byte_count+NEW.size
+          WHERE capture_id=NEW.capture_id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS capture_chunk_delete_usage
+        AFTER DELETE ON capture_chunks BEGIN
+          UPDATE capture_sessions SET byte_count=byte_count-OLD.size
+          WHERE capture_id=OLD.capture_id;
+        END;
+        COMMIT;
+      `);
+    } catch (error) {
+      this.#database.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   close(): void {
     this.#database.close();
   }
 
+  #initializeDirectoryIdentities(): void {
+    this.#database.exec('BEGIN IMMEDIATE');
+    try {
+      // Validate before recovery can remove files. Ambiguous legacy spools
+      // require operator repair; never merge or rename acknowledged payloads.
+      this.#database.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS capture_directory_identity
+          ON capture_sessions(capture_id COLLATE NOCASE);
+        CREATE UNIQUE INDEX IF NOT EXISTS capture_frame_directory_identity
+          ON capture_frames(capture_id, frame_id COLLATE NOCASE);
+        COMMIT;
+      `);
+    } catch (error) {
+      this.#database.exec('ROLLBACK');
+      throw new Error('Capture spool contains conflicting directory identities; preserve it for repair.', {cause: error});
+    }
+  }
+
   start(captureId: string, homeId: string, now = Date.now()): CaptureResume {
+    this.open(captureId, homeId, now);
+    return this.resume(captureId);
+  }
+
+  /** Named uploads use this path without materializing every ACK on reconnect. */
+  open(captureId: string, homeId: string, now = Date.now()): void {
     safeIdentifier(captureId, 'capture_id');
     safeIdentifier(homeId, 'home_id');
+    if (this.#retained.has(captureId) && !this.#database.prepare(
+      'SELECT 1 FROM capture_sessions WHERE capture_id=?',
+    ).get(captureId)) {
+      throw new Error('Capture ID is still in use by a reader.');
+    }
     this.prune(now);
     this.#database.exec('BEGIN IMMEDIATE');
     try {
       const existing = this.#database.prepare(
-        'SELECT home_id FROM capture_sessions WHERE capture_id=?',
+        'SELECT capture_id, home_id FROM capture_sessions WHERE capture_id=? COLLATE NOCASE',
       ).get(captureId);
+      if (existing && existing.capture_id !== captureId) {
+        throw new Error('Capture directory name conflicts with an existing capture.');
+      }
       if (!existing) {
         const sessions = this.#database.prepare(
           'SELECT COUNT(*) AS count FROM capture_sessions',
@@ -172,14 +291,13 @@ export class CaptureSpool {
       this.#database.exec('ROLLBACK');
       throw error;
     }
-    const resume = this.resume(captureId);
+    const resume = this.session(captureId);
     if (resume.homeId !== homeId) {
       throw new Error('capture_id is already associated with a different home.');
     }
     if (resume.state === 'cancelled' || resume.state === 'complete') {
       throw new Error(`Capture is already ${resume.state}.`);
     }
-    return resume;
   }
 
   acceptChunk(input: {
@@ -193,6 +311,7 @@ export class CaptureSpool {
   }, now = Date.now()): ChunkAcknowledgement {
     const captureId = safeIdentifier(input.captureId, 'capture_id');
     const frameId = safeIdentifier(input.frameId, 'frame_id');
+    if (input.data.byteLength === 0) throw new Error('Capture chunks must not be empty.');
     this.prune(now);
     if (!Number.isSafeInteger(input.frameSequence) || input.frameSequence < 0) {
       throw new Error('frame sequence must be a non-negative integer.');
@@ -233,10 +352,19 @@ export class CaptureSpool {
       }
 
       const existing = this.#database.prepare(`
-        SELECT sha256 FROM capture_chunks
-        WHERE capture_id=? AND frame_id=? AND chunk_index=?
+        SELECT c.sha256, f.frame_sequence, f.chunk_count
+        FROM capture_chunks c JOIN capture_frames f
+          ON c.capture_id=f.capture_id AND c.frame_id=f.frame_id
+        WHERE c.capture_id=? AND c.frame_id=? AND c.chunk_index=?
       `).get(captureId, frameId, input.chunkIndex);
       if (existing) {
+        if (
+          Number(existing.frame_sequence) !== input.frameSequence ||
+          (input.chunkCount !== undefined &&
+            Number(existing.chunk_count) !== input.chunkCount)
+        ) {
+          throw new Error('Frame metadata conflicts with a prior upload.');
+        }
         if (valueText(existing.sha256) !== actualHash) {
           throw new Error(
             'A different chunk was already acknowledged at this index.',
@@ -255,12 +383,18 @@ export class CaptureSpool {
         return acknowledgement;
       }
 
+      const finalized = this.#database.prepare(`
+        SELECT metadata_finalized FROM capture_frames WHERE capture_id=? AND frame_id=?
+      `).get(captureId, frameId);
+      if (Number(finalized?.metadata_finalized) === 1) {
+        throw new Error('Acknowledged frames cannot accept additional chunks.');
+      }
+
       const captureUsage = this.#database.prepare(`
-        SELECT COALESCE(SUM(size), 0) AS bytes
-        FROM capture_chunks WHERE capture_id=?
+        SELECT byte_count AS bytes FROM capture_sessions WHERE capture_id=?
       `).get(captureId);
       const totalUsage = this.#database.prepare(`
-        SELECT COALESCE(SUM(size), 0) AS bytes FROM capture_chunks
+        SELECT COALESCE(SUM(byte_count), 0) AS bytes FROM capture_sessions
       `).get();
       const captureBytes = Number(captureUsage?.bytes ?? 0);
       const totalBytes = Number(totalUsage?.bytes ?? 0);
@@ -275,9 +409,15 @@ export class CaptureSpool {
         );
       }
 
-      mkdirSync(dirname(path), {recursive: true, mode: 0o700});
-      writeFileSync(path, input.data, {mode: 0o600});
-      wroteChunk = true;
+      // Reserve the directory identity before touching the filesystem: a
+      // constraint failure after writing could overwrite an acknowledged file.
+      const alias = this.#database.prepare(`
+        SELECT frame_id FROM capture_frames
+        WHERE capture_id=? AND frame_id=? COLLATE NOCASE
+      `).get(captureId, frameId);
+      if (alias && alias.frame_id !== frameId) {
+        throw new Error('Frame directory name conflicts with an existing frame.');
+      }
       this.#database.prepare(`
         INSERT INTO capture_frames(capture_id, frame_id, frame_sequence, chunk_count)
         VALUES (?, ?, ?, ?)
@@ -296,6 +436,9 @@ export class CaptureSpool {
       ) {
         throw new Error('Frame metadata conflicts with a prior upload.');
       }
+      mkdirSync(dirname(path), {recursive: true, mode: 0o700});
+      wroteChunk = true;
+      writeFileSync(path, input.data, {mode: 0o600});
       this.#database.prepare(`
         INSERT INTO capture_chunks(capture_id, frame_id, chunk_index, sha256, size, path)
         VALUES (?, ?, ?, ?, ?, ?)
@@ -320,9 +463,46 @@ export class CaptureSpool {
     };
   }
 
+  checkpoint(captureId: string): CaptureCheckpoint {
+    const session = this.session(captureId);
+    if (session.state === 'cancelled') return {...session, nextSequence: 0, frameCount: 0};
+    // A partial frame and a hole both stop the contiguous prefix. This query
+    // only runs on session recovery and finish, never for each chunk or ACK.
+    const row = this.#database.prepare(`
+      SELECT COUNT(*) AS total, COALESCE(MIN(CASE
+        WHEN frame_sequence <> position OR metadata_finalized <> 1 THEN position
+        END), COUNT(*)) AS prefix
+      FROM (
+        SELECT frame_sequence, metadata_finalized,
+          ROW_NUMBER() OVER (ORDER BY frame_sequence) - 1 AS position
+        FROM capture_frames WHERE capture_id=?
+      )
+    `).get(captureId);
+    return {...session, nextSequence: Number(row?.prefix), frameCount: Number(row?.total)};
+  }
+
+  /** Phone sequences always start at zero. A missing tail or prefix cannot seal. */
+  finishUpload(captureId: string, finalSequence: number, now = Date.now()): CaptureCheckpoint | undefined {
+    const checkpoint = this.checkpoint(captureId);
+    if (checkpoint.state === 'cancelled' ||
+        !Number.isSafeInteger(finalSequence) || finalSequence < 1 ||
+        checkpoint.nextSequence !== finalSequence || checkpoint.frameCount !== finalSequence) {
+      return undefined;
+    }
+    this.#seal(captureId, now);
+    return {...checkpoint, state: 'complete'};
+  }
+
+  // Legacy local imports can use absolute sequence numbers and predeclare
+  // chunk counts. Network uploads are sealed through finishUpload instead.
   finish(captureId: string, now = Date.now()): CaptureResume {
-    const resume = this.resume(captureId);
-    if (resume.state === 'cancelled') throw new Error('Cancelled capture cannot be finished.');
+    this.#seal(captureId, now);
+    return this.resume(captureId);
+  }
+
+  #seal(captureId: string, now: number): void {
+    const session = this.session(captureId);
+    if (session.state === 'cancelled') throw new Error('Cancelled capture cannot be finished.');
     const incomplete = this.#database.prepare(`
       SELECT COUNT(*) AS count
       FROM capture_frames f
@@ -339,7 +519,6 @@ export class CaptureSpool {
       UPDATE capture_sessions SET state='complete', updated_at=?
       WHERE capture_id=? AND state IN ('open', 'finishing', 'complete')
     `).run(now, captureId);
-    return this.resume(captureId);
   }
 
   completeFrame(input: {
@@ -358,6 +537,9 @@ export class CaptureSpool {
     const captureId = safeIdentifier(input.captureId, 'capture_id');
     const frameId = safeIdentifier(input.frameId, 'frame_id');
     const metadata = captureMetadata(input.metadata ?? {});
+    if (this.session(captureId).state === 'cancelled') {
+      throw new Error('Cancelled captures cannot acknowledge frames.');
+    }
     if (input.chunkSha256.length === 0) {
       throw new Error('Frame completion requires at least one exact chunk hash.');
     }
@@ -365,7 +547,7 @@ export class CaptureSpool {
       throw new Error('Frame completion contains an invalid chunk hash.');
     }
     const frame = this.#database.prepare(`
-      SELECT frame_sequence, chunk_count FROM capture_frames
+      SELECT frame_sequence, chunk_count, metadata, metadata_finalized FROM capture_frames
       WHERE capture_id=? AND frame_id=?
     `).get(captureId, frameId);
     if (!frame || Number(frame.frame_sequence) !== input.frameSequence) {
@@ -391,8 +573,15 @@ export class CaptureSpool {
         throw new Error('Frame completion hash list does not exactly match uploaded chunks.');
       }
     }
+    if (Number(frame.metadata_finalized) === 1) {
+      if (!isDeepStrictEqual(JSON.parse(valueText(frame.metadata)), metadata)) {
+        throw new Error('Frame completion metadata conflicts with the acknowledged frame.');
+      }
+    } else if (this.session(captureId).state !== 'open') {
+      throw new Error('Finished captures cannot accept new frame metadata.');
+    }
     this.#database.prepare(`
-      UPDATE capture_frames SET chunk_count=?, metadata=?
+      UPDATE capture_frames SET chunk_count=?, metadata=?, metadata_finalized=1
       WHERE capture_id=? AND frame_id=?
     `).run(
       input.chunkSha256.length,
@@ -413,34 +602,25 @@ export class CaptureSpool {
   }
 
   cancel(captureId: string, now = Date.now()): CaptureResume {
-    let staged:
-      | {readonly original: string; readonly staged?: string}
-      | undefined;
-    this.#database.exec('BEGIN IMMEDIATE');
-    try {
-      const prior = this.resume(captureId);
-      if (prior.state === 'complete') {
-        throw new Error('Completed capture cannot be cancelled.');
-      }
-      staged = this.#stageCaptureDirectory(captureId, 'cancelled', now);
-      this.#database.prepare(`
-        DELETE FROM capture_chunks WHERE capture_id=?
-      `).run(captureId);
-      this.#database.prepare(`
-        DELETE FROM capture_frames WHERE capture_id=?
-      `).run(captureId);
-      this.#database.prepare(`
-        UPDATE capture_sessions SET state='cancelled', updated_at=?
-        WHERE capture_id=?
-      `).run(now, captureId);
-      this.#database.exec('COMMIT');
-    } catch (error) {
-      this.#database.exec('ROLLBACK');
-      if (staged) this.#restoreStagedDirectory(staged);
-      throw error;
-    }
-    if (staged) this.#deleteStagedDirectory(staged);
+    this.#queueCleanup(captureId, 'cancel', now);
+    this.#completeCleanup(captureId);
     return this.resume(captureId);
+  }
+
+  /** Protect an active reader from automatic retention, including queued work. */
+  retain(captureId: string, homeId: string): () => void {
+    if (this.session(captureId).homeId !== homeId) {
+      throw new Error('Mapping capture belongs to another home.');
+    }
+    this.#retained.set(captureId, (this.#retained.get(captureId) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const count = this.#retained.get(captureId) ?? 0;
+      if (count <= 1) this.#retained.delete(captureId);
+      else this.#retained.set(captureId, count - 1);
+    };
   }
 
   prune(now = Date.now()): number {
@@ -452,43 +632,37 @@ export class CaptureSpool {
     let removed = 0;
     for (const row of expired) {
       const captureId = safeIdentifier(valueText(row.capture_id), 'capture_id');
-      let staged:
-        | {readonly original: string; readonly staged?: string}
-        | undefined;
-      this.#database.exec('BEGIN IMMEDIATE');
-      try {
-        const current = this.#database.prepare(`
-          SELECT updated_at FROM capture_sessions WHERE capture_id=?
-        `).get(captureId);
-        if (!current || Number(current.updated_at) >= cutoff) {
-          this.#database.exec('COMMIT');
-          continue;
-        }
-        staged = this.#stageCaptureDirectory(captureId, 'expired', now);
-        const result = this.#database.prepare(
-          'DELETE FROM capture_sessions WHERE capture_id=? AND updated_at < ?',
-        ).run(captureId, cutoff);
-        this.#database.exec('COMMIT');
-        if (Number(result.changes) === 1) removed += 1;
-        else if (staged) this.#restoreStagedDirectory(staged);
-      } catch (error) {
-        this.#database.exec('ROLLBACK');
-        if (staged) this.#restoreStagedDirectory(staged);
-        throw error;
-      }
-      if (staged && !existsSync(this.#captureDirectory(captureId))) {
-        this.#deleteStagedDirectory(staged);
+      if (this.#retained.has(captureId)) continue;
+      if (this.#queueCleanup(captureId, 'expired', now)) {
+        this.#completeCleanup(captureId);
+        removed += 1;
       }
     }
     return removed;
   }
 
-  resume(captureId: string): CaptureResume {
+  session(captureId: string): CaptureSession {
+    const session = this.findSession(captureId);
+    if (!session) throw new Error('Unknown capture_id.');
+    return session;
+  }
+
+  findSession(captureId: string): CaptureSession | undefined {
     safeIdentifier(captureId, 'capture_id');
     const session = this.#database.prepare(`
       SELECT home_id, state FROM capture_sessions WHERE capture_id=?
     `).get(captureId);
-    if (!session) throw new Error('Unknown capture_id.');
+    if (!session) return undefined;
+    return {
+      captureId,
+      homeId: valueText(session.home_id),
+      state: valueText(session.state) as CaptureState,
+    };
+  }
+
+  resume(captureId: string): CaptureResume {
+    const session = this.session(captureId);
+    if (session.state === 'cancelled') return {...session, acknowledged: []};
     const rows = this.#database.prepare(`
       SELECT f.frame_id, f.frame_sequence, c.chunk_index
       FROM capture_frames f
@@ -514,28 +688,66 @@ export class CaptureSpool {
       frames.set(frameId, value);
     }
     return {
-      captureId,
-      homeId: valueText(session.home_id),
-      state: valueText(session.state) as CaptureState,
+      ...session,
       acknowledged: [...frames.values()],
     };
   }
 
   readFrame(captureId: string, frameId: string): Buffer {
+    const session = this.#database.prepare(
+      'SELECT state FROM capture_sessions WHERE capture_id=?',
+    ).get(captureId);
+    if (!session || session.state === 'cancelled') throw new Error('Frame is not complete.');
     const rows = this.#database.prepare(`
-      SELECT path FROM capture_chunks
+      SELECT path, size, sha256 FROM capture_chunks
       WHERE capture_id=? AND frame_id=?
       ORDER BY chunk_index
     `).all(captureId, frameId);
     if (rows.length === 0 || !this.#frameComplete(captureId, frameId)) {
       throw new Error('Frame is not complete.');
     }
-    return Buffer.concat(rows.map((row) => readFileSync(valueText(row.path))));
+    let total = 0;
+    for (const row of rows) {
+      const size = Number(row.size);
+      if (!Number.isSafeInteger(size) || size <= 0 ||
+          !Number.isSafeInteger(total + size) || total + size > bufferConstants.MAX_LENGTH) {
+        throw new Error('Capture frame byte count is invalid.');
+      }
+      total += size;
+    }
+    const payload = Buffer.allocUnsafe(total);
+    let offset = 0;
+    for (const row of rows) {
+      const size = Number(row.size);
+      const descriptor = openSync(valueText(row.path), 'r');
+      try {
+        if (fstatSync(descriptor).size !== size) {
+          throw new Error('Capture chunk size does not match its acknowledged byte count.');
+        }
+        let read = 0;
+        while (read < size) {
+          const count = readSync(descriptor, payload, offset + read, size - read, read);
+          if (count === 0) throw new Error('Capture chunk is truncated.');
+          read += count;
+        }
+        if (fstatSync(descriptor).size !== size) {
+          throw new Error('Capture chunk size changed while reading.');
+        }
+        const chunk = payload.subarray(offset, offset + size);
+        if (createHash('sha256').update(chunk).digest('hex') !== row.sha256) {
+          throw new Error('Capture chunk checksum does not match its acknowledgement.');
+        }
+        offset += size;
+      } finally {
+        closeSync(descriptor);
+      }
+    }
+    return payload;
   }
 
   completedFrames(captureId: string): CompletedCaptureFrame[] {
-    const resume = this.resume(captureId);
-    if (resume.state !== 'complete') {
+    const session = this.session(captureId);
+    if (session.state !== 'complete') {
       throw new Error('Capture frames are available only after finish.');
     }
     return this.#database.prepare(`
@@ -553,23 +765,7 @@ export class CaptureSpool {
   }
 
   purgeCompleted(captureId: string, now = Date.now()): void {
-    const resume = this.resume(captureId);
-    if (resume.state !== 'complete' && resume.state !== 'cancelled') {
-      throw new Error('Only a finished capture may be purged.');
-    }
-    const staged = this.#stageCaptureDirectory(captureId, 'expired', now);
-    this.#database.exec('BEGIN IMMEDIATE');
-    try {
-      this.#database.prepare(
-        'DELETE FROM capture_sessions WHERE capture_id=?',
-      ).run(captureId);
-      this.#database.exec('COMMIT');
-    } catch (error) {
-      this.#database.exec('ROLLBACK');
-      this.#restoreStagedDirectory(staged);
-      throw error;
-    }
-    this.#deleteStagedDirectory(staged);
+    if (this.#queueCleanup(captureId, 'purge', now)) this.#completeCleanup(captureId);
   }
 
   #frameComplete(captureId: string, frameId: string): boolean {
@@ -606,30 +802,129 @@ export class CaptureSpool {
     return path;
   }
 
-  #stageCaptureDirectory(
+  #queueCleanup(
     captureId: string,
-    reason: 'cancelled' | 'expired',
+    operation: 'cancel' | 'purge' | 'expired',
     now: number,
-  ): {readonly original: string; readonly staged?: string} {
-    const original = this.#captureDirectory(captureId);
-    if (!existsSync(original)) return {original};
-    const staged = `${original}.${reason}-${process.pid}-${now}`;
-    rmSync(staged, {recursive: true, force: true});
-    renameSync(original, staged);
-    return {original, staged};
-  }
-
-  #restoreStagedDirectory(value: {
-    readonly original: string;
-    readonly staged?: string;
-  }): void {
-    if (value.staged && existsSync(value.staged) && !existsSync(value.original)) {
-      renameSync(value.staged, value.original);
+  ): boolean {
+    safeIdentifier(captureId, 'capture_id');
+    this.#database.exec('BEGIN IMMEDIATE');
+    try {
+      const session = this.#database.prepare(
+        'SELECT state, updated_at FROM capture_sessions WHERE capture_id=?',
+      ).get(captureId);
+      if (!session && operation === 'cancel') throw new Error('Unknown capture_id.');
+      if (!session || (operation === 'expired' &&
+          Number(session.updated_at) >= now - this.#options.retentionMs)) {
+        this.#database.exec('COMMIT');
+        return false;
+      }
+      if (operation === 'cancel' && session.state === 'complete') {
+        throw new Error('Completed capture cannot be cancelled.');
+      }
+      if (operation === 'purge' && session.state !== 'complete' && session.state !== 'cancelled') {
+        throw new Error('Only a finished capture may be purged.');
+      }
+      // Commit cancellation before touching payloads. Keep their rows and quota
+      // charged until cleanup succeeds; the session reserves its directory name.
+      this.#database.prepare(`
+        UPDATE capture_sessions SET state='cancelled', updated_at=? WHERE capture_id=?
+      `).run(now, captureId);
+      this.#database.prepare(`
+        INSERT INTO capture_cleanup(capture_id, remove_session) VALUES (?, ?)
+        ON CONFLICT(capture_id) DO UPDATE SET
+          remove_session=MAX(capture_cleanup.remove_session, excluded.remove_session)
+      `).run(captureId, operation === 'cancel' ? 0 : 1);
+      this.#database.exec('COMMIT');
+      return true;
+    } catch (error) {
+      this.#database.exec('ROLLBACK');
+      throw error;
     }
   }
 
-  #deleteStagedDirectory(value: {readonly staged?: string}): void {
-    if (value.staged) rmSync(value.staged, {recursive: true, force: true});
+  #completeCleanup(captureId: string): void {
+    this.#database.exec('BEGIN IMMEDIATE');
+    try {
+      const pending = this.#database.prepare(
+        'SELECT remove_session FROM capture_cleanup WHERE capture_id=?',
+      ).get(captureId);
+      if (pending) {
+        // The write lock prevents another process reusing this capture ID while
+        // files are removed. A crash/partial rm leaves the durable checkpoint.
+        rmSync(this.#captureDirectory(captureId), {recursive: true, force: true});
+        this.#database.prepare('DELETE FROM capture_frames WHERE capture_id=?').run(captureId);
+        if (Number(pending.remove_session) === 1) {
+          this.#database.prepare('DELETE FROM capture_sessions WHERE capture_id=?').run(captureId);
+        } else {
+          this.#database.prepare('DELETE FROM capture_cleanup WHERE capture_id=?').run(captureId);
+        }
+      }
+      this.#database.exec('COMMIT');
+    } catch (error) {
+      this.#database.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  #removeUnindexedChunks(): void {
+    this.#database.exec('BEGIN IMMEDIATE');
+    try {
+      const liveIds = new Set(this.#database.prepare(
+        'SELECT capture_id FROM capture_sessions',
+      ).all().map((row) => valueText(row.capture_id)));
+      // A process can exit after writing a chunk but before indexing it. Scan
+      // only our canonical payload layout, once before admitting new uploads.
+      for (const capture of readdirSync(this.#directory, {withFileTypes: true})) {
+        if (!capture.isDirectory() || !liveIds.has(capture.name)) continue;
+        const directory = this.#captureDirectory(capture.name);
+        const indexed = new Set(this.#database.prepare(
+          'SELECT path FROM capture_chunks WHERE capture_id=?',
+        ).all(capture.name).map((row) => resolve(valueText(row.path))));
+        for (const frame of readdirSync(directory, {withFileTypes: true})) {
+          if (!frame.isDirectory() || !/^[a-zA-Z0-9._-]{1,128}$/u.test(frame.name)) continue;
+          const frameDirectory = resolve(directory, frame.name);
+          for (const file of readdirSync(frameDirectory, {withFileTypes: true})) {
+            if (!file.isFile() || !/^\d{6,}\.chunk$/u.test(file.name)) continue;
+            const index = Number(file.name.slice(0, -6));
+            if (!Number.isSafeInteger(index) || index < 0 ||
+                `${String(index).padStart(6, '0')}.chunk` !== file.name) continue;
+            const path = resolve(frameDirectory, file.name);
+            if (!indexed.has(path)) rmSync(path, {force: true});
+          }
+        }
+      }
+      this.#database.exec('COMMIT');
+    } catch (error) {
+      this.#database.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  #recoverLegacyCleanup(): void {
+    this.#database.exec('BEGIN IMMEDIATE');
+    try {
+      const sessions = this.#database.prepare('SELECT capture_id FROM capture_sessions').all();
+      const liveIds = new Set(sessions.map((row) => valueText(row.capture_id)));
+      const directories = readdirSync(this.#directory, {withFileTypes: true});
+      for (const captureId of liveIds) {
+        const original = this.#captureDirectory(captureId);
+        if (existsSync(original) || !this.#database.prepare(
+          'SELECT 1 FROM capture_chunks WHERE capture_id=? LIMIT 1',
+        ).get(captureId)) continue;
+        const candidates = directories.filter((entry) => {
+          if (!entry.isDirectory() || liveIds.has(entry.name) || !entry.name.startsWith(`${captureId}.`)) return false;
+          return /^(cancelled|expired)-\d+-\d+$/u.test(entry.name.slice(captureId.length + 1));
+        });
+        if (candidates.length > 1) throw new Error(`Capture ${captureId} has ambiguous legacy cleanup directories.`);
+        const staged = candidates[0];
+        if (staged) renameSync(resolve(this.#directory, staged.name), original);
+      }
+      this.#database.exec('COMMIT');
+    } catch (error) {
+      this.#database.exec('ROLLBACK');
+      throw error;
+    }
   }
 }
 

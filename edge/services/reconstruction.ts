@@ -1,9 +1,10 @@
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {
+  cp,
   lstat,
   mkdir,
-  readFile,
+  open,
   readdir,
   rename,
   rm,
@@ -11,7 +12,9 @@ import {
 } from 'node:fs/promises';
 import {relative, resolve, sep} from 'node:path';
 import {create as createTar} from 'tar';
+import {RevisionConflictError} from '../runtime.js';
 import type {CaptureSpool, CompletedCaptureFrame} from './capture.js';
+import {registerPass} from './pass-registration.js';
 import type {CloudLink} from './cloud.js';
 import type {
   RgbFallbackFrame,
@@ -19,6 +22,8 @@ import type {
 } from './depth-anything.js';
 import type {EdgeStore} from './store.js';
 import type {WorldCache} from './world-cache.js';
+import {prepareWorldReplacement, type PreparedWorldActivation} from './active-world.js';
+import {InactiveEdgeLeaseError} from './authored-world.js';
 
 export interface ReconstructionResult {
   readonly decision: 'commit' | 'pending' | 'reject';
@@ -29,10 +34,17 @@ export interface ReconstructionResult {
   readonly reasons: readonly string[];
   readonly previewPoints: readonly (readonly [number, number, number])[];
   readonly cloudSync: 'complete' | 'queued' | 'not_required';
+  readonly finalSequence?: number;
+  readonly reviewDigest?: string;
+  readonly registrationErrorM?: number;
 }
 
 export interface CaptureProcessor {
-  finish(homeId: string, captureId: string): Promise<ReconstructionResult>;
+  capabilities?(homeId: string): {homeId: string; worldRevision: number;
+    rgbDepthFallback: boolean; registrationRequired: boolean; activeLease: boolean};
+  discardPreview?(homeId: string, captureId: string): void;
+  finish(homeId: string, captureId: string, review?: {digest?: string}): Promise<ReconstructionResult>;
+  completedResult?(homeId: string, captureId: string): ReconstructionResult | undefined;
 }
 
 export interface MappingReconstructionOptions {
@@ -42,13 +54,15 @@ export interface MappingReconstructionOptions {
   readonly captures: CaptureSpool;
   readonly store: EdgeStore;
   readonly rgbDepthFallback?: RgbOnlyDepthFallback;
-  readonly cloud?: CloudLink;
+  readonly cloud?: Pick<CloudLink, 'connected' | 'uploadWorld'> & {
+    on(event: 'connected', listener: () => void): void;
+  };
   readonly worldCache?: WorldCache;
   readonly onWorldUpdated?: (
     homeId: string,
     worldPath: string,
     worldRevision: number,
-  ) => Promise<void> | void;
+  ) => Promise<PreparedWorldActivation | void> | void;
   readonly onResult?: (
     homeId: string,
     captureId: string,
@@ -85,48 +99,119 @@ export class MappingReconstructionService implements CaptureProcessor {
     this.#worlds.set(homeId, resolve(worldPath));
   }
 
+  capabilities(homeId: string) {
+    const home = this.#options.store.home(homeId);
+    if (!home) throw new Error('Mapping property is unavailable.');
+    return {homeId, worldRevision: home.worldRevision, registrationRequired: home.worldRevision > 0,
+      rgbDepthFallback: Boolean(this.#options.rgbDepthFallback), activeLease: this.#options.store.activeLease()};
+  }
+
+  discardPreview(homeId: string, captureId: string): void {
+    const capture = this.#options.captures.session(captureId);
+    if (capture.homeId !== homeId || capture.state !== 'complete' ||
+        this.#running.has(`${homeId}\0${captureId}`) || this.completedResult(homeId, captureId)) {
+      throw new Error('Capture is already processed or still in use.');
+    }
+    this.#options.captures.purgeCompleted(captureId);
+  }
+
+  completedResult(homeId: string, captureId: string): ReconstructionResult | undefined {
+    const stored = this.#options.store.commandResult(captureReceiptKey(homeId, captureId));
+    if (stored === undefined) return undefined;
+    const value: unknown = JSON.parse(stored);
+    if (!value || typeof value !== 'object' || !('native' in value) || !('cloudSync' in value)) {
+      throw new Error('Stored capture completion is invalid.');
+    }
+    const sync = value.cloudSync;
+    if (sync !== 'complete' && sync !== 'queued' && sync !== 'not_required') {
+      throw new Error('Stored capture synchronization state is invalid.');
+    }
+    const native = nativeResult(value.native);
+    const result = reconstructionResult(native, sync === 'queued' &&
+      !this.#options.store.pendingWorldCommits(homeId).some(
+        (commit) => commit.worldRevision === native.world_revision,
+      ) ? 'complete' : sync);
+    // Legacy receipts did not include the sealed frame count. Never infer it
+    // from the qualified count, which intentionally excludes low-quality poses.
+    return 'finalSequence' in value
+      ? {...result, finalSequence: nonNegativeInteger(value.finalSequence, 'final_sequence')}
+      : result;
+  }
+
   async finish(
     homeId: string,
     captureId: string,
+    review?: {digest?: string},
   ): Promise<ReconstructionResult> {
     const key = `${homeId}\0${captureId}`;
     const active = this.#running.get(key);
     if (active) return await active;
-    const operation = this.#finish(homeId, captureId);
-    this.#running.set(key, operation);
+    // Receipts survive payload expiry and capture-ID reuse by another home.
+    const release = this.completedResult(homeId, captureId)
+      ? () => {}
+      : this.#options.captures.retain(captureId, homeId);
     try {
+      const authority = this.#options.store.authorityGeneration;
+      const operation = this.#options.store.serializeWorldMutation(homeId,
+        () => this.#finish(homeId, captureId, authority, review));
+      this.#running.set(key, operation);
       return await operation;
     } finally {
       this.#running.delete(key);
+      release();
     }
   }
 
   async #finish(
     homeId: string,
     captureId: string,
+    authority: number,
+    review?: {digest?: string},
   ): Promise<ReconstructionResult> {
-    const worldPath = this.#worlds.get(homeId);
-    if (!worldPath) {
+    const completed = this.completedResult(homeId, captureId);
+    if (completed) {
+      await this.#options.onResult?.(homeId, captureId, completed);
+      // Capture IDs can be reused by another home after payload retention ends.
+      // Replaying the old home's receipt must not purge the newer pass.
+      let retainedHome: string | undefined;
+      try { retainedHome = this.#options.captures.session(captureId).homeId; }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== 'Unknown capture_id.') throw error;
+      }
+      if (retainedHome === homeId) this.#options.captures.purgeCompleted(captureId);
+      return completed;
+    }
+    const activeWorldPath = this.#worlds.get(homeId);
+    if (!activeWorldPath) {
       throw new Error('No active world is available for this mapping pass.');
     }
     const home = this.#options.store.home(homeId);
     if (!home) throw new Error(`Unknown home: ${homeId}`);
+    if (!this.#options.store.activeLease(authority)) throw new InactiveEdgeLeaseError();
+    if (this.#options.captures.session(captureId).homeId !== homeId) {
+      throw new Error('Mapping capture belongs to another home.');
+    }
     const frames = this.#options.captures.completedFrames(captureId);
+    const finalSequence = frames.length;
+    if (frames.some((frame, index) => index !== frame.frameSequence)) {
+      throw new Error('The completed mapping pass has a sequence gap.');
+    }
+    const registration = registerPass(frames, home.worldRevision);
     const work = resolve(
       this.#options.workingDirectory,
       `${captureId}-${process.pid}`,
     );
     await rm(work, {recursive: true, force: true});
     await mkdir(work, {recursive: true, mode: 0o700});
+    let unqueuedArchive: string | undefined;
     try {
-      const materialized = await this.#materializeFrames(
-        captureId,
-        frames,
-        work,
-      );
+      const materialized = registration.ok
+        ? await this.#materializeFrames(captureId, frames, work, registration.transform)
+        : {records: [], reasons: [registration.reason]};
+      if (!this.#options.store.activeLease(authority)) throw new InactiveEdgeLeaseError();
       if (materialized.records.length === 0) {
         const result: ReconstructionResult = {
-          decision: 'pending',
+          decision: 'pending', finalSequence,
           worldRevision: home.worldRevision,
           qualifiedFrames: 0,
           voxelCount: 0,
@@ -138,6 +223,11 @@ export class MappingReconstructionService implements CaptureProcessor {
           previewPoints: [],
           cloudSync: 'not_required',
         };
+        this.#options.store.recordCommand(captureReceiptKey(homeId, captureId), homeId, {
+          finalSequence, native: {decision: result.decision, world_revision: result.worldRevision,
+            qualified_frames: 0, voxel_count: 0, preview_revision: 0,
+            reasons: result.reasons, preview_points: []}, cloudSync: result.cloudSync,
+        });
         await this.#options.onResult?.(homeId, captureId, result);
         this.#options.captures.purgeCompleted(captureId);
         return result;
@@ -148,6 +238,10 @@ export class MappingReconstructionService implements CaptureProcessor {
         materialized.records.join('\n') + '\n',
         {mode: 0o600},
       );
+      // A rejecting native pass or activation gate must leave the current
+      // runtime world intact. Production installs the candidate via its callback.
+      const worldPath = resolve(work, 'candidate.lumenworld');
+      await cp(activeWorldPath, worldPath, {recursive: true, force: false, errorOnExist: true});
       const native = await runNative(
         this.#options.executable,
         [
@@ -162,6 +256,7 @@ export class MappingReconstructionService implements CaptureProcessor {
           String(home.worldRevision),
         ],
       );
+      if (!this.#options.store.activeLease(authority)) throw new InactiveEdgeLeaseError();
       let cloudSync: ReconstructionResult['cloudSync'] = 'not_required';
       if (native.decision === 'commit') {
         if (native.world_revision !== home.worldRevision + 1) {
@@ -170,65 +265,109 @@ export class MappingReconstructionService implements CaptureProcessor {
           );
         }
         const archive =
-          this.#options.worldCache || this.#options.cloud
+          review || this.#options.worldCache || this.#options.cloud
             ? await this.#archiveWorld(
                 homeId,
                 native.world_revision,
                 worldPath,
               )
             : undefined;
+        unqueuedArchive = archive?.path;
+        if (review && archive) {
+          // A review is bound to the immutable pass and exact prospective world.
+          // Rebuild in a private directory on approval, so a crash cannot orphan
+          // a candidate, and any changed inputs require another explicit review.
+          const reviewDigest = createHash('sha256').update(JSON.stringify(
+            [homeId, captureId, home.worldRevision, home.configRevision, finalSequence, archive.digest],
+          )).digest('hex');
+          if (review.digest !== reviewDigest) {
+            return {...reconstructionResult(native, 'not_required'), decision: 'pending',
+              worldRevision: home.worldRevision, reasons: ['review_required'], finalSequence, reviewDigest,
+              ...(registration.ok && registration.residualM !== undefined
+                ? {registrationErrorM: registration.residualM} : {})};
+          }
+        }
+        if (this.#options.cloud && archive) {
+          this.#options.store.assertWorldCapacity(archive.content.byteLength);
+        }
         if (this.#options.worldCache && archive) {
           await this.#options.worldCache.installContent(
             archive.digest,
             archive.content,
           );
-          this.#options.store.setWorldDigest(homeId, archive.digest);
         }
-        if (this.#options.cloud) {
-          if (!archive) {
-            throw new Error(
-              'Reconstructed world archive was not materialized.',
-            );
-          }
-          this.#options.store.enqueueWorldCommit({
-            homeId,
-            baseRevision: home.worldRevision,
-            worldRevision: native.world_revision,
-            archivePath: archive.path,
+        if (this.#options.cloud && !archive) {
+          throw new Error(
+            'Reconstructed world archive was not materialized.',
+          );
+        }
+        if (!this.#options.store.activeLease(authority)) throw new InactiveEdgeLeaseError();
+        const activation = this.#options.onWorldUpdated
+          ? await this.#options.onWorldUpdated(homeId, worldPath, native.world_revision)
+          : await prepareWorldReplacement(activeWorldPath, worldPath);
+        try {
+          this.#options.store.transaction(() => {
+            if (!this.#options.store.activeLease(authority)) throw new InactiveEdgeLeaseError();
+            activation?.validate?.();
+            const current = this.#options.store.home(homeId);
+            if (!current || current.worldRevision !== home.worldRevision) {
+              throw new Error('The base world changed during reconstruction.');
+            }
+            if (review && current.configRevision !== home.configRevision) {
+              throw new RevisionConflictError(home.configRevision, current.configRevision);
+            }
+            if (activation?.configuration) this.#options.store.pruneWorldRuntime(homeId,
+              activation.configuration.zones.map((zone) => zone.id),
+              activation.configuration.sections.map((section) => section.id));
+            if (this.#options.cloud && archive) {
+              this.#options.store.enqueueWorldCommit({
+                homeId,
+                baseRevision: home.worldRevision,
+                worldRevision: native.world_revision,
+                archivePath: archive.path,
+                archiveBytes: archive.content.byteLength,
+                archiveDigest: archive.digest,
+              });
+              cloudSync = 'queued';
+            }
+            this.#options.store.upsertHome({...current, worldRevision: native.world_revision});
+            if (this.#options.worldCache && archive) {
+              this.#options.store.setWorldDigest(homeId, archive.digest);
+            }
+            this.#options.store.recordCommand(captureReceiptKey(homeId, captureId), homeId,
+              {native, cloudSync, finalSequence});
           });
-          cloudSync = 'queued';
+        } catch (error) {
+          await activation?.rollback();
+          throw error;
         }
-        await this.#options.onWorldUpdated?.(
-          homeId,
-          worldPath,
-          native.world_revision,
-        );
+        // Once committed, the outbox owns this archive across failures and restarts.
+        if (this.#options.cloud) unqueuedArchive = undefined;
+        await activation?.commit();
         if (this.#options.cloud?.connected) {
-          await this.flushPending();
+          await this.flushPending().catch(() => {
+            // Local reconstruction is already committed; retry its durable outbox.
+          });
           cloudSync = this.#options.store
             .pendingWorldCommits(homeId)
             .some((value) => value.worldRevision === native.world_revision)
             ? 'queued'
             : 'complete';
-        } else if (!this.#options.cloud && archive) {
-          await rm(archive.path, {force: true});
         }
       }
-      const result: ReconstructionResult = {
-        decision: native.decision,
-        worldRevision: native.world_revision,
-        qualifiedFrames: native.qualified_frames,
-        voxelCount: native.voxel_count,
-        previewRevision: native.preview_revision,
-        reasons: native.reasons,
-        previewPoints: native.preview_points,
-        cloudSync,
-      };
+      const result = {...reconstructionResult(native, cloudSync), finalSequence};
+      if (native.decision !== 'commit') {
+        this.#options.store.recordCommand(captureReceiptKey(homeId, captureId), homeId,
+          {native, cloudSync, finalSequence});
+      }
       await this.#options.onResult?.(homeId, captureId, result);
       this.#options.captures.purgeCompleted(captureId);
       return result;
     } finally {
-      await rm(work, {recursive: true, force: true});
+      await Promise.all([
+        rm(work, {recursive: true, force: true}),
+        unqueuedArchive ? rm(unqueuedArchive, {force: true}) : undefined,
+      ]);
     }
   }
 
@@ -236,22 +375,40 @@ export class MappingReconstructionService implements CaptureProcessor {
     if (this.#flushing || !this.#options.cloud?.connected) return;
     this.#flushing = true;
     try {
-      for (const commit of this.#options.store.pendingWorldCommits()) {
-        const content = await readFile(commit.archivePath);
-        const receipt = await this.#options.cloud.uploadWorld(
-          commit.homeId,
-          commit.baseRevision,
-          content,
-          `mapping-world-${commit.homeId}-${commit.worldRevision}`,
-        );
-        if (receipt.worldRevision !== commit.worldRevision) {
-          throw new Error(
-            'Cloud acknowledged an unexpected reconstructed world revision.',
+      // A local commit can enqueue another revision while an upload awaits its
+      // acknowledgement. Drain again before releasing the single sender.
+      while (this.#options.cloud.connected) {
+        const commits = this.#options.store.pendingWorldCommits();
+        if (commits.length === 0) break;
+        for (const commit of commits) {
+          if (!this.#options.cloud.connected) return;
+          const content = await readArchive(commit.archivePath, commit.archiveBytes);
+          const digest = createHash('sha256').update(content).digest('hex');
+          if (commit.archiveDigest !== undefined && commit.archiveDigest !== digest) {
+            throw new Error('Queued world archive digest changed. Upload paused.');
+          }
+          const receipt = await this.#options.cloud.uploadWorld(
+            commit.homeId,
+            commit.baseRevision,
+            content,
+            `mapping-world-${commit.homeId}-${commit.worldRevision}`,
           );
+          if (receipt.worldRevision !== commit.worldRevision) {
+            throw new Error(
+              'Cloud acknowledged an unexpected reconstructed world revision.',
+            );
+          }
+          if (receipt.digest !== digest) {
+            throw new Error('Cloud acknowledged a different world archive digest.');
+          }
+          // Upload acknowledgements can lag behind the locally active world.
+          // Only its own receipt may update the digest served with that revision.
+          if (this.#options.store.home(commit.homeId)?.worldRevision === commit.worldRevision) {
+            this.#options.store.setWorldDigest(commit.homeId, receipt.digest);
+          }
+          this.#options.store.acknowledgeWorldCommit(commit.id);
+          await rm(commit.archivePath, {force: true});
         }
-        this.#options.store.setWorldDigest(commit.homeId, receipt.digest);
-        this.#options.store.acknowledgeWorldCommit(commit.id);
-        await rm(commit.archivePath, {force: true});
       }
     } finally {
       this.#flushing = false;
@@ -262,6 +419,7 @@ export class MappingReconstructionService implements CaptureProcessor {
     captureId: string,
     frames: readonly CompletedCaptureFrame[],
     directory: string,
+    registered: (pose: readonly number[]) => readonly number[],
   ): Promise<{
     readonly records: string[];
     readonly reasons: readonly string[];
@@ -307,11 +465,11 @@ export class MappingReconstructionService implements CaptureProcessor {
                 'timestamp_ns',
               ),
               confidence,
-              transform: finiteArray(
+              transform: registered(finiteArray(
                 metadata.pose_transform_column_major,
                 16,
                 'pose_transform_column_major',
-              ),
+              )),
               cameraIntrinsics: finiteArray(
                 metadata.intrinsics_column_major,
                 9,
@@ -335,15 +493,16 @@ export class MappingReconstructionService implements CaptureProcessor {
         metadata.pose_confidence,
         'pose_confidence',
       );
-      const transform = finiteArray(
+      const transform = registered(finiteArray(
         metadata.pose_transform_column_major,
         16,
         'pose_transform_column_major',
-      );
-      const cameraIntrinsics = finiteArray(
-        metadata.intrinsics_column_major,
-        9,
-        'intrinsics_column_major',
+      ));
+      const cameraIntrinsics = depthCameraIntrinsics(
+        finiteArray(metadata.intrinsics_column_major, 9, 'intrinsics_column_major'),
+        metadata.depth_uv_to_rgb_pixels,
+        rgbWidth,
+        rgbHeight,
       );
       const payload = this.#options.captures.readFrame(
         captureId,
@@ -472,29 +631,53 @@ export class MappingReconstructionService implements CaptureProcessor {
     const archive = resolve(directory, `${revision}.lumenworld.tar`);
     const temporary = `${archive}.tmp-${process.pid}`;
     await rm(temporary, {force: true});
-    await createTar(
-      {
-        cwd: worldPath,
-        file: temporary,
-        portable: true,
-        noMtime: true,
-        noPax: true,
-        gzip: false,
-      },
-      await regularWorldFiles(worldPath),
-    );
-    const content = await readFile(temporary);
-    if (content.length === 0 || content.length > 64 * 1024 * 1024) {
+    try {
+      await createTar(
+        {
+          cwd: worldPath,
+          file: temporary,
+          portable: true,
+          noMtime: true,
+          noPax: true,
+          gzip: false,
+        },
+        await regularWorldFiles(worldPath),
+      );
+      const content = await readArchive(temporary);
+      const digest = createHash('sha256').update(content).digest('hex');
+      if (!/^[a-f0-9]{64}$/u.test(digest)) {
+        throw new Error('Reconstructed world archive could not be checksummed.');
+      }
+      await rm(archive, {force: true});
+      await rename(temporary, archive);
+      return {path: archive, content, digest};
+    } finally {
       await rm(temporary, {force: true});
-      throw new Error('Reconstructed world archive exceeds the upload limit.');
     }
-    const digest = createHash('sha256').update(content).digest('hex');
-    if (!/^[a-f0-9]{64}$/u.test(digest)) {
-      throw new Error('Reconstructed world archive could not be checksummed.');
+  }
+}
+
+async function readArchive(path: string, expected?: number): Promise<Buffer> {
+  const info = await lstat(path);
+  if (!info.isFile() || info.size < 1 || info.size > 64 * 1024 * 1024 ||
+      (expected !== undefined && info.size !== expected)) {
+    throw new Error('World archive size is invalid or changed.');
+  }
+  // Read at most one byte past the verified length. A concurrent writer must
+  // not turn a bounded outbox entry into an unbounded read or a partial upload.
+  const file = await open(path, 'r');
+  try {
+    const content = Buffer.alloc(info.size + 1);
+    let offset = 0;
+    while (offset < content.length) {
+      const {bytesRead} = await file.read(content, offset, content.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
     }
-    await rm(archive, {force: true});
-    await rename(temporary, archive);
-    return {path: archive, content, digest};
+    if (offset !== info.size) throw new Error('World archive size changed while reading.');
+    return content.subarray(0, offset);
+  } finally {
+    await file.close();
   }
 }
 
@@ -605,6 +788,17 @@ async function runNative(
   return nativeResult(value);
 }
 
+function captureReceiptKey(homeId: string, captureId: string): string {
+  return `capture-finish:${JSON.stringify([homeId, captureId])}`;
+}
+
+function reconstructionResult(native: NativeResult, cloudSync: ReconstructionResult['cloudSync']): ReconstructionResult {
+  return {decision: native.decision, worldRevision: native.world_revision,
+    qualifiedFrames: native.qualified_frames, voxelCount: native.voxel_count,
+    previewRevision: native.preview_revision, reasons: native.reasons,
+    previewPoints: native.preview_points, cloudSync};
+}
+
 function nativeResult(value: unknown): NativeResult {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('Native reconstruction result is invalid.');
@@ -710,6 +904,33 @@ function frameRecord(input: {
     ...input.transform.map(String),
     JSON.stringify(input.depthPath),
   ].join(' ');
+}
+
+function depthCameraIntrinsics(
+  intrinsics: readonly number[],
+  mapping: unknown,
+  rgbWidth: number,
+  rgbHeight: number,
+): readonly number[] {
+  if (mapping === undefined) return intrinsics;
+  // ARCore records RGB pixels for depth UV corners (0,0), (1,0), (1,1), (0,1).
+  const [x0 = NaN, y0 = NaN, x1 = NaN, y1 = NaN,
+    x2 = NaN, y2 = NaN, x3 = NaN, y3 = NaN] =
+    finiteArray(mapping, 8, 'depth_uv_to_rgb_pixels');
+  if (x1 <= x0 || y3 <= y0 ||
+      Math.abs(y1 - y0) > 0.01 || Math.abs(x2 - x1) > 0.01 ||
+      Math.abs(y2 - y3) > 0.01 || Math.abs(x3 - x0) > 0.01) {
+    throw new Error('Depth-to-RGB calibration must describe an axis-aligned crop.');
+  }
+  const scaleX = rgbWidth / (x1 - x0);
+  const scaleY = rgbHeight / (y3 - y0);
+  const result = [...intrinsics];
+  // Native capture loading subsequently scales RGB-sized intrinsics to depth pixels.
+  result[0] = finiteNumber(intrinsics[0], 'focal_x') * scaleX;
+  result[4] = finiteNumber(intrinsics[4], 'focal_y') * scaleY;
+  result[6] = (finiteNumber(intrinsics[6], 'principal_x') - x0) * scaleX;
+  result[7] = (finiteNumber(intrinsics[7], 'principal_y') - y0) * scaleY;
+  return result;
 }
 
 function evenlyBounded<T>(

@@ -389,6 +389,7 @@ std::filesystem::path graphicsPreferencesPath(
 std::string serializeGraphicsPreferences(
     const GraphicsPreferences& preferences) {
     std::ostringstream output;
+    output.exceptions(std::ios::badbit | std::ios::failbit);
     output
         << "; LumenSight editor preferences\n"
         << "schema_version=" << graphicsPreferencesSchemaVersion << "\n\n"
@@ -576,6 +577,7 @@ GraphicsPreferencesLoadResult loadGraphicsPreferences(
         return result;
     }
     std::ostringstream content;
+    content.exceptions(std::ios::badbit);
     content << input.rdbuf();
     if (!input.eof() && input.fail()) {
         GraphicsPreferencesLoadResult result;

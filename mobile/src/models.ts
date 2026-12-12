@@ -1,0 +1,175 @@
+import { boolean, choice, integer, list, object, string } from "./validation";
+function observed(value: unknown): number | null {
+  if (value === undefined || value === null || value === 0) return null;
+  const timestamp = typeof value === "string" ? Date.parse(value) : value;
+  if (
+    typeof timestamp !== "number" ||
+    !Number.isSafeInteger(timestamp) ||
+    timestamp < 0 ||
+    timestamp > 8_640_000_000_000_000
+  )
+    throw new Error("Invalid observation time.");
+  return timestamp;
+}
+const modes = ["draft", "shadow", "active", "degraded"] as const;
+function receipt(v: Record<string, unknown>) {
+  return {
+    ...(v.applied_lifecycle == null ? {} : { applied: choice(v.applied_lifecycle, modes) }),
+    ...(v.applied_config_revision == null ? {} : { appliedRevision: integer(v.applied_config_revision) }),
+    ...(v.lifecycle_status == null ? {} : {
+      lifecycleStatus: choice(v.lifecycle_status, ["unconfirmed", "queued", "applied", "rejected"]),
+    }),
+    ...(typeof v.lifecycle_error === "string" && /^[a-z0-9_]{1,80}$/.test(v.lifecycle_error)
+      ? { lifecycleError: v.lifecycle_error } : {}),
+  };
+}
+function scoped(item: unknown, home: string) {
+  const value = object(item);
+  if (value.home_id !== undefined && value.home_id !== home)
+    throw new Error("Runtime data belongs to another property.");
+  return value;
+}
+export type Home = ReturnType<typeof parseHome>;
+export type Runtime = ReturnType<typeof parseRuntime>;
+export function parseHome(value: unknown) {
+  const v = object(value);
+  return {
+    id: string(v.home_id ?? v.id),
+    name: string(v.name),
+    role: choice(v.role, ["owner", "manager", "viewer"]),
+    lifecycle: choice(v.lifecycle, modes),
+    ...receipt(v),
+    edgeOnline: v.edge_online === true,
+  };
+}
+export function parseRuntime(value: unknown) {
+  const v = object(value),
+    homeId = string(v.home_id),
+    edge = scoped(v.edge, homeId);
+  return {
+    homeId,
+    lifecycle: choice(v.lifecycle, modes),
+    ...receipt(v),
+    worldRevision: integer(v.world_revision),
+    configRevision: integer(v.config_revision),
+    eventSequence: integer(v.event_sequence),
+    edge: {
+      online: boolean(edge.online ?? edge.connected),
+      state: string(edge.state ?? edge.diagnostic ?? "unknown"),
+      observedAt: observed(edge.last_seen ?? edge.last_seen_at ?? edge.observed_at_unix_ms),
+      ...(edge.lease_expires_at == null ? {} : { expiresAt: observed(edge.lease_expires_at) }),
+    },
+    cameras: list(v.cameras).map((item) => {
+      const c = scoped(item, homeId);
+      const processing = c.cloud_inference_active ?? c.cloud_fallback_active;
+      return {
+        id: string(c.camera_id ?? c.id),
+        name: string(c.name),
+        state: choice(c.state ?? c.connection, [
+          "discovering",
+          "connecting",
+          "online",
+          "degraded",
+          "offline",
+          "auth_error",
+        ]),
+        calibrated: boolean(c.calibrated),
+        observedAt: observed(c.last_frame_at),
+        ...(c.last_frame_at == null ? {} : { frameStale: false }),
+        ...(c.last_health_at == null ? {} : { healthAt: observed(c.last_health_at) }),
+        ...(c.eye_calibrated == null ? {} : { eyeCalibrated: boolean(c.eye_calibrated) }),
+        ...(c.calibration_status == null ? {} : {
+          calibration: choice(c.calibration_status, ["queued", "applied", "rejected"]),
+        }),
+        ...(typeof c.calibration_error === "string" && /^[a-z0-9_]{1,80}$/.test(c.calibration_error)
+          ? { calibrationError: c.calibration_error } : {}),
+        cloudEnabled: boolean(
+          c.cloud_fallback_enabled ?? c.cloud_inference_enabled,
+        ),
+        cloudActive: processing == null ? null : boolean(processing),
+      };
+    }),
+    lights: list(v.lights).map((item) => {
+      const l = scoped(item, homeId);
+      return {
+        id: string(l.light_id ?? l.fixture_id ?? l.id),
+        name: string(l.display_name ?? l.name),
+        observedAt: observed(l.observed_at ?? l.observed_at_unix_ms),
+        ...(l.managed == null ? {} : { managed: boolean(l.managed) }),
+        ...(l.entity_id ? { entity: string(l.entity_id) } : {}),
+        reported: choice(l.reported ?? l.reported_state, [
+          "on",
+          "off",
+          "unknown",
+          "unavailable",
+        ]),
+        desiredOn: boolean(l.desired_on),
+        connected: boolean(l.connected),
+        mode: choice(l.mode ?? l.override_mode, [
+          "auto",
+          "forced_on",
+          "forced_off",
+          "external_override",
+        ]),
+        classification: choice(
+          l.classification ?? (l.outside ? "outdoor_property" : "indoor"),
+          ["indoor", "outdoor_property"],
+        ),
+        inferred: boolean(l.inferred_occupancy_eligible),
+        zones: list(l.zone_names ?? l.zone_ids ?? []).map(string),
+        reason: typeof l.last_reason === "string" && l.last_reason ? l.last_reason : "none",
+      };
+    }),
+    sections: list(v.occupancy).map((item) => {
+      const s = scoped(item, homeId);
+      const count = integer(s.count);
+      const uncertainCount = s.uncertain_count == null ? undefined : integer(s.uncertain_count);
+      if (uncertainCount !== undefined && uncertainCount > count)
+        throw new Error("Uncertain count exceeds occupancy.");
+      return {
+        id: string(s.section_id),
+        name: string(s.name),
+        count,
+        ...(uncertainCount === undefined ? {} : { uncertainCount }),
+        ...(s.coverage_uncertain == null ? {} : { coverageUncertain: boolean(s.coverage_uncertain) }),
+        ...(s.coverage == null ? {} : { coverage: choice(s.coverage, ["covered", "partial", "blind"]) }),
+        ...(s.inferred_occupancy_enabled == null ? {} : { inferred: boolean(s.inferred_occupancy_enabled) }),
+        uncertain: s.uncertain === true || s.confidence === "uncertain",
+        outdoor: s.outdoor === true || s.classification === "outdoor_property",
+      };
+    }),
+  };
+}
+
+/** Age observations without advancing protocol counters or claiming a new event. */
+export function observeFreshness(runtime: Runtime, now: number): {runtime: Runtime; nextAt?: number} {
+  const { edge } = runtime;
+  const expiry = edge.expiresAt ?? (edge.observedAt == null ? null : edge.observedAt + 60_000);
+  const stale = expiry !== null && (expiry <= now || expiry > now + 120_000);
+  const contact = edge.online || edge.state === "degraded";
+  const disconnected = stale && contact;
+  let nextAt = expiry !== null && !stale && contact ? expiry : undefined;
+  let changed = false;
+  const cameras = runtime.cameras.map(camera => {
+    const frame = camera.observedAt;
+    const frameStale = frame !== null && (stale || !contact || frame + 60_000 <= now || frame > now + 60_000);
+    if (frame !== null && !frameStale) nextAt = Math.min(nextAt ?? Infinity, frame + 60_000);
+    const health = camera.healthAt;
+    let cloudActive = camera.cloudActive;
+    if (cloudActive !== null) {
+      if (stale || !contact || edge.expiresAt == null || health == null ||
+          health + 60_000 <= now || health > now + 60_000) {
+        cloudActive = null;
+      } else nextAt = Math.min(nextAt ?? Infinity, health + 60_000);
+    }
+    if (cloudActive === camera.cloudActive && frameStale === (camera.frameStale ?? false)) return camera;
+    changed = true;
+    return {...camera, cloudActive, frameStale};
+  });
+  if (!disconnected && !changed) return {runtime, nextAt};
+  return {runtime: {
+    ...runtime,
+    ...(disconnected ? {edge: {...edge, online: false, state: "expired"}} : {}),
+    ...(changed ? {cameras} : {}),
+  }, nextAt};
+}

@@ -101,6 +101,21 @@ test('capture mutations cannot cross the home boundary in their URL', async () =
     }
     assert.equal(captures.resume('capture-private').state, 'open');
     assert.deepEqual(captures.resume('capture-private').acknowledged, []);
+
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    captures.acceptChunk({captureId: 'capture-private', frameId: 'frame-1',
+      frameSequence: 0, chunkIndex: 0, chunkCount: 1, sha256: hash, data: bytes});
+    const accepted = await fetch(
+      `${origin}/api/v2/homes/home-b/captures/capture-private/frames/frame-1/complete`,
+      {method: 'POST', headers,
+        body: JSON.stringify({sequence: 0, chunk_hashes: [hash]})},
+    );
+    assert.equal(accepted.status, 200);
+    assert.deepEqual(await accepted.json(), {
+      home_id: 'home-b', capture_id: 'capture-private', frame_id: 'frame-1',
+      frame_sequence: 0, sequence: 0, accepted: true,
+      chunk_sha256: [hash], chunk_hashes: [hash],
+    });
   } finally {
     await api.close();
     captures.close();

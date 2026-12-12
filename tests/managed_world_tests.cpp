@@ -143,6 +143,22 @@ void testUnsafeTarEntryIsRejected() {
     std::filesystem::remove_all(root);
 }
 
+void testUnfinishedSaveCannotBePackaged() {
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / "lumen-managed-unfinished-save";
+    std::filesystem::remove_all(root);
+    writeText(root / "manifest.json", "{\"schema_version\":3}\n");
+    writeText(root / ".save-journal" / "ready", "unfinished save");
+    bool rejected = false;
+    try {
+        static_cast<void>(lumen::ManagedWorldBundle::packTar(root));
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected, "packaging must refuse a world with an unfinished save");
+    std::filesystem::remove_all(root);
+}
+
 } // namespace
 
 int main() {
@@ -150,6 +166,7 @@ int main() {
         testHashAndBase64();
         testDeterministicRoundTrip();
         testUnsafeTarEntryIsRejected();
+        testUnfinishedSaveCannotBePackaged();
         std::cout << "managed world tests passed\n";
         return 0;
     } catch (const std::exception& error) {

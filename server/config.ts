@@ -7,6 +7,7 @@ export interface ServerConfig {
   readonly signingSecret: string;
   readonly environment: 'development' | 'test' | 'production';
   readonly allowInMemoryDependencies: boolean;
+  readonly trustedProxies?: string;
   readonly inferenceWorkerSecret?: string;
   readonly databaseUrl?: string;
   readonly redisUrl?: string;
@@ -114,6 +115,9 @@ export function loadServerConfig(
     signingSecret: requiredProductionSecret(environment, 'LUMEN_SIGNING_SECRET'),
     environment: runtimeEnvironment,
     allowInMemoryDependencies,
+    ...(environment.LUMEN_TRUSTED_PROXIES
+      ? {trustedProxies: environment.LUMEN_TRUSTED_PROXIES}
+      : {}),
     ...(environment.LUMEN_INFERENCE_WORKER_SECRET
       ? {inferenceWorkerSecret: environment.LUMEN_INFERENCE_WORKER_SECRET}
       : {}),
