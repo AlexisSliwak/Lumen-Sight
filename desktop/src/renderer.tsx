@@ -6,7 +6,7 @@ import {
   Lightbulb, LockKeyhole, Map, PanelLeft, Plus, Radio, RefreshCw, Search, Server, Settings2, ShieldCheck,
   UserRound, Users, X, type LucideIcon,
 } from 'lucide-react';
-import type {Action, HomeLiveConnectionState, RuntimeSnapshot, StudioState, WorkspacePage} from './contracts';
+import type {Action, HomeLiveConnectionState, RuntimeSnapshot, StudioSnapshot, StudioState, WorkspacePage} from './contracts';
 import {Atelier} from './atelier';
 import {Dialog, message, ReviewForm, type Review} from './forms';
 import {Room} from './room';
@@ -31,7 +31,7 @@ const icons = new globalThis.Map<string, LucideIcon>([
 const pages = new Set(['overview','homes','lights','cameras','occupancy','edge','account','tools']);
 const revisionActions = new Set(['active','shadow','classify','assign','on','off','auto','cloud-on','cloud-off','remove',
   'calibrate','pair','release','pause','restore']);
-const backToRoom = new Set(['on','off','auto','assign','classify','model','active','shadow','restore','pause']);
+const backToRoom = new Set(['on','off','auto','assign','classify','model','active','shadow']);
 function icon(key: string, size = 17) {
   const Icon = icons.get(key) ?? ChevronRight;
   return <Icon size={size}/>;
@@ -193,9 +193,16 @@ function App() {
   const current = useRef('');
   const page = state?.page;
   const snapshot = state?.snapshot;
+  const localPause = state?.localPause ?? null;
   const home = page?.home ?? '';
   const owner = page?.role === 'owner';
   const signed = !!page?.signedIn;
+
+  function updateRoom({snapshot, localPause}: StudioSnapshot) {
+    set(prior => prior && prior.page.home === snapshot.homeId &&
+      (!prior.snapshot || prior.snapshot.eventSequence <= snapshot.eventSequence)
+      ? {...prior, snapshot, localPause} : prior);
+  }
 
   function act(action: Action) {
     if (lock.current) return;
@@ -224,11 +231,21 @@ function App() {
         await window.lumen.open(key);
         return;
       }
-      if (key === 'pause' || key === 'restore' || key === 'setupEdge' || key === 'rebind') {
-        if (key === 'pause') {
-          await window.lumen.pause(home, Number(target));
-          inform('Local controller confirmed Shadow. Waiting for the coordinator to catch up.');
-        } else if (key === 'restore') {
+      if (key === 'pause') {
+        // The existing event stream will reconcile the local receipt. A second
+        // request to an unavailable coordinator must not undo this confirmation.
+        const room = await window.lumen.pause(home, Number(target));
+        updateRoom(room);
+        if (room.localPause === null) {
+          if (room.snapshot.home.appliedLifecycle === 'shadow') inform('The controller and coordinator confirmed Shadow.');
+          else fail('A newer mode superseded this pause. Check the current receipt before retrying.');
+        }
+        ask(undefined);
+        return;
+      }
+      const localAction = key === 'restore' || key === 'setupEdge' || key === 'rebind';
+      if (localAction) {
+        if (key === 'restore') {
           if (!snapshot || review?.worldRevision === undefined || review.worldRevision !== snapshot.worldRevision) throw new Error('Review the previous world first.');
           const sync = await window.lumen.restore(home, review.worldRevision, target);
           inform(`World restored locally. Coordinator sync ${sync}.`);
@@ -246,7 +263,13 @@ function App() {
         current.current = result.page.home;
         setConnection(result.connection);
         if ('failed' in result.page) {
-          if (review && result.page.home === scope) throw new Error(result.page.description || 'Could not finish the request.');
+          if (localAction && name === 'overview' && result.page.home === scope) {
+            inform(message => message + ' The coordinator could not refresh the overview.');
+            return undefined;
+          }
+          if (result.page.home === scope && (review || (screen === 'overview' && result.snapshot))) {
+            throw new Error(result.page.description || 'Could not finish the request.');
+          }
           set(result); show('failure'); ask(undefined);
           return undefined;
         }
@@ -258,7 +281,6 @@ function App() {
         }
         return result;
       };
-      const localAction = ['restore','pause','setupEdge','rebind'].includes(key);
       const route = key === 'welcome' ? 'account' : localAction ? 'overview' : key;
       let result = await request(route, home, target, fields);
       if (!result) return;
@@ -266,7 +288,7 @@ function App() {
       if (key === 'login' || key === 'verify') {
         result = await request('homes', result.page.home);
         next = 'homes';
-      } else if ((backToRoom.has(key) && !localAction) || key === 'add') {
+      } else if (backToRoom.has(key) || key === 'add') {
         ask(undefined);
         result = await request('overview', result.page.home);
         next = 'overview';
@@ -289,9 +311,7 @@ function App() {
     const unsubscribe = window.lumen.watch(feed => {
       if (feed.home !== current.current) return;
       if (feed.type === 'state') { setConnection(feed.state); return; }
-      set(prior => prior && prior.page.home === feed.home && feed.snapshot.homeId === feed.home &&
-        (!prior.snapshot || prior.snapshot.eventSequence <= feed.snapshot.eventSequence)
-        ? {...prior, snapshot: feed.snapshot} : prior);
+      if (feed.snapshot.homeId === feed.home) updateRoom(feed);
     });
     void run(nav('start','Workspace'));
     return unsubscribe;
@@ -322,7 +342,7 @@ function App() {
     {error ? <button onClick={() => act(nav('start','Start'))}>Try again</button> : 'Opening studio…'}</div>;
   if (screen === 'services') content = <Services home={home} owner={owner} act={act}/>;
   else if (page && screen === 'welcome' && !signed) content = <Welcome page={page} act={act}/>;
-  else if (snapshot && screen === 'overview') content = <Room key={home} snapshot={snapshot} connection={connection} act={act}/>;
+  else if (snapshot && screen === 'overview') content = <Room key={home} snapshot={snapshot} connection={connection} localPause={localPause} act={act}/>;
   else if (page) content = <Workspace key={screen} page={page} screen={screen} act={act} snapshot={snapshot}/>;
   return <div className={collapsed ? 'shell condensed' : 'shell'}>
     <header>
@@ -337,7 +357,7 @@ function App() {
       </button>
       {snapshot ? <div className="connection" title={`Event stream · ${connection}`}>
         <span className={snapshot.edge.state === 'online' && connection === 'live' ? 'dot online' : 'dot'}/>
-        {connection === 'live' ? snapshot.edge.state : connection} <span className="pill">{snapshot.home.appliedLifecycle ?? 'Unconfirmed'}</span>
+        {connection === 'live' ? snapshot.edge.state : connection} <span className="pill">{localPause !== null ? 'Local Shadow' : snapshot.home.appliedLifecycle ?? 'Unconfirmed'}</span>
       </div> : <div className="connection"><LockKeyhole size={14}/> {signed ? 'Signed in' : 'Local workspace'}</div>}
       <button className="icon" aria-label="Open account" onClick={() => act(account)}><UserRound size={18}/></button>
     </header>
@@ -354,6 +374,10 @@ function App() {
     </nav>
     <div className="scroll" ref={view} aria-busy={busy}>
       {busy && <div role="progressbar" aria-label="Working" className="progress"/>}
+      {localPause !== null && <div className="banner" role="status">
+        <ShieldCheck className="mint" size={17}/>
+        <span>Local controller confirmed Shadow at configuration {localPause}. Waiting for the coordinator to sync.</span>
+      </div>}
       {!review && (error || notice) && <div className={error ? 'banner alert' : 'banner'} role={error ? 'alert' : 'status'}>
         {error ? <CircleAlert size={17}/> : <CheckCircle2 size={17}/>}
         <span>{error || notice}</span>

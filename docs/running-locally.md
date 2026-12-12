@@ -327,7 +327,9 @@ frame means no observer was seen. An uncertain path can mean that a source
 or eye estimate is missing. Check camera health before drawing conclusions
 about an empty room.
 
-A desktop-only property can stay in draft. For a real property, review cameras, reported and desired light states, occupancy, and the published world in shadow. An Owner selects **Overview → Activate** when readiness checks pass. **Request Shadow** queues a pause. **Pause locally** can reach a bound controller when the coordinator is unavailable. Verify the edge has applied the change, especially after an outage. Use **Force on**, **Force off**, or **Resume auto** for a specific light.
+A desktop-only property can stay in draft. For a real property, review cameras, reported and desired light states, occupancy, and the published world in shadow. An Owner selects **Overview → Activate** when readiness checks pass. **Request Shadow** queues a pause. Use **Force on**, **Force off**, or **Resume auto** for a specific light.
+
+If the coordinator is unavailable, choose **Pause locally** from the bound Owner desktop. Wait for **Local Shadow** and the confirmed configuration number. Fixture readings show the last report while the coordinator catches up. A pause stops automation and does not guarantee that a lamp is off. After reconnection, verify **Shadow** and the reported light state before reviewing activation again.
 
 Before full verification, follow the [mobile build setup](mobile.md#build-and-launch)
 to prepare JDK 17 and install the Android SDK packages. Run both commands from

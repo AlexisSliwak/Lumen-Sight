@@ -1472,6 +1472,48 @@ test('lost create response survives a process restart and a later deliberate cre
   assert.deepEqual((await sessions().load(endpoint)).pendingHomeCreations, {});
 });
 
+test('local pause is bound, retryable without a coordinator and requires the exact Shadow receipt', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-local-pause-'));
+  roots.push(root);
+  const endpoint = 'https://control.example.test';
+  const sessions = new SessionStore(join(root, 'session.json'), new TestSessionProtector());
+  await sessions.save({endpoint, localEdges: {'home-1': {endpoint: 'https://edge.test', token: 'local-only'}}});
+  const receipt = {id: 'home-1', lifecycle: 'shadow', config_revision: 8};
+  const attempts: string[] = [];
+  let reply: unknown = receipt;
+  let status = 200;
+  const client = new HttpControlPlaneClient({endpoint, sessionStore: sessions,
+    fetchImplementation: async (url, init) => {
+      const headers = new Headers(init?.headers);
+      attempts.push(headers.get('idempotency-key') ?? '');
+      assert.equal(String(url), 'https://edge.test/api/v2/homes/home-1/lifecycle');
+      assert.equal(init?.method, 'PUT');
+      assert.equal(headers.get('authorization'), 'Bearer local-only');
+      assert.equal(headers.get('if-config-revision'), '7');
+      assert.deepEqual(JSON.parse(String(init?.body)), {lifecycle: 'shadow'});
+      if (attempts.length === 1) throw new Error('Reply lost after commit');
+      return jsonResponse(reply, status);
+    },
+  });
+  await assert.rejects(client.localPause('another-home', 7), /bind this property/);
+  assert.equal(attempts.length, 0);
+  await assert.rejects(client.localPause('home-1', 7), /could not be reached/);
+  assert.equal(await client.localPause('home-1', 7), 8);
+  assert.deepEqual(attempts, ['pause-home-1-7', 'pause-home-1-7']);
+  for (reply of [null, {}, {...receipt, id: 'other'}, {...receipt, lifecycle: 'active'},
+    ...[undefined, '8', 7, 8.5, 9].map(config_revision => ({...receipt, config_revision}))]) {
+    await assert.rejects(client.localPause('home-1', 7), /not confirmed/);
+  }
+  status = 409;
+  reply = receipt;
+  await assert.rejects(client.localPause('home-1', 7), /rejected the request/);
+  const requests = attempts.length;
+  for (const invalid of [-1, 7.1, NaN, Number.MAX_SAFE_INTEGER]) {
+    await assert.rejects(client.localPause('home-1', invalid), /revision/);
+  }
+  assert.equal(attempts.length, requests);
+});
+
 test('a calibration frame uses only the selected local binding and the reviewed revision cannot drift', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lumen-frame-client-'));
   roots.push(root);

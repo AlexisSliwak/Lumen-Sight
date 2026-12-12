@@ -25,14 +25,19 @@ export interface ServiceList {
   detail: string;
   identity: string;
 }
+export interface StudioSnapshot {
+  snapshot: RuntimeSnapshot;
+  localPause: number | null;
+}
 export interface StudioState {
   page: WorkspacePage;
   version: string;
   snapshot?: RuntimeSnapshot;
+  localPause?: number | null;
   connection: HomeLiveConnectionState;
 }
 export type Feed =
-  | {type: 'snapshot'; home: string; snapshot: RuntimeSnapshot}
+  | ({type: 'snapshot'; home: string} & StudioSnapshot)
   | {type: 'state'; home: string; state: HomeLiveConnectionState};
 
 export interface Dashboard {
@@ -42,7 +47,7 @@ export interface Dashboard {
   sight(home: string): Promise<SightReport>;
   readiness(home: string, local: boolean): Promise<ActivationReadiness | null>;
   frame(home: string, camera: string): Promise<Uint8Array>;
-  pause(home: string, revision: number): Promise<void>;
+  pause(home: string, revision: number): Promise<StudioSnapshot>;
   restore(home: string, revision: number, digest: string): Promise<'queued' | 'complete'>;
   inspect(provider: Provider): Promise<ServiceList>;
   operate(provider: Provider, identity: string, component: string, revision: string, operation: Operation): Promise<ServiceList>;

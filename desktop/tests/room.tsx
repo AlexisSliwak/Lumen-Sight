@@ -1,13 +1,15 @@
 // Compiled in memory by verify.cjs. Only this test bundle redirects the
 // renderer transport. No account, controller or physical services are used.
 import {createRoot} from 'react-dom/client';
-import type {Dashboard, RoomPlan, RuntimeSnapshot, SightReport} from '../src/contracts';
+import type {Dashboard, Feed, RoomPlan, RuntimeSnapshot, SightReport} from '../src/contracts';
 import {Room} from '../src/room';
 
 type Trial = 'live' | 'empty' | 'no-eye' | 'legacy' | 'offline' | 'old-sight' | 'stale-plan' | 'lost-feedback' | 'missing-credential' | 'viewer';
 declare global {
   interface Window {
-    roomProbe: Pick<Dashboard, 'readiness' | 'plan' | 'sight'>;
+    roomProbe: Pick<Dashboard, 'readiness' | 'plan' | 'sight' | 'watch' | 'request' | 'pause'>;
+    openOfflineRoom: () => Promise<void>;
+    syncPause: (confirmed: boolean) => void;
     tryRoom: (trial: Trial) => void;
   }
 }
@@ -28,7 +30,33 @@ const plan: RoomPlan = {
   })),
 };
 let trial: Trial = 'live';
+let stream: ((event: Feed) => void) | undefined;
+let paused = false;
+let firstPause = true;
+function active(): RuntimeSnapshot {
+  const previous = roomSnapshot();
+  return {...previous, lifecycle:'active', home:{...previous.home, lifecycle:'active',
+    appliedLifecycle:'active', appliedConfigRevision:revision.configRevision}};
+}
 window.roomProbe = {
+  watch(listener) { stream = listener; return () => { stream = undefined; }; },
+  async request({key}) {
+    const room = active();
+    const page = {home:homeId, title:'Studio', signedIn:true, role:room.home.role,
+      revision:room.configRevision, endpoint:'https://test.invalid', homeName:room.home.name, navigation:[]};
+    const state = {version:'0.9.0', page, snapshot:room};
+    if (key === 'start') return {...state, connection:'stopped',
+      page:{...page, home:'', rows:[{title:page.homeName, actions:[{key:'select', label:'Open', target:homeId}]}]}};
+    if (key === 'select') return {...state, connection:'reconnecting'};
+    return {...state, connection:'reconnecting', localPause:paused ? 8 : null,
+      page:{...page, failed:true, description:'Coordinator unavailable'}};
+  },
+  async pause(home, expected) {
+    if (home !== homeId || expected !== revision.configRevision) throw new Error('Wrong property or revision');
+    if (firstPause) { firstPause = false; throw new Error('Local pause was not confirmed.'); }
+    paused = true;
+    return {snapshot:active(), localPause:8};
+  },
   async plan() { return {...plan, worldRevision:trial === 'stale-plan' ? 2 : 3}; },
   async sight(): Promise<SightReport> {
     if (trial === 'empty' || trial === 'no-eye') {
@@ -57,9 +85,8 @@ mount.className = 'scroll';
 mount.setAttribute('aria-busy', 'false');
 document.body.replaceChildren(mount);
 const root = createRoot(mount);
-window.tryRoom = value => {
-  trial = value;
-  const snapshot: RuntimeSnapshot = {
+function roomSnapshot(): RuntimeSnapshot {
+  return {
     homeId, ...revision, lifecycle:'shadow',
     home:{id:homeId, ...revision, householdId:'test', name:'Studio · test fixture',
       lifecycle:'shadow', appliedLifecycle:'shadow', lifecycleStatus:'applied',
@@ -77,8 +104,32 @@ window.tryRoom = value => {
       transition:i ? 'off' : 'on',reasons:i ? [] : ['direct_visibility']})),
     occupancy:[],
   };
+}
+
+window.tryRoom = value => {
+  trial = value;
+  const snapshot = roomSnapshot();
   const key = trial === 'lost-feedback' || trial === 'offline' ? 'live' : trial;
   root.render(<Room key={key} snapshot={snapshot} connection={trial === 'offline' ? 'reconnecting' : 'live'}
     act={action => {mount.dataset.actionTarget = action.target ?? '';}}/>);
 };
 window.tryRoom('live');
+
+window.openOfflineRoom = async () => {
+  root.unmount();
+  trial = 'live';
+  const app = document.createElement('div');
+  app.id = 'app';
+  document.body.replaceChildren(app);
+  await import('../src/renderer');
+};
+window.syncPause = confirmed => {
+  stream?.({type:'state', home:homeId, state:'live'});
+  const prior = active();
+  const snapshot: RuntimeSnapshot = confirmed ? {
+    ...prior, eventSequence:11, configRevision:8, lifecycle:'shadow',
+    home:{...prior.home, eventSequence:11, configRevision:8, lifecycle:'shadow',
+      appliedLifecycle:'shadow', appliedConfigRevision:8},
+  } : {...prior, eventSequence:10};
+  stream?.({type:'snapshot', home:homeId, snapshot, localPause:confirmed ? null : 8});
+};

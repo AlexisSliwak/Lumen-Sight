@@ -3,7 +3,7 @@ import {mkdtempSync} from 'node:fs';
 import {readFile, readdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import type {Feed, HomeLiveConnectionState, RuntimeSnapshot, StudioReply, StudioState} from './contracts';
+import type {Feed, HomeLiveConnectionState, RuntimeSnapshot, StudioReply, StudioSnapshot, StudioState} from './contracts';
 import {ServiceDesk} from './services';
 
 const version = app.getVersion();
@@ -129,6 +129,9 @@ async function start() {
   let latest: NodeJS.Timeout | undefined;
   let monitor: {home: string; expires: number; read: ReturnTypeOfMonitor} | undefined;
   type ReturnTypeOfMonitor = Awaited<ReturnType<ReturnType<typeof runtime.property>['openSightMonitor']>>;
+  function roomState(snapshot: RuntimeSnapshot): StudioSnapshot {
+    return {snapshot, localPause: workspace.pendingLocalPause(snapshot.home, snapshot.edge.id)};
+  }
   function send(feed: Feed) {
     if (activeHome === feed.home && !win.isDestroyed()) win.webContents.send('feed', feed);
   }
@@ -153,7 +156,7 @@ async function start() {
         last = next;
         latest ??= setTimeout(() => {
           latest = undefined;
-          if (last) send({type: 'snapshot', home, snapshot: last});
+          if (last) send({type: 'snapshot', home, ...roomState(last)});
         }, 75);
       },
       onState(state) {
@@ -193,11 +196,11 @@ async function start() {
             (snapshot.eventSequence >= last.eventSequence && snapshot.configRevision >= last.configRevision &&
              snapshot.worldRevision >= last.worldRevision)) watch(snapshot);
       }
-      return {version, page, connection, ...(last && page.home === last.homeId ? {snapshot: last} : {})};
+      return {version, page, connection, ...(last && page.home === last.homeId ? roomState(last) : {})};
     } catch (error) {
       const page = workspace.failure(error instanceof Error ? error.message : 'Request failed.');
       if (activeHome !== page.home) stop();
-      return {page, version, connection, ...(last ? {snapshot: last} : {})};
+      return {page, version, connection, ...(last ? roomState(last) : {})};
     }
   });
   handle('plan', async id => runtime.property(string(id), true).localPlan(string(id)));
@@ -231,7 +234,16 @@ async function start() {
     if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
       throw new Error('Review the latest local revision first.');
     }
-    return runtime.property(string(id), true).localPause(string(id), revision);
+    const home = string(id);
+    const client = runtime.property(home, true);
+    const edge = last?.edge.id;
+    if (!edge || last?.homeId !== home) throw new Error('Open the bound controller’s property before pausing.');
+    const applied = await client.localPause(home, revision);
+    if (runtime.property(home, true) !== client || last?.homeId !== home || last.edge.id !== edge) {
+      throw new Error('The selected controller changed. Check its current mode.');
+    }
+    workspace.recordLocalPause(home, edge, applied);
+    return roomState(last);
   });
   handle('restore', async (id, revision, digest) => {
     if (typeof revision !== 'number') throw new Error('Review the current world before restoring.');

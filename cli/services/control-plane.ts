@@ -907,16 +907,24 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     return {...result, canActivate: (local || result.canActivate) && result.activeLease && result.blockers.length === 0};
   }
 
-  async localPause(homeId: string, revision: number): Promise<void> {
+  async localPause(homeId: string, revision: number): Promise<number> {
+    if (!Number.isSafeInteger(revision) || revision < 0 || revision === Number.MAX_SAFE_INTEGER) {
+      throw new Error('Review the latest local revision first.');
+    }
     // The per-account Owner-only binding is the local capability. An outage
     // must not turn an emergency stop into a request for a remote token.
     const binding = await this.#requiredLocalBinding(homeId);
-    const result = await this.#localRequest<{id: string; lifecycle: string}>(binding,
+    const result = await this.#localRequest<unknown>(binding,
       `/homes/${encodeURIComponent(homeId)}/lifecycle`, {
         method: 'PUT', mutation: true, expectedConfigRevision: revision,
         idempotencyKey: `pause-${homeId}-${revision}`, body: {lifecycle: 'shadow'},
       });
-    if (result.id !== homeId || result.lifecycle !== 'shadow') throw new Error('Local pause was not confirmed.');
+    if (typeof result !== 'object' || !result || !('id' in result) || result.id !== homeId ||
+        !('lifecycle' in result) || result.lifecycle !== 'shadow' ||
+        !('configRevision' in result) || result.configRevision !== revision + 1) {
+      throw new Error('Local pause was not confirmed.');
+    }
+    return result.configRevision;
   }
 
   async restoreWorld(homeId: string, revision: number, digest: string): Promise<'queued' | 'complete'> {

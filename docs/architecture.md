@@ -237,7 +237,13 @@ The Owner can compare the coordinator and controller readiness responses at
 the controller changed mode. Keep `lifecycle` (requested), `applied_lifecycle`,
 `applied_config_revision`, `lifecycle_status` and `lifecycle_error` distinct.
 A locally acknowledged emergency pause fences stale activations and requires
-a new authorized revision. Releasing a writer persists its loss of authority.
+a new authorized revision. Studio checks the bound controller’s property ID,
+Shadow mode and next configuration revision before showing **Local Shadow**.
+This session receipt stays separate from the coordinator snapshot. A queued
+edit or a live connection cannot clear it. The same applied Shadow revision
+or a later applied mode supersedes it. Replacement, sign-out and account
+changes discard the old binding’s receipt.
+Releasing a writer persists its loss of authority.
 A replacement starts in Shadow with no inherited camera consent or sensor fits.
 
 These checks are derived from the checksummed active schema-v3 records and

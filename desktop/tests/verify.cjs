@@ -163,7 +163,7 @@ module.exports = async function verify(win, problems, getStudy) {
   }
   const {outputFiles} = require('esbuild').buildSync({
     entryPoints:[join(__dirname,'room.tsx')], bundle:true, platform:'browser', write:false,
-    format:'iife', jsx:'automatic', minify:true, define:{'window.lumen':'window.roomProbe'},
+    format:'iife', jsx:'automatic', minify:true, loader:{'.css':'empty'}, define:{'window.lumen':'window.roomProbe'},
   });
   await evaluate(outputFiles[0].text);
   await visible('.plan polyline');
@@ -219,6 +219,36 @@ module.exports = async function verify(win, problems, getStudy) {
   await until(() => evaluate('!document.querySelector(".preflight")'),'viewer controls');
   assert.equal(await evaluate('document.querySelector(".plan, .inspector .controls")'),null);
   console.log('Room plan, multi-zone demand, selected controls, elevation, feedback, disconnect and Viewer checks passed.');
+  await evaluate('window.openOfflineRoom()');
+  await click('[data-action="select"]');
+  await visible('.preflight .ghost:enabled');
+  const mode = () => evaluate('document.querySelector("header .pill")?.textContent');
+  assert.equal(await mode(),'active');
+  await click('.preflight .ghost');
+  await click('dialog [type="submit"]');
+  await visible('dialog [role=alert]');
+  assert.match(await evaluate('document.querySelector("dialog [role=alert]").textContent'),/not confirmed/);
+  assert.equal(await mode(),'active');
+  await click('dialog [type="submit"]');
+  await visible('.banner[role=status]');
+  assert.match(await evaluate('document.querySelector(".banner").textContent'), /confirmed Shadow at configuration 8/);
+  assert.equal(await mode(),'Local Shadow');
+  assert.equal(await evaluate('document.querySelector("dialog,[role=alert],.preflight button,.inspector .controls")'),null);
+  await screenshot('local-pause',1152,736);
+  await click('[aria-label="Refresh room"]');
+  await visible('.banner[role=alert]');
+  assert.equal(await mode(),'Local Shadow');
+  await click('[aria-label="Dismiss"]');
+  await evaluate('window.syncPause(false)');
+  await visible('[title="Event stream · live"]');
+  assert.equal(await mode(),'Local Shadow');
+  assert.match(await evaluate('document.querySelector(".inspector").textContent'), /Last known state/);
+  assert.match(await evaluate('document.querySelector(".history summary").textContent'), /Local Shadow/);
+  await evaluate('window.syncPause(true)');
+  await visible('.preflight button');
+  assert.equal(await mode(),'shadow');
+  assert.equal(await evaluate('document.querySelector(".banner")'),null);
+  console.log('Rejected pause, offline retry, failed refresh, stale stream and subsequent Shadow receipt passed.');
   assert.deepEqual(problems, []);
   console.log('Desktop sandbox, navigation, sight study, server validation and layout checks passed.');
 };

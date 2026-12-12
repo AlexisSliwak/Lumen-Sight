@@ -362,10 +362,13 @@ function Preflight({snapshot, act, attempt, previous, current, conflict}: {
   </div>;
 }
 
-function SessionLog({snapshot, connection}: {snapshot: RuntimeSnapshot; connection: HomeLiveConnectionState}) {
+function SessionLog({snapshot, connection, localPause}: {
+  snapshot: RuntimeSnapshot; connection: HomeLiveConnectionState; localPause: number | null;
+}) {
   const [history, record] = useState<string[]>([]);
   const signature = snapshot.lights.map(l => l.id+' '+l.reportedState+' '+l.overrideMode).join('\n');
-  const status = `${connection} · ${snapshot.edge.state} · ${snapshot.home.appliedLifecycle ?? 'unconfirmed'}`;
+  const status = localPause !== null ? `${connection} · Local Shadow at configuration ${localPause}`
+    : `${connection} · ${snapshot.edge.state} · ${snapshot.home.appliedLifecycle ?? 'unconfirmed'}`;
   useEffect(() => {
     const stamp = new Date().toLocaleTimeString();
     record(previous => [`${stamp} · ${status} · ${snapshot.lights.filter(l=>l.reportedState==='on').length} reported on`,
@@ -448,14 +451,16 @@ function FirstRoom({snapshot,act}: {snapshot:RuntimeSnapshot;act:Act}) {
   </div>;
 }
 
-export function Room({snapshot, connection, act}: {snapshot: RuntimeSnapshot; connection: HomeLiveConnectionState; act: Act}) {
+export function Room({snapshot, connection, localPause = null, act}: {
+  snapshot: RuntimeSnapshot; connection: HomeLiveConnectionState; localPause?: number | null; act: Act;
+}) {
   const [id, focus] = useState('');
   const [zoneId, highlight] = useState('');
   const [side, profile] = useState(false);
   const [attempt, retry] = useState(0);
   const {homeId, worldRevision, configRevision, home, lights} = snapshot;
   const owner = home.role === 'owner';
-  const current = connection === 'live' && snapshot.edge.state === 'online';
+  const current = localPause === null && connection === 'live' && snapshot.edge.state === 'online';
   const firstRoom = owner && !worldRevision && !lights.length && !snapshot.cameras.length;
   const {plan, report, notice, conflict} = useMonitor(homeId, worldRevision, owner && !firstRoom && !!snapshot.edge.id, attempt);
   const fixture = lights.find(l => l.id === id) ?? (!id ? lights[0] : undefined);
@@ -472,7 +477,7 @@ export function Room({snapshot, connection, act}: {snapshot: RuntimeSnapshot; co
   return <section className="content room">
     <div className="row spread wrap">
       <div><h1>{home.name}</h1>
-        <small>World {worldRevision} · Configuration {configRevision} · Event {snapshot.eventSequence}</small></div>
+        <small>{localPause !== null && 'Last sync · '}World {worldRevision} · Configuration {configRevision} · Event {snapshot.eventSequence}</small></div>
       <div className="row">
         <button className="icon" aria-label="Refresh room" onClick={() => {
           retry(v=>v+1); act({key:'overview',label:'Refresh room'});
@@ -517,16 +522,19 @@ export function Room({snapshot, connection, act}: {snapshot: RuntimeSnapshot; co
       </div>
       <Inspector current={current} fixture={fixture} zone={zone} demand={demand} ray={ray}
         selectedZone={snapshot.zones.find(z => z.id === zone?.id)}
-        control={home.role !== 'viewer'} act={act}/>
+        control={home.role !== 'viewer' && localPause === null} act={act}/>
     </div>}
-    <Preflight current={current} snapshot={snapshot} act={act} attempt={attempt}
-      previous={conflict ? null : plan?.previousDigest} conflict={conflict}/>
+    {localPause !== null ? <div className="card preflight">
+      <div className="row"><ShieldCheck className="mint" size={19}/><h3>Automation paused locally</h3></div>
+      <small>Shadow · Configuration {localPause}. Review activation after the coordinator syncs.</small>
+    </div> : <Preflight current={current} snapshot={snapshot} act={act} attempt={attempt}
+      previous={conflict ? null : plan?.previousDigest} conflict={conflict}/>}
     <div className="room-links">
       <button onClick={() => act({key:'lights',label:'Lights'})}><Lightbulb size={17}/>{lights.length} {lights.length === 1 ? 'fixture' : 'fixtures'}</button>
       <button onClick={() => act({key:'cameras',label:'Cameras'})}><Camera size={17}/>{snapshot.cameras.length} {snapshot.cameras.length === 1 ? 'camera' : 'cameras'}</button>
       <button onClick={() => act({key:'occupancy',label:'Occupancy'})}><Users size={17}/>{snapshot.occupancy.length} {snapshot.occupancy.length === 1 ? 'section' : 'sections'}</button>
       <button onClick={() => act({key:'edge',label:'Controller'})}><SlidersHorizontal size={17}/> Controller</button>
     </div>
-    <SessionLog snapshot={snapshot} connection={connection}/>
+    <SessionLog snapshot={snapshot} connection={connection} localPause={localPause}/>
   </section>;
 }

@@ -86,12 +86,34 @@ export class DesktopWorkspace {
   #home: HomeSummary | undefined;
   #signedIn = false;
   #snapshot: RuntimeSnapshot | undefined;
+  readonly #pauses = new Map<string, {edgeId: string; revision: number}>();
   get selected() { return this.#home; }
   get lastSnapshot() {
     return this.#snapshot?.homeId === this.#home?.id ? this.#snapshot : undefined;
   }
   constructor(endpoint: string, private readonly services: Services) {
     this.#client = services.connect(desktopEndpoint(endpoint));
+  }
+
+  recordLocalPause(homeId: string, edgeId: string, revision: number): void {
+    this.#pauses.set(homeId, {edgeId, revision});
+  }
+
+  // A queued cloud edit can reserve the same revision as an offline pause.
+  // Only applied evidence from this controller can supersede its receipt.
+  pendingLocalPause(home: HomeSummary, edgeId?: string | null): number | null {
+    const pause = this.#pauses.get(home.id);
+    if (!pause) return null;
+    const applied = home.appliedConfigRevision;
+    const mode = home.appliedLifecycle;
+    const confirmed = applied != null && Number.isSafeInteger(applied) && applied <= home.configRevision &&
+      ((applied === pause.revision && mode === 'shadow') ||
+        (applied > pause.revision && (mode === 'active' || mode === 'shadow' || mode === 'draft' || mode === 'degraded')));
+    if (confirmed || home.role !== 'owner' || (edgeId !== undefined && edgeId !== pause.edgeId)) {
+      this.#pauses.delete(home.id);
+      return null;
+    }
+    return pause.revision;
   }
 
   async request(key: string, home: string, target: string, input: Fields) {
@@ -126,6 +148,7 @@ export class DesktopWorkspace {
       case 'server': {
         const endpoint = desktopEndpoint(required(input, 'endpoint'));
         this.#client = this.services.connect(endpoint);
+        this.#pauses.clear();
         this.#home = undefined;
         this.#signedIn = false;
         return this.#account();
@@ -138,11 +161,12 @@ export class DesktopWorkspace {
       }
       case 'login': case 'verify':
         await client.signInFromDesktop(required(input, 'email'), required(input, 'password'), required(input, 'code'), key === 'verify');
+        this.#pauses.clear();
         this.#signedIn = true;
         return view('Signed in', client.endpoint, [homesNav]);
       case 'logout':
         try { await client.logout(); }
-        finally { this.#home = undefined; this.#signedIn = false; }
+        finally { this.#pauses.clear(); this.#home = undefined; this.#signedIn = false; }
         return this.#account();
       case 'homes': return this.#properties();
       case 'create': {
@@ -307,6 +331,7 @@ export class DesktopWorkspace {
     const change = action('server', 'Change server', {fields: [field('endpoint', 'Control-plane address', {initial: this.#client.endpoint})]});
     this.#signedIn = await this.#client.authenticated();
     if (!this.#signedIn) {
+      this.#pauses.clear();
       this.#home = undefined;
       return view('Account', this.#client.endpoint, [action('login', 'Sign in', {fields: [email, password, code]}),
         action('register', 'Create owner account', {fields: [email, password, field('household', 'Household name')]}),
@@ -321,7 +346,11 @@ export class DesktopWorkspace {
     this.#home = undefined;
     return {title: 'Properties', description: homes.length ? 'Select a property.' : 'No properties yet.',
       actions: [action('create', 'Create property', {fields: [field('name', 'Property name'), field('household', 'Household ID (optional)', {optional: true})]})],
-      rows: homes.map(h => ({title: h.name, detail: `${h.role} · ${modeDescription(h)}`, actions: [action('select', 'Open property', {target: h.id})]}))};
+      rows: homes.map(h => {
+        const pause = this.pendingLocalPause(h);
+        const mode = pause === null ? modeDescription(h) : `Local Shadow · Configuration ${pause} · Awaiting sync`;
+        return {title: h.name, detail: `${h.role} · ${mode}`, actions: [action('select', 'Open property', {target: h.id})]};
+      })};
   }
 
   async #overview(): Promise<Page> {

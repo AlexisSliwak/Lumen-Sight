@@ -54,7 +54,8 @@ The example is isolated. Every real property starts empty.
    Review the plan, rays and readiness checks without operating hardware.
    An Owner can **Activate** when the checks pass. Compare requested mode with
    applied mode, and desired light state with device feedback. **Pause locally**
-   reaches the bound controller during a coordinator outage.
+   reaches the bound controller during a coordinator outage. **Local Shadow**
+   shows the confirmed pause until the coordinator catches up.
 
 Use `Ctrl+K` or `⌘K` to navigate. **Application** includes diagnostics and
 the operator guide. See [Deployment](docs/deployment.md) for model checksums,
