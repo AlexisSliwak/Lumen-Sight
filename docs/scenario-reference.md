@@ -536,7 +536,9 @@ Use separate `expect` lines to assert two lights at the same timestamp.
 To inspect the same per-zone decisions as the native edge process, run
 `lumen_sim scenarios/20_sight_apertures.sim --trace /tmp/apertures.jsonl`.
 Each JSON record contains a `sight` object keyed by zone ID. It includes
-the policy, state, track and camera IDs and error bound. Available geometry
+the policy, state, track and camera IDs. A measured eye origin includes its
+per-axis `error_m` bound, including an explicit zero. Legacy points, empty
+frames and observations without an eye omit this field. Available geometry
 includes `origin`, `target`, `blocker_id` and a `reflection` point for legacy
 mirror paths. The track position remains the contact for eye observations.
 A synthetic scenario never dispatches a hardware command.

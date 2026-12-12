@@ -33,7 +33,9 @@ Use Bash from the repository root. On Windows, use WSL for Linux builds with
 Linux tools and a graphical session. For a native Windows build, use Git Bash
 with CMake and the Visual Studio C++ desktop workload. The launcher detects
 x64 and ARM64. On x64 it uses MinGW if both `mingw32-make` and `g++` are
-on the path. Node 24, pnpm 11.5.1 and Git are required for a source build. Linux sign-in requires `secret-tool` and an unlocked Secret
+on the path. Node 24, pnpm 11.5.1 and Git are required for a source build.
+
+Linux sign-in requires `secret-tool` and an unlocked Secret
 Service collection. The Electron sandbox requires a supported desktop session.
 Linux verification uses GTK 3, NSS, OpenSSL, `secret-tool`, `dbus-run-session`,
 `gnome-keyring-daemon` and Xvfb for a headless run. The account test creates
@@ -318,6 +320,12 @@ Use **Calibrate** to request a local 640 × 640 still. Enter at least four floor
 In **Lights → Manage fixture**, confirm indoor or outdoor classification and use **Assign zones** to select published zones. Enable management explicitly. Outdoor inferred occupancy and per-camera cloud inference require separate Owner consent.
 
 ## 10. Review, activate, operate, verify, stop
+
+In **Overview**, select a fixture and activation zone. The sightline panel
+shows the estimated eye height and error bound when available. An empty
+frame means no observer was seen. An uncertain path can mean that a source
+or eye estimate is missing. Check camera health before drawing conclusions
+about an empty room.
 
 A desktop-only property can stay in draft. For a real property, review cameras, reported and desired light states, occupancy, and the published world in shadow. An Owner selects **Overview → Activate** when readiness checks pass. **Request Shadow** queues a pause. **Pause locally** can reach a bound controller when the coordinator is unavailable. Verify the edge has applied the change, especially after an outage. Use **Force on**, **Force off**, or **Resume auto** for a specific light.
 

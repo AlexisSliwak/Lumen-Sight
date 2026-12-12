@@ -405,7 +405,10 @@ eye point and a per-axis error bound of at most 0.25 m, or explicit unknown
 sight. Reachable checks a direct path to the zone regardless of head bearing.
 In view also checks range and the observed head-direction cone. This is an
 estimate of visibility, without pupil tracking or personal identification.
-Neither live policy activates through a mirror.
+Neither live policy activates through a mirror. The oracle and scenario
+traces include `error_m` only when an eye origin and its bound were supplied.
+The inspector checks the origin and policy before displaying precision,
+including when older controllers return a placeholder zero.
 Buffered observations are checked against the current camera run again before
 core submission. Stopping, removing, or replacing a source discards its stale
 contributions while preserving other cameras and empty clock-advancing epochs.

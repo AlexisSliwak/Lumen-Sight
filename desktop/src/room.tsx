@@ -218,6 +218,21 @@ function Profile({ray, zone}: {ray: Ray | undefined; zone: Zone}) {
   </svg>;
 }
 
+function sightDetail(ray?: Ray): string {
+  if (!ray) return 'Only recent observations from the local controller appear here.';
+  if (ray.state === 'empty') return 'No observer in this frame.';
+  if (!ray.origin) return 'Eye position unavailable for this frame.';
+
+  const parts = [`Origin Y ${ray.origin[1].toFixed(2)} m.`];
+  if (ray.reflection) parts.push('Reflected path.');
+  if (ray.blockerId) parts.push(`Blocked by ${ray.blockerId}.`);
+  if (ray.policy === 'reachable' || ray.policy === 'in_view') {
+    parts.push(ray.calibrated ? 'Measured calibration' : 'Calibration unconfirmed');
+    if (ray.errorM !== null) parts.push(`· ±${(100*ray.errorM).toFixed(0)} cm`);
+  }
+  return parts.join(' ');
+}
+
 function Inspector({fixture, ray, demand, act, control, zone, selectedZone, current}: {
   current: boolean;
   fixture: Fixture | undefined; ray: Ray | undefined; demand: boolean | undefined; act: Act; control: boolean;
@@ -226,6 +241,7 @@ function Inspector({fixture, ray, demand, act, control, zone, selectedZone, curr
 }) {
   const modes = [['auto','Auto','auto'], ['on','Force on','forced_on'], ['off','Force off','forced_off']] as const;
   const now = ray?.state === 'clear';
+  const source = ray && [ray.policy === 'unknown' ? null : title(ray.policy), ray.cameraId].filter(Boolean).join(' · ');
   return <aside className="inspector card">
     <div className="row spread"><div><span className="eyebrow">Selected fixture</span>
       <h2>{fixture?.displayName ?? 'No fixture selected'}</h2></div>
@@ -233,14 +249,8 @@ function Inspector({fixture, ray, demand, act, control, zone, selectedZone, curr
     </div>
     <div className={now ? 'evidence lit-ray' : 'evidence'}>
       <div className="row"><Eye size={18}/><strong>{ray ? states[ray.state] : 'No fresh sight data'}</strong></div>
-      {ray ? <p>
-        {ray.origin && `Origin Y ${ray.origin[1].toFixed(2)} m. `}
-        {ray.reflection && 'Reflected path. '}
-        {ray.blockerId && `Blocked by ${ray.blockerId}. `}
-        {ray.calibrated ? 'Measured calibration' : 'Calibration unconfirmed'}
-        {ray.errorM !== null && ` · ±${(100*ray.errorM).toFixed(0)} cm`}
-      </p> : <p>Only recent observations from the local controller appear here.</p>}
-      {ray && <small>{title(ray.policy)}{ray.cameraId && ' · ' + ray.cameraId}</small>}
+      <p>{sightDetail(ray)}</p>
+      {source && <small>{source}</small>}
     </div>
     {fixture ? <>
       <dl>

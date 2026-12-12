@@ -4,7 +4,7 @@ import {createRoot} from 'react-dom/client';
 import type {Dashboard, RoomPlan, RuntimeSnapshot, SightReport} from '../src/contracts';
 import {Room} from '../src/room';
 
-type Trial = 'live' | 'offline' | 'old-sight' | 'stale-plan' | 'lost-feedback' | 'missing-credential' | 'viewer';
+type Trial = 'live' | 'empty' | 'no-eye' | 'legacy' | 'offline' | 'old-sight' | 'stale-plan' | 'lost-feedback' | 'missing-credential' | 'viewer';
 declare global {
   interface Window {
     roomProbe: Pick<Dashboard, 'readiness' | 'plan' | 'sight'>;
@@ -31,10 +31,18 @@ let trial: Trial = 'live';
 window.roomProbe = {
   async plan() { return {...plan, worldRevision:trial === 'stale-plan' ? 2 : 3}; },
   async sight(): Promise<SightReport> {
+    if (trial === 'empty' || trial === 'no-eye') {
+      // Existing controllers return a default zero even without a measured eye.
+      return {worldRevision:3, ageMs:12, zones:zoneIds.map(zoneId => ({
+        zoneId, state:trial === 'empty' ? 'empty' : 'uncertain', policy:'unknown',
+        cameraId:null, origin:null, target:null, reflection:null, blockerId:null,
+        calibrated:false, errorM:0,
+      }))};
+    }
     return {worldRevision:3, ageMs:trial === 'old-sight' ? 5100 : 12, zones: zoneIds.map((zoneId,i) => ({
-      zoneId, state:i ? 'blocked' : 'clear', policy:'reachable', calibrated:true,
+      zoneId, state:i ? 'blocked' : 'clear', policy:trial === 'legacy' ? 'legacy' : 'reachable', calibrated:true,
       cameraId:'C1', origin:[1.3,1.62,2.5], target:[7,1,1.5+2*i], reflection:null,
-      blockerId:i ? 'Partition' : null, errorM:0.03,
+      blockerId:i ? 'Partition' : null, errorM:trial === 'legacy' ? 0 : 0.03,
     }))};
   },
   async readiness(_homeId, onDevice) {

@@ -88,7 +88,8 @@ int main() {
             std::ofstream file(path);
             file << declarations
                  << "at 0 observe camera=cam pos=2,0,5 sight=reachable eye=2,1.5,5 error_m=0.05\n"
-                 << "at 1 frame missing=true\nat 2 frame\n";
+                 << "at 1 frame missing=true\nat 2 frame\n"
+                 << "at 3 observe camera=cam pos=2,0,5 sight=in_view eye=2,1.5,5 gaze=1,0,0 error_m=0\n";
         }
         std::ostringstream output;
         std::ostringstream errors;
@@ -97,17 +98,25 @@ int main() {
         {
             using Object = lumen::detail::JsonValue::Object;
             std::ifstream trace(tracePath);
-            for (const std::string& state : std::vector<std::string>{"clear", "uncertain", "empty"}) {
+            const auto readSight = [&trace] {
                 std::string line;
                 std::getline(trace, line);
                 const auto row = lumen::detail::JsonParser(line).parse();
                 const auto& zones = std::get<Object>(std::get<Object>(row.value).at("sight").value);
-                const auto& sight = std::get<Object>(zones.at("desk").value);
+                return std::get<Object>(zones.at("desk").value);
+            };
+            for (const std::string& state : std::vector<std::string>{"clear", "uncertain", "empty"}) {
+                const auto sight = readSight();
                 if (std::get<std::string>(sight.at("state").value) != state
                     || sight.contains("origin") != (state == "clear")
-                    || sight.contains("target") != (state == "clear")) {
+                    || sight.contains("target") != (state == "clear")
+                    || sight.contains("error_m") != (state == "clear")) {
                     throw std::runtime_error("Scenario trace published incorrect or stale eye evidence");
                 }
+            }
+            const auto exact = readSight();
+            if (!exact.contains("origin") || std::get<double>(exact.at("error_m").value) != 0.0) {
+                throw std::runtime_error("An explicitly supplied zero eye error must survive serialization");
             }
         }
         std::filesystem::remove(path);

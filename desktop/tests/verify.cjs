@@ -168,6 +168,7 @@ module.exports = async function verify(win, problems, getStudy) {
   await evaluate(outputFiles[0].text);
   await visible('.plan polyline');
   await visible('.preflight .primary:enabled');
+  assert.match(await evaluate('document.querySelector(".inspector .evidence").innerText'), /Measured calibration · ±3 cm/);
   await screenshot('installed-plan',1320,850);
   await evaluate(`const fixtures = document.querySelector('.selectors select');
     fixtures.value = 'lamp'; fixtures.dispatchEvent(new Event('change',{bubbles:true}));`);
@@ -194,6 +195,14 @@ module.exports = async function verify(win, problems, getStudy) {
   await evaluate('window.tryRoom("offline")');
   await until(() => evaluate('document.querySelector(".inspector").textContent.includes("Last known state")'), 'offline status');
   assert.equal(await evaluate('document.querySelector(".preflight .primary").disabled'),true);
+  for (const [trial, label] of [['empty','No current sightline'],['no-eye','Uncertain path'],['legacy','Clear sightline']]) {
+    await evaluate(`window.tryRoom("${trial}")`);
+    await until(() => evaluate(`document.querySelector(".inspector .evidence strong")?.textContent === "${label}"`), trial);
+    const text = await evaluate('document.querySelector(".inspector .evidence").innerText');
+    assert.doesNotMatch(text, /calibration|±/i, 'No fabricated eye precision for ' + trial);
+    if (trial === 'legacy') assert.match(text, /Origin Y 1\.62 m/);
+    else assert.equal(await evaluate('document.querySelector(".plan polyline")'),null);
+  }
   await evaluate('window.tryRoom("old-sight")');
   await visible('.plan-zone');
   assert.equal(await evaluate('document.querySelector(".plan polyline")'),null);

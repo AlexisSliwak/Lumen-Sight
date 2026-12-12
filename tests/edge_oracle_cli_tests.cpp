@@ -224,6 +224,13 @@ int main(int argc, char** argv) {
             "A late observation must emit its overdue off transition first");
         require(replies[6].find(R"("camera_id":"sensor\u0000\b\f\n\t\r\\\"")") != std::string::npos,
             "oracle must keep escaped IDs in one JSON line with the original escape spelling");
+        for (const auto index : {1U, 9U, 10U, 13U}) {
+            require(replies[index].find(R"("error_m":)") == std::string::npos,
+                "Legacy points, missing observations and empty frames have no eye error bound");
+        }
+        require(replies[7].find(R"("error_m":0.05)") != std::string::npos
+                && replies[12].find(R"("error_m":0.05)") != std::string::npos,
+            "Both reachable and out-of-view eyes retain their measured error bound");
         require(replies[7].find(R"("sight":{"state":"clear","policy":"reachable")")
                     != std::string::npos
                 && replies[7].find(R"("x":2,"y":0,"z":0.5)") != std::string::npos
