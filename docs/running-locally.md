@@ -91,13 +91,17 @@ If the checkout was moved, activation preserves the old native build under
 `build/managed/*.relocated.*`, then
 configures a fresh build using the new source path.
 
-Renderer diagnostics use the built `lumen_editor_native` executable:
-`--graphics-info` reports the device, and `--smoke-test --renderer=portable`
+Run renderer diagnostics with the built `lumen_editor_native` executable.
+Diagnostics and smoke tests report errors to stderr without waiting for a
+dialog. The `--graphics-info` flag reports the device. Using
+`--smoke-test --renderer=portable`
 or `--smoke-test --renderer=vulkan` exercises presentation. Both smoke modes
 check software triangle coverage for transparent shared edges. Vulkan requires
 a presentation-capable driver. The Linux build enables X11 and Wayland
 surfaces, and Linux CI exercises X11 on a virtual display. Smoke tests use the
 default docking layout and leave the operator's saved layout intact.
+The desktop test launcher removes each temporary profile once Electron exits,
+when Chromium has released its cache files.
 
 For Vulkan failure cleanup, run a fresh smoke process with
 `LUMEN_VULKAN_SMOKE_FAILURE` set to each of `reset-pool`, `reset-fence`,

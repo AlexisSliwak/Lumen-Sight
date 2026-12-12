@@ -1,5 +1,5 @@
 import {app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, session, shell, type Session} from 'electron';
-import {mkdtempSync, rmSync} from 'node:fs';
+import {mkdtempSync} from 'node:fs';
 import {readFile, readdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -315,9 +315,6 @@ async function start() {
   win.close();
 }
 
-app.on('quit', () => {
-  if (profile) rmSync(profile, {force: true, recursive: true, maxRetries: 3});
-});
 if (!testing && !app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', () => {

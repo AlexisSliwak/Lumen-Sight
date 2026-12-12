@@ -36,5 +36,5 @@ if [[ -z ${DISPLAY:-} ]]; then session=(xvfb-run -a dbus-run-session); fi
 "${session[@]}" -- bash -euo pipefail -c '
   openssl rand -hex 32 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
   cd desktop
-  timeout 100s "$1" . --verify-studio
+  node tests/run-electron.mjs "$1" . --verify-studio
 ' bash "$binary"

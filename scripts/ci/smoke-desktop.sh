@@ -13,7 +13,8 @@ if [[ ${LUMEN_RELEASE_TAG:-} == *-nightly.* ]]; then name='LumenSight Nightly'; 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     7z.exe x -bd -y "-o$(cygpath -aw "$stage")" "${archives[0]}" >/dev/null
-    app="$stage/$name/LumenSight.exe" ;;
+    # Node needs a native path even when MSYS argument conversion is disabled.
+    app=$(cygpath -am "$stage/$name/LumenSight.exe") ;;
   Darwin)
     ditto -x -k "${archives[0]}" "$stage"
     codesign --verify --deep --strict "$stage/$name.app"
@@ -28,8 +29,9 @@ case "$(uname -s)" in
   *) echo 'Unsupported desktop platform.' >&2; exit 2 ;;
 esac
 test -x "$app"
+launcher=$(dirname -- "$0")/../../desktop/tests/run-electron.mjs
 if [[ $(uname -s) == Linux && -z ${DISPLAY:-} ]]; then
-  timeout 90s xvfb-run -a "$app" --desktop-smoke-test
+  xvfb-run -a node "$launcher" "$app" --desktop-smoke-test
 else
-  "$app" --desktop-smoke-test
+  node "$launcher" "$app" --desktop-smoke-test
 fi

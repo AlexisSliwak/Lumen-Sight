@@ -155,7 +155,12 @@ try {
   if (worldFiles.length === 0) {
     throw new Error('Portable editor created an empty world project.');
   }
-  command(tar, ['--format', 'ustar', '-cf', archive, '-C', world, ...worldFiles]);
+  // Git for Windows ships GNU tar, which treats a drive letter in -f as a
+  // remote host. Relative paths work with it and the system's BSD tar.
+  command(tar, [
+    '--format', 'ustar', '-cf', relative(temporary, archive),
+    '-C', relative(temporary, world), ...worldFiles,
+  ], {cwd: temporary});
   const initialBundle = readFileSync(archive);
   const initialDigest = createHash('sha256')
     .update(initialBundle)
@@ -373,12 +378,17 @@ try {
     LUMEN_SESSION_FILE: '',
   };
   const originalSession = readFileSync(sessionPath, 'utf8');
-  for (const endpoint of [`http://127.0.0.1:${cloudPort}`, `${cloudEndpoint}/other`]) {
+  for (const [endpoint, mode] of [
+    [`http://127.0.0.1:${cloudPort}`, '--managed-save-smoke-test'],
+    [`${cloudEndpoint}/other`, '--managed-save-smoke-test'],
+    [`${cloudEndpoint}/other`, '--graphics-info'],
+    [`${cloudEndpoint}/other`, '--smoke-test'],
+  ]) {
     const mismatch = await runEditor([
-      '--home', homeId, '--endpoint', endpoint,
-      '--managed-save-smoke-test', '--renderer=portable',
+      '--home', homeId, '--endpoint', endpoint, mode, '--renderer=portable',
     ], environment);
-    if (mismatch.code === 0 || localGets || localPuts || cloudRequests
+    if (mismatch.code !== 2 || !mismatch.stderr.includes('another control-plane endpoint')
+        || localGets || localPuts || cloudRequests
         || readFileSync(sessionPath, 'utf8') !== originalSession) {
       throw new Error('A different endpoint reused or migrated the saved CLI credential.');
     }

@@ -985,6 +985,11 @@ struct CommandLine {
     std::optional<lumen::GraphicsBackend> backendOverride;
     std::optional<std::filesystem::path> worldPath;
     std::optional<lumen::EditorManagedTarget> managedTarget;
+
+    [[nodiscard]] bool interactive() const {
+        return !graphicsInfo && !smokeTest && !workspaceSmokeTest
+            && !runtimeSmokeTest && !managedSaveSmokeTest;
+    }
 };
 
 CommandLine parseCommandLine(int argc, char** argv) {
@@ -3608,7 +3613,7 @@ public:
                     "Managed home world verified and loaded. "
                     "Connected to the selected property.";
             } catch (const std::exception& error) {
-                if (!commandLine_.managedSaveSmokeTest && !commandLine_.runtimeSmokeTest) {
+                if (commandLine_.interactive()) {
                     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Could not open property", error.what(), nullptr);
                 }
                 std::fprintf(
@@ -3652,7 +3657,7 @@ public:
             pathToUtf8(
                 preferencesPath_.parent_path()
                 / "imgui-layout.ini");
-        io.IniFilename = (commandLine_.smokeTest || commandLine_.workspaceSmokeTest) ? nullptr : imguiIniPathText_.c_str();
+        io.IniFilename = commandLine_.interactive() ? imguiIniPathText_.c_str() : nullptr;
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
 #if defined(IMGUI_HAS_DOCK)
@@ -8538,7 +8543,7 @@ private:
             }
         }
         std::fprintf(stderr, "Unable to present the editor: %s\n", reason.c_str());
-        if (!commandLine_.smokeTest && !commandLine_.workspaceSmokeTest) {
+        if (commandLine_.interactive()) {
             showError("Unable to present the editor", reason);
         }
     }
@@ -9500,7 +9505,7 @@ private:
     }
 
     void showError(const char* title, const std::string& message) {
-        if (commandLine_.managedSaveSmokeTest || commandLine_.runtimeSmokeTest) {
+        if (!commandLine_.interactive()) {
             std::fprintf(stderr, "%s. %s\n", title, message.c_str());
             return;
         }
