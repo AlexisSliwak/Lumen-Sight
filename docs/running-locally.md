@@ -162,7 +162,9 @@ docker compose -f server/docker-compose.yml ps
 ```
 
 No variables are required. Compose starts Fastify, PostgreSQL 17, Redis 8,
-MinIO, bucket creation, and migrations. Check:
+Silo object storage, bucket creation, and migrations. For an existing
+MinIO volume, follow the [backup and upgrade steps](deployment.md) first.
+Check these endpoints once the stack is ready.
 
 - `http://127.0.0.1:8787/healthz`
 - `http://127.0.0.1:8787/readyz`

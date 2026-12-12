@@ -174,7 +174,7 @@ cmake --version         # 3.22+ editor</code></div>
               <div class="panel-heading"><span>04 / SHARED BACKEND</span><h3>Choose one coordinator.</h3><p>In Services → This computer, start the private stack with Docker Compose and an unlocked keyring. Private GHCR images require registry access. Wait for a healthy gateway. For Railway, connect a project token for the intended environment. Disconnect to forget it. The interfaces below describe alternative deployments. Only one coordinator can use port 8787.</p></div>
               <div class="split-commands">
                 <div><p>OPTION A &middot; DESKTOP-ONLY</p><div class="code-block run-command"><button class="copy" data-copy aria-label="Copy backend commands">COPY</button><code>docker compose -f server/docker-compose.yml up --build -d --wait
-docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, PostgreSQL, Redis, MinIO, bucket creation, migrations; <code>127.0.0.1:8787</code>.</small></div>
+docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, PostgreSQL, Redis, Silo object storage, bucket creation and migrations on <code>127.0.0.1:8787</code>.</small></div>
                 <div><p>OPTION B &middot; REAL PROPERTY</p><div class="production-callout"><b>TRUSTED HTTPS REQUIRED</b><p>Deploy <code>server/Dockerfile</code> with <code>server/railway.json</code>, or equivalent trusted TLS. Set final HTTPS <code>PUBLIC_URL</code> before account creation. See <code>docs/deployment.md</code>.</p></div></div>
               </div>
               <div class="endpoint-grid">

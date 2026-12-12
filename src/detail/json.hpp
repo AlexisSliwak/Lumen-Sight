@@ -23,7 +23,8 @@ inline std::string quoteJsonString(
     std::string result;
     result.reserve(value.size() + 2);
     result.push_back('"');
-    for (const unsigned char character : value) {
+    for (const char raw : value) {
+        const auto character = static_cast<unsigned char>(raw);
         if (character == '"' || character == '\\') {
             result.push_back('\\');
         } else if (character < 0x20U) {

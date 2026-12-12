@@ -32,7 +32,7 @@ editor --------/          |
 - Private S3-compatible storage holds content-addressed `.lumenworld`
   snapshot bundles.
 - `/healthz` reports liveness and `/readyz` checks configured dependencies.
-- `server/docker-compose.yml` provides PostgreSQL, Redis, MinIO, migrations,
+- `server/docker-compose.yml` provides PostgreSQL, Redis, Silo object storage, migrations,
   and the control plane for local development.
 - `server/Dockerfile` and `server/railway.json` provide the Railway service
   boundary.

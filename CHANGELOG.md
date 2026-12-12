@@ -12,6 +12,8 @@
 - Manage the private Docker Compose stack or connect an existing Railway
   environment. The Linux controller stays at the property and keeps lighting
   working during coordinator outages.
+- The private stack now uses Silo for object storage. Before upgrading an
+  existing MinIO volume, follow the [backup steps](docs/deployment.md).
 - Pair controllers with a specific property. Review readiness and requested
   versus applied modes before activating. Use the protected local pause if
   the coordinator is unreachable.

@@ -1,6 +1,8 @@
 import ARKit
 import AVFoundation
+import CoreImage
 import CryptoKit
+import ImageIO
 import Security
 import UIKit
 
@@ -467,7 +469,7 @@ final class CaptureBridge: NSObject,
     return ciContext.jpegRepresentation(
       of: image,
       colorSpace: colorSpace,
-      options: [.lossyCompressionQuality: 0.88]
+      options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.88]
     )
   }
 

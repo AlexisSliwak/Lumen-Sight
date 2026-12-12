@@ -208,7 +208,7 @@ std::vector<std::size_t> rankGraphicsAdapters(
     for (std::size_t index = 0; index < capabilities.adapters.size(); ++index) {
         if (eligible(capabilities.adapters[index])) result.push_back(index);
     }
-    std::stable_sort(
+    std::sort(
         result.begin(), result.end(),
         [&capabilities](std::size_t lhsIndex, std::size_t rhsIndex) {
             const auto& lhs = capabilities.adapters[lhsIndex];

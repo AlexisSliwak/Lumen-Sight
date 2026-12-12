@@ -86,6 +86,14 @@ void testAdapterRankingAndSelection() {
     require(
         lumen::selectGraphicsAdapter(capabilities, "missing") == 2,
         "a missing UUID should fall back to the best device");
+
+    const auto sameDevice = capabilities.adapters[2];
+    capabilities.adapters.assign(64, sameDevice);
+    const auto tied = lumen::rankGraphicsAdapters(capabilities);
+    require(tied.size() == 64, "ranking should retain every eligible adapter");
+    for (std::size_t index = 0; index < tied.size(); ++index) {
+        require(tied[index] == index, "identical adapters should retain enumeration order");
+    }
 }
 
 void testNormalizationAndFallbacks() {

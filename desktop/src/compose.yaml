@@ -76,7 +76,7 @@ services:
       retries: 20
 
   minio:
-    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    image: &silo pgsty/silo:RELEASE.2026-12-07T07-00-00Z@sha256:03a0c8c46c8d171499b7a7765aaea4e868b1efa6c2706b792f863ceffcf3a293
     restart: unless-stopped
     command: ["server", "/data"]
     environment:
@@ -90,7 +90,7 @@ services:
       retries: 20
 
   bucket:
-    image: minio/mc:RELEASE.2025-04-16T18-13-26Z
+    image: *silo
     depends_on:
       minio: {condition: service_healthy}
     environment:

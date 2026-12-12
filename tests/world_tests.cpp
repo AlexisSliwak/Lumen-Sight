@@ -427,8 +427,8 @@ void testProjectSaveRecoveryAndFailure() {
     };
     const auto checksum = [](const std::string& text) {
         std::uint64_t hash = 14695981039346656037ULL;
-        for (const unsigned char value : text) {
-            hash = (hash ^ value) * 1099511628211ULL;
+        for (const char value : text) {
+            hash = (hash ^ static_cast<unsigned char>(value)) * 1099511628211ULL;
         }
         return hash;
     };
@@ -574,7 +574,9 @@ void testProjectRejectsChecksummedMalformedRecords() {
         std::string manifest{std::istreambuf_iterator<char>(input), {}};
         input.close();
         std::uint64_t hash = 14695981039346656037ULL;
-        for (const unsigned char value : contents) hash = (hash ^ value) * 1099511628211ULL;
+        for (const char value : contents) {
+            hash = (hash ^ static_cast<unsigned char>(value)) * 1099511628211ULL;
+        }
         std::ostringstream checksum;
         checksum << std::hex << hash;
         const auto key = manifest.find('"' + file + '"');

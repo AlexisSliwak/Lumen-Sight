@@ -1230,7 +1230,8 @@ std::string observationTime(
 void appendJsonString(std::ostringstream& output, std::string_view value) {
     constexpr char digits[] = "0123456789ABCDEF";
     output << '"';
-    for (const unsigned char character : value) {
+    for (const char raw : value) {
+        const auto character = static_cast<unsigned char>(raw);
         switch (character) {
         case '"': output << "\\\""; break;
         case '\\': output << "\\\\"; break;
@@ -2437,7 +2438,8 @@ std::string websocketApiBase(std::string endpoint) {
 std::string percentEncodePath(std::string_view value) {
     constexpr char digits[] = "0123456789ABCDEF";
     std::string result;
-    for (const unsigned char character : value) {
+    for (const char raw : value) {
+        const auto character = static_cast<unsigned char>(raw);
         if (std::isalnum(character) != 0
             || character == '-' || character == '_'
             || character == '.' || character == '~') {
@@ -9144,11 +9146,14 @@ private:
                     rebuilt.triangles.push_back(convert(vertex));
                 }
             }
-            std::stable_sort(
+            // Preserve source order at equal depth without a second triangle buffer.
+            std::sort(
                 translucentTriangleOrder_.begin(),
                 translucentTriangleOrder_.end(),
                 [](const auto& left, const auto& right) {
-                    return left.first > right.first;
+                    return left.first == right.first
+                        ? left.second < right.second
+                        : left.first > right.first;
                 });
             for (const auto& [depth, triangleIndex] :
                  translucentTriangleOrder_) {

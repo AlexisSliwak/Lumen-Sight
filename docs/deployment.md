@@ -114,7 +114,7 @@ corresponding keys. A Docker administrator can read container environment
 variables, including the one-time claim code until the container is recreated.
 Only grant Docker access to trusted operators.
 
-The coordinator, PostgreSQL, Redis, MinIO and gateway start together. A
+The coordinator, PostgreSQL, Redis, Silo and gateway start together. A
 one-shot job prepares the bucket. The desktop connects to
 `http://127.0.0.1:8787`. PostgreSQL uses a shared Unix socket. Caddy serves
 the local controller over HTTPS on loopback port 8789 and the optional
@@ -122,6 +122,15 @@ worker on 8790. Only the public gateway CA is shared with those services.
 Starting the stack leaves inference and the controller stopped on a new
 installation. Stopping it leaves the property controller independent.
 The controller continues using its local data while synchronization is down.
+
+The private stack and development Compose file use the same pinned
+[Silo image](https://github.com/pgsty/silo) and bundled bucket client.
+Silo is a MinIO fork. The service name `minio`, bucket, credentials and
+`/data` mount stay the same. Before upgrading an existing installation,
+stop writes and back up the database, keys and object volume together.
+Verify an existing world download and a new publication on a restored copy.
+To roll back, restore that backup with the previous stack and saved images.
+An external S3 bucket, including one used with Railway, needs no change.
 
 Open **Controller → Set up this computer** from the intended property.
 Docker must support Linux host networking. Supply an HTTPS address on port
@@ -148,14 +157,8 @@ From the repository root:
 docker compose -f server/docker-compose.yml up --build
 ```
 
-The Compose project starts:
-
-- PostgreSQL 17;
-- Redis 8;
-- MinIO plus bucket creation; and
-- the control plane on port 8787.
-
-Check:
+Compose starts PostgreSQL 17, Redis 8, Silo object storage and the control
+plane. It also creates the bucket. Check readiness on port 8787.
 
 ```text
 http://localhost:8787/healthz
@@ -174,7 +177,7 @@ The release-level Docker test has a separate Compose project and one command:
 pnpm run test:e2e:rollout
 ```
 
-It builds the real control plane with durable PostgreSQL, Redis, and MinIO,
+It builds the real control plane with durable PostgreSQL, Redis, and Silo,
 then runs a simulated property adapter through bootstrap, control-plane
 interruption, encrypted offline outbox persistence, edge-process restart, and
 recovery. The test creates two isolated homes, explicitly selects an
