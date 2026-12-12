@@ -158,7 +158,7 @@ inline constexpr std::string_view graphicsPreferencesFileName =
     const GraphicsPreferences& requested,
     const GraphicsCapabilities& capabilities,
     bool forcePortable = false);
-[[nodiscard]] bool forceSoftwareRendererFromEnvironment() noexcept;
+[[nodiscard]] bool forceSoftwareRendererFromEnvironment();
 
 // nullopt represents Unlimited. Display resolves to at least 60 Hz when the
 // host cannot report a refresh rate.

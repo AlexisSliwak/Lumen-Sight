@@ -100,7 +100,7 @@ jobs:
       - run: shellcheck scripts/*.sh scripts/ci/*.sh
       - run: node --test scripts/tests/*.test.mjs
       - run: bash scripts/ci/test-releases.sh
-      - run: docker compose -f desktop/src/compose.yaml --profile '*' config --quiet --no-interpolate
+      - run: bash scripts/ci/check-compose.sh
       - name: Install desktop and disposable keyring dependencies
         run: |
           sudo apt-get update
@@ -163,21 +163,11 @@ jobs:
             libxtst-dev \
             mesa-vulkan-drivers \
             xvfb
-      - name: Check out the pinned vcpkg toolchain
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: microsoft/vcpkg
-          ref: 0878b5224d4a4968940ee296a2e7fae2d3b62983
-          path: .vcpkg
-      - name: Restore vcpkg binary cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json') }}
-          restore-keys: |
-            vcpkg-${{ runner.os }}-${{ runner.arch }}-
       - name: Configure native and graphical tests
-        run: bash scripts/ci/configure-native.sh test
+        uses: ./.github/actions/configure-native
+        with:
+          mode: test
+          cache-prefix: vcpkg-${{ runner.os }}-${{ runner.arch }}
       - name: Build
         run: cmake --build build --config Debug --parallel 4
       - name: Test

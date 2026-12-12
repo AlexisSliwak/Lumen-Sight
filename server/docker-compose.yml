@@ -19,7 +19,7 @@ services:
       S3_SECRET_ACCESS_KEY: lumen-development
       S3_FORCE_PATH_STYLE: "true"
     ports:
-      - "8787:8787"
+      - "127.0.0.1:8787:8787"
     healthcheck:
       test:
         [
@@ -105,7 +105,7 @@ services:
     volumes:
       - ${LUMEN_RTMO_MODEL_PATH:-../models/rtmo-s-body7-640.onnx}:/opt/lumensight/models/rtmo-s-body7-640.onnx:ro
     ports:
-      - "8788:8080"
+      - "127.0.0.1:8788:8080"
     depends_on:
       control-plane:
         condition: service_healthy

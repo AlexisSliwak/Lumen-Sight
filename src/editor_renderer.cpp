@@ -330,15 +330,15 @@ std::unique_ptr<IEditorRenderer> createEditorRenderer(
     const GraphicsPreferences& preferences,
     std::string* error) {
     std::string failure;
-    if (!forceSoftwareRendererFromEnvironment()
-        && preferences.backend != GraphicsBackend::Portable) {
+    const bool forceSoftware = forceSoftwareRendererFromEnvironment();
+    if (!forceSoftware && preferences.backend != GraphicsBackend::Portable) {
         if (auto renderer =
                 editor_renderer_detail::createVulkanEditorRenderer(
                     createInfo, preferences, failure)) {
             if (error) error->clear();
             return renderer;
         }
-    } else if (forceSoftwareRendererFromEnvironment()) {
+    } else if (forceSoftware) {
         failure =
             "LUMEN_FORCE_SOFTWARE_RENDERER requests the portable backend";
     } else {

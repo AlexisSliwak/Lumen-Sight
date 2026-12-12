@@ -41,10 +41,7 @@ done
 pnpm --dir guide-site test
 
 if command -v docker >/dev/null; then
-  docker compose -f desktop/src/compose.yaml --profile '*' config --quiet --no-interpolate
-  docker compose -f server/docker-compose.yml config --quiet
-  docker compose -f edge/compose.yaml config --quiet --no-interpolate
-  docker compose -f e2e/rollout/compose.yml config --quiet
+  bash scripts/ci/check-compose.sh
 else
   echo 'Docker CLI unavailable. Compose validation was skipped.' >&2
 fi

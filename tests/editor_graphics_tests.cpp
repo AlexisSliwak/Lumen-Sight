@@ -282,6 +282,18 @@ void testSoftwareEnvironmentOverride() {
     require(
         !lumen::forceSoftwareRendererFromEnvironment(),
         "false software override should leave hardware available");
+#ifdef _WIN32
+    _putenv_s("LUMEN_FORCE_SOFTWARE_RENDERER", "");
+#else
+    setenv("LUMEN_FORCE_SOFTWARE_RENDERER", "", 1);
+    require(
+        !lumen::forceSoftwareRendererFromEnvironment(),
+        "empty software override should leave hardware available");
+    unsetenv("LUMEN_FORCE_SOFTWARE_RENDERER");
+#endif
+    require(
+        !lumen::forceSoftwareRendererFromEnvironment(),
+        "absent software override should leave hardware available");
 }
 
 } // namespace

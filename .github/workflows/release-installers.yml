@@ -23,7 +23,6 @@ permissions:
 env:
   NODE_VERSION: 24.18.0
   PNPM_VERSION: 11.5.1
-  VCPKG_COMMIT: 0878b5224d4a4968940ee296a2e7fae2d3b62983
   VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
   VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite
 
@@ -133,6 +132,12 @@ jobs:
       - name: Install WiX
         if: runner.os == 'Windows'
         run: choco install wixtoolset --no-progress --yes
+      - name: Select Xcode with C++20 thread cancellation
+        if: runner.os == 'macOS'
+        run: |
+          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          xcodebuild -version
+          printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
       - name: Install and verify desktop services
         run: pnpm install --frozen-lockfile
       - run: pnpm run build
@@ -155,23 +160,15 @@ jobs:
         run: pnpm run stage:desktop
       - name: Stage private Node runtime
         run: bash scripts/ci/stage-node.sh
-      - name: Check out the pinned vcpkg toolchain
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: microsoft/vcpkg
-          ref: ${{ env.VCPKG_COMMIT }}
-          path: .vcpkg
-      - name: Restore vcpkg binary cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .vcpkg-cache
-          key: release-vcpkg-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('vcpkg.json') }}
       - name: Configure production package
+        uses: ./.github/actions/configure-native
+        with:
+          mode: package
+          cache-prefix: release-vcpkg-${{ matrix.platform }}-${{ matrix.arch }}
         env:
           APPLE_INSTALLER_IDENTITY: ${{ secrets.APPLE_INSTALLER_IDENTITY }}
           SIGN_PACKAGES: ${{ inputs.sign_packages }}
           CMAKE_ARCH: ${{ matrix.cmake_arch }}
-        run: bash scripts/ci/configure-native.sh package
       - name: Build native payload
         run: >-
           cmake --build build-package --config Release
@@ -287,14 +284,16 @@ jobs:
             dbus-daemon gnome-keyring xorg-x11-server-Xvfb \
             zip
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: ${{ env.PNPM_VERSION }}
+      # The Fedora image does not provide npm for the pnpm installer.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-          cache-dependency-path: |
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+          cache: true
+          cache_dependency_path: |
             pnpm-lock.yaml
             guide-site/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
@@ -309,19 +308,13 @@ jobs:
       - name: Stage private Node runtime
         run: |
           bash scripts/ci/stage-node.sh
-      - name: Check out the pinned vcpkg toolchain
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure RPM
+        uses: ./.github/actions/configure-native
         with:
-          repository: microsoft/vcpkg
-          ref: ${{ env.VCPKG_COMMIT }}
-          path: .vcpkg
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .vcpkg-cache
-          key: release-vcpkg-linux-rpm-${{ matrix.arch }}-${{ hashFiles('vcpkg.json') }}
+          mode: package
+          cache-prefix: release-vcpkg-linux-rpm-${{ matrix.arch }}
       - name: Build native package payload
         run: |
-          bash scripts/ci/configure-native.sh package
           cmake --build build-package --target lumen_checks --parallel 4
           ctest --test-dir build-package -C Release --output-on-failure
           cpack --config build-package/CPackConfig.cmake -C Release -G RPM

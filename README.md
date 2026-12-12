@@ -16,8 +16,9 @@ Open the **LumenSight Desktop** archive for your platform from
 archive together. The separate native editor installer opens the model editor.
 
 To build from source, use Bash in a graphical session with Git, Node 24,
-pnpm 11.5.1, CMake 3.22+ and a C++20 compiler. For a Linux build on Windows,
-use WSL with Linux tools. From the repository root run
+pnpm 11.5.1, CMake 3.22+ and a C++20 compiler. On macOS, use Xcode 26 or
+later. For a Linux build on Windows, use WSL with Linux tools. From the
+repository root run
 
 ```bash
 bash scripts/activate.sh

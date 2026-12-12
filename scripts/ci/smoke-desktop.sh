@@ -4,8 +4,10 @@ set -euo pipefail
 shopt -s nullglob
 archives=(outputs/desktop/LumenSight-Desktop-*.*)
 [[ ${#archives[@]} == 1 ]]
-stage=$(mktemp -d "${TMPDIR:-/tmp}/LumenSight Smoke.XXXXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
+work=$(mktemp -d "${TMPDIR:-/tmp}/lumensight-smoke.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+stage="$work/LumenSight Smoke"
+mkdir "$stage"
 name=LumenSight
 if [[ ${LUMEN_RELEASE_TAG:-} == *-nightly.* ]]; then name='LumenSight Nightly'; fi
 case "$(uname -s)" in
@@ -20,10 +22,8 @@ case "$(uname -s)" in
     tar -xzf "${archives[0]}" -C "$stage"
     app="$stage/$name/LumenSight"
     if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
-      # Hosted Ubuntu restricts user namespaces. Enable the Chromium sandbox
-      # helper on this ephemeral runner, without changing the archive.
-      sudo chown root:root "$stage/$name/chrome-sandbox"
-      sudo chmod 4755 "$stage/$name/chrome-sandbox"
+      export CHROME_DEVEL_SANDBOX="$work/chrome-sandbox"
+      bash "$(dirname -- "$0")/prepare-electron-sandbox.sh" "$stage/$name"
     fi ;;
   *) echo 'Unsupported desktop platform.' >&2; exit 2 ;;
 esac

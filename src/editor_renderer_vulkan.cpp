@@ -3,6 +3,8 @@
 
 #if defined(LUMEN_ENABLE_VULKAN_EDITOR) && LUMEN_ENABLE_VULKAN_EDITOR
 
+#include "detail/environment.hpp"
+
 #define VK_NO_PROTOTYPES
 #define VOLK_NAMESPACE
 #define VOLK_IMPLEMENTATION
@@ -3397,10 +3399,8 @@ public:
         result.message = result.passed
             ? "Vulkan smoke test passed"
             : "Vulkan smoke test did not present every frame";
-        const char* failureOperation =
-            std::getenv("LUMEN_VULKAN_SMOKE_FAILURE");
-        if (result.passed && failureOperation && *failureOperation) {
-            const std::string_view operation(failureOperation);
+        const auto operation = detail::environment("LUMEN_VULKAN_SMOKE_FAILURE");
+        if (result.passed && !operation.empty()) {
             if (operation != "reset-pool" && operation != "reset-fence"
                 && operation != "record-end" && operation != "submit"
                 && operation != "present" && operation != "present-suboptimal") {

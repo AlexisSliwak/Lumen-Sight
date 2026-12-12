@@ -18,6 +18,7 @@ int main() {
 #else
 
 #include "detail/editor_process.hpp"
+#include "detail/environment.hpp"
 #include "editor_workspace.hpp"
 #include "detail/session_file_lock.hpp"
 
@@ -100,6 +101,8 @@ int main() {
 #endif
 
 namespace {
+
+using lumen::detail::environment;
 
 constexpr int kInitialWidth = 1440;
 constexpr int kInitialHeight = 900;
@@ -1545,18 +1548,13 @@ decodeRuntimeSnapshot(
 
 // Keep the desktop, its child editor and all recovery data on one channel.
 std::filesystem::path desktopProfile(std::filesystem::path root) {
-    const char* channel = std::getenv("LUMEN_RELEASE_CHANNEL");
-    if (channel && std::string_view(channel) == "nightly") {
+    if (environment("LUMEN_RELEASE_CHANNEL") == "nightly") {
         root /= "nightly";
     }
     return root;
 }
 
 std::filesystem::path cliSessionPath() {
-    const auto environment = [](const char* name) {
-        const char* value = std::getenv(name);
-        return value ? std::string(value) : std::string{};
-    };
     const std::string overridePath =
         environment("LUMEN_SESSION_FILE");
     if (!overridePath.empty()) {
@@ -1808,9 +1806,8 @@ std::string bearerCurlConfiguration(
         << "connect-timeout = 5\n"
         << "max-time = " << maximumSeconds << "\n"
         << "fail-with-body\n";
-    if (const char* certificateBundle =
-            std::getenv("CURL_CA_BUNDLE");
-        certificateBundle && *certificateBundle != '\0') {
+    if (const auto certificateBundle = environment("CURL_CA_BUNDLE");
+        !certificateBundle.empty()) {
         config << "cacert = "
                << curlQuoted(certificateBundle) << '\n';
     }
@@ -2454,10 +2451,6 @@ std::string percentEncodePath(std::string_view value) {
 }
 
 std::filesystem::path managedWorldCacheRoot() {
-    const auto environment = [](const char* name) {
-        const char* value = std::getenv(name);
-        return value ? std::string(value) : std::string{};
-    };
 #if defined(_WIN32)
     std::string root = environment("LOCALAPPDATA");
     if (root.empty()) {
@@ -3647,8 +3640,9 @@ public:
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
 #if defined(_WIN32)
-        const char* windowsRoot = std::getenv("WINDIR");
-        const auto fontPath = windowsRoot ? pathFromUtf8(windowsRoot) / "Fonts/segoeui.ttf" : std::filesystem::path{};
+        const auto windowsRoot = environment("WINDIR");
+        const auto fontPath = windowsRoot.empty() ? std::filesystem::path{}
+            : pathFromUtf8(windowsRoot.c_str()) / "Fonts/segoeui.ttf";
 #elif defined(__APPLE__)
         const std::filesystem::path fontPath = "/System/Library/Fonts/Supplemental/Arial.ttf";
 #else
@@ -9801,7 +9795,7 @@ private:
                 gpuRenderer_->runSmokeTest(gpuFrame(), 3);
             std::puts(result.message.c_str());
             if (!result.passed) return false;
-            if (std::getenv("LUMEN_VULKAN_SMOKE_FAILURE")) {
+            if (!environment("LUMEN_VULKAN_SMOKE_FAILURE").empty()) {
                 // The injected error retired the Vulkan state. Verify that
                 // a dirty session survives the actual shell fallback too.
                 static_cast<void>(application_.store().apply({

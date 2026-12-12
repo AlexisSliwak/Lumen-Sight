@@ -38,6 +38,11 @@ Linux verification uses GTK 3, NSS, OpenSSL, `secret-tool`, `dbus-run-session`,
 `gnome-keyring-daemon` and Xvfb for a headless run. The account test creates
 a disposable keyring. Check tools in the environment running the build.
 
+On macOS, use Xcode 26 or later for the native editor. Its live connections
+and subprocesses use C++20 `std::jthread` and `std::stop_token`. The Intel
+and Apple silicon installer jobs select Xcode 26.3. Check the active toolchain
+with `xcodebuild -version`.
+
 ```bash
 node --version
 pnpm --version

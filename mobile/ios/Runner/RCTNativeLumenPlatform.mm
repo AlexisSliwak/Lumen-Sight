@@ -1,4 +1,9 @@
 #import "RCTNativeLumenPlatform.h"
+
+// Runner-Swift.h also declares the capture and application delegates.
+#import <ARKit/ARKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <React_RCTAppDelegate/RCTDefaultReactNativeFactoryDelegate.h>
 #import "Runner-Swift.h"
 
 @implementation RCTNativeLumenPlatform {

@@ -31,7 +31,14 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) WINDOWS=1 ;; esac
 native_path() {
   if [[ $WINDOWS == 1 ]]; then cygpath -am "$1"; else printf '%s\n' "$1"; fi
 }
-VCPKG_REVISION=0878b5224d4a4968940ee296a2e7fae2d3b62983
+command -v node >/dev/null 2>&1 ||
+  { echo 'Node.js 24 LTS or newer is required to develop LumenSight.' >&2; exit 2; }
+NODE_MAJOR=$(node -p "Number(process.versions.node.split('.')[0])")
+[ "$NODE_MAJOR" -ge 24 ] ||
+  { echo 'Node.js 24 LTS or newer is required to develop LumenSight.' >&2; exit 2; }
+command -v pnpm >/dev/null 2>&1 ||
+  { echo 'pnpm 11 is required to develop LumenSight.' >&2; exit 2; }
+VCPKG_REVISION=$(bash "$ROOT/scripts/vcpkg-revision.sh")
 
 header() {
   printf '\n\033[38;5;173mLumenSight\033[0m  SOURCE DEVELOPMENT\n'
@@ -254,14 +261,6 @@ fi
 header building "CMake will compile only work that is missing or stale"
 cmake --build "$BUILD" --config "$CONFIGURATION" --target lumen_ready \
   --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
-
-command -v node >/dev/null 2>&1 ||
-  { printf '%s\n' "Node.js 24 LTS or newer is required to develop the LumenSight desktop app." >&2; exit 2; }
-NODE_MAJOR=$(node -p "Number(process.versions.node.split('.')[0])")
-[ "$NODE_MAJOR" -ge 24 ] ||
-  { printf '%s\n' "Node.js 24 LTS or newer is required to develop the LumenSight desktop app." >&2; exit 2; }
-command -v pnpm >/dev/null 2>&1 ||
-  { printf '%s\n' "pnpm 11 is required to develop the LumenSight desktop app." >&2; exit 2; }
 
 header installing "Restoring desktop service dependencies"
 pnpm --dir "$ROOT" install --frozen-lockfile

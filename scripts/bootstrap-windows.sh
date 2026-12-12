@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Git Bash on a native Windows host. These digests belong to the vcpkg commit
-# pinned in activate.sh and the CI workflows.
+# pinned in vcpkg.json.
 set -euo pipefail
 root=${1:?Provide the vcpkg checkout}
 version=2026-07-13

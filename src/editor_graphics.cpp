@@ -1,10 +1,10 @@
 #include "lumen/editor_graphics.hpp"
+#include "detail/environment.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cctype>
-#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -355,11 +355,9 @@ GraphicsNormalization normalizeGraphicsPreferences(
     return result;
 }
 
-bool forceSoftwareRendererFromEnvironment() noexcept {
-    const char* raw = std::getenv("LUMEN_FORCE_SOFTWARE_RENDERER");
-    if (!raw) return false;
-    const std::optional<bool> parsed = parseBool(raw);
-    return parsed.value_or(false);
+bool forceSoftwareRendererFromEnvironment() {
+    return parseBool(detail::environment("LUMEN_FORCE_SOFTWARE_RENDERER"))
+        .value_or(false);
 }
 
 std::optional<std::uint32_t> resolveFrameCap(

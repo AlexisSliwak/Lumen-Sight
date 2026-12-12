@@ -62,6 +62,12 @@ The studio ships with rendered channel icons. After changing the vector mark,
 run `bash scripts/render-icons.sh` with `rsvg-convert` installed and commit
 both generated PNGs. Regular builds use the checked-in files.
 
+Local activation and CI read the toolchain revision from `vcpkg.json`.
+When updating it, verify the Windows bootstrap checksums against the new
+tool metadata. CI caches native dependencies after CMake configures
+successfully. Each platform still builds and tests its application and
+checks the extracted package on every release.
+
 1. Match the version and package manager in all six manifests. Update the
    corresponding heading in [the changelog](../CHANGELOG.md), retain the
    frozen lockfiles and review the [upgrade path](deployment.md#coordinator-upgrades).

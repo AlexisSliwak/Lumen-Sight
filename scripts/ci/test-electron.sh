@@ -15,12 +15,15 @@ done
 pnpm --dir desktop run build
 (cd desktop && node --test tests/*.test.mjs)
 binary=$(cd desktop && node -p 'require("electron")')
-if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
-  sudo chown root:root "$(dirname "$binary")/chrome-sandbox"
-  sudo chmod 4755 "$(dirname "$binary")/chrome-sandbox"
-fi
 profile=$(mktemp -d)
 trap 'rm -rf -- "$profile"' EXIT
+if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+  # Exercise the same spaced path and sandbox setup as a packaged Studio.
+  cp -a -- "$(dirname -- "$binary")" "$profile/LumenSight Smoke"
+  binary="$profile/LumenSight Smoke/electron"
+  export CHROME_DEVEL_SANDBOX="$profile/chrome-sandbox"
+  bash scripts/ci/prepare-electron-sandbox.sh "$profile/LumenSight Smoke"
+fi
 export HOME="$profile" XDG_RUNTIME_DIR="$profile/run" XDG_CONFIG_HOME="$profile/config"
 export XDG_CACHE_HOME="$profile/cache" XDG_DATA_HOME="$profile/data"
 mkdir -m 700 "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"

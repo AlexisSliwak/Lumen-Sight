@@ -1,6 +1,5 @@
 // One request per process. Private binary pipes keep all session bytes out of argv.
 #define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
 #include <windows.h>
 #include <dpapi.h>
 #include <fcntl.h>
