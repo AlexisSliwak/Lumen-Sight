@@ -332,6 +332,7 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
             <div><b>Assign zones</b><span>map the fixture to one or more confirmed authored zones</span></div>
             <div><b>Classify fixture</b><span>mark indoor or outdoor_property; outside inferred occupancy is a separate Owner opt-in</span></div>
             <div><b>Lights</b><span>review reported and desired state, mode, classification, zones, reason and last observation</span></div>
+            <div><b>Off delay</b><span>Transit uses the base delay. Task uses 1.5× for sitting and 2× for lying down. Rest uses 10× for either. Only people with a clear sightline can extend that zone’s delay. The longest applicable delay wins.</span></div>
             <div><b>Force on / Force off / Resume auto</b><span>Forced On or Forced Off persists until Resume Auto; external changes remain explicit</span></div>
           </div>
         </div>

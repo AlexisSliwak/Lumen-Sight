@@ -52,6 +52,13 @@ template <typename Enum>
     return subtract(shifted, elapsed);
 }
 
+[[nodiscard]] double offDelayMultiplier(ZoneCategory category, Posture posture) {
+    if (posture != Posture::Sitting && posture != Posture::Lying) return 1.0;
+    if (category == ZoneCategory::Rest) return 10.0;
+    if (category == ZoneCategory::Task) return posture == Posture::Sitting ? 1.5 : 2.0;
+    return 1.0;
+}
+
 [[nodiscard]] Millis scaledDelay(Millis delay, double multiplier) {
     const long double rounded = std::round(
         static_cast<long double>(delay) * static_cast<long double>(multiplier));
@@ -2006,25 +2013,6 @@ ZoneSight SpatialEngine::zoneSightFrom(
     return sight;
 }
 
-double SpatialEngine::offDelayMultiplier(
-    const Zone& zone, const std::vector<Track>& tracks) const {
-    double multiplier = 1.0;
-    for (const Track& track : tracks) {
-        if (zone.category == ZoneCategory::Transit) {
-            continue;
-        }
-        if (zone.category == ZoneCategory::Task) {
-            if (track.posture == Posture::Sitting) multiplier = std::max(multiplier, 1.5);
-            if (track.posture == Posture::Lying) multiplier = std::max(multiplier, 2.0);
-        } else if (zone.category == ZoneCategory::Rest) {
-            if (track.posture == Posture::Sitting || track.posture == Posture::Lying) {
-                multiplier = std::max(multiplier, 10.0);
-            }
-        }
-    }
-    return multiplier;
-}
-
 void SpatialEngine::updateFixtureRuntime(
     Millis timeMs,
     const std::map<std::string, ActivationReason>& zoneReasons) {
@@ -2125,8 +2113,20 @@ FrameResult SpatialEngine::evaluate(Millis timeMs) {
         ZoneSight& sight = zoneSight_.at(id);
         sight = {};
         if (coverage_ == FrameCoverage::Incomplete) sight.state = SightState::Uncertain;
+        double longestMultiplier = 1.0;
         for (const Track& track : tracks_) {
+            const double multiplier = offDelayMultiplier(zone.category, track.posture);
+            // Preserve the first clear ray for display. Only trace another
+            // person if their posture could extend this particular zone.
+            if (sight.state == SightState::Clear) {
+                if (multiplier > longestMultiplier
+                    && zoneSightFrom(zone, track, true).state == SightState::Clear) {
+                    longestMultiplier = multiplier;
+                }
+                continue;
+            }
             ZoneSight candidate = zoneSightFrom(zone, track, true);
+            if (candidate.state == SightState::Clear) longestMultiplier = multiplier;
             // A single clear witness wins. Otherwise loss/ambiguity outweighs
             // a single person's blockage, which outweighs looking elsewhere.
             if (candidate.state == SightState::Clear
@@ -2136,7 +2136,6 @@ FrameResult SpatialEngine::evaluate(Millis timeMs) {
                     && sight.state == SightState::OutOfView)) {
                 sight = std::move(candidate);
             }
-            if (sight.state == SightState::Clear) break;
         }
         if (sight.state == SightState::Uncertain && sight.policy != SightPolicy::Legacy) {
             uncertainHolds.emplace(id, config_.uncertainSightHoldMs);
@@ -2144,8 +2143,7 @@ FrameResult SpatialEngine::evaluate(Millis timeMs) {
         if (sight.state == SightState::Clear) {
             visibleZones_.insert(id);
             reasons[id] = ActivationReason::DirectVisibility;
-            lastOffMultipliers_[id] =
-                offDelayMultiplier(zone, tracks_);
+            lastOffMultipliers_[id] = longestMultiplier;
         }
         const auto remembered = lastOffMultipliers_.find(id);
         multipliers[id] = remembered == lastOffMultipliers_.end()

@@ -177,6 +177,13 @@ empty frame removes the extra hold. Clear evidence at the exact off
 deadline cancels the transition. Set `sight_hold=0` to keep only the
 ordinary off delay.
 
+Use the last frame with a clear sightline to set the ordinary delay for
+each zone. Transit uses `off_ms`. Task multiplies it by 1.5 for sitting
+and 2 for lying down. Rest multiplies it by 10 for either posture. Walking
+and standing use the base delay. With several clear observers, use the
+longest applicable delay. Someone behind a wall, looking away in `in_view`
+mode or missing a reliable eye estimate cannot extend another person's delay.
+
 ### Other events
 
 An obstacle change:
@@ -576,7 +583,8 @@ A synthetic scenario never dispatches a hardware command.
   and eye origins, posture fields, uncertainty and conflicting cameras.
 - `scenarios/20_sight_apertures.sim` tests a concave wall and a 50 mm slot.
   `scenarios/21_sight_uncertainty.sim` checks sensor loss, recovery and
-  exact off deadlines.
+  exact off deadlines. `scenarios/22_zone_posture.sim` checks the timers
+  for several people with clear, blocked and uncertain sightlines.
 - Path transport: combine `person_path` and `waypoint` declarations with
   playback controls and exact pose assertions.
 - Path visibility: `scenarios/10_person_path_visibility.sim` demonstrates

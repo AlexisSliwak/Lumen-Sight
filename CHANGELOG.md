@@ -27,6 +27,9 @@
 - Keep usable observations when a camera fails. A healthy peer can still
   prove visibility. Incomplete coverage cannot confirm an empty scene or
   extend the uncertainty hold indefinitely.
+- Use the longest applicable delay among people who can see each zone.
+  Check the bend of each leg so standing people with long torsos no longer
+  trigger the seated delay or the wider seated viewing angle.
 - Reject mirror ghosts before fusion, preserve authored apertures and limit
   dynamic obstacle carving to the current frame. Index obstacles to reduce
   repeated intersection work in large scenes.

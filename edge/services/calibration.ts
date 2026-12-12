@@ -254,15 +254,24 @@ function estimatePosture(
   const hips = averagePoints(
     [confident(points[11]), confident(points[12])].filter(isPoint),
   );
-  const knees = averagePoints(
-    [confident(points[13]), confident(points[14])].filter(isPoint),
-  );
   if (!shoulders || !hips) return 'standing';
   const horizontal = Math.abs(shoulders.x - hips.x);
   const vertical = Math.abs(shoulders.y - hips.y);
   if (horizontal > vertical * 1.2) return 'lying';
-  if (knees && Math.abs(knees.y - hips.y) < vertical * 0.8) return 'sitting';
-  return 'standing';
+  // A long torso alone can make a standing thigh look short. A seated
+  // thigh also has little vertical drop compared with its own lower leg.
+  // Require agreement from complete legs and never splice opposite sides.
+  let bentLeg = false;
+  for (const side of [0, 1]) {
+    const hip = confident(points[11 + side]);
+    const knee = confident(points[13 + side]);
+    const ankle = confident(points[15 + side]);
+    if (!hip || !knee || !ankle) continue;
+    const thigh = Math.abs(knee.y - hip.y);
+    if (thigh >= vertical * 0.8 || 2 * thigh >= ankle.y - knee.y) return 'standing';
+    bentLeg = true;
+  }
+  return bentLeg ? 'sitting' : 'standing';
 }
 
 function estimateEye(

@@ -743,7 +743,8 @@ if(BUILD_TESTING)
         "18_fixture_mapping_union|Fixture mapping union"
         "19_eye_visibility|Eye-origin reachability and direction"
         "20_sight_apertures|Narrow openings and blocker evidence"
-        "21_sight_uncertainty|Uncertain sight and bounded hold")
+        "21_sight_uncertainty|Uncertain sight and bounded hold"
+        "22_zone_posture|Delay policy for clear witnesses only")
     foreach(scenario_entry IN LISTS LUMEN_SCENARIOS)
         string(REPLACE "|" ";" scenario_fields "${scenario_entry}")
         list(GET scenario_fields 0 scenario)

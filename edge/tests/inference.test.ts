@@ -10,6 +10,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 import {brotliDecompressSync} from 'node:zlib';
+import {poseToWorld, solvePlanarCalibration} from '../services/calibration.js';
 import {
   decodeRtmoOutputs,
   prepareRtmoInput,
@@ -143,6 +144,24 @@ test(
     const actual = detections[0];
     const wanted = expected.detections[0];
     assert.ok(actual && wanted);
+    // A virtual 640 px camera at (2, 0.8, -0.9) looks along +Z.
+    // Exercise the same floor and raised-marker fit used by a property.
+    const markers = [];
+    for (const worldX of [1.3, 2.7]) {
+      for (const worldZ of [1.5, 4.8]) {
+        const scale = 900 / (worldZ + 0.9);
+        for (const worldY of [0, 1.4]) {
+          markers.push({worldX, worldY, worldZ,
+            imageX: 320 + scale * (worldX - 2), imageY: 320 + scale * (0.8 - worldY)});
+        }
+      }
+    }
+    const calibration = solvePlanarCalibration(markers, 0, [0, 0, 1]);
+    const observation = poseToWorld('golden-camera', 0, 0, actual, calibration);
+    assert.equal(observation?.posture, 'standing');
+    assert.ok(observation?.sight);
+    assert.equal(observation.sight.mode, 'reachable');
+    near(observation.sight.eye[1], 1.67, 0.03, 'eye height in the virtual survey');
     near(actual.score, wanted.score, expected.tolerance.score, 'score');
     for (let index = 0; index < 4; index += 1) {
       near(

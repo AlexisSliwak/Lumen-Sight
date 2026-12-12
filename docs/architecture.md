@@ -141,6 +141,15 @@ Filtering precedes fusion, so a mirror ghost or static-occluded observation
 cannot win confidence election or create an occupancy token. Dynamic carving
 is frame-local and can affect only `dynamic=true` obstacles. Demand arriving
 at an exact off deadline cancels the pending-off transition.
+
+The edge estimates posture from projected joints. A seated pose requires
+a bent leg with a reliable hip, knee and ankle on the same side. A second
+complete, straight leg takes precedence. This estimate affects the In view
+field of view and the zone timer. It cannot establish a clear ray by itself.
+Each zone remembers the longest posture delay among people with clear
+sightlines in the most recent frame that showed it. The first such ray stays
+on the display. The [scenario rules](scenario-reference.md) give the factors.
+
 Input time and delays use non-negative monotonic milliseconds. Deadlines that
 would overflow saturate at the signed 64-bit maximum. A restored token may carry
 a negative `entered_at_ms` offset in the new boot epoch to preserve its previous

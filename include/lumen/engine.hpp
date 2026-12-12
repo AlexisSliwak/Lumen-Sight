@@ -208,8 +208,6 @@ private:
         const Vec3& start, const Vec3& end, double errorM,
         bool legacy, const Obstacle* ignored = nullptr) const;
     [[nodiscard]] bool withinGaze(const Track& track, const Vec3& target) const;
-    [[nodiscard]] double offDelayMultiplier(
-        const Zone& zone, const std::vector<Track>& tracks) const;
     [[nodiscard]] FrameResult evaluate(Millis timeMs);
 };
 

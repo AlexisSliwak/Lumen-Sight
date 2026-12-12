@@ -53,6 +53,44 @@ test('pose floor contacts become anonymous world observations', () => {
   assert.equal(observation.actorHint, 'camera-1:5:0');
 });
 
+test('posture compares matched leg joints before lengthening a zone delay', () => {
+  const calibration = solvePlanarCalibration([
+    {imageX: 0, imageY: 0, worldX: 0, worldZ: 0},
+    {imageX: 640, imageY: 0, worldX: 6, worldZ: 0},
+    {imageX: 640, imageY: 640, worldX: 6, worldZ: 6},
+    {imageX: 0, imageY: 640, worldX: 0, worldZ: 6},
+  ], 0, [0, 0, 1]);
+  const joint = (x: number, y: number, confidence = 0.95) => ({x, y, confidence});
+  const points = Array.from({length: 17}, () => ({x: 0, y: 0, confidence: 0}));
+  const posture = () => poseToWorld('camera', 1, 0, {
+    score: 0.99, bounds: [0, 0, 640, 640], keypoints: points,
+  }, calibration)?.posture;
+  for (const side of [0, 1]) {
+    const x = 270 + side * 80;
+    points[5 + side] = joint(x, 140);
+    points[11 + side] = joint(x, 313);
+    points[13 + side] = joint(x, 443);
+    points[15 + side] = joint(x, 563);
+  }
+  assert.equal(posture(), 'standing', 'a long torso does not imply sitting');
+  points[13] = joint(270, 342);
+  assert.equal(posture(), 'standing', 'one raised knee during a step');
+  points[14] = joint(350, 342);
+  assert.equal(posture(), 'sitting');
+  points[14] = joint(350, 362);
+  points[16] = joint(350, 460);
+  assert.equal(posture(), 'standing', 'a thigh half the projected shin length is ambiguous');
+  points[14] = joint(350, 361);
+  assert.equal(posture(), 'sitting');
+  points[14] = joint(350, 361, 0.1);
+  assert.equal(posture(), 'sitting', 'one complete bent leg');
+  points[15] = joint(270, 563, 0.1);
+  assert.equal(posture(), 'standing', 'do not combine opposite knees and ankles');
+  points[5] = joint(100, 310);
+  points[6] = joint(125, 310);
+  assert.equal(posture(), 'lying');
+});
+
 test('pose projection rejects unusable geometry while explicit projection stays strict', () => {
   const calibration = solvePlanarCalibration([
     {imageX: 0, imageY: 0, worldX: 0, worldZ: 0},
