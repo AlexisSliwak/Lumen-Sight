@@ -7,6 +7,7 @@ on:
       - "edge/**"
       - "cloud-worker/**"
       - "scripts/ci/smoke-worker.sh"
+      - "scripts/ci/smoke-rtsp.sh"
       - "scripts/stage-inference-runtime.sh"
       - "packaging/patches/onnxruntime-node*.patch"
       - "include/**"
@@ -86,6 +87,9 @@ jobs:
           cache-from: type=gha,scope=edge-${{ matrix.architecture }}
           cache-to: type=gha,scope=edge-${{ matrix.architecture }},mode=max
           tags: lumensight-edge-smoke:${{ matrix.architecture }}
+      - name: Check real-time camera startup on the native runner
+        if: matrix.architecture == 'amd64'
+        run: bash scripts/ci/smoke-rtsp.sh lumensight-edge-smoke:amd64
       - name: Smoke test local API
         shell: bash
         run: |

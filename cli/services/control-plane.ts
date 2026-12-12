@@ -1216,6 +1216,9 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     }
     const binding = await this.#requiredLocalBinding(id);
     let edgeHome = await this.#localHome(binding, id);
+    // Registration advances the catalog exactly once. An existing camera,
+    // including a retry after a failed bind, uses the current catalog.
+    const catalogRevision = cloudHome.configRevision + (camera ? 0 : 1);
     if (!camera) {
       camera = await this.#request<CameraStatus>(`/homes/${id}/cameras`, {
         method: 'POST',
@@ -1228,10 +1231,21 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         },
         mutation: true,
       });
-      // A ready edge may already have consumed the catalog sync. Either its
-      // old or new revision is valid because local secret binding does not
-      // mutate the authoritative configuration revision.
       edgeHome = await this.#localHome(binding, id);
+    }
+    // Allow home.sync to arrive before sending credentials. Never adopt a
+    // later revision on the operator's behalf or replay a rejected binding.
+    for (const delay of [40, 120, 360, 1080]) {
+      if (edgeHome.configRevision >= catalogRevision) break;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      edgeHome = await this.#localHome(binding, id);
+    }
+    if (edgeHome.configRevision !== catalogRevision) {
+      throw new ControlPlaneError(
+        409,
+        'revision_conflict',
+        'Refresh the property and confirm the controller has synced before binding the camera source.',
+      );
     }
     if (
       (camera.sourceKind === 'onvif' &&

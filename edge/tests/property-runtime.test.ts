@@ -11,6 +11,7 @@ import {materializeActiveWorld, prepareActiveWorld} from '../services/active-wor
 import {AuthoredWorldService} from '../services/authored-world.js';
 import {CloudLink} from '../services/cloud.js';
 import {EdgeCommandRouter} from '../services/edge-command-router.js';
+import {OnvifClient} from '../services/onvif.js';
 import {SecretStore} from '../services/secret-store.js';
 import {EdgeStore} from '../services/store.js';
 import {WorldCache} from '../services/world-cache.js';
@@ -33,6 +34,9 @@ const markers = [
   {imageX: 300, imageY: 200, worldX: 3, worldZ: 1, worldY: 1},
   {imageX: 100, imageY: 400, worldX: 1, worldZ: 3, worldY: 1},
 ];
+const calibrationCommand = {camera_id: 'cam', floor_y: 0, forward_world: [0, 0, 1],
+  correspondences: markers.map(point => ({image_x: point.imageX, image_y: point.imageY,
+    world_x: point.worldX, world_z: point.worldZ, ...('worldY' in point ? {world_y: point.worldY} : {})}))};
 const source = {cameraId: 'cam', kind: 'rtsp' as const, name: 'Camera',
   address: 'rtsp://operator:secret@private-camera.invalid/live?token=private-query'};
 const off = {entityId: 'light.desk', name: 'Desk', reportedState: 'off' as const, connected: true, observedAt: 1};
@@ -277,6 +281,52 @@ test('promotion rechecks local credentials even after successful calibration and
   assert.deepEqual(commands, []);
 });
 
+test('adding another catalog camera preserves the real RTSP binding and calibration across restart', async t => {
+  const {bind, runtime, path, secrets} = fixture(t);
+  const first = await bind();
+  await runtime.calibrateCamera('home', 'cam', markers, 0, [1, 0, 0], 'fitted-survey', 0);
+  const fit = runtime.calibration('home', 'cam');
+  assert.ok(fit?.vertical);
+  const catalog = [
+    {id: 'cam', source_kind: 'rtsp', profile: 'manual', calibrated: true},
+    {id: 'other', source_kind: 'onvif', profile: 'T', calibrated: true},
+  ];
+  for (const entries of [catalog, catalog.toReversed()]) {
+    await runtime.syncCatalog('home', entries, []);
+    assert.deepEqual(runtime.calibration('home', 'cam'), fit);
+    assert.equal(runtime.camera('home', 'cam')?.secretRef, first.secretRef);
+    assert.equal(runtime.camera('home', 'cam')?.profileToken, undefined);
+    assert.equal(runtime.camera('home', 'other')?.profileToken, undefined);
+    assert.equal(runtime.camera('home', 'other')?.calibrated, false);
+  }
+  const reopened = new EdgeStore(path);
+  const restored = new EdgeRuntime({edgeId: 'writer', store: reopened, secrets});
+  try {
+    assert.deepEqual(restored.calibration('home', 'cam'), fit);
+  } finally {restored.stop(); reopened.close();}
+});
+
+test('catalog labels cannot replace the selected ONVIF token or transfer a fit to another source kind', async t => {
+  const {runtime} = fixture(t);
+  t.mock.method(OnvifClient.prototype, 'profiles', async () => [
+    {token: 'hardware-stream-3', name: 'Low resolution', profile: 'T'},
+  ]);
+  await runtime.connectCamera('home', {
+    cameraId: 'cam', name: 'Camera', kind: 'onvif', address: 'https://camera.invalid/onvif',
+    username: 'fixture', password: 'local', profileToken: 'hardware-stream-3',
+  }, 'online-binding', 0);
+  await runtime.calibrateCamera('home', 'cam', markers, 0, [1, 0, 0], 'fitted-survey', 0);
+  const fit = runtime.calibration('home', 'cam');
+  assert.ok(fit?.vertical);
+  await runtime.syncCatalog('home', [{id: 'cam', source_kind: 'onvif', profile: 'T', calibrated: true}], []);
+  assert.equal(runtime.camera('home', 'cam')?.profileToken, 'hardware-stream-3');
+  assert.deepEqual(runtime.calibration('home', 'cam'), fit);
+  await runtime.syncCatalog('home', [{id: 'cam', source_kind: 'rtsp', profile: 'manual', calibrated: true}], []);
+  assert.equal(runtime.camera('home', 'cam')?.profileToken, undefined);
+  assert.equal(runtime.calibration('home', 'cam'), undefined);
+  assert.ok(runtime.activationBlockers('home').includes('camera_calibration_incomplete'));
+});
+
 test('calibration requires a local binding, a matching source generation and measured height for active sight', async t => {
   const {runtime, bind, store, secrets} = fixture(t);
   const catalog = [{id: 'cam', source_kind: 'rtsp', calibrated: true, state: 'online'}];
@@ -304,12 +354,48 @@ test('calibration requires a local binding, a matching source generation and mea
   assert.equal(store.home('home')?.configRevision, 1);
 });
 
+test('a queued catalog snapshot preserves a fit applied before its receipt reached the coordinator', async t => {
+  const {bind, runtime, send} = fixture(t);
+  await bind();
+  const queued = {source_kind: 'rtsp', profile: 'manual', calibrated: false, calibration_status: 'queued'};
+  const snapshot = {
+    home: {id: 'home', name: 'Property', lifecycle: 'shadow', config_revision: 2, world_revision: 0},
+    cameras: [{id: 'cam', ...queued}, {id: 'other', ...queued}],
+    lights: [],
+  };
+  const solved = await send('camera.calibrate', 'apply-local-fit', 0, calibrationCommand);
+  assert.equal(solved.ok, true);
+  const fit = runtime.calibration('home', 'cam');
+  assert.ok(fit?.vertical);
+  for (let attempt = 0; attempt < 2; ++attempt) {
+    const result = await send('home.sync', 'queued-camera-catalog', 2, snapshot);
+    assert.equal(result.ok, true);
+    assert.equal(result.config_revision, 2);
+    assert.deepEqual(runtime.calibration('home', 'cam'), fit);
+    assert.equal(runtime.camera('home', 'cam')?.eyeCalibrated, true);
+    assert.equal(runtime.calibration('home', 'other'), undefined);
+  }
+  await runtime.connectCamera('home', {...source, address: 'rtsp://replacement.invalid/live'},
+    'replace-camera-source', 2);
+  await runtime.syncCatalog('home', snapshot.cameras, []);
+  assert.equal(runtime.calibration('home', 'cam'), undefined);
+  assert.equal(runtime.camera('home', 'cam')?.calibrated, false);
+});
+
+test('an explicit uncalibrated catalog still clears a previous fit', async t => {
+  const {bind, runtime} = fixture(t);
+  await bind();
+  await runtime.calibrateCamera('home', 'cam', markers, 0, [1, 0, 0], 'survey-camera', 0);
+  assert.ok(runtime.calibration('home', 'cam'));
+  await runtime.syncCatalog('home', [{id: 'cam', source_kind: 'rtsp', calibrated: false}], []);
+  assert.equal(runtime.calibration('home', 'cam'), undefined);
+  assert.equal(runtime.camera('home', 'cam')?.calibrated, false);
+});
+
 test('cloud receipt projections protect new and replayed camera records and reconcile one failed revision', async t => {
   const {bind, send, store, runtime} = fixture(t);
   const camera = await bind();
-  const calibration = {camera_id: 'cam', floor_y: 0, forward_world: [0, 0, 1],
-    correspondences: markers.map(point => ({image_x: point.imageX, image_y: point.imageY,
-      world_x: point.worldX, world_z: point.worldZ, ...('worldY' in point ? {world_y: point.worldY} : {})}))};
+  const calibration = calibrationCommand;
   const solved = await send('camera.calibrate', 'cloud-calibrate', 0, calibration);
   assert.equal(solved.ok, true);
   assert.equal(solved.config_revision, 1);

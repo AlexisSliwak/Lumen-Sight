@@ -88,6 +88,12 @@ and the platform service step fails after eight minutes if a process hangs.
 
 [Release LumenSight](../.github/workflows/release.yml) calls native and
 service CI, mobile builds, model and image tests and the installer matrix.
+The native Linux x64 image check starts an isolated 5 fps H.264 stream and
+requires the packaged controller to decode a frame within three seconds.
+It also checks that a higher sampling limit never repeats a video frame.
+To repeat it with a local controller image, run
+`bash scripts/ci/smoke-rtsp.sh IMAGE`. Docker needs the pinned MediaMTX
+image. The test publishes no ports and uses no physical camera.
 The workflow checks the current default branch before publishing versioned
 containers. It reserves a new Git tag, uploads a draft and checks every asset
 against the returned SHA-256 digest before publishing. Container aliases

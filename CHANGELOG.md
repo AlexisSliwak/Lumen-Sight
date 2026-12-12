@@ -17,6 +17,8 @@
 - Pair controllers with a specific property. Review readiness and requested
   versus applied modes before activating. Use the protected local pause if
   the coordinator is unreachable.
+- Concurrent Studio and model editor session writes now retry temporary
+  Windows file sharing conflicts without repeating an account change.
 
 ### Lighting and mapping
 
@@ -24,6 +26,12 @@
   and elevated points. Reachable tests estimated eye-to-volume visibility.
   In view also requires a measured viewing direction. Use Shadow to verify
   sightlines in the actual room before enabling automation.
+- Wait for the controller to apply the camera catalog before binding a private
+  stream. Keep existing calibrations when adding another camera.
+  Reduce decoder buffering so a 5 fps feed can start before the
+  controller marks it offline. Sample each actual camera frame at most once.
+  Limit RTMO threads on the controller and the optional inference worker to
+  keep frame processing responsive.
 - Keep usable observations when a camera fails. A healthy peer can still
   prove visibility. Incomplete coverage cannot confirm an empty scene or
   extend the uncertainty hold indefinitely.

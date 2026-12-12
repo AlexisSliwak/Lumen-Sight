@@ -303,7 +303,9 @@ read-only.
 
 ## 9. Commission cameras and finalize lights
 
-In **Cameras**, use **Discover cameras** and **Bind authored camera**. Supply the authored ID, real ONVIF or RTSP address, and required credentials. Choose the profile or allow automatic selection. ONVIF requests have a 10-second deadline and a 4 MiB response limit. Use **Calibrate** to request a local 640 × 640 still. Enter at least four floor correspondences and three measured points above the floor for eye-height calibration. Each row contains image X Y in pixels, world X Z in metres and the optional elevation Y. Supply floor height and the camera forward vector. Choose **reachable** for unobstructed eye-to-zone paths or **in_view** to also require measured viewing direction. Reopen **Cameras** to check reported health and calibration.
+In **Cameras**, use **Discover cameras** and **Bind authored camera**. Supply the authored ID, real ONVIF or RTSP address, and required credentials. Choose the profile or allow automatic selection. ONVIF requests have a 10-second deadline and a 4 MiB response limit. If the catalog and controller revisions differ, refresh the property and check the camera ID before retrying the binding.
+
+Use **Calibrate** to request a local 640 × 640 still. Enter at least four floor correspondences and three measured points above the floor for eye-height calibration. Each row contains image X Y in pixels, world X Z in metres and the optional elevation Y. Supply floor height and the camera forward vector. Choose **reachable** for unobstructed eye-to-zone paths or **in_view** to also require measured viewing direction. Reopen **Cameras** to check reported health and calibration.
 
 In **Lights → Manage fixture**, confirm indoor or outdoor classification and use **Assign zones** to select published zones. Enable management explicitly. Outdoor inferred occupancy and per-camera cloud inference require separate Owner consent.
 

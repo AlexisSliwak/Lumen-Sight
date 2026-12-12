@@ -289,8 +289,20 @@ The camera ID is the authored world ID. If it is missing from the home catalog,
 the desktop service first registers that ID plus a display name, inferred ONVIF/RTSP kind,
 and T/S/manual profile through the cloud configuration API. The control plane
 sends a catalog sync, not a credential-bearing connect command. Binding the
-private source on the edge does not independently advance
-`config_revision`; the cloud catalog mutation owns that revision.
+private source on the edge leaves `config_revision` unchanged. The desktop
+waits briefly for the controller to reach the exact catalog revision before
+sending credentials. An earlier or later revision stops the bind. Refresh the
+property and confirm the camera ID before retrying. The desktop reuses an
+existing catalog entry on retry. The T, S and manual labels describe the
+source type in the catalog. Only the local camera binding supplies an ONVIF
+stream token. Synchronizing a catalog must preserve this token, its absence
+on a manual RTSP source, and the matching calibration.
+
+A catalog queued behind a calibration can still say `calibration_status: queued`
+when the controller has already committed the fit. The controller preserves
+that fit only if the local source fingerprint and calibration ID still match
+and the reprojection checks pass. Pending status alone cannot calibrate a
+camera. An explicit uncalibrated update outside that window clears the fit.
 
 Stdin is one bounded JSON object containing `source_address` and optional
 `username`, `password`, and `profile_token`. It goes directly to

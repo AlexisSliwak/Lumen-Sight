@@ -258,9 +258,13 @@ Downloads admit at most 64 MiB and upload receipts at most 64 KiB; HTTP errors
 and oversized responses cancel the remaining response body.
 
 The desktop service and native model editor coordinate protected session reads and updates with
-the same per-session filesystem lock. Contention fails after ten seconds;
-recovery removes only a verified dead owner's marker, never a live or unknown
-owner's lock. Authentication generations and conditional token updates prevent
+the same per-session filesystem lock. Contention fails after ten seconds.
+Recovery removes a marker only after verifying its owner has exited. The desktop
+service checks for a live owner before attempting an atomic rename, which is
+still the only way to acquire the lock. It retries Windows sharing conflicts
+during acquisition and retries cleanup up to three times without replaying
+the session update.
+Authentication generations and conditional token updates prevent
 delayed sign-in, refresh, or binding replies from overwriting newer account
 choices. Both clients must be upgraded together to participate in this protocol.
 Each Keychain/Secret Service save uses a fresh credential reference and publishes
@@ -379,13 +383,24 @@ The decoder assembles each RGB frame without repeatedly copying the received
 prefix. Under overload it reuses buffers only from dropped, unconsumed frames;
 frames already delivered to inference retain their bytes. Decoder input-pipe
 failures reject the camera stream instead of terminating the edge process.
-The default camera pipeline decodes a low-resolution stream at 5 fps. Frames
-are normalized into 200 ms fusion epochs. Known late epochs are rejected before
-inference, with another check after asynchronous processing. Each epoch retains
-the latest complete frame from each camera, including empty frames, so buffered
-arrivals cannot count the same camera twice. RTMO
-keypoints supply anonymous body pose. Ankle contact anchors tracking and
-portal crossings. The live oracle uses `OBS2` with an independently measured
+The default camera pipeline samples a low-resolution stream at up to 5 fps.
+Sampling starts at the first decoded timestamp. A slower camera contributes
+only its actual frames. The sampler never duplicates one to fill a gap. Both
+FFmpeg input layers use a 300 ms analysis window and a two-frame rate probe.
+Single-threaded decoding avoids buffering a host-dependent number of frames
+before the first observation. The controller retries a silent 5 fps feed after
+three seconds. These settings do not change the freshness of a decoded frame.
+Frames are normalized into 200 ms fusion epochs. The supervisor rejects late
+epochs before inference and checks again after asynchronous processing. Each
+epoch retains the latest complete frame from each camera, including empty
+frames, so buffered arrivals cannot count the same camera twice.
+
+On both the controller and the optional worker, each RTMO session uses up to
+four CPU threads for individual operations, capped by the parallelism available
+to Node. This keeps a large host from allocating a full set of model threads
+inside a small service container. RTMO keypoints supply anonymous body pose.
+Ankle contact anchors tracking and portal crossings. The live oracle uses
+`OBS2` with an independently measured
 eye point and a per-axis error bound of at most 0.25 m, or explicit unknown
 sight. Reachable checks a direct path to the zone regardless of head bearing.
 In view also checks range and the observed head-direction cone. This is an

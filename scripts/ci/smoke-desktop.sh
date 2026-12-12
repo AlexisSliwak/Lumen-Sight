@@ -10,10 +10,12 @@ stage="$work/LumenSight Smoke"
 mkdir "$stage"
 name=LumenSight
 if [[ ${LUMEN_RELEASE_TAG:-} == *-nightly.* ]]; then name='LumenSight Nightly'; fi
+launcher=$(dirname -- "$0")/../../desktop/tests/run-electron.mjs
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     7z.exe x -bd -y "-o$(cygpath -aw "$stage")" "${archives[0]}" >/dev/null
-    # Node needs a native path even when MSYS argument conversion is disabled.
+    # Node needs both paths in native form when MSYS conversion is disabled.
+    launcher=$(cygpath -am "$launcher")
     app=$(cygpath -am "$stage/$name/LumenSight.exe") ;;
   Darwin)
     ditto -x -k "${archives[0]}" "$stage"
@@ -29,7 +31,6 @@ case "$(uname -s)" in
   *) echo 'Unsupported desktop platform.' >&2; exit 2 ;;
 esac
 test -x "$app"
-launcher=$(dirname -- "$0")/../../desktop/tests/run-electron.mjs
 if [[ $(uname -s) == Linux && -z ${DISPLAY:-} ]]; then
   xvfb-run -a node "$launcher" "$app" --desktop-smoke-test
 else

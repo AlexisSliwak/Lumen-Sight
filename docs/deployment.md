@@ -263,7 +263,10 @@ In **LumenSight → Account → Change server**, enter the verified HTTPS addres
   `connect-local` command and phone mapping both require HTTPS.
 
 `edge/Dockerfile` runs as UID/GID 1200 and includes the native deterministic
-oracle. It verifies the model before starting.
+oracle. It verifies the model before starting. Both the controller and the
+optional worker limit each RTMO operation to the smaller of four threads or
+the CPU parallelism visible to Node. Test camera health and sight latency
+with all planned streams running before activating a property.
 
 Download the upstream RTMO archive named in `models/manifest.json`, extract its
 `end2end.onnx` as `rtmo-s-body7-640.onnx`, and verify:
@@ -461,6 +464,13 @@ only sanitized camera, edge endpoint, and connection state. If the authored
 camera ID is absent from the cloud catalog, `connect` first adds its ID, name,
 source kind, and profile without the source address or credentials. The edge
 binding is local state and does not create an extra configuration revision.
+The desktop waits for the controller to apply the catalog change. If the
+revisions still differ, refresh the property and verify the camera ID before
+retrying. The source stays on the desktop until the revisions match.
+Adding another camera preserves previously confirmed local stream tokens.
+If an existing controller already reports incomplete calibration, switch to
+Shadow, confirm the bound source and repeat the survey for that camera.
+A changed source always needs fresh calibration.
 
 ### Camera and Home Assistant network policy
 

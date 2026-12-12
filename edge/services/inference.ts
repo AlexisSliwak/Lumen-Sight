@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {createReadStream} from 'node:fs';
+import {availableParallelism} from 'node:os';
 import type {InferenceSession, Tensor} from 'onnxruntime-node';
 import type {PoseDetection, PoseKeypoint, RawVideoFrame} from '../types.js';
 
@@ -57,6 +58,8 @@ export class RtmoInference implements PoseInference {
     const session = await runtime.InferenceSession.create(options.modelPath, {
       executionProviders: ['cpu'],
       graphOptimizationLevel: 'all',
+      // A host-sized pool can starve the decoder and control loop under a CPU quota.
+      intraOpNumThreads: Math.min(4, availableParallelism()),
     });
     const inputName = options.inputName ?? session.inputNames[0];
     if (!inputName) throw new Error('RTMO model exposes no input tensor.');

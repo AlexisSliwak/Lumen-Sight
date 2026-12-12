@@ -1034,7 +1034,7 @@ test('local edge binding is home-scoped, persisted privately, and preferred for 
   );
 });
 
-test('camera connect registers a missing authored ID without sending its secret to cloud', async () => {
+async function cameraRegistration(localRevisions: number[], existing = false) {
   const root = await mkdtemp(join(tmpdir(), 'lumen-camera-authoring-'));
   roots.push(root);
   const sessions = new SessionStore(
@@ -1061,6 +1061,7 @@ test('camera connect registers a missing authored ID without sending its secret 
     url: string;
     method: string;
     body?: string;
+    revision: string | null;
   }> = [];
   const camera = {
     id: 'camera.world-entry',
@@ -1083,6 +1084,7 @@ test('camera connect registers a missing authored ID without sending its secret 
     const request = {
       url,
       method: init.method ?? 'GET',
+      revision: new Headers(init.headers).get('If-Config-Revision'),
       ...(typeof init.body === 'string' ? {body: init.body} : {}),
     };
     requests.push(request);
@@ -1102,7 +1104,7 @@ test('camera connect registers a missing authored ID without sending its secret 
     }
     if (url.endsWith('/api/v2/homes/home-1/cameras')) {
       if (request.method === 'POST') return jsonResponse(camera, 201);
-      return jsonResponse({cameras: []});
+      return jsonResponse({cameras: existing ? [camera] : []});
     }
     if (url === 'https://edge.example.test:7341/api/v2/homes') {
       return jsonResponse({
@@ -1111,7 +1113,7 @@ test('camera connect registers a missing authored ID without sending its secret 
           name: 'Home',
           lifecycle: 'draft',
           world_revision: 1,
-          config_revision: 5,
+          config_revision: localRevisions.shift() ?? 5,
           event_sequence: 2,
         }],
       });
@@ -1120,6 +1122,9 @@ test('camera connect registers a missing authored ID without sending its secret 
       url ===
       'https://edge.example.test:7341/api/v2/homes/home-1/cameras/connect'
     ) {
+      if (request.revision !== (existing ? '5' : '6')) {
+        return jsonResponse({error: {code: 'revision_conflict'}}, 409);
+      }
       return jsonResponse({id: camera.id, state: 'offline'}, 201);
     }
     return jsonResponse({error: {code: 'not_found'}}, 404);
@@ -1129,7 +1134,7 @@ test('camera connect registers a missing authored ID without sending its secret 
     sessionStore: sessions,
     fetchImplementation: fakeFetch,
   });
-  const connected = await client.connectCamera(
+  const connect = () => client.connectCamera(
     'camera.world-entry',
     {
       sourceAddress: 'rtsps://operator:private@camera.lan/low',
@@ -1140,7 +1145,14 @@ test('camera connect registers a missing authored ID without sending its secret 
     },
     'home-1',
   );
+  return {requests, connect};
+}
+
+test('camera connect registers a missing authored ID without sending its secret to cloud', async () => {
+  const {requests, connect} = await cameraRegistration([5, 5, 6]);
+  const connected = await connect();
   assert.equal(connected.camera.id, 'camera.world-entry');
+  assert.equal(requests.filter(request => request.url.endsWith('/cameras/connect')).length, 1);
   const cloudAuthor = requests.find(
     (request) =>
       request.url ===
@@ -1160,7 +1172,30 @@ test('camera connect registers a missing authored ID without sending its secret 
   );
   assert.match(localBind?.body ?? '', /camera\.lan/u);
   assert.match(localBind?.body ?? '', /private/u);
+  assert.equal(localBind?.revision, '6');
 });
+
+test('camera connect resumes an existing catalog entry only after the controller catches up', async () => {
+  const {requests, connect} = await cameraRegistration([4, 5], true);
+  await connect();
+  const posts = requests.filter(request => request.method === 'POST');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0]?.revision, '5');
+  assert.ok(posts[0]?.url.endsWith('/cameras/connect'));
+});
+
+for (const [reason, revisions] of [
+  ['a concurrent change', [5, 7]],
+  ['a controller that never applies the catalog', [5, 5]],
+] as const) {
+  test('camera connect keeps credentials on this device after ' + reason, async () => {
+    const {requests, connect} = await cameraRegistration([...revisions]);
+    await assert.rejects(connect, {statusCode: 409, code: 'revision_conflict'});
+    assert.equal(requests.filter(request => request.method === 'POST').length, 1);
+    assert.equal(requests.some(request => request.url.endsWith('/cameras/connect')), false);
+    assert.ok(requests.every(request => !request.body?.includes('private')));
+  });
+}
 
 test('local edge binding rejects non-HTTPS origins, wrong homes, and Viewer access', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lumen-local-edge-denials-'));

@@ -402,10 +402,12 @@ export class EdgeRuntime {
       if (sourceKind !== 'rtsp' && sourceKind !== 'onvif') throw new Error('Unknown camera source kind.');
       const local = previous && paired(previous) && previous.sourceKind === sourceKind ? previous : undefined;
       const fit = local ? this.#store.calibration(homeId, id) : undefined;
-      const calibrated = Boolean(local && currentCalibration(local, fit) && source.calibrated === true);
+      // A snapshot queued immediately after calibration can predate our
+      // receipt. Only a matching, locally committed fit can survive that race.
+      const pending = source.calibrated === false && source.calibration_status === 'queued';
+      const calibrated = Boolean(local && currentCalibration(local, fit) && (source.calibrated === true || pending));
       const allowed = source.cloud_inference_enabled === true;
       const consentChanged = allowed !== previous?.cloudFallbackAllowed;
-      const profile = local?.profileToken ?? wireOptionalString(source, 'profile');
       const sampleFps = wireNumber(source, 'inference_fps', 5);
       if (sampleFps <= 0 || sampleFps > 60) throw new Error('Invalid camera inference frame rate.');
       if (previous && !calibrated) this.#store.removeCamera(homeId, id);
@@ -416,7 +418,9 @@ export class EdgeRuntime {
         sourceKind,
         sourceAddress: local?.sourceAddress ?? '',
         secretRef: local?.secretRef ?? `unpaired-${id}`,
-        ...(profile ? {profileToken: profile} : {}),
+        // Only local camera discovery supplies a device stream token. Preserve
+        // the exact local identity used to validate the calibration.
+        ...(local?.profileToken ? {profileToken: local.profileToken} : {}),
         state: local?.state ?? 'offline',
         calibrated,
         ...(calibrated && local?.calibrationId ? {calibrationId: local.calibrationId} : {}),
@@ -1800,14 +1804,6 @@ function wireString(
   if (typeof result === 'string' && result.length > 0) return result;
   if (fallback !== undefined) return fallback;
   throw new Error(`${key} is required in the synchronized catalog.`);
-}
-
-function wireOptionalString(
-  value: Record<string, unknown>,
-  key: string,
-): string | undefined {
-  const result = value[key];
-  return typeof result === 'string' && result.length > 0 ? result : undefined;
 }
 
 function wireNumber(

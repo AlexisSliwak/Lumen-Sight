@@ -123,6 +123,111 @@ const signedInSession = {
   },
 } as const;
 
+for (const phase of ['inspect', 'reap', 'marker', 'release'] as const) {
+  test(`session lock survives a Windows sharing violation during ${phase} without replaying the update`, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'lumen-session-sharing-'));
+    roots.push(root);
+    const path = join(root, 'session.json');
+    const lock = path + '.lock';
+    const store = new SessionStore(path, new MemorySecretService());
+    const denied = async () => {
+      throw Object.assign(new Error('Sharing violation'), {code: 'EPERM'});
+    };
+    if (phase === 'inspect' || phase === 'reap') {
+      // Windows rejects a directory rename over an empty lock. POSIX can
+      // replace it, so model the same contention on every test host.
+      await filesystem.mkdir(lock);
+      t.mock.method(filesystem, 'rename').mock.mockImplementationOnce(denied);
+    }
+    const failure = phase === 'inspect'
+      ? t.mock.method(filesystem, 'readdir')
+      : phase === 'marker'
+        ? t.mock.method(filesystem, 'unlink')
+        : t.mock.method(filesystem, 'rmdir');
+    failure.mock.mockImplementationOnce(denied);
+    syncBuiltinESMExports();
+    let calls = 0;
+    try {
+      await store.update(signedInSession.endpoint, current => {
+        calls++;
+        return {...current, selectedHomeId: 'home-1'};
+      });
+      assert.ok(failure.mock.callCount() >= 1);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.equal(calls, 1);
+    await assert.rejects(stat(lock), {code: 'ENOENT'});
+    assert.equal((await store.load(signedInSession.endpoint)).selectedHomeId, 'home-1');
+  });
+}
+
+test('a timed out contender preserves a live or unknown session owner', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-session-contended-'));
+  roots.push(root);
+  const path = join(root, 'session.json');
+  const lock = path + '.lock';
+  const store = new SessionStore(path, new MemorySecretService());
+  await filesystem.mkdir(lock);
+  let clock = 0;
+  t.mock.method(performance, 'now', () => clock += 10_000);
+  for (const owner of [`owner-${process.pid}-00000000-0000-4000-8000-000000000123`, 'unknown-owner']) {
+    const marker = join(lock, owner);
+    await writeFile(marker, 'preserve');
+    await assert.rejects(store.update(signedInSession.endpoint, () => {
+      throw new Error('An update ran without lock ownership.');
+    }), /busy in another process/u);
+    assert.equal(await readFile(marker, 'utf8'), 'preserve');
+    assert.deepEqual(await filesystem.readdir(root), ['session.json.lock']);
+    await filesystem.unlink(marker);
+  }
+});
+
+test('persistent sharing violations stop cleanup without replaying a committed update', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-session-busy-'));
+  roots.push(root);
+  const path = join(root, 'session.json');
+  const store = new SessionStore(path, new MemorySecretService());
+  const busy = t.mock.method(filesystem, 'rmdir', async () => {
+    throw Object.assign(new Error('Directory busy'), {code: 'EBUSY'});
+  });
+  syncBuiltinESMExports();
+  let calls = 0;
+  try {
+    await assert.rejects(store.update(signedInSession.endpoint, current => {
+      calls++;
+      return {...current, selectedHomeId: 'home-1'};
+    }), {code: 'EBUSY'});
+    assert.equal(busy.mock.callCount(), 4);
+  } finally {
+    busy.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(calls, 1);
+  assert.equal((await store.load(signedInSession.endpoint)).selectedHomeId, 'home-1');
+});
+
+test('session cleanup propagates an unexpected filesystem error without deleting another marker', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-session-io-'));
+  roots.push(root);
+  const path = join(root, 'session.json');
+  const store = new SessionStore(path, new MemorySecretService());
+  const marker = join(path + '.lock', 'unknown-owner');
+  const mocked = t.mock.method(filesystem, 'rmdir', async () => {
+    await writeFile(marker, 'preserve');
+    throw Object.assign(new Error('Storage failure'), {code: 'EIO'});
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(store.save(signedInSession), {code: 'EIO'});
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(await readFile(marker, 'utf8'), 'preserve');
+});
+
 test('immutable provider publication preserves the current secret on failure and orphan writes', async (context) => {
   const root = await mkdtemp(join(tmpdir(), 'lumen-provider-publication-'));
   roots.push(root);

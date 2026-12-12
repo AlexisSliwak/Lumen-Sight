@@ -5,6 +5,7 @@ import {
 import {createReadStream} from 'node:fs';
 import {once} from 'node:events';
 import type {IncomingMessage, ServerResponse} from 'node:http';
+import {availableParallelism} from 'node:os';
 import {InferenceSession, Tensor} from 'onnxruntime-node';
 import {decryptFrame} from './frame-crypto.js';
 import {AdmissionError, WorkerAdmission} from './admission.js';
@@ -57,6 +58,8 @@ async function main(stop: AbortSignal): Promise<void> {
   const session = await InferenceSession.create(modelPath, {
     executionProviders: ['cpu'],
     graphOptimizationLevel: 'all',
+    // Match the edge's bounded CPU pool for the same single-frame RTMO graph.
+    intraOpNumThreads: Math.min(4, availableParallelism()),
   });
   try {
     if (!stop.aborted) await serve(session, privateKey, stop);

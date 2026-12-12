@@ -20,6 +20,11 @@ export interface DecoderDiagnostic {
   readonly message: string;
 }
 
+// The concat demuxer and its RTSP child both probe the live stream. Keep
+// both windows short so a 5 fps camera delivers frames before the watchdog.
+const probeMicroseconds = '300000';
+const probeFrameCount = '2';
+
 export class FfmpegDecoder {
   readonly #cameraId: string;
   readonly #url: string;
@@ -64,17 +69,35 @@ export class FfmpegDecoder {
     let sequence = 0;
 
     const input = privateFfmpegInput(this.#url, this.#options.transport);
+    const {fps, width, height} = this.#options;
+    // Camera timestamps can predate this connection. Anchor the first frame
+    // at zero and take at most one real observation per sampling interval.
+    // A constant-rate converter would repeat old frames through input gaps.
+    const filters = [
+      'setpts=PTS-STARTPTS',
+      `select='isnan(prev_selected_t)+gt(floor(t*${fps}+0.5),floor(prev_selected_t*${fps}+0.5))'`,
+      `scale=${width}:${height}:force_original_aspect_ratio=decrease`,
+      'format=rgb24',
+      `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`,
+    ];
     const child = spawn(this.#options.ffmpegPath, [
       '-hide_banner',
       '-loglevel', 'warning',
       '-protocol_whitelist', 'file,pipe,crypto,data,http,https,tcp,tls,udp,rtp,rtsp',
       '-f', 'concat',
       '-safe', '0',
+      '-analyzeduration', probeMicroseconds,
+      '-fpsprobesize', probeFrameCount,
+      // Automatic frame threading can buffer seconds of video on large hosts.
+      '-threads', '1',
+      '-filter_threads', '1',
       '-i', 'pipe:3',
       '-an',
-      '-vf', `fps=${this.#options.fps},scale=${this.#options.width}:${this.#options.height}:force_original_aspect_ratio=decrease,format=rgb24,pad=${this.#options.width}:${this.#options.height}:(ow-iw)/2:(oh-ih)/2`,
+      '-vf', filters.join(','),
+      '-fps_mode', 'passthrough',
       '-pix_fmt', 'rgb24',
       '-f', 'rawvideo',
+      '-threads', '1',
       'pipe:1',
     ], {stdio: ['ignore', 'pipe', 'pipe', 'pipe']});
     const stdout = child.stdout;
@@ -184,6 +207,8 @@ export function privateFfmpegInput(
   return [
     'ffconcat version 1.0',
     `file '${escaped}'`,
+    `option analyzeduration ${probeMicroseconds}`,
+    `option fpsprobesize ${probeFrameCount}`,
     `option rtsp_transport ${transport}`,
     '',
   ].join('\n');
