@@ -30,9 +30,10 @@ The standalone development Compose stack exposes only loopback HTTP.
 ## 1. Check prerequisites
 
 Use Bash from the repository root. On Windows, use WSL for Linux builds with
-Linux tools and a graphical session. Windows CI runs the same Bash scripts
-with native build tools. Node 24, pnpm 11.5.1 and Git are required for a
-source build. Linux sign-in requires `secret-tool` and an unlocked Secret
+Linux tools and a graphical session. For a native Windows build, use Git Bash
+with CMake and the Visual Studio C++ desktop workload. The launcher detects
+x64 and ARM64. On x64 it uses MinGW if both `mingw32-make` and `g++` are
+on the path. Node 24, pnpm 11.5.1 and Git are required for a source build. Linux sign-in requires `secret-tool` and an unlocked Secret
 Service collection. The Electron sandbox requires a supported desktop session.
 Linux verification uses GTK 3, NSS, OpenSSL, `secret-tool`, `dbus-run-session`,
 `gnome-keyring-daemon` and Xvfb for a headless run. The account test creates
@@ -86,6 +87,13 @@ development `pnpm dev` rebuilds the services and Electron before launching.
 On Linux, a fresh graphical build uses Autoconf, Automake, Autoconf Archive
 and the libtool development macros to build the pinned dependencies. Activation
 offers to install these through the system package manager when needed.
+
+On Linux and macOS, some dependency builds misread paths with spaces. For
+those checkouts, activation keeps the project in place and prints a separate
+native dependency workspace for each build configuration. It prefers
+`XDG_CACHE_HOME`, then `~/.cache`, then a temporary directory. If you clear
+that workspace, running activation again restores the dependencies. The
+application build still lives in `build/managed/`.
 
 If the checkout was moved, activation preserves the old native build under
 `build/managed/*.relocated.*`, then

@@ -19,6 +19,9 @@ case "$configuration" in
 esac
 bash scripts/ci/check-shell.sh
 node --test scripts/tests/*.test.mjs
+case "$(uname -s)" in
+  Linux|Darwin) bash scripts/ci/test-activation.sh ;;
+esac
 if [[ $(uname -s) == Linux ]]; then bash scripts/ci/test-releases.sh; fi
 bash scripts/activate.sh --configuration "$configuration" "${activation[@]}"
 cmake --build "$build" --config "$configuration" --target lumen_checks \

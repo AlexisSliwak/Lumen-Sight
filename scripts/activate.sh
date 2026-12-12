@@ -131,27 +131,61 @@ command -v cmake >/dev/null 2>&1 || missing="$missing CMake"
 have_compiler || missing="$missing C++-compiler"
 [ -z "$missing" ] || install_foundation "$missing"
 
-generator=()
+cmake_args=(-DBUILD_TESTING=ON)
 if [[ $WINDOWS == 1 ]]; then
-  if command -v mingw32-make >/dev/null && command -v g++ >/dev/null; then
-    generator=(-G 'MinGW Makefiles' -DVCPKG_TARGET_TRIPLET=x64-mingw-lumen-dynamic)
-  elif [[ ${PROCESSOR_ARCHITECTURE:-} == ARM64 ]]; then
-    generator=(-A ARM64 -DVCPKG_TARGET_TRIPLET=arm64-windows)
+  windows_arch=$(bash "$ROOT/scripts/windows-arch.sh")
+  if [[ $windows_arch == arm64 ]]; then
+    cmake_args+=(-A ARM64 -DVCPKG_TARGET_TRIPLET=arm64-windows)
+  elif command -v mingw32-make >/dev/null && command -v g++ >/dev/null; then
+    cmake_args+=(-G 'MinGW Makefiles' -DVCPKG_TARGET_TRIPLET=x64-mingw-lumen-dynamic)
   else
-    generator=(-A x64 -DVCPKG_TARGET_TRIPLET=x64-windows)
+    cmake_args+=(-A x64 -DVCPKG_TARGET_TRIPLET=x64-windows)
   fi
 elif command -v ninja >/dev/null; then
-  generator=(-G Ninja)
+  cmake_args+=(-G Ninja)
+fi
+
+# Several Unix ports pass paths through Make or Perl without preserving
+# quoting. Keep the checkout and application build where the user put them.
+# Give only the dependency work directories a space-free, per-build path.
+port_workspace() {
+  local key base path
+  key=$(node -p 'require("node:crypto").createHash("sha256").update(process.argv[1]).digest("hex").slice(0,24)' "$BUILD") || return 1
+  for base in "${XDG_CACHE_HOME:-}" "${HOME:+$HOME/.cache}" "${TMPDIR:-}" /tmp; do
+    [[ $base == /* && $base != *[[:space:]]* && $base != *';'* ]] || continue
+    path="$base/lumensight-native-$UID-$key"
+    if (umask 077; mkdir -p -- "$path") && [[ -O $path && ! -L $path ]]; then
+      printf '%s\n' "$path"
+      return 0
+    fi
+  done
+  echo 'Set XDG_CACHE_HOME to a writable absolute directory without spaces.' >&2
+  return 1
+}
+
+port_root=
+if [[ $WINDOWS == 0 && $ROOT == *[[:space:]]* ]]; then
+  port_root=$(port_workspace)
+  cmake_args+=(
+    "-DVCPKG_INSTALLED_DIR=$port_root/installed"
+    "-DVCPKG_INSTALL_OPTIONS=--x-buildtrees-root=$port_root/buildtrees;--x-packages-root=$port_root/packages"
+  )
+  printf 'Native dependency workspace: %s\n' "$port_root"
 fi
 
 configure_needed() {
   stamp=$1/.lumen-configured
   [ -f "$1/CMakeCache.txt" ] || return 0
   [ -f "$stamp" ] || return 0
+  if [[ -n $port_root ]]; then
+    [[ -s $port_root/installed/vcpkg/status ]] || return 0
+    grep -Fxq "port_root=$port_root" "$stamp" || return 0
+  fi
   [ "$ROOT/CMakeLists.txt" -nt "$stamp" ] ||
     [ "$ROOT/CMakePresets.json" -nt "$stamp" ] ||
     [ "$ROOT/vcpkg.json" -nt "$stamp" ] ||
     [ "$ROOT/cmake/triplets/x64-mingw-lumen-dynamic.cmake" -nt "$stamp" ] ||
+    [ "$ROOT/scripts/windows-arch.sh" -nt "$stamp" ] ||
     [ "$ROOT/scripts/activate.sh" -nt "$stamp" ]
 }
 
@@ -231,7 +265,7 @@ configure_graphics() {
     "-DVCPKG_OVERLAY_TRIPLETS=$(native_path "$ROOT/cmake/triplets")" \
     -DLUMEN_BUILD_GRAPHICAL_EDITOR=ON -DLUMEN_REQUIRE_GRAPHICAL_EDITOR=ON \
     -DLUMEN_REQUIRE_VULKAN_EDITOR=ON -DLUMEN_WARNINGS_AS_ERRORS=ON \
-    -DBUILD_TESTING=ON "${generator[@]}"
+    "${cmake_args[@]}"
 }
 
 header checking "Resolving the managed $CONFIGURATION native build"
@@ -252,7 +286,7 @@ if configure_needed "$BUILD"; then
     install_foundation "Autotools, Autoconf Archive and libtool development macros"
     configure_graphics
   fi
-  printf '%s\n' "Managed configuration completed successfully." \
+  printf '%s\n' "Managed configuration completed successfully." "port_root=$port_root" \
     > "$BUILD/.lumen-configured"
 else
   printf '%s\n' "Configuration and dependency manifest are current."
