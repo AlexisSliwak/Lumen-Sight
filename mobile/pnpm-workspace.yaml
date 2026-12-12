@@ -1,5 +1,9 @@
 packages:
   - '.'
+# The Android Gradle plugin reads this exact path under node_modules when
+# bundling release JavaScript. Keep the compiler version owned by React Native.
+publicHoistPattern:
+  - 'hermes-compiler'
 overrides:
   # Keep Metro/Jest's Babel 7 ranges above the sourceMappingURL file-read fix.
   '@babel/core': 7.29.7

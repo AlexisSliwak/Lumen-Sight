@@ -44,6 +44,8 @@
 - Use the React Native companion for sign-in, device pairing, guided mapping
   and property controls. Encrypted capture journals preserve separate passes
   across interruptions and resume from acknowledged progress.
+- Restore Android release bundling with pnpm and check the signed test APK
+  for 16 KiB page compatibility on ARM64 and x86-64 in CI.
 - Keep fixed-camera video local by default. An Owner can allow encrypted,
   memory-only inference per camera. The workspace shows when fallback is
   actually processing frames. Stopping the worker lets active model calls

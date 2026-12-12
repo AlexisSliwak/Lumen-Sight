@@ -44,7 +44,10 @@ The native projects are checked in; do not initialize a replacement app over the
 `pnpm run build:android` builds the debug APK and `pnpm run test:android` runs the
 Android JVM adapters. On macOS, `pnpm run build:ios` performs an unsigned debug
 build. CI requires both platform builds as well as typecheck, lint and tests.
-Unsigned/debug builds do not validate release signing or real-camera behavior.
+The Android job also assembles a release APK with a temporary test key. It
+checks the bundled JavaScript, signature and 16 KiB alignment of the APK and
+native libraries on both supported architectures. It removes the key and APK
+on exit. Production signing and real-camera capture need separate validation.
 
 The app uses strict TypeScript, function components and hooks, Hermes, and React
 Native's New Architecture. Codegen TurboModule specs define the capture and secure

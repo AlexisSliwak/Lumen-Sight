@@ -177,6 +177,12 @@ For iOS, run `bundle install`, `bundle exec pod install --project-directory=ios`
 and `pnpm run build:ios` on macOS. This is an unsigned device build, not a release
 signing or hardware capture test.
 
+Android CI also builds a release APK with a disposable key. This exercises
+Hermes compilation, verifies the signature and checks 16 KiB alignment on
+both supported architectures. The job removes the APK and test key on exit.
+Keep `hermes-compiler` visible at the top level of `node_modules` in
+`pnpm-workspace.yaml` so the React Native Gradle plugin can find its compiler.
+
 Android release packages are never signed with the shared debug key. A release
 build must run in a protected packaging environment that sets
 `LUMEN_ANDROID_KEYSTORE_PATH`, `LUMEN_ANDROID_KEYSTORE_PASSWORD`,

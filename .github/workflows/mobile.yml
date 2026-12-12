@@ -6,11 +6,13 @@ on:
   push:
     paths:
       - "mobile/**"
+      - "scripts/ci/test-android-release.sh"
       - "protocol/**"
       - ".github/workflows/mobile.yml"
   pull_request:
     paths:
       - "mobile/**"
+      - "scripts/ci/test-android-release.sh"
       - "protocol/**"
       - ".github/workflows/mobile.yml"
 
@@ -76,6 +78,9 @@ jobs:
       - name: Test Android JVM adapters
         if: matrix.platform == 'android'
         run: pnpm run test:android
+      - name: Verify Android release packaging with a temporary test key
+        if: matrix.platform == 'android'
+        run: bash ../scripts/ci/test-android-release.sh
       - name: Install iOS pods
         if: matrix.platform == 'ios'
         run: bundle exec pod install --project-directory=ios
