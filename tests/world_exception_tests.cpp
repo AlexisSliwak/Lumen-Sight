@@ -8,7 +8,7 @@
 #include <stdexcept>
 
 namespace {
-bool failNextAllocation{};
+bool failSnapshotAllocation{};
 int largeAllocationsBeforeFailure = -1;
 bool injectedLargeAllocation{};
 }
@@ -18,7 +18,12 @@ bool injectedLargeAllocation{};
 __attribute__((noinline))
 #endif
 void* operator new(std::size_t size) {
-    if (failNextAllocation) { failNextAllocation = false; throw std::bad_alloc(); }
+    // MSVC Debug may allocate iterator bookkeeping in noexcept moves before
+    // reset reaches make_shared. Inject only at the world snapshot allocation.
+    if (failSnapshotAllocation && size >= sizeof(lumen::SpatialWorld)) {
+        failSnapshotAllocation = false;
+        throw std::bad_alloc();
+    }
     if (size >= 1024 && largeAllocationsBeforeFailure >= 0) {
         if (largeAllocationsBeforeFailure-- == 0) {
             injectedLargeAllocation = true;
@@ -50,10 +55,10 @@ int main() {
         lumen::SpatialWorld replacement;
         replacement.id = "replacement";
         bool rejected = false;
-        failNextAllocation = true;
+        failSnapshotAllocation = true;
         try { store.reset(std::move(replacement)); }
         catch (const std::bad_alloc&) { rejected = true; }
-        failNextAllocation = false;
+        failSnapshotAllocation = false;
         if (!rejected || store.snapshot().world != original.world
             || !store.canRedo() || store.canUndo()
             || store.redo().world != edited.world) {
@@ -117,7 +122,7 @@ int main() {
         if (!preferenceRejected) throw std::runtime_error("Preferences allocation did not reject");
         std::cout << "Preferences reject serialization allocation failure\n";
     } catch (const std::exception& error) {
-        failNextAllocation = false;
+        failSnapshotAllocation = false;
         largeAllocationsBeforeFailure = -1;
         std::cerr << error.what() << '\n';
         return 1;

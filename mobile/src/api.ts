@@ -13,6 +13,7 @@ const remedies: Readonly<Record<string, string>> = {
   camera_binding_ambiguous: 'Give each camera a unique model binding.',
   camera_calibration_pending: 'Check Cameras for the pending calibration receipt.',
   camera_calibration_incomplete: 'Bind and calibrate every authored camera on the desktop.',
+  camera_credentials_unavailable: 'Reconnect the camera on the desktop and repeat its calibration.',
   eye_calibration_required: 'Survey vertical markers in Cameras to calibrate eye height.',
   inferred_section_portal_coverage_incomplete: 'Confirm each inferred section’s portals and covering cameras.',
   managed_fixture_unavailable: 'Restore Home Assistant connectivity and check reported state.',

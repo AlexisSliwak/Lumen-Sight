@@ -81,10 +81,10 @@ void testAdapterRankingAndSelection() {
         ranked == std::vector<std::size_t>({2, 1, 0, 3}),
         "ranking should prefer type, memory, then stable identity");
     require(
-        lumen::selectGraphicsAdapter(capabilities, "integrated") == 0,
+        lumen::selectGraphicsAdapter(capabilities, "integrated") == 0U,
         "an eligible explicit UUID should win");
     require(
-        lumen::selectGraphicsAdapter(capabilities, "missing") == 2,
+        lumen::selectGraphicsAdapter(capabilities, "missing") == 2U,
         "a missing UUID should fall back to the best device");
 
     const auto sameDevice = capabilities.adapters[2];
@@ -134,7 +134,7 @@ void testNormalizationAndFallbacks() {
     require(
         normalized.effective.backend == lumen::GraphicsBackend::Vulkan
             && normalized.effective.gpuUuid == "gpu"
-            && normalized.adapterIndex == 0,
+            && normalized.adapterIndex == 0U,
         "normalization should recover a missing saved GPU");
     require(
         normalized.effective.presentation
@@ -173,15 +173,15 @@ void testFrameCapResolution() {
     lumen::GraphicsPreferences preferences;
     preferences.frameCap = lumen::GraphicsFrameCap::Display;
     require(
-        lumen::resolveFrameCap(preferences, 165) == 165,
+        lumen::resolveFrameCap(preferences, 165) == 165U,
         "display cap should follow the current monitor");
     require(
-        lumen::resolveFrameCap(preferences, 0) == 60,
+        lumen::resolveFrameCap(preferences, 0) == 60U,
         "unknown display rate should have a safe pacing default");
     preferences.frameCap = lumen::GraphicsFrameCap::Custom;
     preferences.customFrameCap = 500;
     require(
-        lumen::resolveFrameCap(preferences, 60) == 360,
+        lumen::resolveFrameCap(preferences, 60) == 360U,
         "custom caps should be clamped");
     preferences.frameCap = lumen::GraphicsFrameCap::Unlimited;
     require(
@@ -213,7 +213,7 @@ void testPersistenceRoundTrip() {
         "the versioned INI form should round-trip exactly");
 
     const auto directory = std::filesystem::temp_directory_path()
-        / "lumen-editor-graphics-tests";
+        / u8"lumen-editor-graphics-tests-\u706f";
     const auto path = lumen::graphicsPreferencesPath(directory);
     std::error_code ignored;
     std::filesystem::remove_all(directory, ignored);
@@ -222,8 +222,10 @@ void testPersistenceRoundTrip() {
     require(
         loaded.fileFound && loaded.preferences == expected,
         "atomic persistence should load the last complete preferences");
+    auto temporary = path;
+    temporary += ".tmp";
     require(
-        !std::filesystem::exists(path.string() + ".tmp"),
+        !std::filesystem::exists(temporary),
         "atomic persistence should not leave a staging file");
     std::filesystem::remove_all(directory, ignored);
 }

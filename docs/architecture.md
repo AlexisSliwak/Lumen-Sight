@@ -213,7 +213,11 @@ does not issue physical commands. An Owner can activate only after:
   portals; and
 - every required fixed camera passes calibration validation. A home with light
   zones needs an eye-height fit. The controller revalidates source credentials,
-  source generation, lease, local calibration and the installed model.
+  source generation, lease, local calibration and the installed model. The local
+  readiness check, promotion and active world replacement read the encrypted
+  source again in the same catalog check. Missing or unusable credentials
+  block the change with `camera_credentials_unavailable`. The check never
+  contacts the camera. Pausing remains available even after credential loss.
 
 The Owner can compare the coordinator and controller readiness responses at
 `GET /api/v2/homes/{home_id}/readiness`. Only a current applied receipt proves
@@ -678,6 +682,11 @@ prepares downloads, native readiness and Home Assistant observations before
 publishing the catalog. It rejects changes to local configuration, world revision,
 lifecycle or edge authority during preparation, preserving acknowledged local
 commands and their receipts instead of restoring an older catalog over them.
+On restart the controller opens the cached world named by the committed SQLite
+digest. Before accepting commands it removes abandoned directory swaps and
+unqueued upload files for that property. It checks the current and rollback
+bundles first and leaves recovery copies in place if a checksum cannot be
+verified. An explicit external world path bypasses this cleanup.
 The edge compares incoming configuration and world revisions independently.
 A newer world can arrive with an older catalog, and a catalog update can arrive
 after the edge has already advanced the world. An in-flight authored save or

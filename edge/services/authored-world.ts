@@ -4,7 +4,7 @@ import {resolve} from 'node:path';
 import type {EdgeRuntime} from '../runtime.js';
 import type {EdgeStore} from './store.js';
 import type {WorldCache} from './world-cache.js';
-import type {PreparedWorldActivation} from './active-world.js';
+import {worldHomeKey, type PreparedWorldActivation} from './active-world.js';
 
 export interface AuthoredWorldReceipt {
   readonly digest: string;
@@ -231,10 +231,7 @@ export class AuthoredWorldService {
     digest: string,
     content: Uint8Array,
   ): Promise<string> {
-    const homeDirectory = createHash('sha256')
-      .update(homeId)
-      .digest('hex');
-    const directory = resolve(this.#options.root, homeDirectory);
+    const directory = resolve(this.#options.root, worldHomeKey(homeId));
     await mkdir(directory, {recursive: true, mode: 0o700});
     const target = resolve(
       directory,

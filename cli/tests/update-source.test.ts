@@ -405,11 +405,18 @@ test('a failed streaming copy preserves the staged installer and removes its par
 });
 
 test('staging invalidates availability even when a rewrite has identical stat metadata', async (context) => {
-  const root = await temporaryDirectory();
+  // macOS can expose the temporary directory through a link. Exercise that
+  // layout on every platform and intercept the path the updater actually reads.
+  const workspace = await temporaryDirectory();
+  const storage = join(workspace, 'storage');
+  const alias = join(workspace, 'alias');
+  await mkdir(storage);
+  await filesystem.symlink(storage, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const root = join(alias, 'feed');
   await writeFeed(root, [{version: '0.9.1', artifacts: [
     {platform: 'win32', arch: 'x64', kind: 'msi', path: 'installer.msi'},
   ]}]);
-  const path = join(root, 'installer.msi');
+  const path = await filesystem.realpath(join(root, 'installer.msi'));
   const metadata = await filesystem.stat(path, {bigint: true});
   const original = filesystem.stat;
   const started = Promise.withResolvers<void>();
@@ -428,9 +435,14 @@ test('staging invalidates availability even when a rewrite has identical stat me
     const source = new DirectoryUpdateSource(root);
     const candidate = await source.check('0.9.0', 'win32', 'x64');
     assert.ok(candidate);
+    assert.equal(candidate.sourcePath, path);
     pausePoll = true;
     const overlappingPoll = source.check('0.9.0', 'win32', 'x64');
-    await started.promise;
+    const first = await Promise.race([
+      started.promise.then(() => 'metadata'),
+      overlappingPoll.then(() => 'completion'),
+    ]);
+    assert.equal(first, 'metadata', 'poll completed without observing installer metadata');
     await writeFile(path, 'corrupted');
     await assert.rejects(source.stage(candidate, await temporaryDirectory()), /SHA-256/);
     pausePoll = false;

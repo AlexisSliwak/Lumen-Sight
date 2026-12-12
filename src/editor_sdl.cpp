@@ -1,3 +1,4 @@
+#include "detail/filesystem_path.hpp"
 #include "detail/json.hpp"
 #include "lumen/editor_app.hpp"
 #include "lumen/editor_graphics.hpp"
@@ -956,13 +957,7 @@ std::filesystem::path pathFromUtf8(const char* text) {
     return std::filesystem::path(std::u8string(first));
 }
 
-std::string pathToUtf8(const std::filesystem::path& path) {
-    const std::u8string text = path.u8string();
-    return {
-        reinterpret_cast<const char*>(text.data()),
-        text.size(),
-    };
-}
+using lumen::detail::pathToUtf8;
 
 void SDLCALL dialogCallback(
     void* userData,
@@ -2285,7 +2280,7 @@ void saveRuntimeCredentialUnlocked(const RuntimeCredential& credential) {
         + newSessionReference()
         + ".tmp";
     const std::filesystem::path temporary =
-        credential.sessionPath.string() + suffix;
+        lumen::detail::withSuffix(credential.sessionPath, suffix);
     {
         std::ofstream stream(
             temporary,
@@ -9295,7 +9290,7 @@ private:
             managedWorld_->projectPath = installedProject;
             managedWorld_->worldRevision = revision;
             managedWorld_->digest =
-                installedProject.stem().string();
+                pathToUtf8(installedProject.stem());
             application_.acceptManagedSave(installedProject, revision);
             baseActivatedAt_ = std::chrono::steady_clock::now();
             notification_ = cloudSync == "queued"

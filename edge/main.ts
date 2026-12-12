@@ -22,6 +22,7 @@ import {CloudInferenceClient} from './services/cloud-inference.js';
 import {EdgeCommandRouter} from './services/edge-command-router.js';
 import {AuthoredWorldService} from './services/authored-world.js';
 import {WorldCache} from './services/world-cache.js';
+import {pruneInterruptedWorldWrites} from './services/world-recovery.js';
 import {resolveEdgeCloudConfiguration} from './services/pairing.js';
 import {MobilePairingAuthority} from './services/mobile-pairing.js';
 import {assertSecureLocalApiBinding} from './services/local-api-security.js';
@@ -277,7 +278,6 @@ async function main(): Promise<void> {
       await candidate.start();
       return {
         configuration,
-        validate: () => runtime.assertWorldPublication(homeId, configuration),
         rollback: async () => {
           candidate.stop();
           await prepared.rollback();
@@ -360,13 +360,9 @@ async function main(): Promise<void> {
     ...(cloud ? {cloud} : {}),
     onWorldUpdated: async (homeId, path) => {
       const candidate = await prepareWorldActivation(homeId, path);
-      try {
-        candidate.validate?.();
-        return candidate;
-      } catch (error) {
-        await candidate.rollback();
-        throw error;
-      }
+      // The reconstruction service calls this once inside the publication
+      // transaction. Authored edits and coordinator sync have their own gates.
+      return {...candidate, validate: () => runtime.assertWorldPublication(homeId, candidate.configuration)};
     },
     onResult: (homeId, captureId, result) => {
       runtime.publishReconstruction(homeId, captureId, {
@@ -389,6 +385,9 @@ async function main(): Promise<void> {
       const cached = digest ? await worldCache.cached(digest) : undefined;
       if (cached) {
         await activateWorld(home.id, cached);
+        await pruneInterruptedWorldWrites(dataDirectory, home.id, store, worldCache).catch(() => {
+          console.warn('Interrupted world cleanup will retry at the next restart.');
+        });
         break;
       }
     }

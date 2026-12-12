@@ -20,9 +20,20 @@ test('local feed resumes promoted artifacts and rejects changed installed bytes'
     await mkdir(installed, {recursive: true});
     await writeFile(join(input, filename), 'synthetic installer');
     await writeFile(join(installed, filename), 'synthetic installer');
-    const publish = () => spawnSync(process.execPath,
-      [resolve('scripts/publish-local-feed.mjs'), '--input', input, '--feed', feed],
-      {encoding: 'utf8'});
+    // A service account can have no system feed directory, especially under WSL interop.
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+      !['PROGRAMDATA', 'LUMEN_UPDATE_SOURCE'].includes(key.toUpperCase())));
+    const run = (...args: string[]) => spawnSync(process.execPath,
+      [resolve('scripts/publish-local-feed.mjs'), ...args], {encoding: 'utf8', env, timeout:10_000});
+    const help = run('--help');
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /--feed/u);
+    if (process.platform === 'win32') {
+      const missing = run('--input', input);
+      assert.equal(missing.status, 1);
+      assert.match(missing.stderr, /pass --feed explicitly/u);
+    }
+    const publish = () => run('--input', input, '--feed', feed);
     const resumed = publish();
     assert.equal(resumed.status, 0, resumed.stderr);
     const manifest = await readFile(join(feed, 'manifest.json'), 'utf8');

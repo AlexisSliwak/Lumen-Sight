@@ -202,6 +202,10 @@ module.exports = async function verify(win, problems, getStudy) {
   assert.equal(await evaluate('document.querySelector(".plan")'),null);
   await visible('.blockers [title="revision_changed_refresh_before_activating"]');
   assert.equal(await evaluate('document.querySelector(".preflight .primary").disabled'),true);
+  await evaluate('window.tryRoom("missing-credential")');
+  await visible('.blockers [title="camera_credentials_unavailable"]');
+  assert.match(await evaluate('document.querySelector(".blockers").textContent'), /Reconnect the camera locally/);
+  assert.equal(await evaluate('document.querySelector(".preflight .primary").disabled'),true);
   await evaluate('window.tryRoom("viewer")');
   await until(() => evaluate('!document.querySelector(".preflight")'),'viewer controls');
   assert.equal(await evaluate('document.querySelector(".plan, .inspector .controls")'),null);

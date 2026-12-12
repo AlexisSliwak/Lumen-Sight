@@ -66,7 +66,10 @@ Local activation and CI read the toolchain revision from `vcpkg.json`.
 When updating it, verify the Windows bootstrap checksums against the new
 tool metadata. CI caches native dependencies after CMake configures
 successfully. Each platform still builds and tests its application and
-checks the extracted package on every release.
+checks the extracted package on every release. Windows and macOS run the
+service tests with their native credential providers in both branch CI
+and release packaging. The root suite limits each test to one minute,
+and the platform service step fails after eight minutes if a process hangs.
 
 1. Match the version and package manager in all six manifests. Update the
    corresponding heading in [the changelog](../CHANGELOG.md), retain the

@@ -1,3 +1,4 @@
+#include "detail/filesystem_path.hpp"
 #include "lumen/editor_graphics.hpp"
 #include "detail/environment.hpp"
 
@@ -157,7 +158,7 @@ void replaceFileAtomically(
             destination.c_str(),
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
         throw std::runtime_error(
-            "Could not atomically replace " + destination.string()
+            "Could not atomically replace " + detail::pathToUtf8(destination)
             + " (Windows error "
             + std::to_string(static_cast<unsigned long>(GetLastError())) + ")");
     }
@@ -166,7 +167,7 @@ void replaceFileAtomically(
     std::filesystem::rename(temporary, destination, error);
     if (error) {
         throw std::runtime_error(
-            "Could not atomically replace " + destination.string()
+            "Could not atomically replace " + detail::pathToUtf8(destination)
             + ": " + error.message());
     }
 #endif
@@ -570,7 +571,7 @@ GraphicsPreferencesLoadResult loadGraphicsPreferences(
         result.fileFound = std::filesystem::exists(path, error);
         if (result.fileFound) {
             result.warnings.push_back(
-                "Could not read preferences from " + path.string());
+                "Could not read preferences from " + detail::pathToUtf8(path));
         }
         return result;
     }
@@ -582,7 +583,7 @@ GraphicsPreferencesLoadResult loadGraphicsPreferences(
         result.preferences = std::move(defaults);
         result.fileFound = true;
         result.warnings.push_back(
-            "Could not completely read preferences from " + path.string());
+            "Could not completely read preferences from " + detail::pathToUtf8(path));
         return result;
     }
     return parseGraphicsPreferences(content.str(), std::move(defaults));
@@ -597,16 +598,16 @@ void saveGraphicsPreferences(
         std::filesystem::create_directories(parent, error);
         if (error) {
             throw std::runtime_error(
-                "Could not create preference directory " + parent.string()
+                "Could not create preference directory " + detail::pathToUtf8(parent)
                 + ": " + error.message());
         }
     }
-    const std::filesystem::path temporary = path.string() + ".tmp";
+    const std::filesystem::path temporary = detail::withSuffix(path, ".tmp");
     {
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         if (!output) {
             throw std::runtime_error(
-                "Could not write preferences to " + temporary.string());
+                "Could not write preferences to " + detail::pathToUtf8(temporary));
         }
         const std::string content = serializeGraphicsPreferences(preferences);
         output.write(content.data(), static_cast<std::streamsize>(content.size()));
@@ -615,7 +616,7 @@ void saveGraphicsPreferences(
             std::error_code ignored;
             std::filesystem::remove(temporary, ignored);
             throw std::runtime_error(
-                "Could not finish writing preferences to " + temporary.string());
+                "Could not finish writing preferences to " + detail::pathToUtf8(temporary));
         }
     }
     try {

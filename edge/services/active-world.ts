@@ -3,6 +3,10 @@ import {cp, mkdir, rename, rm} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import type {ActiveWorldConfiguration} from './world-configuration.js';
 
+export function worldHomeKey(homeId: string): string {
+  return createHash('sha256').update(homeId).digest('hex');
+}
+
 /**
  * Atomically copies an immutable snapshot into the mutable property runtime.
  * Reconstruction may modify the returned directory without corrupting the
@@ -33,8 +37,7 @@ export async function prepareActiveWorld(
 ): Promise<PreparedWorldActivation & {readonly path: string}> {
   const root = resolve(dataDirectory, 'active-worlds');
   await mkdir(root, {recursive: true, mode: 0o700});
-  const homeKey = createHash('sha256').update(homeId).digest('hex');
-  const target = resolve(root, homeKey);
+  const target = resolve(root, worldHomeKey(homeId));
   return await prepareWorldReplacement(target, sourcePath);
 }
 

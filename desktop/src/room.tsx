@@ -21,6 +21,7 @@ const activationSteps = new globalThis.Map<string, string>([
   ['zone_section_unconfirmed', 'Confirm the section containing each zone'],
   ['camera_binding_ambiguous', 'Resolve duplicate camera bindings'],
   ['camera_calibration_incomplete', 'Bind and calibrate each camera'],
+  ['camera_credentials_unavailable', 'Reconnect the camera locally, then recalibrate it'],
   ['camera_calibration_pending', 'Wait for the camera calibration result'],
   ['eye_calibration_required', 'Calibrate eye height with raised points'],
   ['inferred_section_portal_coverage_incomplete', 'Confirm portal coverage for blind sections'],

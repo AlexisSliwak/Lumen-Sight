@@ -924,6 +924,15 @@ void testWindowTitleUsesUtf8ProjectName() {
     require(
         application.windowTitle().find(utf8Name) != std::string::npos,
         "the window title should preserve a UTF-8 project name");
+    static_cast<void>(application.store().apply({
+        "edit", "test", 0, {lumen::SetLabelEdit{"note", "updated"}},
+    }));
+    require(application.saveProject(), "the Unicode-named project should update");
+    lumen::EditorApplication reopened;
+    require(reopened.openProject(projectPath)
+                && reopened.snapshot().world->labels.at("note") == "updated"
+                && reopened.windowTitle().find(utf8Name) != std::string::npos,
+            "the edited project should reopen with its original UTF-8 name");
     std::filesystem::remove_all(projectPath);
 }
 
@@ -1596,13 +1605,13 @@ void testManagedSchemaRecordsAreFirstClassEditorTransactions() {
 void testOpeningLegacyProjectImportsSeparateV3Copy() {
     const std::filesystem::path source =
         std::filesystem::temp_directory_path()
-        / "lumen_editor_legacy_open.lumenworld";
+        / u8"lumen_editor_legacy_open-\u706f.lumenworld";
     const std::filesystem::path expectedCopy =
         std::filesystem::temp_directory_path()
-        / "lumen_editor_legacy_open-v3.lumenworld";
+        / u8"lumen_editor_legacy_open-\u706f-v3.lumenworld";
     const std::filesystem::path collisionCopy =
         std::filesystem::temp_directory_path()
-        / "lumen_editor_legacy_open-v3-2.lumenworld";
+        / u8"lumen_editor_legacy_open-\u706f-v3-2.lumenworld";
     std::error_code ignored;
     std::filesystem::remove_all(source, ignored);
     std::filesystem::remove_all(expectedCopy, ignored);

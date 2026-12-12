@@ -4,7 +4,7 @@ import {createRoot} from 'react-dom/client';
 import type {Dashboard, RoomPlan, RuntimeSnapshot, SightReport} from '../src/contracts';
 import {Room} from '../src/room';
 
-type Trial = 'live' | 'offline' | 'old-sight' | 'stale-plan' | 'lost-feedback' | 'viewer';
+type Trial = 'live' | 'offline' | 'old-sight' | 'stale-plan' | 'lost-feedback' | 'missing-credential' | 'viewer';
 declare global {
   interface Window {
     roomProbe: Pick<Dashboard, 'readiness' | 'plan' | 'sight'>;
@@ -37,8 +37,9 @@ window.roomProbe = {
       blockerId:i ? 'Partition' : null, errorM:0.03,
     }))};
   },
-  async readiness() {
-    const blockers = trial === 'lost-feedback' ? ['managed_fixture_unavailable'] : [];
+  async readiness(_homeId, onDevice) {
+    const blockers = trial === 'lost-feedback' ? ['managed_fixture_unavailable']
+      : trial === 'missing-credential' && onDevice ? ['camera_credentials_unavailable'] : [];
     return {homeId, ...revision, activeLease:true, canActivate:!blockers.length, blockers};
   },
 };

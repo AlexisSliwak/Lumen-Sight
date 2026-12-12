@@ -443,8 +443,13 @@ successful queue receipt alone cannot establish an active or paused device.
 Activation readiness is derived from the active world and current edge
 catalog, never from request booleans. Activation requires a current edge
 lease, an explicit prior `shadow` review, a confirmed property/section model,
-valid fixture-zone topology, calibrated authored cameras, and confirmed
-camera-observed portals for every inferred-occupancy section. If the edge
+valid fixture-zone topology, calibrated authored cameras with usable local
+credentials, and confirmed camera-observed portals for every inferred-occupancy
+section. The local `camera_credentials_unavailable` blocker means a stored
+camera source cannot be opened or validated. Reconnect it locally and redo
+calibration before promoting. The controller checks local credentials without
+contacting cameras. Each encrypted credential envelope is limited to 1 MiB.
+If the edge
 rejects an activation command, the control plane advances a safety revision,
 returns the home to `shadow`, and queues a complete shadow `home.sync`.
 

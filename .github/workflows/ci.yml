@@ -172,6 +172,18 @@ jobs:
         run: cmake --build build --config Debug --parallel 4
       - name: Test
         run: ctest --test-dir build -C Debug --output-on-failure
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: runner.os != 'Linux'
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - name: Check desktop services with the system credential provider
+        if: runner.os != 'Linux'
+        timeout-minutes: 8
+        env:
+          LUMEN_NATIVE_ROOT: ${{ github.workspace }}/build
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
       - name: Smoke test Vulkan editor renderer
         if: runner.os == 'Linux'
         run: |

@@ -25,6 +25,21 @@ void testSegmentAabb() {
     require(std::abs(*hit - 0.5) < 1e-9, "intersection should occur at t=0.5");
     require(!lumen::segmentAabbHit({0.0, 2.0, 0.5}, {4.0, 2.0, 0.5}, box),
             "parallel segment should miss box");
+    require(lumen::segmentAabbHit({2.0, 0.0, 1.0}, {2.0, -0.0, 1.0}, box) == 0.0,
+            "a stationary point on a corner should hit immediately");
+    require(!lumen::segmentAabbHit({1.0, 0.5, 0.5}, {1.0, 0.5, 0.5}, box),
+            "a stationary point outside the box should miss");
+    require(lumen::segmentAabbHit({4.0, 1.0, 0.5}, {0.0, 1.0, 0.5}, box) == 0.25,
+            "travel along the high face should enter at the nearest reverse hit");
+
+    for (const double step : {-1e-12, 1e-12}) {
+        const double plane = step * 0.5;
+        const lumen::Aabb sheet{{plane, -1.0, -1.0}, {plane, 1.0, 1.0}};
+        require(lumen::segmentAabbHit({}, {step, 0, 0}, sheet) == 0.5,
+                "an axis exactly at the tolerance should clip in either direction");
+        require(!lumen::segmentAabbHit({}, {std::nextafter(step, 0.0), 0, 0}, sheet),
+                "the next smaller step should use the parallel slab rule");
+    }
 }
 
 void testDeadlineNumericBounds() {

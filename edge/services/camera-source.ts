@@ -32,25 +32,39 @@ export function paired(camera: EdgeCamera): boolean {
   return camera.secretRef.length > 0 && !camera.secretRef.startsWith('unpaired-');
 }
 
+function parseCameraSecret(camera: EdgeCamera, text: string): CameraSecret | undefined {
+  const value: unknown = JSON.parse(text);
+  if (!value || typeof value !== 'object') return;
+  const username = 'username' in value && typeof value.username === 'string' ? value.username : undefined;
+  const password = 'password' in value && typeof value.password === 'string' ? value.password : undefined;
+  if (camera.sourceKind === 'rtsp' && 'stream_uri' in value &&
+      typeof value.stream_uri === 'string' && ['rtsp:', 'rtsps:'].includes(new URL(value.stream_uri).protocol)) {
+    return {stream_uri: value.stream_uri, ...(username ? {username} : {}),
+      ...(password !== undefined ? {password} : {})};
+  }
+  if (camera.sourceKind === 'onvif' && 'endpoint' in value && typeof value.endpoint === 'string' &&
+      ['http:', 'https:'].includes(new URL(value.endpoint).protocol) &&
+      username && password !== undefined && camera.profileToken) {
+    return {endpoint: value.endpoint, username, password};
+  }
+  return undefined;
+}
+
+/** Check the exact source generation in the catalog transaction without contacting a camera. */
+export function cameraCredentialsAvailable(camera: EdgeCamera, secrets: SecretStore): boolean {
+  try {
+    return paired(camera) && Boolean(parseCameraSecret(camera, secrets.readForActivation(camera.secretRef)));
+  } catch {
+    return false;
+  }
+}
+
 /** A local source binding attests credentials, independently of current network reachability. */
 export async function cameraSecret(camera: EdgeCamera, secrets: SecretStore): Promise<CameraSecret> {
   if (!paired(camera)) throw new Error('Pair the camera source locally before calibration.');
   try {
-    const value: unknown = JSON.parse(await secrets.get(camera.secretRef));
-    if (value && typeof value === 'object') {
-      const username = 'username' in value && typeof value.username === 'string' ? value.username : undefined;
-      const password = 'password' in value && typeof value.password === 'string' ? value.password : undefined;
-      if (camera.sourceKind === 'rtsp' && 'stream_uri' in value &&
-          typeof value.stream_uri === 'string' && ['rtsp:', 'rtsps:'].includes(new URL(value.stream_uri).protocol)) {
-        return {stream_uri: value.stream_uri, ...(username ? {username} : {}),
-          ...(password !== undefined ? {password} : {})};
-      }
-      if (camera.sourceKind === 'onvif' && 'endpoint' in value && typeof value.endpoint === 'string' &&
-          ['http:', 'https:'].includes(new URL(value.endpoint).protocol) &&
-          username && password !== undefined && camera.profileToken) {
-        return {endpoint: value.endpoint, username, password};
-      }
-    }
+    const secret = parseCameraSecret(camera, await secrets.get(camera.secretRef));
+    if (secret) return secret;
   } catch {
     // File paths, query strings and encrypted credential details are private to this edge.
   }

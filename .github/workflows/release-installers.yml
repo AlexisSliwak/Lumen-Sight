@@ -175,6 +175,7 @@ jobs:
           --target lumen_checks --parallel 4
       - name: Verify desktop services with the native session helper
         if: runner.os != 'Linux'
+        timeout-minutes: 8
         env:
           LUMEN_NATIVE_ROOT: ${{ github.workspace }}/build-package
         run: pnpm test

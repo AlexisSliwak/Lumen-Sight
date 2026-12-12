@@ -1,3 +1,4 @@
+#include "detail/filesystem_path.hpp"
 #include "lumen/world.hpp"
 #include "detail/json.hpp"
 #include "detail/project_file_lock.hpp"
@@ -193,23 +194,23 @@ template <typename Value>
 
 void atomicWrite(const std::filesystem::path& path, const std::string& content) {
     std::filesystem::create_directories(path.parent_path());
-    const std::filesystem::path temporary = path.string() + ".tmp";
+    const std::filesystem::path temporary = detail::withSuffix(path, ".tmp");
     {
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         if (!output) {
-            throw std::runtime_error("Could not write " + temporary.string());
+            throw std::runtime_error("Could not write " + detail::pathToUtf8(temporary));
         }
         output.write(content.data(), static_cast<std::streamsize>(content.size()));
         output.close();
         if (!output) {
-            throw std::runtime_error("Write failed for " + temporary.string());
+            throw std::runtime_error("Write failed for " + detail::pathToUtf8(temporary));
         }
     }
 #ifdef _WIN32
     if (MoveFileExW(
             temporary.c_str(), path.c_str(),
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-        throw std::runtime_error("Could not atomically replace " + path.string()
+        throw std::runtime_error("Could not atomically replace " + detail::pathToUtf8(path)
             + " (Windows error "
             + std::to_string(static_cast<unsigned long>(GetLastError())) + ")");
     }
@@ -217,7 +218,7 @@ void atomicWrite(const std::filesystem::path& path, const std::string& content) 
     std::error_code error;
     std::filesystem::rename(temporary, path, error);
     if (error) {
-        throw std::runtime_error("Could not atomically replace " + path.string()
+        throw std::runtime_error("Could not atomically replace " + detail::pathToUtf8(path)
             + ": " + error.message());
     }
 #endif
@@ -226,13 +227,13 @@ void atomicWrite(const std::filesystem::path& path, const std::string& content) 
 [[nodiscard]] std::string readText(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input) {
-        throw std::runtime_error("Could not read " + path.string());
+        throw std::runtime_error("Could not read " + detail::pathToUtf8(path));
     }
     std::ostringstream output;
     output.exceptions(std::ios::badbit);
     output << input.rdbuf();
     if (input.bad()) {
-        throw std::runtime_error("Read failed for " + path.string());
+        throw std::runtime_error("Read failed for " + detail::pathToUtf8(path));
     }
     return std::move(output).str();
 }
@@ -333,7 +334,7 @@ void publishWorldFiles(
                 if (!std::filesystem::is_regular_file(current)
                     || std::filesystem::is_symlink(current)) {
                     throw std::runtime_error("World record is not a regular file: "
-                        + current.string());
+                        + detail::pathToUtf8(current));
                 }
                 const std::string previous = readText(current);
                 previousChecksum = fnv1a(previous);
@@ -2296,7 +2297,7 @@ void WorldProjectStore::importAsV3(
     }
     SpatialWorld imported = load(source);
     const std::filesystem::path staging =
-        destination.string() + ".importing";
+        detail::withSuffix(destination, ".importing");
     if (std::filesystem::exists(staging)) {
         throw std::invalid_argument(
             "World import staging destination already exists");

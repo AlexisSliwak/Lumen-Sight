@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-server-assets.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p e2e/rollout/tsconfig.json --noEmit",
-    "test": "pnpm run protocol:check && pnpm run build && node --test dist/cli/tests/*.test.js dist/server/tests/*.test.js",
+    "test": "pnpm run protocol:check && pnpm run build && node --test --test-timeout=60000 dist/cli/tests/*.test.js dist/server/tests/*.test.js",
     "protocol:generate": "node scripts/generate-protocol.mjs",
     "protocol:check": "node scripts/generate-protocol.mjs --check",
     "dev": "pnpm run build && pnpm --dir desktop run build && pnpm run start",

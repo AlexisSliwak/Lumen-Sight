@@ -1,3 +1,4 @@
+#include "detail/filesystem_path.hpp"
 #include "editor_workspace.hpp"
 #include "detail/editor_process.hpp"
 #include "detail/json.hpp"
@@ -43,10 +44,6 @@ const JsonValue::Array& list(const JsonValue& v, const char* key) {
     static const JsonValue::Array empty;
     const auto* field = member(v, key);
     return field && field->array() ? *field->array() : empty;
-}
-std::string utf8(const std::filesystem::path& path) {
-    const auto text = path.u8string();
-    return {text.begin(), text.end()};
 }
 
 // A single sequential worker owns the child's pipes. The UI never waits for
@@ -105,7 +102,7 @@ private:
         constexpr auto bundledNode = "runtime/bin/node";
 #endif
         const auto root = editor.parent_path().parent_path();
-        std::string node = utf8(root / bundledNode);
+        std::string node = detail::pathToUtf8(root / bundledNode);
         auto script = root / "app/dist/cli/desktop-service.js";
 #ifdef LUMEN_DESKTOP_SOURCE_ROOT
         if (!std::filesystem::is_regular_file(script)) {
@@ -115,8 +112,8 @@ private:
 #endif
         if (!std::filesystem::is_regular_file(script))
             throw std::runtime_error("Desktop services are missing. Reinstall LumenSight, or build the desktop services in your source checkout.");
-        const auto entry = utf8(script);
-        const auto executable = utf8(editor);
+        const auto entry = detail::pathToUtf8(script);
+        const auto executable = detail::pathToUtf8(editor);
         const char* args[] = {node.c_str(), entry.c_str(), executable.c_str(), nullptr};
         child_ = std::make_unique<detail::RunningProcess>(SDL_CreateProcess(args, true));
         if (!child_->get()) {

@@ -182,7 +182,9 @@ export class WorldCache {
     const path = join(this.#root, `${digest}.bundle`);
     try {
       const entry = await lstat(path);
-      if (!entry.isFile() || entry.isSymbolicLink()) return undefined;
+      if (!entry.isFile() || entry.isSymbolicLink() || !entry.size || entry.size > 64 * 1024 * 1024) {
+        return undefined;
+      }
       const content = await readFile(path);
       if (createHash('sha256').update(content).digest('hex') !== digest) {
         return undefined;

@@ -1,3 +1,4 @@
+#include "detail/filesystem_path.hpp"
 #include "lumen/managed_world.hpp"
 
 #include <algorithm>
@@ -587,7 +588,8 @@ std::vector<std::byte> ManagedWorldBundle::packTar(
         }
         expandedBytes += fileSize;
         const std::string relative = validateArchivePath(
-            entry.path().lexically_relative(root).generic_string());
+            detail::utf8Bytes(
+                entry.path().lexically_relative(root).generic_u8string()));
         files.emplace_back(relative, entry.path());
     }
     if (files.empty() || files.size() > limits.maxEntries) {
@@ -616,7 +618,7 @@ std::vector<std::byte> ManagedWorldBundle::packTar(
         if (!input) {
             throw std::runtime_error(
                 "Could not read managed world project file: "
-                + path.string());
+                + detail::pathToUtf8(path));
         }
         std::uint64_t remaining = fileSize;
         while (remaining != 0) {
@@ -674,16 +676,10 @@ void ManagedWorldBundle::extractTar(
         const std::filesystem::path root =
             std::filesystem::weakly_canonical(destination);
         for (const TarEntry& entry : entries) {
-            const std::filesystem::path output =
-                root / std::filesystem::path(entry.path);
-            if (output.lexically_normal().string().size()
-                    < root.string().size()
-                || output.lexically_normal()
-                    .generic_string()
-                    .compare(
-                        0, root.generic_string().size(),
-                        root.generic_string())
-                    != 0) {
+            const auto output = root / std::filesystem::path(
+                std::u8string(entry.path.begin(), entry.path.end()));
+            const auto relative = output.lexically_normal().lexically_relative(root);
+            if (relative.empty() || *relative.begin() == "..") {
                 throw std::runtime_error(
                     "World snapshot extraction escaped its cache root");
             }
@@ -697,7 +693,7 @@ void ManagedWorldBundle::extractTar(
             for (std::filesystem::path current =
                      output.parent_path();
                  current != root
-                 && current.string().size() >= root.string().size();
+                 && current.native().size() >= root.native().size();
                  current = current.parent_path()) {
                 protectDirectory(current);
             }

@@ -132,7 +132,7 @@ for (const [full, localWorldRevision] of [[false, 7], [true, 7], [true, 8]] as c
   });
 }
 
-for (const failureStage of ['digest', 'readiness', 'lifecycle_write', 'prune'] as const) {
+for (const failureStage of ['digest', 'readiness', 'credential', 'lifecycle_write', 'prune'] as const) {
   test(`cloud world sync rolls back ${failureStage} failures and permits a complete retry`, async () => {
     const directory = mkdtempSync(join(tmpdir(), 'lumen-edge-sync-atomic-'));
     const store = new EdgeStore(join(directory, 'edge.sqlite'));
@@ -141,9 +141,11 @@ for (const failureStage of ['digest', 'readiness', 'lifecycle_write', 'prune'] a
     cloud.notifyOutbox = () => {
       publishedLifecycleCounts.push(store.pendingEvents().filter((event) => event.kind === 'home_lifecycle').length);
     };
-    const runtime = new EdgeRuntime({edgeId: 'edge-1', store, cloud: cloud as unknown as CloudLink,
-      secrets: new SecretStore(join(directory, 'secrets'), Buffer.alloc(32, 12).toString('base64'))});
+    const secrets = new SecretStore(join(directory, 'secrets'), Buffer.alloc(32, 12).toString('base64'));
+    const runtime = new EdgeRuntime({edgeId: 'edge-1', store, cloud: cloud as unknown as CloudLink, secrets});
     try {
+      const bind = () => secrets.set('paired-secret', JSON.stringify({stream_uri: 'rtsp://camera.invalid/live'}));
+      await bind();
       runtime.upsertHome({id: 'home-1', name: 'Original', lifecycle: 'shadow', worldRevision: 2, configRevision: 1});
       runtime.setActiveLease(true);
       store.setWorldDigest('home-1', '2'.repeat(64));
@@ -203,6 +205,7 @@ for (const failureStage of ['digest', 'readiness', 'lifecycle_write', 'prune'] a
         worldCache: {install: async () => candidate} as unknown as WorldCache,
         onWorldInstalled: async (homeId, path) => {
           const prepared = await prepareActiveWorld(directory, homeId, path);
+          if (failing && failureStage === 'credential') await secrets.remove('paired-secret');
           const configuration = {...validConfiguration,
             propertyBoundaryConfirmed: !(failing && failureStage === 'readiness')};
           return {
@@ -232,7 +235,8 @@ for (const failureStage of ['digest', 'readiness', 'lifecycle_write', 'prune'] a
       const [rejected] = await failure as [{ok: boolean; error: {message: string}}];
       assert.equal(rejected.ok, false);
       assert.match(rejected.error.message, failureStage === 'readiness'
-        ? /property_boundary_unconfirmed/u : /^The property edge could not apply the command[.]$/u);
+        ? /property_boundary_unconfirmed/u : failureStage === 'credential'
+          ? /camera_credentials_unavailable/u : /^The property edge could not apply the command[.]$/u);
       assert.doesNotMatch(JSON.stringify(rejected), /Synthetic/u, 'adapter details stay local');
       assert.equal(serving, 'original');
       assert.equal(readFileSync(join(active, 'marker'), 'utf8'), 'original');
@@ -243,6 +247,7 @@ for (const failureStage of ['digest', 'readiness', 'lifecycle_write', 'prune'] a
       assert.equal(publishedLifecycleCounts.some((count) => count > 0), false);
 
       failing = false;
+      if (failureStage === 'credential') await bind();
       const retry = once(cloud, 'control');
       cloud.emit('command', command);
       const [accepted] = await retry as [{ok: boolean}];

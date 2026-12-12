@@ -137,8 +137,8 @@ test('a rejected native override stays uncommitted and adapter commands name aut
   assert.deepEqual(ids, ['lamp', 'lamp']);
 });
 
-test('active publication rejects invalid or ambiguous candidates without publishing their files, digest or receipt', async t => {
-  const {directory, prepare, runtime, store} = fixture(t);
+test('active publication rejects invalid candidates and missing camera credentials without committing', async t => {
+  const {directory, prepare, runtime, store, secrets} = fixture(t);
   await prepare();
   runtime.setLifecycle('home', 'active', 3);
   const camera = world.cameras[0];
@@ -185,6 +185,16 @@ test('active publication rejects invalid or ambiguous candidates without publish
     assert.equal(store.commandResult('authored-world:["home","active-publication"]'), undefined);
   }
   candidate = world;
+  const paired = store.camera('home', 'cam');
+  assert.ok(paired);
+  const secret = await secrets.get(paired.secretRef);
+  await secrets.remove(paired.secretRef);
+  await assert.rejects(service.commit(request), /camera_credentials_unavailable/u);
+  assert.equal(readFileSync(join(active, 'marker'), 'utf8'), 'original');
+  assert.deepEqual(runtime.snapshot('home'), previous);
+  assert.equal(store.worldDigest('home'), '0'.repeat(64));
+  assert.deepEqual(store.pendingWorldCommits(), []);
+  await secrets.set(paired.secretRef, secret);
   const receipt = await service.commit(request);
   assert.equal(receipt.worldRevision, 1);
   assert.equal(readFileSync(join(active, 'marker'), 'utf8'), 'candidate');
@@ -231,6 +241,40 @@ test('a released writer stays fenced through ready, local retry and process rest
     assert.equal(reopened.home('home')?.lifecycle, 'shadow');
     assert.equal(reopened.activeLease(), false, 'a fresh pairing must still receive a lease');
   } finally {same.stop(); reopened.close();}
+});
+
+test('promotion rechecks local credentials even after successful calibration and readiness', async t => {
+  const {directory, prepare, runtime, store, secrets, commands, send} = fixture(t);
+  await prepare();
+  const paired = store.camera('home', 'cam');
+  assert.ok(paired);
+  const original = await secrets.get(paired.secretRef);
+  const promote = () => send('lifecycle.set', 'after-source-loss', 3, {lifecycle: 'active'});
+  for (const problem of ['missing', 'damaged', 'wrong source']) {
+    if (problem === 'missing') await secrets.remove(paired.secretRef);
+    if (problem === 'damaged') writeFileSync(join(directory, 'secrets', paired.secretRef + '.secret'), '{');
+    if (problem === 'wrong source') await secrets.set(paired.secretRef, JSON.stringify({stream_uri: 'file:///local'}));
+    assert.deepEqual(runtime.activationBlockers('home'), ['camera_credentials_unavailable']);
+    const rejected = await promote();
+    assert.equal(rejected.ok, false, problem);
+    const receipt = JSON.stringify(rejected);
+    assert.match(receipt, /camera_credentials_unavailable/u);
+    assert.doesNotMatch(receipt, /private-query|private-camera|file:|ENOENT|SyntaxError/u);
+    assert.ok(!receipt.includes(paired.secretRef));
+    assert.equal(store.home('home')?.lifecycle, 'shadow');
+    assert.equal(store.home('home')?.configRevision, 3);
+    assert.deepEqual(commands, []);
+  }
+  await secrets.set(paired.secretRef, original);
+  assert.deepEqual(runtime.activationBlockers('home'), []);
+  assert.equal((await promote()).ok, true);
+  assert.equal(store.home('home')?.configRevision, 4);
+  await secrets.remove(paired.secretRef);
+  assert.equal((await promote()).ok, true, 'replay must report the previously applied transition');
+  assert.equal(store.home('home')?.configRevision, 4);
+  runtime.setLifecycle('home', 'shadow', 4);
+  assert.equal(store.home('home')?.lifecycle, 'shadow', 'pausing must not require working cameras');
+  assert.deepEqual(commands, []);
 });
 
 test('calibration requires a local binding, a matching source generation and measured height for active sight', async t => {

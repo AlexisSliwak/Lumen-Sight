@@ -233,7 +233,7 @@ test.each([
 
 test.each(['edge','hosted'])('safe %s remediation preserves recognized activation blockers only', source => {
   const blockers = ['edge_lease_inactive','camera_calibration_pending','edge_lease_inactive',
-    'raw secret','constructor','toString','__proto__'];
+    'camera_credentials_unavailable','raw secret','constructor','toString','__proto__'];
   const details = source === 'edge' ? {blockers} : {details:{blockers}};
   const error = ApiError.response(409,JSON.stringify({error:{
     code:'activation_not_ready',message:'private detail',...details,
@@ -241,7 +241,8 @@ test.each(['edge','hosted'])('safe %s remediation preserves recognized activatio
   expect(error.status).toBe(409);
   expect(error.message).toContain('paired controller');
   expect(error.message).toContain('pending calibration');
-  expect(error.message.split('\n')).toHaveLength(2);
+  expect(error.message).toContain('Reconnect the camera');
+  expect(error.message.split('\n')).toHaveLength(3);
   expect(error.message).not.toMatch(/private detail|raw secret|constructor|toString|__proto__/);
 });
 

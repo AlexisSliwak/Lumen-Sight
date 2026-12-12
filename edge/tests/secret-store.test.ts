@@ -1,11 +1,28 @@
 import assert from 'node:assert/strict';
-import {mkdtemp, readFile, readdir, rm} from 'node:fs/promises';
+import {mkdtemp, readFile, readdir, rm, writeFile} from 'node:fs/promises';
 import filesystem from 'node:fs/promises';
 import {syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 import {SecretStore} from '../services/secret-store.js';
+
+test('normal and activation reads agree, reject damaged files and preserve a usable credential on oversized rotation', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'lumen-secret-readiness-'));
+  t.after(async () => { await rm(directory, {recursive:true, force:true}); });
+  const secrets = new SecretStore(directory, Buffer.alloc(32, 3).toString('base64'));
+  const path = join(directory, 'source.secret');
+  await secrets.set('source', 'original');
+  const tooLarge = 'x'.repeat(1024 * 1024 + 1);
+  await assert.rejects(secrets.set('source', tooLarge), /storage limit/u);
+  assert.equal(secrets.readForActivation('source'), 'original');
+  assert.equal(await secrets.get('source'), 'original');
+  for (const content of [tooLarge, '{}', '{"nonce":"","tag":"","ciphertext":""}']) {
+    await writeFile(path, content);
+    assert.throws(() => secrets.readForActivation('source'), /storage limit|Invalid local secret/u);
+    await assert.rejects(secrets.get('source'), /storage limit|Invalid local secret/u);
+  }
+});
 
 test('failed secret publication preserves the previous decryptable credential', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'lumen-secret-atomic-'));

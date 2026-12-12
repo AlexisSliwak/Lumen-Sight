@@ -26,7 +26,7 @@ import {
   type CalibrationOptions,
   type CameraCalibration,
 } from './services/calibration.js';
-import {cameraSecret, cameraStreamUri, currentCalibration, paired, sourceFingerprint} from './services/camera-source.js';
+import {cameraCredentialsAvailable, cameraSecret, cameraStreamUri, currentCalibration, paired, sourceFingerprint} from './services/camera-source.js';
 import {FfmpegDecoder} from './services/rtsp.js';
 import {WorldBindings} from './services/world-bindings.js';
 import type {SecretStore} from './services/secret-store.js';
@@ -1550,6 +1550,9 @@ export class EdgeRuntime {
       if (!fit || authored?.calibration !== 'calibrated') {
         blockers.add('camera_calibration_incomplete');
         continue;
+      }
+      if (!cameraCredentialsAvailable(camera, this.#secrets)) {
+        blockers.add('camera_credentials_unavailable');
       }
       operational.add(authored.id);
       if (fit.vertical) hasEyeCalibration = true;

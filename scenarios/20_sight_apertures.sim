@@ -34,3 +34,10 @@ at 700 observe camera=side pos=3.5,0,3.2 sight=reachable eye=3.5,1.6,3.2 error_m
 at 700 expect tracks=1 visible=- sight=desk:uncertain blocker=desk:cabinet
 at 800 observe camera=aligned pos=3.5,0,2.2 sight=reachable eye=3.5,1.6,2.2 error_m=0.02
 at 800 expect tracks=1 visible=desk sight=desk:clear blocker=desk:-
+
+# Look straight back along the X axis, then turn away without moving.
+at 900 obstacle id=cabinet active=false
+at 900 observe camera=aligned pos=7,0,2.2 sight=in_view eye=7,1.6,2.2 gaze=-1,0,0 error_m=0.01
+at 900 expect tracks=1 visible=desk sight=desk:clear
+at 1s observe camera=aligned pos=7,0,2.2 sight=in_view eye=7,1.6,2.2 gaze=1,0,0 error_m=0.01
+at 1s expect tracks=1 visible=- sight=desk:out_of_view command=desk:off

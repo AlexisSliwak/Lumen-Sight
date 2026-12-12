@@ -39,7 +39,7 @@ function usage() {
 function parseArguments(argv) {
   const options = {
     input: join(repositoryRoot, "outputs", "releases", packageMetadata.version),
-    feed: process.env.LUMEN_UPDATE_SOURCE || defaultFeedDirectory(),
+    feed: process.env.LUMEN_UPDATE_SOURCE || undefined,
     requireComplete: false,
   };
   for (let index = 0; index < argv.length; index += 1) {
@@ -64,6 +64,7 @@ function parseArguments(argv) {
     }
     throw new Error(`Unknown option '${argument}'.\n\n${usage()}`);
   }
+  options.feed ??= defaultFeedDirectory();
   return options;
 }
 

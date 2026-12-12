@@ -28,9 +28,7 @@ function tick(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-function delay(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
+const connectionWait = {interval: 5, timeout: 5_000};
 
 function runtimeSnapshot(
   eventSequence = 1,
@@ -224,7 +222,7 @@ for (const endpoint of [
   });
 }
 
-test('binary home stream resumes exact sequences and refreshes authentication on reconnect', async () => {
+test('binary home stream resumes exact sequences and refreshes authentication on reconnect', async t => {
   const harness = socketHarness();
   const states: HomeLiveConnectionState[] = [];
   const snapshots: RuntimeSnapshot[] = [];
@@ -247,6 +245,7 @@ test('binary home stream resumes exact sequences and refreshes authentication on
     socketFactory: harness.factory,
     reconnectDelayMilliseconds: 1,
   });
+  t.after(() => stream.stop());
   await tick();
   assert.equal(harness.sockets.length, 1);
   assert.equal(
@@ -288,9 +287,8 @@ test('binary home stream resumes exact sequences and refreshes authentication on
   assert.ok(states.includes('live'));
 
   harness.sockets[0]!.serverClose(4401);
-  await delay(10);
+  await t.waitFor(() => assert.equal(harness.sockets.length, 2), connectionWait);
   assert.deepEqual(tokenRequests, [false, true]);
-  assert.equal(harness.sockets.length, 2);
   assert.equal(
     new URL(harness.connections[1]!.url).searchParams.get('after_sequence'),
     '2',
@@ -304,7 +302,7 @@ test('binary home stream resumes exact sequences and refreshes authentication on
   assert.equal(states.at(-1), 'stopped');
 });
 
-test('sequence, revision, and home-scope violations force complete resyncs', async () => {
+test('sequence, revision, and home-scope violations force complete resyncs', async t => {
   const harness = socketHarness();
   const snapshots: RuntimeSnapshot[] = [];
   const errors: Error[] = [];
@@ -327,6 +325,7 @@ test('sequence, revision, and home-scope violations force complete resyncs', asy
     socketFactory: harness.factory,
     reconnectDelayMilliseconds: 1,
   });
+  t.after(() => stream.stop());
   await tick();
   harness.sockets[0]!.open();
   harness.sockets[0]!.binary(encodeLiveReady('home-1', 1));
@@ -335,7 +334,7 @@ test('sequence, revision, and home-scope violations force complete resyncs', asy
   harness.sockets[0]!.binary(
     encodeLiveRuntimeEvent(runtimeEvent(skipped), skipped),
   );
-  await delay(10);
+  await t.waitFor(() => assert.equal(harness.sockets.length, 2), connectionWait);
   assert.equal(resyncs, 1);
   assert.equal(snapshots.at(-1)?.eventSequence, 7);
   assert.match(errors[0]?.message ?? '', /sequence gap/u);
@@ -350,14 +349,14 @@ test('sequence, revision, and home-scope violations force complete resyncs', asy
   harness.sockets[1]!.binary(
     encodeLiveRuntimeEvent(runtimeEvent(revisionGap), revisionGap),
   );
-  await delay(10);
+  await t.waitFor(() => assert.equal(harness.sockets.length, 3), connectionWait);
   assert.equal(resyncs, 2);
   assert.equal(snapshots.at(-1)?.eventSequence, 10);
   assert.match(errors[1]?.message ?? '', /revision gap/u);
 
   harness.sockets[2]!.open();
   harness.sockets[2]!.binary(encodeLiveReady('another-home', 10));
-  await delay(10);
+  await t.waitFor(() => assert.equal(harness.sockets.length, 4), connectionWait);
   assert.equal(resyncs, 3);
   assert.equal(snapshots.at(-1)?.eventSequence, 12);
   assert.match(errors[2]?.message ?? '', /different home/u);
@@ -425,7 +424,7 @@ afterEach(async () => {
   );
 });
 
-test('ManagedHomeClient refreshes an expired token before opening its live socket', async () => {
+test('ManagedHomeClient refreshes an expired token before opening its live socket', async t => {
   const root = await mkdtemp(join(tmpdir(), 'lumen-live-auth-'));
   roots.push(root);
   const sessions = new SessionStore(
@@ -472,26 +471,24 @@ test('ManagedHomeClient refreshes an expired token before opening its live socke
   const stream = client.streamHome('home-1', runtimeSnapshot(), {
     onSnapshot: () => undefined,
   });
-  for (
-    let attempt = 0;
-    attempt < 20 && harness.connections.length === 0;
-    attempt += 1
-  ) {
-    await delay(5);
-  }
+  t.after(() => stream.stop());
+  const connection = await t.waitFor(() => {
+    const first = harness.connections[0];
+    assert.ok(first, 'the live socket must open after session rotation');
+    return first;
+  }, connectionWait);
   assert.deepEqual(refreshBodies.map((value) => JSON.parse(value)), [
     {refresh_token: 'valid-refresh'},
   ]);
-  assert.equal(harness.connections[0]!.authorization, 'Bearer fresh-access');
+  assert.equal(connection.authorization, 'Bearer fresh-access');
   assert.equal(
     (await sessions.load('https://control.example.test')).tokens?.refreshToken,
     'rotated-refresh',
   );
-  stream.stop();
 });
 
 for (const counter of ['eventSequence', 'worldRevision', 'configRevision'] as const) {
-  test(`resync rejects regressing ${counter} and retries HTTP before reopening stream`, async () => {
+  test(`resync rejects regressing ${counter} and retries HTTP before reopening stream`, async t => {
     const harness = socketHarness();
     const initial = runtimeSnapshot(10, 5, 6);
     const snapshots: RuntimeSnapshot[] = [];
@@ -509,21 +506,19 @@ for (const counter of ['eventSequence', 'worldRevision', 'configRevision'] as co
     try {
       await tick();
       harness.sockets[0]!.binary(encodeLiveReady('wrong-home', 10));
-      await delay(15);
-      assert.equal(attempts, 2);
+      await t.waitFor(() => assert.equal(attempts, 2), connectionWait);
       assert.equal(harness.sockets.length, 1);
       assert.equal(snapshots.length, 0);
       assert.match(errors.at(-1)?.message ?? '', /regressed/);
       pending.resolve(runtimeSnapshot(12, 6, 7));
-      await delay(15);
+      await t.waitFor(() => assert.equal(harness.sockets.length, 2), connectionWait);
       assert.equal(snapshots.at(-1)?.eventSequence, 12);
-      assert.equal(harness.sockets.length, 2);
       assert.equal(new URL(harness.connections[1]!.url).searchParams.get('after_sequence'), '12');
     } finally { stream.stop(); }
   });
 }
 
-test('failed resync retains HTTP recovery and stop fences its late completion', async () => {
+test('failed resync retains HTTP recovery and stop fences its late completion', async t => {
   const harness = socketHarness();
   const snapshots: RuntimeSnapshot[] = [];
   const pending = Promise.withResolvers<RuntimeSnapshot>();
@@ -538,14 +533,17 @@ test('failed resync retains HTTP recovery and stop fences its late completion', 
     handlers: {onSnapshot: value => snapshots.push(value)},
     socketFactory: harness.factory, reconnectDelayMilliseconds: 1,
   });
+  t.after(() => stream.stop());
   await tick();
   harness.sockets[0]!.binary(encodeLiveReady('wrong-home', 1));
-  await delay(15);
-  assert.equal(attempts, 2);
+  await t.waitFor(() => assert.equal(attempts, 2), connectionWait);
   assert.equal(harness.sockets.length, 1);
+  t.mock.timers.enable({apis: ['setTimeout']});
   stream.stop();
   pending.resolve(runtimeSnapshot(9));
-  await delay(15);
+  await tick();
+  t.mock.timers.tick(1_000);
+  await tick();
   assert.equal(snapshots.length, 0);
   assert.equal(harness.sockets.length, 1);
 });
