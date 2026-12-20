@@ -131,6 +131,12 @@ export const styles = StyleSheet.create({
     backgroundColor: "#19292c",
   },
   status: { paddingHorizontal: 16, paddingVertical: 3, fontSize: 14, color: "#cfdfdd" },
+  updateArea: { flexGrow: 0, maxHeight: "40%" },
+  updateBanner: {
+    paddingHorizontal: 16, paddingVertical: 10, gap: 5, backgroundColor: "#192e2d",
+    borderBottomWidth: 1, borderBottomColor: "#365054",
+  },
+  updateTitle: { color: "#a2ebcf", fontSize: 15, fontWeight: "600" },
   controls: { flexGrow: 0 },
   errorBox: { flexGrow: 0, backgroundColor: "#40272a" },
   error: { padding: 12, color: "#ffc6bc", lineHeight: 21 },

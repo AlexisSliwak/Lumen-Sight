@@ -63,9 +63,11 @@ They do not include compilers, CMake, vcpkg, source trees, or development
 dependencies.
 
 The [release workflow](../docs/releases.md) produces separate stable and
-nightly Electron archives and a matching phone source archive. Studio
-checks a chosen channel on demand and can verify and unpack a new copy
-after confirmation. Automatic checks require opt-in. For private or
+nightly Electron archives and a matching phone source archive. Studio and
+the phone ask once at launch to check GitHub automatically. After opt-in,
+they check at launch and daily while in use. **View update** opens release
+details from the main screen. Manual checks remain available. Studio
+verifies and unpacks a new copy after confirmation. For private or
 offline downloads verify `SHA256SUMS` and `build.json` from the same
 GitHub release. The separate native editor uses an unsigned local feed.
 Before installer handoff, the app rechecks its schema-versioned manifest,

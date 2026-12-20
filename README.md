@@ -59,10 +59,13 @@ The example is isolated. Every real property starts empty.
 
 Use `Ctrl+K` or `⌘K` to find tools and properties. Inside a property, search
 by name or ID to inspect a fixture, zone, camera or section.
-**Application** includes the operator guide, diagnostics and
-[Stable and Nightly updates](docs/releases.md). New users
-start on Stable with automatic checks off. Open **Account → Account details**
-to review sessions, export personal data or arrange an Owner handoff.
+On first launch, choose **Enable checks** to check GitHub for
+[Stable or Nightly updates](docs/releases.md) at launch and daily while open.
+Studio and the phone show **View update** when a release is available.
+Choose **No thanks** to keep checks manual. Stable is the default.
+**Application** includes update controls, the operator guide and diagnostics.
+Open **Account → Account details** to review sessions, export personal data
+or arrange an Owner handoff.
 
 In the model editor, use **File → Recover draft** to open a local copy after
 an interruption. Choose **Save As** to keep it. See

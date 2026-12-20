@@ -99,13 +99,13 @@ export function Application({ controller }: { controller: Controller }) {
   const dark = useColorScheme() === "dark";
   const {width, height, fontScale} = useWindowDimensions();
   const compact = height < 680 || width < 355 || fontScale > 1.15;
-  const [settings, openSettings] = useState(false);
+  const [panel, setPanel] = useState<"settings" | "update" | null>(null);
   const [preferences] = useState(() => new PhoneSettings(controller.api.credentials));
-  function toggleSettings() {
+  function openPanel(next: typeof panel) {
     setPassword("");
     setCode("");
-    preferences.dismiss();
-    openSettings(value => !value);
+    if (next === "update") preferences.dismiss();
+    setPanel(next);
   }
   const [showControls, setShowControls] = useState(false);
   useEffect(() => {
@@ -144,15 +144,15 @@ export function Application({ controller }: { controller: Controller }) {
               {state.home ? `${state.home.name} · ${state.home.role}` : "Secure property control"}
             </Text>
           </View>
-          <Pressable accessibilityRole="button" accessibilityLabel={settings ? "Close settings" : "Settings"}
+          <Pressable accessibilityRole="button" accessibilityLabel={panel ? "Close " + panel : "Settings"}
             style={styles.settingsButton} disabled={state.busy || !!controller.mapping.active}
             accessibilityState={{disabled: state.busy || !!controller.mapping.active}}
-            onPress={toggleSettings}>
-            <Text style={styles.selectedText}>{settings ? "Done" : "Settings"}</Text>
+            onPress={() => openPanel(panel ? null : "settings")}>
+            <Text style={styles.selectedText}>{panel ? "Done" : "Settings"}</Text>
           </Pressable>
         </View>
-        {!settings && !controller.mapping.active &&
-          <PhoneNotice state={state} settings={preferences} showSettings={toggleSettings}/>}
+        {!panel && !controller.mapping.active &&
+          <PhoneNotice state={state} settings={preferences} viewUpdate={() => openPanel("update")}/>}
         {state.error && (
           <ScrollView style={[styles.errorBox, {maxHeight: Math.min(132, height * 0.2)}]}>
             <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>
@@ -163,13 +163,13 @@ export function Application({ controller }: { controller: Controller }) {
         {state.busy && <ActivityIndicator accessibilityLabel="Working" />}
         {state.session === "loading" ? (
           <ActivityIndicator accessibilityLabel="Restoring session" />
-        ) : settings ? (
+        ) : panel ? (
           <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-            <Text style={styles.title} accessibilityRole="header">Settings</Text>
-            {state.session === "ready" && <AccountPanel controller={controller} busy={state.busy}/>}
-            {state.session === "signedOut" && <CoordinatorSettings controller={controller}
+            <Text style={styles.title} accessibilityRole="header">{panel === "update" ? "Software update" : "Settings"}</Text>
+            {panel === "settings" && state.session === "ready" && <AccountPanel controller={controller} busy={state.busy}/>}
+            {panel === "settings" && state.session === "signedOut" && <CoordinatorSettings controller={controller}
               disabled={state.busy || state.signOutPending} reset={() => { setPassword(""); setCode(""); }}/>}
-            <SettingsPanel settings={preferences}/>
+            <SettingsPanel settings={preferences} updateOnly={panel === "update"}/>
           </ScrollView>
         ) : state.session === "signedOut" ? (
           <ScrollView

@@ -1,6 +1,6 @@
 import {version} from '../package.json';
 import {
-  checkInterval, defaults, exportPreferences, importPreferences, preferences,
+  checkInterval, defaults, exportPreferences, firstCheckDelay, importPreferences, preferences, updateNotice,
   type Channel, type Preferences,
 } from '../../shared/preferences';
 import {
@@ -41,6 +41,7 @@ export async function mobileRelease(installed: string, channel: Channel, http: R
 
 interface Settings {
   value: Preferences;
+  askForUpdates: boolean;
   warning: string;
   busy: boolean;
   checking: boolean;
@@ -52,13 +53,14 @@ interface Settings {
 
 export class PhoneSettings {
   private listeners = new Set<() => void>();
-  private state: Settings = {value: defaults, warning: '', busy: true, checking: false,
+  private state: Settings = {value: defaults, askForUpdates: false, warning: '', busy: true, checking: false,
     checkedAt: null, update: null, error: '', notification: ''};
   private active = true;
   private disposed = false;
   private generation = 0;
   private timer?: ReturnType<typeof setTimeout>;
-  private lastAttempt = 0;
+  private nextCheckAt = 0;
+  private dismissedVersion?: string;
   constructor(private credentials: Credentials, private http: Requester = nativeRequest) {}
   getSnapshot = (): Settings => this.state;
   subscribe = (listener: () => void) => {
@@ -73,7 +75,7 @@ export class PhoneSettings {
   async initialize(): Promise<void> {
     try {
       const stored = await this.credentials.read(key);
-      this.publish({value: stored === null ? defaults : importPreferences(stored)});
+      this.publish({value: stored === null ? defaults : importPreferences(stored), askForUpdates: stored === null});
     } catch {
       this.publish({warning: 'Could not load settings. Restore defaults or import your saved preferences.'});
     }
@@ -82,8 +84,8 @@ export class PhoneSettings {
   }
   private schedule() {
     clearTimeout(this.timer);
-    if (!this.disposed && this.active && this.state.value.automaticChecks && !this.state.checking) {
-      const wait = Math.min(checkInterval, Math.max(2500, this.lastAttempt + checkInterval - Date.now()));
+    if (!this.disposed && this.active && this.state.value.automaticChecks && !this.state.checking && !this.state.busy) {
+      const wait = Math.min(checkInterval, Math.max(firstCheckDelay, this.nextCheckAt - Date.now()));
       this.timer = setTimeout(() => { void this.check(true); }, wait);
     }
   }
@@ -101,7 +103,10 @@ export class PhoneSettings {
     clearTimeout(this.timer);
     this.listeners.clear();
   }
-  dismiss() { this.publish({notification: ''}); }
+  dismiss() {
+    if (this.state.notification) this.dismissedVersion = this.state.update?.version;
+    this.publish({notification: ''});
+  }
   async save(value: Preferences): Promise<boolean> {
     if (this.disposed || this.state.busy) return false;
     this.publish({busy: true});
@@ -110,9 +115,10 @@ export class PhoneSettings {
       await this.credentials.write(key, exportPreferences(next));
       const changed = next.channel !== this.state.value.channel;
       const cancel = changed || (this.state.value.automaticChecks && !next.automaticChecks);
-      if (changed) this.lastAttempt = 0;
+      if (changed) this.dismissedVersion = undefined;
+      if (changed || next.automaticChecks !== this.state.value.automaticChecks) this.nextCheckAt = 0;
       if (cancel) ++this.generation;
-      this.publish({value: next, warning: '', error: '',
+      this.publish({value: next, askForUpdates: false, warning: '', error: '',
         ...(changed ? {checkedAt: null, update: null} : {}),
         ...(cancel ? {checking: false} : {}),
         ...(cancel || !next.updateNotifications ? {notification: ''} : {})});
@@ -130,7 +136,6 @@ export class PhoneSettings {
         (automatic && !this.state.value.automaticChecks)) return;
     const generation = ++this.generation;
     clearTimeout(this.timer);
-    this.lastAttempt = Date.now();
     this.publish({checking: true, update: null, error: '', notification: ''});
     try {
       const update = await mobileRelease(mobileVersion, this.state.value.channel, async (url, options) => {
@@ -138,12 +143,14 @@ export class PhoneSettings {
         return this.http(url, options);
       });
       if (generation !== this.generation) return;
-      this.publish({update, checkedAt: Date.now(), notification: automatic && this.state.value.updateNotifications &&
-        update.state === 'available' ? 'LumenSight ' + update.version + ' is available.' : ''});
+      this.publish({update, checkedAt: Date.now(),
+        notification: automatic ? updateNotice(update, this.state.value, this.dismissedVersion) : ''});
     } catch (error) {
       if (generation === this.generation) this.publish({error: error instanceof Error ? error.message : releaseFailure(0)});
     } finally {
       if (generation === this.generation) {
+        // An interrupted foreground check is still due when the user returns.
+        this.nextCheckAt = Date.now() + checkInterval;
         this.publish({checking: false});
         this.schedule();
       }

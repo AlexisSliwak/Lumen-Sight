@@ -45,6 +45,7 @@ export type Feed =
 export interface SettingsState {
   value: Preferences;
   warning: string;
+  askForUpdates: boolean;
   phase: 'idle' | 'checking' | 'verifying' | 'installing';
   progress: number;
   checkedAt: number | null;

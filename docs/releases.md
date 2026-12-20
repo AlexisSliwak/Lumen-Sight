@@ -40,10 +40,21 @@ describes the local editor installer feed. Its relative paths require the
 
 ## Update from the app
 
-1. Open **Application** in Studio or **Settings** on the phone. Check the
-   running version and channel. Choose **Stable** for normal use or **Nightly**
-   for testing. The selection is saved. **Switch pending** means you still
-   have the original build open.
+On first launch, Studio and the phone ask **Check for updates automatically?**
+Choose **Enable checks** to check public GitHub releases now, on later
+launches and once a day while open. The phone pauses in the background and
+catches up when you return. **No thanks** keeps checks manual. Both choices
+are saved. Profiles with existing preferences keep their current choice.
+
+An available release appears above the workspace or phone screen, even when
+signed out. **View update** opens the release details. Dismiss the notice to
+hide that version until the next launch. A different version can still appear
+during this session. Nothing downloads or installs automatically.
+
+1. To change channels or check manually, open **Application** in Studio or
+   **Settings** on the phone. Check the running version and channel.
+   Choose **Stable** for normal use or **Nightly** for testing. The selection
+   is saved. **Switch pending** means you still have the original build open.
 2. Choose **Check for updates**. Stable reads GitHub’s latest release.
    Nightly looks for a published prerelease with the Nightly version format.
    A channel switch can take you back to an older Stable version. Keep a
@@ -64,13 +75,13 @@ before following [the mobile build instructions](mobile.md). The repository
 does not distribute app-store builds or a production-signed APK. The Android
 test signer is temporary. Its key and test APK stay out of releases.
 
-**Automatic checks** are off by default. When enabled, Studio checks on
-launch and daily while open. The phone checks while in the foreground.
-Checks contact GitHub without coordinator credentials. Turning off the update
-alert leaves manual checks and the result in settings available. A private
-repository, rate limit or network failure can prevent a check. Use the
-browser link or retry later. No update restarts a service or deploys a
-controller image.
+Change automatic checks and update alerts independently in **Application**
+or phone **Settings**. Muting **Software updates** or **New versions** leaves
+checks and their results available. Checks use the public GitHub API without
+your account credentials. They cannot discover private releases. For a
+private repository, open **Releases** in Studio or **GitHub Releases** on the
+phone and sign in through your browser. Retry later after rate limits or
+network problems. No update restarts a service or deploys a controller image.
 
 ## Channels
 

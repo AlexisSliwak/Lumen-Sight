@@ -18,10 +18,11 @@
 - Pair controllers with a specific property. Review readiness and requested
   versus applied modes before activating. Use the protected local pause if
   the coordinator is unreachable.
-- Choose Stable or Nightly in Application or phone Settings. Manual checks
-  work independently of automatic checks and in-app alerts. Desktop downloads
-  verify the archive before unpacking a separate copy. Each channel also
-  carries a matching mobile source archive.
+- Studio and the phone ask once at launch about automatic GitHub checks.
+  Opt in to see available Stable or Nightly releases from the main screen
+  at launch and during use. Manual checks and alerts remain independent.
+  Studio verifies the archive before unpacking a separate copy. Each
+  channel also carries a matching mobile source archive.
 - Export, import and reset preferences without removing personal data.
   Studio, Light study and the model editor restore window placement.
 - Review sessions, sign out another device, export personal data and review

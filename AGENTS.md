@@ -32,7 +32,10 @@ desktop UI in `desktop/`, spatial editing in the native editor, private services
   activation volume; a fixture is a physical light. Auto demand is the OR of
   its mapped active zones; they are not interchangeable.
 - Keep the running version separate from the selected release channel. Require
-  opt-in before automatic network checks or diagnostic reporting. Verify the
+  opt-in before automatic network checks or diagnostic reporting. Ask once
+  at launch outside Settings about automatic update checks. Honor saved
+  choices. After opt-in, check at launch and daily while in use and show
+  available releases outside Settings unless alerts are muted. Verify the
   selected build, platform and checksum before offering a downloaded app.
 - Reset preferences without clearing sessions, pairings, saved passes or worlds.
   Muting alerts must leave device state and failures visible. Recover edits as

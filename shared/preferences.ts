@@ -1,3 +1,5 @@
+import type {UpdateInfo} from './releases.js';
+
 export type Channel = 'stable' | 'nightly';
 
 export interface Preferences {
@@ -23,8 +25,19 @@ export const defaults: Preferences = Object.freeze({
 
 export const preferenceFormat = 'lumensight-preferences-v1';
 export const maximumPreferenceBytes = 8192;
+export const firstCheckDelay = 2500;
 export const checkInterval = 24 * 60 * 60 * 1000;
 export const channelName = (channel: Channel): string => channel === 'stable' ? 'Stable' : 'Nightly';
+
+export const updatePrompt = {
+  title: 'Check for updates automatically?',
+  detail: 'Check public GitHub releases at launch and daily while open. You choose when to install.',
+};
+
+export function updateNotice(update: UpdateInfo, settings: Preferences, dismissedVersion?: string): string {
+  if (!settings.updateNotifications || update.state !== 'available' || update.version === dismissedVersion) return '';
+  return 'Update available · ' + channelName(update.channel) + ' v' + update.version;
+}
 
 export function preferences(value: unknown): Preferences {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||

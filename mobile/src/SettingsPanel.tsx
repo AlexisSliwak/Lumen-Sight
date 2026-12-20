@@ -1,7 +1,7 @@
 import React, {useEffect, useRef, useState, useSyncExternalStore} from 'react';
-import {Linking, Platform, Share, Switch, Text, TextInput, View} from 'react-native';
+import {Linking, Platform, ScrollView, Share, Switch, Text, TextInput, View} from 'react-native';
 import {
-  channelName, defaults, deviceNotice, exportPreferences, importPreferences, maximumPreferenceBytes,
+  channelName, defaults, deviceNotice, exportPreferences, importPreferences, maximumPreferenceBytes, updatePrompt,
   type DeviceObservation, type Preferences,
 } from '../../shared/preferences';
 import {feedbackDraft, feedbackUrl, releasesUrl, runningChannel} from '../../shared/releases';
@@ -12,10 +12,10 @@ import {Button, confirm, styles} from './ui';
 const running = runningChannel(mobileVersion);
 const delivery = Platform.OS === 'ios' ? 'ios' : 'android';
 
-export function PhoneNotice({state, settings, showSettings}: {
-  state: State; settings: PhoneSettings; showSettings: () => void;
+export function PhoneNotice({state, settings, viewUpdate}: {
+  state: State; settings: PhoneSettings; viewUpdate: () => void;
 }) {
-  const {value, notification} = useSyncExternalStore(settings.subscribe, settings.getSnapshot);
+  const {value, askForUpdates, busy, error, notification} = useSyncExternalStore(settings.subscribe, settings.getSnapshot);
   const [notice, setNotice] = useState('');
   const last = useRef<DeviceObservation | null>(null);
   const home = state.runtime?.homeId;
@@ -35,17 +35,28 @@ export function PhoneNotice({state, settings, showSettings}: {
   }, [home, online, applied, rejected, paused, value]);
   return <>
     {!!notice && <Text style={styles.status} accessibilityLiveRegion="polite">{notice}</Text>}
-    {!!notification && <View style={styles.actions}>
-      <Text style={styles.status} accessibilityLiveRegion="polite">{notification}</Text>
-      <Button title="View update" tone="quiet" disabled={state.busy} onPress={showSettings}/>
-      <Button title="Dismiss" tone="quiet" onPress={() => settings.dismiss()}/>
-    </View>}
+    {askForUpdates && <ScrollView style={styles.updateArea} contentContainerStyle={styles.updateBanner} keyboardShouldPersistTaps="handled">
+      <Text style={styles.updateTitle} accessibilityRole="header">{updatePrompt.title}</Text>
+      <Text style={styles.note}>{updatePrompt.detail}</Text>
+      {!!error && <Text style={styles.highlight} accessibilityRole="alert">{error}</Text>}
+      <View style={styles.row}>
+        <Button title="No thanks" tone="quiet" disabled={busy} onPress={() => { void settings.save({...value, automaticChecks: false}); }}/>
+        <Button title="Enable checks" disabled={busy} onPress={() => { void settings.save({...value, automaticChecks: true}); }}/>
+      </View>
+    </ScrollView>}
+    {!!notification && <ScrollView style={styles.updateArea} contentContainerStyle={styles.updateBanner} keyboardShouldPersistTaps="handled">
+      <Text style={styles.updateTitle} accessibilityLiveRegion="polite">{notification}</Text>
+      <View style={styles.row}>
+        <Button title="View update" disabled={state.busy} onPress={viewUpdate}/>
+        <Button title="Dismiss" tone="quiet" onPress={() => settings.dismiss()}/>
+      </View>
+    </ScrollView>}
   </>;
 }
 
 type Toggle = 'automaticChecks' | 'updateNotifications' | 'connectionNotifications' | 'automationNotifications';
 
-export function SettingsPanel({settings}: {settings: PhoneSettings}) {
+export function SettingsPanel({settings, updateOnly}: {settings: PhoneSettings; updateOnly: boolean}) {
   const {value, busy, checking, checkedAt, update, error, warning} =
     useSyncExternalStore(settings.subscribe, settings.getSnapshot);
   const [paste, setPaste] = useState<string | null>(null);
@@ -81,7 +92,7 @@ export function SettingsPanel({settings}: {settings: PhoneSettings}) {
       setMessage(source === null ? 'Default preferences restored.' : 'Preferences imported.');
     }
   };
-  return <>
+  const updates = (
     <View style={styles.card}>
       <Text style={styles.kicker}>UPDATES</Text>
       <Text style={styles.title} selectable>LumenSight · v{mobileVersion}</Text>
@@ -94,7 +105,7 @@ export function SettingsPanel({settings}: {settings: PhoneSettings}) {
       {running !== value.channel && <Text style={styles.highlight}>Switch pending · Install {channel} to finish.</Text>}
       <Text style={styles.note}>{value.channel === 'nightly' ? 'Nightly contains early changes and may be less reliable.' :
         'Stable is recommended for everyday use.'} Checks contact GitHub without your account credentials.</Text>
-      {toggle('Check daily while open', 'automaticChecks')}
+      {toggle('Check at launch and daily while open', 'automaticChecks')}
       <Button title={checking ? 'Checking…' : 'Check for updates'} disabled={busy || checking} onPress={() => { void settings.check(); }}/>
       {checkedAt !== null && <Text style={styles.note}>Last successful check · {new Date(checkedAt).toLocaleString()}</Text>}
       {!!error && <Text style={styles.highlight} accessibilityRole="alert">{error}</Text>}
@@ -111,6 +122,11 @@ export function SettingsPanel({settings}: {settings: PhoneSettings}) {
         <Text style={styles.note}>This build uses source releases. A signed store update is unavailable.</Text>}
       <Button title="GitHub Releases" tone="quiet" onPress={() => open(releasesUrl)}/>
     </View>
+  );
+  const linkFailure = !!linkError && <Text style={styles.highlight} selectable accessibilityRole="alert">{linkError}</Text>;
+  if (updateOnly) return <>{updates}{linkFailure}</>;
+  return <>
+    {updates}
     <View style={styles.card}>
       <Text style={styles.kicker}>IN-APP ALERTS</Text>
       {toggle('New versions', 'updateNotifications')}
@@ -158,6 +174,6 @@ export function SettingsPanel({settings}: {settings: PhoneSettings}) {
       <Button title="Report a bug" tone="quiet" onPress={() => open(feedbackUrl('bug', mobileVersion, Platform.OS))}/>
       <Button title="Suggest an improvement" tone="quiet" onPress={() => open(feedbackUrl('idea', mobileVersion, Platform.OS))}/>
     </View>
-    {!!linkError && <Text style={styles.highlight} selectable accessibilityRole="alert">{linkError}</Text>}
+    {linkFailure}
   </>;
 }

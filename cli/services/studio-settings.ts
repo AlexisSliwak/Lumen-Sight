@@ -34,10 +34,12 @@ function write(path: string, contents: string): void {
 
 /** Only nonsecret preferences cross channels. Credentials and controller state stay in their profiles. */
 export function loadPreferences(directory: string) {
-  try { return {value: importPreferences(readSmallFile(join(directory, 'preferences.json'))), warning: ''}; }
-  catch (error) {
+  try {
+    const value = importPreferences(readSmallFile(join(directory, 'preferences.json')));
+    return {value, warning: '', askForUpdates: false};
+  } catch (error) {
     const missing = error instanceof Error && 'code' in error && error.code === 'ENOENT';
-    return {value: defaults, warning: missing ? '' :
+    return {value: defaults, askForUpdates: missing, warning: missing ? '' :
       'Could not load preferences. Defaults are in use. Import a saved copy or restore defaults.'};
   }
 }

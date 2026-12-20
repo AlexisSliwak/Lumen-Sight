@@ -1,7 +1,7 @@
 'use strict';
 const assert = require('node:assert/strict');
-const {join} = require('node:path');
-const {existsSync, readFileSync, writeFileSync} = require('node:fs');
+const {dirname, join, sep} = require('node:path');
+const {existsSync, readFileSync, renameSync, writeFileSync} = require('node:fs');
 const {app, dialog} = require('electron');
 const {setTimeout: delay} = require('node:timers/promises');
 
@@ -27,7 +27,7 @@ module.exports = async function verify(win, problems, getStudy) {
     await until(() => evaluate(`innerWidth === ${width} && innerHeight === ${height}`), 'window size');
     await evaluate('document.fonts.ready.then(()=>true)');
     await evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))');
-    const overflow = await evaluate(`Array.from(document.querySelectorAll('header,nav,.nav-section,.scroll,.content,.hero,.room-grid'))
+    const overflow = await evaluate(`Array.from(document.querySelectorAll('header,nav,.nav-section,.scroll,.content,.hero,.room-grid,.update-banner'))
       .filter(el=>el.scrollWidth>el.clientWidth+1).map(el=>el.className || el.tagName)`);
     if (process.env.LUMEN_UI_EVIDENCE) {
       await evaluate(`Promise.allSettled(document.getAnimations()
@@ -50,15 +50,80 @@ module.exports = async function verify(win, problems, getStudy) {
     await until(() => evaluate('document.querySelector("dialog [role=combobox]").value === '+JSON.stringify(text)), 'search text');
   }
   const enterResult = () => evaluate('document.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))');
+  const profile = app.getPath('userData');
+  const settings = (action, value) => evaluate(`window.lumen.settings(${JSON.stringify(action)},${JSON.stringify(value)})`);
+  const read = () => settings('read');
+  const originalFetch = globalThis.fetch;
   await visible('.welcome');
   assert.equal(await evaluate('typeof require'), 'undefined');
   assert.equal(await evaluate('typeof process'), 'undefined');
   assert.equal(await evaluate('typeof window.lumen.invoke'), 'undefined');
   assert.equal(await evaluate('location.href'), 'lumen://studio/');
   assert.equal(await evaluate('document.fonts.check("16px Manrope") || document.fonts.status === "loading"'),true);
-  await screenshot('welcome');
-  await click('[aria-label="Application"]');
-  await visible('.settings-page');
+  const prompt = '[aria-label="Automatic update checks"]';
+  const notice = '[aria-label="Software update"]';
+  const launchRequests = [];
+  const version = '1.0.0';
+  const archive = 'LumenSight-Desktop-' + version + '-' + process.platform + '-' + process.arch +
+    (process.platform === 'linux' ? '.tar.gz' : '.zip');
+  globalThis.fetch = async (url, options) => {
+    launchRequests.push({url, credentials: options.credentials});
+    return Response.json({tag_name: 'v' + version, target_commitish: 'a'.repeat(40), draft: false, prerelease: false,
+      assets: [archive, 'build.json', 'SHA256SUMS'].map(name =>
+        ({name, size: 1024, digest: 'sha256:' + 'b'.repeat(64), state: 'uploaded'}))});
+  };
+  try {
+    await visible(prompt);
+    assert.match(await evaluate('document.querySelector(".update-banner").innerText'), /public GitHub releases at launch and daily/);
+    await screenshot('update-choice');
+    await screenshot('update-choice-compact', 800, 560);
+    await click(prompt + ' .ghost');
+    await until(() => evaluate('!document.querySelector(".update-banner")'), 'remember decline');
+    const {configDirectory} = await import('../../dist/cli/services/platform-paths.js');
+    const file = join(configDirectory(process.platform, process.env, profile), 'preferences.json');
+    assert.ok(file.startsWith(profile + sep));
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).preferences.automaticChecks, false);
+    win.emit('focus');
+    assert.equal((await read()).askForUpdates, false);
+    await screenshot('welcome');
+    // Simulate a fresh profile in this disposable sandbox and take the other launch choice.
+    renameSync(file, join(profile, 'declined.json'));
+    win.emit('focus');
+    await visible(prompt);
+    assert.deepEqual(launchRequests, []);
+    await click(prompt + ' .primary');
+    await visible(notice);
+    assert.deepEqual(launchRequests, [{url: 'https://api.github.com/repos/AlexisSliwak/Lumen-Sight/releases/latest', credentials: 'omit'}]);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).preferences.automaticChecks, true);
+    assert.match(await evaluate('document.querySelector(".update-banner [role=status]").innerText'), /Stable v1\.0\.0/);
+    assert.ok(await evaluate('!!document.querySelector(".welcome")'));
+    await screenshot('update-available');
+    await screenshot('update-available-compact', 800, 560);
+    await click(notice + ' .primary');
+    await visible('.settings-page');
+    assert.match(await evaluate('document.querySelector(".version-state").innerText'), /Available · v1\.0\.0/);
+    assert.equal((await read()).notification, '');
+    await click('[aria-label="Automatic checks"]');
+    await until(async () => !(await read()).value.automaticChecks, 'disable automatic checks');
+    assert.equal(launchRequests.length, 1, 'review never downloads the archive');
+
+    // Stable and Nightly share preferences, including changes made while a check is in flight.
+    const {savePreferences} = await import('../../dist/cli/services/studio-settings.js');
+    const disabled = (await read()).value;
+    const respond = globalThis.fetch;
+    let finish;
+    globalThis.fetch = (...args) => new Promise(resolve => { finish = () => resolve(respond(...args)); });
+    savePreferences(dirname(file), {...disabled, automaticChecks: true});
+    win.emit('focus');
+    await until(() => !!finish, 'automatic check after external opt-in');
+    savePreferences(dirname(file), disabled);
+    finish();
+    await until(async () => (await read()).phase === 'idle', 'external opt-out during check');
+    assert.equal((await read()).value.automaticChecks, false);
+    assert.equal((await read()).notification, '');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
   assert.ok((await evaluate('document.querySelector(".build-art").innerText')).includes('Running Stable · v' + require('../package.json').version));
   assert.equal(await evaluate('document.querySelector("nav [aria-current=page]").getAttribute("aria-label")'), 'Application');
   assert.equal(await evaluate(`document.querySelector('[aria-label="Automatic checks"]').checked`), false);
@@ -87,18 +152,15 @@ module.exports = async function verify(win, problems, getStudy) {
   win.webContents.reload();
   await reloaded;
   await visible('.shell.condensed .welcome');
+  assert.equal(await evaluate('document.querySelector(".update-banner")'), null);
   await click('[aria-label="Application"]');
   await visible('.switch-note');
   assert.match(await evaluate('document.querySelector(".build-art").innerText'), /Running Stable/u);
-  const profile = app.getPath('userData');
   const file = join(profile, 'settings-copy.json');
   const closedStudy = join(profile, 'study-window.json');
   const keep = join(profile, 'operator-copy.lumenworld');
   const {showOpenDialog, showSaveDialog, showMessageBox} = dialog;
-  const originalFetch = globalThis.fetch;
   try {
-    const settings = (action, value) => evaluate(`window.lumen.settings(${JSON.stringify(action)},${JSON.stringify(value)})`);
-    const read = () => settings('read');
     dialog.showSaveDialog = async () => ({canceled: false, filePath: file});
     dialog.showOpenDialog = async () => ({canceled: false, filePaths: [file]});
     const confirmations = [];
