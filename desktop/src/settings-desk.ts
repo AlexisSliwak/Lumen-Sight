@@ -1,7 +1,8 @@
 import {dialog, shell, type BrowserWindow} from 'electron';
 import {dirname} from 'node:path';
 import {
-  checkInterval, channelName, defaults, exportPreferences, importPreferences, preferences, type Preferences,
+  checkInterval, channelName, defaults, exportPreferences, firstCheckDelay, importPreferences, preferences,
+  updateNotice, type Preferences,
 } from '../../shared/preferences';
 import {
   loadPreferences, readSmallFile, savePreferences,
@@ -21,6 +22,7 @@ export class SettingsDesk {
   #checking: AbortController | undefined;
   #download: AbortController | undefined;
   #timer: NodeJS.Timeout | undefined;
+  #dismissedVersion: string | undefined;
   #generation = 0;
   #state: SettingsState;
 
@@ -33,19 +35,23 @@ export class SettingsDesk {
     this.#resetLayout = resetLayout;
     this.#state = {...loadPreferences(directory), phase: 'idle', progress: 0, info: null, checkedAt: null,
       status: '', notification: '', failure: false};
+    this.#schedule(true);
     win.once('closed', () => {
       ++this.#generation;
       clearTimeout(this.#timer);
       this.#checking?.abort();
       this.#download?.abort();
     });
-    // A user may change their selected channel in the other installed build.
-    win.on('focus', () => {
-      const next = loadPreferences(this.#directory);
-      if (JSON.stringify(next.value) !== JSON.stringify(this.#state.value) || next.warning !== this.#state.warning) {
-        this.#apply(next.value, next.warning);
-      }
-    });
+    win.on('focus', () => this.#refresh());
+  }
+
+  // Stable and Nightly share preferences. Respect a change in the other build even while unfocused.
+  #refresh() {
+    const next = loadPreferences(this.#directory);
+    if (JSON.stringify(next.value) !== JSON.stringify(this.#state.value) ||
+        next.warning !== this.#state.warning || next.askForUpdates !== this.#state.askForUpdates) {
+      this.#apply(next.value, next.warning, next.askForUpdates);
+    }
   }
 
   #publish(patch: Partial<SettingsState>) {
@@ -53,7 +59,7 @@ export class SettingsDesk {
     if (!this.#win.isDestroyed()) this.#win.webContents.send('settings-change', this.#state);
   }
 
-  #apply(value: Preferences, warning = '') {
+  #apply(value: Preferences, warning = '', askForUpdates = false) {
     const old = this.#state.value;
     const changed = value.channel !== old.channel;
     const stop = old.automaticChecks && !value.automaticChecks;
@@ -66,7 +72,8 @@ export class SettingsDesk {
       this.#download = undefined;
       this.#offer = undefined;
     }
-    this.#publish({value, warning, ...(stop || !value.updateNotifications ? {notification: ''} : {}),
+    if (changed) this.#dismissedVersion = undefined;
+    this.#publish({value, warning, askForUpdates, ...(stop || !value.updateNotifications ? {notification: ''} : {}),
       ...(cancelCheck ? {phase: 'idle'} : {}),
       ...(changed ? {phase: 'idle', info: null, checkedAt: null, status: '', notification: '', failure: false} : {})});
     if (changed || old.automaticChecks !== value.automaticChecks) this.#schedule(true);
@@ -82,13 +89,18 @@ export class SettingsDesk {
     this.#timer = undefined;
     if (this.#state.value.automaticChecks && !this.#win.isDestroyed()) {
       this.#timer = setTimeout(() => {
+        this.#timer = undefined;
+        this.#refresh();
+        if (this.#timer || !this.#state.value.automaticChecks) return;
         if (this.#state.phase === 'idle') void this.#check(true);
         else this.#schedule(false);
-      }, soon ? 2500 : checkInterval);
+      }, soon ? firstCheckDelay : checkInterval);
     }
   }
 
   async #check(automatic: boolean) {
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
     const generation = ++this.#generation;
     this.#offer = undefined;
     this.#checking = new AbortController();
@@ -96,11 +108,13 @@ export class SettingsDesk {
     try {
       const offer = await checkDesktop({version: this.#version, platform: process.platform, arch: process.arch},
         this.#state.value.channel, fetch, this.#checking.signal);
+      // Another build may have changed the shared channel or consent during the request.
+      if (automatic && generation === this.#generation) this.#refresh();
       if (generation !== this.#generation) return;
       this.#offer = offer;
       const {info} = offer;
-      this.#publish({info, checkedAt: Date.now(), notification: automatic && info.state === 'available' &&
-        this.#state.value.updateNotifications ? 'LumenSight ' + info.version + ' is ready to install.' : ''});
+      this.#publish({info, checkedAt: Date.now(),
+        notification: automatic ? updateNotice(info, this.#state.value, this.#dismissedVersion) : ''});
     } catch (error) {
       if (generation === this.#generation) this.#publish({failure: true,
         status: error instanceof Error ? error.message : 'Check your connection and retry.'});
@@ -169,11 +183,9 @@ export class SettingsDesk {
   }
 
   async request(action: unknown, value: unknown): Promise<SettingsState> {
-    if (action === 'read') {
-      if (!this.#timer && this.#state.checkedAt === null) this.#schedule(true);
-      return this.#state;
-    }
+    if (action === 'read') return this.#state;
     if (action === 'dismiss') {
+      if (this.#state.notification) this.#dismissedVersion = this.#state.info?.version;
       this.#publish({notification: ''});
       return this.#state;
     }

@@ -68,6 +68,14 @@ camera and local-network use in `Info.plist`.
 
 ## Settings and updates
 
+At first launch, choose **Enable checks** to check GitHub immediately and
+on each launch, then daily while the phone app is open. **No thanks** keeps
+checks manual. The phone remembers your choice and pauses automatic checks
+in the background. A release notice shows the channel and version above
+the current screen, even before sign-in. Tap **View update** for the
+download details or **Dismiss** to hide that version until the next launch.
+Notices wait until an active mapping pass ends.
+
 Open **Settings** even while signed out. The version shown is the installed
 JavaScript build. Choose **Stable** or **Nightly**, then **Check for updates**.
 A pending switch finishes when you launch the matching build. A private
@@ -83,8 +91,8 @@ set the corresponding public links in `mobile/src/config.ts`. Verify both
 tracks against the packaged app before distributing it. Never put access
 keys in that file. Unconfigured tracks use the source distribution.
 
-Daily GitHub checks require opt-in and pause in the background. New version,
-controller connection and automation alerts are independent. **Export
+Change automatic checks separately from **New versions**, controller
+connection and automation alerts in **Settings**. **Export
 preferences** shares JSON through the device share sheet. To restore, paste
 the complete JSON under **Import preferences** and review the proposed
 channel and checks. Restoring defaults preserves the coordinator, current

@@ -9,10 +9,11 @@ jest.mock("react-native-safe-area-context", () => ({
 }));
 import React from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
-import { Alert, Linking, Share, Switch, Text, TextInput, StatusBar } from "react-native";
-import { defaults, exportPreferences } from "../../shared/preferences";
+import { Alert, AppState, Linking, Share, Switch, Text, TextInput, StatusBar } from "react-native";
+import { checkInterval, defaults, exportPreferences } from "../../shared/preferences";
 import type { AccountOverview } from "../../shared/account";
 import { mobileVersion } from "../src/preferences";
+import { encode, platform, utf8 } from "../src/platform";
 import type { Runtime, Home } from "../src/models";
 import { Application } from "../src/App";
 import { Controller } from "../src/controller";
@@ -496,7 +497,11 @@ async function settingsFixture() {
   }, 'https://example.test');
   const render = async () => {
     let instance: ReactTestRenderer | undefined;
-    await act(async () => { instance = create(<Application controller={controller}/>); });
+    const prior = AppState.currentState;
+    AppState.currentState = 'active';
+    try {
+      await act(async () => { instance = create(<Application controller={controller}/>); });
+    } finally { AppState.currentState = prior; }
     if (!instance) throw new Error('Missing renderer');
     return instance;
   };
@@ -509,6 +514,70 @@ async function settingsFixture() {
   const text = () => renderer.root.findAllByType(Text).map(c => c.props.children).flat().join(' ');
   return {controller, renderer, saved, press, text};
 }
+
+test('the signed-out launch prompt keeps checks off when declined', async () => {
+  jest.useFakeTimers();
+  const request = jest.spyOn(platform, 'invoke');
+  const {renderer, saved, press, text} = await settingsFixture();
+  try {
+    expect(text()).toContain('Check for updates automatically?');
+    expect(text()).toContain('GitHub');
+    await press('No thanks');
+    expect(saved.get('lumen_preferences_v1')).toBe(exportPreferences(defaults));
+    expect(text()).not.toContain('Check for updates automatically?');
+    await act(async () => { await jest.advanceTimersByTimeAsync(checkInterval); });
+    expect(request).not.toHaveBeenCalled();
+    expect(text()).toContain('Sign in');
+  } finally {
+    await act(async () => { renderer.unmount(); });
+    request.mockRestore();
+    jest.useRealTimers();
+  }
+});
+
+test('the phone announces launch and later releases outside Settings and opens the matching update', async () => {
+  jest.useFakeTimers();
+  let version = '1.0.0';
+  const request = jest.spyOn(platform, 'invoke').mockImplementation(async operation => {
+    expect(operation).toBe('http.request');
+    return {status: 200, body: encode(utf8(JSON.stringify({
+      draft: false, prerelease: false, target_commitish: 'a'.repeat(40), tag_name: 'v' + version,
+      assets: [{name: 'LumenSight-Mobile-' + version + '-source.tar.gz', state: 'uploaded',
+        size: 100, digest: 'sha256:' + 'e'.repeat(64)}],
+    })))};
+  });
+  const {renderer, saved, press, text} = await settingsFixture();
+  try {
+    await act(async () => { await jest.advanceTimersByTimeAsync(3000); });
+    expect(request).not.toHaveBeenCalled();
+    await press('Enable checks');
+    expect(saved.get('lumen_preferences_v1')).toBe(exportPreferences({...defaults, automaticChecks: true}));
+    await act(async () => { await jest.advanceTimersByTimeAsync(2500); });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(text()).toContain('Sign in');
+    expect(text()).toContain('Stable v1.0.0');
+    await press('Dismiss');
+    await act(async () => { await jest.advanceTimersByTimeAsync(checkInterval); });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(text()).not.toContain('Stable v1.0.0');
+    version = '1.0.1';
+    await act(async () => { await jest.advanceTimersByTimeAsync(checkInterval); });
+    expect(text()).toContain('Stable v1.0.1');
+    expect(text()).toContain('Sign in');
+    await press('View update');
+    expect(text()).toContain('Download phone source');
+    expect(text()).toContain('1.0.1');
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(text()).not.toContain('COORDINATOR');
+    await press('Close update');
+    expect(text()).toContain('Sign in');
+    expect(text()).not.toContain('Stable v1.0.1');
+  } finally {
+    await act(async () => { renderer.unmount(); });
+    request.mockRestore();
+    jest.useRealTimers();
+  }
+});
 
 test('signed-out Settings shows the running build, restores portable choices with consent and opens help', async () => {
   const {renderer, saved, press, text} = await settingsFixture();

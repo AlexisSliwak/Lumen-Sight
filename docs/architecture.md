@@ -1020,9 +1020,14 @@ Not implemented in 0.9:
 - camera/reconstruction-created lights.
 
 Studio and the phone use [one release contract](../shared/releases.ts).
-New profiles select Stable. Automatic GitHub checks require opt-in.
-The selected channel is independent of the running version and of the
-notification categories. Studio validates the release metadata, checksum
+New profiles select Stable and ask once on launch for automatic GitHub
+checks. A saved preference, including a decline, skips the prompt. Neither
+client starts automatic checks without a saved opt-in. They check on launch
+and daily while open. The phone defers interrupted checks until it returns
+to the foreground. In-app notices show the channel and available version
+outside Settings. A dismissal lasts for that version in this session.
+The selected channel, running version and notification categories are
+independent. Studio validates the release metadata, checksum
 list, archive and contained app version before revealing a separate copy.
 A manually chosen folder gets an offline integrity check only. The phone
 locates the exact mobile source archive for its selected channel. See

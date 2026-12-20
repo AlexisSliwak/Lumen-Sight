@@ -340,10 +340,13 @@ Trace [Studio preferences](../../../../desktop/src/settings-desk.ts) and
 [phone settings](../../../../mobile/src/preferences.ts) through the
 [channel selection](../../../../shared/releases.ts) and the
 [archive verifier](../../../../cli/services/studio-updates.ts). Test Stable to
-Nightly and back. Compare selected, downloaded and running versions. Confirm
-a disabled check cannot post a late alert, verify a private download offline
-and cancel an installation. Use `cli/tests/studio-updates.test.ts`,
-`desktop/tests/verify.cjs` and `mobile/__tests__/preferences.test.ts`.
+Nightly and back. Compare selected, downloaded and running versions. Exercise
+both launch choices across restarts. Check for no request before consent and
+for visible launch and later release notices outside Settings after opt-in.
+Interrupt a phone check and resume it. Confirm a disabled check cannot post
+a late alert. Verify a private download offline and cancel an installation.
+Use `cli/tests/studio-updates.test.ts`, `desktop/tests/verify.cjs` and
+`mobile/__tests__/preferences.test.ts`.
 Include [mobile source packaging](../../../../scripts/ci/package-mobile-source.sh)
 in the artifact inventory. Verify its embedded version and shared contracts.
 Trace [release operations](../../../../docs/releases.md) through the default

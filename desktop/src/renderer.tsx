@@ -7,7 +7,7 @@ import {
   UserRound, Users, X, type LucideIcon,
 } from 'lucide-react';
 import type {Action, HomeLiveConnectionState, RuntimeSnapshot, StudioSnapshot, StudioState, WorkspacePage} from './contracts';
-import {ApplicationPanel, StudioNotice, useSettings} from './application-panel';
+import {ApplicationPanel, StudioNotice, UpdateBanner, useSettings} from './application-panel';
 import {Atelier} from './atelier';
 import {Dialog, message, ReviewForm, type Review} from './forms';
 import {Room} from './room';
@@ -453,6 +453,7 @@ function App() {
         ? <>Nightly <span>{state.version.split('-nightly.')[1]?.slice(0,8)}</span></>
         : <>LumenSight <span>v{state?.version}</span></>}</div>
     </nav>
+    {screen !== 'tools' && !review && <UpdateBanner settings={settings} busy={busy} review={() => act(tools)}/>}
     <div className="scroll" ref={view} aria-busy={busy}>
       {settings.problem && screen !== 'tools' && <div className="banner alert" role="alert">{settings.problem}</div>}
       {busy && <div role="progressbar" aria-label="Working" className="progress"/>}
@@ -467,8 +468,7 @@ function App() {
       </div>}
       {content}
     </div>
-    {screen !== 'tools' && !review && <StudioNotice settings={settings.state} snapshot={snapshot}
-      connection={connection} showSettings={() => act(tools)} dismiss={() => void settings.perform('dismiss')}/>}
+    {screen !== 'tools' && !review && <StudioNotice settings={settings.state} snapshot={snapshot} connection={connection}/>}
     {review && <ReviewForm review={review} owner={owner} error={error} busy={busy}
       close={() => {if (!busy) {ask(undefined); fail('');}}} submit={fields => void run(review.action,fields)}/>}
     {palette && <CommandMenu key={home} items={sidebar} page={page} snapshot={snapshot} go={navigate} close={() => search(false)}/>}

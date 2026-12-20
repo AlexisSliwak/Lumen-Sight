@@ -13,13 +13,13 @@ test('preferences round-trip across builds, reject malformed files and reset wit
   await writeFile(session, 'protected');
   const copy = join(directory, 'saved.lumenworld');
   await writeFile(copy, 'preserve');
-  assert.deepEqual(loadPreferences(directory), {value: defaults, warning: ''});
+  assert.deepEqual(loadPreferences(directory), {value: defaults, warning: '', askForUpdates: true});
   assert.equal(defaults.channel, 'stable');
   assert.equal(defaults.automaticChecks, false);
   const selected = {...defaults, channel: 'nightly', automaticChecks: true, updateNotifications: false,
     connectionNotifications: false, elevation: true} satisfies typeof defaults;
   savePreferences(directory, selected);
-  assert.deepEqual(loadPreferences(directory).value, selected);
+  assert.deepEqual(loadPreferences(directory), {value: selected, warning: '', askForUpdates: false});
   const portable = exportPreferences(selected);
   assert.deepEqual(importPreferences(portable), selected);
   assert.doesNotMatch(portable, /protected|preserve|token|homeId/iu);
@@ -30,9 +30,10 @@ test('preferences round-trip across builds, reject malformed files and reset wit
   assert.deepEqual(loadPreferences(directory).value, selected);
   await writeFile(join(directory, 'preferences.json'), '{broken');
   assert.match(loadPreferences(directory).warning, /Defaults/);
+  assert.equal(loadPreferences(directory).askForUpdates, false);
   assert.deepEqual(loadPreferences(directory).value, defaults);
   savePreferences(directory, defaults);
-  assert.deepEqual(loadPreferences(directory), {value: defaults, warning: ''});
+  assert.deepEqual(loadPreferences(directory), {value: defaults, warning: '', askForUpdates: false});
   assert.equal(await readFile(session, 'utf8'), 'protected');
   assert.equal(await readFile(copy, 'utf8'), 'preserve');
   await mkdir(join(directory, 'empty'));

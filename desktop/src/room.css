@@ -96,7 +96,7 @@ label { display: grid; gap: 7px; font-size: 12px; font-weight: 500; color: #bdce
 .shell {
   --side: 208px;
   display: grid; width: 100vw; height: 100dvh; overflow: hidden;
-  grid-template: 64px minmax(0,1fr) / var(--side) minmax(0,1fr);
+  grid-template: 64px auto minmax(0,1fr) / var(--side) minmax(0,1fr);
 }
 header {
   display: flex; align-items: center; gap: 14px; grid-column: 1/-1;
@@ -116,7 +116,7 @@ header .sidebar-button { margin-left: -14px; }
 .pill { background: var(--base); border: 1px solid #354444; border-radius: 7px; padding: 4px 9px; text-transform: capitalize; }
 .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
 .dot.online { background: var(--mint); box-shadow: 0 0 9px #87eec84d; }
-nav { display: flex; flex-direction: column; gap: 14px; background: var(--rail); border-right: 1px solid var(--line); overflow-y: auto; padding: 20px 13px 16px; }
+nav { grid-area: 2 / 1 / -1; display: flex; flex-direction: column; gap: 14px; background: var(--rail); border-right: 1px solid var(--line); overflow-y: auto; padding: 20px 13px 16px; }
 .nav-section { display: grid; gap: 4px; }
 .nav-section+.nav-section { padding-top: 17px; border-top: 1px solid #263132; }
 .nav-item { justify-content: start; width: 100%; padding: 11px 13px; background: transparent; border: 1px solid transparent; color: #b1c2c2; gap: 13px; }
@@ -128,7 +128,7 @@ nav { display: flex; flex-direction: column; gap: 14px; background: var(--rail);
 .local-note p { font-size: 12px; font-weight: 550; display: inline; color: #c1d5cc; margin-left: 7px; }
 .local-note small { font-size: 11px; margin-top: 7px; color: var(--muted); }
 .version { color: var(--muted); font-size: 11px; display: flex; justify-content: space-between; padding: 0 13px; }
-.scroll { overflow-y: auto; overflow-x: hidden; position: relative; }
+.scroll { grid-area: 3 / 2; overflow-y: auto; overflow-x: hidden; position: relative; }
 .content { width: 100%; max-width: 1450px; margin: 0 auto; padding: 36px var(--gutter) 42px; display: flex; flex-direction: column; gap: 22px; }
 .welcome { min-height: 100%; justify-content: center; padding-top: clamp(20px,4vh,60px); gap: clamp(24px,4vh,50px); }
 .hero {
@@ -319,7 +319,7 @@ dialog.wide { width: min(980px,94vw); }
 }
 @media(max-width:970px) {
   :root { --gutter: 18px; }
-  .shell { --side: 65px; grid-template-rows: 56px minmax(0,1fr); }
+  .shell { --side: 65px; grid-template-rows: 56px auto minmax(0,1fr); }
   .content { --gutter: 19px; padding-top: 22px; }
   .hero { grid-template-columns: minmax(284px,.97fr) minmax(0,1.08fr); }
   .introduction { padding: 31px 0 31px 24px; }
@@ -441,6 +441,17 @@ dialog.wide { width: min(980px,94vw); }
 .preference-row input[role=switch]:checked { background: var(--mint); justify-content: flex-end; }
 .preference-row input[role=switch]:checked::before { background: #16322b; }
 .preference-row input[role=switch]:disabled { opacity: .6; cursor: wait; }
+.update-banner {
+  grid-area: 2 / 2; display: flex; gap: 14px; align-items: center; padding: 12px var(--gutter);
+  background: #192e2d; border-bottom: 1px solid #36504a;
+}
+.update-banner > svg { color: var(--mint); }
+.update-banner strong { font-weight: 600; overflow-wrap: anywhere; }
+.update-banner small { margin-top: 2px; color: #bed1cc; }
+@media(max-width: 680px) {
+  .update-banner { flex-wrap: wrap; gap: 8px; }
+  .update-banner .row { flex-basis: 100%; justify-content: end; flex-wrap: wrap; }
+}
 .studio-notice {
   position: fixed; right: 20px; bottom: 16px; max-width: min(440px, 90vw); z-index: 5;
   background: #223331; box-shadow: 0 10px 32px #060a0b88; border-radius: 13px; border: 1px solid #3d5a54;

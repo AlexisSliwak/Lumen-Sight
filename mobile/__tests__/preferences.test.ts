@@ -94,6 +94,7 @@ test('device storage failures do not replace persisted choices or report a succe
   const settings = new PhoneSettings(store);
   await settings.initialize();
   expect(settings.getSnapshot().warning).toMatch(/Restore defaults/);
+  expect(settings.getSnapshot().askForUpdates).toBe(false);
   jest.spyOn(store, 'write').mockRejectedValueOnce(new Error('private storage paths'));
   expect(await settings.save({...defaults, channel: 'nightly'})).toBe(false);
   expect(settings.getSnapshot().error).toMatch(/Unlock this phone/);
@@ -101,6 +102,98 @@ test('device storage failures do not replace persisted choices or report a succe
   expect(await settings.save(defaults)).toBe(true);
   expect(settings.getSnapshot().warning).toBe('');
   settings.dispose();
+});
+
+test.each([true, false])('the launch choice (%s) survives restart without another prompt', async enabled => {
+  jest.useFakeTimers();
+  const store = memoryCredentials();
+  const http = jest.fn(published);
+  const first = new PhoneSettings(store, http);
+  const restart = new PhoneSettings(store, http);
+  try {
+    await first.initialize();
+    expect(first.getSnapshot().askForUpdates).toBe(true);
+    await jest.advanceTimersByTimeAsync(checkInterval);
+    expect(http).not.toHaveBeenCalled();
+    jest.spyOn(store, 'write').mockRejectedValueOnce(new Error('locked'));
+    expect(await first.save({...defaults, automaticChecks: enabled})).toBe(false);
+    expect(first.getSnapshot().askForUpdates).toBe(true);
+    await jest.advanceTimersByTimeAsync(2500);
+    expect(http).not.toHaveBeenCalled();
+    expect(await first.save({...defaults, automaticChecks: enabled})).toBe(true);
+    expect(first.getSnapshot().askForUpdates).toBe(false);
+    await jest.advanceTimersByTimeAsync(2500);
+    expect(http).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    if (enabled) first.dismiss();
+    first.dispose();
+    await restart.initialize();
+    expect(restart.getSnapshot().askForUpdates).toBe(false);
+    await jest.advanceTimersByTimeAsync(2500);
+    expect(http).toHaveBeenCalledTimes(enabled ? 2 : 0);
+    if (enabled) expect(restart.getSnapshot().notification).toContain(stable);
+    else expect(restart.getSnapshot().notification).toBe('');
+  } finally {
+    first.dispose();
+    restart.dispose();
+    jest.useRealTimers();
+  }
+});
+
+test('enabling checks after a manual check starts now and retries a failed lookup the next day', async () => {
+  jest.useFakeTimers();
+  const http = jest.fn(published);
+  const settings = new PhoneSettings(memoryCredentials(), http);
+  try {
+    await settings.initialize();
+    await settings.check();
+    expect(http).toHaveBeenCalledTimes(1);
+    http.mockResolvedValueOnce(response('private', 404));
+    await settings.save({...defaults, automaticChecks: true});
+    await jest.advanceTimersByTimeAsync(2500);
+    expect(http).toHaveBeenCalledTimes(2);
+    expect(settings.getSnapshot().error).toMatch(/Sign in to GitHub/);
+    expect(settings.getSnapshot().notification).toBe('');
+    await jest.advanceTimersByTimeAsync(checkInterval);
+    expect(http).toHaveBeenCalledTimes(3);
+    expect(settings.getSnapshot().notification).toContain(stable);
+    expect(settings.getSnapshot().error).toBe('');
+  } finally {
+    settings.dispose();
+    jest.useRealTimers();
+  }
+});
+
+test('returning to the foreground retries an interrupted launch check and ignores the old response', async () => {
+  jest.useFakeTimers();
+  const pending = deferred<HttpResponse>();
+  const http = jest.fn(published).mockReturnValueOnce(pending.promise);
+  const settings = new PhoneSettings(memoryCredentials({
+    lumen_preferences_v1: exportPreferences({...defaults, automaticChecks: true}),
+  }), http);
+  try {
+    await settings.initialize();
+    await jest.advanceTimersByTimeAsync(2500);
+    expect(http).toHaveBeenCalledTimes(1);
+    settings.foreground(false);
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(http).toHaveBeenCalledTimes(1);
+    settings.foreground(true);
+    await jest.advanceTimersByTimeAsync(2500);
+    expect(http).toHaveBeenCalledTimes(2);
+    expect(settings.getSnapshot().notification).toContain(stable);
+    pending.resolve(response(release('9.0.0')));
+    await flush();
+    expect(settings.getSnapshot().update?.version).toBe(stable);
+    settings.foreground(false);
+    settings.foreground(true);
+    await jest.advanceTimersByTimeAsync(checkInterval - 1);
+    expect(http).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(http).toHaveBeenCalledTimes(3);
+  } finally {
+    settings.dispose();
+    jest.useRealTimers();
+  }
 });
 
 test('automatic checks require opt-in, respect foreground and notification preference, and retry manually', async () => {

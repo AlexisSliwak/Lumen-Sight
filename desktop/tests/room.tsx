@@ -43,7 +43,7 @@ function active(): RuntimeSnapshot {
 window.roomProbe = {
   watchSettings() { return () => {}; },
   async settings() {
-    return {value: defaults, phase: 'idle', progress: 0, info: null, warning: '', status: '',
+    return {value: defaults, askForUpdates: false, phase: 'idle', progress: 0, info: null, warning: '', status: '',
       checkedAt: null, failure: false, notification: ''};
   },
   watch(listener) { stream = listener; return () => { stream = undefined; }; },

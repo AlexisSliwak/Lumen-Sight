@@ -4,7 +4,7 @@ import {
   Download, FolderCheck, Layers3, Lightbulb, Map, Moon, PanelLeft, RefreshCw, RotateCcw,
   Settings2, Sun, Upload, X,
 } from 'lucide-react';
-import {channelName, defaults, deviceNotice, type Preferences} from '../../shared/preferences';
+import {channelName, defaults, deviceNotice, updatePrompt, type Preferences} from '../../shared/preferences';
 import {feedbackDraft, runningChannel} from '../../shared/releases';
 import type {
   Action, HomeLiveConnectionState, RuntimeSnapshot, SettingsAction, SettingsState, SupportLink,
@@ -13,7 +13,7 @@ import {message} from './forms';
 
 export function useSettings() {
   const [state, update] = useState<SettingsState>({
-    value: defaults, phase: 'idle', progress: 0, warning: '', checkedAt: null, info: null,
+    value: defaults, askForUpdates: false, phase: 'idle', progress: 0, warning: '', checkedAt: null, info: null,
     status: '', notification: '', failure: false,
   });
   const [problem, report] = useState('');
@@ -41,9 +41,32 @@ export function useSettings() {
   return {state, problem, saving, perform, support, change};
 }
 
-export function StudioNotice({settings, snapshot, connection, showSettings, dismiss}: {
+export function UpdateBanner({settings, busy, review}: {
+  settings: ReturnType<typeof useSettings>; busy: boolean; review: () => void;
+}) {
+  const {state, saving, change, perform} = settings;
+  if (state.askForUpdates) return <section className="update-banner" aria-label="Automatic update checks">
+    <RefreshCw size={18}/>
+    <div className="grow"><strong>{updatePrompt.title}</strong><small>{updatePrompt.detail}</small></div>
+    <div className="row">
+      <button className="ghost" disabled={saving} onClick={() => change({automaticChecks: false})}>No thanks</button>
+      <button className="primary" disabled={saving} onClick={() => change({automaticChecks: true})}>Enable checks</button>
+    </div>
+  </section>;
+  if (!state.notification) return null;
+  const dismiss = () => void perform('dismiss');
+  return <section className="update-banner" aria-label="Software update">
+    <Download size={18}/>
+    <strong className="grow" role="status">{state.notification}</strong>
+    <div className="row">
+      <button className="primary" disabled={busy || saving} onClick={() => { dismiss(); review(); }}>View update</button>
+      <button className="icon" aria-label="Dismiss update" disabled={saving} onClick={dismiss}><X size={16}/></button>
+    </div>
+  </section>;
+}
+
+export function StudioNotice({settings, snapshot, connection}: {
   settings: SettingsState; snapshot: RuntimeSnapshot | undefined; connection: HomeLiveConnectionState;
-  showSettings: () => void; dismiss: () => void;
 }) {
   const [notice, set] = useState('');
   const home = snapshot?.homeId;
@@ -61,12 +84,10 @@ export function StudioNotice({settings, snapshot, connection, showSettings, dism
     const timer = setTimeout(() => set(''), 7000);
     return () => clearTimeout(timer);
   }, [notice]);
-  const release = settings.value.updateNotifications ? settings.notification : '';
-  if (!notice && !release) return null;
+  if (!notice) return null;
   return <div className="studio-notice" role="status">
-    <Bell size={15}/><span>{notice || release}</span>
-    {!notice && <button className="plain" onClick={() => { dismiss(); showSettings(); }}>Review</button>}
-    <button className="icon" aria-label="Dismiss notification" onClick={() => notice ? set('') : dismiss()}><X size={15}/></button>
+    <Bell size={15}/><span>{notice}</span>
+    <button className="icon" aria-label="Dismiss notification" onClick={() => set('')}><X size={15}/></button>
   </div>;
 }
 
