@@ -9,9 +9,8 @@
   },
   "include": [
     "runner.ts",
-    "../../cli/services/control-plane.ts",
-    "../../cli/services/processes.ts",
-    "../../cli/services/session-store.ts",
+    "../../desktop/services/control-plane.ts",
+    "../../desktop/services/session-store.ts",
     "../../server/security.ts",
     "../../shared/**/*.ts"
   ],

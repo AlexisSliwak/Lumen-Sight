@@ -3,7 +3,7 @@ WORKDIR /src
 RUN corepack enable && corepack prepare pnpm@11.5.1 --activate
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json ./
 RUN pnpm install --frozen-lockfile
-COPY cli ./cli
+COPY desktop ./desktop
 COPY server/security.ts ./server/security.ts
 COPY shared ./shared
 COPY e2e/rollout ./e2e/rollout

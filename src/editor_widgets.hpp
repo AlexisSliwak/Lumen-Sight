@@ -12,7 +12,7 @@
 namespace lumen::editor_ui {
 
 void applyStyle(float scale);
-void drawBrand(float scale);
+void drawBrand(float scale, bool inMenu = true);
 void drawToolIcon(EditorTool tool, ImVec2 origin, ImU32 ink, float scale);
 [[nodiscard]] bool drawSceneTag(
     ImDrawList& draw, ImVec2 anchor, ImVec2 origin, ImVec2 size,

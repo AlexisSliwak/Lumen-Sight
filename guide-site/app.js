@@ -1,3 +1,5 @@
+import {mountSettings} from "./guide-settings.js";
+
 const $ = (selector) => document.querySelector(selector);
 const all = (selector) => [...document.querySelectorAll(selector)];
 
@@ -14,13 +16,6 @@ function readSetting(key) {
     return null;
   }
 }
-function saveSetting(key, value) {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // Progress still works for this visit when storage is blocked.
-  }
-}
 const routes = all("[data-route]").map((link) => {
   const id = link.dataset.route;
   const steps = link.dataset.steps.split(" ");
@@ -31,6 +26,16 @@ const routes = all("[data-route]").map((link) => {
 });
 const stageHref = (route, stage) => "#setup-" + route.id + "-" + stage;
 let currentRoute = routes.find((route) => route.id === readSetting(storageKey + "-route"));
+const settings = mountSettings(routes, {
+  route: () => currentRoute?.id ?? "",
+  restore: (selected) => {
+    // Importing should never replace an open step with another setup’s controls.
+    if (!location.hash.startsWith("#setup-") && !location.hash.startsWith("#run-panel-")) {
+      currentRoute = routes.find(route => route.id === selected);
+    }
+    updateProgress();
+  },
+});
 
 function updateProgress() {
   const start = $("[data-start]");
@@ -68,20 +73,20 @@ const prerequisites = [
   ["node --version", "24 or newer"],
   ["pnpm --version", "11.5.1"],
   ["docker compose version", "Docker Compose", ["proof", "desktop", "property"]],
-  ["git --version", "native build", ["editor", "property"]],
-  ["cmake --version", "3.22 or newer", ["editor", "property"]],
+  ["git --version", "native build", ["editor", "desktop", "property"]],
+  ["cmake --version", "3.22 or newer", ["editor", "desktop", "property"]],
   ["flutter --version", "mobile mapping", ["property"]],
 ];
 const routeIntro = {
   proof: "Run the protocol checks in Docker without connecting cameras, lights, or a phone.",
-  desktop: "Create a local account and a draft home using Docker Compose and the CLI. Keep the local server on loopback.",
+  desktop: "Use Docker Compose and the desktop editor to create an account and a draft home. Keep the local server on loopback.",
   editor: "Build the native tools and open the furnished demo. You can work without an account or a property edge.",
   property: "Prepare a Linux edge, trusted TLS, a phone, fixed cameras, and Home Assistant. Start with the workstation tools below.",
 };
 
 function activateRunStage(route, stage) {
   currentRoute = route;
-  saveSetting(storageKey + "-route", route.id);
+  settings.save();
   const {steps} = route;
   const index = steps.indexOf(stage);
   $("#route-title").textContent = route.name;
@@ -113,14 +118,10 @@ function activateRunStage(route, stage) {
   $("#run-panel-1 .copy").dataset.copy = checks.map(([cmd]) => cmd).join("\n");
   const desktop = route.id === "desktop";
   const origin = desktop ? "http://127.0.0.1:8787" : "https://CHANGE_ME_CONTROL_PLANE_HOST";
-  const owners = ["$env:LUMEN_CONTROL_URL='" + origin + "'", "export LUMEN_CONTROL_URL=" + origin];
-  all("#run-panel-5 .copy").forEach((button, i) => {
-    button.dataset.copy = owners[i] + "\npnpm run owner:setup";
-    button.nextElementSibling.textContent = button.dataset.copy;
-  });
-  $("#run-panel-10 h3").textContent = desktop ? "Verify the local dashboard" : "Review the property in shadow mode";
+  $("[data-control-origin]").textContent = origin;
+  $("#run-panel-10 h3").textContent = desktop ? "Review the local property" : "Review the property in shadow mode";
   $("#run-panel-10 .panel-heading p").textContent = desktop
-    ? "Use the home ID from Step 06. Stop services without deleting volumes when you finish."
+    ? "Open the property from Step 06. Stop services without deleting volumes when you finish."
     : "Shadow mode computes decisions without sending physical commands. Only the Owner can enable automation.";
   const prev = $("[data-prev]");
   prev.href = index ? stageHref(route, steps[index - 1]) : "#run-local";
@@ -134,10 +135,10 @@ function activateRunStage(route, stage) {
 stagePicker.addEventListener("change", () => { location.hash = stagePicker.value; });
 all("[data-run-check]").forEach((input) => {
   input.addEventListener("change", () => {
-    const {completed, key} = currentRoute;
+    const {completed} = currentRoute;
     if (input.checked) completed.add(input.dataset.runCheck);
     else completed.delete(input.dataset.runCheck);
-    saveSetting(key, [...completed]);
+    settings.save();
     updateProgress();
   });
 });
@@ -154,7 +155,7 @@ function setCurrentLink(id) {
 }
 
 // All chapters stay in the document for local search. Conventional hash
-// links work with Back, Forward, bookmarks, and the installed CLI server.
+// links work with Back, Forward, bookmarks, and the editor’s local guide server.
 function navigate(initial = false) {
   const id = location.hash.slice(1);
   const setup = /^setup-([a-z]+)-(\d+)$/.exec(id.replace(/^run-panel-/, "setup-property-"));
@@ -286,7 +287,7 @@ finder.addEventListener("keydown", (event) => {
   choices[(choices.indexOf(document.activeElement) + direction + choices.length) % choices.length].focus();
 });
 document.addEventListener("keydown", (event) => {
-  if (finder.open || event.target.matches("input, select, textarea, [contenteditable]")) return;
+  if ($("dialog[open]") || event.target.matches("input, select, textarea, [contenteditable]")) return;
   if ((event.key === "/" && !event.ctrlKey && !event.metaKey) ||
       (event.key.toLowerCase() === "k" && (event.ctrlKey || event.metaKey))) {
     event.preventDefault();

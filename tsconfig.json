@@ -14,13 +14,11 @@
     "noImplicitOverride": true,
     "exactOptionalPropertyTypes": true,
     "verbatimModuleSyntax": true,
-    "jsx": "react-jsx",
     "resolveJsonModule": true,
     "types": ["node"]
   },
   "include": [
-    "cli/**/*.ts",
-    "cli/**/*.tsx",
+    "desktop/**/*.ts",
     "server/**/*.ts",
     "shared/**/*.ts"
   ],

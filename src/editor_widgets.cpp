@@ -86,12 +86,11 @@ void applyStyle(float scale) {
 #endif
 }
 
-void drawBrand(float scale) {
+void drawBrand(float scale, bool inMenu) {
     const float size = ImGui::GetFontSize();
     const ImVec2 start = ImGui::GetCursorScreenPos();
     const ImVec2 center{
-        start.x + size, ImGui::GetWindowPos().y
-            + ImGui::GetWindowHeight() * 0.5F};
+        start.x + size, start.y + size * 0.5F + (inMenu ? 12.0F * scale : 0.0F)};
     auto* draw = ImGui::GetWindowDrawList();
     for (int i = 0; i < 12; ++i) {
         const float angle = static_cast<float>(i)

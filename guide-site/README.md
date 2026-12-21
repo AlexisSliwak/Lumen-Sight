@@ -1,9 +1,35 @@
-# LumenSight static operator guide
+# LumenSight operator guide
 
-This directory contains the backend-free guide packaged with LumenSight 0.9.0.
-Keep it in the root repository.
+The browser guide walks through a hardware-free test, a local desktop,
+a standalone editor or a full property. Open **Home controls → Settings →
+Operator guide** in LumenSight Editor. **Get local link** serves the same
+guide on loopback without opening a browser. **Stop guide** ends the server
+started by this editor.
 
-From the repository root, use Node.js 24+ and pnpm 11.5.1.
+## Find a step and keep your place
+
+Select **Start setup** and choose a route. Use `/` or **Ctrl/Command + K**
+to search for a chapter, step or command. Each step has its own link.
+The editor tour, home illustration and phone examples use local sample data.
+They cannot read a property or send device commands.
+
+The browser stores a checklist for each route. A different port, browser
+or downloaded guide can have separate storage. Before moving, choose
+**Guide settings → Export progress**. Open the new copy, choose **Import**
+and select the JSON file. **Undo last replacement** restores the previous
+progress after an import or clear. Restoring preferences preserves
+checklists. If storage is unavailable, export before closing the tab.
+
+New profiles start on Stable. Checks contact GitHub Releases at launch and
+daily only with permission, or when requested manually. Importing progress
+keeps the receiving browser's permission. Alerts can be muted independently.
+Review an offer and export progress before downloading a new guide. The
+existing copy stays available. The guide has no account backend, remote
+scripts or tracking pixel.
+
+## Build and verify
+
+From the repository root, use Node 24 and pnpm 11.5.1.
 
 ```bash
 cd guide-site
@@ -12,59 +38,19 @@ pnpm test
 pnpm run dev
 ```
 
-Both commands build `dist/` from local files. Restart `pnpm run dev` after edits.
-Tests cover setup routes, separate lifecycle commands, accessibility hooks,
-bundled assets, worker responses, and loopback port fallback. The build needs
-no network access. Manrope ships under the SIL Open Font License in
-[public/manrope-LICENSE.txt](public/manrope-LICENSE.txt).
+Both test and development commands build `dist/` from local files. Open
+the URL printed after `LUMEN_GUIDE_READY`. The server binds to
+`127.0.0.1` and falls back to an available port when needed. Restart the
+development command after editing.
 
-Operators do not run these pnpm commands. The installed CLI action **Guide**
-serves the packaged `dist/` directory on `127.0.0.1`, opens the browser, and
-returns to the dashboard. The dashboard shows the active loopback address;
-**Stop Guide** ends the owned process. CLI shutdown stops only children it
-owns.
+Tests check operator paths, accessible controls, asset delivery, loopback
+fallback, backup compatibility and release selection. Verify changes at a
+phone width and a desktop width. Use the keyboard to open a step and search,
+then reload to confirm progress. Inspect the 3D tour and its fallback.
+Manrope ships under the [SIL Open Font License](public/manrope-LICENSE.txt).
 
-Use **Start setup** for a hardware-free test, a local desktop, a standalone
-editor, or a full property. Check off steps as you go. Progress stays in the
-current browser for each route and origin. A new port or device starts fresh.
-Use `/` or **Ctrl/Command + K** to find a chapter, step, or command. Share the
-address of a step to open it directly. The guide also covers
-
-- a ten-step full-property runbook for prerequisites, pnpm restore, the
-  control-plane backend, CLI, Linux edge, native editor, Flutter app, device
-  commissioning, per-step environment values and success criteria, health
-  checks, verification, and clean shutdown;
-- focused, keyboard-accessible Layout, Path, and Live State editor views that
-  demonstrate one coherent 3D workflow at a time using a locally bundled
-  Three.js WebGL model with orbit and zoom controls;
-- a sample home illustration with links to related topics, plus optional
-  Three.js geometry and elevation diagrams loaded on demand;
-- multi-home account, CLI, edge, mobile, and editor operation;
-- stdin-only, property-local Home Assistant setup, explicit candidate
-  selection, and actual-versus-desired state;
-- ONVIF/RTSP fixed cameras and phone-assisted calibration;
-- blind indoor occupancy, property/backyard exits, and outside-light opt-in;
-- schema-v3 property boundaries, sections, portals, cameras, zones, and
-  fixtures, including the managed-schema inspector and copy-preserving legacy
-  import;
-- deterministic empty managed-home seeds and edge-authoritative, offline-safe
-  world revisions;
-- local Ed25519 mobile pairing and encrypted resumable mapping;
-- shadow-mode review and safe activation;
-- the established spatial editor, graphics, path, and scenario workflows; and
-- Railway/local Compose deployment and privacy boundaries.
-
-The guide remains static: it contains no account backend, tracking pixel, or
-remote JavaScript. It never receives camera frames, credentials, or runtime
-state.
-
-LumenSight desktop installers include the private Node 24 runtime, compiled
-Commander/Ink CLI, native tools, runtime libraries, and this prebuilt guide.
-They do not include compilers, CMake, vcpkg, source trees, or development
-dependencies.
-
-The repository's desktop update feed is still a local unsigned emulator.
-Before installer handoff, the CLI rechecks its schema-versioned manifest,
-takes a single-update lock, stages into the OS-standard user cache, and
-verifies declared size and SHA-256. Public updates require signed manifests
-and signed/notarized packages.
+Desktop packages include the built site. The release build sets
+`LUMEN_RELEASE_VERSION` and also emits `dist/standalone.html` with its
+fonts and Three.js modules embedded. Open that file offline to verify the
+downloadable version. See [delivery](../docs/deployment.md#desktop-mobile-and-browser-delivery)
+for release and channel requirements.

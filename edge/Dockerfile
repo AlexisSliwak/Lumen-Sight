@@ -2,6 +2,7 @@
 FROM node:24-bookworm-slim AS node-build
 WORKDIR /src/edge
 RUN corepack enable && corepack prepare pnpm@11.5.1 --activate
+COPY packaging/patches/ /src/packaging/patches/
 COPY edge/package.json edge/pnpm-lock.yaml edge/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY edge/ ./

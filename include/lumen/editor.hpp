@@ -217,7 +217,6 @@ public:
         const std::string& collection,
         const std::string& replacement);
     void worldReloaded();
-    [[nodiscard]] std::string renderStatus() const;
 
 private:
     IWorldStore& store_;

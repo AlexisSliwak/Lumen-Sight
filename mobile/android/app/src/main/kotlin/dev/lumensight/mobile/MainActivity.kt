@@ -32,10 +32,12 @@ import javax.crypto.spec.GCMParameterSpec
 
 class MainActivity : FlutterFragmentActivity() {
     private lateinit var capturePlugin: CapturePlugin
+    private val documents = PhoneActions(this)
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        documents.register(messenger)
         val crypto = DeviceCrypto(this)
         capturePlugin = CapturePlugin(this, messenger)
         SecureCredentialPlugin(this, crypto, messenger)

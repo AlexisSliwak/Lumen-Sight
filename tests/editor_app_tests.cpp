@@ -146,6 +146,81 @@ void testCutawayAffectsOnlyViewportGeometryAndPicking() {
             "do not guess a perimeter for an unstructured scene");
 }
 
+void testDraftSchedule() {
+    lumen::DraftSchedule schedule;
+    const lumen::WorldSnapshot first{5, std::make_shared<const lumen::SpatialWorld>()};
+    const lumen::WorldSnapshot branch{5, std::make_shared<const lumen::SpatialWorld>()};
+    require(!schedule.due(first, 0) && !schedule.due(first, 2999) && schedule.due(first, 3000),
+        "recovery should wait until edits settle");
+    require(!schedule.due(first, 40000), "unchanged worlds must not be written again");
+    require(!schedule.due(branch, 40001) && schedule.due(branch, 43001),
+        "a different world with the same revision needs its own checkpoint");
+    for (std::uint64_t i = 0; i <= 30; ++i) {
+        const lumen::WorldSnapshot next{i, std::make_shared<const lumen::SpatialWorld>()};
+        require(schedule.due(next, 44000 + 1000 * i) == (i == 30),
+            "continuous editing should still get a checkpoint every thirty seconds");
+    }
+    require(!schedule.due(first, 90000) && !schedule.due(first, 10)
+            && !schedule.due(first, 3009) && schedule.due(first, 3010),
+        "a reset clock must not turn a debounce into an immediate write");
+}
+
+void testSavedStateSurvivesUndoBranches() {
+    lumen::EditorApplication application(lumen::SpatialWorld{});
+    const auto edit = [&](const std::string& value) {
+        static_cast<void>(application.store().apply({
+            value, "test", 0, {lumen::SetLabelEdit{"note", value}},
+        }));
+    };
+    const auto path = std::filesystem::temp_directory_path()
+        / "lumen-editor-dirty-branch.lumenworld";
+    edit("saved");
+    require(application.saveProjectAs(path), "test snapshot should save");
+    const auto saved = application.snapshot();
+    require(!application.dirty(), "successful save must clear dirty state");
+    application.undo();
+    require(application.dirty(), "undoing a saved edit must become dirty");
+    application.redo();
+    require(!application.dirty(), "redoing the exact saved edit must become clean");
+    application.undo();
+    edit("branch");
+    require(application.snapshot().revision == saved.revision && application.dirty(),
+            "a different branch at the saved revision must retain the save prompt");
+    require(lumen::WorldProjectStore::load(path).labels.at("note") == "saved",
+            "the dirty branch must still differ from the saved project");
+    const auto draft = path.parent_path() / "lumen-editor-unsent.lumenworld";
+    require(application.saveDraft(draft), "a local layout should support a recovery copy");
+    application.attachManagedHome({"home", "https://example.test"});
+    application.requireManagedWorldReload();
+    edit("unpublished");
+    require(!application.saveDraft(path)
+                && lumen::WorldProjectStore::load(path).labels.at("note") == "saved",
+            "a managed draft must not overwrite the installed project");
+    require(application.saveDraft(draft)
+                && lumen::WorldProjectStore::load(draft).labels.at("note") == "unpublished"
+                && application.dirty() && application.readOnly() && application.projectPath() == path,
+            "a conflicted draft must be recoverable without granting write access or clearing unsaved edits");
+    require(!application.recoverDraft(draft) && application.managed() && application.readOnly(),
+        "a recovery must not replace a managed editor's bound world");
+    lumen::EditorApplication recovered(lumen::SpatialWorld{});
+    require(recovered.recoverDraft(draft) && recovered.dirty() && recovered.projectPath().empty()
+        && recovered.isRecoveredDraft() && recovered.windowTitle().find("Recovered draft") != std::string::npos
+        && !recovered.managed() && !recovered.saveProject()
+        && recovered.snapshot().world->labels.at("note") == "unpublished",
+        "a recovered draft should reopen as an unsaved local copy");
+    const auto copy = path.parent_path() / "lumen-editor-recovered.lumenworld";
+    require(recovered.saveProjectAs(copy) && !recovered.dirty() && !recovered.isRecoveredDraft()
+        && lumen::WorldProjectStore::load(copy).labels.at("note") == "unpublished"
+        && lumen::WorldProjectStore::load(path).labels.at("note") == "saved",
+        "Save As must preserve the original world and all recovered edits");
+    std::filesystem::remove_all(copy);
+    require(!application.saveDraft(draft / "manifest.json" / "invalid")
+                && application.dirty() && application.projectPath() == path,
+            "a failed recovery must preserve both dirty status and active project");
+    std::filesystem::remove_all(draft);
+    std::filesystem::remove_all(path);
+}
+
 void testSampleWalkIsAnExplicitUndoableEdit() {
     lumen::EditorApplication app;
     require(app.canAddSampleWalk(), "the original demo should offer a walk");
@@ -920,6 +995,8 @@ int main() {
         testRenderFrameCachingAndCameraPrecision();
         testDefaultCameraFramesTheHome();
         testCutawayAffectsOnlyViewportGeometryAndPicking();
+        testDraftSchedule();
+        testSavedStateSurvivesUndoBranches();
         testSampleWalkIsAnExplicitUndoableEdit();
         testEditingAndHiddenStateUseWorldTransactions();
         testExplicitFixedPlaybackTime();

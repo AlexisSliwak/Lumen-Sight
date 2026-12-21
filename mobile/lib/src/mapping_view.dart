@@ -14,15 +14,21 @@ class _MappingView extends StatelessWidget {
           final ready = capabilities?.canCapture == true &&
               mapping.spool != null &&
               !unpaired &&
-              !mapping.initializing;
+              !mapping.initializing &&
+              !mapping.starting &&
+              !mapping.stopping;
           final capturing = mapping.capturing;
-          final title = capturing
-              ? "Mapping in progress"
-              : unpaired
-                  ? "Local edge pairing required"
-                  : ready
-                      ? "Ready to capture"
-                      : "Mapping unavailable";
+          final title = mapping.starting
+              ? "Starting camera…"
+              : mapping.stopping
+                  ? "Saving pass…"
+                  : capturing
+                      ? "Mapping in progress"
+                      : unpaired
+                          ? "Local edge pairing required"
+                          : ready
+                              ? "Ready to capture"
+                              : "Mapping unavailable";
           final detail = unpaired
               ? mapping.edgePairingIssue!
               : capabilities == null
@@ -30,13 +36,15 @@ class _MappingView extends StatelessWidget {
                       "This device did not expose a capture adapter."
                   : capabilities.reason ??
                       "${_label(capabilities.platform)} · ${_depthLabel(capabilities.depthMode)}";
-          final upload = mapping.syncing
-              ? "Synchronizing"
-              : mapping.syncError != null
-                  ? "Waiting for edge"
-                  : mapping.pendingFrames > 0
-                      ? "Pending"
-                      : "No pending frames";
+          final upload = mapping.paused
+              ? "Paused"
+              : mapping.syncing
+                  ? "Synchronizing"
+                  : mapping.syncError != null
+                      ? "Waiting for edge"
+                      : mapping.pendingFrames > 0
+                          ? "Pending"
+                          : "No pending frames";
           return ListView(
             padding: const EdgeInsets.fromLTRB(18, 12, 18, 24),
             children: [
@@ -85,12 +93,16 @@ class _MappingView extends StatelessWidget {
                         if (capturing) ...[
                           FilledButton.icon(
                             key: const Key("finish-mapping"),
-                            onPressed: () => _run(context, mapping.finish),
+                            onPressed: mapping.stopping || mapping.starting
+                                ? null
+                                : () => _run(context, mapping.finish),
                             icon: const Icon(Icons.stop_rounded),
                             label: const Text("Finish this pass"),
                           ),
                           TextButton(
-                            onPressed: () => _confirmCancel(context),
+                            onPressed: mapping.stopping || mapping.starting
+                                ? null
+                                : () => _confirmCancel(context),
                             style:
                                 TextButton.styleFrom(foregroundColor: _coral),
                             child: const Text("Cancel and delete pass"),
@@ -135,6 +147,54 @@ class _MappingView extends StatelessWidget {
                     style: _small.copyWith(color: _green)),
               ],
               const SizedBox(height: 24),
+              for (final draft in mapping.interrupted) ...[
+                _Panel(
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                      const Text("Interrupted mapping pass", style: _heading),
+                      const SizedBox(height: 8),
+                      Text(
+                          "${draft.nextSequence} frames · ${draft.createdAt.toLocal().toString().split('.').first}",
+                          style: _detail),
+                      const SizedBox(height: 8),
+                      const Text(
+                          "Finish this pass with its saved frames. Start a new pass to record more.",
+                          style: _detail),
+                      if (draft.nextSequence > 0)
+                        OutlinedButton(
+                            onPressed: mapping.stopping ||
+                                    mapping.syncing ||
+                                    unpaired ||
+                                    capturing
+                                ? null
+                                : () => _run(
+                                    context,
+                                    () =>
+                                        mapping.recover(draft, discard: false)),
+                            child: const Text("Finish and upload")),
+                      TextButton(
+                          onPressed:
+                              mapping.stopping || mapping.syncing || capturing
+                                  ? null
+                                  : () async {
+                                      if (await _confirm(
+                                              context,
+                                              "Discard saved pass?",
+                                              "Delete these encrypted frames from the phone and request cancellation on this property’s edge? This cannot be undone.",
+                                              "Discard") &&
+                                          context.mounted) {
+                                        await _run(
+                                            context,
+                                            () => mapping.recover(draft,
+                                                discard: true));
+                                      }
+                                    },
+                          child: const Text("Discard pass",
+                              style: TextStyle(color: _coral)))
+                    ])),
+                const SizedBox(height: 18),
+              ],
               const Text("Pass details", style: _heading),
               const SizedBox(height: 12),
               _Panel(
@@ -151,11 +211,33 @@ class _MappingView extends StatelessWidget {
                       if (mapping.syncError != null)
                         _InlineError(
                             "Frames remain encrypted on this device. ${mapping.syncError}"),
-                      if (mapping.pendingFrames > 0 && !mapping.syncing)
+                      if (mapping.syncError != null &&
+                          home.role == HouseholdRole.owner &&
+                          !unpaired &&
+                          mapping.canPairEdge &&
+                          !capturing &&
+                          !mapping.syncing)
+                        TextButton(
+                            onPressed: mapping.pairing
+                                ? null
+                                : () => _pairEdge(context),
+                            child: const Text("Pair this phone again")),
+                      if (mapping.syncing) ...[
+                        const LinearProgressIndicator(),
+                        TextButton(
+                            onPressed:
+                                mapping.paused ? null : mapping.pauseUploads,
+                            child: Text(
+                                mapping.paused ? "Pausing…" : "Pause uploads")),
+                      ],
+                      if ((mapping.paused || mapping.canRetry) &&
+                          !mapping.syncing)
                         TextButton.icon(
-                          onPressed: mapping.sync,
+                          onPressed: mapping.resumeUploads,
                           icon: const Icon(Icons.sync),
-                          label: const Text("Retry upload"),
+                          label: Text(mapping.paused
+                              ? "Resume uploads"
+                              : "Retry upload"),
                         ),
                     ]),
               ),
@@ -205,32 +287,14 @@ class _MappingView extends StatelessWidget {
   }
 
   Future<void> _pairEdge(BuildContext context) async {
-    final input = await showDialog<_PairEdgeInput>(
+    final result = await showDialog<LocalEdgePairingResult>(
       context: context,
-      builder: (context) => const _PairEdgeDialog(),
+      barrierDismissible: false,
+      builder: (context) => _PairEdgeDialog(mapping, home.id),
     );
-    if (input == null || !context.mounted) return;
-    try {
-      final result = await mapping.pairEdge(
-        homeId: home.id,
-        endpoint: input.endpoint,
-        pairingCode: input.code,
-      );
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            "Local edge paired. Fingerprint "
-            "${result.edgeFingerprint.substring(0, 12)}…",
-          ),
-        ),
-      );
-    } catch (error) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error.toString())),
-      );
-    }
+    if (result == null || !context.mounted) return;
+    _message(context,
+        "Local edge paired. Fingerprint ${result.edgeFingerprint.substring(0, 12)}…");
   }
 
   Future<void> _run(
@@ -248,14 +312,10 @@ class _MappingView extends StatelessWidget {
   }
 }
 
-class _PairEdgeInput {
-  const _PairEdgeInput(this.endpoint, this.code);
-  final String endpoint;
-  final String code;
-}
-
 class _PairEdgeDialog extends StatefulWidget {
-  const _PairEdgeDialog();
+  const _PairEdgeDialog(this.mapping, this.home);
+  final MappingController mapping;
+  final String home;
 
   @override
   State<_PairEdgeDialog> createState() => _PairEdgeDialogState();
@@ -264,6 +324,35 @@ class _PairEdgeDialog extends StatefulWidget {
 class _PairEdgeDialogState extends State<_PairEdgeDialog> {
   final endpoint = TextEditingController();
   final code = TextEditingController();
+  String? error;
+  bool working = false;
+  Future<void> claim() async {
+    if (working) return;
+    if (endpoint.text.trim().isEmpty || code.text.trim().isEmpty) {
+      setState(
+          () => error = "Enter the address and one-time code from the editor.");
+      return;
+    }
+    setState(() {
+      working = true;
+      error = null;
+    });
+    try {
+      final result = await widget.mapping.pairEdge(
+          homeId: widget.home,
+          endpoint: endpoint.text.trim(),
+          pairingCode: code.text.trim());
+      if (mounted) Navigator.pop(context, result);
+    } on Object catch (exception) {
+      if (!mounted) return;
+      setState(() {
+        working = false;
+        error = exception is LocalEdgePairingException
+            ? exception.message
+            : "Couldn’t confirm pairing. Check paired phones in the editor before requesting a new code.";
+      });
+    }
+  }
 
   @override
   void dispose() {
@@ -281,13 +370,14 @@ class _PairEdgeDialogState extends State<_PairEdgeDialog> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                "In the LumenSight CLI, select this property and create a "
-                "one-time mobile pairing code. Verify the HTTPS address shown "
-                "by the CLI before continuing.",
+                "In the desktop editor, open Home controls for this property. "
+                "Choose Property edge, then Pair a phone. Check the HTTPS address "
+                "shown in the editor before continuing.",
               ),
               const SizedBox(height: 16),
               TextField(
                 key: const Key("edge-endpoint"),
+                enabled: !working,
                 controller: endpoint,
                 keyboardType: TextInputType.url,
                 autocorrect: false,
@@ -299,6 +389,8 @@ class _PairEdgeDialogState extends State<_PairEdgeDialog> {
               const SizedBox(height: 12),
               TextField(
                 key: const Key("edge-pairing-code"),
+                enabled: !working,
+                enableSuggestions: false,
                 controller: code,
                 autocorrect: false,
                 textCapitalization: TextCapitalization.characters,
@@ -306,26 +398,20 @@ class _PairEdgeDialogState extends State<_PairEdgeDialog> {
                   labelText: "One-time pairing code",
                 ),
               ),
+              if (working) const LinearProgressIndicator(),
+              if (error != null) _InlineError(error!),
             ],
           ),
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: working ? null : () => Navigator.pop(context),
             child: const Text("CANCEL"),
           ),
           FilledButton(
             key: const Key("claim-edge"),
-            onPressed: () {
-              if (endpoint.text.trim().isEmpty || code.text.trim().isEmpty) {
-                return;
-              }
-              Navigator.pop(
-                context,
-                _PairEdgeInput(endpoint.text.trim(), code.text.trim()),
-              );
-            },
-            child: const Text("PAIR"),
+            onPressed: working ? null : claim,
+            child: Text(working ? "PAIRING…" : "PAIR"),
           ),
         ],
       );

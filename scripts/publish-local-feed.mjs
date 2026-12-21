@@ -39,7 +39,7 @@ function usage() {
 
 function parseArguments(argv) {
   const options = {
-    input: join(repositoryRoot, "outputs", "releases", packageMetadata.version),
+    input: join(repositoryRoot, "outputs", "releases", process.env.LUMEN_RELEASE_VERSION || packageMetadata.version),
     feed: process.env.LUMEN_UPDATE_SOURCE || defaultFeedDirectory(),
     requireComplete: false,
   };
@@ -82,6 +82,9 @@ function defaultFeedDirectory() {
 }
 
 function compareVersions(left, right) {
+  if (left.includes("-nightly.") || right.includes("-nightly.")) {
+    return left.localeCompare(right, "en", {numeric: true});
+  }
   const leftParts = left.split(".").map(Number);
   const rightParts = right.split(".").map(Number);
   for (let index = 0; index < 3; index += 1) {
@@ -102,7 +105,7 @@ async function sha256(path) {
 }
 
 const artifactPattern =
-  /^LumenSight-(\d+\.\d+\.\d+)-(win32|darwin|linux)-(x64|arm64)\.(msi|pkg|deb|rpm)$/;
+  /^LumenSight-(\d+\.\d+\.\d+(?:-nightly\.\d{12}\.[1-9]\d*)?)-(win32|darwin|linux)-(x64|arm64)\.(msi|pkg|deb|rpm)$/;
 const validKinds = new Map([
   ["win32", new Set(["msi"])],
   ["darwin", new Set(["pkg"])],
@@ -205,8 +208,9 @@ async function readExistingManifest(feed) {
 }
 
 async function publish(options) {
-  const version = packageMetadata.version;
-  if (!/^\d+\.\d+\.\d+$/.test(version)) {
+  const version = process.env.LUMEN_RELEASE_VERSION || packageMetadata.version;
+  if (!/^\d+\.\d+\.\d+(?:-nightly\.\d{12}\.[1-9]\d*)?$/.test(version) ||
+      version.split("-")[0] !== packageMetadata.version) {
     throw new Error(`package.json has unsupported version '${version}'.`);
   }
   const input = resolve(options.input);
@@ -267,8 +271,11 @@ async function publish(options) {
       }
     }
 
+    const changes = (await readFile(join(repositoryRoot, "CHANGELOG.md"), "utf8"))
+      .replaceAll("\r", "").split("## " + packageMetadata.version + "\n")[1]?.split("\n## ")[0]?.trim();
+    if (!changes) throw new Error("Add the current changelog before publishing.");
     const release = {
-      version,
+      version, desktopData: 1, changes,
       artifacts: artifacts.map(
         ({ platform, arch, kind, filename, size, sha256: hash }) => ({
           platform,

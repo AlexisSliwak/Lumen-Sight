@@ -4,7 +4,11 @@ import "dart:io";
 
 import "package:flutter_test/flutter_test.dart";
 import "package:light_engine_capture/src/api_client.dart";
+import "package:light_engine_capture/src/account.dart";
+import "package:light_engine_capture/src/app_controller.dart";
 import "package:light_engine_capture/src/app.dart";
+import "package:light_engine_capture/src/app_settings.dart";
+import "package:light_engine_capture/src/mobile_releases.dart";
 import "package:light_engine_capture/src/capture_platform.dart";
 import "package:light_engine_capture/src/capture_spool.dart";
 import "package:light_engine_capture/src/capture_transport.dart";
@@ -15,7 +19,10 @@ import "package:light_engine_capture/src/payload_cipher.dart";
 import "package:light_engine_capture/src/secure_store.dart";
 import "package:material_ui/material_ui.dart";
 
+part "phone_flows.dart";
+
 void main() {
+  _phoneFlows();
   testWidgets("uses password and TOTP boundaries before listing homes",
       (tester) async {
     final api = _FakeApi(authenticated: false, requireTotp: true);
@@ -223,6 +230,7 @@ void main() {
       ("Lights", "light-actions-light-1"),
       ("Cameras", "cloud-inference-camera-1"),
       ("People", "reconcile-section-1"),
+      ("Map", "start-mapping"),
     ]) {
       await tester.tap(find.text(page));
       await tester.pumpAndSettle();
@@ -363,9 +371,18 @@ Widget _testApp({
   CapturePlatform? capturePlatform,
   CaptureTransport? captureTransport,
   LocalEdgePairingClient? edgePairing,
+  ReleaseSource? releases,
+  PhoneActions? actions,
+  bool fresh = false,
 }) {
   final store = credentials ?? MemorySecureCredentialStore();
+  if (!fresh) {
+    unawaited(store.write(AppSettings.storageKey,
+        '{"settings":${const Preferences().export()}}'));
+  }
   return LumenApp(
+    releases: releases,
+    actions: actions,
     api: api,
     credentials: store,
     capturePlatform: capturePlatform ?? _FakeCapturePlatform(),
@@ -482,6 +499,7 @@ class _FakeApi implements LumenApiClient {
   Stream<HomeRuntimeSnapshot> watchHomeRuntime(
     String homeId, {
     required int afterSequence,
+    void Function(bool live)? onConnection,
   }) =>
       runtimeEvents.stream;
 

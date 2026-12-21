@@ -1,16 +1,17 @@
 # LumenSight interface tour
 
-These screenshots compare the same tasks in the previous interface
-(`4a80d65`) and the 0.9.0 redesign. The guide and editor use their default
-views. The phone and terminal use separate simulated snapshots of Cedar
-House. Each pair keeps its own data and window size fixed.
+These pairs compare the previous interface (`4a80d65`) with the initial
+0.9.0 redesign. The guide and editor use their default views. The phone
+uses a simulated snapshot of Cedar House. Setup and account controls have
+since moved into the apps. Each comparison keeps the window size fixed.
 
 ## Choose a setup path
 
-Open `lumen guide`. Pick a hardware-free test, a local desktop, a standalone
-editor, or a full property. Each path shows the steps that apply to it.
+Choose **Home controls → Settings → Operator guide**. Pick a hardware-free
+test, local desktop, standalone editor or full property.
 Check off a step, reload, and use the saved progress to continue. Press
-`/` to find a chapter, command, or step.
+`/` to find a chapter or step. Use **Guide settings → Export progress** to
+carry all four checklists to another browser or port.
 
 | Before | After |
 | --- | --- |
@@ -25,7 +26,7 @@ At 390 × 844, the old headline ran off the screen. The new guide keeps
 
 ## Test how movement changes the lights
 
-Run `lumen editor` without a home ID. The demo opens with the near walls and
+Launch **LumenSight Editor**. The demo opens with the near walls and
 ceiling out of the way. Pick a label in the viewport or search for an object
 in **Object Explorer**. Turn **Cutaway** off to see the full shell. The
 1440 × 900 comparison uses the portable renderer and a fresh workspace.
@@ -58,16 +59,29 @@ to the recording controls from any other tab.
 These are Flutter widget renders at 390 × 844 logical pixels with a pixel
 ratio of two. See [Mobile](mobile.md) for pairing and capture instructions.
 
-## Review a property in the terminal
+## Review a property in the editor
 
-Open `lumen` in an interactive terminal and choose a home. Press `F` to
-isolate issues, then use Page Up and Page Down to move through long lists.
-The 100 × 24 example has a degraded camera, an uncertain count, and a
-fixture that is off despite an on request. Press `T` for local tools.
+Open **Home controls** and sign in. Select a property and open **Live
+status**. Read the mode and connection together. In this Cedar House
+example the edge is online and the readings are live. **Shadow** means
+the system is calculating decisions with physical automation off.
 
-| Before | After |
+![Cedar House in Shadow with a degraded camera, uncertain occupancy and a light mismatch](interfaces/home-live-status.png)
+
+Choose **Issues only** to isolate the three highlighted rows. Select a
+row to inspect its latest readings and the actions your role allows.
+
+| Reading | What to check |
 | --- | --- |
-| ![The operator must compare individual status lines](interfaces/terminal-before.png) | ![Each group puts problems first and pairs actual and desired states](interfaces/terminal-after.png) |
+| Back patio | The feed is degraded and calibration is pending. Check the camera before relying on its counts. |
+| Backyard | One person is estimated with uncertain confidence. Check the area before clearing a count. |
+| Kitchen pendants | The fixture reports **off** while the decision is **on**. Check the mode and last observation before changing an override. |
 
-The terminal images show the dashboard's ANSI output rendered in xterm.js.
-No device commands were sent for these examples.
+**Back to live status** restores the filter. Choose **Show all** to see
+every row. If the header says **Last known**, use **Refresh** and check
+the received time before acting. **Save status JSON** stores a snapshot
+that includes private property and occupancy data.
+
+Use **Property edge** to bind an edge, connect Home Assistant or pair a
+phone. **Back to editor** returns to the layout.
+The [setup guide](running-locally.md) walks through a first installation.

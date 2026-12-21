@@ -22,7 +22,8 @@ class HttpCaptureTransport implements CaptureTransport {
   HttpCaptureTransport({
     required this.credentials,
     HttpClient? httpClient,
-  }) : _http = httpClient ?? HttpClient();
+  }) : _http = httpClient ??
+            (HttpClient()..connectionTimeout = const Duration(seconds: 10));
 
   final SecureCredentialStore credentials;
   final HttpClient _http;
@@ -121,7 +122,12 @@ class HttpCaptureTransport implements CaptureTransport {
     final request = await _authorizedRequest(method, path, homeId);
     request.headers.contentType = ContentType.json;
     if (body != null) request.write(jsonEncode(body));
-    return _readResponse(await request.close());
+    return _readResponse(await request
+        .close()
+        .timeout(const Duration(seconds: 30), onTimeout: () {
+      request.abort();
+      throw const HttpException("Local edge is offline");
+    }));
   }
 
   Future<void> _binaryRequest(
@@ -135,7 +141,12 @@ class HttpCaptureTransport implements CaptureTransport {
     request.headers.contentType = ContentType.binary;
     headers.forEach((name, value) => request.headers.set(name, value));
     request.add(bytes);
-    await _readResponse(await request.close());
+    await _readResponse(await request
+        .close()
+        .timeout(const Duration(seconds: 30), onTimeout: () {
+      request.abort();
+      throw const HttpException("Local edge is offline");
+    }));
   }
 
   Future<HttpClientRequest> _authorizedRequest(
@@ -152,6 +163,7 @@ class HttpCaptureTransport implements CaptureTransport {
     request.headers.set("authorization", "Bearer ${access.token}");
     request.headers.set("x-lumen-api-version", "2");
     request.headers.set("x-lumen-home-id", homeId);
+    request.followRedirects = false;
     request.headers.set("accept", "application/json");
     return request;
   }
@@ -184,7 +196,9 @@ class HttpCaptureTransport implements CaptureTransport {
   }
 
   Future<JsonMap> _readResponse(HttpClientResponse response) async {
-    final body = await utf8.decoder.bind(response).join();
+    final body = await utf8.decoder
+        .bind(response.timeout(const Duration(seconds: 15)))
+        .join();
     JsonMap decoded = <String, Object?>{};
     if (body.isNotEmpty) {
       try {
@@ -197,7 +211,14 @@ class HttpCaptureTransport implements CaptureTransport {
       }
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      final detail = decoded["message"] ?? decoded["error"];
+      if (response.statusCode == 401 || response.statusCode == 403) {
+        throw const CaptureSpoolException(
+            "This pairing expired or was revoked. Pair this phone again before retrying.");
+      }
+      final failure = decoded["error"];
+      final detail = failure is JsonMap
+          ? failure["message"]
+          : decoded["message"] ?? failure;
       throw CaptureSpoolException(
         detail is String
             ? detail

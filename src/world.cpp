@@ -149,8 +149,8 @@ template <typename Value>
 
 [[nodiscard]] std::uint64_t fnv1a(const std::string& text) {
     std::uint64_t result = 14695981039346656037ULL;
-    for (const unsigned char character : text) {
-        result ^= character;
+    for (const char character : text) {
+        result ^= static_cast<unsigned char>(character);
         result *= 1099511628211ULL;
     }
     return result;

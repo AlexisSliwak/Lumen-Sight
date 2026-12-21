@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <iomanip>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -3042,27 +3041,6 @@ void EditorSession::worldReloaded() {
     status_.snapSelectionStored = false;
     status_.message = "Layout loaded";
     refreshRevision();
-}
-
-std::string EditorSession::renderStatus() const {
-    const WorldSnapshot snapshot = store_.snapshot();
-    std::ostringstream output;
-    output << "LIGHT ENGINE / SPATIAL EDITOR\n"
-           << "revision " << status_.worldRevision
-           << "  mode " << toString(status_.displayMode)
-           << "  tool " << toString(status_.tool)
-           << "  precision " << voxelSize(status_.precision) * 100.0 << " cm\n"
-           << std::fixed << std::setprecision(2)
-           << "camera " << camera_.position << "  fov " << camera_.horizontalFovDegrees
-           << " deg\n"
-           << "voxels " << snapshot.world->voxels.size()
-           << "  surfaces " << snapshot.world->surfaces.size()
-           << "  components " << snapshot.world->entities.size()
-           << "  simulation " << (status_.simulationPlaying ? "playing" : "paused")
-           << "  time " << status_.playbackTimeNs / 1'000'000 << " ms"
-           << "\nselection " << (status_.selection ? *status_.selection : "-")
-           << "  " << status_.message << '\n';
-    return output.str();
 }
 
 } // namespace lumen

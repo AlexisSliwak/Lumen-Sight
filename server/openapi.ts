@@ -63,6 +63,42 @@ export const OPENAPI_DOCUMENT = {
         responses: {200: {description: 'Session revoked'}},
       },
     },
+    '/api/v2/auth/account': {
+      get: {
+        summary: 'Review personal details, active sessions and household deletion impact',
+        responses: {200: {description: 'Account, memberships, sessions and review digest'}},
+      },
+    },
+    '/api/v2/auth/export': {
+      get: {
+        summary: 'Export the signed-in account’s retained activity, newest first',
+        parameters: [{in: 'query', name: 'before', schema: {type: 'string'}}],
+        responses: {200: {description: 'At most 500 entries and a nullable before cursor'},
+          409: {description: 'Start over after journal eviction'}},
+      },
+    },
+    '/api/v2/auth/sessions/revoke': {
+      post: {
+        summary: 'Sign out another session of this account',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['session_id'], properties: {session_id: {type: 'string'}},
+        }}}},
+        responses: {200: {description: 'Session revoked'}, 404: {description: 'Session not found'},
+          409: {description: 'Use logout for the current session'}},
+      },
+    },
+    '/api/v2/auth/account/delete': {
+      post: {
+        summary: 'Delete this account after reviewing household impact and renewing both factors',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['review', 'email', 'password', 'code'],
+          properties: {review: {type: 'string'}, email: {type: 'string'},
+            password: {type: 'string', writeOnly: true}, code: {type: 'string', writeOnly: true}},
+        }}}},
+        responses: {200: {description: 'Account deleted and all sessions revoked'},
+          403: {description: 'Reauthentication failed'}, 409: {description: 'Review changed or Owner required'}},
+      },
+    },
     '/api/v2/auth/whoami': {
       get: {
         summary: 'Read the current account and household roles',
@@ -81,7 +117,11 @@ export const OPENAPI_DOCUMENT = {
     },
     '/api/v2/invitations/accept': {
       post: {
-        summary: 'Consume an invitation matching the signed-in account email',
+        summary: 'Accept an invitation or explicitly take on an Owner role',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['invitation_code'],
+          properties: {invitation_code: {type: 'string'}, accept_ownership: {type: 'boolean'}},
+        }}}},
         parameters: [{$ref: '#/components/parameters/IdempotencyKey'}],
         responses: {200: {description: 'Household membership created'}},
       },
@@ -89,20 +129,20 @@ export const OPENAPI_DOCUMENT = {
     '/api/v2/auth/device/start': {
       post: {
         security: [],
-        summary: 'Begin CLI device authorization',
+        summary: 'Begin desktop device authorization',
         responses: {201: {description: 'Device and user codes'}},
       },
     },
     '/api/v2/auth/device/approve': {
       post: {
-        summary: 'Approve a displayed CLI device code',
+        summary: 'Approve a displayed desktop device code',
         responses: {200: {description: 'Device authorization approved'}},
       },
     },
     '/api/v2/auth/device/token': {
       post: {
         security: [],
-        summary: 'Poll and consume a CLI device authorization',
+        summary: 'Poll and consume a desktop device authorization',
         responses: {
           200: {description: 'Rotating session tokens'},
           428: {description: 'Authorization is still pending'},

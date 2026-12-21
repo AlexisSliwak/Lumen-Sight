@@ -30,7 +30,8 @@ class _LightsView extends StatelessWidget {
       empty: const _EmptyState(
         icon: Icons.lightbulb_outline,
         title: "No managed lights",
-        detail: "Use the CLI or editor to add Home Assistant lights.",
+        detail:
+            "Open Home controls in the desktop editor and choose Lights to add Home Assistant fixtures.",
       ),
       buildEntry: (light) {
         final actual = _reportedLabel(light.reported);
@@ -270,7 +271,7 @@ class _CamerasView extends StatelessWidget {
         icon: Icons.videocam_off_outlined,
         title: "No fixed cameras",
         detail:
-            "Use the CLI or editor to discover, bind, and calibrate a camera.",
+            "Open Home controls in the desktop editor and choose Cameras to discover, bind and calibrate a camera.",
       ),
       buildEntry: (camera) {
         final good = camera.state == CameraConnectionState.online;

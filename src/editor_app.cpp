@@ -792,7 +792,7 @@ EditorApplication::EditorApplication()
 EditorApplication::EditorApplication(SpatialWorld initialWorld)
     : store_(std::move(initialWorld)),
       editor_(store_),
-      savedRevision_(store_.snapshot().revision) {}
+      savedWorld_(store_.snapshot().world) {}
 
 EditorSession& EditorApplication::session() {
     return editor_;
@@ -823,17 +823,34 @@ EditorApplication::legacyImportSource() const {
     return legacyImportSource_;
 }
 
+bool DraftSchedule::due(const WorldSnapshot& snapshot, std::uint64_t nowMs) {
+    if (!snapshot.world || submitted_.lock() == snapshot.world) {
+        firstChange_.reset();
+        observed_.reset();
+        return false;
+    }
+    if (!firstChange_ || nowMs < changedAt_) firstChange_ = nowMs;
+    if (observed_.lock() != snapshot.world || nowMs < changedAt_) {
+        observed_ = snapshot.world;
+        changedAt_ = nowMs;
+    }
+    if (nowMs - changedAt_ < 3000 && nowMs - *firstChange_ < 30000) return false;
+    submitted_ = snapshot.world;
+    firstChange_.reset();
+    return true;
+}
+
 bool EditorApplication::dirty() const {
-    return store_.snapshot().revision != savedRevision_;
+    return store_.snapshot().world != savedWorld_;
 }
 
 std::string EditorApplication::windowTitle() const {
     std::ostringstream title;
-    title << "Light Engine - Spatial Twin Editor - ";
+    title << "LumenSight Editor - ";
     if (managedTarget_) {
         title << managedTarget_->homeId;
     } else if (projectPath_.empty()) {
-        title << "Default Home";
+        title << (isRecoveredDraft() ? "Recovered draft" : "Demo home");
     } else {
         try {
             const std::u8string filename =
@@ -990,7 +1007,7 @@ void EditorApplication::newDefaultHome() {
     lightingStates_.clear();
     projectPath_.clear();
     legacyImportSource_.reset();
-    savedRevision_ = store_.snapshot().revision;
+    savedWorld_ = store_.snapshot().world;
     lastError_.clear();
     clearInput();
     invalidateRenderFrame();
@@ -1064,7 +1081,7 @@ bool EditorApplication::openProject(const std::filesystem::path& path) {
         projectPath_ = std::move(openedPath);
         cutawayEnabled_ = false;
         legacyImportSource_ = std::move(importedFrom);
-        savedRevision_ = store_.snapshot().revision;
+        savedWorld_ = store_.snapshot().world;
         lastError_.clear();
         clearInput();
         invalidateRenderFrame();
@@ -1073,6 +1090,36 @@ bool EditorApplication::openProject(const std::filesystem::path& path) {
         lastError_ = error.what();
         return false;
     }
+}
+
+bool EditorApplication::saveDraft(
+    const std::filesystem::path& path) {
+    try {
+        if (!projectPath_.empty()
+            && std::filesystem::exists(path)
+            && std::filesystem::equivalent(projectPath_, path)) {
+            throw std::runtime_error(
+                "Choose a separate draft outside the saved property.");
+        }
+        WorldProjectStore::save(path, store_.snapshot());
+        lastError_.clear();
+        return true;
+    } catch (const std::exception& error) {
+        lastError_ = error.what();
+        return false;
+    }
+}
+
+bool EditorApplication::recoverDraft(const std::filesystem::path& path) {
+    if (managed()) {
+        lastError_ = "Open the local editor to recover a separate draft.";
+        return false;
+    }
+    if (!openProject(path)) return false;
+    projectPath_.clear();
+    savedWorld_.reset();
+    legacyImportSource_.reset();
+    return true;
 }
 
 bool EditorApplication::saveProject() {
@@ -1089,7 +1136,7 @@ bool EditorApplication::saveProjectAs(
         WorldProjectStore::save(path, store_.snapshot());
         projectPath_ = path;
         legacyImportSource_.reset();
-        savedRevision_ = store_.snapshot().revision;
+        savedWorld_ = store_.snapshot().world;
         lastError_.clear();
         return true;
     } catch (const std::exception& error) {
@@ -1109,7 +1156,7 @@ void EditorApplication::acceptManagedSave(
             "Managed editor cache path must not be empty");
     }
     projectPath_ = cachedProjectPath;
-    savedRevision_ = store_.snapshot().revision;
+    savedWorld_ = store_.snapshot().world;
     managedWorldReloadRequired_ = false;
     lastError_.clear();
 }

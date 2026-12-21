@@ -205,6 +205,19 @@ struct EditorPickResult {
     double distance{};
 };
 
+// The adapter supplies monotonic milliseconds and owns the single background writer.
+// Identity matters because an undo followed by a different edit can reuse a revision.
+class DraftSchedule {
+public:
+    [[nodiscard]] bool due(const WorldSnapshot& snapshot, std::uint64_t nowMs);
+
+private:
+    std::weak_ptr<const SpatialWorld> observed_;
+    std::weak_ptr<const SpatialWorld> submitted_;
+    std::optional<std::uint64_t> firstChange_;
+    std::uint64_t changedAt_{};
+};
+
 // Platform-neutral state and command boundary for the graphical editor. It is
 // intentionally outside lumen_core: timing, windows, devices, and dialogs stay
 // in the shell, while this class only consumes explicit elapsed time and input.
@@ -225,6 +238,7 @@ public:
     [[nodiscard]] const std::optional<std::filesystem::path>&
         legacyImportSource() const;
     [[nodiscard]] bool dirty() const;
+    [[nodiscard]] bool isRecoveredDraft() const { return !savedWorld_; }
     [[nodiscard]] std::string windowTitle() const;
     [[nodiscard]] const std::string& lastError() const;
 
@@ -250,6 +264,9 @@ public:
     [[nodiscard]] bool canAddSampleWalk() const;
     void addSampleWalk();
     [[nodiscard]] bool openProject(const std::filesystem::path& path);
+    // Drafts leave both the original project path and its saved state unchanged.
+    [[nodiscard]] bool saveDraft(const std::filesystem::path& path);
+    [[nodiscard]] bool recoverDraft(const std::filesystem::path& path);
     [[nodiscard]] bool saveProject();
     [[nodiscard]] bool saveProjectAs(const std::filesystem::path& path);
     // The managed transport first exports, uploads, and receives an
@@ -291,7 +308,7 @@ private:
     EditorSession editor_;
     std::filesystem::path projectPath_;
     std::optional<std::filesystem::path> legacyImportSource_;
-    std::uint64_t savedRevision_{};
+    std::shared_ptr<const SpatialWorld> savedWorld_;
     std::string lastError_;
     EditorMovementInput movement_;
     double pendingLookX_{};

@@ -1,0 +1,8 @@
+version: v2
+plugins:
+  - local: [node, ../node_modules/ts-proto/protoc-gen-ts_proto]
+    out: shared/generated
+    opt: [oneof=unions-value, useExactTypes=false]
+  - local: [node, ../node_modules/ts-proto/protoc-gen-ts_proto]
+    out: edge/generated
+    opt: [oneof=unions-value, useExactTypes=false]

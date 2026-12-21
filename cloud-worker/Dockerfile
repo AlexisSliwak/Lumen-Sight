@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1.7
 FROM node:24-bookworm-slim AS build
-WORKDIR /src
+WORKDIR /src/cloud-worker
 RUN corepack enable && corepack prepare pnpm@11.5.1 --activate
+COPY packaging/patches/ /src/packaging/patches/
 COPY cloud-worker/package.json cloud-worker/pnpm-lock.yaml cloud-worker/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY cloud-worker/ ./
@@ -11,9 +12,9 @@ FROM node:24-bookworm-slim
 RUN groupadd --system --gid 1200 lumen \
     && useradd --system --uid 1200 --gid lumen --home-dir /nonexistent lumen
 WORKDIR /opt/lumensight
-COPY --from=build --chown=lumen:lumen /src/dist ./dist
-COPY --from=build --chown=lumen:lumen /src/node_modules ./node_modules
-COPY --from=build --chown=lumen:lumen /src/package.json ./package.json
+COPY --from=build --chown=lumen:lumen /src/cloud-worker/dist ./dist
+COPY --from=build --chown=lumen:lumen /src/cloud-worker/node_modules ./node_modules
+COPY --from=build --chown=lumen:lumen /src/cloud-worker/package.json ./package.json
 ENV NODE_ENV=production \
     LUMEN_RTMO_MODEL_PATH=/opt/lumensight/models/rtmo-s-body7-640.onnx \
     LUMEN_WORKER_HOST=0.0.0.0
