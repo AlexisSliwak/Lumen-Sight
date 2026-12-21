@@ -2910,11 +2910,12 @@ void EditorSession::setObjectHidden(
                 ? std::optional<std::string>{"true"}
                 : std::nullopt}},
     });
+    // The inspector can pass the ID stored in the selection itself.
+    auto message = hidden ? "Hidden " + id : "Shown " + id;
     if (hidden && status_.selection && *status_.selection == id) {
         setSelection(std::nullopt);
     }
-    status_.message = hidden
-        ? "Hidden " + id : "Shown " + id;
+    status_.message = std::move(message);
     refreshRevision();
 }
 

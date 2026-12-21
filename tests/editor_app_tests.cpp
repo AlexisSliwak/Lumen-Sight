@@ -202,17 +202,20 @@ void testEditingAndHiddenStateUseWorldTransactions() {
     application.session().handleKey("1");
     application.primaryAction({640.0F, 360.0F});
     const auto selection = application.session().status().selection;
-    if (selection) {
-        const std::uint64_t beforeHide = application.snapshot().revision;
-        application.hideSelection();
-        require(
-            application.snapshot().revision > beforeHide,
-            "hiding a selection should be undoable authored metadata");
-        application.undo();
-        require(
-            application.snapshot().revision == beforeHide,
-            "undo should restore the hidden-state transaction");
-    }
+    require(selection.has_value(), "select a scene object before hiding it");
+    const std::uint64_t beforeHide = application.snapshot().revision;
+    application.hideSelection();
+    require(
+        application.snapshot().revision > beforeHide,
+        "hiding a selection should be undoable authored metadata");
+    require(
+        !application.session().status().selection
+            && application.session().status().message == "Hidden " + *selection,
+        "the hide confirmation should retain the name after deselecting");
+    application.undo();
+    require(
+        application.snapshot().revision == beforeHide,
+        "undo should restore the hidden-state transaction");
 }
 
 void testExplicitFixedPlaybackTime() {

@@ -8251,6 +8251,7 @@ private:
         if (ImGui::Checkbox("Hidden", &hidden)) {
             application_.session().setObjectHidden(id, hidden);
             application_.invalidateRenderFrame();
+            if (hidden) return;
         }
         if (found->second.dynamic
             && (found->second.kind == lumen::EntityKind::HingedDoor

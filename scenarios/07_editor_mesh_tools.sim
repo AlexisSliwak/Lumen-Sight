@@ -215,8 +215,10 @@ at 231ms expect editor_revision=25 editor_action=inserted \
 # Hiding is revisioned editor metadata. The native viewport keeps this object
 # as a translucent, non-pickable reference and lists it both at its hierarchy
 # path and in the dedicated Hidden Objects section.
+at 239ms editor_select_element id=knife_box mode=vertex index=8
+at 239ms expect editor_selected_refs=knife_box:8
 at 240ms editor_hide id=knife_box hidden=true
-at 240ms expect editor_revision=26 editor_hidden=knife_box
+at 240ms expect editor_revision=26 editor_hidden=knife_box editor_selected_refs=-
 
 # Viewport depth must agree with the spatial ray: the first solid owns every
 # overlapping pixel, independent of map order, object-center depth, or view
