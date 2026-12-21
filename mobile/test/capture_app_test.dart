@@ -2,7 +2,6 @@ import "dart:async";
 import "dart:typed_data";
 import "dart:io";
 
-import "package:flutter/material.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:light_engine_capture/src/api_client.dart";
 import "package:light_engine_capture/src/app.dart";
@@ -14,6 +13,7 @@ import "package:light_engine_capture/src/models.dart";
 import "package:light_engine_capture/src/mapping_controller.dart";
 import "package:light_engine_capture/src/payload_cipher.dart";
 import "package:light_engine_capture/src/secure_store.dart";
+import "package:material_ui/material_ui.dart";
 
 void main() {
   testWidgets("uses password and TOTP boundaries before listing homes",

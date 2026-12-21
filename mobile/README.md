@@ -110,7 +110,9 @@ The phone camera is not a permanent occupancy camera.
 ## Build and test
 
 Use Flutter 3.41 or newer with an Android SDK. iOS builds require macOS and
-Xcode.
+Xcode. Run `flutter pub get` after changing Flutter versions. On 3.41,
+`material_ui` provides the SDK widgets. Newer SDKs can use the standalone
+Material library through the same import.
 
 ```text
 flutter pub get
