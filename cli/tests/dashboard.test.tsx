@@ -86,7 +86,7 @@ test('current dashboard renders a grey disabled latest-version update row', asyn
   );
   await tick();
   const frame = instance.lastFrame() ?? '';
-  assert.match(frame, /Update  Already at the latest version · v0\.8\.0/);
+  assert.match(frame, /Update\s+Already at the latest version · v0\.8\.0/);
   assert.doesNotMatch(frame, /\u001B\[/);
 
   for (let index = 0; index < 3; index += 1) {
@@ -290,7 +290,7 @@ test('available update is announced and requires dashboard confirmation', async 
   instance.unmount();
 });
 
-test('signed-in dashboard flows from the home list to a complete live snapshot', async () => {
+async function managedDashboard() {
   const actions: string[] = [];
   let liveHandlers: HomeLiveStreamHandlers | undefined;
   let streamStops = 0;
@@ -433,8 +433,18 @@ test('signed-in dashboard flows from the home list to a complete live snapshot',
   );
   await tick();
   await tick();
+  return {
+    instance, control, actions, home,
+    get stops() { return streamStops; },
+    get live() { return liveHandlers!; },
+  };
+}
+
+test('signed-in dashboard flows from the home list to a complete live snapshot', async () => {
+  const fixture = await managedDashboard();
+  const {instance, control, actions, home} = fixture;
   assert.match(instance.lastFrame() ?? '', /Homes/);
-  assert.match(instance.lastFrame() ?? '', /Main Property · shadow/);
+  assert.match(instance.lastFrame() ?? '', /Main Property\s+shadow/);
   instance.stdin.write('\r');
   await tick();
   await tick();
@@ -443,11 +453,21 @@ test('signed-in dashboard flows from the home list to a complete live snapshot',
   assert.match(instance.lastFrame() ?? '', /edge online/);
   assert.match(
     instance.lastFrame() ?? '',
-    /Kitchen · actual off · desired on · auto/,
+    /! Kitchen\s+○ off\s+● on\s+auto\s+mismatch/,
   );
-  assert.match(instance.lastFrame() ?? '', /live live/);
+  assert.match(instance.lastFrame() ?? '', /● live/);
+  assert.doesNotMatch(instance.lastFrame() ?? '', /live live/);
+  assert.match(instance.lastFrame() ?? '', /2 to review/);
+  assert.doesNotMatch(instance.lastFrame() ?? '', /\u001B\[/);
+  instance.stdin.write('t');
+  await tick();
+  assert.match(instance.lastFrame() ?? '', /Local tools/);
+  assert.equal(fixture.stops, 0);
+  instance.stdin.write('t');
+  await tick();
+  assert.match(instance.lastFrame() ?? '', /Main Property/);
   const streamed = await control.homeStatus(home.id);
-  liveHandlers?.onSnapshot({
+  fixture.live.onSnapshot({
     ...streamed,
     lights: streamed.lights.map((light) => ({
       ...light,
@@ -459,14 +479,22 @@ test('signed-in dashboard flows from the home list to a complete live snapshot',
   await tick();
   assert.match(
     instance.lastFrame() ?? '',
-    /Kitchen · actual on · desired on · auto/,
+    /Kitchen\s+● on\s+● on\s+auto\s+—/,
   );
   assert.match(
     instance.lastFrame() ?? '',
-    /C cameras · L lights · M map · O reconcile · A active\/shadow/,
+    /C +Cameras +L +Lights +O +Reconcile +M +Pair phone +A +Activate/,
   );
 
-  for (const key of ['c', 'l', 'm', 'o', 'a', 'y']) {
+  assert.match(instance.lastFrame() ?? '', /1 to review/);
+  instance.stdin.write('f');
+  await tick();
+  assert.doesNotMatch(instance.lastFrame() ?? '', /Kitchen/);
+  assert.match(instance.lastFrame() ?? '', /! Hall\s+1\s+uncertain/);
+  instance.stdin.write('f');
+  await tick();
+
+  for (const key of ['c', 'l', 'm', 'o', 'y', 'a', 'y']) {
     instance.stdin.write(key);
     await tick();
     await tick();
@@ -481,12 +509,97 @@ test('signed-in dashboard flows from the home list to a complete live snapshot',
   ]);
   instance.stdin.write('s');
   await tick();
-  assert.equal(streamStops, 1);
+  assert.equal(fixture.stops, 1);
   instance.stdin.write('\r');
   await tick();
   await tick();
   await tick();
   await tick();
   instance.unmount();
-  assert.equal(streamStops, 2);
+  assert.equal(fixture.stops, 2);
+});
+
+async function openMonitor() {
+  const fixture = await managedDashboard();
+  const {instance} = fixture;
+  const press = async (key: string) => {
+    instance.stdin.write(key);
+    await tick();
+    await tick();
+  };
+  await press('\r');
+  await tick();
+  return {
+    ...fixture, press,
+    frame: () => instance.lastFrame() ?? '',
+    snapshot: await fixture.control.homeStatus(fixture.home.id),
+  };
+}
+
+test('review the selected occupied section and invalidate stale prompts', async () => {
+  const {live, actions, press, frame, snapshot} = await openMonitor();
+  const hall = snapshot.occupancy[0]!;
+  live.onSnapshot({...snapshot, occupancy: [
+    hall, {...hall, sectionId: 'study', name: 'Study', count: 2},
+  ]});
+  await tick();
+  await press('o');
+  assert.match(frame(), /Clear Hall from 1 to 0/);
+  await press('\u001B[C');
+  assert.match(frame(), /Clear Study from 2 to 0/);
+  await press('n');
+  assert.deepEqual(actions, ['stream:home-1']);
+  await press('o');
+  live.onSnapshot({...snapshot, occupancy: [{...hall, count: 3}]});
+  await tick();
+  await tick();
+  await press('y');
+  assert.match(frame(), /Occupancy changed/);
+  await press('a');
+  assert.match(frame(), /Enable physical automation/);
+  live.onSnapshot({...snapshot, configRevision: snapshot.configRevision + 1});
+  await tick();
+  await tick();
+  await press('y');
+  assert.match(frame(), /Home state changed/);
+  assert.deepEqual(actions, ['stream:home-1']);
+});
+
+test('viewer has read-only shortcuts and a draft home enters shadow first', async () => {
+  const {live, actions, press, frame, snapshot} = await openMonitor();
+  live.onSnapshot({...snapshot, home: {...snapshot.home, role: 'viewer'}});
+  await tick();
+  await tick();
+  assert.doesNotMatch(frame(), /Activate|Reconcile|Pair phone/);
+  for (const input of ['c', 'l', 'o', 'm', 'a', 'y']) await press(input);
+  assert.deepEqual(actions, ['stream:home-1']);
+  live.onSnapshot({...snapshot, lifecycle: 'draft', home: {...snapshot.home, lifecycle: 'draft'}});
+  await tick();
+  await tick();
+  assert.match(frame(), /Enter shadow/);
+  await press('a');
+  assert.deepEqual(actions, ['stream:home-1', 'lifecycle:shadow']);
+});
+
+test('small terminals scroll long lists without losing the controls', async () => {
+  const {live, instance, press, frame, snapshot} = await openMonitor();
+  const {stdout} = instance;
+  Object.defineProperties(stdout, {columns: {value: 60}, rows: {value: 18}});
+  stdout.emit('resize');
+  const light = snapshot.lights[0]!;
+  live.onSnapshot({...snapshot, lights: Array.from({length: 50}, (_, i) => ({
+    ...light, displayName: 'Light ' + i, id: 'fixture-' + i, reportedState: 'on' as const,
+  }))});
+  await tick();
+  await tick();
+  assert.match(frame(), /↑↓/);
+  assert.doesNotMatch(frame(), /Light 49/);
+  await press('\u001B[F');
+  assert.match(frame(), /Light 49/);
+  assert.match(frame(), /Fixture\s+Actual\s+Desired/);
+  assert.match(frame(), /Q +Exit/);
+  assert.ok(frame().split('\n').length <= 18, frame());
+  await press('f');
+  assert.match(frame(), /! Hall/);
+  assert.doesNotMatch(frame(), /Light 49/);
 });

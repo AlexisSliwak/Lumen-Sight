@@ -416,7 +416,7 @@ pnpm dev -- occupancy list --home $homeId</code></div>
                 <div class="code-block"><button class="copy" data-copy="pnpm dev -- home shadow --home $homeId" aria-label="Copy rollback command">Copy</button><code>pnpm dev -- home shadow --home $homeId</code></div>
               </div>
               <div class="frontend-grid">
-                <div><span>CLI DASHBOARD</span><h4>Separate terminal</h4><div class="code-block run-command"><button class="copy" data-copy="pnpm dev" aria-label="Copy dashboard command">Copy</button><code>pnpm dev</code></div><p>Selected home, health, occupancy, all lights, actions.</p></div>
+                <div><span>CLI DASHBOARD</span><h4>Separate terminal</h4><div class="code-block run-command"><button class="copy" data-copy="pnpm dev" aria-label="Copy dashboard command">Copy</button><code>pnpm dev</code></div><p>Press F to filter flagged cameras, occupancy, and lights. Use the arrow keys to scroll. Press O to review uncertain occupants, then ← or → to choose a section and Y to confirm clearing it. Escape cancels.</p></div>
                 <div data-only="property"><span>NATIVE EDITOR</span><h4>Live 3D</h4><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- editor --home $homeId" aria-label="Copy editor command">Copy</button><code>pnpm dev -- editor --home $homeId</code></div><p>Matching revisions and transient overlays.</p></div>
                 <div data-only="property"><span>MOBILE</span><h4>Already running</h4><p>Matching lifecycle, cameras, occupancy, and all light states/timestamps.</p></div>
               </div>
@@ -472,11 +472,12 @@ pnpm dev -- occupancy list --home $homeId</code></div>
             <span class="step-index">02</span>
             <p class="card-label">VIEW THE WALKTHROUGH</p>
             <h3>Choose Guide.</h3>
+            <p>From a signed-in dashboard, press <kbd>T</kbd> for Tools. Press <kbd>Esc</kbd> to return to the same home.</p>
             <div class="code-block pale">
               <button class="copy" data-copy="Guide" aria-label="Copy guide action name">Copy</button>
               <code>Guide</code>
             </div>
-            <p>Lumen serves this packaged guide only on <code>127.0.0.1</code>, opens it in your browser, and returns to the dashboard. A persistent green <code>● Guide running · address</code> indicator stays at the top while the site is active. Choose <code>Guide</code> again to reopen it or choose <code>Stop Guide</code> to stop it. If the usual port is busy, Lumen selects another one. CLI shutdown stops only guide and editor processes it owns.</p>
+            <p>Lumen serves this packaged guide only on <code>127.0.0.1</code>, opens it in your browser, and returns to the dashboard. A persistent green <code>● Guide running · address</code> indicator stays at the top of Tools while the site is active. Choose <code>Guide</code> again to reopen it or choose <code>Stop Guide</code> to stop it. If the usual port is busy, Lumen selects another one. CLI shutdown stops only guide and editor processes it owns.</p>
           </article>
           <article class="step-card paper-card">
             <span class="step-index">03</span>

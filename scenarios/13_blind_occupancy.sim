@@ -56,8 +56,14 @@ at 2100ms observe camera=cam-a actor=third pos=4.4,1.6,2 \
 at 4100ms frame
 at 4100ms expect occupancy=blind-room:1 uncertain=blind-room:1 \
     light=blind-zone:on
+# Reviewing the uncertain count leaves demand unchanged until the operator
+# confirms the clear. Only that action starts the off delay.
+at 4150ms frame
+at 4150ms expect occupancy=blind-room:1 uncertain=blind-room:1 \
+    light=blind-zone:on fixture_desired=room-light:on
 at 4200ms clear_occupancy section=blind-room
-at 4200ms expect occupancy=blind-room:0 light=blind-zone:pending_off
+at 4200ms expect occupancy=blind-room:0 uncertain=blind-room:0 \
+    occupancy_uncertain=blind-room:false light=blind-zone:pending_off
 
 # New occupancy arrives exactly at the 5200ms off deadline. advanceBefore is
 # exclusive, so portal demand cancels the transition before settleAt.

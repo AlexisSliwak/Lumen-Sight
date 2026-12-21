@@ -482,11 +482,19 @@ returns `0`, operational failure returns `1`, and invalid usage returns `2`.
 `NO_COLOR` preserves plain focus markers. A non-TTY invocation of bare `lumen`
 prints a plain status summary.
 
-In the interactive selected-home screen, `C` discovers cameras, `L` reviews
-Home Assistant candidates, `M` starts phone mapping pairing, `O` reconciles the
-oldest displayed uncertain section, `A` activates or rolls back to shadow,
-and `E` opens the live editor. Server role checks and readiness validation
-still apply to every action.
+In the dashboard, choose a home with the arrow keys and Enter. The dashboard
+lists flagged cameras, uncertain counts, and light mismatches first in each
+group. Press `F` to show only those rows. Use ↑/↓, Page Up/Down, or Home/End
+to scroll. `T` opens Tools for the guide, diagnostics, and updates. Press
+Escape to return to the live view.
+
+- `C` discovers cameras and `L` reviews Home Assistant candidates.
+- `O` reviews an uncertain occupied section. Use ←/→ to choose the section,
+  then Y or Enter to clear its count, or Escape to cancel.
+- Owners can use `M` to pair a phone. `A` enters shadow mode or, from shadow,
+  asks for confirmation to activate physical automation.
+- `E` opens the live editor, `R` refreshes the snapshot, `S` switches homes,
+  and `Q` exits. The server enforces roles and activation readiness.
 
 ## Projects and protocol
 

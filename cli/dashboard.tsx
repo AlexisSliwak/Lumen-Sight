@@ -1,5 +1,6 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
-import {Box, Text, useApp, useInput} from 'ink';
+import {useApp, useInput} from 'ink';
+import {Homes, Monitor, Tools} from './dashboard-view.js';
 import type {HomeSummary, RuntimeSnapshot} from '../shared/contracts.js';
 import type {ManagedHomeClient} from './services/control-plane.js';
 import type {DoctorReport} from './services/diagnostics.js';
@@ -9,7 +10,7 @@ import type {ApplicationProcesses} from './services/processes.js';
 import {UpdatePoller} from './services/update-poller.js';
 import type {UpdateService, UpdateState} from './services/update-service.js';
 
-interface DashboardItem {
+export interface DashboardItem {
   readonly id:
     | 'editor'
     | 'guide'
@@ -45,6 +46,12 @@ function nextEnabled(
   return current;
 }
 
+function homeListHint(homes: readonly HomeSummary[]): string {
+  return homes.length === 0
+    ? 'No managed homes. Run `lumen homes create --name <name>`.'
+    : 'Select a home to review cameras, occupancy, and lights.';
+}
+
 function diagnosticsSummary(report: DoctorReport): string {
   const missing = [
     !report.editor.ready ? 'native editor' : undefined,
@@ -70,6 +77,7 @@ export function Dashboard({
     status: 'checking',
   });
   const [selected, setSelected] = useState(0);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [notice, setNotice] = useState('Local computation · Self-hosted');
   const [guideStatus, setGuideStatus] = useState<{
     readonly running: boolean;
@@ -89,7 +97,21 @@ export function Dashboard({
   const [snapshot, setSnapshot] = useState<RuntimeSnapshot | undefined>();
   const [liveState, setLiveState] =
     useState<HomeLiveConnectionState>('connecting');
-  const [confirmActivation, setConfirmActivation] = useState(false);
+  const [pendingActivation, setPendingActivation] = useState<RuntimeSnapshot>();
+  const [pendingSection, setPendingSection] = useState<RuntimeSnapshot['occupancy'][number]>();
+  const uncertain = snapshot?.occupancy.filter((section) =>
+    section.confidence === 'uncertain' && section.count > 0,
+  ) ?? [];
+  const reviewedSection = snapshot?.home.role !== 'viewer' && pendingSection
+    ? uncertain.find((section) =>
+        section.sectionId === pendingSection.sectionId &&
+        section.count === pendingSection.count && section.name === pendingSection.name)
+    : undefined;
+  const [streamWarning, setStreamWarning] = useState('');
+  const confirmActivation = pendingActivation !== undefined && !!snapshot &&
+    snapshot.homeId === pendingActivation.homeId && snapshot.lifecycle === 'shadow' &&
+    snapshot.home.role === 'owner' && snapshot.configRevision === pendingActivation.configRevision &&
+    snapshot.worldRevision === pendingActivation.worldRevision;
   const mounted = useRef(true);
   const poller = useRef<UpdatePoller | undefined>(undefined);
   const confirmation = useRef<((confirmed: boolean) => void) | undefined>(
@@ -184,11 +206,7 @@ export function Dashboard({
         if (active) {
           setHomes(available);
           setManagedScreen('homes');
-          setNotice(
-            available.length === 0
-              ? 'No managed homes. Run `lumen homes create --name <name>`.'
-              : 'Select a home to view live cameras, occupancy, and lights.',
-          );
+          setNotice(homeListHint(available));
         }
       })
       .catch((error: unknown) => {
@@ -206,12 +224,27 @@ export function Dashboard({
     };
   }, [control]);
 
+  useEffect(() => {
+    if (pendingActivation && !confirmActivation) {
+      setPendingActivation(undefined);
+      setNotice('Home state changed. Review the latest status before activation.');
+    }
+  }, [pendingActivation, confirmActivation]);
+
+  useEffect(() => {
+    if (pendingSection && !reviewedSection) {
+      setPendingSection(undefined);
+      setNotice('Occupancy changed. Review the latest count before clearing.');
+    }
+  }, [pendingSection, reviewedSection]);
+
   const streamedHomeId =
     managedScreen === 'home' ? snapshot?.home.id : undefined;
   useEffect(() => {
     if (!control || !streamedHomeId || !snapshot) return;
     let active = true;
     setLiveState('connecting');
+    setStreamWarning('');
     const stream = control.streamHome(streamedHomeId, snapshot, {
       onSnapshot: (runtime) => {
         if (
@@ -225,18 +258,10 @@ export function Dashboard({
       onState: (state) => {
         if (!active || !mounted.current) return;
         setLiveState(state);
-        if (state === 'live') {
-          setNotice('Live updates connected.');
-        } else if (state === 'resyncing') {
-          setNotice('Live sequence changed; loading a complete snapshot.');
-        } else if (state === 'reconnecting') {
-          setNotice('Live updates reconnecting with sequence resumption.');
-        }
+        if (state === 'live') setStreamWarning('');
       },
       onError: (error) => {
-        if (active && mounted.current) {
-          setNotice(`Live update warning · ${error.message}`);
-        }
+        if (active && mounted.current) setStreamWarning('Live update warning · ' + error.message);
       },
     });
     return () => {
@@ -257,10 +282,11 @@ export function Dashboard({
   }, [busy, updateState.status]);
 
   useEffect(() => {
-    if (items[selected]?.disabled) {
+    if (busy) return;
+    if (!items[selected] || items[selected]?.disabled) {
       setSelected(nextEnabled(items, selected, 1));
     }
-  }, [items, selected]);
+  }, [items, selected, busy]);
 
   const runAction = async (item: DashboardItem) => {
     setBusy(true);
@@ -326,8 +352,55 @@ export function Dashboard({
     }
   };
 
+  async function homeAction(
+    action: string,
+    run: () => Promise<string>,
+    refreshId?: string,
+  ) {
+    setBusy(true);
+    let completed = false;
+    try {
+      const message = await run();
+      completed = true;
+      if (!mounted.current) return;
+      setNotice(message);
+      if (refreshId && control) {
+        const latest = await control.homeStatus(refreshId);
+        if (mounted.current) {
+          // A live event may have overtaken this request.
+          setSnapshot((current) =>
+            current?.homeId === refreshId && latest.homeId === refreshId &&
+            latest.eventSequence >= current.eventSequence ? latest : current,
+          );
+        }
+      }
+    } catch (error) {
+      if (mounted.current) {
+        const reason = error instanceof Error ? error.message : String(error);
+        setNotice(completed && action !== 'refresh'
+          ? `Action sent. Unable to refresh · ${reason}`
+          : `Unable to ${action} · ${reason}`);
+      }
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+
   useInput((input, key) => {
-    if (managedScreen === 'homes') {
+    const action = input.toLowerCase();
+    if (!busy && !confirmActivation && !reviewedSection && !confirming && managedScreen !== 'tools') {
+      if (toolsOpen && (key.escape || action === 't')) {
+        setToolsOpen(false);
+        setNotice(managedScreen === 'home' ? '' : homeListHint(homes));
+        return;
+      }
+      if (!toolsOpen && action === 't') {
+        setToolsOpen(true);
+        setNotice('Local computation · Self-hosted');
+        return;
+      }
+    }
+    if (!toolsOpen && managedScreen === 'homes') {
       if (busy) return;
       if (key.upArrow && homes.length > 0) {
         setHomeIndex((value) => (value - 1 + homes.length) % homes.length);
@@ -344,7 +417,7 @@ export function Dashboard({
             if (!mounted.current) return;
             setSnapshot(runtime);
             setManagedScreen('home');
-            setNotice('Live runtime snapshot loaded.');
+            setNotice('');
           })
           .catch((error: unknown) => {
             if (mounted.current) {
@@ -358,248 +431,112 @@ export function Dashboard({
           .finally(() => {
             if (mounted.current) setBusy(false);
           });
-      } else if (input.toLowerCase() === 'q' || key.escape) {
+      } else if (action === 'q' || key.escape) {
         void processes.stopAll().finally(() => exit());
       }
       return;
     }
-    if (managedScreen === 'home' && snapshot && control) {
+    if (!toolsOpen && managedScreen === 'home' && snapshot && control) {
       if (busy) return;
+      const {role} = snapshot.home;
+      const id = snapshot.homeId;
+      const accept = action === 'y' || key.return;
+      const cancel = action === 'n' || action === 'q' || key.escape;
+
       if (confirmActivation) {
-        if (input.toLowerCase() === 'y' || key.return) {
-          setConfirmActivation(false);
-          setBusy(true);
-          void control
-            .setHomeLifecycle('active', snapshot.home.id)
-            .then(async () => {
-              const runtime = await control.homeStatus(snapshot.home.id);
-              if (mounted.current) {
-                setSnapshot(runtime);
-                setNotice(
-                  'Owner review accepted; physical automation is active.',
-                );
-              }
-            })
-            .catch((error: unknown) => {
-              if (mounted.current) {
-                setNotice(
-                  `Unable to activate automation · ${
-                    error instanceof Error ? error.message : String(error)
-                  }`,
-                );
-              }
-            })
-            .finally(() => {
-              if (mounted.current) setBusy(false);
-            });
-        } else if (
-          input.toLowerCase() === 'n' ||
-          input.toLowerCase() === 'q' ||
-          key.escape
-        ) {
-          setConfirmActivation(false);
-          setNotice('Activation cancelled; shadow mode remains active.');
+        if (accept) {
+          setPendingActivation(undefined);
+          void homeAction('activate automation', async () => {
+            await control.setHomeLifecycle('active', id);
+            return 'Activation requested. Review the edge status.';
+          }, id);
+        } else if (cancel) {
+          setPendingActivation(undefined);
+          setNotice('Activation cancelled. Shadow mode remains active.');
         }
         return;
       }
-      if (input.toLowerCase() === 's' || key.escape) {
+      if (reviewedSection) {
+        if (key.leftArrow || key.rightArrow) {
+          const index = uncertain.indexOf(reviewedSection) + (key.leftArrow ? -1 : 1);
+          setPendingSection(uncertain[(index + uncertain.length) % uncertain.length]);
+        } else if (accept) {
+          setPendingSection(undefined);
+          void homeAction('reconcile occupancy', async () => {
+            await control.clearOccupancy(reviewedSection.sectionId, id);
+            return `Reconciled ${reviewedSection.name}.`;
+          }, id);
+        } else if (cancel) {
+          setPendingSection(undefined);
+          setNotice('Reconciliation cancelled.');
+        }
+        return;
+      }
+
+      if (action === 's' || key.escape) {
+        setHomes((list) => list.map((item) => item.id === id
+          ? {...snapshot.home, edgeOnline: snapshot.edge.state === 'online'} : item));
         setManagedScreen('homes');
+        setNotice(homeListHint(homes));
         setSnapshot(undefined);
-      } else if (input.toLowerCase() === 'r') {
-        setBusy(true);
-        void control
-          .homeStatus(snapshot.home.id)
-          .then((runtime) => {
-            if (mounted.current) {
-              setSnapshot(runtime);
-              setNotice('Live runtime snapshot refreshed.');
-            }
-          })
-          .catch((error: unknown) => {
-            if (mounted.current) {
-              setNotice(
-                `Unable to refresh · ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
-              );
-            }
-          })
-          .finally(() => {
-            if (mounted.current) setBusy(false);
-          });
-      } else if (input.toLowerCase() === 'c') {
-        setBusy(true);
-        void control
-          .discoverCameras(snapshot.home.id)
-          .then(async (result) => {
-            const runtime = await control.homeStatus(snapshot.home.id);
-            if (mounted.current) {
-              setSnapshot(runtime);
-              setNotice(
-                `Camera discovery found ${result.cameras.length}; connect a reviewed source with \`lumen cameras connect\`.`,
-              );
-            }
-          })
-          .catch((error: unknown) => {
-            if (mounted.current) {
-              setNotice(
-                `Unable to discover cameras · ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
-              );
-            }
-          })
-          .finally(() => {
-            if (mounted.current) setBusy(false);
-          });
-      } else if (input.toLowerCase() === 'l') {
-        setBusy(true);
-        void control
-          .lightCandidates(snapshot.home.id)
-          .then((result) => {
-            if (mounted.current) {
-              setNotice(
-                `${result.lights.length} selectable Home Assistant lights; add only reviewed candidates with \`lumen lights add\`.`,
-              );
-            }
-          })
-          .catch((error: unknown) => {
-            if (mounted.current) {
-              setNotice(
-                `Unable to load light candidates · ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
-              );
-            }
-          })
-          .finally(() => {
-            if (mounted.current) setBusy(false);
-          });
-      } else if (input.toLowerCase() === 'm') {
-        setBusy(true);
-        void control
-          .createMobilePairing(snapshot.home.id)
-          .then((pairing) => {
-            if (mounted.current) {
-              setNotice(
-                `Mapping pairing ${pairing.pairingCode} expires at ${pairing.expiresAt}; verify ${pairing.edgeFingerprint}.`,
-              );
-            }
-          })
-          .catch((error: unknown) => {
-            if (mounted.current) {
-              setNotice(
-                `Unable to start mobile mapping · ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
-              );
-            }
-          })
-          .finally(() => {
-            if (mounted.current) setBusy(false);
-          });
-      } else if (input.toLowerCase() === 'o') {
-        const uncertain = snapshot.occupancy.find(
-          (section) =>
-            section.confidence === 'uncertain' && section.count > 0,
-        );
-        if (!uncertain) {
+      } else if (role !== 'owner' && (action === 'a' || action === 'm')) {
+        setNotice('An Owner must change automation or pair a phone.');
+      } else if (role === 'viewer' && ['c', 'l', 'o'].includes(action)) {
+        setNotice('An Owner or Manager must perform this action.');
+      } else if (action === 'r') {
+        void homeAction('refresh', async () => 'Runtime snapshot refreshed.', id);
+      } else if (action === 'c') {
+        void homeAction('discover cameras', async () => {
+          const result = await control.discoverCameras(id);
+          return `Found ${result.cameras.length} cameras. Review sources before using \`lumen cameras connect\`.`;
+        }, id);
+      } else if (action === 'l') {
+        void homeAction('load light candidates', async () => {
+          const result = await control.lightCandidates(id);
+          return `${result.lights.length} selectable lights. Review candidates before using \`lumen lights add\`.`;
+        });
+      } else if (action === 'm') {
+        void homeAction('start mobile mapping', async () => {
+          const pairing = await control.createMobilePairing(id);
+          return `Pairing ${pairing.pairingCode} expires at ${pairing.expiresAt}. Verify ${pairing.edgeFingerprint}.`;
+        });
+      } else if (action === 'o') {
+        if (!uncertain.length) {
           setNotice('No uncertain occupied section requires reconciliation.');
         } else {
-          setBusy(true);
-          void control
-            .clearOccupancy(uncertain.sectionId, snapshot.home.id)
-            .then(async () => {
-              const runtime = await control.homeStatus(snapshot.home.id);
-              if (mounted.current) {
-                setSnapshot(runtime);
-                setNotice(`Reconciled ${uncertain.name}.`);
-              }
-            })
-            .catch((error: unknown) => {
-              if (mounted.current) {
-                setNotice(
-                  `Unable to reconcile occupancy · ${
-                    error instanceof Error ? error.message : String(error)
-                  }`,
-                );
-              }
-            })
-            .finally(() => {
-              if (mounted.current) setBusy(false);
-            });
+          setPendingSection(uncertain[0]);
+          setNotice('');
         }
-      } else if (input.toLowerCase() === 'a') {
-        if (snapshot.home.lifecycle !== 'active') {
-          setConfirmActivation(true);
-          setNotice(
-            'Enable physical automation after reviewing assignments, portals, and calibration? Y confirm · N cancel',
-          );
+      } else if (action === 'a') {
+        if (snapshot.lifecycle === 'shadow') {
+          setPendingActivation(snapshot);
+          setNotice('');
         } else {
-          setBusy(true);
-          void control
-            .setHomeLifecycle('shadow', snapshot.home.id)
-            .then(async () => {
-              const runtime = await control.homeStatus(snapshot.home.id);
-              if (mounted.current) {
-                setSnapshot(runtime);
-                setNotice(
-                  'Physical automation stopped; shadow mode is active.',
-                );
-              }
-            })
-            .catch((error: unknown) => {
-              if (mounted.current) {
-                setNotice(
-                  `Unable to enter shadow mode · ${
-                    error instanceof Error ? error.message : String(error)
-                  }`,
-                );
-              }
-            })
-            .finally(() => {
-              if (mounted.current) setBusy(false);
-            });
+          void homeAction('enter shadow mode', async () => {
+            await control.setHomeLifecycle('shadow', id);
+            return 'Shadow mode requested. Review the edge status.';
+          }, id);
         }
-      } else if (input.toLowerCase() === 'e') {
-        setBusy(true);
-        void processes
-          .launchEditor([
-            '--home',
-            snapshot.home.id,
-            '--endpoint',
-            control.endpoint,
-          ])
-          .then(() => {
-            if (mounted.current) setNotice('Managed home opened in the editor.');
-          })
-          .catch((error: unknown) => {
-            if (mounted.current) {
-              setNotice(
-                `Unable to open editor · ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
-              );
-            }
-          })
-          .finally(() => {
-            if (mounted.current) setBusy(false);
-          });
-      } else if (input.toLowerCase() === 'q') {
+      } else if (action === 'e') {
+        void homeAction('open editor', async () => {
+          await processes.launchEditor(['--home', id, '--endpoint', control.endpoint]);
+          return 'Managed home opened in the editor.';
+        });
+      } else if (action === 'q') {
         void processes.stopAll().finally(() => exit());
       }
       return;
     }
     if (confirming) {
-      if (input.toLowerCase() === 'y' || key.return) {
+      if (action === 'y' || key.return) {
         const resolve = confirmation.current;
         confirmation.current = undefined;
         setConfirming(false);
         resolve?.(true);
       } else if (
-        input.toLowerCase() === 'n' ||
+        action === 'n' ||
         key.escape ||
-        input.toLowerCase() === 'q'
+        action === 'q'
       ) {
         const resolve = confirmation.current;
         confirmation.current = undefined;
@@ -614,7 +551,8 @@ export function Dashboard({
     } else if (key.downArrow) {
       setSelected((value) => nextEnabled(items, value, 1));
     } else if (key.return) {
-      const item = items[selected]!;
+      const item = items[selected];
+      if (!item) return;
       if (item.id === 'update' && !item.disabled) {
         if (updateState.status === 'available') {
           void installUpdate(updateState.version);
@@ -622,163 +560,42 @@ export function Dashboard({
       } else if (!item.disabled) {
         void runAction(item);
       }
-    } else if (input.toLowerCase() === 'q' || key.escape) {
+    } else if (action === 'q' || key.escape) {
       void processes.stopAll().finally(() => exit());
     }
   });
 
-  const accent = noColor ? undefined : '#d79969';
-  const muted = noColor ? undefined : 'gray';
-  const available = updateState.status === 'available';
-
-  if (managedScreen === 'homes') {
-    return (
-      <Box flexDirection="column" paddingX={1}>
-        <Text {...(accent ? {color: accent} : {})} bold={!noColor}>
-          ◆ Lumen
-        </Text>
-        <Text dimColor={!noColor}>{notice}</Text>
-        <Box marginTop={1} flexDirection="column">
-          <Text bold={!noColor}>Homes</Text>
-          {homes.map((home, index) => (
-            <Text
-              key={home.id}
-              {...(index === homeIndex && accent ? {color: accent} : {})}
-              bold={!noColor && index === homeIndex}
-            >
-              {index === homeIndex ? '› ' : '  '}
-              {home.name} · {home.lifecycle}
-            </Text>
-          ))}
-        </Box>
-        <Box marginTop={1} flexDirection="column">
-          <Text dimColor={!noColor}>
-            ↑/↓ select · Enter manage · Q exit
-          </Text>
-        </Box>
-      </Box>
-    );
+  const props = {notice, busy, noColor};
+  if (!toolsOpen && managedScreen === 'homes') {
+    return <Homes {...props} homes={homes} selected={homeIndex} version={version} />;
   }
-
-  if (managedScreen === 'home' && snapshot) {
+  if (!toolsOpen && managedScreen === 'home' && snapshot) {
     return (
-      <Box flexDirection="column" paddingX={1}>
-        <Text {...(accent ? {color: accent} : {})} bold={!noColor}>
-          ◆ {snapshot.home.name}
-        </Text>
-        <Text>
-          {snapshot.home.lifecycle} · edge {snapshot.edge.state} · live{' '}
-          {liveState}
-        </Text>
-        <Text dimColor={!noColor}>{notice}</Text>
-        <Box marginTop={1} flexDirection="column">
-          <Text bold={!noColor}>Cameras ({snapshot.cameras.length})</Text>
-          {snapshot.cameras.map((camera) => (
-            <Text key={camera.id}>
-              {camera.name} · {camera.state} ·{' '}
-              {camera.calibrated ? 'calibrated' : 'not calibrated'}
-            </Text>
-          ))}
-          <Text bold={!noColor}>Occupancy ({snapshot.occupancy.length})</Text>
-          {snapshot.occupancy.map((section) => (
-            <Text key={section.sectionId}>
-              {section.name} · {section.count} people · {section.confidence}
-            </Text>
-          ))}
-          <Text bold={!noColor}>Lights ({snapshot.lights.length})</Text>
-          {snapshot.lights.map((light) => (
-            <Text key={light.id}>
-              {light.displayName} · actual {light.reportedState} · desired{' '}
-              {light.desiredOn ? 'on' : 'off'} · {light.overrideMode}
-            </Text>
-          ))}
-        </Box>
-        <Box marginTop={1} flexDirection="column">
-          <Text dimColor={!noColor}>
-            C cameras · L lights · M map · O reconcile · A active/shadow
-          </Text>
-          <Text dimColor={!noColor}>
-            E live editor · R refresh · S switch home · Q exit
-          </Text>
-        </Box>
-      </Box>
+      <Monitor
+        {...props}
+        notice={notice || streamWarning}
+        snapshot={snapshot}
+        live={liveState}
+        prompt={confirmActivation
+          ? 'Enable physical automation? Review assignments, portals, and calibration first.'
+          : reviewedSection
+            ? `Clear ${reviewedSection.name} from ${reviewedSection.count} to 0?` +
+              (uncertain.length > 1 ? '  ← → Choose section' : '')
+            : undefined}
+      />
     );
   }
 
   return (
-    <Box flexDirection="column" paddingX={1}>
-      <Box>
-        <Text {...(accent ? {color: accent} : {})} bold={!noColor}>
-          ◆ Lumen
-        </Text>
-        <Text dimColor={!noColor}> · LumenSight v{version}</Text>
-      </Box>
-      {guideStatus.running ? (
-        <Text
-          {...(!noColor ? {color: 'green'} : {})}
-          bold={!noColor}
-        >
-          ● Guide running
-          {guideStatus.url ? ` · ${guideStatus.url}` : ''}
-        </Text>
-      ) : null}
-      <Text dimColor={!noColor}>{notice}</Text>
-      <Box marginTop={1} marginBottom={1} flexDirection="column">
-        {available ? (
-          <Text {...(accent ? {color: accent} : {})} bold={!noColor}>
-            Update available · v{updateState.version} is ready to install
-          </Text>
-        ) : (
-          <Text {...(muted ? {color: muted} : {})}>
-            {updateStatusText(updateState)}
-          </Text>
-        )}
-      </Box>
-      {confirming ? (
-        <Box flexDirection="column">
-          <Text bold={!noColor}>
-            Install v{pendingVersion}?
-          </Text>
-          <Text>
-            The verified installer is staged locally and will open with an OS
-            permission prompt.
-          </Text>
-          <Text dimColor={!noColor}>Y / Enter confirm · N / Esc cancel</Text>
-        </Box>
-      ) : (
-        <Box flexDirection="column">
-          {items.map((item, index) => {
-            const focused = index === selected && !item.disabled;
-            return (
-              <Box key={item.id} flexDirection="column">
-                <Text
-                  {...(item.disabled && muted
-                    ? {color: muted}
-                    : focused && accent
-                      ? {color: accent}
-                      : {})}
-                  bold={!noColor && focused}
-                  dimColor={!noColor && item.disabled}
-                >
-                  {focused ? '› ' : '  '}
-                  {item.label}
-                  {item.id === 'update' &&
-                  item.disabled &&
-                  updateState.status === 'current'
-                    ? `  ${item.description}`
-                    : ''}
-                </Text>
-                {focused ? (
-                  <Text dimColor={!noColor}>  {item.description}</Text>
-                ) : null}
-              </Box>
-            );
-          })}
-          <Box marginTop={1}>
-            <Text dimColor={!noColor}>↑/↓ navigate · Enter select · Q exit</Text>
-          </Box>
-        </Box>
-      )}
-    </Box>
+    <Tools
+      {...props}
+      version={version}
+      guide={guideStatus}
+      items={items}
+      selected={selected}
+      update={updateState}
+      returning={toolsOpen}
+      confirmVersion={confirming ? pendingVersion : undefined}
+    />
   );
 }
