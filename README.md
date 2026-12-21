@@ -11,6 +11,9 @@ connection is unavailable. Raw fixed-camera video stays on the property by
 default. An Owner may enable application-encrypted, memory-only cloud inference
 for an individual camera; it is never the default.
 
+[Compare the guide, editor, phone app, and terminal](docs/interfaces.md)
+and try the sample walk without connecting any hardware.
+
 ## What 0.9.0 includes
 
 - A Node 24/Fastify control plane backed by PostgreSQL, Redis, and

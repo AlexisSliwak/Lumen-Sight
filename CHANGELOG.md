@@ -10,7 +10,8 @@
   searchable objects, selectable labels and an inspector that follows the
   selection. Added a 16-second sample walk, keyframe snapping and frame steps.
   Restored cooldowns on backward seeks and clipped Vulkan grid lines before
-  upload. Existing dock layouts remain available.
+  upload. Fixed a crash when hiding the selected object. Existing dock
+  layouts remain available.
 - Added issue-first camera, occupancy and light rows to the terminal dashboard,
   with filtering, paging, a separate Tools screen and confirmation tied to the
   count and section under review.
