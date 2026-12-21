@@ -228,6 +228,15 @@ collections are empty, so it contains no sample camera, person, light zone, or
 fixture. The existing furnished sample is available only to local demos and
 scenarios.
 
+The native shell keeps its layout, camera, cutaway and search outside the
+project. Cutaway uses a single authored floor to identify the near facade
+and ceiling, and excludes those objects from rendering, picking and vertex
+snapping. Selected objects stay visible. The editor evaluates lighting
+against the complete world, including those walls. Backward seeks reconstruct
+the recent fixed-step observations within the longest editor off delay. A
+sample walk is available only on the original local demo snapshot and uses
+the normal undoable path transaction.
+
 The editor's **Managed Home Schema** inspector authors all six managed record
 types directly through world transactions. Zone/fixture assignments are
 two-sided atomic edits, and record deletion clears dependent references before

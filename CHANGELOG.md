@@ -2,11 +2,22 @@
 
 ## 0.9.0
 
-- Replaced the guide's CSS perspective mockups with locally bundled Three.js
-  WebGL scenes. The hero and elevation diagrams now use real coordinates, and
-  the editor tour renders dimensioned room geometry, door and window openings,
-  furniture, a fixed-camera frustum, light-zone volume, authored path,
-  selection gizmo, and tracked person in one Y-up world.
+- Reorganized the operator guide into four setup paths with per-step links,
+  local progress, chapter search and a filterable shortcut reference. The
+  illustrated overview links to the editor tour. Locally bundled Three.js
+  scenes load on demand and include a keyboard-accessible fallback.
+- Rebuilt the native workspace around a cutaway demo home, a viewport toolbar,
+  searchable objects, selectable labels and an inspector that follows the
+  selection. Added a 16-second sample walk, keyframe snapping and frame steps.
+  Restored cooldowns on backward seeks and clipped Vulkan grid lines before
+  upload. Existing dock layouts remain available.
+- Added issue-first camera, occupancy and light rows to the terminal dashboard,
+  with filtering, paging, a separate Tools screen and confirmation tied to the
+  count and section under review.
+- Redesigned mobile sign-in, home switching, live status and device controls.
+  Paired actual and desired light states, added responsive tablet layouts and
+  kept the recording indicator visible across tabs. Activation and occupancy
+  actions require a fresh review if the underlying data changes.
 - Expanded the packaged local guide with an interactive ten-gate runbook for
   the complete frontend/backend stack, source-versus-installed CLI forms,
   per-step environment meanings and success gates, copyable platform commands,

@@ -496,6 +496,21 @@ Escape to return to the live view.
 - `E` opens the live editor, `R` refreshes the snapshot, `S` switches homes,
   and `Q` exits. The server enforces roles and activation readiness.
 
+## Explore the demo home
+
+Run `lumen editor` without a home ID to open the local demo. In **Timeline**,
+choose **Add sample walk** and press **Play**. The person looks away from the
+light, stays away through its off delay, then returns. Drag the playhead to
+the 12-second diamond to inspect the off state. One undo removes the route.
+
+**Cutaway** reveals the interior of a single-floor model. It affects the
+view and picking only. Click a label in Object mode or search for an ID in
+**Object Explorer** to inspect an object. Selecting a cutaway wall reveals
+it for editing. Saved and managed projects open with the full shell.
+
+For setup steps and the interactive editor tour, run `lumen guide`. Press
+`/` to search the guide or share the address of a specific step.
+
 ## Projects and protocol
 
 Schema v3 adds checksummed structured records for:

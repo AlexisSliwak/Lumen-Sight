@@ -285,7 +285,12 @@ state, light IDs recorded, lifecycle `shadow`.
 
 This managed-property step requires the claimed and locally bound edge from
 Step 7. For a standalone native editor demo instead, run `pnpm dev -- editor`
-after Step 2 and do not pass `--home`.
+after Step 2 and omit `--home`. The local demo opens in **Cutaway**. Select
+**Timeline → Add sample walk** before editing the room, then press **Play**.
+The 16-second route is a normal, undoable path. Scrub to 12 seconds to see
+the light off and to 16 seconds to see it back on. Hold Shift while dragging
+to bypass keyframe snapping. This sample is only available in the untouched
+local demo.
 
 Run Flutter against the same trusted HTTPS control plane:
 

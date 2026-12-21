@@ -231,6 +231,10 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /HIDDEN OBJECTS/);
   assert.match(html, /nested folders/);
   assert.match(html, /Blender-inspired workspace/);
+  assert.match(html, /Cutaway requires a single authored floor/);
+  assert.match(html, /Timeline → Add sample walk/);
+  assert.match(html, /Organize<\/b> to manage collections/);
+  assert.match(html, /Scrub without snapping/);
   assert.match(html, /Reset Workspace/);
   assert.match(html, /SHOW FRAMERATE/);
   assert.match(html, /TOP LEFT/);
