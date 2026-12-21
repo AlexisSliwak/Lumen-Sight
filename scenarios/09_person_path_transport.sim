@@ -59,3 +59,14 @@ at 4255ms playback action=resume
 at 4630ms expect playback=completed playhead=2s \
     playback_rate=4x person_position=alex:6,0,2 \
     person_gaze=alex:0,0,1
+
+# Scrub back from completion and step one frame across the endpoint.
+# A further step stays at the last authored pose.
+at 4631ms playback action=seek time=1995ms
+at 4631ms expect playback=paused playhead=1995ms person_position=alex:5.99,0,2
+at 4632ms playback action=step
+at 4632ms expect playback=completed playhead=2s person_position=alex:6,0,2
+at 4633ms playback action=step
+at 4633ms expect playback=completed playhead=2s person_position=alex:6,0,2
+at 4634ms playback action=seek time=0
+at 4634ms expect playback=paused playhead=0 person_position=alex:2,0,2

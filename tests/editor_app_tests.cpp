@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -85,6 +86,107 @@ void testDefaultCameraFramesTheHome() {
     require(
         totalVertices != 0 && verticesInFront == totalVertices,
         "the default home should begin entirely in front of the camera");
+}
+
+void testCutawayAffectsOnlyViewportGeometryAndPicking() {
+    lumen::EditorApplication application;
+    application.resizeViewport(1280, 720);
+    const auto original = application.snapshot();
+    const auto full = application.renderFrame();
+    const auto first = application.pick({640.0F, 360.0F});
+    require(first && !application.cutawayEnabled(),
+            "regular projects should start with the full shell");
+    application.setCutawayEnabled(true);
+    const auto removed = application.cutawayObjects();
+    require(removed == std::set<std::string>{
+                "ceiling", "right-wall", "front-wall-left", "front-wall-right",
+                "front-wall-header", "front-door"},
+            "cutaway removes only the two near facades and ceiling");
+    const auto through = application.pick({640.0F, 360.0F});
+    require(removed.contains(first->objectId)
+                && through && !removed.contains(through->objectId),
+            "the center ray should pass through the cutaway");
+    const auto view = application.renderFrame();
+    require(view.version != full.version
+                && view.triangles.size() < full.triangles.size()
+                && view.lightZoneStates == full.lightZoneStates,
+            "cutaway must refresh the scene without changing light output");
+    application.setCutawayEnabled(true);
+    require(application.renderFrame().version == view.version,
+            "an unchanged cutaway should reuse the frame");
+
+    application.session().setSelection(first->objectId);
+    application.invalidateRenderFrame();
+    const auto selected = application.pick({640.0F, 360.0F});
+    require(selected && selected->objectId == first->objectId
+                && application.renderFrame().triangles.size() > view.triangles.size(),
+            "an explorer selection must restore the selected facade");
+    application.session().setSelection(std::nullopt);
+    auto camera = application.session().camera();
+    camera.position = {-7.5, 5.0, 9.0};
+    application.session().setCamera(camera);
+    require(application.cutawayObjects() == std::set<std::string>{
+                "ceiling", "back-wall", "left-wall"},
+            "opposite camera position should reveal the front wall and door");
+    camera.position = {1.0, 1.6, 1.0};
+    application.session().setCamera(camera);
+    require(application.cutawayObjects().empty()
+                && application.renderFrame().triangles.size() == full.triangles.size(),
+            "an indoor camera should see the complete room");
+    require(application.snapshot().world == original.world
+                && application.snapshot().revision == original.revision
+                && !application.dirty() && !application.store().canUndo(),
+            "view changes should leave the world and undo history untouched");
+
+    auto world = lumen::defaultEditorHome();
+    world.entities.erase("floor");
+    lumen::EditorApplication noFloor(std::move(world));
+    noFloor.setCutawayEnabled(true);
+    require(noFloor.cutawayObjects().empty(),
+            "do not guess a perimeter for an unstructured scene");
+}
+
+void testSampleWalkIsAnExplicitUndoableEdit() {
+    lumen::EditorApplication app;
+    require(app.canAddSampleWalk(), "the original demo should offer a walk");
+    app.addSampleWalk();
+    const auto& status = app.session().status();
+    require(!app.canAddSampleWalk() && app.dirty()
+                && status.selection == "detected-person"
+                && status.playbackDurationNs == 16'000'000'000LL
+                && !status.simulationPlaying,
+            "add exactly one paused path and select its person");
+    app.addSampleWalk();
+    require(app.snapshot().revision == 1,
+            "a second sample must not overwrite a user's path");
+    const auto stateAt = [&](std::int64_t ns) {
+        app.session().seekSimulation(ns);
+        return app.renderFrame().lightZoneStates.at("living-light-zone");
+    };
+    require(stateAt(0) == lumen::LightState::On, "start looking into the zone");
+    require(stateAt(2'000'000'000LL) == lumen::LightState::PendingOff,
+            "turning away should begin the off delay");
+    require(stateAt(11'000'000'000LL) == lumen::LightState::Off,
+            "the route must stay away through the off deadline");
+    require(stateAt(16'000'000'000LL) == lumen::LightState::On,
+            "the returning person should light the room");
+    require(stateAt(2'000'000'000LL) == lumen::LightState::PendingOff,
+            "scrubbing back must restore the same cooldown");
+    const auto atTwo = app.renderFrame().playbackTimeNs;
+    app.session().stepSimulation(lumen::TimelineTransport::kStepNs);
+    require(app.renderFrame().playbackTimeNs == atTwo + lumen::TimelineTransport::kStepNs,
+            "advance exactly one deterministic step");
+    app.session().stepSimulation(-lumen::TimelineTransport::kStepNs);
+    require(app.renderFrame().playbackTimeNs == atTwo,
+            "step back to the same sample pose");
+    app.undo();
+    require(!app.dirty() && app.canAddSampleWalk()
+                && !app.snapshot().world->entities.at("detected-person").personPath,
+            "one undo restores the original sample");
+    lumen::EditorApplication ownHome(lumen::defaultEditorHome());
+    ownHome.addSampleWalk();
+    require(!ownHome.canAddSampleWalk() && !ownHome.dirty(),
+            "never infer a demo from the user's entity names");
 }
 
 void testEditingAndHiddenStateUseWorldTransactions() {
@@ -814,6 +916,8 @@ int main() {
     try {
         testRenderFrameCachingAndCameraPrecision();
         testDefaultCameraFramesTheHome();
+        testCutawayAffectsOnlyViewportGeometryAndPicking();
+        testSampleWalkIsAnExplicitUndoableEdit();
         testEditingAndHiddenStateUseWorldTransactions();
         testExplicitFixedPlaybackTime();
         testHiddenObjectsRemainTranslucentReferences();

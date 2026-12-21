@@ -264,7 +264,7 @@ supportedPresentations(
         properties.limits.framebufferColorSampleCounts
         & properties.limits.framebufferDepthSampleCounts;
     std::vector<std::uint32_t> counts{1};
-    for (const auto [flag, count] :
+    for (const auto& [flag, count] :
          std::array<std::pair<VkSampleCountFlagBits, std::uint32_t>, 3>{{
              {VK_SAMPLE_COUNT_2_BIT, 2},
              {VK_SAMPLE_COUNT_4_BIT, 4},

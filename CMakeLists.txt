@@ -296,7 +296,9 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
                 "${LUMEN_VULKAN_GRAPHICS_MISSING_TEXT}")
         endif()
 
-        add_executable(lumen_editor_native src/editor_sdl.cpp)
+        add_executable(lumen_editor_native
+            src/editor_sdl.cpp
+            src/editor_widgets.cpp)
         target_link_libraries(
             lumen_editor_native PRIVATE
                 lumen_editor_app

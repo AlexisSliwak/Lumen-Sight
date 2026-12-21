@@ -16,6 +16,8 @@ int main() {
 
 #else
 
+#include "editor_widgets.hpp"
+
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
@@ -88,6 +90,8 @@ int main() {
 #endif
 
 namespace {
+
+namespace ui = lumen::editor_ui;
 
 constexpr int kInitialWidth = 1440;
 constexpr int kInitialHeight = 900;
@@ -280,7 +284,7 @@ public:
         pixels_.assign(
             static_cast<std::size_t>(width)
                 * static_cast<std::size_t>(height),
-            lumen::packEditorRgba({10, 16, 27, 255}));
+            lumen::packEditorRgba({22, 24, 28, 255}));
         depth_.assign(pixels_.size(), std::numeric_limits<float>::infinity());
 
         const lumen::EditorCameraBasis basis =
@@ -3431,8 +3435,13 @@ struct PathEditDraft {
 };
 
 struct OutlinerCache {
-    std::uint64_t worldRevision{
-        std::numeric_limits<std::uint64_t>::max()};
+    std::weak_ptr<const lumen::SpatialWorld> source;
+    std::size_t cameras{};
+    std::size_t people{};
+    std::vector<std::string> editablePeople;
+    std::size_t paths{};
+    bool looping{};
+    std::set<std::int64_t> keyframes;
     std::vector<std::string> objectIds;
     std::map<std::string, std::vector<std::string>>
         objectsByCollection;
@@ -3457,6 +3466,9 @@ public:
                 stderr, "Could not open editor world: %s\n",
                 application_.lastError().c_str());
             return false;
+        }
+        if (!commandLine_.worldPath && !commandLine_.managedTarget) {
+            showDemoView();
         }
         if (application_.legacyImportSource()) {
             notification_ =
@@ -3524,6 +3536,27 @@ public:
         io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
 #endif
         configureStyle();
+        // Prefer the platform's UI face. A portable installation still
+        // works with Dear ImGui's embedded font.
+#if defined(_WIN32)
+        std::array<wchar_t, MAX_PATH> directory{};
+        const auto length = GetWindowsDirectoryW(
+            directory.data(), static_cast<UINT>(directory.size()));
+        const std::filesystem::path fontPath =
+            length && length < directory.size()
+            ? std::filesystem::path(directory.data()) / "Fonts" / "segoeui.ttf"
+            : std::filesystem::path{};
+#elif defined(__APPLE__)
+        const std::filesystem::path fontPath =
+            "/System/Library/Fonts/Supplemental/Arial.ttf";
+#else
+        const std::filesystem::path fontPath =
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+#endif
+        std::error_code fontError;
+        if (std::filesystem::is_regular_file(fontPath, fontError)) {
+            io.Fonts->AddFontFromFileTTF(pathToUtf8(fontPath).c_str(), 17.0F);
+        }
 
         if (!initializeGraphics()) return false;
         SDL_SetWindowMinimumSize(window_, 1000, 650);
@@ -3636,6 +3669,7 @@ private:
     lumen::EditorPoint lastSelectMouse_{-10'000.0F, -10'000.0F};
     std::size_t selectThroughIndex_{};
     std::optional<std::string> selectedCollection_;
+    std::array<char, 128> objectFilter_{};
     CollectionPromptAction collectionPromptAction_{
         CollectionPromptAction::None};
     bool collectionPromptNeedsOpen_{};
@@ -3709,25 +3743,7 @@ private:
             dpiScale_ = static_cast<float>(
                 preferences_.uiScalePercent) / 100.0F;
         }
-        ImGui::GetStyle() = ImGuiStyle{};
-        ImGui::StyleColorsDark();
-        ImGuiStyle& style = ImGui::GetStyle();
-        style.WindowRounding = 4.0F;
-        style.FrameRounding = 3.0F;
-        style.GrabRounding = 3.0F;
-        style.WindowBorderSize = 1.0F;
-        style.Colors[ImGuiCol_WindowBg] =
-            ImVec4(18.0F / 255.0F, 27.0F / 255.0F, 43.0F / 255.0F, 1.0F);
-        style.Colors[ImGuiCol_Header] =
-            ImVec4(31.0F / 255.0F, 73.0F / 255.0F, 91.0F / 255.0F, 1.0F);
-        style.Colors[ImGuiCol_Button] =
-            ImVec4(23.0F / 255.0F, 42.0F / 255.0F, 59.0F / 255.0F, 1.0F);
-        style.Colors[ImGuiCol_ButtonHovered] =
-            ImVec4(31.0F / 255.0F, 73.0F / 255.0F, 91.0F / 255.0F, 1.0F);
-        style.Colors[ImGuiCol_CheckMark] =
-            ImVec4(99.0F / 255.0F, 216.0F / 255.0F, 1.0F, 1.0F);
-        style.ScaleAllSizes(dpiScale_);
-        ImGui::GetIO().FontGlobalScale = dpiScale_;
+        ui::applyStyle(dpiScale_);
     }
 
     [[nodiscard]] bool initializeGraphics() {
@@ -4131,6 +4147,7 @@ private:
                     "creating a new layout",
                     DeferredFileAction::NewLayout)) {
                 application_.newDefaultHome();
+                showDemoView();
             }
         } else if (primary && key == SDLK_Z) {
             application_.undo();
@@ -4187,12 +4204,7 @@ private:
                     static_cast<lumen::ComponentPreset>(choice));
             }
         } else if (key >= SDLK_1 && key <= SDLK_8 && !alternate) {
-            if (snapStage_ != SnapStage::Inactive) cancelSnap();
-            cancelViewportInteraction();
-            const char digit = static_cast<char>(
-                '1' + static_cast<int>(key - SDLK_1));
-            application_.session().handleKey(std::string(1, digit));
-            application_.invalidateRenderFrame();
+            chooseTool(static_cast<std::size_t>(key - SDLK_1));
         } else if (key >= SDLK_F1 && key <= SDLK_F4) {
             const int number =
                 1 + static_cast<int>(key - SDLK_F1);
@@ -4287,14 +4299,18 @@ private:
         ImGui::DockBuilderSetNodePos(dockspaceId, viewport.WorkPos);
         ImGui::DockBuilderSetNodeSize(dockspaceId, viewport.WorkSize);
 
+        const float timelineShare = std::clamp(
+            140.0F * dpiScale_ / viewport.WorkSize.y, 0.12F, 0.26F);
+        const float panelShare = std::clamp(
+            348.0F * dpiScale_ / viewport.WorkSize.x, 0.20F, 0.36F);
         ImGuiID center = dockspaceId;
         const ImGuiID timeline = ImGui::DockBuilderSplitNode(
-            center, ImGuiDir_Down, 0.20F, nullptr, &center);
+            center, ImGuiDir_Down, timelineShare, nullptr, &center);
         const ImGuiID right = ImGui::DockBuilderSplitNode(
-            center, ImGuiDir_Right, 0.25F, nullptr, &center);
+            center, ImGuiDir_Right, panelShare, nullptr, &center);
         ImGuiID objectExplorer = right;
         const ImGuiID inspector = ImGui::DockBuilderSplitNode(
-            objectExplorer, ImGuiDir_Down, 0.58F,
+            objectExplorer, ImGuiDir_Down, 0.53F,
             nullptr, &objectExplorer);
 
         // Clear the malformed floating-window settings produced by older
@@ -4373,8 +4389,29 @@ private:
         updateTitle(false);
     }
 
+    void showDemoView() {
+        lumen::EditorCamera camera;
+        camera.position = {-6.5, 8.7, -11.5};
+        camera.rotationEulerDegrees = {-31.5, 29.5, 0.0};
+        camera.horizontalFovDegrees = 57.0;
+        application_.session().setCamera(camera);
+        application_.setCutawayEnabled(true);
+    }
+
+    void toggleCutaway() {
+        if (snapStage_ != SnapStage::Inactive) cancelSnap();
+        cancelViewportInteraction();
+        application_.setCutawayEnabled(!application_.cutawayEnabled());
+    }
+
     void drawMainMenu() {
-        if (!ImGui::BeginMainMenuBar()) return;
+        ImGui::PushStyleVar(
+            ImGuiStyleVar_FramePadding, ImVec2(10.0F * dpiScale_, 12.0F * dpiScale_));
+        const bool menu = ImGui::BeginMainMenuBar();
+        ImGui::PopStyleVar();
+        if (!menu) return;
+        const float size = ImGui::GetFontSize();
+        ui::drawBrand(dpiScale_);
         const bool canAuthor = !application_.readOnly();
         const bool localFileActions =
             canAuthor && !application_.managed();
@@ -4386,6 +4423,7 @@ private:
                     "creating a new layout",
                     DeferredFileAction::NewLayout)) {
                 application_.newDefaultHome();
+                showDemoView();
             }
             if (ImGui::MenuItem(
                     "Open Layout...", kOpenShortcut, false,
@@ -4422,6 +4460,11 @@ private:
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("View")) {
+            if (ImGui::MenuItem(
+                    "Cutaway", nullptr, application_.cutawayEnabled())) {
+                toggleCutaway();
+            }
+            ImGui::Separator();
             ImGui::MenuItem("Object Explorer", nullptr, &showOutliner_);
             ImGui::MenuItem("Inspector", nullptr, &showInspector_);
             if (application_.managed()) {
@@ -4464,44 +4507,116 @@ private:
             }
             ImGui::EndMenu();
         }
+        const std::string project = application_.managed()
+            ? application_.managedTarget()->homeId
+            : application_.projectPath().empty()
+                ? "Demo home"
+                : pathToUtf8(application_.projectPath().filename());
+        const std::string state = application_.readOnly()
+            ? "Read only" : application_.dirty()
+            ? "Unsaved changes" : "Rev " + std::to_string(
+                application_.snapshot().revision);
+        const float right = ImGui::GetWindowWidth() - 16.0F * dpiScale_;
+        const float stateX = right - ImGui::CalcTextSize(state.c_str()).x;
+        const float projectX = stateX - size * 1.5F
+            - ImGui::CalcTextSize(project.c_str()).x;
+        if (projectX > ImGui::GetCursorPosX() + size) {
+            ImGui::SetCursorPosX(projectX);
+            ImGui::TextUnformatted(project.c_str());
+        }
+        if (stateX > ImGui::GetCursorPosX()) {
+            ImGui::SetCursorPosX(stateX);
+            ImGui::TextColored(
+                ImGui::GetStyleColorVec4(application_.dirty()
+                    ? ImGuiCol_CheckMark : ImGuiCol_TextDisabled),
+                "%s", state.c_str());
+        }
         ImGui::EndMainMenuBar();
     }
 
+    void chooseTool(std::size_t index) {
+        if (snapStage_ != SnapStage::Inactive) cancelSnap();
+        cancelViewportInteraction();
+        application_.session().handleKey(std::to_string(index + 1));
+        application_.invalidateRenderFrame();
+    }
+
     void drawViewportHeader() {
-        const lumen::EditorStatus& status =
-            application_.session().status();
-        const std::string tool = lumen::toString(status.tool);
-        const std::string selectionMode =
-            lumen::toString(status.selectionMode);
-        const std::string displayMode =
-            lumen::toString(status.displayMode);
-        constexpr ImGuiTableFlags flags =
-            ImGuiTableFlags_SizingStretchProp
-            | ImGuiTableFlags_NoSavedSettings
-            | ImGuiTableFlags_NoPadOuterX;
-        if (ImGui::BeginTable("##viewport-header", 3, flags)) {
-            ImGui::TableSetupColumn(
-                "View", ImGuiTableColumnFlags_WidthFixed,
-                92.0F * dpiScale_);
-            ImGui::TableSetupColumn(
-                "State", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn(
-                "Navigation", ImGuiTableColumnFlags_WidthFixed,
-                202.0F * dpiScale_);
-            ImGui::TableNextColumn();
-            ImGui::TextColored(
-                ImVec4(0.32F, 0.68F, 0.92F, 1.0F),
-                "3D VIEWPORT");
-            ImGui::TableNextColumn();
-            ImGui::TextDisabled(
-                "%s / %s / %s",
-                tool.c_str(), selectionMode.c_str(),
-                displayMode.c_str());
-            ImGui::TableNextColumn();
-            ImGui::TextDisabled("MMB Look  |  Wheel FOV  |  F Frame");
-            ImGui::EndTable();
+        constexpr std::array<const char*, 8> labels{
+            "Select", "Add", "Erase", "Paint",
+            "Components", "Zones", "Knife", "Path",
+        };
+        const auto& status = application_.session().status();
+        const float space = ImGui::GetContentRegionAvail().x;
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        const float height = ImGui::GetFrameHeight();
+        const float toggleWidth = height + ImGui::CalcTextSize("Cutaway").x + gap;
+        const float available = space - toggleWidth - 2 * gap;
+        const float toolWidth = 38.0F * dpiScale_;
+        const float iconsWidth = labels.size() * (toolWidth + gap);
+        float fullWidth = iconsWidth;
+        for (const char* label : labels) {
+            fullWidth += ImGui::CalcTextSize(label).x;
         }
-        ImGui::Separator();
+        const auto currentTool = static_cast<std::size_t>(status.tool);
+        ImGui::BeginDisabled(application_.readOnly());
+        if (available < iconsWidth) {
+            int chosen = static_cast<int>(currentTool);
+            ImGui::SetNextItemWidth(std::max(88.0F * dpiScale_, available));
+            if (ImGui::Combo("##tool", &chosen, labels.data(),
+                             static_cast<int>(labels.size()))) {
+                chooseTool(static_cast<std::size_t>(chosen));
+            }
+        } else {
+            const bool withText = fullWidth <= available;
+            for (std::size_t i = 0; i < labels.size(); ++i) {
+                if (i != 0) ImGui::SameLine();
+                ImGui::PushID(static_cast<int>(i));
+                const bool active = currentTool == i;
+                const ImVec2 text = ImGui::CalcTextSize(labels[i]);
+                const float width = toolWidth + (withText ? text.x : 0.0F);
+                const ImVec2 p = ImGui::GetCursorScreenPos();
+                const ImU32 ink = ImGui::GetColorU32(
+                    active ? ImGuiCol_WindowBg : ImGuiCol_Text);
+                if (active) {
+                    for (auto color : {ImGuiCol_Button, ImGuiCol_ButtonHovered,
+                                       ImGuiCol_ButtonActive}) {
+                        ImGui::PushStyleColor(
+                            color, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
+                    }
+                }
+                if (ImGui::Button("##tool", {width, height})) chooseTool(i);
+                if (active) ImGui::PopStyleColor(3);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s  [%zu]", labels[i], i + 1);
+                }
+                ui::drawToolIcon(
+                    static_cast<lumen::EditorTool>(i),
+                    {p.x + (withText ? 8.0F : 11.0F) * dpiScale_,
+                     p.y + height * 0.5F - 8.0F * dpiScale_},
+                    ink, dpiScale_);
+                if (withText) {
+                    ImGui::GetWindowDrawList()->AddText(
+                        {p.x + 30.0F * dpiScale_, p.y + (height - text.y) * 0.5F},
+                        ink, labels[i]);
+                }
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndDisabled();
+        if (available >= 88.0F * dpiScale_) {
+            ImGui::SameLine();
+            ImGui::SetCursorPosX(
+                ImGui::GetCursorPosX()
+                + std::max(0.0F, ImGui::GetContentRegionAvail().x - toggleWidth));
+        }
+        bool cutaway = application_.cutawayEnabled();
+        if (ImGui::Checkbox("Cutaway", &cutaway)) toggleCutaway();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Reveal the room through the near walls and ceiling.\n"
+                "Requires a single floor. Lighting and saved geometry stay intact.");
+        }
     }
 
     void drawViewport() {
@@ -4579,13 +4694,13 @@ private:
             ImGui::EndChild();
             ImGui::PopStyleColor();
         }
-        handleViewportInput(origin, available);
+        const auto tag = drawSceneOverlays(origin, available);
+        handleViewportInput(origin, available, tag);
         if (openViewportContextMenu_) {
             ImGui::OpenPopup("Viewport Context");
             openViewportContextMenu_ = false;
         }
         drawViewportContextMenu();
-        drawSceneOverlays(origin, available);
         drawInteractionOverlays(origin, available);
         drawFpsOverlay(origin, available);
         viewportFocused_ =
@@ -4594,7 +4709,8 @@ private:
         ImGui::End();
     }
 
-    void handleViewportInput(ImVec2 origin, ImVec2 available) {
+    void handleViewportInput(
+        ImVec2 origin, ImVec2 available, const std::string& tag) {
         const bool hovered =
             ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
         viewportHovered_ = hovered;
@@ -4611,7 +4727,12 @@ private:
         }
         if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             try {
-                beginViewportInteraction(local);
+                if (!tag.empty()) {
+                    application_.session().setSelection(tag);
+                    application_.invalidateRenderFrame();
+                } else {
+                    beginViewportInteraction(local);
+                }
             } catch (const std::exception& error) {
                 notification_ =
                     std::string("Editor interaction failed: ")
@@ -5034,8 +5155,10 @@ private:
         float maximumPixels = 16.0F) const {
         const lumen::WorldSnapshot current = application_.snapshot();
         std::optional<VertexHit> closest;
+        const auto cutaway = application_.cutawayObjects();
         for (const auto& [id, entity] : current.world->entities) {
-            if (lumen::editorObjectHidden(*current.world, id)) continue;
+            if (cutaway.contains(id)
+                || lumen::editorObjectHidden(*current.world, id)) continue;
             const lumen::EditorMesh mesh = lumen::evaluatedEntityMesh(
                 entity,
                 application_.session().status().playbackTimeNs);
@@ -5106,10 +5229,12 @@ private:
         const lumen::WorldSnapshot current = application_.snapshot();
         const lumen::SpatialQuery query(current);
         std::vector<std::string> ignored;
+        const auto cutaway = application_.cutawayObjects();
         std::optional<SceneHit> zoneFallback;
         double zoneAmount = std::numeric_limits<double>::infinity();
         for (const auto& [id, entity] : current.world->entities) {
-            if (lumen::editorObjectHidden(*current.world, id)) {
+            if (cutaway.contains(id)
+                || lumen::editorObjectHidden(*current.world, id)) {
                 ignored.push_back(id);
                 continue;
             }
@@ -6047,10 +6172,15 @@ private:
         }
     }
 
-    void drawSceneOverlays(ImVec2 origin, ImVec2 available) {
+    [[nodiscard]] std::string drawSceneOverlays(ImVec2 origin, ImVec2 available) {
+        std::string tag;
+        const auto& status = application_.session().status();
+        const bool selectable = status.tool == lumen::EditorTool::Select
+            && status.selectionMode == lumen::EditorSelectionMode::Object
+            && snapStage_ == SnapStage::Inactive && !ImGui::GetIO().KeyAlt;
         const lumen::EditorSceneFrame& frame =
             application_.renderFrame();
-        if (frame.overlays.empty()) return;
+        std::vector<ImVec4> occupied;
         const float scaleX =
             available.x
             / static_cast<float>(std::max(1, frame.viewportWidth));
@@ -6073,6 +6203,16 @@ private:
             origin,
             {origin.x + available.x, origin.y + available.y},
             true);
+        if (available.x > 230 * dpiScale_ && available.y > 180 * dpiScale_) {
+            const bool fpsAbove = preferences_.showFps
+                && preferences_.fpsCorner == lumen::FpsCorner::TopRight;
+            const ImVec2 center{origin.x + available.x - 50 * dpiScale_,
+                                origin.y + (fpsAbove ? 104 : 50) * dpiScale_};
+            ui::drawViewAxes(*draw, center, frame.camera, dpiScale_);
+            occupied.push_back({
+                center.x - 40 * dpiScale_, center.y - 40 * dpiScale_,
+                center.x + 40 * dpiScale_, center.y + 40 * dpiScale_});
+        }
         for (const lumen::EditorOverlayCommand& command :
              frame.overlays) {
             const ImVec2 first = point(command.first);
@@ -6096,6 +6236,18 @@ private:
                     color(command.color), 0, thickness);
                 break;
             case lumen::EditorOverlayKind::Text:
+                if (command.pathKey) {
+                    ui::drawPathKey(*draw, first, command.text, occupied, dpiScale_);
+                    break;
+                }
+                if (!command.anchorObject.empty()) {
+                    if (ui::drawSceneTag(*draw, first, origin, available,
+                                     command.text.c_str(), color(command.color),
+                                     occupied, selectable, dpiScale_)) {
+                        tag = command.anchorObject;
+                    }
+                    break;
+                }
                 draw->AddText(
                     first, color(command.color),
                     command.text.c_str());
@@ -6103,6 +6255,7 @@ private:
             }
         }
         draw->PopClipRect();
+        return tag;
     }
 
     void drawInteractionOverlays(ImVec2 origin, ImVec2 available) {
@@ -6274,8 +6427,10 @@ private:
         }
         if (snapStage_ != SnapStage::Inactive) {
             const lumen::WorldSnapshot current = application_.snapshot();
+            const auto cutaway = application_.cutawayObjects();
             for (const auto& [id, entity] : current.world->entities) {
-                if (lumen::editorObjectHidden(*current.world, id)) continue;
+                if (cutaway.contains(id)
+                    || lumen::editorObjectHidden(*current.world, id)) continue;
                 const lumen::EditorMesh mesh = lumen::evaluatedEntityMesh(
                     entity,
                     application_.session().status().playbackTimeNs);
@@ -6461,6 +6616,26 @@ private:
                     && surface->second.locked;
         const std::string visibleLabel =
             (hidden ? "[hidden] " : "") + label + "##" + id;
+        ImU32 marker = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+        if (entity != current.world->entities.end() && !hidden) {
+            switch (entity->second.kind) {
+            case lumen::EntityKind::LightZone:
+                marker = ImGui::GetColorU32(ImGuiCol_CheckMark);
+                break;
+            case lumen::EntityKind::Person:
+                marker = IM_COL32(107, 224, 183, 255);
+                break;
+            case lumen::EntityKind::Camera:
+                marker = IM_COL32(138, 191, 255, 255);
+                break;
+            default: break;
+            }
+        }
+        const auto p = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddCircleFilled(
+            {p.x + 4.0F * dpiScale_, p.y + 0.5F * ImGui::GetTextLineHeight()},
+            3.0F * dpiScale_, marker);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 14.0F * dpiScale_);
         if (ImGui::Selectable(visibleLabel.c_str(), selected)) {
             application_.session().setSelection(
                 selected
@@ -6468,7 +6643,7 @@ private:
                 : std::optional<std::string>{id});
             application_.invalidateRenderFrame();
         }
-        if (ImGui::BeginPopupContextItem()) {
+        if (!application_.readOnly() && ImGui::BeginPopupContextItem()) {
             if (ImGui::MenuItem(hidden ? "Show" : "Hide")) {
                 application_.session().setObjectHidden(id, !hidden);
                 application_.invalidateRenderFrame();
@@ -6496,15 +6671,35 @@ private:
 
     void refreshOutlinerCache(
         const lumen::WorldSnapshot& current) {
-        if (outlinerCache_.worldRevision == current.revision) {
-            return;
-        }
+        if (outlinerCache_.source.lock() == current.world) return;
+        outlinerCache_.cameras = 0;
+        outlinerCache_.people = 0;
+        outlinerCache_.editablePeople.clear();
+        outlinerCache_.paths = 0;
+        outlinerCache_.looping = false;
+        outlinerCache_.keyframes.clear();
         outlinerCache_.objectIds.clear();
         outlinerCache_.objectIds.reserve(
             current.world->entities.size()
             + current.world->surfaces.size());
         for (const auto& [id, entity] : current.world->entities) {
-            static_cast<void>(entity);
+            if (entity.active && entity.kind == lumen::EntityKind::Camera) {
+                ++outlinerCache_.cameras;
+            }
+            if (entity.kind == lumen::EntityKind::Person) {
+                if (entity.active) ++outlinerCache_.people;
+                if (entity.active && !entity.locked
+                    && !lumen::editorObjectHidden(*current.world, id)) {
+                    outlinerCache_.editablePeople.push_back(id);
+                }
+                if (entity.personPath) {
+                    ++outlinerCache_.paths;
+                    outlinerCache_.looping |= entity.personPath->loop;
+                    for (const auto& key : entity.personPath->keyframes) {
+                        outlinerCache_.keyframes.insert(key.atNs);
+                    }
+                }
+            }
             outlinerCache_.objectIds.push_back(id);
         }
         for (const auto& [id, surface] : current.world->surfaces) {
@@ -6539,7 +6734,7 @@ private:
                 collectionParent(collection)].push_back(
                     collection);
         }
-        outlinerCache_.worldRevision = current.revision;
+        outlinerCache_.source = current.world;
     }
 
     void drawOutliner() {
@@ -6551,54 +6746,71 @@ private:
             return;
         }
         const bool readOnly = application_.readOnly();
-        if (readOnly) ImGui::BeginDisabled();
         const lumen::WorldSnapshot current = application_.snapshot();
-        const std::size_t objectCount =
-            current.world->entities.size()
-            + current.world->surfaces.size();
-        ImGui::TextDisabled("%zu objects", objectCount);
-        if (ImGui::Button("+ Root")) {
-            beginCollectionPrompt(
-                CollectionPromptAction::CreateRoot);
-        }
-        ImGui::SameLine();
-        if (!selectedCollection_) ImGui::BeginDisabled();
-        if (ImGui::Button("+ Nested")) {
-            beginCollectionPrompt(
-                CollectionPromptAction::CreateNested,
-                *selectedCollection_);
-        }
-        if (!selectedCollection_) ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (ImGui::Button("Show All")) {
-            application_.showAllHidden();
-            application_.invalidateRenderFrame();
-        }
-        if (application_.session().status().selection) {
-            const std::string destination =
-                selectedCollection_.value_or("");
-            if (ImGui::Button(
-                    selectedCollection_
-                    ? "Move Selection Here"
-                    : "Move Selection to Root")) {
-                application_.session().setObjectCollection(
-                    *application_.session().status().selection,
-                    destination);
-                application_.invalidateRenderFrame();
+        refreshOutlinerCache(current);
+        const float actionWidth = ImGui::CalcTextSize("Organize").x
+            + 2 * ImGui::GetStyle().FramePadding.x;
+        const float available = ImGui::GetContentRegionAvail().x;
+        const bool row = available > actionWidth + 100.0F * dpiScale_;
+        const float searchWidth = row && !readOnly
+            ? available - actionWidth - ImGui::GetStyle().ItemSpacing.x : available;
+        const auto hint = searchWidth < 160.0F * dpiScale_ ? std::string("Find object")
+            : "Find in " + std::to_string(outlinerCache_.objectIds.size()) + " objects";
+        ImGui::SetNextItemWidth(searchWidth);
+        ImGui::InputTextWithHint(
+            "##object-search", hint.c_str(), objectFilter_.data(), objectFilter_.size());
+        if (!readOnly) {
+            if (row) ImGui::SameLine();
+            if (ImGui::Button("Organize")) ImGui::OpenPopup("##organize");
+            if (ImGui::BeginPopup("##organize")) {
+                if (ImGui::MenuItem("New root collection")) {
+                    beginCollectionPrompt(CollectionPromptAction::CreateRoot);
+                }
+                if (ImGui::MenuItem("New nested collection", nullptr, false,
+                                    selectedCollection_.has_value())) {
+                    beginCollectionPrompt(
+                        CollectionPromptAction::CreateNested, *selectedCollection_);
+                }
+                if (ImGui::MenuItem("Rename collection", nullptr, false,
+                                    selectedCollection_.has_value())) {
+                    beginCollectionPrompt(
+                        CollectionPromptAction::Rename, *selectedCollection_,
+                        collectionLeaf(*selectedCollection_));
+                }
+                const auto& selection = application_.session().status().selection;
+                if (ImGui::MenuItem(
+                        selectedCollection_ ? "Move selection here" : "Move to root",
+                        nullptr, false, selection.has_value())) {
+                    application_.session().setObjectCollection(
+                        *selection, selectedCollection_.value_or(""));
+                    application_.invalidateRenderFrame();
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Show all hidden", nullptr, false,
+                                    outlinerCache_.hasHidden)) {
+                    application_.showAllHidden();
+                }
+                ImGui::EndPopup();
             }
-        }
-        if (selectedCollection_) {
-            ImGui::SameLine();
-            if (ImGui::Button("Rename Collection")) {
-                beginCollectionPrompt(
-                    CollectionPromptAction::Rename,
-                    *selectedCollection_,
-                    collectionLeaf(*selectedCollection_));
-            }
+            drawCollectionPrompt();
         }
         ImGui::Separator();
-
-        refreshOutlinerCache(current);
+        if (objectFilter_[0] != '\0') {
+            const std::string_view query(objectFilter_.data());
+            bool any = false;
+            for (const std::string& id : outlinerCache_.objectIds) {
+                if (std::search(
+                        id.begin(), id.end(), query.begin(), query.end(),
+                        [](unsigned char a, unsigned char b) {
+                            return std::tolower(a) == std::tolower(b);
+                        }) == id.end()) continue;
+                drawOutlinerObject(current, id, id);
+                any = true;
+            }
+            if (!any) ImGui::TextDisabled("No matching objects");
+            ImGui::End();
+            return;
+        }
         if (outlinerCache_.hasHidden
             && ImGui::TreeNodeEx(
                 "Hidden Objects",
@@ -6642,8 +6854,10 @@ private:
                 ImGui::PushID(path.c_str());
                 ImGuiTreeNodeFlags flags =
                     ImGuiTreeNodeFlags_OpenOnArrow
-                    | ImGuiTreeNodeFlags_DefaultOpen
                     | ImGuiTreeNodeFlags_SpanAvailWidth;
+                if (outlinerCache_.objectsByCollection[path].size() <= 3) {
+                    flags |= ImGuiTreeNodeFlags_DefaultOpen;
+                }
                 if (selectedCollection_
                     && *selectedCollection_ == path) {
                     flags |= ImGuiTreeNodeFlags_Selected;
@@ -6653,7 +6867,7 @@ private:
                 if (ImGui::IsItemClicked()) {
                     selectedCollection_ = path;
                 }
-                if (ImGui::BeginPopupContextItem()) {
+                if (!readOnly && ImGui::BeginPopupContextItem()) {
                     if (ImGui::MenuItem("New nested collection")) {
                         selectedCollection_ = path;
                         beginCollectionPrompt(
@@ -6699,8 +6913,6 @@ private:
             }
             ImGui::TreePop();
         }
-        drawCollectionPrompt();
-        if (readOnly) ImGui::EndDisabled();
         ImGui::End();
     }
 
@@ -6730,9 +6942,7 @@ private:
             pathEditDraft_.reset();
             return;
         }
-        ImGui::TextDisabled(
-            "Click the ground to append a waypoint. "
-            "Edits apply as one transaction.");
+        ImGui::TextWrapped("Click the floor to add a waypoint.");
         if (!found->second.personPath
             || found->second.personPath->keyframes.empty()) {
             ImGui::TextUnformatted("No programmed path yet.");
@@ -6763,18 +6973,21 @@ private:
             pathBounds.min.y,
             pathBounds.center().z,
         };
+        const float tableWidth = ImGui::GetContentRegionAvail().x / dpiScale_;
+        const bool showPosition = tableWidth >= 278;
         if (ImGui::BeginTable(
-                "Path Keyframes", 4,
+                "Path Keyframes", showPosition ? 4 : 3,
                 ImGuiTableFlags_Borders
                     | ImGuiTableFlags_RowBg
                     | ImGuiTableFlags_SizingStretchProp)) {
             ImGui::TableSetupColumn(
-                "Key", ImGuiTableColumnFlags_WidthFixed, 42.0F);
-            ImGui::TableSetupColumn(
-                "Time", ImGuiTableColumnFlags_WidthFixed, 72.0F);
-            ImGui::TableSetupColumn("World Position");
-            ImGui::TableSetupColumn(
-                "Speed", ImGuiTableColumnFlags_WidthFixed, 68.0F);
+                "Key", ImGuiTableColumnFlags_WidthFixed, 36.0F * dpiScale_);
+            ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthStretch, 1.0F);
+            if (showPosition) {
+                ImGui::TableSetupColumn(
+                    "X, Y, Z (m)", ImGuiTableColumnFlags_WidthStretch, 1.9F);
+            }
+            ImGui::TableSetupColumn("m/s", ImGuiTableColumnFlags_WidthStretch, 0.85F);
             ImGui::TableHeadersRow();
             for (std::size_t index = 0;
                  index < livePath.keyframes.size(); ++index) {
@@ -6812,23 +7025,31 @@ private:
                         ImGuiSelectableFlags_SpanAllColumns)) {
                     selectedPathKeyframeIndex_ = index;
                     pathEditDraft_.reset();
+                    application_.session().pauseSimulation();
+                    application_.session().seekSimulation(keyframe.atNs);
+                    application_.invalidateRenderFrame();
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(
+                        "K%zu   %.3f s\nX %.3f   Y %.3f   Z %.3f m\n%.3f m/s",
+                        index + 1, static_cast<double>(keyframe.atNs) / 1.0e9,
+                        position.x, position.y, position.z, speed);
                 }
                 ImGui::TableSetColumnIndex(1);
                 ImGui::Text(
                     "%.2fs",
                     static_cast<double>(keyframe.atNs) / 1.0e9);
-                ImGui::TableSetColumnIndex(2);
-                ImGui::Text(
-                    "%.2f, %.2f, %.2f",
-                    position.x, position.y, position.z);
-                ImGui::TableSetColumnIndex(3);
-                ImGui::Text("%.2fm/s", speed);
+                if (showPosition) {
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::Text(tableWidth < 370 ? "%.1f, %.1f, %.1f" : "%.2f, %.2f, %.2f",
+                                position.x, position.y, position.z);
+                }
+                ImGui::TableSetColumnIndex(showPosition ? 3 : 2);
+                ImGui::Text("%.2f", speed);
             }
             ImGui::EndTable();
         }
-        ImGui::TextDisabled(
-            "Viewport density marks are fixed-time samples: "
-            "closer, warmer marks mean slower movement.");
+        ImGui::TextWrapped("Closer, warmer marks show slower movement.");
         if (ImGui::Button("Clear Path")) {
             application_.session().clearPersonPath(found->first);
             application_.invalidateRenderFrame();
@@ -6836,9 +7057,9 @@ private:
             selectedPathKeyframeIndex_ = 0;
             return;
         }
-        ImGui::SameLine();
+        if (tableWidth >= 245) ImGui::SameLine();
         ImGui::BeginDisabled(selectedPathKeyframeIndex_ == 0);
-        if (ImGui::Button("Delete Selected Keyframe")) {
+        if (ImGui::Button("Delete keyframe")) {
             lumen::PersonPath changed = livePath;
             if (changed.keyframes.size() <= 2) {
                 application_.session().clearPersonPath(found->first);
@@ -6916,9 +7137,11 @@ private:
             return;
         }
         ImGui::EndDisabled();
+        ImGui::TextUnformatted("World position (m)");
+        ImGui::SetNextItemWidth(-1);
         ImGui::InputScalarN(
-            "World Position", ImGuiDataType_Double,
-            draft.worldPosition.data(), 3);
+            "##world-position", ImGuiDataType_Double,
+            draft.worldPosition.data(), 3, nullptr, nullptr, "%.5g");
         if (ImGui::Button("Apply Position")) {
             try {
                 const lumen::Vec3 position{
@@ -6942,9 +7165,11 @@ private:
             }
             return;
         }
+        ImGui::TextUnformatted("Gaze direction");
+        ImGui::SetNextItemWidth(-1);
         ImGui::InputScalarN(
-            "Gaze Direction", ImGuiDataType_Double,
-            draft.gazeDirection.data(), 3);
+            "##gaze-direction", ImGuiDataType_Double,
+            draft.gazeDirection.data(), 3, nullptr, nullptr, "%.5g");
         if (ImGui::Button("Apply Gaze")) {
             try {
                 const lumen::Vec3 gaze{
@@ -7078,24 +7303,15 @@ private:
     void drawManagedHomeSchema() {
         const lumen::WorldSnapshot snapshot =
             application_.snapshot();
-        const bool empty =
-            !snapshot.world->propertyBoundary
-            && snapshot.world->sections.empty()
-            && snapshot.world->portals.empty()
-            && snapshot.world->cameraDefinitions.empty()
-            && snapshot.world->lightZones.empty()
-            && snapshot.world->lightFixtures.empty();
-        const ImGuiTreeNodeFlags flags =
-            (application_.managed() || empty)
+        const ImGuiTreeNodeFlags flags = application_.managed()
             ? ImGuiTreeNodeFlags_DefaultOpen
             : ImGuiTreeNodeFlags_None;
         if (!ImGui::CollapsingHeader(
                 "Managed Home Schema", flags)) {
             return;
         }
-        ImGui::TextDisabled(
-            "Author property topology, camera coverage, and explicit "
-            "Home Assistant light assignments.");
+        ImGui::TextWrapped(
+            "Set up the property, camera coverage and Home Assistant lights.");
 
         if (!snapshot.world->propertyBoundary) {
             if (ImGui::Button("Create Property Boundary")) {
@@ -7740,9 +7956,8 @@ private:
     }
 
     void drawContextualLegend() const {
-        ImGui::SeparatorText("Context");
         const auto line = [](const char* text) {
-            ImGui::TextDisabled("%s", text);
+            ImGui::TextWrapped("%s", text);
         };
         line("1-8 tools  |  ` view mode");
         line("WASD + QE fly  |  Shift/Ctrl speed");
@@ -7821,54 +8036,61 @@ private:
         }
         lumen::EditorSession& editor = application_.session();
         const lumen::EditorStatus& status = editor.status();
-        ImGui::Text(
-            "Revision %llu",
-            static_cast<unsigned long long>(status.worldRevision));
-        ImGui::TextColored(
-            ImVec4(1.0F, 0.68F, 0.37F, 1.0F),
-            "Tool: %s", lumen::toString(status.tool).c_str());
-        ImGui::Text(
-            "Selection: %s",
-            status.selection ? status.selection->c_str() : "-");
-        ImGui::TextDisabled("%s", status.message.c_str());
         const bool readOnly = application_.readOnly();
-        if (readOnly) ImGui::BeginDisabled();
-        ImGui::SeparatorText("Tools");
-        constexpr std::array<const char*, 8> toolLabels{
-            "Select", "Add", "Erase", "Paint",
-            "Components", "Zones", "Knife", "Path",
-        };
-        for (std::size_t index = 0; index < toolLabels.size(); ++index) {
-            if (index != 0) ImGui::SameLine();
-            if (ImGui::SmallButton(toolLabels[index])) {
-                if (snapStage_ != SnapStage::Inactive) cancelSnap();
-                cancelViewportInteraction();
-                editor.handleKey(std::to_string(index + 1));
-                application_.invalidateRenderFrame();
+        if (status.selection) {
+            ImGui::TextWrapped("%s", status.selection->c_str());
+        } else if (!application_.managed() && status.tool == lumen::EditorTool::Select) {
+            refreshOutlinerCache(application_.snapshot());
+            const auto& zones = application_.renderFrame().lightZoneStates;
+            const auto active = std::count_if(
+                zones.begin(), zones.end(), [](const auto& item) {
+                    return item.second == lumen::LightState::On
+                        || item.second == lumen::LightState::PendingOff;
+                });
+            ImGui::SeparatorText("Simulation");
+            if (ImGui::BeginTable("##scene-counts", 3, ImGuiTableFlags_SizingStretchSame)) {
+                const auto stat = [](const char* name, const std::string& text, ImVec4 color) {
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("%s", name);
+                    ImGui::TextColored(color, "%s", text.c_str());
+                };
+                stat("People", std::to_string(outlinerCache_.people),
+                     {0.42F, 0.88F, 0.72F, 1.0F});
+                stat("Cameras", std::to_string(outlinerCache_.cameras),
+                     {0.54F, 0.75F, 1.0F, 1.0F});
+                stat("Zones on", std::to_string(active) + " / "
+                     + std::to_string(zones.size()),
+                     ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
+                ImGui::EndTable();
             }
-            if (index == 3) ImGui::NewLine();
+            ImGui::Spacing();
         }
-        ImGui::SeparatorText("Selection Mode");
+        if (readOnly) ImGui::BeginDisabled();
+        ImGui::SeparatorText("Select by");
         constexpr std::array<const char*, 4> selectionLabels{
             "Object", "Vertex", "Edge", "Face",
         };
-        for (std::size_t index = 0;
-             index < selectionLabels.size(); ++index) {
-            if (index != 0) ImGui::SameLine();
-            const bool active =
-                static_cast<std::size_t>(status.selectionMode) == index;
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        const float width = ImGui::GetContentRegionAvail().x;
+        const int columns = width >= 255.0F * dpiScale_ ? 4 : 2;
+        const float button = (width + gap) / static_cast<float>(columns) - gap;
+        for (int i = 0; i < 4; ++i) {
+            if (i % columns != 0) ImGui::SameLine();
+            const bool active = static_cast<int>(status.selectionMode) == i;
             if (active) {
-                ImGui::PushStyleColor(
-                    ImGuiCol_Button,
-                    ImVec4(0.12F, 0.34F, 0.45F, 1.0F));
+                ImGui::PushStyleColor(ImGuiCol_Button,
+                                      ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                ImGui::PushStyleColor(ImGuiCol_Text,
+                                      ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
             }
-            if (ImGui::Button(selectionLabels[index])) {
+            if (ImGui::Button(selectionLabels[static_cast<std::size_t>(i)],
+                              {button, 0.0F})) {
                 if (snapStage_ != SnapStage::Inactive) cancelSnap();
                 cancelViewportInteraction();
-                editor.setSelectionMode(
-                    static_cast<lumen::EditorSelectionMode>(index));
+                editor.setSelectionMode(static_cast<lumen::EditorSelectionMode>(i));
+                application_.invalidateRenderFrame();
             }
-            if (active) ImGui::PopStyleColor();
+            if (active) ImGui::PopStyleColor(2);
         }
         if (!status.selectedVertexRefs.empty()) {
             ImGui::SeparatorText("Transform");
@@ -7980,12 +8202,25 @@ private:
             ImGui::TextDisabled(
                 "Drag a cut line across the selected editable mesh.");
         } else if (status.tool == lumen::EditorTool::Path) {
+            ImGui::PushTextWrapPos(0.0F);
             drawPersonPathControls();
+            ImGui::PopTextWrapPos();
         }
+        if (status.selection) drawSelectedObject(*status.selection);
+        ImGui::Spacing();
         drawManagedHomeSchema();
-        drawContextualLegend();
         if (readOnly) ImGui::EndDisabled();
-        ImGui::SeparatorText("Camera");
+        if (ImGui::CollapsingHeader("View camera")) drawCameraControls(editor);
+        if (ImGui::CollapsingHeader("Keyboard and mouse")) drawContextualLegend();
+        if (!status.message.empty() && status.message != "Camera updated") {
+            ImGui::PushTextWrapPos(0.0F);
+            ImGui::TextDisabled("%s", status.message.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        ImGui::End();
+    }
+
+    void drawCameraControls(lumen::EditorSession& editor) {
         lumen::EditorCamera camera = editor.camera();
         float position[3]{
             static_cast<float>(camera.position.x),
@@ -8000,16 +8235,10 @@ private:
             application_.invalidateRenderFrame();
         }
         float fov = static_cast<float>(camera.horizontalFovDegrees);
-        if (ImGui::SliderFloat("Horizontal FOV", &fov, 20.0F, 140.0F)) {
+        if (ImGui::SliderFloat("FOV", &fov, 20.0F, 140.0F, "%.0f deg")) {
             editor.setCameraFov(fov);
             application_.invalidateRenderFrame();
         }
-        if (status.selection) {
-            if (readOnly) ImGui::BeginDisabled();
-            drawSelectedObject(*status.selection);
-            if (readOnly) ImGui::EndDisabled();
-        }
-        ImGui::End();
     }
 
     void drawSelectedObject(const std::string& id) {
@@ -8571,55 +8800,149 @@ private:
         ImGui::End();
     }
 
+    void drawEmptyTimeline() {
+        auto& editor = application_.session();
+        const auto& people = outlinerCache_.editablePeople;
+        const auto& selection = editor.status().selection;
+        const bool selected = selection
+            && std::find(people.begin(), people.end(), *selection) != people.end();
+        const bool drawing = selected && editor.status().tool == lumen::EditorTool::Path;
+        const bool demo = application_.canAddSampleWalk();
+        const auto addPath = [&](const std::string& id) {
+            editor.setSelection(id);
+            chooseTool(static_cast<std::size_t>(lumen::EditorTool::Path));
+        };
+
+        const float width = ImGui::GetContentRegionAvail().x;
+        const bool wide = width > 745.0F * dpiScale_;
+        const bool shortPanel = ImGui::GetContentRegionAvail().y < 78 * dpiScale_;
+        const bool inlineActions = wide || (shortPanel && width >= 440 * dpiScale_);
+        if (wide && !shortPanel) {
+            ImGui::Spacing();
+            ImGui::Spacing();
+        }
+        ImGui::BeginGroup();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(drawing
+            ? (shortPanel ? "Click the floor" : "Draw the first waypoint")
+            : "No movement yet");
+        if (!shortPanel) {
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX()
+                + (wide ? width - 340 * dpiScale_ : width));
+            if (application_.readOnly()) {
+                ImGui::TextDisabled("This home has no programmed paths.");
+            } else if (drawing) {
+                ImGui::TextDisabled("Click the floor to add one second of movement.");
+            } else if (people.empty()) {
+                ImGui::TextDisabled("Place an editable person to start a path.");
+            } else {
+                ImGui::TextDisabled("Add a path to see when the lights turn on and off.");
+            }
+            ImGui::PopTextWrapPos();
+        }
+        ImGui::EndGroup();
+        if (application_.readOnly()) return;
+
+        if (inlineActions) {
+            const float actions = ImGui::CalcTextSize(
+                drawing ? "Exit path tool" : people.empty() ? "Place person" : "Draw path").x
+                + ImGui::GetStyle().FramePadding.x * 2
+                + (demo ? ImGui::CalcTextSize("Add sample walk").x
+                    + ImGui::GetStyle().FramePadding.x * 2
+                    + ImGui::GetStyle().ItemSpacing.x : 0.0F);
+            ImGui::SameLine();
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX()
+                + std::max(0.0F, ImGui::GetContentRegionAvail().x - actions));
+        }
+        if (drawing) {
+            if (ImGui::Button("Exit path tool")) chooseTool(0);
+        } else if (people.empty()) {
+            if (ui::primaryButton("Place person")) {
+                chooseTool(static_cast<std::size_t>(lumen::EditorTool::Components));
+                editor.setComponentPreset(lumen::ComponentPreset::Person);
+            }
+        } else if (ImGui::Button("Draw path")) {
+            if (selected) addPath(*selection);
+            else if (people.size() == 1) addPath(people.front());
+            else ImGui::OpenPopup("Choose a person");
+        }
+        if (ImGui::BeginPopup("Choose a person")) {
+            for (const auto& id : people) {
+                if (ImGui::Selectable(id.c_str())) addPath(id);
+            }
+            ImGui::EndPopup();
+        }
+        if (demo) {
+            if (width >= 310 * dpiScale_) ImGui::SameLine();
+            if (ui::primaryButton("Add sample walk")) {
+                chooseTool(0);
+                application_.addSampleWalk();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Add a 16-second route. Undo removes it in one step.");
+            }
+        }
+    }
+
     void drawTimeline() {
         ImGui::SetNextWindowSize(
-            ImVec2(800.0F * dpiScale_, 110.0F * dpiScale_),
+            ImVec2(800.0F * dpiScale_, 144.0F * dpiScale_),
             ImGuiCond_FirstUseEver);
-        if (!ImGui::Begin(
-                "Timeline", nullptr,
-                ImGuiWindowFlags_NoScrollbar)) {
+        if (!ImGui::Begin("Timeline")) {
             ImGui::End();
             return;
         }
-        lumen::EditorSession& editor = application_.session();
-        const lumen::EditorStatus& status = editor.status();
-        if (ImGui::Button(
-                status.simulationPlaying ? "Pause" : "Play")) {
-            editor.handleKey("P");
+        auto& editor = application_.session();
+        const auto& status = editor.status();
+        refreshOutlinerCache(application_.snapshot());
+        if (status.playbackDurationNs <= 0) {
+            drawEmptyTimeline();
+            ImGui::End();
+            return;
         }
+        const float width = ImGui::GetContentRegionAvail().x;
+        if (ui::primaryButton(status.simulationPlaying ? "Pause" : "Play")) {
+            editor.handleKey("P");
+            application_.invalidateRenderFrame();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Play or pause  [P]");
         ImGui::SameLine();
         if (ImGui::Button("Reset")) {
             editor.resetSimulation();
             application_.invalidateRenderFrame();
         }
-        ImGui::SameLine();
-        constexpr std::array<const char*, 5> rateLabels{
+        for (const int direction : {-1, 1}) {
+            ImGui::SameLine();
+            if (ImGui::Button(direction == -1 ? "<" : ">")) {
+                editor.pauseSimulation();
+                editor.stepSimulation(direction * lumen::TimelineTransport::kStepNs);
+                application_.invalidateRenderFrame();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(direction == -1 ? "Previous frame" : "Next frame");
+            }
+        }
+        if (width > 300.0F * dpiScale_) ImGui::SameLine();
+        constexpr std::array<const char*, 5> rates{
             "0.25x", "0.5x", "1x", "2x", "4x",
         };
         int rate = static_cast<int>(status.playbackRate);
-        ImGui::SetNextItemWidth(100.0F * dpiScale_);
-        if (ImGui::Combo(
-                "##rate", &rate, rateLabels.data(),
-                static_cast<int>(rateLabels.size()))) {
-            editor.setSimulationRate(
-                static_cast<lumen::TimelineRate>(rate));
+        ImGui::SetNextItemWidth(84.0F * dpiScale_);
+        if (ImGui::Combo("##rate", &rate, rates.data(), static_cast<int>(rates.size()))) {
+            editor.setSimulationRate(static_cast<lumen::TimelineRate>(rate));
         }
-        const double seconds =
-            static_cast<double>(status.playbackTimeNs) / 1'000'000'000.0;
-        const double duration = std::max(
-            0.001,
-            static_cast<double>(status.playbackDurationNs)
-                / 1'000'000'000.0);
-        float playhead = static_cast<float>(seconds);
-        if (ImGui::SliderFloat(
-                "Playhead", &playhead, 0.0F,
-                static_cast<float>(duration), "%.2f s")) {
-            editor.seekSimulation(static_cast<std::int64_t>(
-                std::llround(
-                    static_cast<double>(playhead)
-                    * 1'000'000'000.0)));
-            application_.invalidateRenderFrame();
+        if (width > 405.0F * dpiScale_) ImGui::SameLine();
+        ImGui::TextColored(
+            ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "  %.3f s",
+            static_cast<double>(status.playbackTimeNs) / 1.0e9);
+        if (width > 740.0F * dpiScale_) {
+            ImGui::SameLine();
+            ImGui::TextDisabled(" /  %.3f s    %zu %s%s",
+                static_cast<double>(status.playbackDurationNs) / 1.0e9,
+                outlinerCache_.paths, outlinerCache_.paths == 1 ? "path" : "paths",
+                outlinerCache_.looping ? "   Looping" : "");
         }
+        ui::drawTimeRuler(application_, outlinerCache_.keyframes, dpiScale_);
         ImGui::End();
     }
 
@@ -8704,7 +9027,7 @@ private:
             return;
         }
 #endif
-        SDL_SetRenderDrawColor(sdlRenderer_, 10, 16, 27, 255);
+        SDL_SetRenderDrawColor(sdlRenderer_, 22, 24, 28, 255);
         SDL_RenderClear(sdlRenderer_);
         ImGui_ImplSDLRenderer3_RenderDrawData(
             ImGui::GetDrawData(), sdlRenderer_);
@@ -8756,12 +9079,31 @@ private:
             : 1.0F;
         const lumen::EditorSceneFrame& source =
             application_.renderFrame();
-        if (!cachedGpuFrame_
-            || cachedGpuFrame_->batchVersion != source.version) {
+        if (!cachedGpuFrame_) cachedGpuFrame_.emplace();
+        lumen::EditorRenderFrame& result = *cachedGpuFrame_;
+        result.viewport = {
+            static_cast<std::int32_t>(std::lround(
+                viewportRect_.x * scaleX)),
+            static_cast<std::int32_t>(std::lround(
+                viewportRect_.y * scaleY)),
+            static_cast<std::int32_t>(std::lround(
+                viewportRect_.width * scaleX)),
+            static_cast<std::int32_t>(std::lround(
+                viewportRect_.height * scaleY)),
+        };
+        const float horizontalTangent = std::tan(
+            static_cast<float>(
+                source.camera.horizontalFovDegrees
+                * std::numbers::pi / 360.0));
+        result.horizontalTangent = horizontalTangent;
+        result.verticalTangent =
+            horizontalTangent
+            * static_cast<float>(std::max(1, result.viewport.height))
+            / static_cast<float>(std::max(1, result.viewport.width));
+        if (result.batchVersion != source.version) {
             // Preserve batch capacity across camera updates. Camera-relative
             // vertices change while navigating, but their count usually does
             // not, so rebuilding should not churn host allocations.
-            if (!cachedGpuFrame_) cachedGpuFrame_.emplace();
             lumen::EditorRenderFrame& rebuilt = *cachedGpuFrame_;
             rebuilt.batchVersion = source.version;
             rebuilt.nearM = static_cast<float>(source.camera.nearM);
@@ -8839,30 +9181,10 @@ private:
                 }
             }
             for (const lumen::EditorSceneLine& line : source.lines) {
-                rebuilt.lines.push_back(convert(line.vertices[0]));
-                rebuilt.lines.push_back(convert(line.vertices[1]));
+                rebuilt.appendClippedLine(
+                    convert(line.vertices[0]), convert(line.vertices[1]));
             }
         }
-        lumen::EditorRenderFrame& result = *cachedGpuFrame_;
-        result.viewport = {
-            static_cast<std::int32_t>(std::lround(
-                viewportRect_.x * scaleX)),
-            static_cast<std::int32_t>(std::lround(
-                viewportRect_.y * scaleY)),
-            static_cast<std::int32_t>(std::lround(
-                viewportRect_.width * scaleX)),
-            static_cast<std::int32_t>(std::lround(
-                viewportRect_.height * scaleY)),
-        };
-        const float horizontalTangent = std::tan(
-            static_cast<float>(
-                source.camera.horizontalFovDegrees
-                * std::numbers::pi / 360.0));
-        result.horizontalTangent = horizontalTangent;
-        result.verticalTangent =
-            horizontalTangent
-            * static_cast<float>(std::max(1, result.viewport.height))
-            / static_cast<float>(std::max(1, result.viewport.width));
         return result;
     }
 #endif
@@ -9090,6 +9412,7 @@ private:
             break;
         case DeferredFileAction::NewLayout:
             application_.newDefaultHome();
+            showDemoView();
             break;
         case DeferredFileAction::OpenLayout:
             if (!openPath

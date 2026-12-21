@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -170,6 +171,8 @@ struct EditorOverlayCommand {
     float thickness{1.0F};
     EditorRgba color;
     std::string text;
+    std::string anchorObject{};
+    bool pathKey{};
 };
 
 struct EditorSceneFrame {
@@ -244,6 +247,8 @@ public:
     void setRuntimeConnectivity(bool cloudReachable, bool edgeReachable);
 
     void newDefaultHome();
+    [[nodiscard]] bool canAddSampleWalk() const;
+    void addSampleWalk();
     [[nodiscard]] bool openProject(const std::filesystem::path& path);
     [[nodiscard]] bool saveProject();
     [[nodiscard]] bool saveProjectAs(const std::filesystem::path& path);
@@ -262,6 +267,12 @@ public:
     void addLookDelta(double horizontalPixels, double verticalPixels);
     void clearInput();
     void fixedUpdate(double deltaSeconds);
+
+    // Transient viewport state. Visibility for lighting and saved geometry
+    // always comes from the unmodified world.
+    void setCutawayEnabled(bool enabled);
+    [[nodiscard]] bool cutawayEnabled() const;
+    [[nodiscard]] std::set<std::string> cutawayObjects() const;
 
     void resizeViewport(int width, int height);
     [[nodiscard]] int viewportWidth() const;
@@ -291,6 +302,8 @@ private:
     std::uint64_t nextFrameVersion_{1};
     std::optional<EditorSceneFrame> cachedFrame_;
     bool renderFrameDirty_{true};
+    bool cutawayEnabled_{};
+    std::weak_ptr<const SpatialWorld> demoWorld_;
     std::uint64_t cachedCameraHash_{};
     std::unique_ptr<SpatialEngine> lightingEngine_;
     std::uint64_t lightingWorldRevision_{

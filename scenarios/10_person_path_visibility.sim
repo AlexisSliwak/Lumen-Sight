@@ -62,3 +62,12 @@ at 3001ms expect playhead=3s tracks=1 rejected=2 \
 # The global playhead remains monotonic while each looping path wraps itself.
 at 4501ms expect playback=playing playhead=4500ms \
     person_position=alex:2.5,0,5 person_gaze=alex:1,0,0
+
+# Dragging backward on the timeline must reconstruct the pending delay
+# from the earlier sighting. Seeking ahead restores visibility on the deadline.
+at 4502ms playback action=pause
+at 4503ms playback action=seek time=1500ms
+at 4503ms expect playback=paused playhead=1500ms tracks=1 rejected=2 \
+    light=desk:pending_off visible=-
+at 4504ms playback action=seek time=2001ms
+at 4504ms expect playback=paused playhead=2001ms light=desk:on visible=desk
