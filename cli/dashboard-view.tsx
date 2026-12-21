@@ -424,6 +424,9 @@ export function Monitor(props: ScreenProps & {
   const maxOffset = Math.max(0, data.rows.length - capacity);
   const start = Math.min(maxOffset, offset);
   const visible = data.rows.slice(start, start + capacity);
+  // A page can spend two lines on pinned headings. Overlap by those lines
+  // so paging in either direction cannot skip fixtures at a boundary.
+  const pageStep = capacity >= 4 ? capacity - 2 : capacity;
   // A blank row separates tables. Keep the current title and column names
   // in place when the top of a long table has scrolled past the viewport.
   if (start > 0 && capacity >= 4 && !visible.slice(0, 3).includes(null)) {
@@ -435,9 +438,9 @@ export function Monitor(props: ScreenProps & {
       setFiltered(!filtered);
       setOffset(0);
     } else if (key.upArrow || key.pageUp || key.home) {
-      setOffset(key.home ? 0 : Math.max(start - (key.pageUp ? capacity : 1), 0));
+      setOffset(key.home ? 0 : Math.max(start - (key.pageUp ? pageStep : 1), 0));
     } else if (key.downArrow || key.pageDown || key.end) {
-      setOffset(key.end ? maxOffset : Math.min(start + (key.pageDown ? capacity : 1), maxOffset));
+      setOffset(key.end ? maxOffset : Math.min(start + (key.pageDown ? pageStep : 1), maxOffset));
     }
   }, {isActive: !confirming && !busy});
   return (

@@ -594,6 +594,17 @@ test('small terminals scroll long lists without losing the controls', async () =
   await tick();
   assert.match(frame(), /↑↓/);
   assert.doesNotMatch(frame(), /Light 49/);
+  for (const [key, last] of [['\u001B[6~', 49], ['\u001B[5~', 0]] as const) {
+    const seen = new Set<number>();
+    for (let page = 0; page < 40; page++) {
+      for (const match of frame().matchAll(/Light (\d+)/g)) seen.add(Number(match[1]));
+      if (seen.has(last)) break;
+      await press(key);
+    }
+    assert.equal(seen.size, 50, 'paging with sticky headers must show every fixture');
+  }
+  await press('\u001B[H');
+  assert.doesNotMatch(frame(), /Light 49/);
   await press('\u001B[F');
   assert.match(frame(), /Light 49/);
   assert.match(frame(), /Fixture\s+Actual\s+Desired/);
