@@ -129,8 +129,10 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /path-traversing artifacts are rejected/);
   assert.match(html, /signed\/notarized platform packages/);
   assert.match(html, /intentionally unsigned/);
-  assert.match(html, /START WALKTHROUGH/);
-  assert.match(html, /Finish This Pass/);
+  assert.match(html, /Start mapping pass/);
+  assert.match(html, /Finish this pass/);
+  assert.match(html, /Map → Pair local edge/);
+  assert.match(html, /Retry upload/);
   assert.match(html, /FULL-QUALITY FRAMES ARE SAFE ON THIS DEVICE/);
   assert.match(html, /flutter pub get/);
   assert.match(html, /flutter run/);
@@ -307,7 +309,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(script, /IntersectionObserver/);
   assert.match(script, /renderMobileDemo/);
   assert.match(script, /mobileDemo\.offline/);
-  assert.match(script, /FINISH THIS PASS/);
+  assert.match(script, /Finish this pass/);
   assert.match(script, /activateRunStage/);
   assert.match(script, /lumensight-local-runbook-v2/);
   assert.match(script, /completed\.size/);
@@ -461,6 +463,8 @@ test("setup routes link to real steps and separate actions from checks", async (
 test("the packaged worker serves original local assets with the right types", async () => {
   const { default: worker } = await import("../dist/server/index.js");
   for (const [file, mime] of Object.entries({
+    "og-v2.png": "image/png",
+    "lumen.svg": "image/svg+xml",
     "apartment.webp": "image/webp",
     "manrope.woff2": "font/woff2",
     "manrope-LICENSE.txt": "text/plain",

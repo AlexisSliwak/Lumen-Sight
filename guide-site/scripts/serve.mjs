@@ -8,6 +8,7 @@ const preferredPort = Number(process.env.PORT ?? 4173);
 const types = {
   ".html": "text/html; charset=utf-8",
   ".png": "image/png",
+  ".svg": "image/svg+xml",
   ".webp": "image/webp",
   ".woff2": "font/woff2",
   ".css": "text/css; charset=utf-8",

@@ -9,9 +9,11 @@
     <meta property="og:description" content="A visual, step-by-step guide to running the complete LumenSight frontend and backend locally.">
     <meta property="og:type" content="website">
     <meta property="og:image" content="https://lumensight-operator-guide.sliwakalexis.chatgpt.site/og-v2.png">
+    <meta property="og:image:alt" content="LumenSight operator guide and a cutaway of an illuminated apartment">
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:image" content="https://lumensight-operator-guide.sliwakalexis.chatgpt.site/og-v2.png">
     <title>LumenSight — Light Engine Operator Guide</title>
+    <link rel="icon" href="lumen.svg" type="image/svg+xml">
     <link rel="preload" href="manrope.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="stylesheet" href="styles.css">
     <script type="module" src="app.js"></script>
@@ -44,7 +46,7 @@
     <a class="skip-link" href="#main">Skip to the guide</a>
     <header class="topbar">
       <div class="wrap masthead">
-        <a class="brand" href="#top" aria-label="LumenSight guide home"><svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="3.2"><path d="M20 2.8v11" transform="rotate(0 20 20)"/><path d="M20 2.8v7" transform="rotate(30 20 20)"/><path d="M20 2.8v7" transform="rotate(60 20 20)"/><path d="M20 2.8v11" transform="rotate(90 20 20)"/><path d="M20 2.8v7" transform="rotate(120 20 20)"/><path d="M20 2.8v7" transform="rotate(150 20 20)"/><path d="M20 2.8v11" transform="rotate(180 20 20)"/><path d="M20 2.8v7" transform="rotate(210 20 20)"/><path d="M20 2.8v7" transform="rotate(240 20 20)"/><path d="M20 2.8v11" transform="rotate(270 20 20)"/><path d="M20 2.8v7" transform="rotate(300 20 20)"/><path d="M20 2.8v7" transform="rotate(330 20 20)"/></g></svg>LumenSight</a>
+        <a class="brand" href="#top" aria-label="LumenSight guide home"><img class="brand-mark" src="lumen.svg" alt="" width="35" height="35">LumenSight</a>
         <nav class="navigation" aria-label="Guide sections">
           <a href="#top">Overview</a>
           <a href="#run-local">Setup</a>
@@ -347,7 +349,7 @@ pnpm dev -- lights add --entity light.hall --name "Hall sconces" --home $homeId 
               <div class="panel-heading"><span>08 / MAP + AUTHOR</span><h3>Capture, then confirm property topology.</h3><p>This managed-property step requires Step 07's bound edge. Mobile proposes structure; the native editor confirms every safety-relevant record.</p></div>
               <div class="ordered-actions compact">
                 <div><b>1</b><span><strong>Run mobile against the same HTTPS control plane.</strong><small>Log in and select the Step 06 home.</small></span></div>
-                <div><b>2</b><span><strong>Create <code>edge mobile-pair</code>.</strong><small>In app: Map &rarr; Pair Local Edge; enter endpoint/code; compare fingerprint.</small></span></div>
+                <div><b>2</b><span><strong>Create <code>edge mobile-pair</code>.</strong><small>In <b>Map → Pair local edge</b>, enter the endpoint and code. Compare the fingerprint.</small></span></div>
                 <div><b>3</b><span><strong>Finish the guided pass.</strong><small>Keep overlap and wait for exact frame acknowledgements.</small></span></div>
                 <div><b>4</b><span><strong>Author in dependency order.</strong><small>Boundary &rarr; sections &rarr; portals &rarr; cameras/coverage &rarr; fixtures using Step 07 IDs/entities &rarr; zones/two-way mappings.</small></span></div>
                 <div><b>5</b><span><strong>Confirm and save.</strong><small>Transient runtime tracks never dirty the world.</small></span></div>
@@ -837,12 +839,12 @@ lumen editor --home "$HOME_ID"</code>
         <p>On <b>Home</b>, open a warning under <b>Needs attention</b> to inspect that camera, light, or section. Check Actual against Desired in <b>Lights</b>. Use <b>People → Review count</b> to reconcile a section. During capture, <b>View pass</b> returns you to <b>Map</b>. Finish or cancel the pass before switching properties.</p>
         <div class="mobile-guide">
           <div class="phone-stage">
-            <div class="phone-shell" aria-label="Interactive preview of the Light Engine Capture mobile app">
+            <div class="phone-shell" role="group" aria-label="Simulated LumenSight mapping pass">
               <div class="phone-speaker" aria-hidden="true"></div>
               <div class="phone-screen">
                 <div class="mobile-appbar">
-                  <span class="mobile-app-icon" aria-hidden="true">LE</span>
-                  <span><strong>LIGHT ENGINE</strong><small>GUIDED SPATIAL CAPTURE</small></span>
+                  <img src="lumen.svg" width="32" height="32" alt="">
+                  <span><strong>LumenSight</strong><small>Guided mapping</small></span>
                   <button class="network-toggle" type="button" data-mobile-network aria-pressed="false" title="Simulate a network outage">
                     <span aria-hidden="true">●</span><b>PAIRED</b>
                   </button>
@@ -854,7 +856,7 @@ lumen editor --home "$HOME_ID"</code>
                   <div class="mobile-point target" aria-hidden="true"></div>
                   <div class="guidance-card" aria-live="polite">
                     <span class="guidance-icon" aria-hidden="true">✓</span>
-                    <span><strong data-mobile-guidance>READY FOR A NEW PASS</strong><small data-mobile-detail>The worker is paired. Capture can continue without a connection.</small></span>
+                    <span><strong data-mobile-guidance>Ready to capture</strong><small data-mobile-detail>The local edge is paired. Capture can continue offline.</small></span>
                   </div>
                   <div class="mobile-controls">
                     <div class="mobile-metrics" aria-label="Capture metrics">
@@ -863,14 +865,14 @@ lumen editor --home "$HOME_ID"</code>
                       <span><small data-mobile-spool-label>UPLOADED</small><strong data-mobile-spool>0</strong></span>
                     </div>
                     <button class="capture-toggle" type="button" data-mobile-capture aria-pressed="false">
-                      <span aria-hidden="true">●</span><b>START WALKTHROUGH</b>
+                      <span aria-hidden="true">●</span><b>Start mapping pass</b>
                     </button>
                     <p class="offline-note" data-mobile-offline hidden>OFFLINE — FULL-QUALITY FRAMES ARE SAFE ON THIS DEVICE</p>
                   </div>
                 </div>
               </div>
             </div>
-            <p class="demo-caption"><span></span> Interactive guide preview — try Start Walkthrough and the Paired control.</p>
+            <p class="demo-caption">This demo uses sample frames. Tap <b>Paired</b> to simulate an outage, then start a pass.</p>
           </div>
           <div class="mobile-steps">
             <p class="kicker">USE THE APP</p>
@@ -881,15 +883,15 @@ lumen editor --home "$HOME_ID"</code>
               </li>
               <li>
                 <span>02</span>
-                <div><h3>Pair the local edge</h3><p>From source run <code>pnpm dev -- edge mobile-pair --home $homeId</code>; an installed release uses <code>lumen edge mobile-pair --home &lt;home-id&gt;</code>. In Map, enter its exact trusted HTTPS endpoint and one-time code, then compare the fingerprint. The phone proves possession of a device Ed25519 key and stores only a home-scoped capture token in Keystore or Keychain. That token expires after 30 days; a local administrator lists or revokes devices at <code>GET /api/v2/homes/{home_id}/mobile-sessions</code> and <code>DELETE /api/v2/homes/{home_id}/mobile-sessions/{session_id}</code>.</p></div>
+                <div><h3>Pair the local edge</h3><p>From source run <code>pnpm dev -- edge mobile-pair --home $homeId</code>; an installed release uses <code>lumen edge mobile-pair --home &lt;home-id&gt;</code>. In <b>Map → Pair local edge</b>, enter its trusted HTTPS endpoint and one-time code, then compare the fingerprint. The phone proves possession of a device Ed25519 key and stores only a home-scoped capture token in Keystore or Keychain. That token expires after 30 days; a local administrator lists or revokes devices at <code>GET /api/v2/homes/{home_id}/mobile-sessions</code> and <code>DELETE /api/v2/homes/{home_id}/mobile-sessions/{session_id}</code>.</p></div>
               </li>
               <li>
                 <span>03</span>
-                <div><h3>Start a walkthrough</h3><p>Tap <b>Start Walkthrough</b>, then move slowly around the room. CameraX supplies Android frames; ARKit scene depth is used when available on iOS, with AVFoundation RGB fallback. Keep previously seen surfaces in view.</p></div>
+                <div><h3>Start a mapping pass</h3><p>Tap <b>Start mapping pass</b>, then move slowly around the room. CameraX supplies Android frames. iOS uses ARKit scene depth when available and falls back to AVFoundation RGB. Keep previously seen surfaces in view.</p></div>
               </li>
               <li>
                 <span>04</span>
-                <div><h3>Finish or resume</h3><p>Tap <b>Finish This Pass</b> when coverage is complete. A frame leaves the encrypted durable spool only after exact capture, frame, sequence, and ordered chunk-hash acknowledgement. If the edge is offline, close and resume later.</p></div>
+                <div><h3>Finish or resume</h3><p>Tap <b>Finish this pass</b> when coverage is complete. Each frame stays encrypted on your phone until the edge acknowledges the capture, frame, sequence, and ordered chunk hashes. If the edge is offline, choose <b>Retry upload</b> after reconnecting.</p></div>
               </li>
             </ol>
             <p class="implementation-note"><strong>Current scope:</strong> Camera pixels, production pairing credentials, CameraX, ARKit scene depth, AVFoundation fallback, device-secure tokens, restart recovery, exact acknowledgements, and real guided mapping are implemented. The phone is mapping-only; fixed cameras, never a permanent phone feed, provide occupancy.</p>
@@ -905,8 +907,8 @@ lumen editor --home "$HOME_ID"</code>
         </div>
         <div class="editor-window" role="group" data-editor-view="layout" aria-label="Interactive mockup of the native Light Engine spatial editor. Use the Layout, Path, and Live state controls to inspect one focused workflow at a time.">
           <div class="editor-titlebar">
-            <span class="mini-brand">LE</span>
-            <span>SPATIAL TWIN / CREATIVE EDITOR</span>
+            <img src="lumen.svg" width="22" height="22" alt="">
+            <span>LumenSight / Spatial editor</span>
             <div class="editor-tools"><b class="active-tool" data-editor-tool="select">1 SELECT</b><b>2 ADD</b><b>3 ERASE</b><b>4 PAINT</b><b>5 COMPONENT</b><b>6 ZONE</b><b>7 KNIFE</b><b data-editor-tool="path">8 PATH</b></div>
           </div>
           <div class="editor-tourbar">

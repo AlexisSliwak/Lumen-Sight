@@ -19,7 +19,6 @@ await cp(
   new URL("node_modules/three/build/three.core.min.js", root),
   new URL("vendor/three.core.min.js", dist),
 );
-await cp(new URL("public/", root), dist, { recursive: true });
 
 const [html, css, script, models, threeModule, threeCore] = await Promise.all([
   readFile(new URL("index.html", root), "utf8"),
@@ -40,11 +39,13 @@ const textRoutes = [
 ];
 const assetRoutes = await Promise.all([
   ["og-v2.png", "image/png"],
+  ["lumen.svg", "image/svg+xml"],
   ["apartment.webp", "image/webp"],
   ["manrope.woff2", "font/woff2"],
   ["manrope-LICENSE.txt", "text/plain; charset=utf-8"],
 ].map(async ([name, type]) => {
   const file = await readFile(new URL("public/" + name, root));
+  await writeFile(new URL(name, dist), file);
   return ["/" + name, [type, file.toString("base64")]];
 }));
 const worker = `const TEXT_ROUTES = new Map(${JSON.stringify(textRoutes)});

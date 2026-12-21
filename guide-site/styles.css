@@ -89,7 +89,6 @@ pre code { font-size: inherit; }
 }
 .masthead { justify-content: space-between; height: var(--header); gap: 24px; }
 .brand { gap: 10px; font-size: 23px; letter-spacing: -.055em; font-weight: 800; }
-.brand-mark { width: 35px; height: 35px; color: var(--accent); }
 .navigation { gap: clamp(18px, 2.45vw, 42px); height: 100%; }
 .navigation a {
   display: grid;
@@ -397,7 +396,7 @@ blockquote { font-size: 24px; letter-spacing: -.02em; margin-top: 14px; }
 .phone-shell { padding: 10px; border-radius: 42px; border: 1px solid #5d6067; background: #060709; position: relative; }
 .phone-screen { overflow: hidden; background: var(--canvas); border-radius: 33px; }
 .mobile-appbar, .guidance-card, .capture-toggle { display: flex; align-items: center; padding: 18px 14px; gap: 10px; }
-.mobile-app-icon, .guidance-icon { display: grid; place-items: center; border-radius: 10px; background: var(--accent); color: #151414; font-weight: 800; width: 34px; height: 34px; flex: none; }
+.guidance-icon { display: grid; place-items: center; border-radius: 10px; background: var(--accent); color: #151414; font-weight: 800; width: 34px; height: 34px; flex: none; }
 .mobile-appbar strong, .guidance-card strong, .mobile-controls b { color: inherit; font-size: 13px; }
 .phone-screen small { display: block; font-size: 11px; }
 .network-toggle { color: var(--success); margin-left: auto; padding: 7px; }
@@ -425,7 +424,6 @@ blockquote { font-size: 24px; letter-spacing: -.02em; margin-top: 14px; }
 .editor-titlebar, .editor-tools, .editor-tourbar, .editor-status, .editor-tourbar [role=tablist], .scenario-tabs { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .editor-titlebar, .editor-status, .editor-tourbar { padding: 14px 20px; justify-content: space-between; }
 .editor-titlebar, .editor-status { background: var(--raised); font: 12px var(--mono); color: var(--text); }
-.mini-brand { color: var(--accent); font-weight: 700; }
 .editor-tools { margin-left: auto; }
 .editor-tools b, .mock-palette b { color: var(--muted); }
 .editor-tools .active-tool, .mock-palette b.active, .editor-inspector .orange { color: var(--accent); }

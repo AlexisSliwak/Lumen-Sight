@@ -384,6 +384,7 @@ const mobileDemo = {
   capturing: false,
   offline: false,
   frames: 0,
+  pending: 0,
 };
 const mobileNetwork = document.querySelector("[data-mobile-network]");
 const mobileCapture = document.querySelector("[data-mobile-capture]");
@@ -402,30 +403,35 @@ const renderMobileDemo = () => {
     mobileDemo.offline ? "OFFLINE" : "PAIRED";
   mobileCapture.setAttribute("aria-pressed", String(mobileDemo.capturing));
   mobileCapture.querySelector("b").textContent =
-    mobileDemo.capturing ? "FINISH THIS PASS" : "START WALKTHROUGH";
+    mobileDemo.capturing ? "Finish this pass" : "Start mapping pass";
   mobileGuidance.textContent = mobileDemo.capturing
-    ? "MOVE SLOWLY AROUND THE SPACE"
-    : "READY FOR A NEW PASS";
+    ? "Mapping in progress"
+    : "Ready to capture";
   mobileDetail.textContent = mobileDemo.capturing
     ? "Keep previous surfaces in view. Depth and pose are stable."
     : mobileDemo.offline
       ? "Frames are safe on this device and will resume uploading later."
-      : "The worker is paired. Capture can continue without a connection.";
+      : "The local edge is paired. Capture can continue offline.";
   mobileOverlap.textContent = mobileDemo.frames ? "72%" : "—";
   mobileFrames.textContent = String(mobileDemo.frames);
   mobileSpoolLabel.textContent = mobileDemo.offline ? "SPOOLED" : "UPLOADED";
-  mobileSpool.textContent = String(mobileDemo.frames);
+  mobileSpool.textContent = String(mobileDemo.offline ? mobileDemo.pending : mobileDemo.frames);
   mobileOffline.hidden = !mobileDemo.offline;
 };
 
 mobileNetwork?.addEventListener("click", () => {
   mobileDemo.offline = !mobileDemo.offline;
+  if (!mobileDemo.offline) mobileDemo.pending = 0;
   renderMobileDemo();
 });
 
 mobileCapture?.addEventListener("click", () => {
   mobileDemo.capturing = !mobileDemo.capturing;
-  if (mobileDemo.capturing) mobileDemo.frames += 24;
+  if (mobileDemo.capturing) {
+    const batch = 24;
+    mobileDemo.frames += batch;
+    if (mobileDemo.offline) mobileDemo.pending += batch;
+  }
   renderMobileDemo();
 });
 
