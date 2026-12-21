@@ -8,17 +8,21 @@ not show synthetic frame counts or a simulated 3D preview.
 
 - Sign in with password and complete a TOTP challenge when required.
 - List the homes available to the account and select one explicitly.
-- See edge health, camera connection/calibration state, and whether encrypted
-  cloud inference is active.
+- Open Home to review automation mode and edge health. Tap a warning to
+  inspect a flagged camera, light, or occupancy count. Filter long lists to
+  flagged entries, or search by name when five or more items are available.
+- Check camera connection and calibration, and whether encrypted cloud
+  inference is active.
 - See every managed light with separate **Actual** and **Desired** state,
   connectivity, Auto/Forced On/Forced Off/external override mode, zones, and
   activation reason.
 - Resume Auto, force a light on or off, and classify a light as indoor or
   outside. Outside classification asks separately whether blind outdoor
   occupancy may activate that fixture; the default is off.
-- See confirmed or uncertain section counts and reconcile a count manually.
+- Use **People → Review count** to reconcile a section manually.
 - Capture a guided mapping pass when the device and a directly paired local
-  edge are available.
+  edge are available. **View pass** stays visible across other tabs while
+  recording. Finish or cancel the pass before switching properties.
 
 Lights are authored explicitly through the CLI/editor after
 `lumen lights candidates` lists selectable Home Assistant entities from the

@@ -41,20 +41,26 @@ Owners, Managers, and Viewers see only homes available through their household
 memberships. Role restrictions are applied by the control plane, not just by
 disabled app buttons.
 
-The selected home opens five views:
+Tap a property name to switch homes. Use the bottom bar on a phone or the
+side rail on a larger screen to reach the five views.
 
-- **Home**: lifecycle, edge state, online cameras, reported lights on, and
-  people counted. Owners can complete the readiness review to enable
-  automation or return it immediately to shadow mode.
-- **Lights**: complete fixture list with Actual, Desired, connectivity, zones,
-  last reason, and override mode.
-- **Cameras**: fixed-camera connection, calibration, last frame, inference
-  rate, and cloud-fallback state. Owners can enable or disable encrypted cloud
-  inference per camera through an explicit confirmation.
-- **People**: section counts, indoor/outdoor classification, confirmation or
-  uncertainty, and reconciliation.
-- **Map**: local edge pairing, capture capability, encrypted pending frames,
-  and pass controls.
+- **Home** shows the current mode, edge, camera and light status, and people
+  counted. Tap a metric to open its list. **Needs attention** links to the
+  affected camera, fixture, or section. Owners choose **Review & enable**
+  to authorize physical commands or **Return to shadow** to stop them.
+  A changed world or configuration cancels an open activation review.
+- **Lights** compares Actual and Desired readings, shows the connection,
+  zones, last reason, and override mode, and offers a menu for controls.
+- **Cameras** shows connection, calibration, diagnostics, and cloud fallback.
+  Owners confirm before enabling encrypted cloud inference per camera.
+- **People** shows section counts, indoor/outdoor classification, inferred
+  automation, uncertainty, and reconciliation.
+- **Map** shows local edge pairing, capture capability, encrypted pending
+  frames, and pass controls.
+
+The three device and section lists put flagged items first. Tap the filter
+icon to show only flagged entries. Lists with five or more items include
+name search. Opening a warning from Home puts that item first.
 
 The app negotiates the binary `lumen.v2.protobuf` runtime stream and reconnects
 at 11 minutes 45 seconds, before the control plane's 12-minute rotation. It
@@ -105,8 +111,9 @@ The **People** view lists each confirmed section and its count. An indoor token
 that loses evidence becomes uncertain after two seconds but stays counted and
 continues to demand eligible zones.
 
-After checking the property, an Owner or Manager may enter the corrected count
-for the section. Reconciliation is audited. Do not clear a count merely because
+After checking the property, an Owner or Manager can tap **Review count**,
+enter the corrected number, and choose **Save**. If the reading changed
+during review, reopen it and check the new value. Reconciliation is audited. Do not clear a count merely because
 a fixed camera is temporarily offline.
 
 An observed property-exit portal clears outdoor occupancy immediately. A missed
@@ -133,7 +140,7 @@ lumen edge mobile-pair --home <home-id>
 
 In **Map**:
 
-1. Choose **Pair Local Edge**.
+1. Choose **Pair local edge**.
 2. Enter the exact HTTPS endpoint returned by the CLI, including its port.
 3. Enter the one-time mobile pairing code.
 4. Compare the app fingerprint with the fingerprint printed by the CLI.
@@ -175,18 +182,21 @@ disabled.
 
 ## Guided mapping pass
 
-1. Stand at a stable starting point and choose **Start Mapping Pass**.
+1. Stand at a stable starting point and choose **Start mapping pass**.
 2. Move slowly through the property while keeping textured walls, corners,
    doors, and floor boundaries visible.
 3. Follow the pose/depth quality guidance. Avoid fast turns, featureless walls,
    and covering the camera.
 4. The app shows real frames captured, encrypted frames pending, and upload
    state. It does not display a synthetic live room.
-5. Choose **Finish This Pass** when coverage is complete, or **Cancel and
-   Delete Pass** to remove the local spool.
+5. Choose **Finish this pass** when coverage is complete, or **Cancel and
+   delete pass** and confirm removal of that pass’s local frames.
 6. If the edge becomes unavailable, stay on the property network and choose
-   **Retry Upload** later. Closing and reopening the app also resumes the
+   **Retry upload** later. Closing and reopening the app also resumes the
    durable pass.
+
+Switching tabs during capture keeps the pass running. Tap **View pass** to
+return to it. Finish or cancel the pass before switching properties.
 
 Android uses ARCore at up to 5 fps when a usable ARCore installation is
 present. It creates a stable pass origin and sends the physical camera pose in
