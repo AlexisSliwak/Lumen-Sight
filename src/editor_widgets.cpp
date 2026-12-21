@@ -229,8 +229,12 @@ void drawPathKey(ImDrawList& draw, ImVec2 point, const std::string& label,
     const auto text = ImGui::CalcTextSize(key.c_str());
     const float width = text.x + 10 * scale;
     const float height = text.y + 4 * scale;
-    for (float offset : {18 * scale, -width - 18 * scale, 36 * scale}) {
-        const ImVec2 start{point.x + offset, point.y - height / 2};
+    const float dx = 18 * scale;
+    const float dy = height + 3 * scale;
+    for (const auto& offset : {ImVec2(dx, 0), ImVec2(-width - dx, 0),
+                               ImVec2(dx, dy), ImVec2(dx, -dy),
+                               ImVec2(-width - dx, dy), ImVec2(-width - dx, -dy)}) {
+        const ImVec2 start{point.x + offset.x, point.y + offset.y - height / 2};
         const ImVec2 end{start.x + width, start.y + height};
         if (start.x < draw.GetClipRectMin().x || end.x > draw.GetClipRectMax().x
             || start.y < draw.GetClipRectMin().y || end.y > draw.GetClipRectMax().y) continue;
@@ -238,7 +242,7 @@ void drawPathKey(ImDrawList& draw, ImVec2 point, const std::string& label,
                 return start.x < r.z && end.x > r.x && start.y < r.w && end.y > r.y;
             })) continue;
         occupied.emplace_back(start.x, start.y, end.x, end.y);
-        draw.AddLine(point, {offset > 0 ? start.x : end.x, point.y},
+        draw.AddLine(point, {offset.x > 0 ? start.x : end.x, point.y + offset.y},
                      IM_COL32(235, 234, 229, 220));
         draw.AddRectFilled(start, end, IM_COL32(18, 19, 23, 232), 4 * scale);
         draw.AddText({start.x + 5 * scale, start.y + 2 * scale},
