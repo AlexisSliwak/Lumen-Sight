@@ -91,6 +91,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes \
+            autoconf \
+            autoconf-archive \
+            automake \
+            libtool \
             libasound2-dev \
             libdbus-1-dev \
             libdecor-0-dev \

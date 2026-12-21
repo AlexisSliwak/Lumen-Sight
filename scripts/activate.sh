@@ -66,6 +66,7 @@ install_foundation() {
   elif command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update
     sudo apt-get install -y build-essential cmake ninja-build git curl zip unzip tar pkg-config \
+      autoconf autoconf-archive automake libtool \
       libasound2-dev libdbus-1-dev libdecor-0-dev libdrm-dev libegl1-mesa-dev \
       libgbm-dev libgl1-mesa-dev libibus-1.0-dev libpulse-dev libudev-dev \
       libwayland-dev libx11-dev libxcursor-dev libxext-dev libxfixes-dev \
@@ -73,12 +74,14 @@ install_foundation() {
       libxtst-dev mesa-vulkan-drivers
   elif command -v dnf >/dev/null 2>&1; then
     sudo dnf install -y gcc-c++ cmake ninja-build git curl zip unzip tar pkgconf-pkg-config \
+      autoconf autoconf-archive automake libtool \
       alsa-lib-devel dbus-devel libdecor-devel libdrm-devel mesa-libEGL-devel \
       mesa-libGL-devel libxkbcommon-devel libX11-devel libXcursor-devel \
       libXext-devel libXfixes-devel libXi-devel libXinerama-devel \
       libXrandr-devel libXScrnSaver-devel libXtst-devel wayland-devel
   elif command -v pacman >/dev/null 2>&1; then
     sudo pacman -S --needed base-devel cmake ninja git curl zip unzip tar pkgconf \
+      autoconf autoconf-archive automake libtool \
       alsa-lib dbus libdecor libdrm mesa libxkbcommon libx11 libxcursor \
       libxext libxfixes libxi libxinerama libxrandr libxss libxtst wayland
   else
