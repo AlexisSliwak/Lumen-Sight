@@ -7,6 +7,9 @@ const root = resolve(process.argv[2] ?? ".");
 const preferredPort = Number(process.env.PORT ?? 4173);
 const types = {
   ".html": "text/html; charset=utf-8",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".woff2": "font/woff2",
   ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
 };

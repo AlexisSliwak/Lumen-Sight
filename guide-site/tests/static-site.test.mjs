@@ -8,10 +8,11 @@ import { fileURLToPath } from "node:url";
 const root = new URL("../", import.meta.url);
 
 test("builds a complete static Light Engine walkthrough", async () => {
-  const [html, css, script, threeModule, packageText, appPackageText, edgeEnv, ownerSetup] = await Promise.all([
+  const [html, css, script, models, threeModule, packageText, appPackageText, edgeEnv, ownerSetup] = await Promise.all([
     readFile(new URL("dist/index.html", root), "utf8"),
     readFile(new URL("dist/styles.css", root), "utf8"),
     readFile(new URL("dist/app.js", root), "utf8"),
+    readFile(new URL("dist/models.js", root), "utf8"),
     readFile(new URL("dist/vendor/three.module.min.js", root), "utf8"),
     readFile(new URL("package.json", root), "utf8"),
     readFile(new URL("../package.json", root), "utf8"),
@@ -28,19 +29,19 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(edgeEnv, /LUMEN_EDGE_TLS_CERT_PATH=\/CHANGE_ME\//);
   assert.match(ownerSetup, /Owner created and TOTP verified/);
 
-  assert.match(html, /<title>Light Engine — Complete Local Runbook<\/title>/);
+  assert.match(html, /<title>LumenSight — Light Engine Operator Guide<\/title>/);
   assert.match(
     html,
     /property="og:image" content="https:\/\/lumensight-operator-guide\.sliwakalexis\.chatgpt\.site\/og-v2\.png"/,
   );
   assert.match(
     html,
-    new RegExp(`SPATIAL TWIN / v${packageVersion.replaceAll(".", "\\.")}`),
+    new RegExp(`Light Engine <span></span> v${packageVersion.replaceAll(".", "\\.")}`),
   );
   assert.match(html, /A world without floors/);
-  assert.match(html, /Build it\. Scan it\.<br><em>Simulate everything\.<\/em>/);
+  assert.match(html, /<h1>Operator<br>guide/);
   assert.match(html, /id="run-local"/);
-  assert.match(html, /Ten explicit gates/);
+  assert.match(html, /Choose your setup/);
   assert.match(html, /pnpm dev -- &lt;command&gt;/);
   assert.match(html, /A clone does not put <code>lumen<\/code> on PATH/);
   assert.match(html, /pnpm@11\.5\.1/);
@@ -94,7 +95,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /id="mobile"/);
   assert.match(html, /id="editor"/);
   assert.match(html, /id="simulation"/);
-  assert.match(html, /From installer/);
+  assert.match(html, /Install the desktop package/);
   assert.match(html, /MSI/);
   assert.match(html, /PKG/);
   assert.match(html, /DEB\/RPM/);
@@ -178,7 +179,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /paths\.lvp/);
   assert.match(html, /Schema v2/);
   assert.match(html, /schema-v1 projects/i);
-  assert.match(html, /8<\/strong><span>release packages/);
+  assert.match(html, /eight release packages/);
   assert.match(html, /Knife line/);
   assert.match(html, /SHOW ALL HIDDEN/);
   assert.match(html, /original hierarchy/);
@@ -214,8 +215,8 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /<canvas class="world-webgl" data-world-canvas/);
   assert.match(html, /<canvas class="principle-webgl" data-principle-canvas/);
   assert.match(html, /type="module" src="app\.js"/);
-  assert.match(html, /Shape one selected object in a coherent room/);
-  assert.match(html, /ACTUAL ON · DESIRED ON/);
+  assert.match(html, /Inspect the selected table and its axes/);
+  assert.match(html, /ACTUAL<\/span><b>ON[\s\S]*DESIRED<\/span><b>ON/);
   assert.match(html, /<code>TO − FROM<\/code>/);
   assert.match(html, /X AXIS/);
   assert.match(html, /Y AXIS/);
@@ -264,9 +265,9 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /File → Save/);
   assert.match(html, /Open Layout/);
   assert.match(html, /New Default Home/);
-  assert.match(html, /data-axis="X"/);
-  assert.match(html, /data-axis="Y"/);
-  assert.match(html, /data-axis="Z"/);
+  assert.match(models, /new THREE\.Box3Helper/);
+  assert.equal(models.match(/new THREE\.ArrowHelper\(new THREE\.Vector3/g).length, 3);
+  assert.match(html, /data-editor-tour-copy/);
   assert.match(html, /LOW TABLE/);
   assert.doesNotMatch(html, /Shift<\/kbd> while dragging to move it vertically/);
   assert.doesNotMatch(html, /Door open 64%|CALIBRATION|fake-slider/);
@@ -285,15 +286,15 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(css, /@media \(max-width: 760px\)/);
   assert.match(css, /prefers-reduced-motion:\s*reduce/);
   assert.match(css, /@media print/);
-  assert.match(css, /\.transform-gizmo/);
-  assert.match(css, /\.selection-vertex/);
-  assert.match(css, /\.snap-readout/);
-  assert.match(css, /\.person-path/);
-  assert.match(css, /\.timeline/);
+  assert.match(css, /\.editor-scene/);
+  assert.match(css, /\.scene-chip/);
+  assert.match(css, /\.shortcut-filter/);
+  assert.match(css, /\.stage-picker/);
+  assert.match(css, /\.route-grid/);
   assert.match(css, /\.phone-shell/);
   assert.match(css, /\.mobile-guide > \*, \.mobile-steps \{ min-width: 0; \}/);
   assert.match(css, /\.runbook-shell/);
-  assert.match(css, /\.stack-map/);
+  assert.match(css, /\.finder/);
   assert.match(css, /grid-template-columns: repeat\(3, minmax\(0, 1fr\)\)/);
   assert.match(script, /navigator\.clipboard/);
   assert.match(script, /aria-live/);
@@ -305,16 +306,16 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(script, /FINISH THIS PASS/);
   assert.match(script, /activateRunStage/);
   assert.match(script, /lumensight-local-runbook-v2/);
-  assert.match(script, /const total = runChecks\.length/);
+  assert.match(script, /completed\.size/);
   assert.match(script, /activateEditorView/);
   assert.match(script, /editorTourDescriptions/);
-  assert.match(script, /import \* as THREE from "\.\/vendor\/three\.module\.min\.js"/);
-  assert.match(script, /new THREE\.WebGLRenderer/);
-  assert.match(script, /new THREE\.PerspectiveCamera/);
-  assert.match(script, /new THREE\.BoxGeometry/);
-  assert.match(script, /new THREE\.CameraHelper/);
-  assert.match(script, /new THREE\.TubeGeometry/);
-  assert.match(script, /createStaticThreeScene/);
+  assert.match(models, /import \* as THREE from "\.\/vendor\/three\.module\.min\.js"/);
+  assert.match(models, /new THREE\.WebGLRenderer/);
+  assert.match(models, /new THREE\.PerspectiveCamera/);
+  assert.match(models, /new THREE\.BoxGeometry/);
+  assert.match(models, /new THREE\.CameraHelper/);
+  assert.match(models, /new THREE\.TubeGeometry/);
+  assert.match(models, /createStaticThreeScene/);
   assert.ok(threeModule.length > 300_000, "bundled Three.js module must be present");
   assert.doesNotMatch(html + css + script, /codex-preview|database|Sign in/);
 });
@@ -423,5 +424,54 @@ test("serves the guide privately and reports its actual address", async () => {
         resolve();
       });
     });
+  }
+});
+
+test("setup routes link to real steps and separate actions from checks", async () => {
+  const html = await readFile(new URL("dist/index.html", root), "utf8");
+  const allSteps = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"];
+  for (const attribute of ["stage", "panel", "check"]) {
+    const steps = [...html.matchAll(new RegExp('data-run-' + attribute + '="(\\d+)"', "g"))];
+    assert.deepEqual(steps.map((match) => match[1]), allSteps, attribute);
+  }
+  const routes = [...html.matchAll(/data-route="(\w+)" data-steps="([\d ]+)"/g)];
+  assert.deepEqual(Object.fromEntries(routes.map(([, id, steps]) => [id, steps.split(" ")])), {
+    proof: ["1", "2", "3"],
+    desktop: ["1", "2", "3", "4", "5", "6", "10"],
+    editor: ["1", "2"],
+    property: allSteps,
+  });
+  const commands = [...html.matchAll(/data-copy="([^"]+)"/g)].map(([, command]) => command);
+  const actions = commands.filter((command) => /home (activate|shadow) /.test(command));
+  assert.ok(actions.some((command) => command.includes("home activate ")));
+  assert.ok(actions.some((command) => command.includes("home shadow ")));
+  for (const command of actions) {
+    assert.doesNotMatch(command, /&#10;|\n|&&|;/, "lifecycle actions must be copied individually");
+  }
+  const chapters = [...html.matchAll(/<section class="[^"]*\bsection\b[^"]*" id="([^"]+)"/g)];
+  assert.equal(chapters.length, 10);
+  const library = html.slice(html.indexOf('id="library"'), html.indexOf('id="runbook"'));
+  for (const [, id] of chapters) assert.ok(library.includes('href="#' + id + '"'), id);
+});
+
+test("the packaged worker serves original local assets with the right types", async () => {
+  const { default: worker } = await import("../dist/server/index.js");
+  for (const [file, mime] of Object.entries({
+    "apartment.webp": "image/webp",
+    "manrope.woff2": "font/woff2",
+    "manrope-LICENSE.txt": "text/plain",
+    "models.js": "text/javascript",
+    "vendor/three.module.min.js": "text/javascript",
+  })) {
+    const url = "https://guide.test/" + file;
+    const response = await worker.fetch(new Request(url));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type").split(";")[0], mime);
+    const bytes = await readFile(new URL("dist/" + file, root));
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+    const head = await worker.fetch(new Request(url, { method: "HEAD" }));
+    assert.equal(head.status, 200);
+    assert.equal(head.headers.get("content-type"), response.headers.get("content-type"));
+    assert.equal(head.body, null);
   }
 });

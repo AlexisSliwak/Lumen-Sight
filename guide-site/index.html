@@ -3,235 +3,277 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#09101b">
+    <meta name="theme-color" content="#0d0e10">
     <meta name="description" content="Run the complete LumenSight stack locally: control plane, CLI, edge, editor, mobile app, cameras, lights, and deterministic simulations.">
-    <meta property="og:title" content="Light Engine — Complete Local Runbook">
+    <meta property="og:title" content="LumenSight — Light Engine Operator Guide">
     <meta property="og:description" content="A visual, step-by-step guide to running the complete LumenSight frontend and backend locally.">
     <meta property="og:type" content="website">
     <meta property="og:image" content="https://lumensight-operator-guide.sliwakalexis.chatgpt.site/og-v2.png">
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:image" content="https://lumensight-operator-guide.sliwakalexis.chatgpt.site/og-v2.png">
-    <title>Light Engine — Complete Local Runbook</title>
+    <title>LumenSight — Light Engine Operator Guide</title>
+    <link rel="preload" href="manrope.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="stylesheet" href="styles.css">
     <script type="module" src="app.js"></script>
   </head>
   <body>
+    <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+      <symbol id="i-up" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+      <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><path d="M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0ZM15.2 15.2 21 21"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
+      <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+      <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6q-5-3-10-1v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM7 9l3 3-3 3m6 0h4"/></symbol>
+      <symbol id="i-desktop" viewBox="0 0 24 24"><path d="M3 4h18v13H3zM12 17v4m-4 0h8"/></symbol>
+      <symbol id="i-cube" viewBox="0 0 24 24"><path d="M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10"/></symbol>
+      <symbol id="i-house" viewBox="0 0 24 24"><path d="M3 10 12 2l9 8v11h-6v-7H9v7H3z"/></symbol>
+      <symbol id="i-install" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+      <symbol id="i-layers" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+      <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5m0-4h18"/></symbol>
+      <symbol id="i-phone" viewBox="0 0 24 24"><path d="M7 2h10q1 0 1 1v18q0 1-1 1H7q-1 0-1-1V3q0-1 1-1ZM11 19h2"/></symbol>
+      <symbol id="i-keys" viewBox="0 0 24 24"><path d="M2 5h20v14H2zM6 9h.2M10 9h.2M14 9h.2M18 9h.2M6 12h.2M10 12h.2M14 12h.2M18 12h.2M8 15h8"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM10 8l6 4-6 4z"/></symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24"><path d="M5 10h14v11H5ZM8 10V7a4 4 0 1 1 8 0v3m-4 4v3"/></symbol>
+      <symbol id="i-bulb" viewBox="0 0 24 24"><path d="M9 18h6m-5 3h4M9 15c0-2-4-3-4-7a7 6 0 0 1 14 0c0 4-4 5-4 7Z"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></symbol>
+      <symbol id="i-back" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></symbol>
+      <symbol id="i-path" viewBox="0 0 24 24"><path d="M3 18C6 3 17 21 20 5M4 20a2 2 0 1 1 0-4 2 2 0 1 1 0 4ZM20 7a2 2 0 1 1 0-4 2 2 0 1 1 0 4Z"/></symbol>
+    </svg>
     <a class="skip-link" href="#main">Skip to the guide</a>
     <header class="topbar">
-      <a class="brand" href="#top" aria-label="Light Engine guide home">
-        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span><strong>LIGHT ENGINE</strong><small>SPATIAL TWIN / v0.9.0</small></span>
-      </a>
-      <nav class="desktop-nav" aria-label="Guide sections">
-        <a href="#run-local">Run</a>
-        <a href="#quickstart">Install</a>
-        <a href="#managed">Homes</a>
-        <a href="#world-model">World</a>
-        <a href="#capture">Capture</a>
-        <a href="#mobile">Mobile</a>
-        <a href="#editor">Editor</a>
-        <a href="#simulation">Simulate</a>
-      </nav>
-      <a class="top-action" href="#commands">Command map <span>↘</span></a>
+      <div class="wrap masthead">
+        <a class="brand" href="#top" aria-label="LumenSight guide home"><svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="3.2"><path d="M20 2.8v11" transform="rotate(0 20 20)"/><path d="M20 2.8v7" transform="rotate(30 20 20)"/><path d="M20 2.8v7" transform="rotate(60 20 20)"/><path d="M20 2.8v11" transform="rotate(90 20 20)"/><path d="M20 2.8v7" transform="rotate(120 20 20)"/><path d="M20 2.8v7" transform="rotate(150 20 20)"/><path d="M20 2.8v11" transform="rotate(180 20 20)"/><path d="M20 2.8v7" transform="rotate(210 20 20)"/><path d="M20 2.8v7" transform="rotate(240 20 20)"/><path d="M20 2.8v11" transform="rotate(270 20 20)"/><path d="M20 2.8v7" transform="rotate(300 20 20)"/><path d="M20 2.8v7" transform="rotate(330 20 20)"/></g></svg>LumenSight</a>
+        <nav class="navigation" aria-label="Guide sections">
+          <a href="#top">Overview</a>
+          <a href="#run-local">Setup</a>
+          <a href="#editor">Spatial editor</a>
+          <a href="#simulation">Simulation</a>
+          <a href="#library">Reference</a>
+        </nav>
+        <div class="utilities">
+          <button class="search-launch" data-search aria-label="Search guide" aria-haspopup="dialog"><svg aria-hidden="true" class="icon"><use href="#i-search"/></svg><span>Search guide</span><kbd>/</kbd></button>
+          <button class="menu-launch" data-menu aria-label="Browse chapters" aria-haspopup="dialog"><svg aria-hidden="true" class="icon"><use href="#i-menu"/></svg></button>
+        </div>
+      </div>
     </header>
+    <dialog class="finder" aria-labelledby="search-title">
+      <div class="finder-bar">
+        <svg aria-hidden="true" class="icon"><use href="#i-search"/></svg>
+        <label id="search-title" class="sr-only" for="query">Search the guide</label>
+        <input id="query" type="search" autocomplete="off" placeholder="Search topics, commands, and shortcuts">
+        <button data-close aria-label="Close search"><svg aria-hidden="true" class="icon"><use href="#i-close"/></svg></button>
+      </div>
+      <p class="finder-label" role="status"></p>
+      <nav class="finder-results" aria-label="Search results"></nav>
+    </dialog>
 
-    <aside class="progress-rail" aria-label="Reading progress">
-      <span class="rail-line"><i id="reading-progress"></i></span>
-      <span>01</span><span>10</span>
-    </aside>
-
-    <main id="main">
+    <main id="main" tabindex="-1">
       <section class="hero" id="top">
-        <div class="hero-copy">
-          <p class="eyebrow"><span></span> Continuous geometry. Deterministic behavior.</p>
-          <h1>Build it. Scan it.<br><em>Simulate everything.</em></h1>
-          <p class="lede">
-            Light Engine turns images, depth, authored blocks, and dynamic components
-            into one revisioned 3D world—then lets you test every camera, person,
-            door, mirror, patch, and light command before hardware exists.
-          </p>
-          <div class="hero-actions">
-            <a class="button primary" href="#run-local">Run the complete stack</a>
-            <a class="button secondary" href="#world-model">Understand the model</a>
+        <div class="wrap cover">
+          <div class="hero-copy">
+            <p class="eyebrow">Light Engine <span></span> v0.9.0</p>
+            <h1>Operator<br>guide<span>.</span></h1>
+            <p class="lede">Set up LumenSight, map your rooms, and test how lighting responds to movement.</p>
+            <div class="hero-actions">
+              <a class="button primary" href="#run-local" data-start><span>Start setup</span><svg aria-hidden="true" class="icon"><use href="#i-arrow"/></svg></a>
+              <a class="button secondary" href="#editor"><svg aria-hidden="true" class="icon"><use href="#i-cube"/></svg>Explore editor</a>
+            </div>
           </div>
-        </div>
-        <div class="world-visual" aria-label="Illustration of a continuous spatial model">
-          <div class="world-hud hud-top"><span>WORLD REV 42</span><span>5.0 CM BASE</span></div>
-          <div class="scene" id="hero-scene">
-            <canvas class="world-webgl" data-world-canvas aria-label="Three-dimensional property model with authored, reconstructed, and dynamic geometry"></canvas>
-            <div class="grid-plane"></div>
-            <div class="sheet-plane"><span>THIN SURFACE</span></div>
-            <div class="room-block block-one"></div>
-            <div class="room-block block-two"></div>
-            <div class="door-model"><i></i></div>
-            <div class="camera-node"><span></span></div>
-            <div class="zone-glow"></div>
-          </div>
-          <div class="world-hud hud-bottom">
-            <span><b class="dot cyan"></b> AUTHORED</span>
-            <span><b class="dot green"></b> RECONSTRUCTED</span>
-            <span><b class="dot orange"></b> DYNAMIC</span>
-          </div>
-        </div>
-        <div class="hero-metrics">
-          <div><strong>3</strong><span>precision tiers</span></div>
-          <div><strong>0</strong><span>floor assumptions</span></div>
-          <div><strong>8</strong><span>release packages</span></div>
-          <div><strong>100%</strong><span>hardware optional</span></div>
+          <figure class="world-visual">
+            <div class="model">
+              <img src="apartment.webp" alt="Cutaway of a one-bedroom apartment with lit living, kitchen, and sleeping areas" width="1536" height="1024" fetchpriority="high">
+              <div class="hotspots">
+                <a class="pin zone" href="#managed" aria-label="Light zone guide"><svg aria-hidden="true" class="icon"><use href="#i-bulb"/></svg><span>Light zone</span></a>
+                <a class="pin door" href="#world-model" aria-label="Explore the world model"><svg aria-hidden="true" class="icon"><use href="#i-cube"/></svg><span>World model</span></a>
+                <a class="pin route" href="#simulation" aria-label="Simulate a person path"><svg aria-hidden="true" class="icon"><use href="#i-path"/></svg><span>Person path</span></a>
+              </div>
+              <canvas class="world-webgl" data-world-canvas aria-label="Three-dimensional property model with authored, reconstructed, and dynamic geometry" hidden></canvas>
+            </div>
+            <figcaption>
+              <span class="model-label">Sample home</span>
+              <button type="button" class="model-switch" aria-pressed="false" hidden><svg aria-hidden="true" class="icon"><use href="#i-layers"/></svg>Geometry</button>
+            </figcaption>
+          </figure>
         </div>
       </section>
 
-      <section class="section runbook" id="run-local">
-        <div class="section-number inverse">00 / COMPLETE LOCAL RUNBOOK</div>
-        <div class="runbook-heading">
-          <div>
-            <p class="eyebrow"><span></span> Source checkout &middot; frontend + backend</p>
-            <h2>One sequence.<br><em>Ten explicit gates.</em></h2>
+      <section class="setup" id="run-local" aria-labelledby="setup-title">
+        <div class="wrap">
+          <div class="setup-heading">
+            <h2 id="setup-title">Choose your setup</h2>
+            <a href="#quickstart">Using an installer? <strong>Quick start</strong><svg aria-hidden="true" class="icon"><use href="#i-up"/></svg></a>
           </div>
-          <div class="runbook-summary">
-            <p>Pick a route, then follow its numbered path in order. Every stage explains why it exists, where it runs, what each variable means, and the result required before you continue.</p>
-            <div class="run-progress" aria-live="polite">
-              <span><i data-run-progress></i></span>
-              <strong data-run-progress-label>0 / 10 complete</strong>
-            </div>
+          <div class="route-grid">
+            <a class="route-card" data-route="proof" data-steps="1 2 3" href="#setup-proof-1">
+              <svg aria-hidden="true" class="icon"><use href="#i-terminal"/></svg><svg aria-hidden="true" class="icon"><use href="#i-up"/></svg>
+              <h3>Hardware-free test</h3>
+              <p>Run a complete simulation with Docker.</p>
+              <small>3 steps</small>
+            </a>
+            <a class="route-card" data-route="desktop" data-steps="1 2 3 4 5 6 10" href="#setup-desktop-1">
+              <svg aria-hidden="true" class="icon"><use href="#i-desktop"/></svg><svg aria-hidden="true" class="icon"><use href="#i-up"/></svg>
+              <h3>Local desktop</h3>
+              <p>Start the control plane and use the CLI.</p>
+              <small>7 steps</small>
+            </a>
+            <a class="route-card" data-route="editor" data-steps="1 2" href="#setup-editor-1">
+              <svg aria-hidden="true" class="icon"><use href="#i-cube"/></svg><svg aria-hidden="true" class="icon"><use href="#i-up"/></svg>
+              <h3>Standalone editor</h3>
+              <p>Build and explore the 3D demo home.</p>
+              <small>2 steps</small>
+            </a>
+            <a class="route-card" data-route="property" data-steps="1 2 3 4 5 6 7 8 9 10" href="#setup-property-1">
+              <svg aria-hidden="true" class="icon"><use href="#i-house"/></svg><svg aria-hidden="true" class="icon"><use href="#i-up"/></svg>
+              <h3>Full property</h3>
+              <p>Connect a local edge, cameras, and lights.</p>
+              <small>10 steps</small>
+            </a>
           </div>
         </div>
+      </section>
 
-        <div class="stack-map" aria-label="LumenSight local frontend and backend architecture">
-          <article><span>LOCAL GUIDE</span><strong>This website</strong><small>127.0.0.1:4173</small></article>
-          <i aria-hidden="true">&rarr;</i>
-          <article><span>FRONTENDS</span><strong>CLI &middot; editor &middot; mobile</strong><small>one home-scoped API</small></article>
-          <i aria-hidden="true">&rarr;</i>
-          <article class="stack-primary"><span>SHARED BACKEND</span><strong>Control plane</strong><small>HTTP loopback or trusted HTTPS</small></article>
-          <i aria-hidden="true">&harr;</i>
-          <article><span>PROPERTY BACKEND</span><strong>Linux edge</strong><small>trusted HTTPS :7341</small></article>
-          <i aria-hidden="true">&rarr;</i>
-          <article><span>DEVICES</span><strong>Cameras &middot; Home Assistant</strong><small>property network</small></article>
+      <section class="library wrap" id="library" aria-labelledby="library-title">
+        <h2 id="library-title">Guide reference</h2>
+        <nav aria-label="Reference chapters">
+          <a href="#quickstart"><svg aria-hidden="true" class="icon"><use href="#i-install"/></svg><span><strong>Install LumenSight</strong>Check the launcher, diagnostics, and update feed.</span><svg aria-hidden="true" class="icon"><use href="#i-arrow"/></svg></a>
+          <a href="#managed"><svg aria-hidden="true" class="icon"><use href="#i-house"/></svg><span><strong>Managed homes</strong>Pair the property edge and review cameras and lights.</span><svg aria-hidden="true" class="icon"><use href="#i-arrow"/></svg></a>
+          <a href="#structure"><svg aria-hidden="true" class="icon"><use href="#i-layers"/></svg><span><strong>Architecture</strong>Follow a frame from capture to a light command.</span><svg aria-hidden="true" class="icon"><use href="#i-arrow"/></svg></a>
+          <a href="#world-model"><svg aria-hidden="true" class="icon"><use href="#i-cube"/></svg><span><strong>World model</strong>Explore coordinates, surfaces, and project files.</span><svg aria-hidden="true" class="icon"><use href="#i-arrow"/></svg></a>
+          <a href="#capture"><svg aria-hidden="true" class="icon"><use href="#i-scan"/></svg><span><strong>Reconstruction</strong>See how evidence becomes a change to the model.</span><svg aria-hidden="true" class="icon"><use href="#i-arrow"/></svg></a>
+          <a href="#mobile"><svg aria-hidden="true" class="icon"><use href="#i-phone"/></svg><span><strong>Mobile mapping</strong>Pair a phone and try a guided capture offline.</span><svg aria-hidden="true" class="icon"><use href="#i-arrow"/></svg></a>
+          <a href="#editor"><svg aria-hidden="true" class="icon"><use href="#i-cube"/></svg><span><strong>Spatial editor</strong>Explore a room, a person’s path, and live occupancy.</span><svg aria-hidden="true" class="icon"><use href="#i-arrow"/></svg></a>
+          <a href="#commands"><svg aria-hidden="true" class="icon"><use href="#i-keys"/></svg><span><strong>Keyboard shortcuts</strong>Find a key by action, tool, or name.</span><svg aria-hidden="true" class="icon"><use href="#i-arrow"/></svg></a>
+          <a href="#simulation"><svg aria-hidden="true" class="icon"><use href="#i-play"/></svg><span><strong>Simulation</strong>Inspect six examples of deterministic behavior.</span><svg aria-hidden="true" class="icon"><use href="#i-arrow"/></svg></a>
+          <a href="#operations"><svg aria-hidden="true" class="icon"><use href="#i-lock"/></svg><span><strong>Operations & privacy</strong>Review data boundaries and offline behavior.</span><svg aria-hidden="true" class="icon"><use href="#i-arrow"/></svg></a>
+        </nav>
+      </section>
+
+      <section class="wrap runbook" id="runbook" aria-labelledby="route-title">
+        <div class="setup-heading">
+          <h2 id="route-title" tabindex="-1">Setup checklist</h2>
+          <a href="#run-local"><svg aria-hidden="true" class="icon"><use href="#i-back"/></svg>Change setup</a>
         </div>
-
-        <div class="command-contract" aria-label="Command forms used by this runbook">
-          <div><span>THIS SOURCE CHECKOUT</span><code>pnpm dev -- &lt;command&gt;</code><p>Use this form below. The separator passes arguments to the TypeScript CLI.</p></div>
-          <div><span>BLOCKING DASHBOARD</span><code>pnpm dev</code><p>Open after login and home creation, in its own terminal. Press <kbd>Q</kbd> to exit.</p></div>
-          <div><span>INSTALLED RELEASE ONLY</span><code>lumen &lt;command&gt;</code><p>An MSI, PKG, DEB, or RPM installs this launcher. A clone does not put <code>lumen</code> on PATH.</p></div>
-        </div>
-        <aside class="run-note warning transport-boundary"><strong>Choose the backend now</strong><span>The bundled loopback backend is complete for desktop development, but it is HTTP-only. A production edge and physical phone require a device-reachable control-plane origin with trusted HTTPS/WSS. Use Railway or a correctly trusted TLS reverse proxy for the real-property route; the edge rejects the plain local Compose URL.</span></aside>
-
         <div class="runbook-shell">
-          <div class="runbook-tabs" role="tablist" aria-label="Local run steps">
-            <button id="run-tab-1" role="tab" aria-selected="true" aria-controls="run-panel-1" tabindex="0" data-run-stage="1"><b>01</b><span>Choose a route<small>know what will run</small></span></button>
-            <button id="run-tab-2" role="tab" aria-selected="false" aria-controls="run-panel-2" tabindex="-1" data-run-stage="2"><b>02</b><span>Restore the source<small>dependencies + runner</small></span></button>
-            <button id="run-tab-3" role="tab" aria-selected="false" aria-controls="run-panel-3" tabindex="-1" data-run-stage="3"><b>03</b><span>Prove the protocol<small>hardware-free gate</small></span></button>
-            <button id="run-tab-4" role="tab" aria-selected="false" aria-controls="run-panel-4" tabindex="-1" data-run-stage="4"><b>04</b><span>Start the backend<small>HTTP or trusted HTTPS</small></span></button>
-            <button id="run-tab-5" role="tab" aria-selected="false" aria-controls="run-panel-5" tabindex="-1" data-run-stage="5"><b>05</b><span>Create the Owner<small>TOTP + recovery codes</small></span></button>
-            <button id="run-tab-6" role="tab" aria-selected="false" aria-controls="run-panel-6" tabindex="-1" data-run-stage="6"><b>06</b><span>Login + create home<small>ID + pairing code</small></span></button>
-            <button id="run-tab-7" role="tab" aria-selected="false" aria-controls="run-panel-7" tabindex="-1" data-run-stage="7"><b>07</b><span>Connect the edge<small>HA + initial lights</small></span></button>
-            <button id="run-tab-8" role="tab" aria-selected="false" aria-controls="run-panel-8" tabindex="-1" data-run-stage="8"><b>08</b><span>Map + author<small>mobile + editor</small></span></button>
-            <button id="run-tab-9" role="tab" aria-selected="false" aria-controls="run-panel-9" tabindex="-1" data-run-stage="9"><b>09</b><span>Commission devices<small>cameras + topology</small></span></button>
-            <button id="run-tab-10" role="tab" aria-selected="false" aria-controls="run-panel-10" tabindex="-1" data-run-stage="10"><b>10</b><span>Review + operate<small>activate, verify, stop</small></span></button>
-          </div>
-
+          <aside class="step-nav">
+            <div class="run-progress" aria-live="polite">
+              <strong data-run-progress-label>0 of 10 complete</strong>
+              <progress data-run-progress max="10" value="0" aria-label="Setup progress"></progress>
+            </div>
+            <nav class="runbook-tabs" aria-label="Setup steps">
+              <a href="#run-panel-1" data-run-stage="1"><b>01</b><span>Check prerequisites</span></a>
+              <a href="#run-panel-2" data-run-stage="2"><b>02</b><span>Restore the source</span></a>
+              <a href="#run-panel-3" data-run-stage="3"><b>03</b><span>Prove the protocol</span></a>
+              <a href="#run-panel-4" data-run-stage="4"><b>04</b><span>Start the backend</span></a>
+              <a href="#run-panel-5" data-run-stage="5"><b>05</b><span>Create the Owner</span></a>
+              <a href="#run-panel-6" data-run-stage="6"><b>06</b><span>Log in and create home</span></a>
+              <a href="#run-panel-7" data-run-stage="7"><b>07</b><span>Connect the edge</span></a>
+              <a href="#run-panel-8" data-run-stage="8"><b>08</b><span>Map the property</span></a>
+              <a href="#run-panel-9" data-run-stage="9"><b>09</b><span>Commission devices</span></a>
+              <a href="#run-panel-10" data-run-stage="10"><b>10</b><span>Review and operate</span></a>
+            </nav>
+            <label class="stage-picker">Step <select aria-label="Go to step"></select></label>
+          </aside>
           <div class="runbook-panels">
-            <article id="run-panel-1" role="tabpanel" aria-labelledby="run-tab-1" data-run-panel="1">
-              <div class="panel-heading"><span>01 / ORIENT</span><h3>Choose one route before running commands.</h3><p>The routes share a repository but not a network boundary. Choose the outcome you want, then follow its numbered path.</p></div>
-              <div class="route-grid">
-                <div><b>FASTEST &middot; 01 &rarr; 02 &rarr; 03</b><h4>Hardware-free proof</h4><p>Node 24, pnpm 11.5.1, and Docker. No model, camera, HA, editor, or phone.</p></div>
-                <div><b>DESKTOP &middot; 01 &rarr; 06 &rarr; 10</b><h4>Local backend + CLI</h4><p>Add Docker Compose. Fully local account, home, command, and API development; use 10 for status/stop and skip activation.</p></div>
-                <div><b>EDITOR DEMO &middot; AFTER 02</b><h4>Standalone native 3D</h4><p>Build native tools, then run <code>pnpm dev -- editor</code>. Managed <code>--home</code> authoring belongs to property Step 08 after the edge is bound.</p></div>
-                <div><b>PROPERTY &middot; ALL TEN</b><h4>Edge + mobile + devices</h4><p>Add trusted HTTPS, Linux edge, RTMO, edge TLS, Flutter, cameras, and HA.</p></div>
-              </div>
-              <div class="ordered-actions">
-                <div><b>1</b><span><strong>Check only your route's tools.</strong><small>Docker is for 03/04/07, native tools for 08, Flutter for mobile.</small></span></div>
-                <div><b>2</b><span><strong>Choose the control-plane origin.</strong><small>Desktop: <code>http://127.0.0.1:8787</code>. Property: reachable, trusted <code>https://</code>.</small></span></div>
-              </div>
-              <div class="code-block run-command"><button class="copy" data-copy="node --version&#10;pnpm --version&#10;docker compose version&#10;git --version&#10;cmake --version&#10;flutter --version" aria-label="Copy prerequisite checks">COPY</button><code>node --version          # 24+
+            <article id="run-panel-1" data-run-panel="1">
+              <div class="panel-heading"><span>01 / PREPARATION</span><h3>Check your tools</h3><p data-route-intro>Use a terminal at the repository root. Run the version checks for your setup.</p></div>
+              <div class="code-block run-command"><button class="copy" data-copy="node --version&#10;pnpm --version&#10;docker compose version&#10;git --version&#10;cmake --version&#10;flutter --version" aria-label="Copy prerequisite checks">Copy</button><code>node --version          # 24+
 pnpm --version          # 11.5.1
 docker compose version  # 03, 04, 07
 git --version           # native build
 cmake --version         # 3.22+ editor
 flutter --version       # mobile only</code></div>
-              <div class="env-table"><div><span>VARIABLES HERE</span><strong>None</strong><p>This stage only chooses a route.</p></div></div>
-              <aside class="checkpoint"><span>CONTINUE WHEN</span><p>You know your route and backend origin, and each required tool prints a version.</p></aside>
-              <label class="run-done"><input type="checkbox" data-run-check="1"><span>I chose a route and verified its tools.</span></label>
+              <aside class="run-note warning" data-only="property"><strong>Use trusted HTTPS</strong><span>A physical phone and a production edge require a reachable control plane with trusted HTTPS/WSS. The bundled HTTP Compose server is for desktop development only.</span></aside>
+              <div class="command-contract" aria-label="Command forms used by this runbook">
+          <div><span>THIS SOURCE CHECKOUT</span><code>pnpm dev -- &lt;command&gt;</code><p>Use this form below. The separator passes arguments to the TypeScript CLI.</p></div>
+          <div><span>BLOCKING DASHBOARD</span><code>pnpm dev</code><p>Open after login and home creation, in its own terminal. Press <kbd>Q</kbd> to exit.</p></div>
+          <div><span>INSTALLED RELEASE ONLY</span><code>lumen &lt;command&gt;</code><p>An MSI, PKG, DEB, or RPM installs this launcher. A clone does not put <code>lumen</code> on PATH.</p></div>
+        </div>
+              <aside class="checkpoint"><span>Ready to continue</span><p>All the tools for your setup report a version. Check that Node is 24 or newer and pnpm is 11.5.1.</p></aside>
+              <label class="run-done"><input type="checkbox" data-run-check="1"><span>I verified the tools for this setup.</span></label>
             </article>
 
-            <article id="run-panel-2" role="tabpanel" aria-labelledby="run-tab-2" data-run-panel="2" hidden>
+            <article id="run-panel-2" data-run-panel="2">
               <div class="panel-heading"><span>02 / RESTORE</span><h3>Install each workspace, then prove the source runner.</h3><p>Run from the repository root. Each service has a frozen lockfile; nothing here installs <code>lumen</code> globally.</p></div>
               <div class="step-purpose"><span>WHAT THIS DOES</span><p>Restores CLI/control plane, edge, optional worker, and guide. Native compilation is conditional.</p></div>
               <div class="split-commands">
-                <div><p>ALL JAVASCRIPT WORKSPACES</p><div class="code-block run-command"><button class="copy" data-copy="corepack enable&#10;corepack prepare pnpm@11.5.1 --activate&#10;pnpm install --frozen-lockfile&#10;pnpm --dir edge install --frozen-lockfile&#10;pnpm --dir cloud-worker install --frozen-lockfile&#10;pnpm --dir guide-site install --frozen-lockfile" aria-label="Copy dependency commands">COPY</button><code>corepack enable
+                <div><p>ALL JAVASCRIPT WORKSPACES</p><div class="code-block run-command"><button class="copy" data-copy="corepack enable&#10;corepack prepare pnpm@11.5.1 --activate&#10;pnpm install --frozen-lockfile&#10;pnpm --dir edge install --frozen-lockfile&#10;pnpm --dir cloud-worker install --frozen-lockfile&#10;pnpm --dir guide-site install --frozen-lockfile" aria-label="Copy dependency commands">Copy</button><code>corepack enable
 corepack prepare pnpm@11.5.1 --activate
 pnpm install --frozen-lockfile
 pnpm --dir edge install --frozen-lockfile
 pnpm --dir cloud-worker install --frozen-lockfile
 pnpm --dir guide-site install --frozen-lockfile</code></div></div>
-                <div><p>PROVE THE SOURCE CLI</p><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- --version&#10;pnpm dev -- --help" aria-label="Copy CLI proof commands">COPY</button><code>pnpm dev -- --version
+                <div><p>PROVE THE SOURCE CLI</p><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- --version&#10;pnpm dev -- --help" aria-label="Copy CLI proof commands">Copy</button><code>pnpm dev -- --version
 pnpm dev -- --help</code></div><small>Expected: <code>0.9.0</code> and homes/edge/cameras/lights in help.</small></div>
-                <div><p>WINDOWS &middot; EDITOR ONLY</p><div class="code-block run-command"><button class="copy" data-copy="./scripts/activate.ps1 -BuildOnly -AcceptDownloads" aria-label="Copy Windows build command">COPY</button><code>./scripts/activate.ps1 -BuildOnly -AcceptDownloads</code></div></div>
-                <div><p>MACOS / LINUX &middot; EDITOR ONLY</p><div class="code-block run-command"><button class="copy" data-copy="bash ./scripts/activate.sh --build-only --accept-downloads" aria-label="Copy Unix build command">COPY</button><code>bash ./scripts/activate.sh --build-only --accept-downloads</code></div></div>
+                <div data-only="editor property"><p>WINDOWS &middot; EDITOR ONLY</p><div class="code-block run-command"><button class="copy" data-copy="./scripts/activate.ps1 -BuildOnly -AcceptDownloads" aria-label="Copy Windows build command">Copy</button><code>./scripts/activate.ps1 -BuildOnly -AcceptDownloads</code></div></div>
+                <div data-only="editor property"><p>MACOS / LINUX &middot; EDITOR ONLY</p><div class="code-block run-command"><button class="copy" data-copy="bash ./scripts/activate.sh --build-only --accept-downloads" aria-label="Copy Unix build command">Copy</button><code>bash ./scripts/activate.sh --build-only --accept-downloads</code></div></div>
               </div>
-              <div class="code-block run-command"><button class="copy" data-copy="pnpm --dir guide-site dev" aria-label="Copy guide command">COPY</button><code>pnpm --dir guide-site dev</code></div>
+              <div class="code-block run-command"><button class="copy" data-copy="pnpm --dir guide-site dev" aria-label="Copy guide command">Copy</button><code>pnpm --dir guide-site dev</code></div>
               <p class="panel-copy">Keep this terminal open; use the exact <code>LUMEN_GUIDE_READY</code> URL. Later commands run in new repository-root terminals.</p>
               <div class="env-table"><div><span>VARIABLES HERE</span><strong>None required</strong><p>Activation may set native development paths in its own shell.</p></div></div>
-              <aside class="checkpoint"><span>CONTINUE WHEN</span><p>The CLI prints <code>0.9.0</code> and this guide is open. Build native tools now only if you need Step 08.</p></aside>
+              <aside class="checkpoint"><span>CONTINUE WHEN</span><p>The CLI prints <code>0.9.0</code> and this guide is open. Build native tools for the standalone editor or Step 08.</p></aside>
+              <div data-only="editor"><p class="kicker">Open the demo home</p><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- editor" aria-label="Copy standalone editor command">Copy</button><code>pnpm dev -- editor</code></div><p class="panel-copy">The local creative demo opens with a sample room. Use <a href="#editor">the editor tour</a> to explore the tools.</p></div>
               <label class="run-done"><input type="checkbox" data-run-check="2"><span>Dependencies are restored and the CLI responds.</span></label>
             </article>
 
-            <article id="run-panel-3" role="tabpanel" aria-labelledby="run-tab-3" data-run-panel="3" hidden>
-              <div class="panel-heading"><span>03 / OPTIONAL PROOF</span><h3>Prove the protocol without hardware.</h3><p>The fastest end-to-end check owns and removes its Docker stack; Step 04 stays off.</p></div>
+            <article id="run-panel-3" data-run-panel="3">
+              <div class="panel-heading"><span>03 / OPTIONAL PROOF</span><h3>Prove the protocol without hardware.</h3><p>This check starts and removes its own Docker stack. Keep the Step 04 stack off.</p></div>
               <div class="step-purpose"><span>WHAT THIS DOES</span><p>Creates two homes, simulates camera/HA events, checks blind occupancy and client parity, interrupts cloud, restarts edge, and verifies recovery.</p></div>
-              <div class="code-block run-command"><button class="copy" data-copy="pnpm run test:e2e:rollout" aria-label="Copy rollout command">COPY</button><code>pnpm run test:e2e:rollout</code></div>
+              <div class="code-block run-command"><button class="copy" data-copy="pnpm run test:e2e:rollout" aria-label="Copy rollout command">Copy</button><code>pnpm run test:e2e:rollout</code></div>
               <aside class="run-note"><strong>Exact boundary</strong><span>Real durable control plane; simulated property adapter; generic protocol clients labeled CLI/mobile/editor. It does not launch Flutter, native editor, production edge, RTMO, or devices.</span></aside>
               <div class="env-table"><div><span>VARIABLES HERE</span><strong>None</strong><p>Ephemeral encrypted state is removed from <code>e2e/rollout/.runtime</code>.</p></div></div>
               <aside class="checkpoint"><span>CONTINUE WHEN</span><p>The command exits 0 and prints <code>LumenSight rollout E2E passed</code>. Hardware-free users are done.</p></aside>
-              <label class="run-done"><input type="checkbox" data-run-check="3"><span>The proof passed, or I intentionally skipped it.</span></label>
+              <label class="run-done"><input type="checkbox" data-run-check="3"><span>I verified the result or skipped this optional proof.</span></label>
             </article>
 
-            <article id="run-panel-4" role="tabpanel" aria-labelledby="run-tab-4" data-run-panel="4" hidden>
-              <div class="panel-heading"><span>04 / SHARED BACKEND</span><h3>Start the backend your clients can reach.</h3><p>Choose exactly one. Local Compose is desktop-only; real edge/mobile requires production HTTPS.</p></div>
+            <article id="run-panel-4" data-run-panel="4">
+              <div class="panel-heading"><span>04 / SHARED BACKEND</span><h3>Start the backend your clients can reach.</h3><p>Local Compose is for desktop use. A property with a real edge or phone requires trusted HTTPS.</p></div>
               <div class="split-commands">
-                <div><p>OPTION A &middot; DESKTOP-ONLY</p><div class="code-block run-command"><button class="copy" data-copy="docker compose -f server/docker-compose.yml up --build -d --wait&#10;docker compose -f server/docker-compose.yml ps" aria-label="Copy backend commands">COPY</button><code>docker compose -f server/docker-compose.yml up --build -d --wait
+                <div data-only="desktop"><p>DESKTOP</p><div class="code-block run-command"><button class="copy" data-copy="docker compose -f server/docker-compose.yml up --build -d --wait&#10;docker compose -f server/docker-compose.yml ps" aria-label="Copy backend commands">Copy</button><code>docker compose -f server/docker-compose.yml up --build -d --wait
 docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, PostgreSQL, Redis, MinIO, bucket creation, migrations; <code>127.0.0.1:8787</code>.</small></div>
-                <div><p>OPTION B &middot; REAL PROPERTY</p><div class="production-callout"><b>TRUSTED HTTPS REQUIRED</b><p>Deploy <code>server/Dockerfile</code> with <code>server/railway.json</code>, or equivalent trusted TLS. Set final HTTPS <code>PUBLIC_URL</code> before account creation. See <code>docs/deployment.md</code>.</p></div></div>
+                <div data-only="property"><p>REAL PROPERTY</p><div class="production-callout"><b>TRUSTED HTTPS REQUIRED</b><p>Deploy <code>server/Dockerfile</code> with <code>server/railway.json</code>, or equivalent trusted TLS. Set final HTTPS <code>PUBLIC_URL</code> before account creation. See <code>docs/deployment.md</code>.</p></div></div>
               </div>
-              <div class="endpoint-grid">
+              <div class="endpoint-grid" data-only="desktop">
                 <a href="http://127.0.0.1:8787/healthz" target="_blank" rel="noreferrer"><span>LOCAL ONLY</span><strong>/healthz</strong><small>process responds</small></a>
                 <a href="http://127.0.0.1:8787/readyz" target="_blank" rel="noreferrer"><span>LOCAL ONLY</span><strong>/readyz</strong><small>durable dependencies</small></a>
                 <a href="http://127.0.0.1:8787/api/v2/openapi.json" target="_blank" rel="noreferrer"><span>LOCAL ONLY</span><strong>OpenAPI v2</strong><small>HTTP API</small></a>
               </div>
-              <aside class="run-note"><strong>Check the chosen origin</strong><span>The links above target Option A. For Option B, open the same paths under the final <code>PUBLIC_URL</code> and confirm <code>/readyz</code> from the workstation, phone network, and edge host.</span></aside>
+              <aside class="run-note"><strong>Check the chosen origin</strong><span>Check <code>/healthz</code> and <code>/readyz</code> on your chosen backend. For a property, verify the final <code>PUBLIC_URL</code> from the workstation, phone network, and edge host.</span></aside>
               <div class="env-table multi">
-                <div><span>LOCAL COMPOSE</span><strong>Nothing to set</strong><p>Embedded dev values and HTTP <code>PUBLIC_URL</code>; never expose it.</p></div>
-                <div><span>NODE_ENV</span><strong>production</strong><p>Required production security and durable-dependency policy.</p></div>
-                <div><span>PUBLIC_URL</span><strong>Required, non-secret</strong><p>Final trusted HTTPS origin for login and live sync.</p></div>
-                <div><span>LUMEN_SIGNING_SECRET</span><strong>Required secret</strong><p>At least 32 bytes; signs control-plane credentials.</p></div>
-                <div><span>DATABASE_URL / REDIS_URL</span><strong>Required secrets</strong><p>Durable PostgreSQL and Redis connection strings.</p></div>
-                <div><span>S3_BUCKET</span><strong>Required</strong><p>Private content-addressed snapshot bucket name.</p></div>
-                <div><span>S3_ACCESS_KEY_ID</span><strong>Required secret</strong><p>Private bucket access identity.</p></div>
-                <div><span>S3_SECRET_ACCESS_KEY</span><strong>Required secret</strong><p>Private bucket credential; never expose to clients.</p></div>
-                <div><span>S3_ENDPOINT / S3_REGION / S3_FORCE_PATH_STYLE</span><strong>Provider-specific</strong><p>Set endpoint, region, and path-style mode when the provider requires them.</p></div>
+                <div data-only="desktop"><span>LOCAL COMPOSE</span><strong>Nothing to set</strong><p>Embedded dev values and HTTP <code>PUBLIC_URL</code>; never expose it.</p></div>
+                <div data-only="property"><span>NODE_ENV</span><strong>production</strong><p>Required production security and durable-dependency policy.</p></div>
+                <div data-only="property"><span>PUBLIC_URL</span><strong>Required, non-secret</strong><p>Final trusted HTTPS origin for login and live sync.</p></div>
+                <div data-only="property"><span>LUMEN_SIGNING_SECRET</span><strong>Required secret</strong><p>At least 32 bytes; signs control-plane credentials.</p></div>
+                <div data-only="property"><span>DATABASE_URL / REDIS_URL</span><strong>Required secrets</strong><p>Durable PostgreSQL and Redis connection strings.</p></div>
+                <div data-only="property"><span>S3_BUCKET</span><strong>Required</strong><p>Private content-addressed snapshot bucket name.</p></div>
+                <div data-only="property"><span>S3_ACCESS_KEY_ID</span><strong>Required secret</strong><p>Private bucket access identity.</p></div>
+                <div data-only="property"><span>S3_SECRET_ACCESS_KEY</span><strong>Required secret</strong><p>Private bucket credential; never expose to clients.</p></div>
+                <div data-only="property"><span>S3_ENDPOINT / S3_REGION / S3_FORCE_PATH_STYLE</span><strong>Provider-specific</strong><p>Set endpoint, region, and path-style mode when the provider requires them.</p></div>
               </div>
               <aside class="checkpoint"><span>CONTINUE WHEN</span><p>Your chosen <code>/readyz</code> returns 200. Local mode must report durable dependencies and every check true.</p></aside>
               <label class="run-done"><input type="checkbox" data-run-check="4"><span>The chosen backend is ready.</span></label>
             </article>
 
-            <article id="run-panel-5" role="tabpanel" aria-labelledby="run-tab-5" data-run-panel="5" hidden>
+            <article id="run-panel-5" data-run-panel="5">
               <div class="panel-heading"><span>05 / FIRST OWNER</span><h3>Create the Owner and enroll 2FA.</h3><p>The interactive helper keeps password and TOTP out of argv/history.</p></div>
               <div class="step-purpose"><span>WHAT THIS DOES</span><p>Registers the first household Owner, shows the authenticator secret and eight recovery codes once, then verifies TOTP.</p></div>
+              <aside class="run-note warning" data-only="property"><strong>Use your trusted server</strong><span>Replace <code>CHANGE_ME_CONTROL_PLANE_HOST</code> with the trusted hostname from Step 04.</span></aside>
               <div class="split-commands">
-                <div><p>WINDOWS POWERSHELL</p><div class="code-block run-command"><button class="copy" data-copy="$env:LUMEN_CONTROL_URL='http://127.0.0.1:8787'&#10;pnpm run owner:setup" aria-label="Copy Owner commands">COPY</button><code>$env:LUMEN_CONTROL_URL =
+                <div><p>WINDOWS POWERSHELL</p><div class="code-block run-command"><button class="copy" data-copy="$env:LUMEN_CONTROL_URL='http://127.0.0.1:8787'&#10;pnpm run owner:setup" aria-label="Copy Owner commands">Copy</button><code>$env:LUMEN_CONTROL_URL =
   'http://127.0.0.1:8787'
 pnpm run owner:setup</code></div></div>
-                <div><p>MACOS / LINUX</p><div class="code-block run-command"><button class="copy" data-copy="export LUMEN_CONTROL_URL=http://127.0.0.1:8787&#10;pnpm run owner:setup" aria-label="Copy Unix Owner commands">COPY</button><code>export LUMEN_CONTROL_URL=\
+                <div><p>MACOS / LINUX</p><div class="code-block run-command"><button class="copy" data-copy="export LUMEN_CONTROL_URL=http://127.0.0.1:8787&#10;pnpm run owner:setup" aria-label="Copy Unix Owner commands">Copy</button><code>export LUMEN_CONTROL_URL=\
   http://127.0.0.1:8787
 pnpm run owner:setup</code></div></div>
               </div>
-              <aside class="run-note warning"><strong>Property route</strong><span>Replace loopback with Step 04's trusted HTTPS origin. Save recovery codes offline before entering TOTP; they are shown once.</span></aside>
+              <aside class="run-note warning"><strong>Save recovery codes offline</strong><span>Record all eight before entering the TOTP. The helper shows them only once.</span></aside>
               <div class="env-table"><div><span>LUMEN_CONTROL_URL</span><strong>CLI-facing control origin</strong><p>Non-secret; set per terminal. It differs from edge <code>LUMEN_CONTROL_PLANE_URL</code>.</p></div></div>
               <aside class="checkpoint"><span>CONTINUE WHEN</span><p>The helper prints <code>Owner created and TOTP verified</code> and recovery codes are safe.</p></aside>
               <label class="run-done"><input type="checkbox" data-run-check="5"><span>The Owner is verified.</span></label>
             </article>
 
-            <article id="run-panel-6" role="tabpanel" aria-labelledby="run-tab-6" data-run-panel="6" hidden>
+            <article id="run-panel-6" data-run-panel="6">
               <div class="panel-heading"><span>06 / AUTHENTICATE + CREATE</span><h3>Login first. Create the home second.</h3><p>Finish each substep in order. The dashboard cannot do first login or first-home creation.</p></div>
               <div class="ordered-actions compact">
                 <div><b>1</b><span><strong><code>pnpm dev -- login</code></strong><small>Copy the displayed device code into the opened page; enter Owner credentials/TOTP; wait for <code>Signed in as</code>.</small></span></div>
@@ -240,15 +282,15 @@ pnpm run owner:setup</code></div></div>
                 <div><b>4</b><span><strong>Create with <code>--json</code>.</strong><small>Creates/selects an empty schema-v3 <code>draft</code>. Record home ID, initial edge pairing code, and expiry.</small></span></div>
                 <div><b>5</b><span><strong>Read strict home status.</strong><small>Confirms later requests target that ID.</small></span></div>
               </div>
-              <div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- login&#10;pnpm dev -- whoami&#10;pnpm dev -- homes list" aria-label="Copy authentication commands">COPY</button><code>pnpm dev -- login
+              <div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- login&#10;pnpm dev -- whoami&#10;pnpm dev -- homes list" aria-label="Copy authentication commands">Copy</button><code>pnpm dev -- login
 pnpm dev -- whoami
 pnpm dev -- homes list</code></div>
               <div class="split-commands">
-                <div><p>WINDOWS POWERSHELL &middot; CREATE ONCE</p><div class="code-block run-command"><button class="copy" data-copy="$created = pnpm dev -- homes create --name 'Main property' --json | ConvertFrom-Json&#10;$homeId = $created.home.id&#10;$created.edge_pairing&#10;pnpm dev -- home status --home $homeId --json" aria-label="Copy PowerShell home creation commands">COPY</button><code>$created = pnpm dev -- homes create --name 'Main property' --json | ConvertFrom-Json
+                <div><p>WINDOWS POWERSHELL &middot; CREATE ONCE</p><div class="code-block run-command"><button class="copy" data-copy="$created = pnpm dev -- homes create --name 'Main property' --json | ConvertFrom-Json&#10;$homeId = $created.home.id&#10;$created.edge_pairing&#10;pnpm dev -- home status --home $homeId --json" aria-label="Copy PowerShell home creation commands">Copy</button><code>$created = pnpm dev -- homes create --name 'Main property' --json | ConvertFrom-Json
 $homeId = $created.home.id
 $created.edge_pairing
 pnpm dev -- home status --home $homeId --json</code></div></div>
-                <div><p>MACOS / LINUX &middot; CREATE ONCE</p><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- homes create --name &quot;Main property&quot; --json&#10;export HOME_ID=PASTE_HOME_ID_FROM_JSON&#10;pnpm dev -- home status --home &quot;$HOME_ID&quot; --json" aria-label="Copy Unix home creation commands">COPY</button><code>pnpm dev -- homes create --name "Main property" --json
+                <div><p>MACOS / LINUX &middot; CREATE ONCE</p><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- homes create --name &quot;Main property&quot; --json&#10;export HOME_ID=PASTE_HOME_ID_FROM_JSON&#10;pnpm dev -- home status --home &quot;$HOME_ID&quot; --json" aria-label="Copy Unix home creation commands">Copy</button><code>pnpm dev -- homes create --name "Main property" --json
 export HOME_ID=PASTE_HOME_ID_FROM_JSON
 pnpm dev -- home status --home "$HOME_ID" --json</code></div></div>
               </div>
@@ -261,7 +303,7 @@ pnpm dev -- home status --home "$HOME_ID" --json</code></div></div>
               <label class="run-done"><input type="checkbox" data-run-check="6"><span>The CLI is signed in and home ID recorded.</span></label>
             </article>
 
-            <article id="run-panel-7" role="tabpanel" aria-labelledby="run-tab-7" data-run-panel="7" hidden>
+            <article id="run-panel-7" data-run-panel="7">
               <div class="panel-heading"><span>07 / PROPERTY EDGE</span><h3>Claim edge, bind HA, select lights.</h3><p>This real-property stage runs on the Linux edge and authenticated workstation.</p></div>
               <div class="ordered-actions compact">
                 <div><b>1</b><span><strong>Prepare <code>edge/.env</code> on Linux.</strong><small>Copy the tracked example, mode 600, replace every <code>CHANGE_ME</code> and site-specific path/hostname.</small></span></div>
@@ -280,27 +322,28 @@ pnpm dev -- home status --home "$HOME_ID" --json</code></div></div>
                 <div><span>EDGE HTTPS</span><code>HOST / PORT / CERT / KEY</code><small>LAN bind; default 7341</small></div>
               </div>
               <div class="split-commands">
-                <div><p>LINUX EDGE HOST</p><div class="code-block run-command"><button class="copy" data-copy="cp edge/.env.example edge/.env&#10;chmod 600 edge/.env&#10;sha256sum /path/to/rtmo-s-body7-640.onnx&#10;docker compose --env-file edge/.env -f edge/compose.yaml up --build -d --wait&#10;docker compose --env-file edge/.env -f edge/compose.yaml logs --tail 50 edge" aria-label="Copy edge commands">COPY</button><code>cp edge/.env.example edge/.env
+                <div><p>LINUX EDGE HOST</p><div class="code-block run-command"><button class="copy" data-copy="cp edge/.env.example edge/.env&#10;chmod 600 edge/.env&#10;sha256sum /path/to/rtmo-s-body7-640.onnx&#10;docker compose --env-file edge/.env -f edge/compose.yaml up --build -d --wait&#10;docker compose --env-file edge/.env -f edge/compose.yaml logs --tail 50 edge" aria-label="Copy edge commands">Copy</button><code>cp edge/.env.example edge/.env
 chmod 600 edge/.env
 sha256sum /path/to/rtmo-s-body7-640.onnx
 docker compose --env-file edge/.env \
   -f edge/compose.yaml up --build -d --wait
 docker compose --env-file edge/.env \
   -f edge/compose.yaml logs --tail 50 edge</code></div></div>
-                <div><p>WINDOWS WORKSTATION</p><div class="code-block run-command"><button class="copy" data-copy="$edgeEndpoint = 'https://CHANGE_ME_EDGE_HOST:7341'&#10;pnpm dev -- edge status --home $homeId&#10;Get-Content C:\secure\edge-admin-token.txt -Raw | pnpm dev -- edge connect-local --token-stdin --home $homeId --endpoint $edgeEndpoint&#10;Get-Content C:\secure\ha.json -Raw | pnpm dev -- edge home-assistant --config-stdin --home $homeId&#10;pnpm dev -- lights candidates --home $homeId&#10;pnpm dev -- lights add --entity light.hall --name &quot;Hall sconces&quot; --home $homeId --json&#10;pnpm dev -- home shadow --home $homeId" aria-label="Copy edge binding commands">COPY</button><code>$edgeEndpoint = 'https://CHANGE_ME_EDGE_HOST:7341'
+                <div><p>WINDOWS WORKSTATION</p><div class="code-block run-command"><button class="copy" data-copy="$edgeEndpoint = 'https://CHANGE_ME_EDGE_HOST:7341'&#10;pnpm dev -- edge status --home $homeId&#10;Get-Content C:\secure\edge-admin-token.txt -Raw | pnpm dev -- edge connect-local --token-stdin --home $homeId --endpoint $edgeEndpoint&#10;Get-Content C:\secure\ha.json -Raw | pnpm dev -- edge home-assistant --config-stdin --home $homeId&#10;pnpm dev -- lights candidates --home $homeId&#10;pnpm dev -- lights add --entity light.hall --name &quot;Hall sconces&quot; --home $homeId --json" aria-label="Copy edge binding commands">Copy</button><code>$edgeEndpoint = 'https://CHANGE_ME_EDGE_HOST:7341'
 pnpm dev -- edge status --home $homeId
 Get-Content C:\secure\edge-admin-token.txt -Raw | pnpm dev -- edge connect-local --token-stdin --home $homeId --endpoint $edgeEndpoint
 Get-Content C:\secure\ha.json -Raw | pnpm dev -- edge home-assistant --config-stdin --home $homeId
 pnpm dev -- lights candidates --home $homeId
-pnpm dev -- lights add --entity light.hall --name "Hall sconces" --home $homeId --json
-pnpm dev -- home shadow --home $homeId</code></div></div>
+pnpm dev -- lights add --entity light.hall --name "Hall sconces" --home $homeId --json</code></div></div>
               </div>
+              <p class="panel-copy">After pairing, put the home in shadow mode for commissioning. This stops physical light commands.</p>
+              <div class="code-block"><button class="copy" data-copy="pnpm dev -- home shadow --home $homeId" aria-label="Copy shadow mode command">Copy</button><code>pnpm dev -- home shadow --home $homeId</code></div>
               <aside class="run-note warning"><strong>Replace before running</strong><span>Set <code>$homeId</code> in this terminal from Step 06 and replace <code>CHANGE_ME_EDGE_HOST</code> with the hostname covered by the trusted edge certificate. <code>C:\secure\ha.json</code> is <code>{"base_url":"http://ha.local:8123","access_token":"..."}</code>. Remove pairing code after claim, recreate the container, and preserve <code>lumen-edge-data</code>.</span></aside>
               <aside class="checkpoint"><span>CONTINUE WHEN</span><p>Edge online, local binding and HA connected, candidates have actual telemetry, light IDs recorded, lifecycle <code>shadow</code>.</p></aside>
               <label class="run-done"><input type="checkbox" data-run-check="7"><span>The edge, HA, and initial lights are connected.</span></label>
             </article>
 
-            <article id="run-panel-8" role="tabpanel" aria-labelledby="run-tab-8" data-run-panel="8" hidden>
+            <article id="run-panel-8" data-run-panel="8">
               <div class="panel-heading"><span>08 / MAP + AUTHOR</span><h3>Capture, then confirm property topology.</h3><p>This managed-property step requires Step 07's bound edge. Mobile proposes structure; the native editor confirms every safety-relevant record.</p></div>
               <div class="ordered-actions compact">
                 <div><b>1</b><span><strong>Run mobile against the same HTTPS control plane.</strong><small>Log in and select the Step 06 home.</small></span></div>
@@ -310,12 +353,12 @@ pnpm dev -- home shadow --home $homeId</code></div></div>
                 <div><b>5</b><span><strong>Confirm and save.</strong><small>Transient runtime tracks never dirty the world.</small></span></div>
               </div>
               <div class="split-commands">
-                <div><p>MOBILE TERMINAL</p><div class="code-block run-command"><button class="copy" data-copy="cd mobile&#10;flutter pub get&#10;flutter analyze&#10;flutter test&#10;flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOST" aria-label="Copy mobile commands">COPY</button><code>cd mobile
+                <div><p>MOBILE TERMINAL</p><div class="code-block run-command"><button class="copy" data-copy="cd mobile&#10;flutter pub get&#10;flutter analyze&#10;flutter test&#10;flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOST" aria-label="Copy mobile commands">Copy</button><code>cd mobile
 flutter pub get
 flutter analyze
 flutter test
 flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOST</code></div></div>
-                <div><p>WINDOWS &middot; REPOSITORY ROOT</p><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- edge mobile-pair --home $homeId&#10;pnpm dev -- editor --home $homeId" aria-label="Copy mapping commands">COPY</button><code>pnpm dev -- edge mobile-pair --home $homeId
+                <div><p>WINDOWS &middot; REPOSITORY ROOT</p><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- edge mobile-pair --home $homeId&#10;pnpm dev -- editor --home $homeId" aria-label="Copy mapping commands">Copy</button><code>pnpm dev -- edge mobile-pair --home $homeId
 pnpm dev -- editor --home $homeId</code></div></div>
               </div>
               <div class="env-table">
@@ -327,7 +370,7 @@ pnpm dev -- editor --home $homeId</code></div></div>
               <label class="run-done"><input type="checkbox" data-run-check="8"><span>The confirmed world is saved through the edge.</span></label>
             </article>
 
-            <article id="run-panel-9" role="tabpanel" aria-labelledby="run-tab-9" data-run-panel="9" hidden>
+            <article id="run-panel-9" data-run-panel="9">
               <div class="panel-heading"><span>09 / COMMISSION</span><h3>Bind cameras, calibrate, finalize lights.</h3><p>Secrets go only to the bound edge through protected stdin. Replace example IDs and coordinates with real authored data.</p></div>
               <div class="ordered-actions compact">
                 <div><b>1</b><span><strong>Discover and connect an authored camera.</strong><small>ONVIF needs address and credentials; manual RTSP uses <code>rtsp(s)://</code> and <code>--profile manual</code>.</small></span></div>
@@ -337,11 +380,11 @@ pnpm dev -- editor --home $homeId</code></div></div>
                 <div><b>5</b><span><strong>Inspect Actual versus Desired.</strong><small>Never call an unacknowledged command physical state.</small></span></div>
               </div>
               <div class="split-commands">
-                <div><p>CAMERA &middot; WINDOWS</p><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- cameras discover --home $homeId&#10;Get-Content C:\secure\camera.json -Raw | pnpm dev -- cameras connect front-camera --name &quot;Front camera&quot; --profile T --source-stdin --home $homeId&#10;pnpm dev -- cameras calibrate front-camera --home $homeId --point 100,500,0,0 --point 500,500,2,0 --point 100,300,0,2 --point 500,300,2,2 --floor-y 0 --forward 0,-0.2,1&#10;pnpm dev -- cameras list --home $homeId --json" aria-label="Copy camera commands">COPY</button><code>pnpm dev -- cameras discover --home $homeId
+                <div><p>CAMERA &middot; WINDOWS</p><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- cameras discover --home $homeId&#10;Get-Content C:\secure\camera.json -Raw | pnpm dev -- cameras connect front-camera --name &quot;Front camera&quot; --profile T --source-stdin --home $homeId&#10;pnpm dev -- cameras calibrate front-camera --home $homeId --point 100,500,0,0 --point 500,500,2,0 --point 100,300,0,2 --point 500,300,2,2 --floor-y 0 --forward 0,-0.2,1&#10;pnpm dev -- cameras list --home $homeId --json" aria-label="Copy camera commands">Copy</button><code>pnpm dev -- cameras discover --home $homeId
 Get-Content C:\secure\camera.json -Raw | pnpm dev -- cameras connect front-camera --name "Front camera" --profile T --source-stdin --home $homeId
 pnpm dev -- cameras calibrate front-camera --home $homeId --point 100,500,0,0 --point 500,500,2,0 --point 100,300,0,2 --point 500,300,2,2 --floor-y 0 --forward 0,-0.2,1
 pnpm dev -- cameras list --home $homeId --json</code></div></div>
-                <div><p>LIGHT TOPOLOGY &middot; WINDOWS</p><div class="code-block run-command"><button class="copy" data-copy="$lightId = 'CHANGE_ME_LIGHT_ID'&#10;$zoneId = 'CHANGE_ME_ZONE_ID'&#10;pnpm dev -- lights classify $lightId indoor --home $homeId&#10;pnpm dev -- lights assign $lightId --zone $zoneId --home $homeId&#10;pnpm dev -- lights list --home $homeId --json" aria-label="Copy light commands">COPY</button><code>$lightId = 'CHANGE_ME_LIGHT_ID'
+                <div><p>LIGHT TOPOLOGY &middot; WINDOWS</p><div class="code-block run-command"><button class="copy" data-copy="$lightId = 'CHANGE_ME_LIGHT_ID'&#10;$zoneId = 'CHANGE_ME_ZONE_ID'&#10;pnpm dev -- lights classify $lightId indoor --home $homeId&#10;pnpm dev -- lights assign $lightId --zone $zoneId --home $homeId&#10;pnpm dev -- lights list --home $homeId --json" aria-label="Copy light commands">Copy</button><code>$lightId = 'CHANGE_ME_LIGHT_ID'
 $zoneId = 'CHANGE_ME_ZONE_ID'
 pnpm dev -- lights classify $lightId indoor --home $homeId
 pnpm dev -- lights assign $lightId --zone $zoneId --home $homeId
@@ -353,52 +396,61 @@ pnpm dev -- lights list --home $homeId --json</code></div><small>Eligible backya
               <label class="run-done"><input type="checkbox" data-run-check="9"><span>Cameras and lights are commissioned.</span></label>
             </article>
 
-            <article id="run-panel-10" role="tabpanel" aria-labelledby="run-tab-10" data-run-panel="10" hidden>
-              <div class="panel-heading"><span>10 / REVIEW + OPERATE</span><h3>Validate in shadow, then activate the property route.</h3><p>Shadow computes decisions without physical commands. Activation is the final Owner action for a commissioned property.</p></div>
-              <div class="ordered-actions compact">
-                <div><b>1</b><span><strong>Property: inspect readiness in shadow.</strong><small>Lifecycle, edge/cameras, occupancy/uncertainty, every light Actual/Desired.</small></span></div>
-                <div><b>2</b><span><strong>Property only: resolve blockers; activate.</strong><small>Readiness derives from current world/runtime state.</small></span></div>
-                <div><b>3</b><span><strong>Property only: test shadow rollback.</strong><small>Verify commands stop; reactivate only intentionally.</small></span></div>
-                <div><b>4</b><span><strong>Open clients separately.</strong><small>Bare <code>pnpm dev</code>: arrows/Enter select, <kbd>Q</kbd> exits.</small></span></div>
-                <div><b>5</b><span><strong>Run verification gates separately.</strong><small>Verifier does not include rollout and may skip Docker, iOS, or real model golden.</small></span></div>
-                <div><b>6</b><span><strong>Stop without deleting volumes.</strong><small><code>--volumes</code> is an intentional destructive reset.</small></span></div>
+            <article id="run-panel-10" data-run-panel="10">
+              <div class="panel-heading"><span>10 / REVIEW + OPERATE</span><h3>Review the property in shadow mode</h3><p>Shadow computes decisions without physical commands. Activation is the final Owner action for a commissioned property.</p></div>
+              <aside class="run-note" data-only="desktop"><strong>Desktop-only route</strong><span>Keep the unpaired home in <code>draft</code>. Check status and open the dashboard, then stop the local services when you finish.</span></aside>
+              <div class="split-commands" data-only="desktop">
+                <div><p>WINDOWS POWERSHELL</p><div class="code-block"><button class="copy" data-copy="pnpm dev -- home status --home $homeId --json" aria-label="Copy Windows home status command">Copy</button><code>pnpm dev -- home status --home $homeId --json</code></div></div>
+                <div><p>MACOS / LINUX</p><div class="code-block"><button class="copy" data-copy="pnpm dev -- home status --home &quot;$HOME_ID&quot; --json" aria-label="Copy Unix home status command">Copy</button><code>pnpm dev -- home status --home "$HOME_ID" --json</code></div></div>
               </div>
-              <aside class="run-note"><strong>Desktop-only route</strong><span>An unpaired local-development home stays <code>draft</code>. Use the status/dashboard/verify/stop parts of this step; skip edge, camera, light, shadow, and activation commands.</span></aside>
-              <div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- home status --home $homeId --json&#10;pnpm dev -- edge status --home $homeId&#10;pnpm dev -- cameras list --home $homeId&#10;pnpm dev -- lights list --home $homeId&#10;pnpm dev -- occupancy list --home $homeId&#10;pnpm dev -- home activate --home $homeId&#10;pnpm dev -- home shadow --home $homeId" aria-label="Copy property review commands">COPY</button><code>pnpm dev -- home status --home $homeId --json
+              <div data-only="property">
+                <p class="kicker">Check readiness in shadow mode · Windows PowerShell</p>
+                <div class="code-block"><button class="copy" data-copy="pnpm dev -- home status --home $homeId --json&#10;pnpm dev -- edge status --home $homeId&#10;pnpm dev -- cameras list --home $homeId&#10;pnpm dev -- lights list --home $homeId&#10;pnpm dev -- occupancy list --home $homeId" aria-label="Copy read-only review commands">Copy</button><code>pnpm dev -- home status --home $homeId --json
 pnpm dev -- edge status --home $homeId
 pnpm dev -- cameras list --home $homeId
 pnpm dev -- lights list --home $homeId
-pnpm dev -- occupancy list --home $homeId
-pnpm dev -- home activate --home $homeId
-pnpm dev -- home shadow --home $homeId</code></div>
+pnpm dev -- occupancy list --home $homeId</code></div>
+                <aside class="run-note warning"><strong>Owner action</strong><span>Only activate after checking assignments, portals, calibration, and actual versus desired light states. Activation allows physical commands.</span></aside>
+                <div class="code-block"><button class="copy" data-copy="pnpm dev -- home activate --home $homeId" aria-label="Copy activation command">Copy</button><code>pnpm dev -- home activate --home $homeId</code></div>
+                <p class="panel-copy">Test rollback separately. Return to shadow mode to stop physical commands.</p>
+                <div class="code-block"><button class="copy" data-copy="pnpm dev -- home shadow --home $homeId" aria-label="Copy rollback command">Copy</button><code>pnpm dev -- home shadow --home $homeId</code></div>
+              </div>
               <div class="frontend-grid">
-                <div><span>CLI DASHBOARD</span><h4>Separate terminal</h4><div class="code-block run-command"><button class="copy" data-copy="pnpm dev" aria-label="Copy dashboard command">COPY</button><code>pnpm dev</code></div><p>Selected home, health, occupancy, all lights, actions.</p></div>
-                <div><span>NATIVE EDITOR</span><h4>Live 3D</h4><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- editor --home $homeId" aria-label="Copy editor command">COPY</button><code>pnpm dev -- editor --home $homeId</code></div><p>Matching revisions and transient overlays.</p></div>
-                <div><span>MOBILE</span><h4>Already running</h4><p>Matching lifecycle, cameras, occupancy, and all light states/timestamps.</p></div>
+                <div><span>CLI DASHBOARD</span><h4>Separate terminal</h4><div class="code-block run-command"><button class="copy" data-copy="pnpm dev" aria-label="Copy dashboard command">Copy</button><code>pnpm dev</code></div><p>Selected home, health, occupancy, all lights, actions.</p></div>
+                <div data-only="property"><span>NATIVE EDITOR</span><h4>Live 3D</h4><div class="code-block run-command"><button class="copy" data-copy="pnpm dev -- editor --home $homeId" aria-label="Copy editor command">Copy</button><code>pnpm dev -- editor --home $homeId</code></div><p>Matching revisions and transient overlays.</p></div>
+                <div data-only="property"><span>MOBILE</span><h4>Already running</h4><p>Matching lifecycle, cameras, occupancy, and all light states/timestamps.</p></div>
               </div>
               <div class="split-commands">
-                <div><p>VERIFY &middot; SEPARATE</p><div class="code-block run-command"><button class="copy" data-copy="pnpm run test:e2e:rollout&#10;./scripts/verify.ps1" aria-label="Copy verify commands">COPY</button><code>pnpm run test:e2e:rollout
+                <div><p>VERIFY &middot; SEPARATE</p><div class="code-block run-command"><button class="copy" data-copy="pnpm run test:e2e:rollout&#10;./scripts/verify.ps1" aria-label="Copy verify commands">Copy</button><code>pnpm run test:e2e:rollout
 ./scripts/verify.ps1</code></div><small><code>LUMEN_RTMO_GOLDEN_MODEL_PATH</code> enables real model golden evidence.</small></div>
-                <div><p>STOP &middot; KEEP DATA</p><div class="code-block run-command"><button class="copy" data-copy="docker compose -f server/docker-compose.yml down&#10;docker compose --env-file edge/.env -f edge/compose.yaml down" aria-label="Copy stop commands">COPY</button><code>docker compose -f server/docker-compose.yml down
-docker compose --env-file edge/.env -f edge/compose.yaml down</code></div></div>
+                <div data-only="desktop"><p>STOP &middot; KEEP DATA</p><div class="code-block"><button class="copy" data-copy="docker compose -f server/docker-compose.yml down" aria-label="Copy local stop command">Copy</button><code>docker compose -f server/docker-compose.yml down</code></div></div>
+                <div data-only="property"><p>STOP &middot; KEEP DATA</p><div class="code-block run-command"><button class="copy" data-copy="docker compose --env-file edge/.env -f edge/compose.yaml down" aria-label="Copy edge stop command">Copy</button><code>docker compose --env-file edge/.env -f edge/compose.yaml down</code></div></div>
               </div>
               <div class="env-table">
                 <div><span>LUMEN_RTMO_GOLDEN_MODEL_PATH</span><strong>Optional test input</strong><p>Verified real model; without it golden test skips.</p></div>
                 <div><span>NO_COLOR</span><strong>Optional CLI flag</strong><p>Stable color-free output in logs and non-TTY use.</p></div>
               </div>
-              <aside class="checkpoint"><span>FINISHED WHEN</span><p>Clients agree, rollback works, chosen verification gates pass with skips reported, and services are intentionally active or safely stopped.</p></aside>
+              <aside class="checkpoint"><span>FINISHED WHEN</span><p>Clients agree, verification passes, and services are running or stopped as intended. For a property, verify rollback before reactivating.</p></aside>
               <label class="run-done"><input type="checkbox" data-run-check="10"><span>The route is verified and safely operating or stopped.</span></label>
             </article>
+            <nav class="run-pager" aria-label="Step navigation">
+              <a class="button secondary" data-prev href="#run-local">Previous</a>
+              <a class="button primary" data-next href="#run-local">Next</a>
+            </nav>
           </div>
         </div>
       </section>
 
-      <section class="section light" id="quickstart">
-        <div class="section-number">01 / QUICK START</div>
+      <nav class="chapter-nav wrap" aria-label="Chapter navigation">
+        <a href="#library"><svg aria-hidden="true" class="icon"><use href="#i-back"/></svg>All chapters</a>
+        <a data-next-chapter href="#run-local"></a>
+      </nav>
+      <section class="section wrap" id="quickstart">
+        <div class="section-number">Chapter 01 / Install LumenSight</div>
         <div class="section-intro">
-          <h2>From installer<br>to a living world.</h2>
+          <h2>Install the desktop package</h2>
           <p>
-            Lumen is a production-shaped packaged application. Installers contain
+            The eight release packages include
             the private Node runtime, Commander/Ink CLI, native tools, and this
             prebuilt guide; operators do not need pnpm, CMake, vcpkg, or a compiler.
             The repository provides unsigned local package/update emulation, not
@@ -411,7 +463,7 @@ docker compose --env-file edge/.env -f edge/compose.yaml down</code></div></div>
             <p class="card-label">INSTALL THE APPLICATION</p>
             <h3>Use the package for this machine.</h3>
             <div class="code-block">
-              <button class="copy" data-copy="lumen" aria-label="Copy Lumen command">COPY</button>
+              <button class="copy" data-copy="lumen" aria-label="Copy Lumen command">Copy</button>
               <code>lumen</code>
             </div>
             <p>Choose the x64 or ARM64 <b>MSI</b> on Windows, <b>PKG</b> on macOS, or <b>DEB/RPM</b> on Linux. During local update emulation, packages come from the app-managed update-feed directory instead of the internet and are intentionally unsigned. Run <code>lumen</code> after installation to open the keyboard-friendly dashboard.</p>
@@ -421,7 +473,7 @@ docker compose --env-file edge/.env -f edge/compose.yaml down</code></div></div>
             <p class="card-label">VIEW THE WALKTHROUGH</p>
             <h3>Choose Guide.</h3>
             <div class="code-block pale">
-              <button class="copy" data-copy="Guide" aria-label="Copy guide action name">COPY</button>
+              <button class="copy" data-copy="Guide" aria-label="Copy guide action name">Copy</button>
               <code>Guide</code>
             </div>
             <p>Lumen serves this packaged guide only on <code>127.0.0.1</code>, opens it in your browser, and returns to the dashboard. A persistent green <code>● Guide running · address</code> indicator stays at the top while the site is active. Choose <code>Guide</code> again to reopen it or choose <code>Stop Guide</code> to stop it. If the usual port is busy, Lumen selects another one. CLI shutdown stops only guide and editor processes it owns.</p>
@@ -431,7 +483,7 @@ docker compose --env-file edge/.env -f edge/compose.yaml down</code></div></div>
             <p class="card-label">CHECK THE INSTALLATION</p>
             <h3>Inspect status or diagnostics.</h3>
             <div class="code-block">
-              <button class="copy" data-copy="lumen doctor" aria-label="Copy diagnostics command">COPY</button>
+              <button class="copy" data-copy="lumen doctor" aria-label="Copy diagnostics command">Copy</button>
               <code>lumen doctor</code>
             </div>
             <p><code>lumen status [--json]</code> reports the installed version and update state. <code>lumen doctor [--json]</code> inspects packaged native tools, the guide, private runtime, and local update source. The installed CLI never builds the source tree or installs developer dependencies.</p>
@@ -452,10 +504,10 @@ docker compose --env-file edge/.env -f edge/compose.yaml down</code></div></div>
         </div>
       </section>
 
-      <section class="section dark" id="managed">
-        <div class="section-number inverse">02 / MANAGED HOMES</div>
-        <div class="section-intro inverse">
-          <h2>One account.<br>Every property explicit.</h2>
+      <section class="section wrap" id="managed">
+        <div class="section-number">Chapter 02 / Managed homes</div>
+        <div class="section-intro">
+          <h2>Set up a managed home</h2>
           <p>
             LumenSight 0.9 adds a shared control plane and one Linux edge per
             property. The CLI, mobile app, and editor consume the same
@@ -463,7 +515,7 @@ docker compose --env-file edge/.env -f edge/compose.yaml down</code></div></div>
             decisions remain on the property.
           </p>
         </div>
-        <aside class="run-note"><strong>Installed-release reference</strong><span>The panels below use the packaged <code>lumen</code> launcher. In this source checkout, replace that prefix with <code>pnpm dev --</code>. The ten-gate runbook above is the canonical executable sequence.</span></aside>
+        <aside class="run-note"><strong>Installed-release reference</strong><span>The panels below use the packaged <code>lumen</code> launcher. In this source checkout, replace that prefix with <code>pnpm dev --</code>. Use the <a href="#run-local">setup checklist</a> for the full sequence.</span></aside>
         <div class="architecture-flow" aria-label="Managed property architecture">
           <article>
             <span>CHOOSE</span>
@@ -499,7 +551,7 @@ docker compose --env-file edge/.env -f edge/compose.yaml down</code></div></div>
             <p class="card-label">AUTHENTICATE + SELECT</p>
             <h3>Start from the home catalog.</h3>
             <div class="code-block">
-              <button class="copy" data-copy="lumen login&#10;lumen homes list" aria-label="Copy login and home-list commands">COPY</button>
+              <button class="copy" data-copy="lumen login&#10;lumen homes list" aria-label="Copy login and home-list commands">Copy</button>
               <code>lumen login
 lumen homes list</code>
             </div>
@@ -510,7 +562,7 @@ lumen homes list</code>
             <p class="card-label">CREATE + PAIR &middot; POSIX PACKAGE</p>
             <h3>Claim one edge for the property.</h3>
             <div class="code-block pale">
-              <button class="copy" data-copy="# Run create once, then replace both CHANGE_ME values before continuing&#10;lumen homes create --name &quot;Main property&quot; --json&#10;export HOME_ID=CHANGE_ME_HOME_ID_FROM_JSON&#10;export EDGE_ENDPOINT=https://CHANGE_ME_EDGE_HOST:7341&#10;lumen edge connect-local --token-stdin --home &quot;$HOME_ID&quot; --endpoint &quot;$EDGE_ENDPOINT&quot; &lt; /secure/edge-admin-token&#10;lumen edge home-assistant --config-stdin --home &quot;$HOME_ID&quot; &lt; /secure/ha.json" aria-label="Copy POSIX installed managed-home template">COPY</button>
+              <button class="copy" data-copy="# Run create once, then replace both CHANGE_ME values before continuing&#10;lumen homes create --name &quot;Main property&quot; --json&#10;export HOME_ID=CHANGE_ME_HOME_ID_FROM_JSON&#10;export EDGE_ENDPOINT=https://CHANGE_ME_EDGE_HOST:7341&#10;lumen edge connect-local --token-stdin --home &quot;$HOME_ID&quot; --endpoint &quot;$EDGE_ENDPOINT&quot; &lt; /secure/edge-admin-token&#10;lumen edge home-assistant --config-stdin --home &quot;$HOME_ID&quot; &lt; /secure/ha.json" aria-label="Copy POSIX installed managed-home template">Copy</button>
               <code># macOS/Linux installed-package template
 lumen homes create --name "Main property" --json
 export HOME_ID=CHANGE_ME_HOME_ID_FROM_JSON
@@ -528,15 +580,12 @@ lumen edge home-assistant --config-stdin --home "$HOME_ID" \
             <p class="card-label">REVIEW + ACTIVATE</p>
             <h3>Begin in shadow mode.</h3>
             <div class="code-block">
-              <button class="copy" data-copy="export HOME_ID=CHANGE_ME_HOME_ID&#10;lumen editor --home &quot;$HOME_ID&quot;&#10;lumen home shadow --home &quot;$HOME_ID&quot;&#10;lumen home activate --home &quot;$HOME_ID&quot;&#10;lumen home shadow --home &quot;$HOME_ID&quot;" aria-label="Copy managed editor and lifecycle template">COPY</button>
+              <button class="copy" data-copy="export HOME_ID=CHANGE_ME_HOME_ID&#10;lumen editor --home &quot;$HOME_ID&quot;" aria-label="Copy editor commands">Copy</button>
               <code>export HOME_ID=CHANGE_ME_HOME_ID
-lumen editor --home "$HOME_ID"
-lumen home shadow --home "$HOME_ID"
-lumen home activate --home "$HOME_ID"
-lumen home shadow --home "$HOME_ID"</code>
+lumen editor --home "$HOME_ID"</code>
             </div>
             <p>Open <b>Inspector → Managed Home Schema</b> to create and edit the property boundary, indoor/outdoor sections, directed portals, authored camera coverage, explicit Home Assistant fixture records, and light zones. Fixture mappings update both records atomically, and deleting a referenced record clears its dependent links in the same undoable transaction. Cameras never create fixtures or zones. Physical automation remains shadowed until an Owner confirms all managed fixtures, observed portals, and calibrated cameras.</p>
-            <p>New homes are <code>draft</code>, so the first <code>shadow</code> transition is required before activation. Activation is Owner-only and readiness-gated; the final <code>shadow</code> is the immediate physical-command rollback.</p>
+            <p>New homes start in <code>draft</code>. Enter <code>shadow</code> first. After reviewing readiness, the Owner can enable physical commands with <code>lumen home activate --home "$HOME_ID"</code>. Run <code>lumen home shadow --home "$HOME_ID"</code> to stop physical commands again.</p>
           </article>
         </div>
         <div class="target-map">
@@ -602,10 +651,10 @@ lumen home shadow --home "$HOME_ID"</code>
         </div>
       </section>
 
-      <section class="section dark" id="structure">
-        <div class="section-number inverse">03 / STRUCTURE</div>
-        <div class="section-intro inverse">
-          <h2>Small cores.<br>Hard boundaries.</h2>
+      <section class="section wrap" id="structure">
+        <div class="section-number">Chapter 03 / Architecture</div>
+        <div class="section-intro">
+          <h2>How the system fits together</h2>
           <p>
             Performance-sensitive paths are C++. The deterministic core never reads
             a clock or camera and never opens a socket. Everything uncertain arrives
@@ -664,10 +713,10 @@ lumen home shadow --home "$HOME_ID"</code>
         </div>
       </section>
 
-      <section class="section warm" id="world-model">
-        <div class="section-number">04 / WORLD MODEL</div>
+      <section class="section wrap" id="world-model">
+        <div class="section-number">Chapter 04 / World model</div>
         <div class="section-intro">
-          <h2>A world without floors.</h2>
+          <h2>A world without floors</h2>
           <p>
             “First floor” and “second floor” are useful human labels, not geometry.
             Light Engine stores positions, occupied volume, surfaces, and behaviors.
@@ -677,13 +726,7 @@ lumen home shadow --home "$HOME_ID"</code>
         <div class="world-principle">
           <div class="principle-visual">
             <canvas class="principle-webgl" data-principle-canvas aria-label="Three-dimensional Y-up coordinate system with surfaces at independent elevations"></canvas>
-            <div class="axis y"><span>+Y</span></div>
-            <div class="axis x"><span>+X</span></div>
-            <div class="axis z"><span>+Z</span></div>
-            <div class="floating-sheet first"></div>
-            <div class="floating-sheet second"></div>
-            <div class="floating-sheet third"></div>
-            <div class="origin">0,0,0</div>
+            <p class="principle-fallback" hidden>Y measures elevation. The three surfaces sit at 0.65 m, 1.85 m, and 3.05 m.</p>
           </div>
           <div class="principle-copy">
             <p class="kicker">THE INVARIANT</p>
@@ -724,10 +767,10 @@ lumen home shadow --home "$HOME_ID"</code>
         </div>
       </section>
 
-      <section class="section light" id="capture">
-        <div class="section-number">05 / CAPTURE + RECONSTRUCTION</div>
+      <section class="section wrap" id="capture">
+        <div class="section-number">Chapter 05 / Reconstruction</div>
         <div class="section-intro">
-          <h2>Images become evidence,<br>not unquestioned truth.</h2>
+          <h2>Reconstruct a room</h2>
           <p>
             A quality-first walkthrough produces previews while it works, but only
             commits geometry after pose, time, confidence, and viewpoint evidence
@@ -756,7 +799,7 @@ lumen home shadow --home "$HOME_ID"</code>
             <span class="status-chip">HIGH CONFIDENCE AUTO-APPLY</span>
           </div>
           <div class="policy-body">
-            <div class="gauge"><i style="--value: 97%"></i><strong>0.97</strong><span>CONFIDENCE</span></div>
+            <div class="gauge"><i></i><strong>0.97</strong><span>CONFIDENCE</span></div>
             <div class="evidence">
               <p><span>30 / 30</span> qualified frames</p>
               <p><span>3.2 s</span> evidence duration</p>
@@ -773,15 +816,15 @@ lumen home shadow --home "$HOME_ID"</code>
         </div>
         <div class="clutter-note">
           <span class="pencil" aria-hidden="true"></span>
-          <div><p class="kicker">ELEGANT SELECTIVITY</p><h3>A pencil can remain a pencil—not 4,000 precious voxels.</h3></div>
+          <div><p class="kicker">CLUTTER FILTER</p><h3>Filter out incidental objects.</h3></div>
           <p>Small incidental components are suppressed unless persistent, structural, or explicitly locked. Large thin structure is preserved separately.</p>
         </div>
       </section>
 
-      <section class="section mobile-section" id="mobile">
-        <div class="section-number inverse">06 / MOBILE CAPTURE</div>
-        <div class="section-intro inverse">
-          <h2>Walk the room.<br>Keep every frame.</h2>
+      <section class="section wrap" id="mobile">
+        <div class="section-number">Chapter 06 / Mobile mapping</div>
+        <div class="section-intro">
+          <h2>Map with your phone</h2>
           <p>
             The app authenticates to the selected home, pairs directly with its
             HTTPS edge, guides a slow pass, and keeps encrypted full-quality
@@ -798,7 +841,7 @@ lumen home shadow --home "$HOME_ID"</code>
                 <div class="mobile-appbar">
                   <span class="mobile-app-icon" aria-hidden="true">LE</span>
                   <span><strong>LIGHT ENGINE</strong><small>GUIDED SPATIAL CAPTURE</small></span>
-                  <button class="network-toggle" type="button" data-mobile-network aria-pressed="false" aria-label="Simulate network state">
+                  <button class="network-toggle" type="button" data-mobile-network aria-pressed="false" title="Simulate a network outage">
                     <span aria-hidden="true">●</span><b>PAIRED</b>
                   </button>
                 </div>
@@ -852,56 +895,29 @@ lumen home shadow --home "$HOME_ID"</code>
         </div>
       </section>
 
-      <section class="section editor-section" id="editor">
-        <div class="section-number inverse">07 / CREATIVE EDITOR</div>
-        <div class="section-intro inverse">
-          <h2>Advanced creative mode,<br>with engineering memory.</h2>
-          <p>
-            Open the complete rectangular starter home from the traditional File
-            menu, then shape, organize, simulate, and save it. Mesh creation, voxel
-            edits, component changes, and ML patches are transactions. Camera flight
-            and FOV remain responsive view state. SDL3 and Dear ImGui provide the
-            same graphical shell on Windows, Linux, and macOS.
-          </p>
-          <p>
-            From source, use <code>pnpm dev -- editor --home $homeId</code>; an
-            installed release uses <code>lumen editor --home &lt;id&gt;</code>.
-            Credentials come from
-            platform-secure storage rather than argv. Live anonymous tracks,
-            camera frustums and health, confirmed or blind sections, occupancy
-            counts, activation reasons, and fixture Actual/Desired state are
-            immutable overlays. They never dirty the world. The protected
-            per-home local-edge binding is the authoritative read/save path;
-            a cloud snapshot is a read-only fallback, and the home is read-only
-            whenever that active edge is unavailable.
-          </p>
-          <p>
-            A save carries the expected world revision and an idempotency key
-            to the local edge. The edge validates and activates the bundle,
-            advances the optimistic revision, persists its offline outbox, and
-            commits through the edge-scoped cloud endpoint. Offline commits
-            report <code>cloud_sync=queued</code> and retry on reconnect. A
-            direct authorized user cloud PUT is fenced with
-            <code>409 active_edge_required</code>.
-          </p>
+      <section class="section wrap" id="editor">
+        <div class="section-number">Chapter 07 / Spatial editor</div>
+        <div class="section-intro">
+          <h2>Spatial editor</h2>
+          <p>Switch between Layout, Path, and Live State to explore a sample room. Drag to orbit and use the wheel to zoom.</p>
         </div>
-        <div class="editor-window" data-editor-view="layout" aria-label="Interactive mockup of the native Light Engine spatial editor. Use the Layout, Path, and Live state controls to inspect one focused workflow at a time.">
+        <div class="editor-window" role="group" data-editor-view="layout" aria-label="Interactive mockup of the native Light Engine spatial editor. Use the Layout, Path, and Live state controls to inspect one focused workflow at a time.">
           <div class="editor-titlebar">
             <span class="mini-brand">LE</span>
             <span>SPATIAL TWIN / CREATIVE EDITOR</span>
             <div class="editor-tools"><b class="active-tool" data-editor-tool="select">1 SELECT</b><b>2 ADD</b><b>3 ERASE</b><b>4 PAINT</b><b>5 COMPONENT</b><b>6 ZONE</b><b>7 KNIFE</b><b data-editor-tool="path">8 PATH</b></div>
           </div>
           <div class="editor-tourbar">
-            <span>FOCUSED SCENE</span>
+
             <div role="tablist" aria-label="Editor illustration views">
               <button id="editor-view-layout" type="button" role="tab" aria-selected="true" aria-controls="editor-scene" tabindex="0" data-editor-view-button="layout">LAYOUT</button>
               <button id="editor-view-path" type="button" role="tab" aria-selected="false" aria-controls="editor-scene" tabindex="-1" data-editor-view-button="path">PATH</button>
               <button id="editor-view-runtime" type="button" role="tab" aria-selected="false" aria-controls="editor-scene" tabindex="-1" data-editor-view-button="runtime">LIVE STATE</button>
             </div>
-            <p data-editor-tour-copy>Shape one selected object in a coherent room.</p>
+            <p data-editor-tour-copy>Inspect the selected table and its axes.</p>
           </div>
           <div class="editor-body">
-            <div class="editor-scene" id="editor-scene" role="tabpanel" aria-labelledby="editor-view-layout">
+            <div class="editor-scene" id="editor-scene" tabindex="0" role="tabpanel" aria-labelledby="editor-view-layout">
               <canvas class="editor-webgl" data-editor-canvas aria-label="Interactive WebGL model of a calibrated room, camera, furniture, light zone, person path, and live occupancy state"></canvas>
               <div class="webgl-fallback" data-webgl-fallback hidden>
                 <strong>3D VIEW UNAVAILABLE</strong>
@@ -914,51 +930,7 @@ lumen home shadow --home "$HOME_ID"</code>
               <div class="scene-chip track-chip"><span>TRACK 7</span><b>0.96 CONFIDENCE</b></div>
               <div class="viewport-readout" data-viewport-readout>SELECT · LOW TABLE · 1.20 × 0.70 × 0.45 M</div>
               <div class="viewport-controls">DRAG TO ORBIT · WHEEL TO ZOOM</div>
-              <div class="editor-grid"></div>
-              <div class="editor-sheet"></div>
-              <div class="editor-wall a"></div>
-              <div class="editor-wall b"></div>
-              <div class="editor-ceiling-line"></div>
-              <div class="editor-door"><i></i><span>STUDIO DOOR</span></div>
-              <div class="editor-window-panel"><i></i><span>EAST WINDOW</span></div>
-              <div class="editor-camera"><i></i><span>CAM 02 · ONLINE</span></div>
-              <div class="editor-zone-on"><i></i><span>LIGHT ON · LIVING</span></div>
-              <div class="editor-furniture"><span>LOW TABLE</span></div>
-              <div class="person-path" aria-hidden="true">
-                <span class="path-segment segment-a"></span>
-                <span class="path-segment segment-b"></span>
-                <i class="path-density density-a1"></i>
-                <i class="path-density density-a2"></i>
-                <i class="path-density density-a3"></i>
-                <i class="path-density density-b1"></i>
-                <i class="path-density density-b2"></i>
-                <i class="path-density density-b3"></i>
-                <i class="path-density density-b4"></i>
-                <i class="path-density density-b5"></i>
-                <span class="path-waypoint waypoint-a">1</span>
-                <span class="path-waypoint waypoint-b">2</span>
-                <span class="path-waypoint waypoint-c">3</span>
-                <span class="gaze-arrow gaze-a">GAZE</span>
-                <span class="gaze-arrow gaze-b">GAZE</span>
-                <span class="gaze-arrow gaze-c">GAZE</span>
-              </div>
-              <div class="runtime-person" aria-hidden="true"><i></i><i></i><span>TRACK 7 · 0.96</span></div>
-              <div class="runtime-card occupancy-card"><span>LIVING / CONFIRMED</span><strong>1 PERSON</strong></div>
-              <div class="runtime-card light-card"><span>CEILING GROUP</span><strong>ACTUAL ON · DESIRED ON</strong></div>
-              <div class="selection-box"></div>
-              <div class="selection-vertex one"></div>
-              <div class="selection-vertex two"></div>
-              <div class="selection-vertex three"></div>
-              <div class="selection-vertex four"></div>
-              <div class="transform-gizmo" aria-hidden="true">
-                <span class="gizmo-axis gizmo-x" data-axis="X"></span>
-                <span class="gizmo-axis gizmo-y" data-axis="Y"></span>
-                <span class="gizmo-axis gizmo-z" data-axis="Z"></span>
-                <i></i>
-              </div>
-              <div class="snap-readout">MOVE · XZ PLANE · 0.40 M</div>
-              <div class="scene-compass" aria-hidden="true"><i></i><span>N</span></div>
-              <div class="scene-label">GROUND PLANE · Y 0.00 M</div>
+              <button class="reset-camera" title="Reset camera" hidden>Reset view</button>
             </div>
             <aside class="editor-inspector">
               <div data-editor-inspector="layout">
@@ -983,7 +955,7 @@ lumen home shadow --home "$HOME_ID"</code>
                   <span>SIZE</span><b>1.20 / 0.45 / 0.70 M</b>
                   <span>SNAP</span><b>XZ PLANE / 0.10 M</b>
                 </div>
-                <p class="inspector-readout">READY · DRAG A LABELED AXIS</p>
+                <p class="inspector-readout">X / Y / Z · MOVE</p>
               </div>
               <div data-editor-inspector="path" hidden>
                 <p>PATH INSPECTOR</p>
@@ -1035,18 +1007,38 @@ lumen home shadow --home "$HOME_ID"</code>
               </div>
             </aside>
           </div>
-          <div class="timeline" aria-label="Deterministic person path timeline">
-            <button aria-label="Reset timeline">|◀</button>
-            <button aria-label="Previous keyframe">◀|</button>
-            <button class="play-control" aria-label="Play or pause timeline">▶ / II</button>
-            <button aria-label="Step one virtual frame">+1 STEP</button>
-            <button aria-label="Next keyframe">|▶</button>
-            <div class="timeline-track" aria-label="Timeline scrubber"><i style="left: 42%"></i><b style="left: 0%"></b><b style="left: 50%"></b><b style="left: 100%"></b></div>
-            <span class="timeline-time">00:01.000 / 00:02.000</span>
-            <span class="timeline-rates">0.25x · 0.5x · <b>1x</b> · 2x · 4x</span>
-          </div>
-          <div class="editor-status"><span>WORLD SPACE · RIGHT-HANDED · Y-UP</span><span>60 FPS</span><span>SIMULATION PAUSED</span></div>
+          <div class="editor-status"><span>Sample scene · Y-up</span><span>Layout, paths, and live overlays</span></div>
         </div>
+        <details class="editor-detail"><summary>Opening, saving, and synchronizing a home</summary>
+          <p>
+            Open the complete rectangular starter home from the traditional File
+            menu, then shape, organize, simulate, and save it. Mesh creation, voxel
+            edits, component changes, and ML patches are transactions. Camera flight
+            and FOV remain responsive view state. SDL3 and Dear ImGui provide the
+            same graphical shell on Windows, Linux, and macOS.
+          </p>
+          <p>
+            From source, use <code>pnpm dev -- editor --home $homeId</code>; an
+            installed release uses <code>lumen editor --home &lt;id&gt;</code>.
+            Credentials come from
+            platform-secure storage rather than argv. Live anonymous tracks,
+            camera frustums and health, confirmed or blind sections, occupancy
+            counts, activation reasons, and fixture Actual/Desired state are
+            immutable overlays. They never dirty the world. The protected
+            per-home local-edge binding is the authoritative read/save path;
+            a cloud snapshot is a read-only fallback, and the home is read-only
+            whenever that active edge is unavailable.
+          </p>
+          <p>
+            A save carries the expected world revision and an idempotency key
+            to the local edge. The edge validates and activates the bundle,
+            advances the optimistic revision, persists its offline outbox, and
+            commits through the edge-scoped cloud endpoint. Offline commits
+            report <code>cloud_sync=queued</code> and retry on reconnect. A
+            direct authorized user cloud PUT is fenced with
+            <code>409 active_edge_required</code>.
+          </p>
+        </details>
         <div class="editor-features">
           <article><span>BUILD</span><h3>The GPU keeps solid geometry fast.</h3><p>Box, Wall, Slab, Sphere, Cylinder, and Cone faces are filled and opaque. Vulkan 1.1 uses volk and VMA to upload camera-relative floats for grid, face, and constant-width edge batches only when they change. Adjustable render scale and MSAA control GPU fill cost while ImGui stays at native DPI. Windows and Linux use the installed Vulkan driver; macOS uses an installed MoltenVK runtime over Metal. Missing Vulkan or device loss falls back to the portable SDL/software renderer.</p></article>
           <article><span>BEHAVE</span><h3>People follow authored routes.</h3><p>Detected PERSON entities use a simple head, torso, arms, and legs. Numbered person keyframes program position and gaze. Fixed-time diamonds form a density plot: closer, warmer marks mean slower movement. The sampled pose drives the same visibility and light-state pipeline.</p></article>
@@ -1119,12 +1111,15 @@ lumen home shadow --home "$HOME_ID"</code>
         </div>
       </section>
 
-      <section class="section warm" id="commands">
-        <div class="section-number">08 / COMMAND MAP</div>
+      <section class="section wrap" id="commands">
+        <div class="section-number">Chapter 08 / Keyboard shortcuts</div>
         <div class="section-intro">
-          <h2>Fast hands.<br>Clear intent.</h2>
-          <p>The default bindings favor familiar 3D-editor muscle memory. Movement keys are reconciled after menu and toolbar interactions, preventing latched camera velocity. Horizontal FOV remains constant as the window widens, reducing vertical coverage without stretching the world. Filled objects and camera-following XY, XZ, and YZ grids are clipped against the complete camera frustum; a surface touching the camera uses a clipped translucent overlay.</p>
+          <h2>Keyboard shortcuts</h2>
+          <p>Find a native editor command by key or action.</p>
         </div>
+        <details><summary>Camera movement and rendering</summary><p>Movement keys are reconciled after menu and toolbar interactions, preventing latched camera velocity. Horizontal FOV remains constant as the window widens, reducing vertical coverage without stretching the world. Filled objects and camera-following XY, XZ, and YZ grids are clipped against the complete camera frustum; a surface touching the camera uses a clipped translucent overlay.</p></details>
+        <label class="shortcut-filter"><svg aria-hidden="true" class="icon"><use href="#i-search"/></svg><input type="search" placeholder="Filter shortcuts by key or action" aria-label="Filter shortcuts"></label>
+        <p class="shortcut-status" role="status"></p>
         <div class="key-map">
           <div class="movement-keys" role="img" aria-label="Camera movement keys: W forward, A left, S back, D right, Q down, and E up">
             <span class="key q">Q<small>DOWN</small></span>
@@ -1150,10 +1145,10 @@ lumen home shadow --home "$HOME_ID"</code>
         <p class="context-note"><strong>The editor legend is contextual.</strong> Navigation remains available, but selection, transform, snap, Delete, and Extrude entries appear only when the active tool, mode, and selection make them valid.</p>
       </section>
 
-      <section class="section light" id="simulation">
-        <div class="section-number">09 / HARDWARE-FREE SIMULATION</div>
+      <section class="section wrap" id="simulation">
+        <div class="section-number">Chapter 09 / Simulation</div>
         <div class="section-intro">
-          <h2>Inject the event<br>where it matters.</h2>
+          <h2>Simulate without hardware</h2>
           <p>
             Test a raw frame, an inference result, a reconstruction proposal, a
             camera move, a door state, a programmable person's position and gaze,
@@ -1208,16 +1203,16 @@ at 175ms expect light=above:on command=above:on</code></pre>
         <div class="scenario-run">
           <div><p class="kicker">RUN IT</p><h3>Every <code>.sim</code> file is a CTest case.</h3></div>
           <div class="code-block">
-            <button class="copy" data-copy="./build/managed/debug/lumen_sim.exe scenarios/05_continuous_space.sim --trace work/sheet.jsonl" aria-label="Copy trace command">COPY</button>
+            <button class="copy" data-copy="./build/managed/debug/lumen_sim.exe scenarios/05_continuous_space.sim --trace work/sheet.jsonl" aria-label="Copy trace command">Copy</button>
             <code>./build/managed/debug/lumen_sim.exe scenarios/05_continuous_space.sim --trace work/sheet.jsonl</code>
           </div>
         </div>
       </section>
 
-      <section class="section dark" id="operations">
-        <div class="section-number inverse">10 / OPERATIONS</div>
-        <div class="section-intro inverse">
-          <h2>Local by default.<br>Explicit at every boundary.</h2>
+      <section class="section wrap" id="operations">
+        <div class="section-number">Chapter 10 / Operations & privacy</div>
+        <div class="section-intro">
+          <h2>Operations & privacy</h2>
           <p>
             Raw camera video stays on the property. A phone maps directly to its
             paired local edge. Only an Owner-enabled camera may use
@@ -1228,12 +1223,12 @@ at 175ms expect light=above:on command=above:on</code></pre>
         <div class="operations-grid">
           <article>
             <span>LOCAL FIRST</span>
-            <h3>Frames do not wander.</h3>
+            <h3>Keep raw frames local.</h3>
             <p>Camera URLs, passwords, Home Assistant tokens, raw frames, device private keys, occupancy tokens, and actual telemetry never enter a project, command line, cloud log, or trace.</p>
           </article>
           <article>
             <span>RESUMABLE</span>
-            <h3>A network failure is boring.</h3>
+            <h3>Recover from a disconnect.</h3>
             <p>The phone keeps encrypted frames until exact frame/sequence/chunk acknowledgement. The edge stores checkpoints, a command ledger, and an offline outbox, then resumes without replaying stale manual commands.</p>
           </article>
           <article>
@@ -1243,7 +1238,7 @@ at 175ms expect light=above:on command=above:on</code></pre>
           </article>
           <article>
             <span>OBSERVABLE</span>
-            <h3>Every decision has a reason.</h3>
+            <h3>Trace a lighting decision.</h3>
             <p>Rejected observations, camera health, confirmed/uncertain counts, activation reasons, desired/reported lights, revisions, commands, and adapter retries remain inspectable without storing images.</p>
           </article>
         </div>
@@ -1263,14 +1258,9 @@ at 175ms expect light=above:on command=above:on</code></pre>
         </div>
       </section>
     </main>
-
-    <footer>
-      <a class="brand footer-brand" href="#top">
-        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span><strong>LIGHT ENGINE</strong><small>ROBUST BY CONTRACT</small></span>
-      </a>
-      <p>Continuous spatial twin · deterministic visibility · hardware-free confidence</p>
-      <a href="#top">Back to top ↑</a>
+    <footer class="wrap">
+      <a href="#top">LumenSight · v0.9.0</a>
+      <a href="#library">Guide reference ↑</a>
     </footer>
 
     <template id="scenario-sheet"><code>world min=-10,-10,-10 max=10,10,10

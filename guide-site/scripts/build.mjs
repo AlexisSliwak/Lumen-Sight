@@ -7,7 +7,7 @@ await rm(dist, { recursive: true, force: true });
 await mkdir(dist, { recursive: true });
 await mkdir(new URL("vendor/", dist), { recursive: true });
 await Promise.all(
-  ["index.html", "styles.css", "app.js"].map((name) =>
+  ["index.html", "styles.css", "app.js", "models.js"].map((name) =>
     cp(new URL(name, root), new URL(name, dist)),
   ),
 );
@@ -21,24 +21,34 @@ await cp(
 );
 await cp(new URL("public/", root), dist, { recursive: true });
 
-const [html, css, script, threeModule, threeCore, socialCard] = await Promise.all([
+const [html, css, script, models, threeModule, threeCore] = await Promise.all([
   readFile(new URL("index.html", root), "utf8"),
   readFile(new URL("styles.css", root), "utf8"),
   readFile(new URL("app.js", root), "utf8"),
+  readFile(new URL("models.js", root), "utf8"),
   readFile(new URL("node_modules/three/build/three.module.min.js", root), "utf8"),
   readFile(new URL("node_modules/three/build/three.core.min.js", root), "utf8"),
-  readFile(new URL("public/og-v2.png", root)),
 ]);
 const textRoutes = [
   ["/", ["text/html; charset=utf-8", html]],
   ["/index.html", ["text/html; charset=utf-8", html]],
   ["/styles.css", ["text/css; charset=utf-8", css]],
   ["/app.js", ["text/javascript; charset=utf-8", script]],
+  ["/models.js", ["text/javascript; charset=utf-8", models]],
   ["/vendor/three.module.min.js", ["text/javascript; charset=utf-8", threeModule]],
   ["/vendor/three.core.min.js", ["text/javascript; charset=utf-8", threeCore]],
 ];
+const assetRoutes = await Promise.all([
+  ["og-v2.png", "image/png"],
+  ["apartment.webp", "image/webp"],
+  ["manrope.woff2", "font/woff2"],
+  ["manrope-LICENSE.txt", "text/plain; charset=utf-8"],
+].map(async ([name, type]) => {
+  const file = await readFile(new URL("public/" + name, root));
+  return ["/" + name, [type, file.toString("base64")]];
+}));
 const worker = `const TEXT_ROUTES = new Map(${JSON.stringify(textRoutes)});
-const SOCIAL_CARD = ${JSON.stringify(socialCard.toString("base64"))};
+const ASSET_ROUTES = new Map(${JSON.stringify(assetRoutes)});
 const securityHeaders = {
   "Content-Security-Policy": "default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
   "Referrer-Policy": "no-referrer",
@@ -55,15 +65,17 @@ export default {
         headers: { ...securityHeaders, "Content-Type": contentType },
       });
     }
-    if (pathname === "/og-v2.png") {
-      const bytes = Uint8Array.from(atob(SOCIAL_CARD), (character) =>
+    const asset = ASSET_ROUTES.get(pathname);
+    if (asset) {
+      const [type, base64] = asset;
+      const bytes = Uint8Array.from(atob(base64), (character) =>
         character.charCodeAt(0),
       );
       return new Response(request.method === "HEAD" ? null : bytes, {
         headers: {
           ...securityHeaders,
           "Cache-Control": "public, max-age=86400",
-          "Content-Type": "image/png",
+          "Content-Type": type,
         },
       });
     }
