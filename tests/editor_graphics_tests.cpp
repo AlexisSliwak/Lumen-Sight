@@ -82,10 +82,10 @@ void testAdapterRankingAndSelection() {
         ranked == std::vector<std::size_t>({2, 1, 0, 3}),
         "ranking should prefer type, memory, then stable identity");
     require(
-        lumen::selectGraphicsAdapter(capabilities, "integrated") == 0,
+        lumen::selectGraphicsAdapter(capabilities, "integrated") == 0U,
         "an eligible explicit UUID should win");
     require(
-        lumen::selectGraphicsAdapter(capabilities, "missing") == 2,
+        lumen::selectGraphicsAdapter(capabilities, "missing") == 2U,
         "a missing UUID should fall back to the best device");
 }
 
@@ -127,7 +127,7 @@ void testNormalizationAndFallbacks() {
     require(
         normalized.effective.backend == lumen::GraphicsBackend::Vulkan
             && normalized.effective.gpuUuid == "gpu"
-            && normalized.adapterIndex == 0,
+            && normalized.adapterIndex == 0U,
         "normalization should recover a missing saved GPU");
     require(
         normalized.effective.presentation
@@ -166,15 +166,15 @@ void testFrameCapResolution() {
     lumen::GraphicsPreferences preferences;
     preferences.frameCap = lumen::GraphicsFrameCap::Display;
     require(
-        lumen::resolveFrameCap(preferences, 165) == 165,
+        lumen::resolveFrameCap(preferences, 165) == 165U,
         "display cap should follow the current monitor");
     require(
-        lumen::resolveFrameCap(preferences, 0) == 60,
+        lumen::resolveFrameCap(preferences, 0) == 60U,
         "unknown display rate should have a safe pacing default");
     preferences.frameCap = lumen::GraphicsFrameCap::Custom;
     preferences.customFrameCap = 500;
     require(
-        lumen::resolveFrameCap(preferences, 60) == 360,
+        lumen::resolveFrameCap(preferences, 60) == 360U,
         "custom caps should be clamped");
     preferences.frameCap = lumen::GraphicsFrameCap::Unlimited;
     require(
