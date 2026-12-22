@@ -42,6 +42,14 @@
         },
         "volk",
         "vulkan",
+        {
+          "name": "vulkan-loader",
+          "platform": "linux",
+          "features": [
+            "wayland",
+            "xlib"
+          ]
+        },
         "vulkan-memory-allocator"
       ]
     }
