@@ -1,5 +1,7 @@
 #include "lumen/editor_app.hpp"
 
+#include "detail/filesystem_path.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cctype>
@@ -853,11 +855,7 @@ std::string EditorApplication::windowTitle() const {
         title << (isRecoveredDraft() ? "Recovered draft" : "Demo home");
     } else {
         try {
-            const std::u8string filename =
-                projectPath_.filename().u8string();
-            title.write(
-                reinterpret_cast<const char*>(filename.data()),
-                static_cast<std::streamsize>(filename.size()));
+            title << detail::pathToUtf8(projectPath_.filename());
         } catch (const std::filesystem::filesystem_error&) {
             title << "Layout";
         }
@@ -1047,26 +1045,21 @@ bool EditorApplication::openProject(const std::filesystem::path& path) {
         const std::uint32_t schema =
             WorldProjectStore::schemaVersion(path);
         if (schema < 3U) {
-            const std::filesystem::path parent =
-                path.parent_path();
-            const std::string extension =
-                path.extension().string();
-            const std::string base = extension.empty()
-                ? path.filename().string()
-                : path.stem().string();
+            const auto base = path.parent_path() / path.stem();
+            const auto extension = path.extension();
             std::size_t suffix = 1;
             do {
                 const std::string discriminator =
                     suffix == 1
                     ? "-v3"
                     : "-v3-" + std::to_string(suffix);
-                openedPath = parent
-                    / (base + discriminator + extension);
+                openedPath = detail::withSuffix(base, discriminator);
+                openedPath += extension;
                 ++suffix;
             } while (
                 std::filesystem::exists(openedPath)
                 || std::filesystem::exists(
-                    openedPath.string() + ".importing"));
+                    detail::withSuffix(openedPath, ".importing")));
             WorldProjectStore::importAsV3(path, openedPath);
             importedFrom = path;
         }

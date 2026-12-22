@@ -520,7 +520,7 @@ void testLightZonesAndDensityPathsAreExplicitlyVisualized() {
         "every programmed position keyframe should have a viewport label");
 }
 
-void testWindowTitleUsesUtf8ProjectName() {
+void testUnicodeProjectRoundTrip() {
     lumen::EditorApplication application;
     const std::u8string projectName =
         u8"lumen-\u706f-\U0001f4a1.lumenworld";
@@ -538,7 +538,19 @@ void testWindowTitleUsesUtf8ProjectName() {
     require(
         application.windowTitle().find(utf8Name) != std::string::npos,
         "the window title should preserve a UTF-8 project name");
+    static_cast<void>(application.store().apply({
+        "edit", "test", 0, {lumen::SetLabelEdit{"note", "updated"}},
+    }));
+    require(application.saveProject(), "the Unicode-named project should update");
+    lumen::EditorApplication reopened;
+    require(reopened.openProject(projectPath)
+                && reopened.snapshot().world->labels.at("note") == "updated"
+                && reopened.windowTitle().find(utf8Name) != std::string::npos,
+            "the edited project should reopen with its original UTF-8 name");
     std::filesystem::remove_all(projectPath);
+    require(!reopened.openProject(projectPath)
+                && reopened.lastError().find(utf8Name) != std::string::npos,
+            "a missing project error should preserve the UTF-8 name");
 }
 
 void testManagedTargetRejectsSecretsAndIncompleteRouting() {
@@ -916,15 +928,10 @@ void testManagedSchemaRecordsAreFirstClassEditorTransactions() {
 }
 
 void testOpeningLegacyProjectImportsSeparateV3Copy() {
-    const std::filesystem::path source =
-        std::filesystem::temp_directory_path()
-        / "lumen_editor_legacy_open.lumenworld";
-    const std::filesystem::path expectedCopy =
-        std::filesystem::temp_directory_path()
-        / "lumen_editor_legacy_open-v3.lumenworld";
-    const std::filesystem::path collisionCopy =
-        std::filesystem::temp_directory_path()
-        / "lumen_editor_legacy_open-v3-2.lumenworld";
+    const auto root = std::filesystem::temp_directory_path();
+    const auto source = root / u8"lumen_editor_legacy_open-\u706f.lumenworld";
+    const auto expectedCopy = root / u8"lumen_editor_legacy_open-\u706f-v3.lumenworld";
+    const auto collisionCopy = root / u8"lumen_editor_legacy_open-\u706f-v3-2.lumenworld";
     std::error_code ignored;
     std::filesystem::remove_all(source, ignored);
     std::filesystem::remove_all(expectedCopy, ignored);
@@ -1003,7 +1010,7 @@ int main() {
         testHiddenObjectsRemainTranslucentReferences();
         testComponentHighlightsAreDerivedFromSelectedVertices();
         testLightZonesAndDensityPathsAreExplicitlyVisualized();
-        testWindowTitleUsesUtf8ProjectName();
+        testUnicodeProjectRoundTrip();
         testManagedTargetRejectsSecretsAndIncompleteRouting();
         testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld();
         testManagedSchemaRecordsAreFirstClassEditorTransactions();
