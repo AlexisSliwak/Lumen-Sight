@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -170,6 +171,8 @@ struct EditorOverlayCommand {
     float thickness{1.0F};
     EditorRgba color;
     std::string text;
+    std::string anchorObject{};
+    bool pathKey{};
 };
 
 struct EditorSceneFrame {
@@ -202,6 +205,19 @@ struct EditorPickResult {
     double distance{};
 };
 
+// The adapter supplies monotonic milliseconds and owns the single background writer.
+// Identity matters because an undo followed by a different edit can reuse a revision.
+class DraftSchedule {
+public:
+    [[nodiscard]] bool due(const WorldSnapshot& snapshot, std::uint64_t nowMs);
+
+private:
+    std::weak_ptr<const SpatialWorld> observed_;
+    std::weak_ptr<const SpatialWorld> submitted_;
+    std::optional<std::uint64_t> firstChange_;
+    std::uint64_t changedAt_{};
+};
+
 // Platform-neutral state and command boundary for the graphical editor. It is
 // intentionally outside lumen_core: timing, windows, devices, and dialogs stay
 // in the shell, while this class only consumes explicit elapsed time and input.
@@ -222,6 +238,7 @@ public:
     [[nodiscard]] const std::optional<std::filesystem::path>&
         legacyImportSource() const;
     [[nodiscard]] bool dirty() const;
+    [[nodiscard]] bool isRecoveredDraft() const { return !savedWorld_; }
     [[nodiscard]] std::string windowTitle() const;
     [[nodiscard]] const std::string& lastError() const;
 
@@ -244,7 +261,12 @@ public:
     void setRuntimeConnectivity(bool cloudReachable, bool edgeReachable);
 
     void newDefaultHome();
+    [[nodiscard]] bool canAddSampleWalk() const;
+    void addSampleWalk();
     [[nodiscard]] bool openProject(const std::filesystem::path& path);
+    // Drafts leave both the original project path and its saved state unchanged.
+    [[nodiscard]] bool saveDraft(const std::filesystem::path& path);
+    [[nodiscard]] bool recoverDraft(const std::filesystem::path& path);
     [[nodiscard]] bool saveProject();
     [[nodiscard]] bool saveProjectAs(const std::filesystem::path& path);
     // The managed transport first exports, uploads, and receives an
@@ -263,6 +285,12 @@ public:
     void clearInput();
     void fixedUpdate(double deltaSeconds);
 
+    // Transient viewport state. Visibility for lighting and saved geometry
+    // always comes from the unmodified world.
+    void setCutawayEnabled(bool enabled);
+    [[nodiscard]] bool cutawayEnabled() const;
+    [[nodiscard]] std::set<std::string> cutawayObjects() const;
+
     void resizeViewport(int width, int height);
     [[nodiscard]] int viewportWidth() const;
     [[nodiscard]] int viewportHeight() const;
@@ -280,7 +308,7 @@ private:
     EditorSession editor_;
     std::filesystem::path projectPath_;
     std::optional<std::filesystem::path> legacyImportSource_;
-    std::uint64_t savedRevision_{};
+    std::shared_ptr<const SpatialWorld> savedWorld_;
     std::string lastError_;
     EditorMovementInput movement_;
     double pendingLookX_{};
@@ -291,6 +319,8 @@ private:
     std::uint64_t nextFrameVersion_{1};
     std::optional<EditorSceneFrame> cachedFrame_;
     bool renderFrameDirty_{true};
+    bool cutawayEnabled_{};
+    std::weak_ptr<const SpatialWorld> demoWorld_;
     std::uint64_t cachedCameraHash_{};
     std::unique_ptr<SpatialEngine> lightingEngine_;
     std::uint64_t lightingWorldRevision_{

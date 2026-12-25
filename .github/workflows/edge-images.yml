@@ -7,6 +7,7 @@ on:
       - "include/**"
       - "src/**"
       - "models/**"
+      - "packaging/patches/**"
       - "CMakeLists.txt"
       - ".github/workflows/edge-images.yml"
   push:
@@ -97,7 +98,7 @@ jobs:
           image: lumensight-edge-smoke:${{ matrix.architecture }}
           artifact-name: lumensight-edge-${{ matrix.architecture }}.spdx.json
           output-file: /tmp/lumensight-edge-${{ matrix.architecture }}.spdx.json
-      - uses: aquasecurity/trivy-action@0.30.0
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: lumensight-edge-smoke:${{ matrix.architecture }}
           format: sarif

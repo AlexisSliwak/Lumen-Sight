@@ -1,5 +1,7 @@
 #include "lumen/world.hpp"
 
+#include "detail/filesystem_path.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -149,8 +151,8 @@ template <typename Value>
 
 [[nodiscard]] std::uint64_t fnv1a(const std::string& text) {
     std::uint64_t result = 14695981039346656037ULL;
-    for (const unsigned char character : text) {
-        result ^= character;
+    for (const char character : text) {
+        result ^= static_cast<unsigned char>(character);
         result *= 1099511628211ULL;
     }
     return result;
@@ -158,15 +160,15 @@ template <typename Value>
 
 void atomicWrite(const std::filesystem::path& path, const std::string& content) {
     std::filesystem::create_directories(path.parent_path());
-    const std::filesystem::path temporary = path.string() + ".tmp";
+    const auto temporary = detail::withSuffix(path, ".tmp");
     {
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         if (!output) {
-            throw std::runtime_error("Could not write " + temporary.string());
+            throw std::runtime_error("Could not write " + detail::pathToUtf8(temporary));
         }
         output.write(content.data(), static_cast<std::streamsize>(content.size()));
         if (!output) {
-            throw std::runtime_error("Write failed for " + temporary.string());
+            throw std::runtime_error("Write failed for " + detail::pathToUtf8(temporary));
         }
     }
     std::error_code error;
@@ -174,7 +176,7 @@ void atomicWrite(const std::filesystem::path& path, const std::string& content) 
     error.clear();
     std::filesystem::rename(temporary, path, error);
     if (error) {
-        throw std::runtime_error("Could not atomically replace " + path.string()
+        throw std::runtime_error("Could not atomically replace " + detail::pathToUtf8(path)
             + ": " + error.message());
     }
 }
@@ -182,7 +184,7 @@ void atomicWrite(const std::filesystem::path& path, const std::string& content) 
 [[nodiscard]] std::string readText(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input) {
-        throw std::runtime_error("Could not read " + path.string());
+        throw std::runtime_error("Could not read " + detail::pathToUtf8(path));
     }
     std::ostringstream output;
     output << input.rdbuf();
@@ -1877,8 +1879,7 @@ void WorldProjectStore::importAsV3(
             "World import destination already exists");
     }
     SpatialWorld imported = load(source);
-    const std::filesystem::path staging =
-        destination.string() + ".importing";
+    const auto staging = detail::withSuffix(destination, ".importing");
     if (std::filesystem::exists(staging)) {
         throw std::invalid_argument(
             "World import staging destination already exists");

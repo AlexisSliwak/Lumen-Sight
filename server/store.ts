@@ -57,6 +57,7 @@ export interface InvitationRecord {
 }
 
 export interface RefreshSessionRecord {
+  readonly client?: import('../shared/account.js').SessionClient;
   readonly id: string;
   readonly userId: string;
   readonly refreshHash: string;

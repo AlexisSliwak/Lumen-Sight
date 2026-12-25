@@ -43,6 +43,31 @@ void require(bool condition, const std::string& message) {
     return frame;
 }
 
+void testLineClippingForViewportGrid() {
+    auto frame = validRenderFrame();
+    frame.lines.clear();
+    frame.nearM = 1.0F;
+    frame.farM = 10.0F;
+    frame.horizontalTangent = 1.0F;
+    frame.verticalTangent = 0.5F;
+    frame.appendClippedLine(validVertex(0, 0, -5), validVertex(0, 0, -1));
+    frame.appendClippedLine(validVertex(0, 2, 2), validVertex(2, 2, 2));
+    require(frame.lines.empty(), "lines entirely outside the frustum are culled");
+    auto first = validVertex(-30, 0, 3);
+    auto last = validVertex(30, 0, 3);
+    first.red = 0;
+    last.red = 1;
+    frame.appendClippedLine(first, last);
+    require(frame.lines.size() == 2
+                && frame.lines[0].x == -3 && frame.lines[1].x == 3
+                && frame.lines[0].red == 0.45F && frame.lines[1].red == 0.55F,
+            "a grid line crossing both sides must keep its color gradient");
+    frame.appendClippedLine(validVertex(0, 0, 15), validVertex(0, 0, -5));
+    require(frame.lines.size() == 4 && frame.lines[2].z == 10
+                && frame.lines[3].z == 1 && frame.valid(),
+            "clip crossings behind the camera and beyond the far plane");
+}
+
 void testRenderFrameValidation() {
     lumen::EditorRenderFrame frame;
     require(!frame.valid(), "an empty viewport should not be renderable");
@@ -320,6 +345,7 @@ void testOffscreenTargetPlanning() {
 int main() {
     try {
         testRenderFrameValidation();
+        testLineClippingForViewportGrid();
         testRenderFrameRejectsInvalidViewportAndProjection();
         testRenderFrameRejectsInvalidClearColors();
         testRenderFrameRejectsIncompleteTopology();

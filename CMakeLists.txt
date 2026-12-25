@@ -36,6 +36,16 @@ project(lumen_sight
     DESCRIPTION "Continuous spatial twin and deterministic visibility simulator"
     LANGUAGES CXX)
 
+# The package version stays numeric for native tools. The running app and its
+# update service share the complete release identity, including Nightly builds.
+set(LUMEN_RELEASE_VERSION "${PROJECT_VERSION}" CACHE STRING "Published desktop version")
+if(NOT LUMEN_RELEASE_VERSION STREQUAL PROJECT_VERSION)
+    string(REGEX REPLACE "-nightly[.][0-9]+[.][1-9][0-9]*$" "" LUMEN_BASE_VERSION "${LUMEN_RELEASE_VERSION}")
+    if(NOT LUMEN_BASE_VERSION STREQUAL PROJECT_VERSION)
+        message(FATAL_ERROR "The release identifier must match package.json, optionally with a Nightly suffix.")
+    endif()
+endif()
+
 option(LUMEN_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(LUMEN_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(
@@ -56,7 +66,7 @@ option(
     ON)
 option(
     LUMEN_ENABLE_PACKAGING
-    "Install the production CLI, native tools, guide, and private Node runtime"
+    "Install the desktop application, native tools, guide, and private Node runtime"
     OFF)
 set(
     LUMEN_NODE_RUNTIME_DIR
@@ -73,6 +83,9 @@ function(lumen_target target)
         ${ARGN})
     target_include_directories(${target} PUBLIC include)
     target_compile_features(${target} PUBLIC cxx_std_20)
+    if(WIN32)
+        target_compile_definitions(${target} PRIVATE NOMINMAX)
+    endif()
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /permissive-)
         if(LUMEN_WARNINGS_AS_ERRORS)
@@ -165,10 +178,6 @@ lumen_target(lumen_sim)
 add_executable(lumen_edge_oracle src/edge_oracle_main.cpp)
 target_link_libraries(lumen_edge_oracle PRIVATE lumen_world lumen_core)
 lumen_target(lumen_edge_oracle)
-
-add_executable(lumen_editor src/editor_main.cpp)
-target_link_libraries(lumen_editor PRIVATE lumen_editor_model)
-lumen_target(lumen_editor)
 
 set(LUMEN_GRAPHICAL_EDITOR_AVAILABLE OFF)
 set(LUMEN_VULKAN_EDITOR_AVAILABLE OFF)
@@ -296,7 +305,32 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
                 "${LUMEN_VULKAN_GRAPHICS_MISSING_TEXT}")
         endif()
 
-        add_executable(lumen_editor_native src/editor_sdl.cpp)
+        add_executable(lumen_editor_native
+            src/editor_sdl.cpp
+            src/editor_widgets.cpp
+            src/editor_workspace.cpp)
+        if(NOT LUMEN_ENABLE_PACKAGING)
+            find_program(LUMEN_DESKTOP_DEV_NODE NAMES node node.exe)
+            if(NOT LUMEN_DESKTOP_DEV_NODE)
+                set(LUMEN_DESKTOP_DEV_NODE "node")
+            endif()
+            target_compile_definitions(lumen_editor_native PRIVATE
+                LUMEN_DESKTOP_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+                LUMEN_DESKTOP_DEV_NODE="${LUMEN_DESKTOP_DEV_NODE}")
+        endif()
+        if(WIN32)
+            set_target_properties(lumen_editor_native PROPERTIES WIN32_EXECUTABLE TRUE)
+            add_executable(lumen_session_dpapi src/session_dpapi_main.cpp)
+            target_link_libraries(lumen_session_dpapi PRIVATE crypt32)
+            lumen_target(lumen_session_dpapi)
+            add_dependencies(lumen_editor_native lumen_session_dpapi)
+        elseif(APPLE)
+            add_executable(lumen_session_keychain src/session_keychain_main.cpp)
+            target_link_libraries(lumen_session_keychain PRIVATE
+                "-framework Security" "-framework CoreFoundation")
+            lumen_target(lumen_session_keychain)
+            add_dependencies(lumen_editor_native lumen_session_keychain)
+        endif()
         target_link_libraries(
             lumen_editor_native PRIVATE
                 lumen_editor_app
@@ -309,7 +343,7 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
         target_compile_definitions(
             lumen_editor_native PRIVATE
             LUMEN_ENABLE_CROSS_PLATFORM_EDITOR=1
-            LUMEN_VERSION="${PROJECT_VERSION}")
+            LUMEN_VERSION="${LUMEN_RELEASE_VERSION}")
         if(LUMEN_VULKAN_EDITOR_AVAILABLE)
             target_link_libraries(
                 lumen_editor_native PRIVATE Vulkan::Vulkan)
@@ -404,7 +438,6 @@ lumen_target(lumen_mobile_sim)
 add_custom_target(
     lumen_ready
     DEPENDS
-        lumen_editor
         lumen_mobile_sim
         lumen_reconstruct
         lumen_sim)
@@ -479,6 +512,15 @@ if(BUILD_TESTING)
         COMMAND
             lumen_reconstruct_cli_tests
             "$<TARGET_FILE:lumen_reconstruct>")
+
+    add_executable(lumen_editor_startup_tests tests/editor_startup_tests.cpp)
+    target_link_libraries(lumen_editor_startup_tests PRIVATE lumen_editor_app)
+    lumen_target(lumen_editor_startup_tests)
+    lumen_register_test(
+        NAME editor_smoke
+        SUITE smoke
+        DISPLAY "Graphical editor startup and demo project"
+        COMMAND lumen_editor_startup_tests)
 
     add_executable(lumen_editor_app_tests tests/editor_app_tests.cpp)
     target_link_libraries(lumen_editor_app_tests PRIVATE lumen_editor_app)
@@ -566,7 +608,7 @@ if(BUILD_TESTING)
                             "${LUMEN_NODE_EXECUTABLE}"
                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_editor_local_world_integration.mjs"
                             "$<TARGET_FILE:lumen_editor_native>"
-                            "$<TARGET_FILE:lumen_editor>"
+                            "$<TARGET_FILE:lumen_editor_startup_tests>"
                             "${LUMEN_OPENSSL_EXECUTABLE}"
                             "${LUMEN_TAR_EXECUTABLE}")
                     set_tests_properties(
@@ -577,11 +619,6 @@ if(BUILD_TESTING)
         endif()
     endif()
 
-    lumen_register_test(
-        NAME editor_smoke
-        SUITE smoke
-        DISPLAY "Portable editor startup"
-        COMMAND lumen_editor --snapshot)
     if(WIN32 AND TARGET lumen_editor_native)
         lumen_register_test(
             NAME native_editor_runtime_smoke
@@ -614,7 +651,7 @@ if(BUILD_TESTING)
         "08_person_zone_visibility|People and zone visibility"
         "09_person_path_transport|Person path playback"
         "10_person_path_visibility|Moving-person visibility"
-        "11_console_test_contract|Production CLI adapter boundary"
+        "11_desktop_control_contract|Desktop control adapter boundary"
         "12_editor_graphics_preferences|Editor graphics preferences"
         "13_blind_occupancy|Blind-section occupancy counting"
         "14_outdoor_property|Outdoor property lighting policy"
@@ -637,6 +674,7 @@ if(BUILD_TESTING)
         lumen_checks
         DEPENDS
             lumen_ready
+            lumen_editor_startup_tests
             lumen_editor_app_tests
             lumen_managed_world_tests
             lumen_editor_graphics_tests

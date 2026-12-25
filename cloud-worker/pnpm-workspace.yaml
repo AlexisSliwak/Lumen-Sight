@@ -1,4 +1,11 @@
 packages: []
 
+overrides:
+  'onnxruntime-node>tar': 8.1.10
+
+patchedDependencies:
+  onnxruntime-node@1.21.1: ../packaging/patches/onnxruntime-node-1.21.1.patch
+
 allowBuilds:
-  onnxruntime-node: true
+  # CPU bindings ship in this release. Its postinstall only downloads optional CUDA binaries.
+  onnxruntime-node@1.21.1: false

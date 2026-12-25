@@ -10,9 +10,9 @@ commands.
 ```text
                        PostgreSQL
                     /  Redis
-CLI -----------\    |  private S3-compatible bucket
+                    |  private S3-compatible bucket
 mobile --------+--> control plane
-editor --------/          |
+desktop -------/          |
                            | active lease, commands, snapshots, events
                            v
                      property edge
@@ -69,19 +69,15 @@ deterministic core. Adapter-supplied monotonic and elapsed time makes checkpoint
 restore deterministic. Network loss does not stop the current local world,
 camera pipeline, occupancy engine, or Home Assistant reconciliation.
 
-The cloud claim and local administration session are separate. An Owner claims
-the edge to a home with a one-time cloud code. A CLI installation then binds to
-the edge's trusted HTTPS origin with `lumen edge connect-local`; its
-administrator token is accepted only from a protected environment value or
-piped stdin and is stored in a mode-0600 per-home session. Camera source JSON
-travels from that CLI directly to the edge, never through the control plane.
-Home Assistant `{base_url, access_token}` JSON follows the same stdin-only
-local path through `lumen edge home-assistant`; validation must succeed before
-the encrypted stored credential is replaced, and only redacted adapter status
-is returned.
-`lumen edge mobile-pair` turns the local administrator session into a
-single-use, home-scoped phone challenge without exposing the administrator
-token to the app.
+The cloud claim and local administration session are separate. An Owner
+claims the edge with a one-time code. In **Property edge → Bind local edge**,
+the desktop editor verifies the home against the trusted local HTTPS origin
+and protects the per-home binding with the operating-system credential store.
+Camera source data and Home Assistant credentials travel from the editor
+directly to that edge. Home Assistant validation must succeed before the edge
+replaces the encrypted credential. The editor receives redacted adapter status.
+**Pair a phone** creates a single-use challenge scoped to one home. The phone
+never receives the administrator token.
 
 ### Deterministic portable core
 
@@ -115,12 +111,16 @@ at an exact off deadline cancels the pending-off transition.
 
 All clients use the same home-scoped authorization and runtime model:
 
-- `cli/` provides a Home List -> Selected Home dashboard and stable
-  non-interactive commands.
-- `mobile/` provides Android/iOS account, home, camera, light, occupancy, and
-  guided mapping flows.
-- `lumen_editor_native --home <id> --endpoint <url>` shows the world plus
-  immutable runtime overlays.
+- The native editor shows the editable world and immutable runtime overlays.
+  **Home controls** uses a bundled Node service in `desktop/`. Typed requests
+  and results cross private pipes. Home, edge and session operations stay
+  outside the deterministic core. The service has no separate launcher.
+- `mobile/` provides Android and iOS account, home, camera, light, occupancy
+  and guided mapping flows.
+
+The operator guide stores its own progress and preferences in the browser.
+It can run locally without signing into a home. Its interactive examples
+cannot send commands to devices.
 
 Home selection is local client state only. A request without an explicit
 server-side `home_id` is never authorized by a selected-home shortcut.
@@ -228,6 +228,15 @@ collections are empty, so it contains no sample camera, person, light zone, or
 fixture. The existing furnished sample is available only to local demos and
 scenarios.
 
+The native shell keeps its layout, camera, cutaway and search outside the
+project. Cutaway uses a single authored floor to identify the near facade
+and ceiling, and excludes those objects from rendering, picking and vertex
+snapping. Selected objects stay visible. The editor evaluates lighting
+against the complete world, including those walls. Backward seeks reconstruct
+the recent fixed-step observations within the longest editor off delay. A
+sample walk is available only on the original local demo snapshot and uses
+the normal undoable path transaction.
+
 The editor's **Managed Home Schema** inspector authors all six managed record
 types directly through world transactions. Zone/fixture assignments are
 two-sided atomic edits, and record deletion clears dependent references before
@@ -242,8 +251,8 @@ only the new copy.
 The edge discovers ONVIF devices on the property network. A sanitized
 discovery record may travel to the control plane, but credentials and stream
 URLs do not. Binding credentials happens through the local authenticated edge
-API. The CLI accepts the source object only from piped stdin and returns no
-source fields. The authored cloud camera ID, pose, source kind, and
+API. The editor clears credentials after submission and omits source fields
+from results. The authored cloud camera ID, pose, source kind and
 cloud-inference consent remain authoritative.
 
 Mobile-assisted calibration supplies at least four image/floor
@@ -290,8 +299,8 @@ restart.
 Camera discovery and reconstruction cannot create `LightFixture` or
 `LightZone` records. Initial and later lights come only from an explicit Home
 Assistant entity selection. The local edge exposes authenticated candidate
-telemetry through `lumen lights candidates`; listing candidates does not add
-anything, and there is no import-all operation.
+telemetry in **Lights → Choose Home Assistant lights**. An operator selects
+one entity at a time with **Add fixture**. Browsing has no side effects.
 
 An added fixture is initialized from Home Assistant telemetry but remains
 unmanaged until its classification and zone assignment are confirmed. A
@@ -338,7 +347,9 @@ The phone writes each frame to an encrypted durable spool before upload.
 `capture_id` identifies the pass, while every frame has a unique `frame_id` and
 strict sequence. Frames are chunked, individually hashed, and deleted only
 after an exact acknowledgement of capture, frame, sequence, and ordered chunk
-hashes. Finish and cancel are explicit.
+hashes or a confirmed discard. If the final reply is lost, a property-scoped
+receipt lets the phone confirm the pass after the edge has removed its
+frames. A retry cannot rerun reconstruction for a retained receipt.
 
 The edge performs sparse TSDF/depth fusion and emits revisioned preview
 batches. Automatic patches are atomic and allow only reconstructed voxels and
@@ -384,13 +395,19 @@ Roles are hierarchical:
 
 Passwords use Argon2id. Owner registration requires verified TOTP. Recovery
 codes are single-use and stored only as hashes. Access tokens are short-lived;
-refresh tokens rotate and are stored hashed server-side. CLI authorization is
-browser-based. Android tokens are protected by Keystore-backed encryption and
-iOS tokens by Keychain.
+refresh tokens rotate and are stored hashed server-side. The desktop editor
+supports direct login or browser authorization. Sign-out clears local
+credentials first. The editor may renew an expired token solely to revoke
+that session, without saving the renewal. Android tokens are protected
+by Keystore-backed encryption and iOS tokens by Keychain.
 
 Edge claim and local device pairing use one-time challenges plus Ed25519 device
 keys. Invitations are single-use and expiring; no mail provider is required.
-Revocation blocks new sessions.
+Revocation disconnects the corresponding live session and prevents refresh.
+Account deletion requires a fresh proof and a review of current ownership.
+Shared households keep another Owner, and a sole member must release any
+paired edges before removing a private household. Personal exports use an
+allowlist and exclude credentials and property payloads.
 
 The shared redaction rule excludes camera URLs/passwords, Home Assistant
 tokens, raw frames, model secrets, device private keys, and access credentials
@@ -432,5 +449,8 @@ Not implemented in 0.9:
 - raw-video recording; or
 - camera/reconstruction-created lights.
 
-The desktop package updater still uses an unsigned local feed emulator. It is
-not a production distribution trust boundary.
+The editor uses GitHub Releases or a configured local feed. Automatic
+checks and background downloads have separate local permissions. Settings
+writes are serialized across windows. The editor verifies package size,
+format and digest before handoff. Local feed operators must trust the
+publisher of the manifest.

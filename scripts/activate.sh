@@ -66,6 +66,7 @@ install_foundation() {
   elif command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update
     sudo apt-get install -y build-essential cmake ninja-build git curl zip unzip tar pkg-config \
+      autoconf autoconf-archive automake libtool libltdl-dev \
       libasound2-dev libdbus-1-dev libdecor-0-dev libdrm-dev libegl1-mesa-dev \
       libgbm-dev libgl1-mesa-dev libibus-1.0-dev libpulse-dev libudev-dev \
       libwayland-dev libx11-dev libxcursor-dev libxext-dev libxfixes-dev \
@@ -73,12 +74,14 @@ install_foundation() {
       libxtst-dev mesa-vulkan-drivers
   elif command -v dnf >/dev/null 2>&1; then
     sudo dnf install -y gcc-c++ cmake ninja-build git curl zip unzip tar pkgconf-pkg-config \
+      autoconf autoconf-archive automake libtool libtool-ltdl-devel \
       alsa-lib-devel dbus-devel libdecor-devel libdrm-devel mesa-libEGL-devel \
       mesa-libGL-devel libxkbcommon-devel libX11-devel libXcursor-devel \
       libXext-devel libXfixes-devel libXi-devel libXinerama-devel \
       libXrandr-devel libXScrnSaver-devel libXtst-devel wayland-devel
   elif command -v pacman >/dev/null 2>&1; then
     sudo pacman -S --needed base-devel cmake ninja git curl zip unzip tar pkgconf \
+      autoconf autoconf-archive automake libtool \
       alsa-lib dbus libdecor libdrm mesa libxkbcommon libx11 libxcursor \
       libxext libxfixes libxi libxinerama libxrandr libxss libxtst wayland
   else
@@ -186,21 +189,21 @@ header building "CMake will compile only work that is missing or stale"
 cmake --build "$BUILD" --config "$CONFIGURATION" --target lumen_ready --parallel
 
 command -v node >/dev/null 2>&1 ||
-  { printf '%s\n' "Node.js 24 LTS or newer is required to develop the Lumen CLI." >&2; exit 2; }
+  { printf '%s\n' "Node.js 24 LTS or newer is required to develop the desktop application." >&2; exit 2; }
 NODE_MAJOR=$(node -p "Number(process.versions.node.split('.')[0])")
 [ "$NODE_MAJOR" -ge 24 ] ||
-  { printf '%s\n' "Node.js 24 LTS or newer is required to develop the Lumen CLI." >&2; exit 2; }
+  { printf '%s\n' "Node.js 24 LTS or newer is required to develop the desktop application." >&2; exit 2; }
 command -v pnpm >/dev/null 2>&1 ||
-  { printf '%s\n' "pnpm 11 is required to develop the Lumen CLI." >&2; exit 2; }
+  { printf '%s\n' "pnpm 11 is required to develop the desktop application." >&2; exit 2; }
 
-header installing "Restoring source-only CLI dependencies"
+header installing "Restoring source-only desktop dependencies"
 pnpm --dir "$ROOT" install --frozen-lockfile
-header building "Compiling the Commander and Ink development CLI"
+header building "Compiling the desktop service"
 pnpm --dir "$ROOT" run build
 
 header installing "Restoring source-only guide dependencies"
 pnpm --dir "$ROOT/guide-site" install --frozen-lockfile
-header building "Preparing the packaged guide for the development CLI"
+header building "Preparing the packaged guide for the desktop app"
 pnpm --dir "$ROOT/guide-site" run build
 
 export LUMEN_DEVELOPMENT=1
@@ -209,8 +212,12 @@ export LUMEN_NATIVE_ROOT="$BUILD"
 export LUMEN_GUIDE_ROOT="$ROOT/guide-site/dist"
 
 if [ "$BUILD_ONLY" = 1 ]; then
-  header ready "Native tools and the development CLI are built"
+  header ready "Native tools and the desktop app are built"
   exit 0
 fi
 
-exec pnpm --dir "$ROOT" run dev -- "$@"
+EDITOR="$BUILD/lumen_editor_native"
+if [ -x "$BUILD/$CONFIGURATION/lumen_editor_native" ]; then
+  EDITOR="$BUILD/$CONFIGURATION/lumen_editor_native"
+fi
+exec "$EDITOR" "$@"

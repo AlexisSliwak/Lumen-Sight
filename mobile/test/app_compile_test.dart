@@ -1,6 +1,6 @@
-import "package:flutter/material.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:light_engine_capture/src/app.dart";
+import "package:material_ui/material_ui.dart";
 
 void main() {
   test("app library is loadable", () {

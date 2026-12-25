@@ -5,7 +5,7 @@
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleExecutable</key>
-  <string>LumenSight Editor</string>
+  <string>lumen_editor_native</string>
   <key>CFBundleIdentifier</key>
   <string>io.lumensight.lumen.editor</string>
   <key>CFBundleInfoDictionaryVersion</key>

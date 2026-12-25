@@ -13,11 +13,11 @@ import {tmpdir} from 'node:os';
 import {join, relative} from 'node:path';
 import {spawn, spawnSync} from 'node:child_process';
 
-const [nativeEditor, portableEditor, openssl, tar] =
+const [nativeEditor, projectFixture, openssl, tar] =
   process.argv.slice(2);
-if (!nativeEditor || !portableEditor || !openssl || !tar) {
+if (!nativeEditor || !projectFixture || !openssl || !tar) {
   throw new Error(
-    'Expected native editor, portable editor, openssl, and tar paths.',
+    'Expected native editor, project fixture, openssl, and tar paths.',
   );
 }
 
@@ -91,7 +91,7 @@ function runEditor(arguments_, environment) {
     const stdout = [];
     const stderr = [];
     const timeout = setTimeout(() => {
-      child.kill();
+      child.kill('SIGKILL');
       reject(new Error('Native editor local-world smoke timed out.'));
     }, 20_000);
     child.stdout.on('data', (chunk) => stdout.push(Buffer.from(chunk)));
@@ -115,17 +115,15 @@ function runEditor(arguments_, environment) {
 let localServer;
 let cloudServer;
 try {
-  command(portableEditor, [], {
-    input: `save ${world}\nquit\n`,
-  });
+  command(projectFixture, [world]);
   if (!statSync(world).isDirectory()) {
-    throw new Error('Portable editor did not create a world project.');
+    throw new Error('Test fixture did not create a world project.');
   }
   const worldFiles = filesBelow(world);
   if (worldFiles.length === 0) {
-    throw new Error('Portable editor created an empty world project.');
+    throw new Error('Test fixture created an empty world project.');
   }
-  command(tar, ['-cf', archive, '-C', world, ...worldFiles]);
+  command(tar, ['--format=ustar', '-cf', archive, '-C', world, ...worldFiles]);
   const initialBundle = readFileSync(archive);
   const initialDigest = createHash('sha256')
     .update(initialBundle)
@@ -153,6 +151,7 @@ try {
     'keyUsage=critical,keyCertSign,digitalSignature',
   ]);
 
+  let replaceSignIn;
   let localGets = 0;
   let localPuts = 0;
   let cloudPuts = 0;
@@ -190,6 +189,7 @@ try {
       }
       if (request.method === 'GET' && request.url === worldPath) {
         localGets += 1;
+        replaceSignIn?.();
         response.writeHead(200, {
           'content-type': 'application/octet-stream',
           'content-length': initialBundle.length,
@@ -256,14 +256,16 @@ try {
         },
       },
     }, null, 2)}\n`,
+    {mode: 0o600},
   );
 
-  const result = await runEditor(
+  const session = JSON.parse(readFileSync(sessionPath, 'utf8'));
+  const openManaged = endpoint => runEditor(
     [
       '--home',
       homeId,
       '--endpoint',
-      cloudEndpoint,
+      endpoint,
       '--managed-save-smoke-test',
       '--renderer=portable',
     ],
@@ -275,6 +277,7 @@ try {
       LUMEN_SESSION_FILE: sessionPath,
     },
   );
+  const result = await openManaged(cloudEndpoint);
   if (
     result.code !== 0 ||
     result.signal ||
@@ -295,7 +298,22 @@ try {
     protectedSession.includes(edgeToken) ||
     protectedSession.includes('native-access-token')
   ) {
-    throw new Error('Native editor did not protect the migrated CLI session.');
+    throw new Error('Native editor did not protect the migrated desktop session.');
+  }
+  // Another workspace can change accounts between selecting and opening a property.
+  const previousWrites = localPuts;
+  const other = await openManaged(`http://localhost:${cloudPort}`);
+  if (other.code === 0 || other.signal || localPuts !== previousWrites ||
+      !other.stderr.includes('server has changed')) {
+    throw new Error('A stale property window must stop before using another server’s session.');
+  }
+  replaceSignIn = () => {
+    writeFileSync(sessionPath, JSON.stringify({...session, authGeneration: randomUUID()}), {mode: 0o600});
+  };
+  const differentUser = await openManaged(cloudEndpoint);
+  if (differentUser.code !== 5 || differentUser.signal ||
+      !differentUser.stderr.includes('account has changed') || localGets !== 2 || localPuts !== previousWrites) {
+    throw new Error('The model must not publish across a change of account on the same server.');
   }
   console.log(
     `native editor local-edge writer integration passed (${randomUUID()})`,

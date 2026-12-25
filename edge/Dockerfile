@@ -2,6 +2,7 @@
 FROM node:24-bookworm-slim AS node-build
 WORKDIR /src/edge
 RUN corepack enable && corepack prepare pnpm@11.5.1 --activate
+COPY packaging/patches/ /src/packaging/patches/
 COPY edge/package.json edge/pnpm-lock.yaml edge/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY edge/ ./
@@ -21,10 +22,14 @@ RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_TESTING=OFF \
     && cmake --build build --target lumen_edge_oracle lumen_reconstruct
 
-FROM node:24-bookworm-slim AS runtime
+# Keep npm and its build-only dependencies out of the deployed image.
+FROM debian:bookworm-slim AS runtime
+COPY --from=node-build /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-build /usr/local/LICENSE /usr/share/doc/node/LICENSE
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg ca-certificates unzip \
+    && apt-get install -y --no-install-recommends libstdc++6 libatomic1 ffmpeg ca-certificates unzip \
     && rm -rf /var/lib/apt/lists/* \
+    && node --version \
     && groupadd --system --gid 1200 lumen \
     && useradd --system --uid 1200 --gid lumen --home-dir /var/lib/lumensight lumen \
     && mkdir -p /opt/lumensight/edge /opt/lumensight/models /var/lib/lumensight \

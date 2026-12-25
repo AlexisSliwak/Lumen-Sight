@@ -33,7 +33,8 @@ using lumen::World;
 std::string jsonString(const std::string& value) {
     std::ostringstream output;
     output << '"';
-    for (const unsigned char character : value) {
+    for (const char byte : value) {
+        const auto character = static_cast<unsigned char>(byte);
         switch (character) {
         case '"': output << "\\\""; break;
         case '\\': output << "\\\\"; break;
@@ -49,7 +50,7 @@ std::string jsonString(const std::string& value) {
                        << static_cast<unsigned int>(character)
                        << std::dec << std::setfill(' ');
             } else {
-                output << static_cast<char>(character);
+                output << byte;
             }
         }
     }

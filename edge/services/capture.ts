@@ -108,6 +108,13 @@ export class CaptureSpool {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS capture_receipts (
+        capture_id TEXT PRIMARY KEY,
+        home_id TEXT NOT NULL,
+        final_sequence INTEGER NOT NULL,
+        completed_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS capture_receipts_expiry ON capture_receipts(completed_at);
       CREATE TABLE IF NOT EXISTS capture_frames (
         capture_id TEXT NOT NULL REFERENCES capture_sessions(capture_id) ON DELETE CASCADE,
         frame_id TEXT NOT NULL,
@@ -143,12 +150,28 @@ export class CaptureSpool {
     this.#database.close();
   }
 
+  completion(captureId: string, now = Date.now()) {
+    const row = this.#database.prepare(`
+      SELECT home_id, final_sequence FROM capture_receipts
+      WHERE capture_id=? AND completed_at >= ?
+    `).get(captureId, now - this.#options.retentionMs);
+    if (!row) return undefined;
+    return {captureId, homeId: valueText(row.home_id), state: 'complete' as const,
+      finalSequence: Number(row.final_sequence), acknowledged: []};
+  }
+
   start(captureId: string, homeId: string, now = Date.now()): CaptureResume {
     safeIdentifier(captureId, 'capture_id');
     safeIdentifier(homeId, 'home_id');
     this.prune(now);
     this.#database.exec('BEGIN IMMEDIATE');
     try {
+      const receipt = this.completion(captureId, now);
+      if (receipt) {
+        if (receipt.homeId !== homeId) throw new Error('capture_id is already associated with a different home.');
+        this.#database.exec('COMMIT');
+        return receipt;
+      }
       const existing = this.#database.prepare(
         'SELECT home_id FROM capture_sessions WHERE capture_id=?',
       ).get(captureId);
@@ -176,7 +199,7 @@ export class CaptureSpool {
     if (resume.homeId !== homeId) {
       throw new Error('capture_id is already associated with a different home.');
     }
-    if (resume.state === 'cancelled' || resume.state === 'complete') {
+    if (resume.state === 'cancelled') {
       throw new Error(`Capture is already ${resume.state}.`);
     }
     return resume;
@@ -445,6 +468,7 @@ export class CaptureSpool {
 
   prune(now = Date.now()): number {
     const cutoff = now - this.#options.retentionMs;
+    this.#database.prepare('DELETE FROM capture_receipts WHERE completed_at < ?').run(cutoff);
     const expired = this.#database.prepare(`
       SELECT capture_id FROM capture_sessions
       WHERE updated_at < ? ORDER BY updated_at, capture_id
@@ -560,6 +584,14 @@ export class CaptureSpool {
     const staged = this.#stageCaptureDirectory(captureId, 'expired', now);
     this.#database.exec('BEGIN IMMEDIATE');
     try {
+      // Persist proof of completion in the same transaction that removes
+      // the last frame records. A lost HTTP response must not rerun the pass.
+      if (resume.state === 'complete') {
+        this.#database.prepare(`
+          INSERT INTO capture_receipts(capture_id, home_id, final_sequence, completed_at)
+          VALUES (?, ?, ?, ?)
+        `).run(captureId, resume.homeId, resume.acknowledged.length, now);
+      }
       this.#database.prepare(
         'DELETE FROM capture_sessions WHERE capture_id=?',
       ).run(captureId);

@@ -21,6 +21,10 @@ jobs:
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      - name: Verify the desktop, server and edge protocol bindings
+        run: |
+          pnpm run protocol:generate
+          git diff --exit-code -- shared/generated/lumen_v2.ts edge/generated/lumen_v2.ts
       - run: pnpm test
       - run: pnpm audit --audit-level high
 
@@ -91,6 +95,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes \
+            autoconf \
+            autoconf-archive \
+            automake \
+            libtool \
+            libltdl-dev \
             libasound2-dev \
             libdbus-1-dev \
             libdecor-0-dev \
@@ -176,6 +185,32 @@ jobs:
           } else {
             ./build/Debug/lumen_editor_native.exe --smoke-test --renderer=portable
           }
+      - uses: pnpm/action-setup@v4
+        if: runner.os == 'Windows'
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Windows'
+        with:
+          node-version: 24.17.0
+      - name: Remember the older private runtime
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "LUMEN_OLDER_NODE=$(node -p 'process.execPath')" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Windows'
+        with:
+          node-version: 24.18.0
+      - name: Install, switch channels and remove the Windows package
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          choco install wixtoolset --no-progress --yes
+          pnpm install --frozen-lockfile
+          pnpm run build
+          pnpm --dir guide-site install --frozen-lockfile
+          pnpm --dir guide-site run build
+          node scripts/check-windows-upgrade.mjs
 
   sanitized:
     runs-on: ubuntu-latest

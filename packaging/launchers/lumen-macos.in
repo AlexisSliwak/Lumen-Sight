@@ -1,3 +1,0 @@
-#!/bin/sh
-export LUMEN_APP_ROOT="/Library/Application Support/LumenSight/Lumen"
-exec "/Library/Application Support/LumenSight/Lumen/runtime/bin/node" "/Library/Application Support/LumenSight/Lumen/app/dist/cli/main.js" "$@"

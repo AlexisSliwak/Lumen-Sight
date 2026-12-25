@@ -8,22 +8,33 @@ not show synthetic frame counts or a simulated 3D preview.
 
 - Sign in with password and complete a TOTP challenge when required.
 - List the homes available to the account and select one explicitly.
-- See edge health, camera connection/calibration state, and whether encrypted
-  cloud inference is active.
+- Open Home to review automation mode and edge health. Tap a warning to
+  inspect a flagged camera, light, or occupancy count. Filter long lists to
+  flagged entries, or search by name when five or more items are available.
+- Check camera connection and calibration, and whether encrypted cloud
+  inference is active.
 - See every managed light with separate **Actual** and **Desired** state,
   connectivity, Auto/Forced On/Forced Off/external override mode, zones, and
   activation reason.
 - Resume Auto, force a light on or off, and classify a light as indoor or
   outside. Outside classification asks separately whether blind outdoor
   occupancy may activate that fixture; the default is off.
-- See confirmed or uncertain section counts and reconcile a count manually.
+- Use **People → Review count** to reconcile a section manually.
 - Capture a guided mapping pass when the device and a directly paired local
-  edge are available.
+  edge are available. **View pass** stays visible across other tabs while
+  recording. Finish or cancel the pass before switching properties.
 
-Lights are authored explicitly through the CLI/editor after
-`lumen lights candidates` lists selectable Home Assistant entities from the
-bound property edge. There is no import-all path. Mobile camera frames never
-discover or create lights or light zones.
+Use **Home controls → Lights → Choose Home Assistant lights** in the
+desktop editor to add individual fixtures from the property edge. Camera
+frames never create fixtures or zones.
+
+**Settings & help** is available before sign-in. It groups release channel,
+automatic check permission, separate update, device and automation alerts,
+preference backup and recovery, help and feedback. **Saved mapping passes**
+lists interrupted and finished passes on the phone, including passes for
+properties you can no longer open. **Manage account** adds
+session controls, personal data export and guarded deletion after sign-in.
+See the [mobile guide](../docs/mobile.md) for the operating sequence.
 
 ## Network and security boundaries
 
@@ -40,9 +51,9 @@ arguments.
 
 Mapping uploads never use the cloud API endpoint. A mapping pass requires a
 per-home local edge HTTPS endpoint and bearer token stored through the same
-device-secure boundary. After `lumen edge connect-local`, an Owner creates a
-code with `lumen edge mobile-pair --home <home-id>`. The operator pairs in the
-Map screen with the exact returned endpoint and code,
+device-secure boundary. In the editor, the Owner chooses **Property edge →
+Bind local edge** and then **Pair a phone**. The operator enters the trusted
+endpoint and code in **Map → Pair local edge** on the phone,
 then compares the edge fingerprint. The app creates one durable per-device
 Ed25519 identity, requests a
 short-lived challenge, signs the domain-separated challenge message, derives
@@ -62,11 +73,14 @@ upload fallback.
 - Frame payloads are split into bounded chunks and encrypted independently
   with device-backed AES-GCM and authenticated capture/frame/sequence data.
 - The journal stores ciphertext and plaintext SHA-256 values, never a key.
-- Startup verifies every encrypted chunk, removes uncommitted files, and marks
-  an interrupted active pass for resumable upload.
+- Startup verifies encrypted chunks and removes uncommitted files. An
+  interrupted recording needs confirmation before its saved frames upload.
 - Uploads use bounded batches. A frame is deleted only after the local edge
   returns the exact capture ID, frame ID, sequence, and ordered chunk hashes.
-- Finish and cancel are explicit. Cancel removes the local encrypted payload.
+- A lost finish reply can be retried without resending acknowledged frames.
+  A rejected pass stays available for review while later passes can upload.
+- **Discard from phone** requires confirmation and removes just that local
+  pass. Account deletion keeps saved passes on the phone.
 
 The app reports only frames received from CameraX, ARKit, or AVFoundation.
 Pending numbers are read from the durable journal and uploaded numbers advance
@@ -106,9 +120,11 @@ The phone camera is not a permanent occupancy camera.
 ## Build and test
 
 Use Flutter 3.41 or newer with an Android SDK. iOS builds require macOS and
-Xcode.
+Xcode. Run `flutter pub get` after changing Flutter versions. On 3.41,
+`material_ui` provides the SDK widgets. Newer SDKs can use the standalone
+Material library through the same import.
 
-```text
+```bash
 flutter pub get
 flutter analyze
 flutter test
@@ -117,7 +133,7 @@ flutter build apk --debug
 
 Select the control-plane endpoint at build time:
 
-```text
+```bash
 flutter run --dart-define=LUMEN_API_ENDPOINT=https://control.example.com
 ```
 
@@ -125,6 +141,24 @@ The default endpoint is intentionally invalid so a build cannot silently send
 account data to an unintended server. Android requests camera access only when
 a mapping pass starts. iOS declares camera and local-network usage in
 `Info.plist`.
+
+Use `--dart-define=LUMEN_RELEASE_VERSION=<version>` for a channel build.
+The default is 0.9.0 Stable. A Nightly release needs the matching version
+and a verified tester link. Store availability and signing are deployment
+prerequisites. See [delivery](../docs/deployment.md#desktop-mobile-and-browser-delivery).
+
+For the phone-to-server account test, install and compile the root workspace
+with Node 24 and pnpm 11.5.1. From the repository root run
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+cd mobile
+flutter test integration/account_test.dart
+```
+
+The test uses the real authentication routes with an in-memory repository.
+It covers sign-in, session revocation, export, failed proof and deletion.
 
 Tests cover protocol-v2 model decoding, password/TOTP/home selection, camera
 and occupancy views, actual-versus-desired light state, unsupported mapping

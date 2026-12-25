@@ -18,11 +18,36 @@ abstract interface class CaptureTransport {
   Future<void> cancelPass(String homeId, String captureId);
 }
 
+class CapturePairingException extends CaptureSpoolException {
+  const CapturePairingException(super.message);
+}
+
+void verifyCaptureCompletion(CapturePass pass, JsonMap receipt) {
+  // Older edges return the ordered frame acknowledgements without a count.
+  final frames = receipt["acknowledged"];
+  final sequence = receipt["final_sequence"];
+  final matched = receipt.containsKey("final_sequence")
+      ? sequence is int && sequence == pass.nextSequence
+      : frames is List<Object?> &&
+          frames.length == pass.nextSequence &&
+          frames.indexed.every((entry) =>
+              entry.$2 is JsonMap &&
+              (entry.$2 as JsonMap)["frame_sequence"] == entry.$1);
+  if (!matched ||
+      receipt["state"] != "complete" ||
+      receipt["home_id"] != pass.homeId ||
+      receipt["capture_id"] != pass.captureId) {
+    throw const CaptureSpoolException(
+        "The edge did not confirm this pass. Check the property and retry.");
+  }
+}
+
 class HttpCaptureTransport implements CaptureTransport {
   HttpCaptureTransport({
     required this.credentials,
     HttpClient? httpClient,
-  }) : _http = httpClient ?? HttpClient();
+  }) : _http = httpClient ??
+            (HttpClient()..connectionTimeout = const Duration(seconds: 10));
 
   final SecureCredentialStore credentials;
   final HttpClient _http;
@@ -86,19 +111,27 @@ class HttpCaptureTransport implements CaptureTransport {
         "metadata": frame.metadata,
       },
     );
+    if (response.containsKey("home_id") &&
+        response["home_id"] != frame.homeId) {
+      throw const CaptureSpoolException(
+          "The receipt is for a different property.");
+    }
     return CaptureFrameAck.fromJson(response);
   }
 
   @override
-  Future<void> finishPass(CapturePass pass) => _jsonRequest(
-        "POST",
-        _capturePath(pass.homeId, pass.captureId, "finish"),
-        homeId: pass.homeId,
-        body: <String, Object?>{
-          "capture_id": pass.captureId,
-          "final_sequence": pass.nextSequence,
-        },
-      );
+  Future<void> finishPass(CapturePass pass) async {
+    final receipt = await _jsonRequest(
+      "POST",
+      _capturePath(pass.homeId, pass.captureId, "finish"),
+      homeId: pass.homeId,
+      body: <String, Object?>{
+        "capture_id": pass.captureId,
+        "final_sequence": pass.nextSequence,
+      },
+    );
+    verifyCaptureCompletion(pass, receipt);
+  }
 
   @override
   Future<void> cancelPass(String homeId, String captureId) => _jsonRequest(
@@ -121,7 +154,12 @@ class HttpCaptureTransport implements CaptureTransport {
     final request = await _authorizedRequest(method, path, homeId);
     request.headers.contentType = ContentType.json;
     if (body != null) request.write(jsonEncode(body));
-    return _readResponse(await request.close());
+    return _readResponse(await request
+        .close()
+        .timeout(const Duration(seconds: 30), onTimeout: () {
+      request.abort();
+      throw const HttpException("Local edge is offline");
+    }));
   }
 
   Future<void> _binaryRequest(
@@ -135,7 +173,12 @@ class HttpCaptureTransport implements CaptureTransport {
     request.headers.contentType = ContentType.binary;
     headers.forEach((name, value) => request.headers.set(name, value));
     request.add(bytes);
-    await _readResponse(await request.close());
+    await _readResponse(await request
+        .close()
+        .timeout(const Duration(seconds: 30), onTimeout: () {
+      request.abort();
+      throw const HttpException("Local edge is offline");
+    }));
   }
 
   Future<HttpClientRequest> _authorizedRequest(
@@ -144,7 +187,7 @@ class HttpCaptureTransport implements CaptureTransport {
     String homeId,
   ) async {
     final access = await _edgeAccess(homeId);
-    if (access.issue != null) throw CaptureSpoolException(access.issue!);
+    if (access.issue != null) throw CapturePairingException(access.issue!);
     final request = await _http.openUrl(
       method,
       access.endpoint!.replace(path: path, query: null, fragment: null),
@@ -152,6 +195,7 @@ class HttpCaptureTransport implements CaptureTransport {
     request.headers.set("authorization", "Bearer ${access.token}");
     request.headers.set("x-lumen-api-version", "2");
     request.headers.set("x-lumen-home-id", homeId);
+    request.followRedirects = false;
     request.headers.set("accept", "application/json");
     return request;
   }
@@ -184,7 +228,9 @@ class HttpCaptureTransport implements CaptureTransport {
   }
 
   Future<JsonMap> _readResponse(HttpClientResponse response) async {
-    final body = await utf8.decoder.bind(response).join();
+    final body = await utf8.decoder
+        .bind(response.timeout(const Duration(seconds: 15)))
+        .join();
     JsonMap decoded = <String, Object?>{};
     if (body.isNotEmpty) {
       try {
@@ -197,7 +243,14 @@ class HttpCaptureTransport implements CaptureTransport {
       }
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      final detail = decoded["message"] ?? decoded["error"];
+      if (response.statusCode == 401 || response.statusCode == 403) {
+        throw const CapturePairingException(
+            "This pairing expired or was revoked. Pair this phone again before retrying.");
+      }
+      final failure = decoded["error"];
+      final detail = failure is JsonMap
+          ? failure["message"]
+          : decoded["message"] ?? failure;
       throw CaptureSpoolException(
         detail is String
             ? detail

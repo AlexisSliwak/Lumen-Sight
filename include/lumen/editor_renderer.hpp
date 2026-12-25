@@ -49,9 +49,9 @@ struct EditorRenderFrame {
     float verticalTangent{1.0F};
     float nearM{0.01F};
     float farM{1000.0F};
-    float clearRed{10.0F / 255.0F};
-    float clearGreen{16.0F / 255.0F};
-    float clearBlue{27.0F / 255.0F};
+    float clearRed{22.0F / 255.0F};
+    float clearGreen{24.0F / 255.0F};
+    float clearBlue{28.0F / 255.0F};
     float clearAlpha{1.0F};
     // Opaque triangles are submitted first and write depth. Translucent
     // triangles must be sorted far-to-near by the application layer; Vulkan
@@ -60,6 +60,7 @@ struct EditorRenderFrame {
     std::vector<EditorRenderVertex> translucentTriangles;
     std::vector<EditorRenderVertex> lines;
 
+    void appendClippedLine(const EditorRenderVertex& a, const EditorRenderVertex& b);
     [[nodiscard]] bool valid() const;
     [[nodiscard]] std::uint64_t vertexCount() const;
 };

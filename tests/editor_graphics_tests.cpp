@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -81,10 +82,10 @@ void testAdapterRankingAndSelection() {
         ranked == std::vector<std::size_t>({2, 1, 0, 3}),
         "ranking should prefer type, memory, then stable identity");
     require(
-        lumen::selectGraphicsAdapter(capabilities, "integrated") == 0,
+        lumen::selectGraphicsAdapter(capabilities, "integrated") == 0U,
         "an eligible explicit UUID should win");
     require(
-        lumen::selectGraphicsAdapter(capabilities, "missing") == 2,
+        lumen::selectGraphicsAdapter(capabilities, "missing") == 2U,
         "a missing UUID should fall back to the best device");
 }
 
@@ -126,7 +127,7 @@ void testNormalizationAndFallbacks() {
     require(
         normalized.effective.backend == lumen::GraphicsBackend::Vulkan
             && normalized.effective.gpuUuid == "gpu"
-            && normalized.adapterIndex == 0,
+            && normalized.adapterIndex == 0U,
         "normalization should recover a missing saved GPU");
     require(
         normalized.effective.presentation
@@ -165,15 +166,15 @@ void testFrameCapResolution() {
     lumen::GraphicsPreferences preferences;
     preferences.frameCap = lumen::GraphicsFrameCap::Display;
     require(
-        lumen::resolveFrameCap(preferences, 165) == 165,
+        lumen::resolveFrameCap(preferences, 165) == 165U,
         "display cap should follow the current monitor");
     require(
-        lumen::resolveFrameCap(preferences, 0) == 60,
+        lumen::resolveFrameCap(preferences, 0) == 60U,
         "unknown display rate should have a safe pacing default");
     preferences.frameCap = lumen::GraphicsFrameCap::Custom;
     preferences.customFrameCap = 500;
     require(
-        lumen::resolveFrameCap(preferences, 60) == 360,
+        lumen::resolveFrameCap(preferences, 60) == 360U,
         "custom caps should be clamped");
     preferences.frameCap = lumen::GraphicsFrameCap::Unlimited;
     require(
@@ -218,6 +219,49 @@ void testPersistenceRoundTrip() {
         !std::filesystem::exists(path.string() + ".tmp"),
         "atomic persistence should not leave a staging file");
     std::filesystem::remove_all(directory, ignored);
+}
+
+void testEditorLayout() {
+    const auto file = std::filesystem::temp_directory_path()
+        / u8"lumen-editor-window-灯" / "window.txt";
+    std::error_code ignored;
+    std::filesystem::remove(file, ignored);
+    require(!lumen::loadEditorLayout(file), "missing layout should use defaults");
+    const lumen::EditorLayout saved{{-1200, 130, 1100, 750}, true, false, true, false, true, false};
+    lumen::saveEditorLayout(file, saved);
+    require(lumen::loadEditorLayout(file) == saved, "window and panel choices should survive restart");
+    const lumen::EditorBounds primary{0, 25, 1680, 950};
+    const lumen::EditorBounds left{-1350, -20, 1350, 795};
+    require(lumen::fitEditorWindow(saved.normal, {primary, left})
+        == lumen::EditorBounds{-1200, 25, 1100, 750}, "normal bounds must fit the most visible screen");
+    require(lumen::fitEditorWindow(saved.normal, {primary})
+        == lumen::EditorBounds{290, 125, 1100, 750}, "unplugged display must fall back to the primary");
+    const lumen::EditorBounds small{-50, 7, 800, 600};
+    require(lumen::fitEditorWindow({}, {small}) == small, "fit a small display below the usual minimum");
+    const int large = std::numeric_limits<int>::max();
+    require(lumen::fitEditorWindow(lumen::EditorBounds{large, large, large, large}, {primary}) == primary,
+        "overflowing saved coordinates must not escape the work area");
+    for (const auto* invalid : {"broken", "LumenSight-window-v1 0 0 0 1 0 0 0 0 0 0",
+             "LumenSight-window-v1 0 0 1 1 0 0 0 0 0 0 extra", "LumenSight-window-v1 0 0 1 1 9 0 0 0 0 0"}) {
+        std::ofstream(file) << invalid;
+        require(!lumen::loadEditorLayout(file), "invalid geometry must not be reused");
+    }
+    std::filesystem::remove(file, ignored);
+    for (int i = 0; i < 13; ++i) {
+        lumen::rememberLayout(file, file.parent_path() / ("project " + std::to_string(i) + ".lumenworld"));
+    }
+    const auto recent = file.parent_path() / "project 4.lumenworld";
+    lumen::rememberLayout(file, recent);
+    lumen::rememberLayout(file, file.parent_path() / "private.json");
+    const auto projects = lumen::recentLayouts(file);
+    require(projects.size() == 10 && projects.front() == recent
+        && projects.back().filename() == "project 3.lumenworld"
+        && projects[1].filename() == "project 12.lumenworld",
+        "the recent list must deduplicate, retain Unicode paths, and only record local projects");
+    std::ofstream(file) << "relative.lumenworld\nnot a file\n";
+    require(lumen::recentLayouts(file).empty(), "never reinterpret a relative project in another directory");
+    std::filesystem::remove(file, ignored);
+    std::filesystem::remove(file.parent_path(), ignored);
 }
 
 void testInvalidFieldsRecoverIndividually() {
@@ -285,6 +329,7 @@ int main() {
         testNormalizationAndFallbacks();
         testFrameCapResolution();
         testPersistenceRoundTrip();
+        testEditorLayout();
         testInvalidFieldsRecoverIndividually();
         testSoftwareEnvironmentOverride();
         std::cout << "editor graphics tests passed\n";

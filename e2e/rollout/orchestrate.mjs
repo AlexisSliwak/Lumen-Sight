@@ -85,7 +85,7 @@ try {
 
   completed = true;
   process.stdout.write(
-    'LumenSight rollout E2E passed: durable restart, edge outbox recovery, CLI, mobile, and editor agree.\n',
+    'LumenSight rollout E2E passed: durable restart, edge outbox recovery, desktop, mobile, and editor agree.\n',
   );
 } finally {
   await cleanup();

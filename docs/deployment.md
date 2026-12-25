@@ -10,10 +10,9 @@ The control plane may run on Railway or any Node/Docker platform. The edge must
 run on the property's trusted network so it can reach ONVIF/RTSP cameras and
 Home Assistant.
 
-Shell snippets in this deployment reference use POSIX syntax unless a block is
-explicitly labeled PowerShell. Windows operators should use the tested
-PowerShell/stdin forms in [Running locally](running-locally.md); do not copy
-POSIX `\` continuations or `< file` redirection into PowerShell.
+Run the Bash examples from the repository root on the named host. Use the
+same **Home controls** screens in the Windows, macOS or Linux desktop editor.
+For an isolated development system, see [Running locally](running-locally.md).
 
 ## Control plane configuration
 
@@ -89,13 +88,13 @@ The release-level Docker test has a separate Compose project and one command:
 pnpm run test:e2e:rollout
 ```
 
-It builds the real control plane with durable PostgreSQL, Redis, and MinIO,
+It builds the real control plane with durable PostgreSQL, Redis and Silo,
 then runs a simulated property adapter through bootstrap, control-plane
 interruption, encrypted offline outbox persistence, edge-process restart, and
 recovery. The test creates two isolated homes, explicitly selects an
 edge-attested Home Assistant fixture, binds and calibrates a camera, publishes
 a portal crossing and blind-occupancy lighting state, and verifies identical
-state through the production CLI client and binary protobuf mobile/editor
+state through the production desktop client and binary protobuf mobile/editor
 clients. It also covers WebSocket sequence resumption and owner opt-in cloud
 inference authorization plus degraded-state reporting.
 
@@ -125,7 +124,7 @@ Provision:
 - the control-plane service.
 
 Map their connection variables to the names above. Set `PUBLIC_URL` to the
-final HTTPS domain before using CLI device authorization. Keep the bucket
+final HTTPS domain before using browser device authorization. Keep the bucket
 private; snapshot access must pass through the control-plane authorization
 route.
 
@@ -151,29 +150,23 @@ POST /api/v2/auth/register
 POST /api/v2/auth/totp/verify
 ```
 
-Use a trusted HTTPS client that can supply JSON without exposing the password
-or TOTP secret in argv. Save the returned recovery codes once, offline. The
-registered user becomes Owner of the new household.
+In **LumenSight Editor → Home controls → Account → Change server**, enter
+the trusted HTTPS control origin. Choose **Create owner account**, supply
+the household name, email and password and add the displayed setup key to
+your authenticator. Store the eight recovery codes offline and complete
+**Verify enrollment**. If interrupted after saving the key, use **Finish
+authenticator enrollment** with a fresh code.
 
-From a source checkout, the interactive equivalent is:
+For later sessions, sign in directly or choose **Use browser** and approve
+only the displayed device code. Return to **Finish sign-in**. The desktop
+protects credentials with Windows DPAPI, macOS Keychain or Linux Secret
+Service. On Linux install the distribution package providing
+`secret-tool` and unlock the keyring before signing in.
 
-```text
-LUMEN_CONTROL_URL=https://control.example.com pnpm run owner:setup
-```
-
-After verification, configure the CLI:
-
-```text
-LUMEN_CONTROL_URL=https://control.example.com
-pnpm dev -- login
-```
-
-The remaining examples use the installed `lumen` form. In a source checkout,
-replace that prefix with `pnpm dev --`.
-
-On Windows set the equivalent user environment value. The browser device
-authorization page accepts the password and current TOTP/recovery code; the CLI
-never receives them.
+Choose **Properties → Create property**, or select an existing property.
+Check the household role, property name, configuration and world revision.
+The optional desktop environment variable `LUMEN_CONTROL_URL` sets the
+initial control origin.
 
 ## Property edge
 
@@ -186,8 +179,8 @@ never receives them.
 - a reviewed RTMO-s ONNX artifact;
 - optionally, the reviewed Depth Anything V2 Small ONNX artifact for guided
   RGB-only mapping; and
-- a device-trusted TLS certificate for the local edge name. The CLI
-  `connect-local` command and phone mapping both require HTTPS.
+- a device-trusted certificate for the local edge name. Both **Bind local
+  edge** and phone mapping require HTTPS.
 
 `edge/Dockerfile` runs as UID/GID 1200 and includes the native deterministic
 oracle. It verifies the model before starting.
@@ -252,7 +245,7 @@ Optional:
 | `LUMEN_CAPTURE_MAX_BYTES` | `4294967296` | maximum indexed payload bytes in one mapping capture |
 | `LUMEN_CAPTURE_TOTAL_MAX_BYTES` | `17179869184` | maximum indexed payload bytes across the capture spool |
 | `LUMEN_CAPTURE_MAX_SESSIONS` | `64` | maximum retained capture sessions |
-| `LUMEN_CAPTURE_RETENTION_SECONDS` | `604800` | session and payload retention after the last capture update |
+| `LUMEN_CAPTURE_RETENTION_SECONDS` | `604800` | lifetime of inactive captures and completed pass receipts, in seconds |
 | `LUMEN_WORLD_MAX_ENTRIES` | `10000` | maximum filesystem entries in a downloaded world bundle |
 | `LUMEN_WORLD_MAX_EXPANDED_BYTES` | `536870912` | maximum uncompressed bytes in a downloaded world bundle |
 
@@ -269,45 +262,45 @@ simulation require an explicit Compose override; setting an undeclared host
 variable alone does not inject it into the container.
 
 The normal Compose flow leaves both Home Assistant bootstrap variables unset.
-After binding an Owner CLI to the local edge, configure HA without placing its
-URL or token in argv, environment values, cloud traffic, or output:
-
-```text
-lumen edge home-assistant --config-stdin --home <home-id> \
-  < /secure/ha.json
-```
-
-The piped object contains only `base_url` and `access_token`. The local edge
+Once bound as Owner, choose **Property edge → Connect Home Assistant**.
+The form sends only `base_url` and `access_token` to the local edge. It
 validates authentication and state access before encrypting the replacement in
 its mode-0600 secret store. A failed validation leaves the previous credential
 and connection intact. The local API returns only `configured`, `connected`,
 connection `state`, and reconnect attempt count.
 
 Capture byte and session limits are enforced before accepting a new chunk or
-session. Cancelling a capture removes its indexed frame payloads immediately;
-the edge prunes other sessions at startup, every 15 minutes, and when a capture
-starts or receives a chunk. World bundles are inspected both before and after
+session. Cancelling a capture removes its indexed frame payloads immediately.
+After processing, only the home ID, pass ID, final sequence and completion
+time remain in the capture receipt. Receipts do not occupy active capture
+slots. The edge prunes expired sessions and receipts at startup, every 15
+minutes, and when a capture starts or receives a chunk.
+World bundles are inspected both before and after
 extraction, and archives containing symbolic links, hard links, unsafe paths,
 unsupported filesystem entries, or values above the configured limits are
 rejected without replacing the active world.
 
 ### Claim and start
 
-`homes create` already returns the first claim and selects the home. Mint a
-replacement only if that code expired or was lost:
+On a **new** Linux edge host, prepare a private environment file. Skip
+this copy if the host already has a configuration.
 
-```text
-lumen edge pair --home <home-id>
-```
-
-Place the returned code in the edge's protected environment file, then:
-
-```text
-cp edge/.env.example edge/.env
+```bash
+test -e edge/.env || (umask 077 && set -C && cat edge/.env.example > edge/.env)
 chmod 600 edge/.env
-docker compose --env-file edge/.env -f edge/compose.yaml up --build -d --wait
-lumen edge status --home <home-id>
 ```
+
+Replace the placeholders, configure trusted HTTPS and check model mounts.
+In the editor, select the property, then choose **Property edge → Generate
+edge code**. Store the expiring code as `LUMEN_EDGE_PAIRING_CODE` immediately
+before starting the new edge. An Owner can request a new code if it expires.
+
+```bash
+docker compose --env-file edge/.env -f edge/compose.yaml up --build -d --wait
+docker compose --env-file edge/.env -f edge/compose.yaml logs --tail 50 edge
+```
+
+Check the **Property edge** heartbeat and the property name in the editor.
 
 The production edge requires a reachable HTTPS/WSS control plane. The bundled
 server Compose stack is HTTP-only and is therefore suitable for desktop
@@ -336,13 +329,9 @@ and retries after reconnect. Sending the same authored PUT to the user-scoped
 cloud home endpoint with valid household authorization returns
 `409 active_edge_required`.
 
-Before replacing or permanently removing this edge, keep it reachable and run:
-
-```text
-lumen edge release --home <home-id>
-```
-
-The CLI makes the old edge persist its inactive lease first, relays the
+Before replacing or removing an edge, keep it reachable. The Owner opens
+**Property edge → Release edge** and confirms the operation. The editor
+makes the old edge persist its inactive lease first, relays the
 edge-signed release attestation to the control plane with an optimistic
 revision, and removes the local binding only after cloud revocation succeeds.
 The control plane refuses a replacement pairing while the old lease remains
@@ -363,36 +352,22 @@ the same host and port. Use either:
 The certificate must contain the DNS name or IP used by the phone and be
 trusted by Android/iOS. Never disable certificate verification in the app.
 
-First bind the signed-in CLI to that edge. Pipe `LUMEN_EDGE_LOCAL_TOKEN` from
-the edge's protected secret source:
+Choose **Property edge → Bind local edge** as the property Owner. Enter
+the trusted local HTTPS origin, including its port, and the administrator
+token from the edge’s protected `LUMEN_EDGE_LOCAL_TOKEN` configuration.
+The desktop verifies the cloud role and checks that the local edge actually
+serves this property before saving the protected binding.
 
-```text
-lumen edge connect-local --token-stdin --home <home-id> \
-  --endpoint https://edge.home.arpa:7341 < /secure/edge-admin-token
-```
-
-There is no token argv option. The command validates both the
-cloud home and authenticated edge home before storing the per-home binding in
-the CLI's permission-restricted session. Its JSON response contains only
-`home_id` and `endpoint`.
-
-The Owner can then create a short-lived phone code:
-
-```text
-lumen edge mobile-pair --home <home-id>
-```
-
-The output includes the advertised endpoint, one-time code, expiry, and edge
+Select **Pair a phone** to see the advertised endpoint, one-time code, expiry and edge
 fingerprint. The operator enters the endpoint and code in **Map -> Pair Local
 Edge** and compares the fingerprint. The phone proves Ed25519 key possession
 and receives a capture-only token for that home.
 
-The underlying authenticated route is
-`POST /api/v2/homes/{home_id}/mobile-pairings`; ordinary operators should use
-the CLI so the local administrator token never appears in argv.
-
-The resulting capture-only phone session expires after 30 days. Inventory
-paired phones and revoke a lost or retired device through the local edge:
+The pairing request uses `POST /api/v2/homes/{home_id}/mobile-pairings`.
+The capture-only session expires after 30 days. Under **Property edge →
+Phone access**, verify the device fingerprint and revoke lost or retired
+phones. This stops future uploads to the edge. Account sessions are
+managed separately. The local administrator API provides the same controls.
 
 ```text
 GET    /api/v2/homes/{home_id}/mobile-sessions
@@ -406,26 +381,20 @@ returned.
 
 ### Local camera binding
 
-`lumen cameras discover --home <home-id>` uses the bound local edge when
-available and otherwise reports the control-plane discovery state. Camera
-credentials and source addresses must not be sent through the cloud API.
+In **Cameras**, select **Discover cameras**. Discovery uses the bound edge
+when available and otherwise reports the control-plane discovery state.
+Author the camera in the property model. In **Bind authored camera**, use
+the same ID, a display name, a source address and the credentials required
+by that source. Automatic discovery prefers Profile T and falls back to
+Profile S. Manual sources can use RTSP or RTSPS. ONVIF uses HTTP or HTTPS
+on the property network with a username and password.
 
-Author the camera in the editor, then pipe exactly one private source object
-to the CLI:
-
-```text
-lumen cameras connect <camera-id> --home <home-id> \
-  --name "Back patio" --profile T --source-stdin < /secure/camera.json
-```
-
-The JSON object has `source_address` plus optional `username`, `password`, and
-`profile_token`. ONVIF sources require a username and password. RTSP accepts
-`rtsp://` or `rtsps://`; ONVIF control endpoints accept `http://` or
-`https://`. The CLI sends the object only to the authenticated edge and emits
-only sanitized camera, edge endpoint, and connection state. If the authored
-camera ID is absent from the cloud catalog, `connect` first adds its ID, name,
-source kind, and profile without the source address or credentials. The edge
-binding is local state and does not create an extra configuration revision.
+Only the local authenticated edge receives the source address, credentials
+and optional profile token. A missing cloud record is registered first with
+the camera ID, name, source kind and profile. The local binding does not
+create another configuration revision. Select **Calibrate**, supply at least
+four real image/floor correspondences and review the frustum and coverage
+before activation. **Remove binding** disconnects the source after confirmation.
 
 ### Camera and Home Assistant network policy
 
@@ -447,35 +416,25 @@ with bounded exponential backoff; authentication rejection stops retries until
 the Owner replaces the local credential. A Home Assistant disconnect leaves
 reported state unknown/unavailable and triggers bounded reconnect/reconcile.
 
-After local CLI binding, list the edge's live candidates and add only the
-chosen entities:
+Open **Lights → Choose Home Assistant lights**. Inspect the entity ID,
+name, reported state and connectivity. The list is read-only. Select
+**Add fixture** explicitly for each light. The desktop passes a short-lived
+edge signature to the control plane. Fabricated or stale selections are
+rejected.
 
-```text
-lumen lights candidates --home <home-id>
-lumen lights add --home <home-id> \
-  --entity light.entry --name "Entry sconces"
-```
-
-The candidate command is read-only and property-local. It shows entity ID,
-friendly name, reported state, and connectivity; `--json` also identifies the
-local-edge source and endpoint. The edge also issues a short-lived signature
-over that exact candidate; the CLI keeps it internal and presents it to the
-control plane during `lights add`. A fabricated or stale entity selection is
-rejected. It never imports or creates a fixture.
+Use **Manage fixture → Assign zones** after confirming the world. Select
+the relevant zones and choose whether to enable management. Compare the
+reported state with the desired state. **Resume auto** clears a forced
+override.
 
 ### Owner review and optimistic policy changes
 
-After camera calibration, portal coverage, fixture assignment, and the managed
-world review are complete, an Owner enables automation explicitly:
-
-```text
-lumen home activate --home <home-id>
-lumen home shadow --home <home-id>
-lumen cameras cloud-inference <camera-id> on --home <home-id>
-lumen cameras cloud-inference <camera-id> off --home <home-id>
-lumen lights classify <light-id> outdoor_property \
-  --inferred-occupancy --home <home-id>
-```
+Keep automation in Shadow while confirming calibration, portal coverage
+and assignments. An Owner reviews the property and selects **Overview →
+Activate automation**. **Use shadow mode** stops physical automation.
+**Cameras → Enable cloud inference** applies to the selected camera only.
+In **Lights → Manage fixture → Classify fixture**, the Owner must separately
+allow inferred outdoor occupancy for an eligible outdoor fixture.
 
 The lifecycle, per-camera consent, and classification operations carry
 `expected_config_revision` from the current home snapshot plus an idempotency
@@ -541,8 +500,48 @@ Tagged builds run `.github/workflows/edge-images.yml`, which:
 - fails on configured high/critical vulnerability findings; and
 - publishes a multi-architecture GHCR image with provenance and SBOM.
 
-Before promoting a release, also run native scenarios, CLI/server/edge/worker
-tests, guide tests, Flutter tests, and real Android/iOS builds.
+Before promotion, run native scenarios, desktop, server, edge, worker,
+guide and Flutter tests plus real Android and iOS builds.
+
+### Desktop, mobile and browser delivery
+
+The [installer workflow](../.github/workflows/release-installers.yml) accepts
+Stable or Nightly. Package jobs produce MSI, PKG, DEB and RPM installers
+for x64 and ARM64, plus one portable browser guide. Publication requires
+the publish input and the repository’s default branch. Verify package
+signatures and platform trust separately from content digests. Test local
+packages and their removal in disposable profiles.
+
+- **Desktop.** Under **Settings → Updates and alerts**, choose a channel.
+  Checks use GitHub Releases or a local directory with `manifest.json`
+  selected by `LUMEN_UPDATE_SOURCE` or the system feed path. Background
+  downloads are a separate permission. The editor verifies the proposed
+  version, platform, data compatibility, byte count and SHA-256. It checks
+  the cached package again on handoff. The system installer owns upgrades,
+  restarts and removal. Reopen the editor to verify the running build.
+  Removing the package leaves per-user settings, secure sessions and projects.
+  On macOS the editor, runtime and guide travel together in **LumenSight
+  Editor.app**. Quit the editor before moving the app to the Trash. When
+  upgrading a previous installation, the PKG retires only the two matching
+  launchers. It leaves unrelated commands and the old support directory
+  untouched. Windows and Linux use the operating system's package manager.
+  The Windows package uses WiX 3 and replaces the bundled runtime even
+  when switching to an older build. Windows CI installs an isolated copy,
+  checks the runtime and Home controls across a downgrade, a same-version
+  replacement and an upgrade, then uninstalls it.
+- **Phone.** Build with the matching `LUMEN_RELEASE_VERSION` Dart define.
+  Supply `mobile_stores` only for a confirmed listing or test track. Its
+  JSON contains `version` and at least one validated `android` or `ios`
+  URL. The workflow validates these links and adds them to release notes.
+  It does not publish a store build. Store eligibility, rollout and removal
+  remain under platform control.
+- **Guide.** Each release includes a version-matched standalone HTML file.
+  Use **Guide settings → Export progress** before moving to a new origin.
+  Open the new copy and import the file. The original stays readable.
+
+Checks start only after consent or a manual request. Publication of a
+version with incompatible local data requires a migration and matching
+release metadata first. Keep an existing build if verification fails.
 
 ## Production checklist
 

@@ -11,6 +11,9 @@ dependencies:
   fixnum: 1.1.1
   flutter:
     sdk: flutter
+  # 0.0.1 re-exports the SDK widgets for Flutter 3.41. Newer Flutter
+  # versions can resolve the standalone 1.x widgets with the same import.
+  material_ui: ">=0.0.1 <2.0.0"
   protobuf: 5.1.0
 
 dev_dependencies:
@@ -20,3 +23,5 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/apartment.webp
