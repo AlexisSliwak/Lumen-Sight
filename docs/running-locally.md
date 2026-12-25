@@ -13,7 +13,7 @@ Step 2. Home and device actions live in **Home controls** in the editor.
 | Desktop with a local backend | 1, 2, 4–6, 10 | Editor build and bundled loopback HTTP backend |
 | Standalone editor demo | 1–2 | Node 24, pnpm, Git, CMake 3.22+, C++20, graphics dependencies |
 | Real property | 1–10 | Trusted HTTPS control plane, Linux edge, RTMO, TLS, cameras and Home Assistant |
-| Android or iOS | Add the phone in Step 8 | Flutter and the platform toolchain |
+| Android or iOS | Add the phone in Step 8 | [Flutter and platform tools](../mobile/README.md#build-and-test) |
 
 > The production edge and physical phone cannot use the bundled HTTP control
 > plane. Both require a reachable, trusted HTTPS/WSS origin. Use Railway or an

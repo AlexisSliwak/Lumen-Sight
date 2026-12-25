@@ -60,6 +60,29 @@ async function idleSession() {
   return {endpoint, sessions, replacement};
 }
 
+test('concurrent expired-token requests share one rotating refresh', async () => {
+  const {endpoint, sessions} = await idleSession();
+  let renewals = 0;
+  let identities = 0;
+  const client = new HttpControlPlaneClient({endpoint, sessionStore: sessions, fetchImplementation: async (url, init) => {
+    if (String(url).endsWith('/auth/refresh')) {
+      ++renewals;
+      assert.deepEqual(JSON.parse(String(init?.body)), {refresh_token: 'original'});
+      return jsonResponse({access_token: 'renewed', refresh_token: 'rotated',
+        access_token_expires_at: '2099-01-01T00:00:00Z', refresh_token_expires_at: '2099-02-01T00:00:00Z'});
+    }
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer renewed');
+    ++identities;
+    return jsonResponse({id: 'owner', email: 'owner@example.test', memberships: []});
+  }});
+
+  const users = await Promise.all([client.whoami(), client.whoami()]);
+  assert.deepEqual(users.map(user => user.id), ['owner', 'owner']);
+  assert.equal(renewals, 1);
+  assert.equal(identities, 2);
+  assert.equal((await sessions.load(endpoint)).tokens?.refreshToken, 'rotated');
+});
+
 test('remote logout cannot restore credentials or sign out a newer login, even if the device goes offline', async () => {
   for (const offline of [true, false]) {
     const {endpoint, sessions, replacement} = await idleSession();

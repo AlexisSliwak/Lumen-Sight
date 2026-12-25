@@ -241,7 +241,9 @@ pnpm --dir cloud-worker install --frozen-lockfile
 pnpm run typecheck
 pnpm test
 pnpm --dir guide-site test
+pnpm --dir edge run typecheck
 pnpm --dir edge test
+pnpm --dir cloud-worker run typecheck
 pnpm --dir cloud-worker test
 pnpm run test:e2e:rollout
 ```
@@ -253,7 +255,8 @@ cmake --build build/managed/debug --target lumen_checks
 ctest --test-dir build/managed/debug --output-on-failure
 ```
 
-See [mobile checks](mobile/README.md), [scenario syntax](docs/scenario-reference.md)
+For Flutter, Android camera tests and release signing, see the
+[mobile checks](mobile/README.md#build-and-test). See also [scenario syntax](docs/scenario-reference.md)
 and the [contributor contract](AGENTS.md) for required checks by component.
 The Android and iOS builds need their respective SDKs. iOS builds require
 macOS and Xcode.

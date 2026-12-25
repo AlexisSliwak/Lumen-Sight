@@ -13,7 +13,7 @@ import {
   rm,
   stat,
 } from 'node:fs/promises';
-import {basename, dirname, isAbsolute, join, relative, resolve, sep} from 'node:path';
+import {basename, isAbsolute, join, relative, resolve, sep} from 'node:path';
 import {pipeline} from 'node:stream/promises';
 import type {
   InstallerKind,

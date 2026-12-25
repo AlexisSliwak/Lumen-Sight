@@ -42,7 +42,6 @@ import {fromWire, toWire} from '../../shared/wire.js';
 import {
   CameraConnectionState,
   EdgeEnvelope,
-  HomeLifecycle,
   LightOverrideMode,
   LiveEnvelope,
   ReportedLightState,

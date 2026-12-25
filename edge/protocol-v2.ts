@@ -193,10 +193,7 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function eventPayload(
-  event: OutboxEvent,
-  value: unknown,
-): RuntimeEvent['payload'] {
+function eventPayload(value: unknown): RuntimeEvent['payload'] {
   const candidate = record(value);
   if (
     candidate &&
@@ -254,7 +251,7 @@ export function encodeEdgeRuntimeEvent(
     configRevision: home.configRevision,
     emittedAtUnixMs: event.createdAt,
     kind: event.kind,
-    payload: eventPayload(event, value),
+    payload: eventPayload(value),
   };
   return EdgeEnvelope.encode({
     homeId: event.homeId,

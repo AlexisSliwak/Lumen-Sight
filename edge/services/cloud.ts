@@ -94,8 +94,10 @@ export class CloudLink extends EventEmitter {
     clearTimeout(this.#reconnectTimer);
     clearTimeout(this.#rotationTimer);
     clearTimeout(this.#heartbeatTimer);
-    this.#socket?.close(1000, 'edge shutdown');
+    const socket = this.#socket;
     this.#socket = undefined;
+    this.#sending = false;
+    socket?.close(1000, 'edge shutdown');
   }
 
   notifyOutbox(): void {
@@ -237,7 +239,9 @@ export class CloudLink extends EventEmitter {
     );
     this.#socket = socket;
     socket.on('open', () => {
+      if (!this.#active(socket)) return;
       this.emit('connected');
+      if (socket !== this.#socket) return;
       if (socket.protocol === EDGE_PROTOBUF_SUBPROTOCOL) {
         socket.send(
           encodeEdgeHello(this.#options.edgeId, this.#store.listHomes()),
@@ -257,12 +261,15 @@ export class CloudLink extends EventEmitter {
         }));
       }
       this.#rotationTimer = setTimeout(() => {
-        socket.close(1000, 'scheduled sequence-resumable reconnect');
+        if (this.#active(socket)) {
+          socket.close(1000, 'scheduled sequence-resumable reconnect');
+        }
       }, this.#options.reconnectBeforeMs);
       this.#scheduleHeartbeat(socket);
       void this.#flush();
     });
     socket.on('message', (data, binary) => {
+      if (!this.#active(socket)) return;
       let message: CloudMessage;
       if (binary) {
         if (socket.protocol !== EDGE_PROTOBUF_SUBPROTOCOL) {
@@ -308,8 +315,13 @@ export class CloudLink extends EventEmitter {
         this.emit('runtime-snapshot-ack', message.home_id);
       }
     });
-    socket.on('error', (error) => this.emit('diagnostic', error.message));
+    socket.on('error', (error) => {
+      if (socket === this.#socket && !this.#stopped) {
+        this.emit('diagnostic', error.message);
+      }
+    });
     socket.on('close', () => {
+      if (socket !== this.#socket) return;
       clearTimeout(this.#rotationTimer);
       clearTimeout(this.#heartbeatTimer);
       this.#socket = undefined;
@@ -324,15 +336,14 @@ export class CloudLink extends EventEmitter {
     });
   }
 
+  #active(socket: WebSocket): boolean {
+    return socket === this.#socket && !this.#stopped && socket.readyState === WebSocket.OPEN;
+  }
+
   #scheduleHeartbeat(socket: WebSocket): void {
+    // A request from the previous link can settle after a restart.
+    if (!this.#active(socket)) return;
     clearTimeout(this.#heartbeatTimer);
-    if (
-      this.#stopped ||
-      socket !== this.#socket ||
-      socket.readyState !== WebSocket.OPEN
-    ) {
-      return;
-    }
     this.#heartbeatTimer = setTimeout(() => {
       void this.#heartbeat(socket);
     }, this.#options.heartbeatIntervalMs);
@@ -340,13 +351,7 @@ export class CloudLink extends EventEmitter {
   }
 
   async #heartbeat(socket: WebSocket): Promise<void> {
-    if (
-      this.#stopped ||
-      socket !== this.#socket ||
-      socket.readyState !== WebSocket.OPEN
-    ) {
-      return;
-    }
+    if (!this.#active(socket)) return;
     try {
       const endpoint = new URL(this.#options.endpoint);
       endpoint.protocol = endpoint.protocol === 'wss:' ? 'https:' : 'http:';
@@ -370,6 +375,7 @@ export class CloudLink extends EventEmitter {
           ),
         ),
       });
+      if (!this.#active(socket)) return;
       if (!response.ok) {
         this.emit(
           'diagnostic',
@@ -383,6 +389,7 @@ export class CloudLink extends EventEmitter {
       }
       this.emit('heartbeat');
     } catch (error) {
+      if (!this.#active(socket)) return;
       this.emit(
         'diagnostic',
         error instanceof Error
@@ -396,13 +403,14 @@ export class CloudLink extends EventEmitter {
 
   async #flush(): Promise<void> {
     const socket = this.#socket;
-    if (this.#sending || !socket || socket.readyState !== WebSocket.OPEN) return;
+    if (this.#sending || !socket || !this.#active(socket)) return;
     this.#sending = true;
     try {
       const events = this.#store.pendingEvents(this.#options.outboxBatchSize);
       if (events.length === 0) return;
       if (socket.protocol === EDGE_PROTOBUF_SUBPROTOCOL) {
         for (const event of events) {
+          if (!this.#active(socket)) return;
           const home = this.#store.home(event.homeId);
           if (!home) continue;
           await new Promise<void>((resolve, reject) => {
@@ -429,12 +437,13 @@ export class CloudLink extends EventEmitter {
         });
       }
     } catch (error) {
+      if (!this.#active(socket)) return;
       this.emit(
         'diagnostic',
         error instanceof Error ? error.message : 'Cloud outbox send failed.',
       );
     } finally {
-      this.#sending = false;
+      if (socket === this.#socket) this.#sending = false;
     }
   }
 }

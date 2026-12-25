@@ -9,10 +9,13 @@ cameras provide ongoing occupancy observations.
 
 Requirements:
 
-- Flutter 3.41 or newer;
+- Flutter 3.41 or newer (CI uses 3.50.4);
 - Android SDK, JDK 17, CMake, and the Android NDK for Android builds;
 - macOS, Xcode, and an iOS 14 or newer deployment target for iOS builds; and
 - a reachable HTTPS control plane.
+
+For Android camera tests and required release credentials, see
+[Build and test](../mobile/README.md#build-and-test).
 
 From `mobile/`, substitute your control plane’s trusted hostname.
 

@@ -3,6 +3,18 @@ plugins {
     id "dev.flutter.flutter-gradle-plugin"
 }
 
+def releaseSigning = [
+    storeFile: providers.environmentVariable("LUMEN_ANDROID_KEYSTORE_PATH").orNull,
+    storePassword: providers.environmentVariable("LUMEN_ANDROID_KEYSTORE_PASSWORD").orNull,
+    keyAlias: providers.environmentVariable("LUMEN_ANDROID_KEY_ALIAS").orNull,
+    keyPassword: providers.environmentVariable("LUMEN_ANDROID_KEY_PASSWORD").orNull,
+]
+def supplied = releaseSigning.values().count { it?.trim() }
+def hasReleaseSigning = supplied == releaseSigning.size()
+if (supplied && !hasReleaseSigning) {
+    throw new GradleException("Android release signing is only partially configured. See mobile/README.md.")
+}
+
 android {
     namespace = "dev.lumensight.mobile"
     compileSdk = flutter.compileSdkVersion
@@ -36,9 +48,34 @@ android {
         }
     }
 
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                storeFile = file(releaseSigning.storeFile)
+                storePassword = releaseSigning.storePassword
+                keyAlias = releaseSigning.keyAlias
+                keyPassword = releaseSigning.keyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            signingConfig = signingConfigs.debug
+            signingConfig = signingConfigs.release
+        }
+    }
+}
+
+// Reject unsigned packaging even on a dry run. Debug builds and tests
+// need no release key, including when dependencies have release variants.
+if (!hasReleaseSigning) {
+    gradle.taskGraph.whenReady { graph ->
+        if (graph.allTasks.any { task ->
+            task.project == project && task.name in [
+                "assembleRelease", "bundleRelease", "packageRelease", "signReleaseBundle"
+            ]
+        }) {
+            throw new GradleException("Android release signing is required. See mobile/README.md.")
         }
     }
 }

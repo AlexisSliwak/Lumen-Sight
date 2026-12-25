@@ -141,6 +141,34 @@ void testPartiallyVisibleZoneUsesVolumeSamples() {
         "visible zone corners should prevent center-only false negatives");
 }
 
+void testReevaluationClearsFrameLocalCarving() {
+    lumen::World world;
+    world.cameras.emplace(
+        "camera", lumen::Camera{"camera", {1.0, 1.8, 5.0}});
+    world.zones.emplace("zone", lumen::Zone{
+        "zone", {{1.0, 0.0, 4.0}, {2.0, 2.5, 6.0}},
+        lumen::ZoneCategory::Transit, 0, 1000,
+        {}, {}, false,
+    });
+    world.obstacles.emplace("door", lumen::Obstacle{
+        "door", {{4.0, 0.0, 4.4}, {4.2, 2.6, 5.6}},
+        lumen::Material::Solid, true, true,
+    });
+    lumen::SpatialEngine engine(world);
+
+    const auto observed = engine.processFrame(0, {
+        {"camera", "person", {6.0, 1.5, 5.0}, {-1.0, 0.0, 0.0}, 0.9,
+         lumen::Posture::Walking},
+    });
+    require(observed.visibleZones == std::vector<std::string>{"zone"}
+                && engine.corridors().size() == 1,
+            "dynamic occlusion proof should carve only its observation frame");
+
+    const auto reevaluated = engine.reevaluate(100);
+    require(reevaluated.visibleZones.empty() && engine.corridors().empty(),
+            "reevaluation without new observations must discard stale carving");
+}
+
 lumen::World blindSectionWorld(
     bool outdoor = false,
     bool inferredOutdoorFixture = false,
@@ -509,6 +537,8 @@ int main() {
         {"mirror_ghost_rejected", testMirrorGhostRejected},
         {"partially_visible_zone_uses_volume_samples",
          testPartiallyVisibleZoneUsesVolumeSamples},
+        {"reevaluation_clears_frame_local_carving",
+         testReevaluationClearsFrameLocalCarving},
         {"blind_occupancy_counts_and_duplicate_evidence",
          testBlindOccupancyCountsAndDuplicateEvidence},
         {"indoor_uncertainty_persists_and_restores",

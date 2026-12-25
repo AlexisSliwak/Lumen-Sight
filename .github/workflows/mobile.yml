@@ -41,6 +41,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: "3.50.4"
           cache: true
       - run: flutter pub get
       - run: flutter analyze
@@ -65,6 +66,34 @@ jobs:
       - name: Build Android
         if: matrix.platform == 'android'
         run: flutter build apk --debug
+      - name: Test Android capture adapters
+        if: matrix.platform == 'android'
+        run: ./android/gradlew -p android :app:testDebugUnitTest
+      - name: Check release signing with a disposable key
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -eu
+          signing=$(mktemp -d)
+          trap 'rm -rf -- "$signing"' EXIT
+          reject() {
+            if ./android/gradlew -p android :app:bundleRelease --dry-run > "$signing/log" 2>&1; then
+              echo "An unconfigured release was allowed."
+              exit 1
+            fi
+            grep -F "Android release signing is $1" "$signing/log"
+          }
+          reject required
+          export LUMEN_ANDROID_KEYSTORE_PATH="$signing/fixture.p12"
+          reject 'only partially configured'
+          export LUMEN_ANDROID_KEY_ALIAS=fixture
+          LUMEN_ANDROID_KEYSTORE_PASSWORD=$(openssl rand -hex 16)
+          export LUMEN_ANDROID_KEYSTORE_PASSWORD
+          export LUMEN_ANDROID_KEY_PASSWORD="$LUMEN_ANDROID_KEYSTORE_PASSWORD"
+          keytool -genkeypair -alias fixture -keystore "$LUMEN_ANDROID_KEYSTORE_PATH" \
+            -storepass:env LUMEN_ANDROID_KEYSTORE_PASSWORD -keyalg RSA -validity 1 -dname CN=CI
+          ./android/gradlew -p android :app:validateSigningRelease
+          ./android/gradlew -p android :app:bundleRelease --dry-run
       - name: Build iOS without signing
         if: matrix.platform == 'ios'
         run: flutter build ios --debug --no-codesign

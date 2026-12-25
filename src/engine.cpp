@@ -1748,6 +1748,7 @@ FrameResult SpatialEngine::reevaluate(Millis timeMs) {
             "Cannot reevaluate occupancy before the latest frame");
     }
     lastFrameTimeMs_ = timeMs;
+    corridors_.clear();
     return evaluate(timeMs);
 }
 

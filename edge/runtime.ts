@@ -12,10 +12,7 @@ import type {
   RuntimeSnapshot,
 } from './types.js';
 import type {CloudLink} from './services/cloud.js';
-import {
-  HomeAssistantClient,
-  type HaLightState,
-} from './services/home-assistant.js';
+import type {HaLightState} from './services/home-assistant.js';
 import {
   discoverOnvif,
   OnvifClient,

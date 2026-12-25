@@ -2,6 +2,13 @@
 
 ## 0.9.0
 
+- Cleared temporary visibility through dynamic obstacles when the world
+  changes without new camera observations.
+- Kept late socket events and heartbeat replies from interrupting a new
+  edge connection. Concurrent desktop requests share one token renewal.
+- Required a protected signing key for Android releases. Added the camera
+  adapter tests and signing checks to mobile CI.
+
 - Reorganized the operator guide into four setup paths with per-step links,
   local progress, chapter search and a filterable shortcut reference. The
   illustrated overview links to the editor tour. Locally bundled Three.js

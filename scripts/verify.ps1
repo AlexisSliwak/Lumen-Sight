@@ -95,6 +95,14 @@ try {
     Invoke-Checked {
         Push-Location $Mobile
         try {
+            & $FlutterPath clean
+        } finally {
+            Pop-Location
+        }
+    } "Flutter generated-state cleanup failed"
+    Invoke-Checked {
+        Push-Location $Mobile
+        try {
             & $FlutterPath pub get
         } finally {
             Pop-Location
@@ -124,6 +132,43 @@ try {
             Pop-Location
         }
     } "Android debug build failed"
+    $GradleWrapper = if (
+        [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
+            [System.Runtime.InteropServices.OSPlatform]::Windows
+        )
+    ) {
+        Join-Path $Mobile "android\gradlew.bat"
+    } else {
+        Join-Path $Mobile "android/gradlew"
+    }
+    if (-not (Test-Path -LiteralPath $GradleWrapper)) {
+        throw "Flutter did not provision the Android Gradle wrapper."
+    }
+    $PreviousJavaHome = $env:JAVA_HOME
+    $FlutterJavaHome = $null
+    foreach ($Line in (& $FlutterPath doctor -v 2>&1)) {
+        if ("$Line" -match "Java binary at:\s*(.+)$") {
+            $JavaBinary = $Matches[1].Trim()
+            $FlutterJavaHome = Split-Path -Parent (
+                Split-Path -Parent $JavaBinary)
+            break
+        }
+    }
+    try {
+        if ($FlutterJavaHome -and (Test-Path -LiteralPath $FlutterJavaHome)) {
+            $env:JAVA_HOME = $FlutterJavaHome
+        }
+        Invoke-Checked {
+            & $GradleWrapper -p (Join-Path $Mobile "android") `
+                testDebugUnitTest
+        } "Android JVM adapter tests failed"
+    } finally {
+        if ($null -eq $PreviousJavaHome) {
+            Remove-Item Env:JAVA_HOME -ErrorAction SilentlyContinue
+        } else {
+            $env:JAVA_HOME = $PreviousJavaHome
+        }
+    }
     if (
         [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
             [System.Runtime.InteropServices.OSPlatform]::OSX

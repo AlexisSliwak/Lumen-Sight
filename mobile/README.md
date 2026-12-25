@@ -119,8 +119,10 @@ The phone camera is not a permanent occupancy camera.
 
 ## Build and test
 
-Use Flutter 3.41 or newer with an Android SDK. iOS builds require macOS and
-Xcode. Run `flutter pub get` after changing Flutter versions. On 3.41,
+From `mobile/`, use Flutter 3.41 or newer. CI uses Flutter 3.50.4.
+Android builds need the Android SDK, JDK 17, CMake and the NDK. iOS
+builds need macOS and Xcode. When changing SDKs, run `flutter clean`
+before restoring dependencies. On Flutter 3.41,
 `material_ui` provides the SDK widgets. Newer SDKs can use the standalone
 Material library through the same import.
 
@@ -129,7 +131,23 @@ flutter pub get
 flutter analyze
 flutter test
 flutter build apk --debug
+./android/gradlew -p android :app:testDebugUnitTest
 ```
+
+The debug build provisions the Gradle wrapper. Debug builds and camera
+tests need no release credentials. To sign an Android release, supply
+all four variables from a protected build environment.
+
+| Variable | Value |
+| --- | --- |
+| `LUMEN_ANDROID_KEYSTORE_PATH` | Absolute path to the upload keystore |
+| `LUMEN_ANDROID_KEYSTORE_PASSWORD` | Keystore password |
+| `LUMEN_ANDROID_KEY_ALIAS` | Upload key alias |
+| `LUMEN_ANDROID_KEY_PASSWORD` | Upload key password |
+
+Keep the keystore and passwords out of source control. A partial
+configuration stops the build. With no signing configuration, APK and
+app bundle release tasks fail instead of using the debug key.
 
 Select the control-plane endpoint at build time:
 

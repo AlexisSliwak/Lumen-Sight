@@ -104,8 +104,9 @@ decode/infer (adapter)
 
 Filtering precedes fusion, so a mirror ghost or static-occluded observation
 cannot win confidence election or create an occupancy token. Dynamic carving
-is frame-local and can affect only `dynamic=true` obstacles. Demand arriving
-at an exact off deadline cancels the pending-off transition.
+is frame-local and can affect only `dynamic=true` obstacles. Reevaluating
+the world without a new camera frame clears the previous sight lines.
+Demand arriving at an exact off deadline cancels the pending-off transition.
 
 ### Clients
 
@@ -362,6 +363,8 @@ Fixed-camera tracks remain transient overlays.
 Runtime WebSocket clients resume after an `event_sequence`. The server closes
 connections at 12 minutes so clients reconnect before Railway's 15-minute
 limit. A gap or stale resume point forces a complete runtime snapshot.
+After an edge restarts its connection, late messages, heartbeat replies
+and close notifications from the old connection cannot affect the new one.
 
 The native editor validates `--home` and `--endpoint`, rejects endpoint
 userinfo/query credentials, and refuses credential flags. The account

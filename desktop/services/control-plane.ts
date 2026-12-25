@@ -1,6 +1,5 @@
 import {fetchBoundedText} from './bounded-http.js';
 import {createHash, randomUUID} from 'node:crypto';
-import {join} from 'node:path';
 import type {
   AuthTokens,
   CameraStatus,
