@@ -8,5 +8,8 @@ coverage
 mobile/.dart_tool
 mobile/build
 e2e/rollout/.runtime
+outputs
+**/.env
+**/.env.local
 *.onnx
 *.zip

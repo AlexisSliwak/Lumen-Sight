@@ -2,4 +2,4 @@ packages: []
 
 allowBuilds:
   esbuild: true
-  grpc-tools: true
+  '@bufbuild/buf': false

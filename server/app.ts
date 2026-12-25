@@ -35,6 +35,8 @@ import {
   encodeLiveRuntimeEvent,
   encodeLiveSnapshot,
 } from '../shared/protocol-v2.js';
+import {deletionBlocked, sessionClient, type SessionClient} from '../shared/account.js';
+import {accountOverview, activityPage, removeAccount} from './account.js';
 import {fromWire, toWire} from '../shared/wire.js';
 import {
   assertDependencyConfiguration,
@@ -296,6 +298,13 @@ function actorFor(
   if (!claims) {
     throw new HttpError(401, 'unauthorized', 'Authentication is required.');
   }
+  return activeActor(state, claims);
+}
+
+function activeActor(
+  state: ControlState,
+  claims: {sessionId: string; subject: string},
+): AuthenticatedActor {
   const session = state.refreshSessions.find(
     (candidate) =>
       candidate.id === claims.sessionId &&
@@ -1227,11 +1236,13 @@ function issueSession(
   state: ControlState,
   userId: string,
   signingSecret: string,
+  client: SessionClient,
 ): AuthTokens {
   const sessionId = randomUUID();
   const issued = issueTokens(userId, sessionId, signingSecret);
   const session: RefreshSessionRecord = {
     id: sessionId,
+    client,
     userId,
     refreshHash: issued.refreshHash,
     expiresAt: issued.tokens.refreshTokenExpiresAt,
@@ -1416,15 +1427,60 @@ function sendMutation<T>(
   return result.data;
 }
 
-function devicePage(publicUrl: string): string {
-  const api = `${publicUrl.replace(/\/$/u, '')}${API_PREFIX}`;
+function devicePage(): string {
   return `<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>LumenSight device sign-in</title>
-<style>body{font:16px system-ui;max-width:32rem;margin:4rem auto;padding:1rem}label{display:block;margin:.8rem 0}input,button{font:inherit;padding:.65rem;width:100%;box-sizing:border-box}#result{margin-top:1rem}</style>
-<h1>Sign in to LumenSight</h1>
-<form id="login"><label>Device code<input name="user_code" required></label><label>Email<input name="email" type="email" required></label><label>Password<input name="password" type="password" required></label><label>Authenticator or recovery code<input name="totp_code" required></label><button>Authorize device</button></form><p id="result"></p>
-<script>login.onsubmit=async(e)=>{e.preventDefault();const v=Object.fromEntries(new FormData(login));const r=await fetch('${api}/auth/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(v)});const j=await r.json();if(!r.ok){result.textContent=j.error?.message||'Sign-in failed';return}const a=await fetch('${api}/auth/device/approve',{method:'POST',headers:{'content-type':'application/json','authorization':'Bearer '+j.access_token},body:JSON.stringify({user_code:v.user_code})});result.textContent=a.ok?'Device authorized. You may close this window.':'Unable to authorize device.'}</script>`;
+<title>Approve this computer · LumenSight</title>
+<style>
+  *{box-sizing:border-box}body{margin:0;background:#101114;color:#eeeeed;font:16px/1.5 system-ui}
+  main{max-width:30rem;margin:7vh auto;padding:1.5rem}strong{color:#ffb855}
+  h1{line-height:1.15;letter-spacing:-.03em}p{color:#bcc0c7}label{display:block;margin:1rem 0}
+  input,button{font:inherit;padding:.7rem .9rem;width:100%;background:#22252b;color:inherit;border:1px solid #525760;border-radius:.45rem;margin-top:.35rem}
+  button{background:#ffb855;color:#211902;font-weight:650;cursor:pointer}button:disabled{opacity:.6}
+  input:focus,button:focus-visible{outline:2px solid #ffb855;outline-offset:2px}
+</style>
+<main><strong>LumenSight</strong><h1>Approve this computer</h1>
+<p>Use the code in Home controls. Only approve a computer you are signing in to yourself.</p>
+<form id="login">
+  <label>Device code<input name="user_code" required autocomplete="off"></label>
+  <label>Email<input name="email" type="email" autocomplete="username" required></label>
+  <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+  <label>Authenticator or recovery code<input name="totp_code" autocomplete="one-time-code" required></label>
+  <button>Approve computer</button>
+</form><p id="result" role="status"></p></main>
+<script>
+const form = document.querySelector('#login'), result = document.querySelector('#result');
+const post = (path, data, token) => fetch('./api/v2/auth/' + path, {
+  method:'POST', redirect:'error', credentials:'omit', headers:{
+    'content-type':'application/json', ...(token ? {authorization:'Bearer ' + token} : {})
+  }, body:JSON.stringify(data)
+});
+form.onsubmit = async event => {
+  event.preventDefault();
+  const button = form.querySelector('button');
+  button.disabled = true;
+  result.textContent = 'Checking your code…';
+  let token;
+  try {
+    const values = Object.fromEntries(new FormData(form));
+    const response = await post('login', {...values, client:'browser'});
+    if (!response.ok) {
+      result.textContent = response.status === 429 ? 'Wait a minute, then try again.' : 'Check your email, password and authenticator code.';
+      return;
+    }
+    token = (await response.json()).access_token;
+    if (!token) throw new Error();
+    const approved = await post('device/approve', {user_code:values.user_code}, token);
+    result.textContent = approved.ok ? 'Computer approved. Return to Home controls and choose Finish sign-in.'
+      : 'Request another device code in Home controls, then try again.';
+    if (approved.ok) { form.reset(); form.hidden = true; }
+  } catch { result.textContent = 'Check your connection and try again.'; }
+  finally {
+    if (token) await post('logout', {}, token).catch(() => {});
+    button.disabled = false;
+  }
+};
+</script></html>`;
 }
 
 export async function createControlPlane(
@@ -1467,6 +1523,46 @@ export async function createControlPlane(
   await app.register(websocket, {
     options: {maxPayload: 64 * 1024},
   });
+  // Closing a session must also stop an already connected live view. Never
+  // disconnect sockets until the corresponding storage transaction commits.
+  const sessionSockets = new Map<string, Set<WebSocket>>();
+  function trackSession(id: string, socket: WebSocket): void {
+    const sockets = sessionSockets.get(id) ?? new Set<WebSocket>();
+    sockets.add(socket);
+    sessionSockets.set(id, sockets);
+    socket.once('close', () => {
+      sockets.delete(socket);
+      if (!sockets.size) sessionSockets.delete(id);
+    });
+  }
+  function disconnectSession(id: string): void {
+    for (const socket of sessionSockets.get(id) ?? []) socket.close(4401, 'signed out');
+  }
+
+  // Another replica may have revoked this session. Serialize each stream and
+  // refresh once per event before checking its session and household access.
+  const refreshes = new WeakMap<RuntimeEvent, Promise<void>>();
+  function subscribeHome(socket: WebSocket, actor: AuthenticatedActor, homeId: string,
+    deliver: (event: RuntimeEvent, state: ControlState) => void) {
+    trackSession(actor.sessionId, socket);
+    let tail = Promise.resolve();
+    return eventBus.subscribe(event => {
+      if (event.homeId !== homeId || socket.readyState !== socket.OPEN) return;
+      tail = tail.then(async () => {
+        if (socket.readyState !== socket.OPEN) return;
+        const refresh = refreshes.get(event) ?? repository.refresh();
+        refreshes.set(event, refresh);
+        await refresh;
+        if (socket.readyState !== socket.OPEN) return;
+        repository.read(state => {
+          activeActor(state, {sessionId: actor.sessionId, subject: actor.userId});
+          requireHomeRole(state, actor.userId, homeId, 'viewer');
+          deliver(event, state);
+        });
+      }).catch(() => socket.close(4403, 'access unavailable'));
+    });
+  }
+
   const edgeSockets = new Map<string, WebSocket>();
   const readyEdgeSockets = new Set<string>();
   const sendEdgeMessage = (
@@ -2152,7 +2248,7 @@ export async function createControlPlane(
   });
   app.get('/device', async (_request, reply) => {
     reply.type('text/html; charset=utf-8');
-    return devicePage(config.publicUrl);
+    return devicePage();
   });
   app.get(`${API_PREFIX}/openapi.json`, async () => OPENAPI_DOCUMENT);
   app.post(
@@ -2276,7 +2372,7 @@ export async function createControlPlane(
       }
       state.users[index] = {...user, totpVerified: true};
       audit(state, user.id, 'account.totp_verified', {}, undefined);
-      return issueSession(state, user.id, config.signingSecret);
+      return issueSession(state, user.id, config.signingSecret, sessionClient(body.client));
     });
   });
 
@@ -2336,7 +2432,7 @@ export async function createControlPlane(
         };
       }
       audit(state, user.id, 'account.login', {}, undefined);
-      return issueSession(state, user.id, config.signingSecret);
+      return issueSession(state, user.id, config.signingSecret, sessionClient(body.client));
     });
   });
 
@@ -2390,7 +2486,7 @@ export async function createControlPlane(
         consumedAt: new Date().toISOString(),
       };
       audit(state, user.id, 'account.login', {flow: 'mobile_totp'});
-      return issueSession(state, user.id, config.signingSecret);
+      return issueSession(state, user.id, config.signingSecret, sessionClient(body.client));
     });
   });
 
@@ -2435,10 +2531,11 @@ export async function createControlPlane(
           revokedAt: new Date().toISOString(),
         };
       }
-      return {loggedOut: true};
+      return actor.sessionId;
     });
+    disconnectSession(data);
     reply.code(200);
-    return data;
+    return {loggedOut: true};
   });
 
   app.post(`${API_PREFIX}/auth/device/start`, async (_request, reply) => {
@@ -2505,8 +2602,80 @@ export async function createControlPlane(
         ...record,
         consumedAt: new Date().toISOString(),
       };
-      return issueSession(state, record.userId, config.signingSecret);
+      return issueSession(state, record.userId, config.signingSecret, 'desktop');
     });
+  });
+
+  function signedInAccount(request: FastifyRequest, state: ControlState) {
+    const actor = actorFor(request, state, config.signingSecret);
+    const user = state.users.find(u => u.id === actor.userId);
+    if (!user) throw new HttpError(401, 'account_disabled', 'The account is unavailable.');
+    return {user, sessionId: actor.sessionId};
+  }
+
+  app.get(`${API_PREFIX}/auth/account`, async request =>
+    repository.read(state => {
+      const {user, sessionId} = signedInAccount(request, state);
+      return accountOverview(state, user, sessionId, Date.now());
+    }));
+
+  app.get(`${API_PREFIX}/auth/export`, async request => {
+    const before = stringField(recordValue(request.query) ?? {}, 'before', {optional: true});
+    return repository.read(state => {
+      const {user, sessionId} = signedInAccount(request, state);
+      const page = activityPage(state, user.id, before);
+      if (!page) throw new HttpError(409, 'export_changed', 'Activity changed. Start a new export.');
+      const {id, review} = accountOverview(state, user, sessionId, Date.now());
+      return {id, review, ...page};
+    });
+  });
+
+  app.post(`${API_PREFIX}/auth/sessions/revoke`, async request => {
+    const id = stringField(objectBody(request), 'sessionId')!;
+    await repository.mutate(state => {
+      const actor = actorFor(request, state, config.signingSecret);
+      if (id === actor.sessionId) {
+        throw new HttpError(409, 'current_session', 'Use Sign out on this device instead.');
+      }
+      const index = state.refreshSessions.findIndex(s => s.userId === actor.userId && s.id === id);
+      const session = state.refreshSessions[index];
+      if (!session) throw new HttpError(404, 'session_missing', 'Refresh your list of active sessions.');
+      if (!session.revokedAt) {
+        state.refreshSessions[index] = {...session, revokedAt: new Date().toISOString()};
+        audit(state, actor.userId, 'account.session_revoked', {});
+      }
+    });
+    disconnectSession(id);
+    return {revoked: true};
+  });
+
+  app.post(`${API_PREFIX}/auth/account/delete`, async request => {
+    await limitAuthentication(request);
+    const body = objectBody(request);
+    const email = stringField(body, 'email')!.toLowerCase();
+    const password = stringField(body, 'password')!;
+    const code = stringField(body, 'code')!;
+    const review = stringField(body, 'review')!;
+    const denied = new HttpError(403, 'confirmation_failed', 'Check the email, password and authenticator or recovery code.');
+    const sessions = await repository.mutate(state => {
+      const {user, sessionId} = signedInAccount(request, state);
+      if (user.email !== email || !verifyPassword(password, user.password)) throw denied;
+      const account = accountOverview(state, user, sessionId, Date.now());
+      if (review !== account.review) {
+        throw new HttpError(409, 'account_changed', 'Your properties changed. Reopen Account and review the impact.');
+      }
+      if (deletionBlocked(account)) {
+        throw new HttpError(409, 'owner_required', 'Release paired edges or arrange another Owner as shown in Account.');
+      }
+      if (!verifyTotp(openSecret(user.totpSecretCiphertext, config.signingSecret), code) &&
+          !user.recoveryCodeHashes.includes(sha256(code))) throw denied;
+      const ids = state.refreshSessions.filter(s => s.userId === user.id).map(s => s.id);
+      removeAccount(state, account, value => openIdempotencyResponse<unknown>(value, config.signingSecret),
+        value => sealIdempotencyResponse(value, config.signingSecret));
+      return ids;
+    });
+    for (const id of sessions) disconnectSession(id);
+    return {deleted: true};
   });
 
   app.get(`${API_PREFIX}/auth/whoami`, async (request) =>
@@ -2597,17 +2766,23 @@ export async function createControlPlane(
             'Invitation is invalid or expired.',
           );
         }
-        if (
-          !state.memberships.some(
-            (candidate) =>
-              candidate.userId === actor.userId &&
-              candidate.householdId === invitation.householdId,
-          )
-        ) {
+        const membership = state.memberships.find(
+          (candidate) =>
+            candidate.userId === actor.userId &&
+            candidate.householdId === invitation.householdId,
+        );
+        // Existing members explicitly accept an Owner promotion. Ordinary
+        // repeat invitations retain the membership already in effect.
+        const promote = membership && membership.role !== 'owner' &&
+          invitation.role === 'owner' && body.acceptOwnership === true;
+        const role = promote ? 'owner' : membership?.role ?? invitation.role;
+        if (membership && promote) {
+          state.memberships[state.memberships.indexOf(membership)] = {...membership, role};
+        } else if (!membership) {
           state.memberships.push({
             userId: actor.userId,
             householdId: invitation.householdId,
-            role: invitation.role,
+            role,
           });
         }
         state.invitations[invitationIndex] = {
@@ -2618,13 +2793,13 @@ export async function createControlPlane(
           state,
           actor.userId,
           'household.invitation_accepted',
-          {role: invitation.role},
+          {role},
         );
         return {
           statusCode: 200,
           data: {
             householdId: invitation.householdId,
-            role: invitation.role,
+            role,
           },
         };
       },
@@ -4420,27 +4595,9 @@ export async function createControlPlane(
         } else if (initial.snapshot.eventSequence > afterSequence) {
           socket.send(JSON.stringify(toWire({snapshot: initial.snapshot})));
         }
-        void eventBus
-          .subscribe((event) => {
-            if (
-              event.homeId !== homeId ||
-              socket.readyState !== socket.OPEN
-            ) {
-              return;
-            }
-            try {
-              const snapshot = repository.read((state) => {
-                const home = requireHomeRole(
-                  state,
-                  initial.actor.userId,
-                  homeId,
-                  'viewer',
-                );
-                return runtimeSnapshot(
-                  home,
-                  homeSummaryFor(state, initial.actor.userId, home).role,
-                );
-              });
+        void subscribeHome(socket, initial.actor, homeId, (event, state) => {
+              const home = requireHomeRole(state, initial.actor.userId, homeId, 'viewer');
+              const snapshot = runtimeSnapshot(home, homeSummaryFor(state, initial.actor.userId, home).role);
               if (protobuf) {
                 if (event.sequence <= streamSequence) return;
                 if (event.sequence !== streamSequence + 1) {
@@ -4464,9 +4621,6 @@ export async function createControlPlane(
               } else {
                 socket.send(JSON.stringify(toWire({snapshot})));
               }
-            } catch {
-              socket.close(4403, 'forbidden');
-            }
           })
           .then((stop) => {
             if (closed) void stop();
@@ -4493,7 +4647,6 @@ export async function createControlPlane(
       attachEdgeSocket(socket, request, edgeId);
       return;
     }
-    let authenticated = false;
     let unsubscribe: (() => Promise<void>) | undefined;
     let closed = false;
     const timer = setTimeout(() => socket.close(4401, 'authentication required'), 5_000);
@@ -4516,18 +4669,12 @@ export async function createControlPlane(
             typeof message.afterSequence === 'number' ? message.afterSequence : 0;
           const home = repository.read((state) => {
             requireHomeRole(state, claims.subject, message.homeId as string, 'viewer');
-            const session = state.refreshSessions.find(
-              (candidate) =>
-                candidate.id === claims.sessionId &&
-                candidate.revokedAt === null,
-            );
-            if (!session) throw new Error('revoked session');
+            activeActor(state, claims);
             return state.homes.find(
               (candidate) => candidate.summary.id === message.homeId,
             )!;
           });
           clearTimeout(timer);
-          authenticated = true;
           socket.send(
             JSON.stringify(
               toWire({
@@ -4543,15 +4690,9 @@ export async function createControlPlane(
           )) {
             socket.send(JSON.stringify(toWire(event)));
           }
-          const stop = await eventBus.subscribe((event) => {
-            if (
-              authenticated &&
-              event.homeId === home.summary.id &&
-              socket.readyState === socket.OPEN
-            ) {
-              socket.send(JSON.stringify(toWire(event)));
-            }
-          });
+          const stop = await subscribeHome(socket, {
+            sessionId: claims.sessionId, userId: claims.subject,
+          }, home.summary.id, event => socket.send(JSON.stringify(toWire(event))));
           if (closed) await stop();
           else unsubscribe = stop;
           setTimeout(() => {

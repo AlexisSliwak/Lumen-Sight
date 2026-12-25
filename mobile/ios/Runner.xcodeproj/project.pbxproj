@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		100000000000000000000001 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000001 /* AppDelegate.swift */; };
 		100000000000000000000002 /* CaptureBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000002 /* CaptureBridge.swift */; };
+		100000000000000000000006 /* GeneratedPluginRegistrant.m in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000000C /* GeneratedPluginRegistrant.m */; };
 		100000000000000000000003 /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000003 /* Main.storyboard */; };
 		100000000000000000000004 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000004 /* LaunchScreen.storyboard */; };
 		100000000000000000000005 /* light_capture.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000006 /* light_capture.cpp */; };
@@ -17,6 +18,8 @@
 /* Begin PBXFileReference section */
 		200000000000000000000001 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		200000000000000000000002 /* CaptureBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureBridge.swift; sourceTree = "<group>"; };
+		20000000000000000000000B /* GeneratedPluginRegistrant.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GeneratedPluginRegistrant.h; sourceTree = "<group>"; };
+		20000000000000000000000C /* GeneratedPluginRegistrant.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = GeneratedPluginRegistrant.m; sourceTree = "<group>"; };
 		200000000000000000000003 /* Main.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Main; path = Base.lproj/Main.storyboard; sourceTree = "<group>"; };
 		200000000000000000000004 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = LaunchScreen; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
 		200000000000000000000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -53,6 +56,8 @@
 			children = (
 				200000000000000000000001 /* AppDelegate.swift */,
 				200000000000000000000002 /* CaptureBridge.swift */,
+				20000000000000000000000B /* GeneratedPluginRegistrant.h */,
+				20000000000000000000000C /* GeneratedPluginRegistrant.m */,
 				200000000000000000000003 /* Main.storyboard */,
 				200000000000000000000004 /* LaunchScreen.storyboard */,
 				200000000000000000000005 /* Info.plist */,
@@ -193,6 +198,7 @@
 			files = (
 				100000000000000000000001 /* AppDelegate.swift in Sources */,
 				100000000000000000000002 /* CaptureBridge.swift in Sources */,
+				100000000000000000000006 /* GeneratedPluginRegistrant.m in Sources */,
 				100000000000000000000005 /* light_capture.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

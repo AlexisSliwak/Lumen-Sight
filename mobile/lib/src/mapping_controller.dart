@@ -36,18 +36,89 @@ class MappingController extends ChangeNotifier {
   bool pairing = false;
   bool initializing = false;
   bool syncing = false;
+  bool starting = false;
+  bool stopping = false;
+  bool paused = false;
+  bool _syncRequested = false;
+  String? _home;
+  int _generation = 0;
   bool _disposed = false;
+  Future<void>? _openingJournal;
   StreamSubscription<NativeCaptureEvent>? _subscription;
   Future<void> _eventChain = Future<void>.value();
 
-  int get pendingFrames => spool?.pendingFrameCount ?? 0;
+  Iterable<CapturePass> get _allPasses =>
+      spool?.passes ?? const <CapturePass>[];
+  Iterable<CapturePass> get _passes =>
+      _allPasses.where((p) => p.homeId == _home);
+  Iterable<CapturePass> get savedPasses =>
+      _allPasses.where((p) => p.state != CapturePassState.active);
+  bool get busy =>
+      capturing || starting || stopping || syncing || pairing || initializing;
+  Iterable<CapturePass> get interrupted =>
+      _passes.where((p) => p.state == CapturePassState.interrupted);
+  bool get canRetry => _passes.any((p) =>
+      p.state == CapturePassState.finished ||
+      (p.state == CapturePassState.active && p.pendingFrames > 0));
+  int get pendingFrames =>
+      _passes.fold(0, (total, p) => total + p.pendingFrames);
   int get capturedFrames => activePass?.nextSequence ?? 0;
   bool get capturing => activePass != null;
   bool get canPairEdge => _edgePairing != null && _transport != null;
 
+  Future<void> leaveHome() async {
+    if (_home == null) return;
+    _home = null;
+    _generation++;
+    _syncRequested = false;
+    paused = false;
+    syncError = null;
+    edgePairingIssue = null;
+    pairedEdgeFingerprint = null;
+    statusDetail = null;
+    final pass = activePass;
+    if (pass == null || stopping) return;
+    stopping = true;
+    try {
+      await _platform.stopPass();
+      await _eventChain;
+      await spool!.interrupt(pass.captureId);
+    } on Object {
+      // Never delete an unconfirmed pass. Opening the journal again recovers it.
+      statusDetail =
+          "Capture was interrupted. Reopen Map to check the saved frames.";
+    } finally {
+      activePass = null;
+      stopping = false;
+      _notify();
+    }
+  }
+
+  void checkSelection(HomeSummary? home) {
+    if (_home != null &&
+        (_home != home?.id || home?.role == HouseholdRole.viewer)) {
+      unawaited(leaveHome());
+    }
+  }
+
   Future<void> prepareHome(String homeId) async {
-    edgePairingIssue = await _transport?.configurationIssue(homeId);
+    if (_home != homeId) {
+      if (_home != null) await leaveHome();
+      _home = homeId;
+      _generation++;
+    }
+    final generation = _generation;
+    try {
+      final issue = await _transport?.configurationIssue(homeId);
+      if (generation != _generation || _disposed) return;
+      edgePairingIssue = issue;
+    } on Object {
+      if (generation != _generation) return;
+      edgePairingIssue =
+          "Unlock your phone and retry to check the local pairing.";
+    }
     _notify();
+    if (edgePairingIssue == null && canRetry && !paused) unawaited(sync());
   }
 
   Future<LocalEdgePairingResult> pairEdge({
@@ -69,11 +140,16 @@ class MappingController extends ChangeNotifier {
     pairing = true;
     _notify();
     try {
+      final generation = _generation;
       final result = await pairingClient.pair(
         homeId: homeId,
         endpoint: endpoint,
         pairingCode: pairingCode,
       );
+      if (generation != _generation || _home != homeId) {
+        throw const LocalEdgePairingException(
+            "Property changed. Reopen Map to check pairing.");
+      }
       await prepareHome(homeId);
       if (edgePairingIssue != null) {
         throw LocalEdgePairingException(edgePairingIssue!);
@@ -86,18 +162,60 @@ class MappingController extends ChangeNotifier {
     }
   }
 
-  Future<void> initialize() async {
-    if (initializing || spool != null) return;
-    initializing = true;
-    statusDetail = null;
-    _notify();
+  // Settings and account deletion need the journal without initializing the
+  // camera, selecting a property or starting uploads.
+  Future<void> loadSavedPasses() async {
+    if (spool != null) return;
+    await (_openingJournal ??= _openJournal());
+  }
+
+  Future<void> _openJournal() async {
     try {
-      capabilities = await _platform.capabilities();
       final root = Directory(await _platform.durableStoragePath());
       spool = await CaptureSpool.open(
         root: Directory("${root.path}${Platform.pathSeparator}capture-spool"),
         cipher: _cipher,
       );
+    } finally {
+      _openingJournal = null;
+    }
+  }
+
+  Future<void> discardLocalPass(CapturePass pass) async {
+    if (_disposed ||
+        busy ||
+        !savedPasses.any((current) =>
+            current.captureId == pass.captureId &&
+            current.homeId == pass.homeId &&
+            current.createdAt == pass.createdAt &&
+            current.state == pass.state &&
+            current.pendingFrames == pass.pendingFrames)) {
+      throw const CaptureSpoolException(
+          "Review the saved passes and try again.");
+    }
+    stopping = true;
+    _notify();
+    try {
+      await spool!.cancelPass(pass.captureId);
+      if (pass.homeId == _home) {
+        if (!canRetry) syncError = null;
+        statusDetail = "Saved pass removed from this phone.";
+      }
+    } finally {
+      stopping = false;
+      _notify();
+    }
+  }
+
+  Future<void> initialize() async {
+    if (initializing || _subscription != null) return;
+    initializing = true;
+    statusDetail = null;
+    _notify();
+    try {
+      capabilities = await _platform.capabilities();
+      await loadSavedPasses();
+      if (_disposed) return;
       _subscription ??= _platform.events.listen(
         (event) {
           _eventChain = _eventChain.then((_) => _handleEvent(event)).catchError(
@@ -122,7 +240,23 @@ class MappingController extends ChangeNotifier {
   }
 
   Future<void> start(String homeId) async {
-    if (spool == null) await initialize();
+    if (starting || stopping || capturing) return;
+    starting = true;
+    _notify();
+    try {
+      await _start(homeId);
+    } finally {
+      starting = false;
+      _notify();
+    }
+  }
+
+  Future<void> _start(String homeId) async {
+    if (_subscription == null) await initialize();
+    if (spool == null || _subscription == null) {
+      throw const CapturePlatformException(
+          "Check device storage and reopen Map before starting.");
+    }
     if (activePass != null) {
       throw const CapturePlatformException(
         "A mapping pass is already active.",
@@ -138,11 +272,13 @@ class MappingController extends ChangeNotifier {
         available?.reason ?? "This device cannot provide real camera frames.",
       );
     }
+    final generation = _generation;
     if (!await _platform.requestCameraPermission()) {
       throw const CapturePlatformException(
         "Camera permission is required for a mapping pass.",
       );
     }
+    if (generation != _generation || _home != homeId || _disposed) return;
     final pass = await spool!.startPass(homeId);
     try {
       await _platform.startPass(
@@ -155,6 +291,12 @@ class MappingController extends ChangeNotifier {
       rethrow;
     }
     activePass = pass;
+    if (generation != _generation || _disposed) {
+      await _platform.stopPass();
+      await spool!.interrupt(pass.captureId);
+      activePass = null;
+      return;
+    }
     try {
       // ARCore verifies its install, device profile, and Depth API only while
       // starting a pass. Refresh the card after native startup without making
@@ -168,74 +310,168 @@ class MappingController extends ChangeNotifier {
     unawaited(sync());
   }
 
-  Future<void> finish() async {
+  Future<void> finish() => _stop(false);
+  Future<void> cancel() => _stop(true);
+
+  Future<void> _stop(bool discard) async {
     final pass = activePass;
-    if (pass == null) return;
-    await _platform.stopPass();
-    await _eventChain;
-    await spool!.finishPass(pass.captureId);
-    activePass = null;
-    statusDetail = "Pass saved; pending frames remain encrypted until accepted";
+    if (pass == null || stopping || starting) return;
+    stopping = true;
     _notify();
+    try {
+      if (discard) {
+        _generation++;
+        await _platform.cancelPass();
+      } else {
+        await _platform.stopPass();
+      }
+      await _eventChain;
+      if (discard) {
+        await _discard(pass);
+      } else {
+        await spool!.finishPass(pass.captureId);
+        statusDetail =
+            "Pass saved. Pending frames stay encrypted until accepted.";
+      }
+      activePass = null;
+    } finally {
+      stopping = false;
+      _notify();
+    }
+    if (!discard && !paused) await sync();
+  }
+
+  Future<void> _discard(CapturePass pass) async {
+    await spool!.cancelPass(pass.captureId);
+    statusDetail = "Pass cancelled and local frames deleted.";
+    try {
+      await _transport?.cancelPass(pass.homeId, pass.captureId);
+    } on Object {
+      statusDetail =
+          "Local frames deleted. The edge did not confirm cancellation. Check the pass in the editor.";
+    }
+  }
+
+  Future<void> recover(CapturePass pass, {required bool discard}) async {
+    if (busy || !interrupted.any((p) => p.captureId == pass.captureId)) {
+      return;
+    }
+    stopping = true;
+    _notify();
+    try {
+      // An interrupted AR tracking session cannot reuse its old coordinate
+      // origin. Finish its recorded frames before beginning another pass.
+      if (discard) {
+        await _discard(pass);
+      } else {
+        await spool!.finishPass(pass.captureId);
+        paused = false;
+      }
+    } finally {
+      stopping = false;
+      _notify();
+    }
+    if (!discard) await sync();
+  }
+
+  void pauseUploads() {
+    paused = true;
+    _generation++;
+    _syncRequested = false;
+    _notify();
+  }
+
+  Future<void> resumeUploads() async {
+    paused = false;
     await sync();
   }
 
-  Future<void> cancel() async {
-    final pass = activePass;
-    if (pass == null) return;
-    await _platform.cancelPass();
-    await _eventChain;
-    if (_transport != null) {
-      try {
-        await _transport.cancelPass(pass.homeId, pass.captureId);
-      } catch (_) {
-        // Cancellation is still authoritative locally; no image is retained.
-      }
-    }
-    await spool!.cancelPass(pass.captureId);
-    activePass = null;
-    statusDetail = "Mapping pass cancelled and local frames deleted";
-    _notify();
-  }
-
   Future<void> sync() async {
-    if (syncing || spool == null || _transport == null) return;
+    if (spool == null ||
+        _transport == null ||
+        _home == null ||
+        stopping ||
+        paused ||
+        _disposed) {
+      return;
+    }
+    if (syncing) {
+      _syncRequested = true;
+      return;
+    }
+    final generation = _generation;
+    bool stopped() => _disposed || paused || generation != _generation;
     syncing = true;
     syncError = null;
     _notify();
     try {
-      for (final pass in List<CapturePass>.from(spool!.passes)) {
-        await _transport.beginPass(pass);
-        while (true) {
-          final frames = spool!.pending(
-            homeId: pass.homeId,
-            captureId: pass.captureId,
-            maximumFrames: 1,
-          );
-          if (frames.isEmpty) break;
-          final frame = frames.single;
-          final chunks = await spool!.readChunks(frame);
-          final ack = await _transport.uploadFrame(frame, chunks);
-          if (!await spool!.acknowledge(ack)) {
-            throw const CaptureSpoolException(
-              "The edge acknowledgement did not exactly match the frame.",
-            );
+      for (final pass in _passes
+          .where((p) => p.state != CapturePassState.interrupted)
+          .toList()) {
+        if (stopped()) return;
+        try {
+          await _syncPass(pass, stopped);
+        } catch (error) {
+          if (stopped()) return;
+          syncError ??= error is CaptureSpoolException
+              ? error.message
+              : "Check the local edge connection and retry the upload.";
+          // A rejected pass should not block unrelated passes. A broken
+          // connection or revoked pairing affects the whole queue.
+          if (error is CapturePairingException ||
+              error is IOException ||
+              error is TimeoutException) {
+            break;
           }
-          _notify();
-        }
-        final current = spool!.passes
-            .where((value) => value.captureId == pass.captureId)
-            .firstOrNull;
-        if (current != null && current.state != CapturePassState.active) {
-          await _transport.finishPass(current);
-          await spool!.completePass(current.captureId);
         }
       }
-    } catch (error) {
-      syncError = error.toString();
     } finally {
       syncing = false;
+      final again = _syncRequested && syncError == null && canRetry;
+      _syncRequested = false;
       _notify();
+      if (again) unawaited(sync());
+    }
+  }
+
+  Future<void> _syncPass(CapturePass pass, bool Function() stopped) async {
+    final journal = spool!;
+    final transport = _transport!;
+    // A nonempty, drained pass was already started and acknowledged. Its
+    // finish reply may have been lost after the edge removed the payload.
+    if (pass.pendingFrames > 0 || pass.nextSequence == 0) {
+      await transport.beginPass(pass);
+    }
+    while (!stopped()) {
+      final frames = journal.pending(
+          homeId: pass.homeId, captureId: pass.captureId, maximumFrames: 1);
+      if (frames.isEmpty) break;
+      final frame = frames.single;
+      final chunks = await journal.readChunks(frame);
+      if (stopped()) return;
+      final ack = await transport.uploadFrame(frame, chunks);
+      if (stopped()) return;
+      if (ack.frameId != frame.frameId ||
+          ack.captureId != frame.captureId ||
+          ack.sequence != frame.sequence ||
+          !await journal.acknowledge(ack)) {
+        throw const CaptureSpoolException(
+            "The edge did not confirm this frame. Check the pairing before retrying.");
+      }
+      _notify();
+    }
+    if (stopped()) return;
+    final current =
+        _passes.where((p) => p.captureId == pass.captureId).firstOrNull;
+    if (current != null &&
+        current.state == CapturePassState.finished &&
+        current.pendingFrames == 0) {
+      await transport.finishPass(current);
+      if (stopped()) return;
+      await journal.completePass(current.captureId);
+      if (!stopped()) {
+        statusDetail = "Pass uploaded. The edge confirmed every frame.";
+      }
     }
   }
 

@@ -1,8 +1,8 @@
 # Mobile app
 
 The LumenSight 0.9.0 Flutter app is an Android/iOS management client and guided
-mapping tool. It uses the same account and home-scoped runtime state as the CLI
-and editor. The phone camera is active only during a mapping pass; fixed ONVIF
+mapping tool. It shares accounts and home-scoped state with the desktop
+editor. The phone camera runs only during a mapping pass. Fixed ONVIF
 cameras provide ongoing occupancy observations.
 
 ## Build and launch
@@ -14,9 +14,9 @@ Requirements:
 - macOS, Xcode, and an iOS 14 or newer deployment target for iOS builds; and
 - a reachable HTTPS control plane.
 
-From `mobile/`:
+From `mobile/`, substitute your control plane’s trusted hostname.
 
-```text
+```bash
 flutter pub get
 flutter analyze
 flutter test
@@ -34,8 +34,7 @@ camera and local-network use in `Info.plist`.
 1. Open the app and enter the account email and password.
 2. Enter the TOTP code when the server requests two-factor verification.
 3. Choose a property from **Your properties**.
-4. Pull to refresh or use the refresh action if a new CLI-created home is not
-   yet visible.
+4. Refresh the list if a property created in the desktop editor is missing.
 
 Owners, Managers, and Viewers see only homes available through their household
 memberships. Role restrictions are applied by the control plane, not just by
@@ -76,11 +75,42 @@ the snapshot's `expected_config_revision`. A stale view receives a conflict
 rather than overwriting newer configuration; the app refreshes state before
 the operator retries.
 
+## Settings, updates and account access
+
+Open **Settings & help** from sign-in or from a property. New profiles
+start on Stable. Allowing automatic checks permits a GitHub Releases check
+at launch and daily while open. Manual checks remain available. Under
+**In-app alerts**, control **Update alerts**, **Devices** and **Automation**
+separately. Muting a category hides its Home alerts and leaves the underlying
+readings available in the device and occupancy tabs.
+
+**What’s New** describes the running version. A different channel stays
+pending until you install the corresponding build. Review an offered release
+and open the verified store link, or choose **Later**. The store controls
+eligibility, installation and removal. If a store cannot provide a safe
+switch, keep the working app and finish pending captures. Uninstalling can
+remove local frames. See [release delivery](deployment.md#desktop-mobile-and-browser-delivery).
+
+**Copy preferences** and **Import preferences** transfer the channel and
+alerts. The receiving phone keeps its own permission for automatic checks.
+**Restore defaults** keeps accounts, properties, pairings and saved frames.
+
+When signed in, open **Manage account**. Use **Export personal data** to
+save a private file in the system document picker. Use **Sign out device**
+to end another sign-in. Revoke local capture access separately. **Review
+account deletion** explains which properties would be removed. Arrange
+another Owner or release the edge as instructed in the desktop editor.
+Use **Review saved passes** before deleting your account. You may lose
+permission to upload. The confirmation shows how many saved passes will
+remain on the phone or warns if the phone could not check storage.
+Review the impact again and provide the email, password and a fresh code
+only when ready to delete.
+
 ## Light controls
 
-The app never creates or imports Home Assistant fixtures. Use
-`lumen lights candidates --home <home-id>` against the bound property edge,
-then add each chosen entity explicitly through the CLI/editor flow.
+In the desktop editor, open **Home controls → Lights → Choose Home Assistant
+lights** for the bound property and choose **Add fixture** for each intended
+entity. The phone then shows the selected fixtures.
 
 For each fixture:
 
@@ -132,18 +162,13 @@ Prerequisites:
 - an Owner has created a short-lived mobile pairing code on that edge; and
 - the displayed endpoint is the same endpoint the phone will use.
 
-With the CLI already bound by `lumen edge connect-local`, create the code:
+On the desktop, open **Home controls → Property edge** for this home. If
+needed, choose **Bind local edge**. Select **Pair a phone**.
 
-```text
-lumen edge mobile-pair --home <home-id>
-```
-
-In **Map**:
-
-1. Choose **Pair local edge**.
-2. Enter the exact HTTPS endpoint returned by the CLI, including its port.
-3. Enter the one-time mobile pairing code.
-4. Compare the app fingerprint with the fingerprint printed by the CLI.
+1. On the phone choose **Map → Pair local edge**.
+2. Enter the exact HTTPS endpoint from the editor, including its port.
+3. Enter the one-time pairing code.
+4. Compare the fingerprint with the one displayed by the editor.
 
 The phone creates a persistent Ed25519 device identity in secure storage. It
 requests a challenge, signs:
@@ -160,9 +185,10 @@ The mobile token can access capture routes for exactly its paired home. It
 cannot read runtime state, configure devices, control lights, or act as an edge
 administrator.
 
-The capture token expires 30 days after a successful claim. It is not a
-renewable account session; pair the device again after expiry. A local edge
-administrator can inspect or revoke issued phone sessions:
+The capture token expires after 30 days. Pair again when it expires.
+To remove a device, use **Property edge → Phone access → Revoke phone
+access** in the desktop editor. The local administrator API supports both
+operations.
 
 ```text
 GET    /api/v2/homes/{home_id}/mobile-sessions
@@ -191,9 +217,16 @@ disabled.
    state. It does not display a synthetic live room.
 5. Choose **Finish this pass** when coverage is complete, or **Cancel and
    delete pass** and confirm removal of that pass’s local frames.
-6. If the edge becomes unavailable, stay on the property network and choose
-   **Retry upload** later. Closing and reopening the app also resumes the
-   durable pass.
+6. Use **Pause uploads** and **Resume uploads** to control transfer. When
+   the edge becomes unavailable, reconnect and use **Retry upload**.
+7. If recording was interrupted, reopen Map and choose **Finish and upload**
+   to use the saved frames or confirm **Discard pass**. Interrupted recordings
+   stay local until you decide. Start a new pass to capture more frames.
+8. To free space, open **Settings & help → Saved mapping passes**. This
+   works while signed out and includes finished and interrupted passes for
+   every property on the phone. Check the time and pending frame count.
+   **Discard from phone** asks for confirmation and removes only that local
+   copy. It cannot remove data that the edge already accepted.
 
 Switching tabs during capture keeps the pass running. Tap **View pass** to
 return to it. Finish or cancel the pass before switching properties.
@@ -252,7 +285,12 @@ Each mapping pass has a unique `capture_id`; each frame has a unique
 The edge acknowledges the exact capture ID, frame ID, sequence, and ordered
 chunk hashes. The phone deletes a frame only when every value matches. A
 partial or mismatched acknowledgement leaves the encrypted frame available for
-retry.
+retry. If the final reply was lost after all frames were accepted, choose
+**Retry upload**. The phone requests completion again without resending
+frames. The edge keeps a completion receipt for seven days by default.
+If the receipt has expired, check the property in the editor before
+discarding a pass. A rejected pass stays saved while others can upload.
+Revoked pairing pauses uploads for the property until you pair again.
 
 Raw frames exist in app memory only long enough to enter the encrypted spool.
 They are not uploaded to the cloud control plane. Preview interruption does not

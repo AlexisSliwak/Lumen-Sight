@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=LumenSight Editor
+Comment=Manage properties and edit lighting layouts
+Exec=/opt/lumensight/native/lumen_editor_native
+Terminal=false
+Categories=Graphics;Utility;

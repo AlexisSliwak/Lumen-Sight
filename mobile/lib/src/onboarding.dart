@@ -48,6 +48,11 @@ class _AccountPage extends StatelessWidget {
                       else
                         const SizedBox(height: 36),
                       ...children,
+                      const SizedBox(height: 10),
+                      TextButton.icon(
+                          onPressed: () => _settings(context),
+                          icon: const Icon(Icons.settings_outlined, size: 19),
+                          label: const Text("Settings & help")),
                     ]),
               ),
             ),
@@ -197,6 +202,10 @@ class _TotpScreenState extends State<_TotpScreen> {
               widget.controller.busy || _code.text.length != 6 ? null : _submit,
           child: const Text("Verify code"),
         ),
+        TextButton(
+            onPressed:
+                widget.controller.busy ? null : widget.controller.restartLogin,
+            child: const Text("Back to sign in")),
       ]);
 
   void _submit() {
@@ -215,15 +224,11 @@ class _HomesScreen extends StatelessWidget {
           titleSpacing: 20,
           title: const _Brand(),
           actions: [
+            const _SettingsButton(),
             IconButton(
               tooltip: "Refresh properties",
               onPressed: controller.busy ? null : controller.refreshHomes,
               icon: const Icon(Icons.refresh_rounded),
-            ),
-            IconButton(
-              tooltip: "Sign out",
-              onPressed: controller.logout,
-              icon: const Icon(Icons.logout_rounded),
             ),
             const SizedBox(width: 8),
           ],
@@ -254,12 +259,19 @@ class _HomesScreen extends StatelessWidget {
                                 _InlineError(controller.error!),
                               if (controller.busy)
                                 const LinearProgressIndicator(),
-                              if (controller.homes.isEmpty && !controller.busy)
+                              if (controller.offline && !controller.busy)
+                                OutlinedButton.icon(
+                                    onPressed: controller.refreshHomes,
+                                    icon: const Icon(Icons.refresh),
+                                    label: const Text("Retry connection")),
+                              if (controller.homes.isEmpty &&
+                                  !controller.busy &&
+                                  controller.error == null)
                                 const _EmptyState(
                                   icon: Icons.home_work_outlined,
                                   title: "No properties are available.",
                                   detail:
-                                      "Create and pair a property with the LumenSight CLI, then refresh this list.",
+                                      "In the desktop editor, open Home controls and choose Properties. Create a property and pair its edge, then refresh this list.",
                                 ),
                               const SizedBox(height: 24),
                             ]);

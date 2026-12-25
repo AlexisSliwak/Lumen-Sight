@@ -3,6 +3,20 @@ name: Build production installers
 on:
   workflow_dispatch:
     inputs:
+      channel:
+        description: Release channel
+        type: choice
+        options: [stable, nightly]
+        default: stable
+        required: true
+      publish:
+        description: Publish verified installers to GitHub Releases from the default branch
+        type: boolean
+        default: false
+      mobile_stores:
+        description: Optional JSON for a live store build with version and android or ios links
+        type: string
+        default: ''
       sign_packages:
         description: Use configured signing and notarization secrets
         required: false
@@ -31,9 +45,29 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
       - id: package
-        run: echo version=$(node -p "require('./package.json').version") >> "$GITHUB_OUTPUT"
+        shell: bash
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          MOBILE_STORES: ${{ inputs.mobile_stores }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          store_build=$(node --input-type=module -e "
+            import {mobileStores} from './scripts/mobile-stores.mjs';
+            import app from './package.json' with {type: 'json'};
+            const {MOBILE_STORES, CHANNEL} = process.env;
+            console.log(mobileStores(MOBILE_STORES, app.version, CHANNEL)?.version ?? '');
+          ")
+          if [[ -n "$store_build" ]]; then
+            version=$store_build
+          elif [[ "$CHANNEL" == nightly ]]; then
+            version="$version-nightly.$(date -u +%Y%m%d%H%M).$GITHUB_RUN_ID"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   native-installers:
+    needs: metadata
+    env:
+      LUMEN_RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
     name: ${{ matrix.platform }} ${{ matrix.arch }} ${{ matrix.kind }}
     strategy:
       fail-fast: false
@@ -93,6 +127,7 @@ jobs:
             autoconf-archive \
             automake \
             libtool \
+            libltdl-dev \
             build-essential \
             libasound2-dev \
             libdbus-1-dev \
@@ -121,7 +156,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: choco install wixtoolset --no-progress --yes
-      - name: Install and verify CLI
+      - name: Install and verify desktop services
         run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm run typecheck
@@ -131,6 +166,13 @@ jobs:
         run: pnpm install --frozen-lockfile
       - working-directory: guide-site
         run: pnpm test
+      - name: Retain the tested, single-file browser guide
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-guide-${{ env.LUMEN_RELEASE_VERSION }}
+          path: guide-site/dist/standalone.html
+          if-no-files-found: error
       - name: Retain production Node dependencies only
         run: pnpm prune --prod
       - name: Stage private Node runtime
@@ -189,6 +231,7 @@ jobs:
             "-DLUMEN_BUILD_GRAPHICAL_EDITOR=ON",
             "-DLUMEN_REQUIRE_GRAPHICAL_EDITOR=ON",
             "-DLUMEN_ENABLE_PACKAGING=ON",
+            "-DLUMEN_RELEASE_VERSION=$env:LUMEN_RELEASE_VERSION",
             "-DLUMEN_NODE_RUNTIME_DIR=$PWD/.runtime/node"
           )
           if ($IsMacOS -and '${{ inputs.sign_packages }}' -eq 'true') {
@@ -257,47 +300,46 @@ jobs:
             throw "MSI installation failed with $($result.ExitCode)."
           }
           $installRoot = Join-Path $env:ProgramFiles "LumenSight/Lumen"
-          $doctor = & (Join-Path $installRoot "lumen.cmd") doctor --json |
-            ConvertFrom-Json
-          if (-not $doctor.healthy) {
-            throw "Installed Lumen diagnostics are unhealthy."
-          }
           if (-not (Test-Path (Join-Path $installRoot "guide/index.html"))) {
             throw "Packaged guide is missing."
           }
           & (Join-Path $installRoot "native/lumen_editor_native.exe") `
             --smoke-test --renderer=portable
+      - name: Check installed Windows services
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          root="$PROGRAMFILES/LumenSight/Lumen"
+          "$root/runtime/node.exe" scripts/check-installation.mjs "$root" "$LUMEN_RELEASE_VERSION"
       - name: Install and smoke-test macOS package
         if: runner.os == 'macOS'
         run: |
           installer="$(find outputs/releases -name '*.pkg' -type f -print -quit)"
           sudo installer -pkg "$installer" -target /
-          doctor="$(/usr/local/bin/lumen doctor --json)"
-          printf '%s' "$doctor" | \
-            "/Library/Application Support/LumenSight/Lumen/runtime/bin/node" \
-            -e "let value='';process.stdin.on('data',chunk=>value+=chunk).on('end',()=>{if(!JSON.parse(value).healthy)process.exit(1)})"
-          test -f "/Library/Application Support/LumenSight/Lumen/guide/index.html"
+          bundle="/Applications/LumenSight Editor.app/Contents"
+          root="$bundle/Resources"
+          "$root/runtime/bin/node" scripts/check-installation.mjs "$root" "$LUMEN_RELEASE_VERSION"
           SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software \
-            "/Library/Application Support/LumenSight/Lumen/native/lumen_editor_native" \
+            "$bundle/MacOS/lumen_editor_native" \
             --smoke-test --renderer=portable
       - name: Install and smoke-test Debian package
         if: runner.os == 'Linux'
         run: |
           installer="$(find outputs/releases -name '*.deb' -type f -print -quit)"
           sudo apt-get install --yes "$installer"
-          doctor="$(/usr/bin/lumen doctor --json)"
-          printf '%s' "$doctor" | /opt/lumensight/runtime/bin/node \
-            -e "let value='';process.stdin.on('data',chunk=>value+=chunk).on('end',()=>{if(!JSON.parse(value).healthy)process.exit(1)})"
-          test -f /opt/lumensight/guide/index.html
+          /opt/lumensight/runtime/bin/node scripts/check-installation.mjs /opt/lumensight "$LUMEN_RELEASE_VERSION"
           xvfb-run -a /opt/lumensight/native/lumen_editor_native \
             --smoke-test --renderer=portable
       - uses: actions/upload-artifact@v4
         with:
           name: installer-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.kind }}
-          path: outputs/releases/**/*.${{ matrix.kind }}
+          path: outputs/releases/${{ env.LUMEN_RELEASE_VERSION }}/*.${{ matrix.kind }}
           if-no-files-found: error
 
   rpm-installers:
+    needs: metadata
+    env:
+      LUMEN_RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
     name: linux ${{ matrix.arch }} rpm
     strategy:
       fail-fast: false
@@ -313,6 +355,7 @@ jobs:
       - name: Install Fedora build dependencies
         run: |
           dnf install --assumeyes \
+            autoconf automake libtool libtool-ltdl-devel autoconf-archive \
             alsa-lib-devel \
             cmake \
             curl \
@@ -395,6 +438,7 @@ jobs:
             -DLUMEN_BUILD_GRAPHICAL_EDITOR=ON \
             -DLUMEN_REQUIRE_GRAPHICAL_EDITOR=ON \
             -DLUMEN_ENABLE_PACKAGING=ON \
+            -DLUMEN_RELEASE_VERSION="$LUMEN_RELEASE_VERSION" \
             -DLUMEN_NODE_RUNTIME_DIR="$PWD/.runtime/node"
           cmake --build build-package --target lumen_checks --parallel 4
           ctest --test-dir build-package -C Release --output-on-failure
@@ -403,16 +447,13 @@ jobs:
         run: |
           installer="$(find outputs/releases -name '*.rpm' -type f -print -quit)"
           dnf install --assumeyes "$installer"
-          doctor="$(/usr/bin/lumen doctor --json)"
-          printf '%s' "$doctor" | /opt/lumensight/runtime/bin/node \
-            -e "let value='';process.stdin.on('data',chunk=>value+=chunk).on('end',()=>{if(!JSON.parse(value).healthy)process.exit(1)})"
-          test -f /opt/lumensight/guide/index.html
+          /opt/lumensight/runtime/bin/node scripts/check-installation.mjs /opt/lumensight "$LUMEN_RELEASE_VERSION"
           xvfb-run -a /opt/lumensight/native/lumen_editor_native \
             --smoke-test --renderer=portable
       - uses: actions/upload-artifact@v4
         with:
           name: installer-linux-${{ matrix.arch }}-rpm
-          path: outputs/releases/**/*.rpm
+          path: outputs/releases/${{ env.LUMEN_RELEASE_VERSION }}/*.rpm
           if-no-files-found: error
 
   update-feed:
@@ -421,6 +462,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+      LUMEN_RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -454,3 +496,38 @@ jobs:
           name: LumenSight-${{ env.RELEASE_VERSION }}-update-feed
           path: outputs/update-feed
           if-no-files-found: error
+
+  publish:
+    if: inputs.publish && github.ref_name == github.event.repository.default_branch
+    name: Publish verified native installers
+    needs: [metadata, update-feed]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      LUMEN_RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      RELEASE_CHANNEL: ${{ inputs.channel }}
+      SIGNED_PACKAGES: ${{ inputs.sign_packages }}
+      MOBILE_STORES: ${{ inputs.mobile_stores }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: LumenSight-${{ env.LUMEN_RELEASE_VERSION }}-update-feed
+          path: feed
+      - uses: actions/download-artifact@v4
+        with:
+          name: browser-guide-${{ env.LUMEN_RELEASE_VERSION }}
+          path: guide-site/dist
+      - name: Verify release files and prepare platform links
+        run: node scripts/release-notes.mjs
+      - name: Publish from the reviewed commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-release.sh

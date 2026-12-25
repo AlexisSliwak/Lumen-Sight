@@ -5,10 +5,12 @@ import { createServer } from "node:net";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import {archiveFormat, parseArchive, parseBuild, selectRelease} from "../guide-state.js";
+
 const root = new URL("../", import.meta.url);
 
 test("builds a complete static Light Engine walkthrough", async () => {
-  const [html, css, script, models, threeModule, packageText, appPackageText, edgeEnv, ownerSetup] = await Promise.all([
+  const [html, css, script, models, threeModule, packageText, appPackageText, edgeEnv] = await Promise.all([
     readFile(new URL("dist/index.html", root), "utf8"),
     readFile(new URL("dist/styles.css", root), "utf8"),
     readFile(new URL("dist/app.js", root), "utf8"),
@@ -17,17 +19,15 @@ test("builds a complete static Light Engine walkthrough", async () => {
     readFile(new URL("package.json", root), "utf8"),
     readFile(new URL("../package.json", root), "utf8"),
     readFile(new URL("../edge/.env.example", root), "utf8"),
-    readFile(new URL("../scripts/setup-owner.mjs", root), "utf8"),
   ]);
   const guideVersion = JSON.parse(packageText).version;
   const appPackage = JSON.parse(appPackageText);
   const packageVersion = appPackage.version;
   assert.equal(guideVersion, packageVersion, "guide version must match Lumen");
-  assert.equal(appPackage.scripts["owner:setup"], "node scripts/setup-owner.mjs");
+  assert.equal(appPackage.bin, undefined);
   assert.match(edgeEnv, /LUMEN_CONTROL_PLANE_URL=https:\/\/CHANGE_ME_/);
   assert.match(edgeEnv, /LUMEN_EDGE_HOST=0\.0\.0\.0/);
   assert.match(edgeEnv, /LUMEN_EDGE_TLS_CERT_PATH=\/CHANGE_ME\//);
-  assert.match(ownerSetup, /Owner created and TOTP verified/);
 
   assert.match(html, /<title>LumenSight — Light Engine Operator Guide<\/title>/);
   assert.match(
@@ -36,32 +36,36 @@ test("builds a complete static Light Engine walkthrough", async () => {
   );
   assert.match(
     html,
-    new RegExp(`Light Engine <span></span> v${packageVersion.replaceAll(".", "\\.")}`),
+    new RegExp(`Light Engine <span></span> v${(process.env.LUMEN_RELEASE_VERSION || packageVersion).replaceAll(".", "\\.")}`),
   );
   assert.match(html, /A world without floors/);
   assert.match(html, /<h1>Operator<br>guide/);
   assert.match(html, /id="run-local"/);
   assert.match(html, /Choose your setup/);
-  assert.match(html, /pnpm dev -- &lt;command&gt;/);
-  assert.match(html, /A clone does not put <code>lumen<\/code> on PATH/);
+  assert.doesNotMatch(html + script, /\bCLI\b|\bpnpm dev\b|\blumen (?:home|login|editor|edge|lights|cameras|occupancy|status|doctor)\b/i);
+  assert.match(html, /Home controls/);
   assert.match(html, /pnpm@11\.5\.1/);
   assert.match(html, /docker compose -f server\/docker-compose\.yml up --build -d/);
-  assert.match(html, /pnpm run owner:setup/);
-  assert.match(html, /Owner created and TOTP verified/);
-  assert.match(html, /homes create --name &quot;Main property&quot; --json/);
-  assert.match(html, /\$created = pnpm dev -- homes create/);
-  assert.match(html, /ConvertFrom-Json/);
-  assert.match(html, /already selects the home and creates its initial pairing code/);
-  assert.match(html, /lifecycle is <code>draft<\/code>/);
-  assert.match(html, /pnpm dev -- home shadow --home/);
+  for (const action of ["Create owner account", "Finish authenticator enrollment", "Use browser",
+      "Create property", "Generate edge code", "empty schema-v3 world at revision 0", "Use shadow mode"]) {
+    assert.ok(html.includes(action), action);
+  }
   assert.match(html, /trusted HTTPS\/WSS/);
-  assert.match(html, /pnpm dev -- editor --home/);
+  assert.match(html, /Open property model/);
   assert.match(html, /flutter run --dart-define=LUMEN_API_ENDPOINT/);
+  const prep = html.indexOf('test -e edge/.env || (umask 077 &amp;&amp; set -C &amp;&amp; cat edge/.env.example &gt; edge/.env)');
+  const start = html.indexOf('docker compose --env-file edge/.env');
+  assert.ok(prep > 0 && prep < html.indexOf('Edit <code>edge/.env') && start > html.indexOf('Edit <code>edge/.env'));
+  assert.doesNotMatch(html, /cp edge\/\.env\.example edge\/\.env/);
+  for (const name of ['Phone access', 'Revoke phone access', 'Save diagnostics JSON', 'Issues only',
+    'Check calibration', 'Reset local session', 'Finish and upload', 'Discard pass', 'Saved mapping passes', 'Discard from phone']) {
+    assert.ok(html.includes(name), name);
+  }
   assert.match(html, /docker compose --env-file edge\/\.env -f edge\/compose\.yaml/);
   assert.match(html, /pnpm run test:e2e:rollout/);
   assert.match(html, /LUMEN_SIGNING_SECRET/);
   assert.match(html, /S3_SECRET_ACCESS_KEY/);
-  assert.match(html, /Desktop-only route/);
+  assert.match(html, /Desktop-only setup/);
   assert.match(html, /data-run-check="10"/);
   const canonicalRunbook = html.slice(
     html.indexOf('id="run-local"'),
@@ -70,13 +74,11 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.doesNotMatch(canonicalRunbook, /&lt;home-id&gt;/);
   assert.doesNotMatch(canonicalRunbook, /control\.example\.com|edge\.home\.arpa/);
   assert.match(html, /id="quickstart"/);
-  assert.match(html, /Home creation is intentionally empty/);
-  assert.match(html, /lumen edge release --home/);
-  assert.match(html, /lumen edge home-assistant/);
-  assert.match(html, /\{base_url, access_token\}/);
-  assert.match(html, /lumen home activate --home/);
-  assert.match(html, /lumen home shadow --home/);
-  assert.match(html, /lumen cameras cloud-inference/);
+  for (const action of ["Release edge", "Connect Home Assistant", "Bind local edge", "Pair a phone",
+    "Bind authored camera", "Enable cloud inference", "Classify fixture", "Assign zones", "Force on",
+    "Resume auto", "Clear count", "Open property model", "Activate automation", "Use shadow mode"]) {
+    assert.ok(html.includes(action), action);
+  }
   assert.match(html, /expected_config_revision/);
   assert.match(html, /expires after 30 days/);
   assert.match(html, /\/mobile-sessions/);
@@ -89,7 +91,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
     new RegExp(String.fromCodePoint(0xe2, 0x2020, 0x2019), "u"),
     "managed architecture must not contain a mojibake arrow",
   );
-  assert.match(html, /short-lived edge signature is verified/);
+  assert.match(html, /edge verifies its short-lived signature/);
   assert.match(html, /BINARY WS v2/);
   assert.match(html, /id="world-model"/);
   assert.match(html, /id="mobile"/);
@@ -98,37 +100,21 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /Install the desktop package/);
   assert.match(html, /MSI/);
   assert.match(html, /PKG/);
-  assert.match(html, /DEB\/RPM/);
+  assert.match(html, /DEB .* RPM/);
   assert.match(html, /x64 or ARM64/);
   assert.match(html, /private Node runtime/);
   assert.match(html, /do not need pnpm, CMake, vcpkg, or a compiler/);
-  assert.match(html, /lumen status \[--json\]/);
-  assert.match(html, /lumen doctor \[--json\]/);
-  assert.match(html, /never builds the source tree/);
-  assert.match(html, /Choose Guide/);
+  assert.match(html, /Settings → Diagnostics/);
+  assert.match(html, /Operator guide/);
   assert.match(html, /127\.0\.0\.1/);
-  assert.match(html, /persistent green/);
-  assert.match(html, /Guide running · address/);
-  assert.match(html, /choose <code>Stop Guide<\/code> to stop it/i);
-  assert.match(html, /processes it owns/);
+  assert.match(html, /Get local link/);
+  assert.match(html, /Stop guide/);
   assert.match(html, /avoiding incompatible DLLs from <code>PATH<\/code>/);
-  assert.match(
-    html,
-    new RegExp(
-      `Already at the latest version · v${packageVersion.replaceAll(".", "\\.")}`,
-    ),
-  );
-  assert.match(html, /Update to vX\.Y\.Z/);
-  assert.match(html, /every 60 seconds/);
-  assert.match(html, /%ProgramData%\\LumenSight\\UpdateFeed/);
-  assert.match(html, /\/Library\/Application Support\/LumenSight\/UpdateFeed/);
-  assert.match(html, /\/var\/lib\/lumensight\/update-feed/);
-  assert.match(html, /single-update lock/);
-  assert.match(html, /SHA-256/);
-  assert.match(html, /Wrong-platform, wrong-architecture/);
-  assert.match(html, /path-traversing artifacts are rejected/);
-  assert.match(html, /signed\/notarized platform packages/);
-  assert.match(html, /intentionally unsigned/);
+  for (const name of ["Check now", "Current release notes", "Updates and alerts", "Stable", "Nightly",
+    "at launch and daily", "mute alerts", "SHA-256", "Save status JSON", "File → Recover draft",
+    "Restore defaults", "Review the offered version", "Account details", "sign out another device"]) {
+    assert.ok(html.includes(name), name);
+  }
   assert.match(html, /Start mapping pass/);
   assert.match(html, /Finish this pass/);
   assert.match(html, /Map → Pair local edge/);
@@ -170,7 +156,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /7 KNIFE/);
   assert.match(html, /8 PATH/);
   assert.match(html, /Program and play a person path/);
-  assert.match(html, /\.\/build\/managed\/debug\/lumen_sim\.exe/);
+  assert.match(html, /\.\/build\/managed\/debug\/lumen_sim scenarios/);
   assert.match(html, /numbered person keyframes/i);
   assert.match(html, /closer, warmer marks mean slower movement/i);
   assert.match(html, /LIGHT ON.*LIGHT OFF/s);
@@ -323,7 +309,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(models, /new THREE\.TubeGeometry/);
   assert.match(models, /createStaticThreeScene/);
   assert.ok(threeModule.length > 300_000, "bundled Three.js module must be present");
-  assert.doesNotMatch(html + css + script, /codex-preview|database|Sign in/);
+  assert.doesNotMatch(html + css + script, /codex-preview|database|<input[^>]+type="password"/);
 });
 
 test("contains only local static assets and no application backend", async () => {
@@ -448,12 +434,12 @@ test("setup routes link to real steps and separate actions from checks", async (
     property: allSteps,
   });
   const commands = [...html.matchAll(/data-copy="([^"]+)"/g)].map(([, command]) => command);
-  const actions = commands.filter((command) => /home (activate|shadow) /.test(command));
-  assert.ok(actions.some((command) => command.includes("home activate ")));
-  assert.ok(actions.some((command) => command.includes("home shadow ")));
-  for (const command of actions) {
-    assert.doesNotMatch(command, /&#10;|\n|&&|;/, "lifecycle actions must be copied individually");
+  assert.ok(commands.length > 8);
+  for (const command of commands) {
+    assert.doesNotMatch(command, /(?:^|\s)(?:lumen |pnpm dev|owner:setup|--token-stdin|--config-stdin|--source-stdin)/i);
   }
+  assert.match(html, /Overview → Activate automation/);
+  assert.match(html, /Overview → Use shadow mode/);
   const chapters = [...html.matchAll(/<section class="[^"]*\bsection\b[^"]*" id="([^"]+)"/g)];
   assert.equal(chapters.length, 10);
   const library = html.slice(html.indexOf('id="library"'), html.indexOf('id="runbook"'));
@@ -469,6 +455,8 @@ test("the packaged worker serves original local assets with the right types", as
     "manrope.woff2": "font/woff2",
     "manrope-LICENSE.txt": "text/plain",
     "models.js": "text/javascript",
+    "guide-state.js": "text/javascript",
+    "guide-settings.js": "text/javascript",
     "vendor/three.module.min.js": "text/javascript",
   })) {
     const url = "https://guide.test/" + file;
@@ -482,4 +470,49 @@ test("the packaged worker serves original local assets with the right types", as
     assert.equal(head.headers.get("content-type"), response.headers.get("content-type"));
     assert.equal(head.body, null);
   }
+});
+
+test("guide backups round-trip across every route and reject incompatible progress", async () => {
+  const html = await readFile(new URL("dist/index.html", root), "utf8");
+  const routes = [...html.matchAll(/data-route="(\w+)" data-steps="([\d ]+)"/g)]
+    .map(([, id, steps]) => ({id, steps: steps.split(" ")}));
+  const data = {format: archiveFormat, route: "editor", preferences: {channel: "nightly", automatic: true, alerts: false},
+    progress: Object.fromEntries(routes.map(r => [r.id, r.steps]))};
+  assert.equal(routes.length, 4);
+  assert.deepEqual(parseArchive(JSON.stringify(data), routes), data);
+  for (const bad of [null, {}, {...data, route: "other"}, {...data, format: "future"}, {...data, preferences: {alerts: 1}},
+    {...data, progress: {...data.progress, proof: ["8"]}}, {...data, progress: {...data.progress, editor: ["1", "1"]}}]) {
+    assert.throws(() => parseArchive(JSON.stringify(bad), routes), /unchanged/);
+  }
+});
+
+test("offline guide bundles its modules and uses the exact release version", async () => {
+  const page = await readFile(new URL("dist/standalone.html", root), "utf8");
+  const version = process.env.LUMEN_RELEASE_VERSION || JSON.parse(await readFile(new URL("package.json", root))).version;
+  assert.ok(page.includes('<meta name="guide-version" content="' + version + '">'));
+  const {imports} = JSON.parse(page.match(/<script type="importmap">(.+?)<\/script>/)[1]);
+  for (const name of ["guide-state", "guide-settings", "lumen-models", "lumen-three", "lumen-three-core"]) {
+    assert.ok(imports[name].startsWith("data:text/javascript;base64,"));
+  }
+  assert.doesNotMatch(page, /<script[^>]+src=|<link rel="stylesheet"|src="(?!data:)/);
+});
+
+test("guide release selection protects progress, constructs exact links and switches back to Stable", () => {
+  const stable = "0.9.0";
+  const first = "0.9.0-nightly.202612180815.1";
+  const latest = "0.9.0-nightly.202612200815.1";
+  const make = version => ({draft: false, prerelease: version !== stable, tag_name: "v" + version,
+    target_commitish: "a".repeat(40), body: "<!-- lumensight-guide-data 1 -->\n\n## Changes\n\nNew features",
+    assets: [{name: "LumenSight-" + version + "-guide.html", state: "uploaded", size: 123,
+      digest: "sha256:" + "a".repeat(64), browser_download_url: "https://untrusted.invalid"}]});
+  const options = [make(first), make(latest), {...make(latest), tag_name: "v9.0.0-nightly.202612200815.1", draft: true}];
+  const offer = selectRelease(options, parseBuild(stable), "nightly");
+  assert.equal(offer.version, latest);
+  assert.equal(offer.notes, "New features");
+  assert.equal(offer.href, "https://github.com/AlexisSliwak/Lumen-Sight/releases/download/v" + latest + "/LumenSight-" + latest + "-guide.html");
+  assert.equal(selectRelease(options, parseBuild(latest), "nightly"), null);
+  assert.equal(selectRelease(make(stable), parseBuild(latest), "stable").version, stable);
+  assert.throws(() => selectRelease({...make(stable), body: "unknown"}, parseBuild(first), "stable"), /support/);
+  assert.throws(() => selectRelease({...make(stable), assets: []}, parseBuild(first), "stable"), /missing/);
+  assert.throws(() => selectRelease([{...make(first), tag_name: "v" + first + "/evil"}], parseBuild(stable), "nightly"), /published/);
 });

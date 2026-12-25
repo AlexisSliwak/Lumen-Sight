@@ -7,6 +7,25 @@ import "package:light_engine_capture/src/payload_cipher.dart";
 import "package:light_engine_capture/src/sha256.dart";
 
 void main() {
+  test("a frame receipt must explicitly accept the exact integer sequence", () {
+    const receipt = {
+      "capture_id": "pass",
+      "frame_id": "frame",
+      "sequence": 0,
+      "chunk_hashes": ["hash"],
+    };
+    for (final invalid in [
+      receipt,
+      {...receipt, "accepted": true, "sequence": 0.5},
+      {...receipt, "accepted": true, "frame_sequence": 1},
+    ]) {
+      expect(() => CaptureFrameAck.fromJson(invalid),
+          throwsA(isA<CaptureSpoolException>()));
+    }
+    expect(
+        CaptureFrameAck.fromJson({...receipt, "accepted": true}).sequence, 0);
+  });
+
   test("SHA-256 matches its standard abc vector", () {
     expect(
       sha256Hex(Uint8List.fromList("abc".codeUnits)),

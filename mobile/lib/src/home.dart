@@ -31,7 +31,8 @@ class _HomeShellState extends State<_HomeShell> {
       _page = page;
       _focusId = id;
     });
-    if (page == _Page.map) {
+    if (page == _Page.map &&
+        widget.controller.selectedHome!.role != HouseholdRole.viewer) {
       unawaited(widget.mapping.initialize());
       unawaited(widget.mapping.prepareHome(widget.controller.selectedHome!.id));
     }
@@ -50,6 +51,11 @@ class _HomeShellState extends State<_HomeShell> {
       _Page.lights => _LightsView(controller: controller, focusId: _focusId),
       _Page.cameras => _CamerasView(controller: controller, focusId: _focusId),
       _Page.people => _OccupancyView(controller: controller, focusId: _focusId),
+      _Page.map when home.role == HouseholdRole.viewer => const Center(
+          child: _EmptyState(
+              icon: Icons.lock_outline_rounded,
+              title: "View only",
+              detail: "An Owner or Manager can map this property.")),
       _Page.map => _MappingView(home: home, mapping: widget.mapping),
     };
     return Scaffold(
@@ -64,7 +70,9 @@ class _HomeShellState extends State<_HomeShell> {
             onTap: controller.busy
                 ? null
                 : () {
-                    if (widget.mapping.capturing) {
+                    if (widget.mapping.capturing ||
+                        widget.mapping.starting ||
+                        widget.mapping.stopping) {
                       _open(_Page.map);
                       ScaffoldMessenger.of(context).showSnackBar(
                         const SnackBar(
@@ -78,8 +86,11 @@ class _HomeShellState extends State<_HomeShell> {
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
               child: Row(mainAxisSize: MainAxisSize.min, children: [
-                const CustomPaint(size: Size.square(34), painter: _Mark()),
-                const SizedBox(width: 12),
+                if (size.width >=
+                    MediaQuery.textScalerOf(context).scale(372)) ...[
+                  const CustomPaint(size: Size.square(34), painter: _Mark()),
+                  const SizedBox(width: 12),
+                ],
                 Flexible(
                     child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -100,10 +111,19 @@ class _HomeShellState extends State<_HomeShell> {
                       Row(mainAxisSize: MainAxisSize.min, children: [
                         Flexible(
                             child: _Status(
-                                online ? "Edge online" : "Edge offline",
-                                color: online ? _green : _coral)),
-                        if (size.width >=
-                            MediaQuery.textScalerOf(context).scale(260))
+                                !controller.writable
+                                    ? "Live updates paused"
+                                    : online
+                                        ? "Edge online"
+                                        : "Edge offline",
+                                color: !controller.writable
+                                    ? _amber
+                                    : online
+                                        ? _green
+                                        : _coral)),
+                        if (controller.writable &&
+                            size.width >=
+                                MediaQuery.textScalerOf(context).scale(372))
                           Text("  ·  ${_label(home.role.name)}", style: _small),
                       ]),
                     ])),
@@ -112,6 +132,7 @@ class _HomeShellState extends State<_HomeShell> {
           ),
         ),
         actions: [
+          const _SettingsButton(),
           IconButton(
             tooltip: "Refresh live state",
             onPressed: controller.busy ? null : controller.refreshRuntime,
@@ -162,11 +183,22 @@ class _HomeShellState extends State<_HomeShell> {
                           )
                         : const SizedBox.shrink(),
                   ),
+                if (controller.error == null &&
+                    !controller.writable &&
+                    !controller.busy &&
+                    _Scope.of(context).settings.value.connections)
+                  _ConnectionWarning(controller),
                 if (controller.error != null)
                   MaterialBanner(
                     content: Text(controller.error!,
                         maxLines: 3, overflow: TextOverflow.ellipsis),
                     actions: [
+                      if (!controller.writable)
+                        TextButton(
+                            onPressed: controller.busy
+                                ? null
+                                : controller.refreshRuntime,
+                            child: const Text("Refresh")),
                       TextButton(
                           onPressed: controller.clearError,
                           child: const Text("Dismiss"))
@@ -228,34 +260,42 @@ class _StatusView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final runtime = controller.runtime!;
+    final alerts = _Scope.of(context).settings.value;
     final issues = <_Issue>[
-      for (final camera in runtime.cameras.where(_cameraFlag))
-        _Issue(
-          icon: _Page.cameras.icon,
-          color: _coral,
-          name: camera.name,
-          detail: camera.state == CameraConnectionState.online
-              ? "Calibration needed"
-              : "Camera · ${_cameraStateLabel(camera.state)}",
-          onTap: () => open(_Page.cameras, camera.id),
-        ),
-      for (final light in runtime.lights)
-        if (_lightFlag(light) case final String reason)
+      if (alerts.connections)
+        for (final camera in runtime.cameras.where(_cameraFlag))
           _Issue(
-              icon: _Page.lights.icon,
-              color: _amber,
-              name: light.displayName,
-              detail: reason,
-              onTap: () => open(_Page.lights, light.id)),
-      for (final section in runtime.sections.where((s) => s.uncertain))
-        _Issue(
-          icon: _Page.people.icon,
-          color: _iris,
-          name: section.name,
-          detail:
-              "Uncertain count · ${section.count} ${section.count == 1 ? "person" : "people"}",
-          onTap: () => open(_Page.people, section.sectionId),
-        ),
+            icon: _Page.cameras.icon,
+            color: _coral,
+            name: camera.name,
+            detail: camera.state == CameraConnectionState.online
+                ? "Calibration needed"
+                : "Camera · ${_cameraStateLabel(camera.state)}",
+            onTap: () => open(_Page.cameras, camera.id),
+          ),
+      for (final light in runtime.lights)
+        if ((!light.connected ||
+                light.reported == ReportedLightState.unknown ||
+                light.reported == ReportedLightState.unavailable)
+            ? alerts.connections
+            : alerts.automation)
+          if (_lightFlag(light) case final String reason)
+            _Issue(
+                icon: _Page.lights.icon,
+                color: _amber,
+                name: light.displayName,
+                detail: reason,
+                onTap: () => open(_Page.lights, light.id)),
+      if (alerts.automation)
+        for (final section in runtime.sections.where((s) => s.uncertain))
+          _Issue(
+            icon: _Page.people.icon,
+            color: _iris,
+            name: section.name,
+            detail:
+                "Uncertain count · ${section.count} ${section.count == 1 ? "person" : "people"}",
+            onTap: () => open(_Page.people, section.sectionId),
+          ),
     ];
     final empty = runtime.cameras.isEmpty &&
         runtime.lights.isEmpty &&
@@ -290,9 +330,14 @@ class _StatusView extends StatelessWidget {
           icon: Icons.home_work_outlined,
           title: "Set up this property",
           detail:
-              "Use the CLI to pair the edge and add devices. Map the rooms and confirm sections in the editor.",
+              "Open Home controls in the desktop editor to pair the edge and add devices. Map the rooms and confirm sections in the editor.",
         )
-      else if (runtime.edge.online)
+      else if (!alerts.connections || !alerts.automation)
+        const _Panel(
+            child: Text(
+                "Some Home alerts are muted. Check individual tabs for all readings.",
+                style: _detail))
+      else if (runtime.edge.online && controller.writable)
         const _Panel(
             child: Row(children: [
           _Glyph(Icons.done_rounded, color: _green),

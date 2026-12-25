@@ -462,9 +462,9 @@ Use separate `expect` lines to assert two lights at the same timestamp.
   camera election, mirror rejection, frame-local carving, deadline
   cancellation, independently looping person paths, and restoration of a
   pending off delay when seeking backward.
-- Console boundary: `scenarios/11_console_test_contract.sim` is the small,
-  fast fixture proving that CLI polling, installer handoff, and filesystem
-  access cannot affect deterministic visibility behavior.
+- Desktop controls. `scenarios/11_desktop_control_contract.sim` keeps the
+  off-deadline contract independent of live views, update checks and installer handoff.
+  The desktop integration tests exercise the corresponding service boundary.
 - Graphics policy: `scenarios/12_editor_graphics_preferences.sim` uses mocked
   integrated and discrete adapters to verify deterministic ranking, stale UUID
   fallback, presentation/MSAA/frame normalization, the Performance preset, and

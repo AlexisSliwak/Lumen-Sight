@@ -15,6 +15,7 @@ import UIKit
       )
     }
     MobilePlatformBridge.register(with: controller.binaryMessenger)
+    PhoneActions.register(controller)
     return super.application(
       application,
       didFinishLaunchingWithOptions: launchOptions

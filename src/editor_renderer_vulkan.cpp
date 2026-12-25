@@ -17,7 +17,7 @@
 #define VMA_IMPLEMENTATION
 #define VMA_STATIC_VULKAN_FUNCTIONS 0
 #define VMA_DYNAMIC_VULKAN_FUNCTIONS 1
-#include <vma/vk_mem_alloc.h>
+#include <vk_mem_alloc.h>
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 // Vulkan structure initialization convention is zero-initialization followed

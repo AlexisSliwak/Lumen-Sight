@@ -5,7 +5,7 @@ param(
     [switch]$AcceptDownloads,
     [switch]$BuildOnly,
     [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]]$CliArguments
+    [string[]]$EditorArguments
 )
 
 $ErrorActionPreference = "Stop"
@@ -288,28 +288,28 @@ function Test-NodeVersion {
     return ([int]($version.Split(".")[0])) -ge 24
 }
 
-function Sync-CliBuild {
+function Sync-DesktopBuild {
     if (-not (Test-NodeVersion)) {
-        throw "Node.js 24 LTS or newer is required to develop the Lumen CLI."
+        throw "Node.js 24 LTS or newer is required to develop the desktop application."
     }
     if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
-        throw "pnpm 11 is required to develop the Lumen CLI."
+        throw "pnpm 11 is required to develop the desktop application."
     }
 
-    Write-LumenHeader "Installing" "Restoring source-only CLI dependencies"
+    Write-LumenHeader "Installing" "Restoring source-only desktop dependencies"
     Invoke-Checked {
         & pnpm --dir $Root install --frozen-lockfile
-    } "CLI dependency restore failed"
+    } "Desktop dependency restore failed"
 
-    Write-LumenHeader "Building" "Compiling the Commander and Ink development CLI"
-    Invoke-Checked { & pnpm --dir $Root run build } "CLI build failed"
+    Write-LumenHeader "Building" "Compiling the desktop service"
+    Invoke-Checked { & pnpm --dir $Root run build } "Desktop build failed"
 
     $guideRoot = Join-Path $Root "guide-site"
     Write-LumenHeader "Installing" "Restoring source-only guide dependencies"
     Invoke-Checked {
         & pnpm --dir $guideRoot install --frozen-lockfile
     } "Guide dependency restore failed"
-    Write-LumenHeader "Building" "Preparing the packaged guide for the development CLI"
+    Write-LumenHeader "Building" "Preparing the packaged guide for the desktop app"
     Invoke-Checked {
         & pnpm --dir $guideRoot run build
     } "Guide build failed"
@@ -322,7 +322,7 @@ try {
     Ensure-Foundation
     Ensure-Vcpkg
     Sync-ManagedBuild
-    Sync-CliBuild
+    Sync-DesktopBuild
 
     $nativeRoot = Join-Path $Build $Configuration
     if (-not (Test-Path -LiteralPath $nativeRoot)) { $nativeRoot = $Build }
@@ -332,11 +332,11 @@ try {
     $env:LUMEN_GUIDE_ROOT = Join-Path $Root "guide-site\dist"
 
     if ($BuildOnly) {
-        Write-LumenHeader "Ready" "Native tools and the development CLI are built"
+        Write-LumenHeader "Ready" "Native tools and the desktop app are built"
         exit 0
     }
 
-    & pnpm --dir $Root run dev -- @CliArguments
+    & (Join-Path $nativeRoot "lumen_editor_native.exe") @EditorArguments
     exit $LASTEXITCODE
 } catch {
     Write-LumenHeader "Needs attention" $_.Exception.Message

@@ -41,7 +41,8 @@ abstract interface class PairingWireClient {
 
 class HttpPairingWireClient implements PairingWireClient {
   HttpPairingWireClient({HttpClient? httpClient})
-      : _http = httpClient ?? HttpClient();
+      : _http = httpClient ??
+            (HttpClient()..connectionTimeout = const Duration(seconds: 10));
 
   final HttpClient _http;
 
@@ -51,13 +52,18 @@ class HttpPairingWireClient implements PairingWireClient {
       endpoint.replace(path: path, query: null, fragment: null),
     );
     request.headers.contentType = ContentType.json;
+    request.followRedirects = false;
     request.headers.set("accept", "application/json");
     request.headers.set("x-lumen-api-version", "2");
     request.write(jsonEncode(body));
-    final response = await request.close();
+    final response = await request.close().timeout(const Duration(seconds: 30),
+        onTimeout: () {
+      request.abort();
+      throw const HttpException("Local edge is offline");
+    });
     const maximumResponseBytes = 64 * 1024;
     final bytes = BytesBuilder(copy: false);
-    await for (final chunk in response) {
+    await for (final chunk in response.timeout(const Duration(seconds: 15))) {
       bytes.add(chunk);
       if (bytes.length > maximumResponseBytes) {
         throw const LocalEdgePairingException(
@@ -121,7 +127,7 @@ class Ed25519LocalEdgePairingClient implements LocalEdgePairingClient {
     if (!RegExp(r"^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$")
         .hasMatch(normalizedCode)) {
       throw const LocalEdgePairingException(
-        "Enter the one-time pairing code shown by the LumenSight CLI.",
+        "Enter the one-time pairing code from Pair a phone in the desktop editor.",
       );
     }
     final identity = await _identity();

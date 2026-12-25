@@ -166,6 +166,42 @@ inline constexpr std::string_view graphicsPreferencesFileName =
     const GraphicsPreferences& preferences,
     std::uint32_t displayRefreshHz);
 
+struct EditorBounds {
+    int x{};
+    int y{};
+    int width{1440};
+    int height{900};
+
+    bool operator==(const EditorBounds&) const = default;
+};
+
+// Store the normal rectangle even when the user exits from a maximized window.
+struct EditorLayout {
+    EditorBounds normal;
+    bool maximized{};
+    bool outliner{true};
+    bool inspector{true};
+    bool timeline{true};
+    bool liveState{true};
+    bool options{};
+
+    bool operator==(const EditorLayout&) const = default;
+};
+
+// Usable display bounds in screen coordinates, primary first.
+[[nodiscard]] EditorBounds fitEditorWindow(
+    const std::optional<EditorBounds>& saved,
+    const std::vector<EditorBounds>& areas);
+[[nodiscard]] std::optional<EditorLayout> loadEditorLayout(
+    const std::filesystem::path& path);
+void saveEditorLayout(
+    const std::filesystem::path& path, const EditorLayout& layout);
+
+// Records paths only for explicitly opened or saved local layouts. Listing does
+// not contact network locations or read the referenced projects.
+[[nodiscard]] std::vector<std::filesystem::path> recentLayouts(const std::filesystem::path& list);
+void rememberLayout(const std::filesystem::path& list, const std::filesystem::path& layout);
+
 [[nodiscard]] std::filesystem::path graphicsPreferencesPath(
     const std::filesystem::path& preferenceDirectory);
 [[nodiscard]] std::string serializeGraphicsPreferences(
