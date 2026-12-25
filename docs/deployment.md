@@ -245,7 +245,7 @@ Optional:
 | `LUMEN_CAPTURE_MAX_BYTES` | `4294967296` | maximum indexed payload bytes in one mapping capture |
 | `LUMEN_CAPTURE_TOTAL_MAX_BYTES` | `17179869184` | maximum indexed payload bytes across the capture spool |
 | `LUMEN_CAPTURE_MAX_SESSIONS` | `64` | maximum retained capture sessions |
-| `LUMEN_CAPTURE_RETENTION_SECONDS` | `604800` | session and payload retention after the last capture update |
+| `LUMEN_CAPTURE_RETENTION_SECONDS` | `604800` | lifetime of inactive captures and completed pass receipts, in seconds |
 | `LUMEN_WORLD_MAX_ENTRIES` | `10000` | maximum filesystem entries in a downloaded world bundle |
 | `LUMEN_WORLD_MAX_EXPANDED_BYTES` | `536870912` | maximum uncompressed bytes in a downloaded world bundle |
 
@@ -270,9 +270,12 @@ and connection intact. The local API returns only `configured`, `connected`,
 connection `state`, and reconnect attempt count.
 
 Capture byte and session limits are enforced before accepting a new chunk or
-session. Cancelling a capture removes its indexed frame payloads immediately;
-the edge prunes other sessions at startup, every 15 minutes, and when a capture
-starts or receives a chunk. World bundles are inspected both before and after
+session. Cancelling a capture removes its indexed frame payloads immediately.
+After processing, only the home ID, pass ID, final sequence and completion
+time remain in the capture receipt. Receipts do not occupy active capture
+slots. The edge prunes expired sessions and receipts at startup, every 15
+minutes, and when a capture starts or receives a chunk.
+World bundles are inspected both before and after
 extraction, and archives containing symbolic links, hard links, unsafe paths,
 unsupported filesystem entries, or values above the configured limits are
 rejected without replacing the active world.

@@ -68,17 +68,19 @@ class CaptureFrameAck {
   });
 
   factory CaptureFrameAck.fromJson(JsonMap json) {
-    if (json["accepted"] == false) {
-      throw CaptureSpoolException(
-        json["diagnostic"] is String
-            ? json["diagnostic"]! as String
-            : "The edge rejected the capture frame.",
-      );
+    final sequence = json["sequence"] ?? json["frame_sequence"];
+    if (json["accepted"] != true ||
+        sequence is! int ||
+        sequence < 0 ||
+        (json.containsKey("frame_sequence") &&
+            json["frame_sequence"] != sequence)) {
+      throw const CaptureSpoolException(
+          "The edge did not confirm the exact capture frame.");
     }
     return CaptureFrameAck(
       captureId: json["capture_id"]! as String,
       frameId: json["frame_id"]! as String,
-      sequence: ((json["sequence"] ?? json["frame_sequence"])! as num).toInt(),
+      sequence: sequence,
       chunkHashes:
           ((json["chunk_hashes"] ?? json["chunk_sha256"])! as List<Object?>)
               .cast<String>()

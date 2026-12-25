@@ -24,13 +24,16 @@ import {
 } from './home-live-stream.js';
 import {
   SessionStore,
+  UnreadableSessionError,
   type DesktopSession,
   type LocalEdgeSessionBinding,
 } from './session-store.js';
 
 const API_PREFIX = '/api/v2';
 
-function assertSessionIdentity(current: DesktopSession, expected: DesktopSession): void {
+type SignedInSession = DesktopSession & {readonly tokens: AuthTokens};
+
+function assertSessionIdentity(current: DesktopSession, expected: DesktopSession): asserts current is SignedInSession {
   if (current.endpoint !== expected.endpoint || current.authGeneration !== expected.authGeneration || !current.tokens || !expected.tokens) {
     throw new ControlPlaneError(401, 'session_changed', 'The session changed while the request was pending.');
   }
@@ -201,6 +204,7 @@ export interface ManagedHomeClient {
     cameraId: string,
     source: CameraSourceInput,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<CameraConnectionResult>;
   calibrateCamera(
     cameraId: string,
@@ -354,7 +358,11 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   readonly #requestTimeoutMilliseconds: number;
   readonly #liveSocketFactory: HomeLiveSocketFactory | undefined;
   readonly #liveReconnectDelayMilliseconds: number | undefined;
-  #refreshInFlight: Promise<DesktopSession> | undefined;
+  #refreshInFlight: {
+    readonly original: string;
+    readonly renewal: Promise<AuthTokens>;
+    readonly published: Promise<DesktopSession>;
+  } | undefined;
   #sessionChanges: Promise<void> = Promise.resolve();
   #authGeneration = 0;
   #deletedSession: Pick<DesktopSession, 'endpoint' | 'authGeneration'> | undefined;
@@ -382,7 +390,8 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     try {
       await this.#sessions.clearIfCurrent(deleted);
       if (this.#deletedSession === deleted) this.#deletedSession = undefined;
-    } catch {
+    } catch (error) {
+      if (error instanceof UnreadableSessionError) throw error;
       throw new Error('Account deleted. Unlock the credential store and reopen Account to remove local credentials.');
     }
   }
@@ -400,7 +409,6 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
 
   #updateSession(
     update: (session: DesktopSession) => DesktopSession,
-    resetCorruptMetadata = false,
   ): Promise<DesktopSession> {
     const result = this.#sessionChanges.then(async () => {
       return this.#sessions.update(this.endpoint, (saved) => {
@@ -409,36 +417,27 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
           if (normalizedEndpoint(saved.endpoint) === this.endpoint) session = saved;
         } catch { /* Invalid endpoint cannot authorize this client. */ }
         return update(session);
-      }, {resetCorruptMetadata});
+      });
     });
     this.#sessionChanges = result.then(() => undefined, () => undefined);
     return result;
   }
 
   async #refresh(session: DesktopSession): Promise<DesktopSession> {
-    if (this.#refreshInFlight) {
-      const refreshed = await this.#refreshInFlight;
-      assertSessionIdentity(refreshed, session);
-      return refreshed;
-    }
-    const current = await this.#session();
+    const current = this.#refreshInFlight ? session : await this.#session();
     assertSessionIdentity(current, session);
     if (this.#refreshInFlight) {
-      const refreshed = await this.#refreshInFlight;
+      const refreshed = await this.#refreshInFlight.published;
       assertSessionIdentity(refreshed, session);
       return refreshed;
     }
-    if (
-      session.tokens &&
-      current.tokens &&
-      current.tokens.refreshToken !== session.tokens.refreshToken
-    ) {
-      return current;
-    }
-    const refresh = this.#performRefresh(current);
+    const original = current.tokens.refreshToken;
+    if (original !== session.tokens?.refreshToken) return current;
+    const renewal = this.#exchange(original);
+    const refresh = {original, renewal, published: this.#publishRefresh(current, renewal)};
     this.#refreshInFlight = refresh;
     try {
-      return await refresh;
+      return await refresh.published;
     } finally {
       if (this.#refreshInFlight === refresh) {
         this.#refreshInFlight = undefined;
@@ -446,24 +445,38 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     }
   }
 
-  async #performRefresh(session: DesktopSession): Promise<DesktopSession> {
+  async #publishRefresh(session: SignedInSession, renewal: Promise<AuthTokens>): Promise<DesktopSession> {
     const generation = this.#authGeneration;
-    if (!session.tokens) {
-      throw new ControlPlaneError(401, 'signed_out', 'Sign in to LumenSight first.');
+    let tokens: AuthTokens;
+    try {
+      tokens = await renewal;
+    } catch (error) {
+      if (!(error instanceof ControlPlaneError) || error.statusCode !== 401) throw error;
+      // A second window may have rotated this single-use token while our
+      // request was in flight. Only adopt its credentials for the same login.
+      const current = await this.#session();
+      assertSessionIdentity(current, session);
+      if (!session.authGeneration || generation !== this.#authGeneration || tokensExpired(current.tokens) ||
+          current.tokens.refreshToken === session.tokens.refreshToken) throw error;
+      return current;
     }
-    const tokens = await this.#request<AuthTokens>('/auth/refresh', {
-      method: 'POST',
-      body: {refreshToken: session.tokens.refreshToken},
-      authenticated: false,
-      retry: false,
-    });
     return this.#updateSession((current) => {
       if (generation !== this.#authGeneration || current.authGeneration !== session.authGeneration ||
-          current.tokens?.refreshToken !== session.tokens?.refreshToken) {
+          current.tokens?.refreshToken !== session.tokens.refreshToken) {
         throw new ControlPlaneError(401, 'signed_out', 'The session was signed out.');
       }
       return {...current, endpoint: this.endpoint, tokens};
     });
+  }
+
+  async #exchange(refreshToken: string): Promise<AuthTokens> {
+    const tokens = await this.#request<AuthTokens>('/auth/refresh', {
+      method: 'POST', body: {refreshToken}, authenticated: false, retry: false,
+    });
+    if (!tokens?.accessToken || !tokens.refreshToken) {
+      throw new ControlPlaneError(502, 'invalid_response', 'The server did not renew the session.');
+    }
+    return tokens;
   }
 
   async #request<T>(
@@ -748,19 +761,42 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     );
   }
 
+  async resetUnreadableSession(): Promise<void> {
+    await this.#sessions.resetUnreadable(this.endpoint);
+    ++this.#authGeneration;
+    this.#deletedSession = undefined;
+  }
+
   async logout(): Promise<void> {
     ++this.#authGeneration;
-    let accessToken: string | undefined;
+    const pending = this.#refreshInFlight;
+    let tokens: AuthTokens | undefined;
     await this.#updateSession((current) => {
-      accessToken = current.tokens?.accessToken;
+      tokens = current.tokens;
       return {endpoint: this.endpoint, authGeneration: randomUUID()};
-    }, true);
-    if (accessToken) {
+    });
+    if (!tokens) return;
+
+    // Clear locally even when offline. Never publish a renewal here or use
+    // credentials from another window that signed in during logout.
+    const revoke = async (accessToken: string) => {
       const {response} = await fetchBoundedText(this.#fetch, `${this.endpoint}${API_PREFIX}/auth/logout`, {
         method: 'POST',
         headers: {Authorization: `Bearer ${accessToken}`, 'Idempotency-Key': randomUUID()},
       }, this.#requestTimeoutMilliseconds);
-      if (!response.ok) throw new ControlPlaneError(response.status, 'logout_failed', 'Local credentials were removed, but server logout failed.');
+      return response;
+    };
+    try {
+      let response = tokensExpired(tokens) ? undefined : await revoke(tokens.accessToken);
+      if (!response || response.status === 401) {
+        const renewed = await (pending?.original === tokens.refreshToken
+          ? pending.renewal : this.#exchange(tokens.refreshToken));
+        response = await revoke(renewed.accessToken);
+      }
+      if (!response.ok) throw new ControlPlaneError(response.status, 'logout_failed', 'Server logout failed.');
+    } catch (error) {
+      throw new ControlPlaneError(error instanceof ControlPlaneError ? error.statusCode : 503, 'logout_failed',
+        'Local credentials were removed, but server logout failed. Review active sessions on another device.');
     }
   }
 
@@ -1191,9 +1227,13 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     cameraId: string,
     source: CameraSourceInput,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<CameraConnectionResult> {
     const id = await this.selectedHome(homeId);
     const cloudHome = await this.#requireCloudHomeRole(id, 'manager');
+    if (reviewedRevision !== undefined && reviewedRevision !== cloudHome.configRevision) {
+      throw new ControlPlaneError(409, 'revision_conflict', 'Refresh Cameras before binding this source.');
+    }
     let camera = (await this.listCameras(id)).find(
       (candidate) => candidate.id === cameraId,
     );

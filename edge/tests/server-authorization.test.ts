@@ -108,6 +108,60 @@ test('capture mutations cannot cross the home boundary in their URL', async () =
   }
 });
 
+test('a lost finish reply can be recovered after reconstruction without reopening or reprocessing the pass', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-finish-retry-'));
+  t.after(() => rmSync(directory, {recursive: true, force: true}));
+  const open = () => new CaptureSpool(join(directory, 'capture.sqlite'), join(directory, 'frames'));
+  let runs = 0;
+  for (const first of [true, false]) {
+    const captures = open();
+    const api = new EdgeApi({
+      runtime: {} as EdgeRuntime, identity: {} as DeviceIdentity,
+      captures, host: '127.0.0.1', port: 0, bearerToken: 'test-admin',
+      captureProcessor: {async finish(_, captureId) {
+        runs++;
+        captures.purgeCompleted(captureId);
+        return {decision: 'pending', worldRevision: 1, qualifiedFrames: 0, voxelCount: 0,
+          previewRevision: 0, reasons: [], previewPoints: [], cloudSync: 'not_required'};
+      }},
+    });
+    const address = await api.listen();
+    const post = (home: string, action: string, sequence = 1) => fetch(
+      `http://${address.host}:${address.port}/api/v2/homes/${home}/captures/pass/${action}`, {
+        method: 'POST', headers: {authorization: 'Bearer test-admin', 'content-type': 'application/json'},
+        body: JSON.stringify({capture_id: 'pass', final_sequence: sequence}),
+      });
+    try {
+      if (first) {
+        captures.start('pass', 'home');
+        const data = Buffer.from('temporary mapping frame');
+        const sha256 = createHash('sha256').update(data).digest('hex');
+        captures.acceptChunk({captureId: 'pass', frameId: 'frame', frameSequence: 0, chunkIndex: 0, data, sha256});
+        captures.completeFrame({captureId: 'pass', frameId: 'frame', frameSequence: 0, chunkSha256: [sha256]});
+        assert.equal((await post('home', 'finish')).status, 200);
+        assert.throws(() => captures.resume('pass'), /unknown capture/i);
+      } else {
+        assert.equal((await post('other', 'finish')).status, 404);
+        const replay = await post('home', 'finish');
+        assert.equal(replay.status, 200);
+        assert.deepEqual(await replay.json(), {
+          capture_id: 'pass', home_id: 'home', state: 'complete', final_sequence: 1, acknowledged: [],
+        });
+        assert.equal((await post('home', 'finish', 2)).status, 409);
+        assert.equal((await post('home', 'cancel')).status, 404);
+        assert.equal(captures.start('pass', 'home').state, 'complete');
+        assert.throws(() => captures.start('pass', 'other'), /different home/);
+        captures.prune(Date.now() + 8 * 24 * 60 * 60 * 1000);
+        assert.equal((await post('home', 'finish')).status, 404);
+      }
+      assert.equal(runs, 1);
+    } finally {
+      await api.close();
+      captures.close();
+    }
+  }
+});
+
 test('local administrators can list and revoke mobile sessions immediately', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'lumen-mobile-session-api-'));
   const captures = new CaptureSpool(

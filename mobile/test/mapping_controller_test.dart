@@ -11,6 +11,117 @@ import "package:light_engine_capture/src/models.dart";
 import "package:light_engine_capture/src/payload_cipher.dart";
 
 void main() {
+  Future<MappingController> queuedMapping(_RecoverTransport transport) async {
+    final root = await Directory.systemTemp.createTemp("mapping-retry-");
+    addTearDown(() => root.delete(recursive: true));
+    final mapping = MappingController(
+        platform: _PermissionAwareCapturePlatform(root.path),
+        cipher: const _IdentityCipher(),
+        transport: transport);
+    addTearDown(mapping.dispose);
+    await mapping.initialize();
+    await mapping.prepareHome("one");
+    transport.resume.complete();
+    return mapping;
+  }
+
+  Future<void> queue(CaptureSpool spool, String id) async {
+    await spool.startPass("one", captureId: id);
+    await spool.appendFrame(
+        captureId: id,
+        sequence: 0,
+        frameId: "frame-$id",
+        payload: Uint8List.fromList([42]),
+        metadata: const {});
+    await spool.finishPass(id);
+  }
+
+  test("a lost finish reply retries only finish and keeps later passes moving",
+      () async {
+    final transport = _RecoverTransport()..loseFirstReply = true;
+    final mapping = await queuedMapping(transport);
+    final spool = mapping.spool!;
+    await queue(spool, "first");
+    await mapping.sync();
+    expect(mapping.syncError, isNotNull);
+    expect(spool.passes.single.pendingFrames, 0);
+    await queue(spool, "second");
+    await mapping.sync();
+    expect(mapping.syncError, isNull);
+    expect(transport.started, ["first", "second"]);
+    expect(transport.finished, ["first", "first", "second"]);
+    expect(transport.sent, ["frame-first", "frame-second"]);
+    expect(spool.passes, isEmpty);
+  });
+
+  test("rejecting one pass leaves its frames encrypted and sends the next",
+      () async {
+    final transport = _RecoverTransport()..reject = "first";
+    final mapping = await queuedMapping(transport);
+    final spool = mapping.spool!;
+    await queue(spool, "first");
+    await queue(spool, "second");
+    await mapping.sync();
+    expect(transport.finished, ["second"]);
+    expect(spool.passes.single.captureId, "first");
+    expect(spool.passes.single.pendingFrames, 1);
+    expect(mapping.syncError, contains("rejected"));
+    expect(mapping.canRetry, isTrue);
+  });
+
+  test("a revoked pairing stops all uploads and keeps queued frames", () async {
+    final transport = _RecoverTransport()..revoked = true;
+    final mapping = await queuedMapping(transport);
+    final spool = mapping.spool!;
+    await queue(spool, "first");
+    await queue(spool, "second");
+    await mapping.sync();
+    expect(transport.started, ["first"]);
+    expect(transport.finished, isEmpty);
+    expect(spool.pendingFrameCount, 2);
+    expect(mapping.syncError, contains("revoked"));
+  });
+
+  test(
+      "cold storage review needs no camera or pairing and only removes the confirmed copy",
+      () async {
+    final root = await Directory.systemTemp.createTemp("mapping-saved-");
+    addTearDown(() => root.delete(recursive: true));
+    final folder = Directory("${root.path}/capture-spool");
+    final spool =
+        await CaptureSpool.open(root: folder, cipher: const _IdentityCipher());
+    await queue(spool, "finished");
+    await spool.startPass("two", captureId: "interrupted");
+    final platform = _PermissionAwareCapturePlatform(root.path);
+    final transport = _RecoverTransport();
+    final mapping = MappingController(
+        platform: platform,
+        cipher: const _IdentityCipher(),
+        transport: transport);
+    addTearDown(mapping.dispose);
+    await Future.wait([mapping.loadSavedPasses(), mapping.loadSavedPasses()]);
+    expect(mapping.savedPasses, hasLength(2));
+    final pass = mapping.savedPasses.first;
+    await mapping.discardLocalPass(pass);
+    await expectLater(
+        mapping.discardLocalPass(pass), throwsA(isA<CaptureSpoolException>()));
+    expect(platform.capabilityRequests, 0);
+    expect(platform.permissionGranted, isFalse);
+    expect(transport.started, isEmpty);
+    expect(transport.cancelled, isEmpty);
+    final reopened =
+        await CaptureSpool.open(root: folder, cipher: const _IdentityCipher());
+    expect(reopened.passes.single.captureId, "interrupted");
+    expect(reopened.pendingByteCount, 0);
+    expect(
+        await folder.list().where((f) => f.path.endsWith(".sealed")).length, 0);
+    await mapping.start("one");
+    expect(mapping.capturing, isTrue);
+    await expectLater(mapping.discardLocalPass(mapping.savedPasses.single),
+        throwsA(isA<CaptureSpoolException>()));
+    await mapping.cancel();
+  });
+
   test(
       "recover interrupted passes only for this property, pause and replay with original frame IDs",
       () async {
@@ -180,6 +291,9 @@ class _IdentityCipher implements PayloadCipher {
 }
 
 class _RecoverTransport implements CaptureTransport {
+  bool revoked = false;
+  bool loseFirstReply = false;
+  String? reject;
   final started = <String>[];
   final sent = <String>[];
   final finished = <String>[];
@@ -191,11 +305,18 @@ class _RecoverTransport implements CaptureTransport {
   @override
   Future<void> beginPass(CapturePass pass) async {
     started.add(pass.captureId);
+    if (revoked) throw const CapturePairingException("Pairing revoked.");
+    if (pass.captureId == reject || finished.contains(pass.captureId)) {
+      throw const CaptureSpoolException("Pass rejected.");
+    }
   }
 
   @override
   Future<void> finishPass(CapturePass pass) async {
     finished.add(pass.captureId);
+    if (loseFirstReply && finished.length == 1) {
+      throw const SocketException("reply lost");
+    }
   }
 
   @override

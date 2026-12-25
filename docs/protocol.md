@@ -403,8 +403,9 @@ per-home HTTPS endpoint and bearer token from device-secure storage.
 POST /api/v2/homes/{home_id}/captures/{capture_id}/start
 ```
 
-The durable edge record returns the current `next_sequence`, allowing a phone
-to resume after either process restarts.
+The edge returns the pass state and acknowledged chunks. The phone resumes
+from its journal after either process restarts. Starting an already completed
+pass returns its completed state while the receipt is retained.
 
 ### Frame and chunk identity
 
@@ -448,9 +449,17 @@ POST .../{capture_id}/finish
 POST .../{capture_id}/cancel
 ```
 
-Cancellation removes the local encrypted payload. Backpressure is bounded by
-the advertised session and client batch limits; a synthetic preview is never
-reported as a live capture.
+The phone sends `capture_id` and `final_sequence` (the next sequence after
+the last frame). The edge checks that the sequences start at zero without
+gaps and returns `home_id`, `capture_id`, `state: complete` and
+`final_sequence`. For older edges the phone can verify the ordered
+`acknowledged` list instead. After reconstruction, the edge atomically
+replaces the pass and frames with a time-limited receipt. Repeating
+`finish` for that property returns the receipt without rerunning
+reconstruction. An expired or unknown pass cannot confirm completion.
+
+Cancelling a pass requests edge cancellation. A confirmed local discard
+from **Saved mapping passes** deletes only the phone's copy.
 
 ## Preview batches
 

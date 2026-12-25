@@ -30,7 +30,9 @@ frames never create fixtures or zones.
 
 **Settings & help** is available before sign-in. It groups release channel,
 automatic check permission, separate update, device and automation alerts,
-preference backup and recovery, help and feedback. **Manage account** adds
+preference backup and recovery, help and feedback. **Saved mapping passes**
+lists interrupted and finished passes on the phone, including passes for
+properties you can no longer open. **Manage account** adds
 session controls, personal data export and guarded deletion after sign-in.
 See the [mobile guide](../docs/mobile.md) for the operating sequence.
 
@@ -75,8 +77,10 @@ upload fallback.
   interrupted recording needs confirmation before its saved frames upload.
 - Uploads use bounded batches. A frame is deleted only after the local edge
   returns the exact capture ID, frame ID, sequence, and ordered chunk hashes.
-- Uploads can be paused and resumed. Cancelling a pass or discarding an
-  interrupted recording requires confirmation before local frames are removed.
+- A lost finish reply can be retried without resending acknowledged frames.
+  A rejected pass stays available for review while later passes can upload.
+- **Discard from phone** requires confirmation and removes just that local
+  pass. Account deletion keeps saved passes on the phone.
 
 The app reports only frames received from CameraX, ARKit, or AVFoundation.
 Pending numbers are read from the durable journal and uploaded numbers advance

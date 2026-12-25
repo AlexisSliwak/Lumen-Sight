@@ -110,7 +110,7 @@ export async function createDesktopRuntime(editor?: string) {
         if (['launch', 'allow', 'decline', 'dismiss', 'notice'].includes(key)) {
           return {background: true, settings: {...settings.summary, warning: message}};
         }
-        return {...workspace.failure(message), settings: settings.summary};
+        return {...workspace.failure(error instanceof Error ? error : message), settings: settings.summary};
       }
     },
     failure: (message: string) => workspace.failure(message),

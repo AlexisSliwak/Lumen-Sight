@@ -57,7 +57,8 @@ test("builds a complete static Light Engine walkthrough", async () => {
   const start = html.indexOf('docker compose --env-file edge/.env');
   assert.ok(prep > 0 && prep < html.indexOf('Edit <code>edge/.env') && start > html.indexOf('Edit <code>edge/.env'));
   assert.doesNotMatch(html, /cp edge\/\.env\.example edge\/\.env/);
-  for (const name of ['Phone access', 'Revoke phone access', 'Save diagnostics JSON', 'Issues only', 'Finish and upload', 'Discard pass']) {
+  for (const name of ['Phone access', 'Revoke phone access', 'Save diagnostics JSON', 'Issues only',
+    'Check calibration', 'Reset local session', 'Finish and upload', 'Discard pass', 'Saved mapping passes', 'Discard from phone']) {
     assert.ok(html.includes(name), name);
   }
   assert.match(html, /docker compose --env-file edge\/\.env -f edge\/compose\.yaml/);

@@ -2,9 +2,11 @@ import {deletionBlocked, householdImpact} from '../shared/account.js';
 import type {HomeSummary, LightRuntimeState, RuntimeSnapshot} from '../shared/contracts.js';
 import type {HomeLiveConnectionState, HomeLiveSubscription} from './services/home-live-stream.js';
 import type {DeviceAuthorization, HttpControlPlaneClient, ManagedHomeClient} from './services/control-plane.js';
+import {UnreadableSessionError} from './services/session-store.js';
 
 export type DesktopClient = ManagedHomeClient & Pick<HttpControlPlaneClient, 'registerOwner' | 'signInFromDesktop' |
-  'lastOpenedHome' | 'phoneSessions' | 'revokePhone' | 'account' | 'exportAccount' | 'revokeSession' | 'deleteAccount' | 'inviteOwner' | 'acceptInvitation'>;
+  'lastOpenedHome' | 'phoneSessions' | 'revokePhone' | 'account' | 'exportAccount' | 'revokeSession' | 'deleteAccount' |
+  'inviteOwner' | 'acceptInvitation' | 'resetUnreadableSession'>;
 type Fields = Readonly<Record<string, string>>;
 export interface Input {
   key: string;
@@ -211,11 +213,18 @@ export class DesktopWorkspace {
     rows};
   }
 
-  async #watch(id: string) {
+  // Render controls and remember the revision they describe from a single read.
+  // A submit must still conflict if somebody edits the property after that read.
+  async #review(id: string) {
     const snapshot = await this.#client.homeStatus(id);
-    this.#subscription?.stop();
     this.#snapshot = snapshot;
     this.#home = snapshot.home;
+    return snapshot;
+  }
+
+  async #watch(id: string) {
+    const snapshot = await this.#review(id);
+    this.#subscription?.stop();
     this.#alert = '';
     this.#lastUpdate = new Date().toLocaleTimeString();
     this.#listening = true;
@@ -263,8 +272,20 @@ export class DesktopWorkspace {
     return this.#response(page);
   }
 
-  failure(message: string) {
-    return {...this.#response(view('Action needs attention', message, [accountNav, action('logout', 'Sign out and reset session', {confirm: 'Clear the protected desktop session on this device?'})])), failed: true};
+  failure(reason: Error | string) {
+    const message = typeof reason === 'string' ? reason : reason.message;
+    if (reason instanceof UnreadableSessionError) {
+      // A normal inline error keeps the previous form and hides page actions.
+      this.close();
+      this.#snapshot = undefined;
+      this.#home = undefined;
+      this.#signedIn = false;
+      return this.#response(view('Check local session', message, [accountNav,
+        action('resetSession', 'Reset local session', {confirm:
+          'Remove the unreadable login and local edge bindings on this computer? This cannot sign out the old session on the server.'})]));
+    }
+    return {...this.#response(view('Action needs attention', message, [accountNav,
+      action('logout', 'Sign out', {confirm: 'Clear the protected desktop session on this device?'})])), failed: true};
   }
 
   #response(page: Page) {
@@ -377,6 +398,12 @@ export class DesktopWorkspace {
         await client.signInFromDesktop(required(input, 'email'), required(input, 'password'), required(input, 'code'), key === 'verify');
         this.#signedIn = true;
         return view('Signed in', client.endpoint, [homesNav]);
+      case 'resetSession':
+        await client.resetUnreadableSession();
+        this.#home = undefined;
+        this.#snapshot = undefined;
+        this.#signedIn = false;
+        return view('Local session reset', 'Sign in again and check Active sessions to revoke the old login.', [accountNav]);
       case 'logout':
         try { await client.logout(); }
         finally { this.#home = undefined; this.#signedIn = false; }
@@ -407,8 +434,6 @@ export class DesktopWorkspace {
     const selected = this.#home;
     if (!selected || !this.#signedIn) throw new Error('Sign in and select a property first.');
     const id = selected.id;
-    const owner = selected.role === 'owner';
-    const manage = selected.role !== 'viewer';
     const revision = input.reviewedRevision === undefined ? selected.configRevision : Number(input.reviewedRevision);
     if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('Reopen the property and review the latest changes.');
     const back = homeNav.filter(item => item.key === 'overview');
@@ -434,15 +459,15 @@ export class DesktopWorkspace {
         return view(home.name, modeDescription(home), back);
       }
       case 'edge': {
-        const edge = await client.edgeStatus(id);
-        return view('Property edge', `${edge.state} · Last seen: ${edge.lastSeenAt ?? 'never'}`, owner ? [
+        const {edge, home} = await this.#review(id);
+        return view('Property edge', `${edge.state} · Last seen: ${edge.lastSeenAt ?? 'never'}`, home.role === 'owner' ? [
           action('pair', 'Generate edge code', {confirm: 'Request a fresh one-time edge pairing code?' }),
           action('bind', 'Bind local edge', {fields: [field('url', 'Local HTTPS address'), secret('token', 'Local edge token')]}),
           action('ha', 'Connect Home Assistant', {fields: [field('url', 'Home Assistant URL'), secret('token', 'Access token')]}),
           action('phone', 'Pair a phone'), action('phones', 'Phone access'), action('release', 'Release edge', {confirm: 'Release the current edge before pairing a replacement?'})] : []);
       }
       case 'phones': case 'revokePhone': {
-        if (!owner) throw new Error('Only an Owner can review phone access.');
+        if (selected.role !== 'owner') throw new Error('Only an Owner can review phone access.');
         if (key === 'revokePhone') await client.revokePhone(id, target);
         const sessions = await client.phoneSessions(id);
         return {title: 'Phone access', description: sessions.length ?
@@ -471,7 +496,8 @@ export class DesktopWorkspace {
       }
       case 'release': this.#home = await client.releaseEdge(id, revision); return view('Property edge', 'Edge released.', back);
       case 'lights': {
-        const lights = await client.listLights(id);
+        const {lights, home} = await this.#review(id);
+        const manage = home.role !== 'viewer';
         return {title: 'Lights', description: lights.length ? '' : 'No fixtures selected.', actions: manage ? [action('candidates', 'Choose Home Assistant lights')] : [],
           rows: lights.map(l => ({id: l.id, title: l.displayName, detail: lightDetail(l), actions: manage ? [action('fixture', 'Manage fixture', {target: l.id})] : []}))};
       }
@@ -482,13 +508,12 @@ export class DesktopWorkspace {
             action('add', 'Add fixture', {target: l.entityId, fields: [field('name', 'Display name', {initial: l.name})]})]}))};
       }
       case 'fixture': {
-        const snapshot = await client.homeStatus(id);
-        this.#snapshot = snapshot;
-        this.#home = snapshot.home;
+        const snapshot = await this.#review(id);
         const l = snapshot.lights.find(item => item.id === target);
         if (!l) throw new Error('Fixture no longer available.');
+        if (snapshot.home.role === 'viewer') return view(l.displayName, lightDetail(l));
         const controls = [action('on', 'Force on', {target}), action('off', 'Force off', {target}), action('auto', 'Resume auto', {target})];
-        if (owner) controls.push(action('classify', 'Classify fixture', {target, fields: [
+        if (snapshot.home.role === 'owner') controls.push(action('classify', 'Classify fixture', {target, fields: [
           choice('kind', 'Location', ['indoor', 'outdoor_property'], l.classification),
           choice('blind', 'Allow inferred outdoor occupancy', ['No', 'Yes'], l.inferredOccupancyEligible ? 'Yes' : 'No')]}));
         if (snapshot.zones.length || l.managed || l.zoneIds.length) controls.push(action('assign', 'Assign zones', {target, fields: [
@@ -512,7 +537,9 @@ export class DesktopWorkspace {
         return view(l.displayName, lightDetail(l), [action('lights', 'Back to lights')]);
       }
       case 'cameras': {
-        const cameras = await client.listCameras(id);
+        const {cameras, home} = await this.#review(id);
+        const manage = home.role !== 'viewer';
+        const owner = home.role === 'owner';
         return {title: 'Cameras', description: cameras.length ? '' : 'No cameras are configured.',
           actions: manage ? [action('discover', 'Discover cameras'), action('connect', 'Bind authored camera', {fields: [
             field('camera', 'Authored camera ID'), field('name', 'Display name', {optional: true}), secret('source', 'ONVIF or RTSP address'),
@@ -532,7 +559,7 @@ export class DesktopWorkspace {
         if (profile !== 'Automatic' && profile !== 'T' && profile !== 'S' && profile !== 'manual') throw new Error('Choose a camera profile.');
         const result = await client.connectCamera(required(input, 'camera'), {sourceAddress: required(input, 'source'),
           ...(input.user ? {username: input.user} : {}), ...(input.name ? {displayName: input.name} : {}), ...(input.password ? {password: input.password} : {}),
-          ...(input.profileToken ? {profileToken: input.profileToken} : {}), ...(profile !== 'Automatic' ? {profile} : {})}, id);
+          ...(input.profileToken ? {profileToken: input.profileToken} : {}), ...(profile !== 'Automatic' ? {profile} : {})}, id, revision);
         return view(result.camera.name, result.edgeState, [action('cameras', 'Back to cameras')]);
       }
       case 'calibrate': {
@@ -552,7 +579,8 @@ export class DesktopWorkspace {
         return view(c.name, `Cloud inference ${c.cloudInferenceEnabled ? 'enabled' : 'disabled'}`, back);
       }
       case 'occupancy': {
-        const sections = await client.listOccupancy(id);
+        const {occupancy: sections, home} = await this.#review(id);
+        const manage = home.role !== 'viewer';
         return {title: 'Occupancy', description: sections.length ? '' : 'No sections reported.', rows: sections.map(s => ({
           id: s.sectionId, title: s.name, detail: `${people(s.count)} · ${s.confidence} · ${s.kind.replaceAll('_', ' ')} · Updated ${readingTime(s.updatedAt)}`,
           actions: manage ? [action('clear', 'Clear count', {target: s.sectionId, confirm: 'Clear this section’s uncertain count after checking the room?'})] : []}))};
@@ -595,9 +623,7 @@ export class DesktopWorkspace {
   async #overview(): Promise<Page> {
     const home = this.#home;
     if (!home) throw new Error('Select a property.');
-    const snapshot = await this.#client.homeStatus(home.id);
-    this.#snapshot = snapshot;
-    this.#home = snapshot.home;
+    const snapshot = await this.#review(home.id);
     return view(snapshot.home.name, `${modeDescription(snapshot.home)} · Edge ${snapshot.edge.state}\n${snapshot.cameras.length} cameras · ${snapshot.lights.length} fixtures · ${snapshot.occupancy.length} sections\nWorld revision ${snapshot.worldRevision} · Configuration revision ${snapshot.configRevision}`,
       [action('model', 'Open property model'), ...(snapshot.home.role === 'owner' ? [action('shadow', 'Use shadow mode', {confirm: 'Use shadow mode for this property?'}),
         action('active', 'Activate automation', {confirm: 'Enable physical lighting after reviewing the property and fixture assignments?'})] : [])]);

@@ -18,12 +18,12 @@ export function settingsPage(settings: DesktopPreferences, version: string,
       case 'settings': break;
       case 'preferences': {
         if (fields.channel !== 'Stable' && fields.channel !== 'Nightly') throw new Error('Choose Stable or Nightly.');
-        await settings.save({
+        const saved = await settings.save({
           channel: fields.channel === 'Stable' ? 'stable' : 'nightly',
           automaticChecks: fields.checks === 'Yes', updateNotifications: fields.updates === 'Yes',
           connectionNotifications: fields.connection === 'Yes', automationNotifications: fields.automation === 'Yes',
-        }, fields.downloads === 'Yes');
-        message = 'Preferences saved.';
+        }, fields.downloads === 'Yes', target);
+        message = saved ? 'Preferences saved.' : 'Preferences changed in another window. Review the current choices and try again.';
         break;
       }
       case 'reset':
@@ -34,9 +34,8 @@ export function settingsPage(settings: DesktopPreferences, version: string,
         message = 'Saved to ' + await save(exportPreferences(settings.value));
         break;
       case 'importPreferences':
-        // A file cannot give consent to send requests from another device.
-        await settings.save({...importPreferences(fields.archive ?? ''), automaticChecks: settings.value.automaticChecks});
-        message = 'Preferences imported. Automatic checks kept their local setting.';
+        await settings.importPreferences(importPreferences(fields.archive ?? ''));
+        message = 'Preferences imported. Automatic checks and background downloads kept their local settings.';
         break;
       case 'check': void settings.check(); break;
       case 'cancelUpdate': settings.cancel(); message = 'Canceled. You can check or download again.'; break;
@@ -93,7 +92,7 @@ export function settingsPage(settings: DesktopPreferences, version: string,
       {title: 'Preferences', detail: 'Automatic checks contact ' + settings.source +
           ' at launch and daily while open. Background downloads need separate permission. Only you can start installation.',
         actions: [
-          {key: 'preferences', label: 'Updates and alerts', submit: 'Save changes', fields: [
+          {key: 'preferences', target: settings.editKey, label: 'Updates and alerts', submit: 'Save changes', fields: [
             {key: 'channel', label: 'Release channel', kind: 'choice', choices: ['Stable', 'Nightly'], initial: channelName(p.channel)},
             toggle('checks', 'Check automatically', p.automaticChecks),
             toggle('downloads', 'Download installers in the background', settings.downloads),

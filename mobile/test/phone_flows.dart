@@ -326,6 +326,78 @@ void _phoneFlows() {
   });
 
   testWidgets(
+      "deletion warns about every saved pass and signed-out discard is explicit",
+      (tester) async {
+    final root = Directory.systemTemp.createTempSync("lumen-saved-pass-");
+    addTearDown(() => root.deleteSync(recursive: true));
+    final api = _AccountApi();
+    await tester.pumpWidget(_testApp(
+        api: api,
+        capturePlatform: _ReadyCamera(root.path),
+        credentials:
+            MemorySecureCredentialStore({"lumen_selected_home_id": "home-1"})));
+    await tester.pumpAndSettle();
+    final mapping = tester
+        .widgetList<ListenableBuilder>(find.byType(ListenableBuilder))
+        .map((widget) => widget.listenable)
+        .whereType<MappingController>()
+        .single;
+    await tester.runAsync(() async {
+      await mapping.initialize();
+      final journal = mapping.spool!;
+      for (final id in ["home-1", "unavailable-home"]) {
+        await journal.startPass(id, captureId: id);
+        await journal.appendFrame(
+            captureId: id,
+            frameId: "frame-$id",
+            sequence: 0,
+            payload: Uint8List.fromList([1, 2, 3]),
+            metadata: const {});
+      }
+      await journal.interrupt("home-1");
+      await journal.finishPass("unavailable-home");
+    });
+    await tester.pumpAndSettle();
+    await _tap(tester, find.byTooltip("Settings & help"));
+    await _tap(tester, find.text("Manage account"));
+    await _tap(tester, find.text("Review account deletion"));
+    final fields = find.byType(TextField);
+    await tester.enterText(fields.at(0), "someone@example.test");
+    await tester.enterText(fields.at(1), "my password");
+    await tester.enterText(fields.at(2), "123456");
+    await _tap(tester, find.text("Delete account"));
+    expect(find.textContaining("2 saved mapping passes"), findsOneWidget);
+    await _tap(tester, find.text("Cancel"));
+    expect(api.deleted, isFalse);
+    expect(mapping.spool!.pendingFrameCount, 2);
+    await _tap(tester, find.text("Delete account"));
+    await _tap(tester, find.text("Keep passes and delete account"));
+    expect(api.deleted, isTrue);
+    expect(mapping.spool!.pendingFrameCount, 2);
+    await _tap(tester, find.text("Settings & help"));
+    await _tap(tester, find.text("Saved mapping passes"));
+    expect(find.textContaining("unavailable-home"), findsNothing);
+    expect(find.textContaining("Interrupted"), findsOneWidget);
+    expect(find.textContaining("Finished"), findsOneWidget);
+    await _tap(tester, find.text("Discard from phone").last);
+    await _tap(tester, find.text("Cancel"));
+    expect(mapping.spool!.pendingFrameCount, 2);
+    await _tap(tester, find.text("Discard from phone").last);
+    await _tap(tester, find.text("Discard pass"));
+    // Alternate real file I/O with the test binding's frame callbacks.
+    for (var i = 0; mapping.stopping && i < 200; i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)));
+      await tester.pump();
+    }
+    expect(mapping.stopping, isFalse);
+    await tester.pumpAndSettle();
+    expect(mapping.spool!.passes.single.homeId, "home-1");
+    expect(mapping.spool!.pendingFrameCount, 1);
+    expect(find.textContaining("Finished"), findsNothing);
+  });
+
+  testWidgets(
       "offline launch keeps the selected property and allows safe refresh",
       (tester) async {
     final api = _OfflineApi();

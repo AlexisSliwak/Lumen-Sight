@@ -36,7 +36,7 @@ async function tWait(done: () => boolean) {
   }
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, downloaded = false) {
   const config = await folder(t);
   const checks: string[] = [];
   let available = '';
@@ -44,7 +44,7 @@ async function fixture(t: TestContext) {
     const settings = new DesktopPreferences({config, interval, version: '0.9.0', source: 'test feed', updater: channel => ({
       async check(): Promise<UpdateState> {
         checks.push(channel);
-        return available ? {status: 'available', version: available, candidate: candidate(available)} :
+        return available ? {status: 'available', version: available, candidate: candidate(available), downloaded} :
           {status: 'current', version: '0.9.0'};
       },
       async install() { throw new Error('Unexpected install'); },
@@ -292,4 +292,70 @@ test('turning off downloads aborts the active transfer and ignores its late resu
   assert.match(settings.status, /Update available/);
   assert.equal(settings.downloads, false);
   settings.stop();
+});
+
+test('an older window cannot restore withdrawn update permissions by dismissing, importing or submitting an old form', async t => {
+  for (const operation of ['dismiss', 'import', 'submit']) {
+    const {create, checks, publish} = await fixture(t, true);
+    const first = await create();
+    await first.save({...defaults, automaticChecks: true}, true);
+    await idle(first);
+    publish(stable);
+    const other = await create();
+    const page = settingsPage(other, '0.9.0', async () => 'test');
+    const form = (await page('settings', '', {})).rows?.flatMap(row => row.actions ?? [])
+      .find(action => action.key === 'preferences');
+    assert.ok(form);
+    assert.ok(other.summary.notice);
+    await first.save({...defaults, connectionNotifications: false}, false);
+    const before = checks.length;
+    if (operation === 'dismiss') {
+      await other.dismiss();
+    } else if (operation === 'import') {
+      await page('importPreferences', '', {archive: exportPreferences({...defaults, automaticChecks: true,
+        automationNotifications: false})});
+    } else {
+      const fields = Object.fromEntries((form.fields ?? []).map(field => [field.key, field.initial ?? '']));
+      const result = await page('preferences', form.target ?? '', {...fields, updates: 'No'});
+      assert.match(result.description ?? '', /another window/);
+    }
+    const next = await create();
+    assert.equal(next.value.automaticChecks, false, operation);
+    assert.equal(next.downloads, false, operation);
+    assert.equal(next.value.automationNotifications, operation !== 'import');
+    assert.equal(next.value.connectionNotifications, operation === 'import');
+    assert.equal(other.value.automaticChecks, false);
+    assert.equal(other.downloads, false);
+    assert.equal(checks.length, before);
+    await next.check();
+    assert.equal(checks.length, before + 1);
+    await idle(next);
+  }
+});
+
+test('withdrawing background permission leaves a manual download in progress', async t => {
+  const config = await folder(t);
+  const started = Promise.withResolvers<AbortSignal>();
+  const finish = Promise.withResolvers<void>();
+  const offer = {status: 'available', version: stable, candidate: candidate(stable)} as const;
+  const settings = new DesktopPreferences({config, version: '0.9.0', source: 'test', updater: () => ({
+    check: async () => offer,
+    async install({signal}) {
+      assert.ok(signal);
+      started.resolve(signal);
+      await finish.promise;
+      return {...offer, downloaded: true};
+    },
+  })});
+  t.after(() => { finish.resolve(); settings.stop(); });
+  await settings.launch();
+  await settings.check();
+  await settings.install(stable);
+  const signal = await started.promise;
+  await settings.save(defaults, true);
+  await settings.save(defaults, false);
+  assert.equal(signal.aborted, false);
+  finish.resolve();
+  await idle(settings);
+  assert.match(settings.status, /Verified installer ready/);
 });

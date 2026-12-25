@@ -100,6 +100,9 @@ save a private file in the system document picker. Use **Sign out device**
 to end another sign-in. Revoke local capture access separately. **Review
 account deletion** explains which properties would be removed. Arrange
 another Owner or release the edge as instructed in the desktop editor.
+Use **Review saved passes** before deleting your account. You may lose
+permission to upload. The confirmation shows how many saved passes will
+remain on the phone or warns if the phone could not check storage.
 Review the impact again and provide the email, password and a fresh code
 only when ready to delete.
 
@@ -219,6 +222,11 @@ disabled.
 7. If recording was interrupted, reopen Map and choose **Finish and upload**
    to use the saved frames or confirm **Discard pass**. Interrupted recordings
    stay local until you decide. Start a new pass to capture more frames.
+8. To free space, open **Settings & help → Saved mapping passes**. This
+   works while signed out and includes finished and interrupted passes for
+   every property on the phone. Check the time and pending frame count.
+   **Discard from phone** asks for confirmation and removes only that local
+   copy. It cannot remove data that the edge already accepted.
 
 Switching tabs during capture keeps the pass running. Tap **View pass** to
 return to it. Finish or cancel the pass before switching properties.
@@ -277,7 +285,12 @@ Each mapping pass has a unique `capture_id`; each frame has a unique
 The edge acknowledges the exact capture ID, frame ID, sequence, and ordered
 chunk hashes. The phone deletes a frame only when every value matches. A
 partial or mismatched acknowledgement leaves the encrypted frame available for
-retry.
+retry. If the final reply was lost after all frames were accepted, choose
+**Retry upload**. The phone requests completion again without resending
+frames. The edge keeps a completion receipt for seven days by default.
+If the receipt has expired, check the property in the editor before
+discarding a pass. A rejected pass stays saved while others can upload.
+Revoked pairing pauses uploads for the property until you pair again.
 
 Raw frames exist in app memory only long enough to enter the encrypted spool.
 They are not uploaded to the cloud control plane. Preview interruption does not

@@ -8,6 +8,7 @@ import {
 import {runningChannel} from '../../shared/releases.js';
 import type {UpdateService, UpdateState} from './update-service.js';
 import {updateStatusText} from './diagnostics.js';
+import {acquireDirectory} from './directory-lock.js';
 
 interface Saved {
   readonly value: Preferences;
@@ -19,6 +20,11 @@ interface Saved {
 const fresh: Saved = {value: defaults, answered: false, dismissed: '', downloads: false};
 const damaged = 'Preferences could not be read. Automatic checks are off. Save your choices again in Settings.';
 const saveError = 'Could not save preferences. Check your free space and folder permissions, then retry.';
+
+// Dismissing a notice doesn't change any of the fields on the settings form.
+function editKey(saved: Saved) {
+  return JSON.stringify([saved.value, saved.downloads, saved.answered]);
+}
 
 async function load(path: string): Promise<Saved> {
   try {
@@ -53,6 +59,7 @@ export class DesktopPreferences {
   #timer: NodeJS.Timeout | undefined;
   #generation = 0;
   #checking = false;
+  #automatic = false;
   #request: AbortController | undefined;
   #progress = '';
   #state: UpdateState | undefined;
@@ -64,6 +71,7 @@ export class DesktopPreferences {
   }
 
   get downloads() { return this.#saved.downloads; }
+  get editKey() { return editKey(this.#saved); }
   get busy() { return !!this.#request; }
   get value() { return this.#saved.value; }
   get state() { return this.#state; }
@@ -117,52 +125,88 @@ export class DesktopPreferences {
     this.#progress = '';
   }
 
-  async save(value: Preferences, downloads = this.downloads, reset = false) {
-    const previous = this.value;
-    const changedDownloads = downloads !== this.downloads;
-    const next: Saved = {value: preferences(value), answered: true, downloads,
-      dismissed: reset || previous.channel !== value.channel ? '' : this.#saved.dismissed};
-    await this.#persist(next);
-    if (reset || previous.channel !== value.channel || previous.automaticChecks !== value.automaticChecks) {
-      this.stop();
-      this.#state = undefined;
-      this.#schedule();
-      if (value.automaticChecks) void this.check(true);
-    } else if (changedDownloads) {
-      if (!downloads && !this.#checking) this.cancel();
-      if (downloads) this.#prefetch();
-    }
+  async save(value: Preferences, downloads = this.downloads, reviewed = this.editKey) {
+    const validated = preferences(value);
+    return this.#update(current => reviewed !== editKey(current) ? undefined : {
+      value: validated, answered: true, downloads,
+      dismissed: current.value.channel === validated.channel ? current.dismissed : '',
+    });
+  }
+
+  async importPreferences(value: Preferences) {
+    // Archives may change channel and alerts, never this device's permissions.
+    await this.#update(current => ({...current,
+      value: {...value, automaticChecks: current.value.automaticChecks},
+      dismissed: current.value.channel === value.channel ? current.dismissed : '',
+    }));
   }
 
   async answer(allowed: boolean) {
-    await this.save({...this.value, automaticChecks: allowed});
+    const answered = this.#saved.answered;
+    await this.#update(current => !answered && current.answered ? undefined : {
+      ...current, answered: true, value: {...current.value, automaticChecks: allowed},
+    });
   }
 
-  async reset() { await this.save(defaults, false, true); }
+  async reset() { await this.#update(() => ({...fresh, answered: true}), true); }
 
   async dismiss() {
-    if (this.#state?.status === 'available') {
-      await this.#persist({...this.#saved, dismissed: this.#state.version});
+    const offer = this.#state;
+    const channel = this.value.channel;
+    if (offer?.status === 'available') {
+      await this.#update(current => current.value.channel === channel
+        ? {...current, dismissed: offer.version} : undefined);
     }
   }
 
-  async #persist(next: Saved) {
+  async #update(change: (current: Saved) => Saved | undefined, reset = false) {
     const temp = this.#file + '.' + randomUUID() + '.tmp';
+    let release;
     try {
       await mkdir(dirname(this.#file), {recursive: true, mode: 0o700});
-      await writeFile(temp, JSON.stringify(next), {flag: 'wx', mode: 0o600});
-      await rename(temp, this.#file);
-      this.#saved = next;
-      this.#warning = '';
+      release = await acquireDirectory(this.#file + '.lock', 3000, saveError);
+      const current = await load(this.#file).catch(error => {
+        if (reset || this.#warning === damaged) return fresh;
+        throw error;
+      });
+      const next = change(current);
+      if (next) {
+        await writeFile(temp, JSON.stringify(next), {flag: 'wx', mode: 0o600});
+        await rename(temp, this.#file);
+      }
+      this.#apply(next ?? current, reset);
+      return !!next;
     } catch {
       await rm(temp, {force: true}).catch(() => {});
       throw new Error(saveError);
+    } finally {
+      await release?.();
     }
+  }
+
+  #apply(next: Saved, reset: boolean) {
+    const previous = this.#saved;
+    this.#saved = next;
+    this.#warning = '';
+    const changedChannel = reset || previous.value.channel !== next.value.channel;
+    const changedChecks = previous.value.automaticChecks !== next.value.automaticChecks;
+    if (changedChannel) {
+      this.cancel();
+      this.#state = undefined;
+    } else if (this.#automatic && (this.#checking ? !next.value.automaticChecks : !next.downloads)) {
+      this.cancel();
+    }
+    if (changedChannel || changedChecks) {
+      this.#schedule();
+      if (next.value.automaticChecks) void this.check(true);
+    }
+    if (next.downloads && !previous.downloads) this.#prefetch();
   }
 
   async check(automatic = false) {
     if (this.busy || (automatic && !this.value.automaticChecks)) return;
     const request = this.#request = new AbortController();
+    this.#automatic = automatic;
     const generation = this.#generation;
     this.#checking = true;
     try {
@@ -217,6 +261,7 @@ export class DesktopPreferences {
 
   #beginTransfer(offer: Extract<UpdateState, {status: 'available'}>, open: boolean, automatic: boolean) {
     const controller = this.#request = new AbortController();
+    this.#automatic = automatic;
     this.#progress = 'Verifying v' + offer.version + '…';
     void this.#transfer(offer, open, automatic, controller).catch(() => {
       if (controller === this.#request) this.#state = {status: 'failed',

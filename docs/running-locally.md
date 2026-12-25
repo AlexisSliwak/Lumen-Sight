@@ -135,6 +135,13 @@ verified in Step 4. A fresh profile can also take its initial server from
 
 Open **Account details** to verify your email, sessions and household roles.
 Keep recovery codes and pairing challenges out of screenshots.
+If you sign out offline, use **Active sessions** on another signed-in
+device to check and revoke the old session.
+
+If the editor cannot read your saved sign-in, unlock the system credential
+store and reopen **Account**. If the saved item is gone, **Reset local
+session** removes this computer’s login and local edge bindings after
+confirmation. Sign in again, revoke the old session and rebind the edge.
 
 ## 6. Choose a property
 
@@ -252,6 +259,8 @@ read-only.
    `imageX,imageY,worldX,worldZ` row per marker, the floor height in metres
    and the camera's forward vector. Select **Check calibration** after the
    edge has processed the request. Verify online state and portal coverage.
+   If the configuration changed during review, reopen **Cameras** or
+   **Property edge** and check the current values before submitting again.
 3. In **Lights → Manage fixture**, choose **Classify fixture** and **Assign
    zones**. Enable management only after confirming both sides of each
    mapping. An Owner must explicitly enable inferred occupancy on eligible

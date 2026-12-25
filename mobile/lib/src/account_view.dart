@@ -151,10 +151,30 @@ class _AccountScreenState extends State<_AccountScreen> {
       return;
     }
     final scope = _Scope.of(context);
-    if (scope.mapping.capturing || scope.mapping.syncing) {
+    final mapping = scope.mapping;
+    if (mapping.busy) {
       setState(() => _error =
-          "Finish the mapping pass and sync before deleting your account.");
+          "Finish mapping or pause uploads before deleting your account.");
       return;
+    }
+    final operation = ++_operation;
+    setState(() => _task = "Checking saved passes");
+    var notice = "";
+    try {
+      await mapping.loadSavedPasses();
+    } on Object {
+      notice =
+          "Couldn’t check saved passes. Encrypted files will stay on this phone. Cancel to review them in Settings.\n\n";
+    } finally {
+      if (mounted && operation == _operation) setState(() => _task = null);
+    }
+    if (!mounted || operation != _operation) return;
+    final count = mapping.savedPasses.length;
+    if (count > 0) {
+      final label =
+          count == 1 ? "1 saved mapping pass" : "$count saved mapping passes";
+      notice =
+          "This phone will keep $label. You may lose upload access. Cancel to review them first.\n\n";
     }
     final removed = account.memberships
         .where((h) => h.impact == Impact.remove)
@@ -162,11 +182,18 @@ class _AccountScreenState extends State<_AccountScreen> {
         .join("\n");
     if (!await _confirm(
             context,
-            "Permanently delete account?",
-            "Delete ${account.email} and sign out all sessions? This cannot be undone."
+            "Delete account?",
+            "${notice}Permanently delete ${account.email} and sign out all sessions? This cannot be undone."
                 "${removed.isEmpty ? "" : "\n\nAlso delete\n$removed"}",
-            "Delete permanently") ||
+            count == 0
+                ? "Delete permanently"
+                : "Keep passes and delete account") ||
         !mounted) {
+      return;
+    }
+    if (mapping.busy || mapping.savedPasses.length != count) {
+      setState(() =>
+          _error = "Mapping changed. Review the saved passes before deleting.");
       return;
     }
     await _run("Deleting account", (operation) async {
@@ -290,6 +317,10 @@ class _AccountScreenState extends State<_AccountScreen> {
                             padding: EdgeInsets.all(16),
                             child: Text(
                                 "Account access and all sign-ins will end. Saved local projects and files remain on your devices.")),
+                        TextButton(
+                            onPressed:
+                                disabled ? null : () => _savedPasses(context),
+                            child: const Text("Review saved passes")),
                         for (final m in account.memberships)
                           ListTile(
                               title: Text("${m.name} · ${_label(m.role)}"),

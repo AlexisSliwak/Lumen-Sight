@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, test} from 'node:test';
 import {
+  ControlPlaneError,
   HttpControlPlaneClient,
   type CameraSourceInput,
 } from '../services/control-plane.js';
@@ -45,6 +46,93 @@ function jsonResponse(value: unknown, status = 200): Response {
     headers: {'content-type': 'application/json'},
   });
 }
+
+async function idleSession() {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-idle-session-'));
+  roots.push(root);
+  const sessions = new SessionStore(join(root, 'session.json'), new TestSessionProtector());
+  const endpoint = 'https://control.example.test';
+  const tokens = {accessToken: 'expired', refreshToken: 'original',
+    accessTokenExpiresAt: '2020-01-01T00:00:00Z', refreshTokenExpiresAt: '2099-01-01T00:00:00Z'};
+  await sessions.save({endpoint, authGeneration: 'first', tokens, selectedHomeId: 'home-1'});
+  const replacement = {endpoint, authGeneration: 'second',
+    tokens: {...tokens, accessToken: 'other', refreshToken: 'new', accessTokenExpiresAt: '2099-01-01T00:00:00Z'}};
+  return {endpoint, sessions, replacement};
+}
+
+test('remote logout cannot restore credentials or sign out a newer login, even if the device goes offline', async () => {
+  for (const offline of [true, false]) {
+    const {endpoint, sessions, replacement} = await idleSession();
+    const requests: string[] = [];
+    const client = new HttpControlPlaneClient({endpoint, sessionStore: sessions, fetchImplementation: async (url, init) => {
+      requests.push(String(url).split('/').at(-1) ?? '');
+      if (String(url).endsWith('/auth/refresh')) {
+        const local = await sessions.load(endpoint);
+        assert.equal(local.tokens, undefined);
+        assert.equal(local.selectedHomeId, undefined);
+        assert.deepEqual(JSON.parse(String(init?.body)), {refresh_token: 'original'});
+        if (offline) throw new Error('private network details');
+        await sessions.save(replacement);
+        return jsonResponse({access_token: 'renewed', refresh_token: 'rotated'});
+      }
+      assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer renewed');
+      return jsonResponse({logged_out: true});
+    }});
+    if (offline) {
+      await assert.rejects(client.logout(), /Local credentials were removed/);
+      assert.equal((await sessions.load(endpoint)).tokens, undefined);
+    } else {
+      await client.logout();
+      assert.deepEqual(await sessions.load(endpoint), replacement);
+    }
+    assert.deepEqual(requests, offline ? ['refresh'] : ['refresh', 'logout']);
+  }
+});
+
+test('sign-out can revoke an idle session while a live request is already renewing it', async () => {
+  const {endpoint, sessions} = await idleSession();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let renewals = 0;
+  const calls: string[] = [];
+  const client = new HttpControlPlaneClient({endpoint, sessionStore: sessions, fetchImplementation: async (url, init) => {
+    if (String(url).endsWith('/auth/refresh')) {
+      if (++renewals > 1) return jsonResponse({error: {code: 'invalid_refresh_token'}}, 401);
+      started.resolve();
+      await release.promise;
+      return jsonResponse({access_token: 'first-renewal', refresh_token: 'rotated',
+        access_token_expires_at: '2099-01-01T00:00:00Z', refresh_token_expires_at: '2099-02-01T00:00:00Z'});
+    }
+    calls.push(String(url).split('/').at(-1) + ' ' + new Headers(init?.headers).get('authorization'));
+    return jsonResponse({logged_out: true});
+  }});
+  const pending = assert.rejects(client.listHomes(), /signed out|session changed/i);
+  await started.promise;
+  const logout = client.logout();
+  release.resolve();
+  await Promise.all([pending, logout]);
+  assert.equal(renewals, 1);
+  assert.deepEqual(calls, ['logout Bearer first-renewal']);
+  assert.equal((await sessions.load(endpoint)).tokens, undefined);
+});
+
+test('a rejected token rotation can use a concurrent renewal only for the same login', async () => {
+  for (const sameLogin of [true, false]) {
+    const {endpoint, sessions, replacement} = await idleSession();
+    const calls: string[] = [];
+    const client = new HttpControlPlaneClient({endpoint, sessionStore: sessions, fetchImplementation: async (url, init) => {
+      if (String(url).endsWith('/auth/refresh')) {
+        await sessions.save({...replacement, authGeneration: sameLogin ? 'first' : 'second'});
+        return jsonResponse({error: {code: 'invalid_refresh_token'}}, 401);
+      }
+      calls.push(new Headers(init?.headers).get('authorization') ?? '');
+      return jsonResponse({homes: []});
+    }});
+    if (sameLogin) assert.deepEqual(await client.listHomes(), []);
+    else await assert.rejects(client.listHomes(), error => error instanceof ControlPlaneError && error.code === 'session_changed');
+    assert.deepEqual(calls, sameLogin ? ['Bearer other'] : []);
+  }
+});
 
 test('local edge binding is home-scoped, persisted privately, and preferred for physical operations', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lumen-local-edge-client-'));

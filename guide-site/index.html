@@ -491,12 +491,14 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
               <summary>Updates and release channels</summary>
               <p>Find your running version, channel and <b>Current release notes</b> in Settings. New installations default to Stable. In <b>Updates and alerts</b>, select Stable or Nightly. A different channel stays pending until you install a matching build.</p>
               <p>Allow automatic checks to contact GitHub Releases or your configured local feed at launch and daily. You can mute alerts independently. Enable <b>Download installers in the background</b> separately to allow automatic downloads. <b>Check now</b> also works with automatic checks off. Review the offered version, read what changed, and save all layouts before opening an installer.</p>
+              <p>Imports keep this computer’s update permissions. If another window changes your choices while you edit, reopen <b>Updates and alerts</b> and review the current settings. Turning off background downloads leaves a download you started manually running.</p>
               <p>The editor checks compatibility, package type, size and SHA-256 before opening the system installer. The installer controls installation and removal. If verification fails, keep the working build and try again when the publisher provides a compatible package.</p>
             </details>
             <details>
               <summary>Settings, privacy and help</summary>
               <p>Use <b>Export</b> and <b>Import</b> for preferences. Restore defaults keeps layouts, pairings and accounts. Choose <b>Report a bug</b> or <b>Suggest an improvement</b> to prepare a report and review it before posting. Remove credentials, home identifiers and camera images.</p>
               <p>In <b>Account → Account details</b>, review active sessions, sign out another device, export personal data or review account deletion. Transfer any shared household and release a paired edge before deleting the only Owner. Confirm the impact and verify your credentials to proceed.</p>
+              <p>If the editor cannot read your login, unlock the credential store and reopen <b>Account</b>. For a missing or damaged login, <b>Reset local session</b> clears the saved sign-in and local edge bindings after confirmation. Sign in again and check <b>Active sessions</b> to revoke the old login.</p>
             </details>
           </div>
         </div>
@@ -576,7 +578,7 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
             <div><code>Bind authored camera</code><span>Select the matching camera ID and supply its local ONVIF or RTSP address and credentials.</span></div>
             <div><code>Calibrate</code><span>Enter four or more image and floor correspondences, one per line. Verify the resulting frustum.</span></div>
             <div><code>Enable cloud inference</code><span>Only an Owner can opt in for each camera. Select Disable cloud inference to withdraw.</span></div>
-            <div><code>Cameras</code><span>Review health, inference rate and calibration. Choose Remove binding to detach a camera after confirmation.</span></div>
+            <div><code>Cameras</code><span>Review health, inference rate and calibration. Choose <b>Check calibration</b> before moving to the next camera. If another operator changed the configuration, reopen Cameras or Property edge to review it. Choose Remove binding to detach a camera after confirmation.</span></div>
           </div>
         </div>
         <div class="target-map">
@@ -868,6 +870,10 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
               <li>
                 <span>04</span>
                 <div><h3>Finish or resume</h3><p>Tap <b>Finish this pass</b> when coverage is complete. Each frame stays encrypted on your phone until the edge acknowledges the capture, frame, sequence, and ordered chunk hashes. If the edge is offline, choose <b>Retry upload</b> after reconnecting. For an interrupted recording, confirm <b>Finish and upload</b> to send saved frames or <b>Discard pass</b> to remove them.</p></div>
+              </li>
+              <li>
+                <span>05</span>
+                <div><h3>Review saved passes</h3><p>Open <b>Settings &amp; help → Saved mapping passes</b> to see interrupted and finished passes, even when signed out. If only the final reply was lost, retry the upload in Map. Before deleting your account, upload any passes you need. To free space, check the date and frame count, then confirm <b>Discard from phone</b>. This leaves the edge’s copy alone.</p></div>
               </li>
             </ol>
             <p class="implementation-note"><strong>Current scope:</strong> Camera pixels, production pairing credentials, CameraX, ARKit scene depth, AVFoundation fallback, device-secure tokens, restart recovery, exact acknowledgements, and real guided mapping are implemented. The phone is mapping-only; fixed cameras, never a permanent phone feed, provide occupancy.</p>

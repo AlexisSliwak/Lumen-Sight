@@ -1,8 +1,9 @@
 # Home controls run outside the simulation. Selecting a property, inspecting a
-# live reading, and checking an installer cannot advance the off deadline
-# or change confidence. Only a frame or observation moves the lighting clock.
+# live reading, signing out, and changing update permissions cannot advance
+# the off deadline. Only a frame or observation moves the lighting clock.
 world min=0,0,0 max=10,3,10
 camera id=desk_camera pos=1,2,5
+camera id=second_camera pos=2,2,4
 zone id=desk min=6,0,4 max=7,2.5,6 \
     category=task on_ms=0 off_ms=1s
 
@@ -12,7 +13,11 @@ at 0 expect light=desk:on visible=desk command=desk:on
 
 at 1 frame
 at 1 expect light=desk:pending_off visible=-
-at 1001 observe camera=desk_camera actor=alex pos=3,1.6,5 \
+# Reviewing a second camera leaves the first deadline intact. A real
+# observation from the other camera at the deadline cancels the off command.
+at 1000 frame
+at 1000 expect light=desk:pending_off visible=-
+at 1001 observe camera=second_camera actor=alex pos=3,1.6,5 \
     gaze=1,0,0 confidence=0.95 posture=standing
 at 1001 expect light=desk:on visible=desk
 

@@ -208,6 +208,11 @@ class _MappingView extends StatelessWidget {
                           label: "Encrypted frames pending",
                           value: "${mapping.pendingFrames}"),
                       _MetricRow(label: "Upload", value: upload),
+                      if (mapping.savedPasses.isNotEmpty)
+                        TextButton(
+                          onPressed: () => _savedPasses(context),
+                          child: const Text("Saved mapping passes"),
+                        ),
                       if (mapping.syncError != null)
                         _InlineError(
                             "Frames remain encrypted on this device. ${mapping.syncError}"),
@@ -309,6 +314,136 @@ class _MappingView extends StatelessWidget {
         SnackBar(content: Text(error.toString())),
       );
     }
+  }
+}
+
+Future<void> _savedPasses(BuildContext context) {
+  final mapping = _Scope.of(context).mapping;
+  return Navigator.push<void>(
+      context, MaterialPageRoute(builder: (_) => _SavedPassesScreen(mapping)));
+}
+
+class _SavedPassesScreen extends StatefulWidget {
+  const _SavedPassesScreen(this.mapping);
+  final MappingController mapping;
+
+  @override
+  State<_SavedPassesScreen> createState() => _SavedPassesScreenState();
+}
+
+class _SavedPassesScreenState extends State<_SavedPassesScreen> {
+  late Future<void> _load = widget.mapping.loadSavedPasses();
+
+  Future<void> _discard(CapturePass pass, String state, String when) async {
+    if (!await _confirm(
+            context,
+            "Discard saved pass?",
+            "Remove the ${state.toLowerCase()} pass from $when? This permanently deletes its remaining frames from this phone. It won’t affect the edge.",
+            "Discard pass") ||
+        !mounted) {
+      return;
+    }
+    try {
+      await widget.mapping.discardLocalPass(pass);
+      if (mounted) _message(context, "Pass removed from this phone.");
+    } on Object {
+      if (mounted) {
+        _message(context,
+            "Couldn’t remove this pass. Check the saved list and try again.");
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final mapping = widget.mapping;
+    return Scaffold(
+      appBar: AppBar(title: const Text("Saved passes")),
+      body: FutureBuilder<void>(
+        future: _load,
+        builder: (context, result) {
+          if (result.hasError) {
+            return _SettingsList(children: [
+              const _InlineError(
+                  "Can’t read saved passes. Unlock this phone and check device storage."),
+              OutlinedButton(
+                  onPressed: () =>
+                      setState(() => _load = mapping.loadSavedPasses()),
+                  child: const Text("Retry")),
+            ]);
+          }
+          if (result.connectionState != ConnectionState.done) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          return ListenableBuilder(
+              listenable: mapping,
+              builder: (context, _) {
+                final passes = mapping.savedPasses.toList();
+                return _SettingsList(alignment: Alignment.topCenter, children: [
+                  const Text("On this phone", style: _heading),
+                  const SizedBox(height: 8),
+                  const Text(
+                      "Includes all properties. To upload a pass, open Map for the original property.",
+                      style: _detail),
+                  if (mapping.busy)
+                    const Text(
+                        "Finish capturing or pause uploads before discarding a pass.",
+                        style: _detail),
+                  if (passes.isEmpty)
+                    const Padding(
+                        padding: EdgeInsets.only(top: 24),
+                        child: Text("No saved passes on this phone.",
+                            style: _detail)),
+                  for (final pass in passes) _pass(pass),
+                ]);
+              });
+        },
+      ),
+    );
+  }
+
+  Widget _pass(CapturePass pass) {
+    final local = pass.createdAt.toLocal();
+    final date = MaterialLocalizations.of(context).formatShortDate(local);
+    final when = "$date · ${TimeOfDay.fromDateTime(local).format(context)}";
+    final interrupted = pass.state == CapturePassState.interrupted;
+    final state = interrupted ? "Interrupted" : "Finished";
+    final pending = pass.pendingFrames;
+    return Padding(
+        padding: const EdgeInsets.only(top: 16),
+        child: _Panel(
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Row(children: [
+              Icon(
+                  interrupted
+                      ? Icons.pause_circle_outline
+                      : Icons.cloud_upload_outlined,
+                  color: interrupted ? _amber : _iris,
+                  size: 22),
+              const SizedBox(width: 9),
+              Expanded(child: Text(state, style: _heading)),
+            ]),
+            const SizedBox(height: 10),
+            Text(when, style: _detail),
+            Text(
+                pass.nextSequence == 0
+                    ? "No frames recorded"
+                    : pending == 0
+                        ? (interrupted
+                            ? "All frames sent"
+                            : "Awaiting confirmation")
+                        : "$pending encrypted ${pending == 1 ? 'frame' : 'frames'} pending",
+                style: _detail),
+            const SizedBox(height: 8),
+            TextButton(
+                style: TextButton.styleFrom(foregroundColor: _coral),
+                onPressed: widget.mapping.busy
+                    ? null
+                    : () => _discard(pass, state, when),
+                child: const Text("Discard from phone")),
+          ]),
+        ));
   }
 }
 

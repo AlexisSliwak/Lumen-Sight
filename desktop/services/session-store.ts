@@ -46,8 +46,8 @@ interface ProtectedSessionEnvelope {
   readonly protected_payload?: string;
 }
 
-/** Only malformed local metadata is recoverable by an explicit logout. */
-class CorruptSessionMetadataError extends Error {}
+/** Only a confirmed local reset can replace unreadable session data. */
+export class UnreadableSessionError extends Error {}
 
 const MAX_PROVIDER_OUTPUT = 8 * 1024 * 1024;
 // Native lock verification imports this file directly with Node's type
@@ -362,19 +362,27 @@ export class SessionStore {
   async update(
     defaultEndpoint: string,
     update: (session: DesktopSession) => DesktopSession,
-    options: {readonly resetCorruptMetadata?: boolean} = {},
   ): Promise<DesktopSession> {
     return this.#locked(async () => {
-      let current: DesktopSession;
-      try {
-        current = await this.#load(defaultEndpoint);
-      } catch (error) {
-        if (!options.resetCorruptMetadata || !(error instanceof CorruptSessionMetadataError)) throw error;
-        current = {endpoint: defaultEndpoint};
-      }
-      const session = update(current);
+      const session = update(await this.#load(defaultEndpoint));
       await this.#save(session);
       return session;
+    });
+  }
+
+  async resetUnreadable(defaultEndpoint: string): Promise<void> {
+    await this.#locked(async () => {
+      try {
+        await this.#load(defaultEndpoint);
+      } catch (error) {
+        if (!(error instanceof UnreadableSessionError)) throw error;
+        // A locked provider can look like a missing item. Prove we can
+        // store and read a new value before replacing the old reference.
+        await this.verifyProtection();
+        await this.#save({endpoint: defaultEndpoint, authGeneration: randomUUID()});
+        return;
+      }
+      throw new Error('The session is readable again. Reopen Account before signing out.');
     });
   }
 
@@ -400,8 +408,8 @@ export class SessionStore {
     try {
       decoded = JSON.parse(text) as unknown;
     } catch (error) {
-      throw new CorruptSessionMetadataError(
-        'The protected desktop session metadata is corrupt; sign out and sign in again.',
+      throw new UnreadableSessionError(
+        'The saved session is damaged. Reset the local session and sign in again.',
         {cause: error},
       );
     }
@@ -412,21 +420,23 @@ export class SessionStore {
           `This desktop session is protected by ${decoded.protection}, but this platform requires ${this.#protector.protection}. Sign in again on this device.`,
         );
       }
-      const plaintext = await this.#protector.unprotect(
-        decoded.reference,
-        decoded.protected_payload,
-      );
+      let plaintext: string;
+      try {
+        plaintext = await this.#protector.unprotect(decoded.reference, decoded.protected_payload);
+      } catch (cause) {
+        throw new UnreadableSessionError(providerError(this.#protector.protection, cause).message, {cause});
+      }
       let session: unknown;
       try {
         session = JSON.parse(plaintext) as unknown;
       } catch (error) {
-        throw new Error(
+        throw new UnreadableSessionError(
           'The operating-system credential provider returned a corrupt desktop session.',
           {cause: error},
         );
       }
       if (!isSession(session)) {
-        throw new Error(
+        throw new UnreadableSessionError(
           'The operating-system credential provider returned an invalid desktop session.',
         );
       }
@@ -439,8 +449,8 @@ export class SessionStore {
       await this.#save(decoded);
       return decoded;
     }
-    throw new CorruptSessionMetadataError(
-      'The desktop session is invalid; sign out and sign in again.',
+    throw new UnreadableSessionError(
+      'The saved session is invalid. Reset the local session and sign in again.',
     );
   }
 

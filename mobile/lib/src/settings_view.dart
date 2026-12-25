@@ -163,7 +163,7 @@ Future<bool> _confirm(
                       child: const Text("Cancel")),
                   FilledButton(
                       onPressed: () => Navigator.pop(context, true),
-                      child: Text(action)),
+                      child: Text(action, textAlign: TextAlign.center)),
                 ])) ??
     false;
 
@@ -252,12 +252,15 @@ void _notes(BuildContext context, [MobileRelease? update]) {
 }
 
 class _SettingsList extends StatelessWidget {
-  const _SettingsList({required this.children});
+  const _SettingsList(
+      {required this.children, this.alignment = Alignment.center});
   final List<Widget> children;
+  final Alignment alignment;
   @override
   Widget build(BuildContext context) => SafeArea(
       top: false,
-      child: Center(
+      child: Align(
+          alignment: alignment,
           child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 660),
               child: SingleChildScrollView(
@@ -370,6 +373,16 @@ class _SettingsScreen extends StatelessWidget {
                             })
                 ]);
               }),
+          _Section("On this phone", [
+            ListTile(
+                leading: const Icon(Icons.folder_outlined),
+                title: const Text("Saved mapping passes"),
+                subtitle: const Text(
+                    "Review encrypted captures from all properties.",
+                    style: _small),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => _savedPasses(context)),
+          ]),
           _Section("Updates", [
             Padding(
                 padding: const EdgeInsets.fromLTRB(16, 18, 16, 8),

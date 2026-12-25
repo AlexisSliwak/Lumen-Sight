@@ -165,11 +165,11 @@ address and edge fingerprint. The capture session is protected by Android
 Keystore or iOS Keychain and expires after 30 days. Owners can review or
 revoke access under **Property edge → Phone access**.
 
-The phone encrypts unfinished passes locally. After an interruption, review
-the pass before choosing **Finish and upload** or discarding it. A frame
-leaves the queue only after the edge acknowledges the matching capture,
-frame, sequence and ordered chunk hashes. Mapping does not turn the phone
-into a permanent occupancy camera.
+The phone keeps each frame encrypted until the edge confirms its capture,
+frame, sequence and ordered chunk hashes, or you confirm a discard. After
+an interruption, choose **Finish and upload** in Map to send saved frames.
+Use **Settings & help → Saved mapping passes** to remove a local copy,
+even after signing out or losing access to a property.
 
 See [Mobile](docs/mobile.md) for platform requirements and the precise capture
 flow.
@@ -182,7 +182,8 @@ default to Stable. Automatic release checks require permission, and alerts
 can be muted independently. You can always check manually. A channel change
 stays pending until the new build opens.
 
-- Desktop downloads require a separate choice. A verified installer stays
+- Background downloads on desktop require a separate choice. Importing
+  settings preserves both local permissions. A verified installer stays
   in the local cache until you open it through the system installer. Save
   your work first. Linux sign-in requires `secret-tool` and an unlocked
   Secret Service keyring.

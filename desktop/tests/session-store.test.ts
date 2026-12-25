@@ -10,6 +10,7 @@ import {syncBuiltinESMExports} from 'node:module';
 import {
   createPlatformSessionProtector,
   SessionStore,
+  UnreadableSessionError,
   type SessionProtector,
 } from '../services/session-store.js';
 
@@ -277,6 +278,33 @@ test('immutable provider publication preserves the current secret on failure and
   assert.equal((await store.load(signedInSession.endpoint)).selectedHomeId, 'new');
   for (let index = 0; index < 5; index += 1) await store.save({...signedInSession, selectedHomeId: String(index)});
   assert.equal(provider.values.size, 2, 'ordinary saves retain only current plus the simulated orphan');
+});
+
+test('reset can recover a missing credential, but leaves a locked store or a newer login alone', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-session-reset-'));
+  roots.push(root);
+  const path = join(root, 'session.json');
+  const provider = new MemorySecretService();
+  const store = new SessionStore(path, provider);
+  const {endpoint} = signedInSession;
+  await store.save(signedInSession);
+  const metadata = await readFile(path, 'utf8');
+  provider.values.clear();
+  await assert.rejects(store.load(endpoint), UnreadableSessionError);
+  await assert.rejects(store.update(endpoint, () => ({endpoint})), UnreadableSessionError);
+  provider.fail = true;
+  await assert.rejects(store.resetUnreadable(endpoint), /unavailable/);
+  assert.equal(await readFile(path, 'utf8'), metadata);
+  provider.fail = false;
+  await store.resetUnreadable(endpoint);
+  const cleared = await store.load(endpoint);
+  assert.equal(cleared.tokens, undefined);
+  assert.equal(cleared.localEdges, undefined);
+  assert.ok(cleared.authGeneration);
+  assert.equal(provider.values.size, 1);
+  await store.save(signedInSession);
+  await assert.rejects(store.resetUnreadable(endpoint), /readable again/);
+  assert.deepEqual(await store.load(endpoint), signedInSession);
 });
 
 test('session metadata contains only an OS credential reference', async () => {

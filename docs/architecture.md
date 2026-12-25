@@ -347,7 +347,9 @@ The phone writes each frame to an encrypted durable spool before upload.
 `capture_id` identifies the pass, while every frame has a unique `frame_id` and
 strict sequence. Frames are chunked, individually hashed, and deleted only
 after an exact acknowledgement of capture, frame, sequence, and ordered chunk
-hashes. Finish and cancel are explicit.
+hashes or a confirmed discard. If the final reply is lost, a property-scoped
+receipt lets the phone confirm the pass after the edge has removed its
+frames. A retry cannot rerun reconstruction for a retained receipt.
 
 The edge performs sparse TSDF/depth fusion and emits revisioned preview
 batches. Automatic patches are atomic and allow only reconstructed voxels and
@@ -394,7 +396,9 @@ Roles are hierarchical:
 Passwords use Argon2id. Owner registration requires verified TOTP. Recovery
 codes are single-use and stored only as hashes. Access tokens are short-lived;
 refresh tokens rotate and are stored hashed server-side. The desktop editor
-supports direct login or browser authorization. Android tokens are protected
+supports direct login or browser authorization. Sign-out clears local
+credentials first. The editor may renew an expired token solely to revoke
+that session, without saving the renewal. Android tokens are protected
 by Keystore-backed encryption and iOS tokens by Keychain.
 
 Edge claim and local device pairing use one-time challenges plus Ed25519 device
@@ -445,5 +449,8 @@ Not implemented in 0.9:
 - raw-video recording; or
 - camera/reconstruction-created lights.
 
-The desktop package updater still uses an unsigned local feed emulator. It is
-not a production distribution trust boundary.
+The editor uses GitHub Releases or a configured local feed. Automatic
+checks and background downloads have separate local permissions. Settings
+writes are serialized across windows. The editor verifies package size,
+format and digest before handoff. Local feed operators must trust the
+publisher of the manifest.

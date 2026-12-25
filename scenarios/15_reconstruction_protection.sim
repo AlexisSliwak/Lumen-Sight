@@ -48,3 +48,10 @@ at 4s expect patch=pending revision=0
 at 4500ms patch id=valid-voxels confidence=0.99 frames=30 span=3s \
     viewpoints=2 metric_depth=false pose_stable=true edit_kind=voxel edits=2
 at 4500ms expect patch=committed revision=1
+
+# Retrying the finish receipt supplies no new patch. One undo must still
+# restore the original world after later camera frames.
+at 5s frame
+at 5s expect revision=1
+at 5500ms undo_patch
+at 5500ms expect revision=0

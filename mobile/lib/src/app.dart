@@ -10,6 +10,7 @@ import "app_settings.dart";
 import "mobile_releases.dart";
 import "app_controller.dart";
 import "capture_platform.dart";
+import "capture_spool.dart";
 import "capture_transport.dart";
 import "edge_pairing.dart";
 import "mapping_controller.dart";
