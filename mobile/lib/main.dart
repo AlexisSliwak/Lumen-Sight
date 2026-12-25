@@ -1,4 +1,4 @@
-import "package:flutter/material.dart";
+import "package:flutter/widgets.dart";
 
 import "src/api_client.dart";
 import "src/app.dart";

@@ -259,6 +259,44 @@ EditorOffscreenTargetPlan planEditorOffscreenTarget(
 
 } // namespace editor_renderer_detail
 
+void EditorRenderFrame::appendClippedLine(
+    const EditorRenderVertex& a, const EditorRenderVertex& b) {
+    // Clip in camera space, before the perspective divide. In particular a
+    // grid segment crossing z=0 can otherwise produce screen-sized artifacts
+    // on software Vulkan implementations.
+    double start = 0.0;
+    double end = 1.0;
+    const auto inside = [&](double first, double second) {
+        if (first >= 0 && second >= 0) return true;
+        if (first < 0 && second < 0) return false;
+        const double t = first / (first - second);
+        if (first < 0) start = std::max(start, t);
+        else end = std::min(end, t);
+        return start <= end;
+    };
+    const double ax = static_cast<double>(a.z) * horizontalTangent;
+    const double bx = static_cast<double>(b.z) * horizontalTangent;
+    const double ay = static_cast<double>(a.z) * verticalTangent;
+    const double by = static_cast<double>(b.z) * verticalTangent;
+    if (!inside(a.z - nearM, b.z - nearM)
+        || !inside(farM - a.z, farM - b.z)
+        || !inside(ax + a.x, bx + b.x) || !inside(ax - a.x, bx - b.x)
+        || !inside(ay + a.y, by + b.y) || !inside(ay - a.y, by - b.y)) return;
+    const auto point = [&](double t) {
+        const auto lerp = [t](float first, float second) {
+            return static_cast<float>(std::lerp(
+                static_cast<double>(first), static_cast<double>(second), t));
+        };
+        return EditorRenderVertex{
+            lerp(a.x, b.x), lerp(a.y, b.y), lerp(a.z, b.z),
+            lerp(a.red, b.red), lerp(a.green, b.green),
+            lerp(a.blue, b.blue), lerp(a.alpha, b.alpha),
+        };
+    };
+    lines.push_back(start == 0.0 ? a : point(start));
+    lines.push_back(end == 1.0 ? b : point(end));
+}
+
 bool EditorRenderFrame::valid() const {
     if (viewport.empty()
         || !std::isfinite(horizontalTangent)

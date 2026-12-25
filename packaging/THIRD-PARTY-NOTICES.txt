@@ -3,5 +3,5 @@ LumenSight third-party runtime notices
 The private Node.js runtime is distributed under the terms in
 runtime/NODE-LICENSE.txt.
 
-Production JavaScript dependencies are installed under app/node_modules.
+Production JavaScript dependencies are installed under app/dist/node_modules.
 Their package metadata and license files are retained in the installer.

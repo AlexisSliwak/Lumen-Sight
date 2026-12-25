@@ -2,6 +2,7 @@ import ARKit
 import AVFoundation
 import CryptoKit
 import Flutter
+import ImageIO
 import Security
 import UIKit
 
@@ -11,6 +12,67 @@ final class MobilePlatformBridge {
     SecureCredentialBridge(messenger: messenger, vault: vault)
     CaptureCryptoBridge(messenger: messenger, vault: vault)
     CaptureBridge(messenger: messenger)
+  }
+}
+
+final class PhoneActions: NSObject, UIDocumentPickerDelegate {
+  private weak var host: UIViewController?
+  private var pending: FlutterResult?
+  private let file = FileManager.default.temporaryDirectory.appendingPathComponent("LumenSight-account.json")
+
+  static func register(_ controller: FlutterViewController) {
+    let bridge = PhoneActions()
+    bridge.host = controller
+    try? FileManager.default.removeItem(at: bridge.file)
+    FlutterMethodChannel(name: "dev.lumensight/application", binaryMessenger: controller.binaryMessenger)
+      .setMethodCallHandler(bridge.handle)
+  }
+
+  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let failure = FlutterError(code: "unavailable", message: "Check storage or open a browser.", details: nil)
+    guard let value = call.arguments as? String else { return result(failure) }
+    switch call.method {
+    case "open":
+      guard let link = URL(string: value), link.scheme == "https", link.user == nil,
+            link.port == nil, let domain = link.host,
+            ["github.com", "apps.apple.com", "testflight.apple.com"].contains(domain)
+      else { return result(failure) }
+      UIApplication.shared.open(link, options: [:]) { opened in result(opened) }
+    case "save":
+      guard let host = host, host.presentedViewController == nil, pending == nil else { return result(failure) }
+      pending = result
+      let target = file
+      DispatchQueue.global(qos: .userInitiated).async {
+        do {
+          try Data(value.utf8).write(to: target, options: [.atomic, .completeFileProtection])
+          DispatchQueue.main.async {
+            guard host.view.window != nil, host.presentedViewController == nil else { return self.finish(failure) }
+            let picker = UIDocumentPickerViewController(forExporting: [target], asCopy: true)
+            picker.delegate = self
+            host.present(picker, animated: true)
+          }
+        } catch {
+          DispatchQueue.main.async { self.finish(failure) }
+        }
+      }
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func finish(_ response: Any) {
+    try? FileManager.default.removeItem(at: file)
+    let result = pending
+    pending = nil
+    result?(response)
+  }
+
+  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    finish(false)
+  }
+
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    finish(!urls.isEmpty)
   }
 }
 
@@ -524,7 +586,9 @@ private final class CaptureBridge: NSObject, FlutterStreamHandler,
     return ciContext.jpegRepresentation(
       of: image,
       colorSpace: colorSpace,
-      options: [.lossyCompressionQuality: 0.88]
+      options: [
+        CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.88
+      ]
     )
   }
 

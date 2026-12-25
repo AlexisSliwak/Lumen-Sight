@@ -23,12 +23,12 @@ import {once} from 'node:events';
 import WebSocket from 'ws';
 import {
   HttpControlPlaneClient,
-} from '../../cli/services/control-plane.js';
+} from '../../desktop/services/control-plane.js';
 import {
   SessionStore,
-  type CliSession,
+  type DesktopSession,
   type SessionProtector,
-} from '../../cli/services/session-store.js';
+} from '../../desktop/services/session-store.js';
 import {generateTotp} from '../../server/security.js';
 import type {
   AuthTokens,
@@ -42,7 +42,6 @@ import {fromWire, toWire} from '../../shared/wire.js';
 import {
   CameraConnectionState,
   EdgeEnvelope,
-  HomeLifecycle,
   LightOverrideMode,
   LiveEnvelope,
   ReportedLightState,
@@ -59,7 +58,7 @@ const CONTROL_URL = requiredEnvironment('LUMEN_E2E_CONTROL_URL').replace(
 const WORKER_SECRET = requiredEnvironment('LUMEN_E2E_WORKER_SECRET');
 const STATE_KEY_FILE = requiredEnvironment('LUMEN_E2E_STATE_KEY_FILE');
 const STATE_PATH = requiredEnvironment('LUMEN_E2E_STATE_PATH');
-const CLI_SESSION_PATH = requiredEnvironment('LUMEN_E2E_CLI_SESSION_PATH');
+const DESKTOP_SESSION_PATH = requiredEnvironment('LUMEN_E2E_DESKTOP_SESSION_PATH');
 const API_PREFIX = '/api/v2';
 const PHASE = process.argv[2];
 const WORLD_CONTENT = Buffer.from(
@@ -245,7 +244,7 @@ class EncryptedSessionProtector implements SessionProtector {
     return encryptText(
       plaintext,
       this.#key,
-      `lumensight-rollout-cli:${reference}`,
+      `lumensight-rollout-desktop:${reference}`,
     );
   }
 
@@ -254,25 +253,25 @@ class EncryptedSessionProtector implements SessionProtector {
     protectedPayload?: string,
   ): Promise<string> {
     if (!protectedPayload) {
-      throw new Error('The protected rollout CLI session is missing.');
+      throw new Error('The protected rollout desktop session is missing.');
     }
     return decryptText(
       protectedPayload,
       this.#key,
-      `lumensight-rollout-cli:${reference}`,
+      `lumensight-rollout-desktop:${reference}`,
     );
   }
 }
 
-async function cliFor(tokens?: AuthTokens): Promise<HttpControlPlaneClient> {
+async function desktopFor(tokens?: AuthTokens): Promise<HttpControlPlaneClient> {
   const key = await stateKey();
   const sessions = new SessionStore(
-    CLI_SESSION_PATH,
+    DESKTOP_SESSION_PATH,
     new EncryptedSessionProtector(key),
   );
   key.fill(0);
   if (tokens) {
-    const session: CliSession = {endpoint: CONTROL_URL, tokens};
+    const session: DesktopSession = {endpoint: CONTROL_URL, tokens};
     await sessions.save(session);
   }
   return new HttpControlPlaneClient({
@@ -1100,10 +1099,10 @@ async function bootstrap(): Promise<void> {
       code: generateTotp(registration.totpSecret),
     },
   });
-  const cli = await cliFor(tokens);
-  const primary = await cli.createHome({name: 'Primary Property'});
-  const isolated = await cli.createHome({name: 'Isolated Property'});
-  const homes = await cli.listHomes();
+  const desktop = await desktopFor(tokens);
+  const primary = await desktop.createHome({name: 'Primary Property'});
+  const isolated = await desktop.createHome({name: 'Isolated Property'});
+  const homes = await desktop.listHomes();
   assert.deepEqual(
     new Set(homes.map((home) => home.id)),
     new Set([primary.home.id, isolated.home.id]),
@@ -1111,7 +1110,7 @@ async function bootstrap(): Promise<void> {
   assert.equal(primary.lights.length, 0);
   assert.equal(isolated.lights.length, 0);
 
-  const pairing = await cli.pairEdge(primary.home.id);
+  const pairing = await desktop.pairEdge(primary.home.id);
   const identity = generateKeyPairSync('ed25519');
   const publicKeyPem = identity.publicKey
     .export({type: 'spki', format: 'pem'})
@@ -1180,7 +1179,7 @@ async function bootstrap(): Promise<void> {
     );
     (temporaryState as {lightId: string}).lightId = addedLight.id;
 
-    const afterLight = await cli.homeStatus(temporaryState.homeId);
+    const afterLight = await desktop.homeStatus(temporaryState.homeId);
     const camera = await requestJson<{readonly id: string}>(
       `/homes/${encodeURIComponent(temporaryState.homeId)}/cameras`,
       {
@@ -1197,7 +1196,7 @@ async function bootstrap(): Promise<void> {
     );
     (temporaryState as {cameraId: string}).cameraId = camera.id;
 
-    const afterCamera = await cli.homeStatus(temporaryState.homeId);
+    const afterCamera = await desktop.homeStatus(temporaryState.homeId);
     await requestJson(
       `/homes/${encodeURIComponent(temporaryState.homeId)}/cameras/${encodeURIComponent(camera.id)}/calibrate`,
       {
@@ -1218,7 +1217,7 @@ async function bootstrap(): Promise<void> {
       },
     );
 
-    const afterCalibration = await cli.homeStatus(temporaryState.homeId);
+    const afterCalibration = await desktop.homeStatus(temporaryState.homeId);
     await requestJson(
       `/homes/${encodeURIComponent(temporaryState.homeId)}/cameras/${encodeURIComponent(camera.id)}/cloud-inference`,
       {
@@ -1232,7 +1231,7 @@ async function bootstrap(): Promise<void> {
       },
     );
 
-    const afterCloudConsent = await cli.homeStatus(temporaryState.homeId);
+    const afterCloudConsent = await desktop.homeStatus(temporaryState.homeId);
     temporaryState.configRevision = afterCloudConsent.configRevision;
     const world = await requestJson<{
       readonly digest: string;
@@ -1293,8 +1292,8 @@ async function bootstrap(): Promise<void> {
       false,
     );
 
-    const status = await cli.homeStatus(temporaryState.homeId);
-    const isolatedStatus = await cli.homeStatus(
+    const status = await desktop.homeStatus(temporaryState.homeId);
+    const isolatedStatus = await desktop.homeStatus(
       temporaryState.isolatedHomeId,
     );
     assert.equal(status.edge.id, temporaryState.edgeId);
@@ -1402,8 +1401,8 @@ async function recover(): Promise<void> {
     .export({type: 'spki', format: 'pem'})
     .toString();
   assert.equal(restoredPublicKey, state.edgePublicKeyPem);
-  const cli = await cliFor();
-  const homes = await cli.listHomes();
+  const desktop = await desktopFor();
+  const homes = await desktop.listHomes();
   assert.deepEqual(
     new Set(homes.map((home) => home.id)),
     new Set([state.homeId, state.isolatedHomeId]),
@@ -1454,7 +1453,7 @@ async function recover(): Promise<void> {
     assert.equal(editor.resyncRequired, false);
     assert.deepEqual(mobileSnapshot, editorSnapshot);
 
-    const status = await cli.homeStatus(state.homeId);
+    const status = await desktop.homeStatus(state.homeId);
     assertRuntimeParity(status, mobileSnapshot, state, 'degraded');
     assert.equal(status.eventSequence, mobile.lastSequence);
     state.lastHomeEventSequence = status.eventSequence;
@@ -1471,7 +1470,7 @@ async function recover(): Promise<void> {
     assert.ok(Date.parse(heartbeat.leaseExpiresAt) > Date.now());
     assert.equal(await authorizeCloudInference(state), true);
 
-    const isolated = await cli.homeStatus(state.isolatedHomeId);
+    const isolated = await desktop.homeStatus(state.isolatedHomeId);
     assert.equal(status.edge.id, state.edgeId);
     assert.equal(status.edge.state, 'online');
     assert.equal(isolated.edge.id, null);

@@ -1,30 +1,19 @@
 # Running LumenSight locally
 
-This is the executable source-checkout runbook for LumenSight 0.9.0. It
-covers the guide, durable control plane, CLI, native editor, Linux edge,
-Flutter app, cameras, Home Assistant lights, lifecycle, tests, and shutdown.
-
-## Command forms
-
-A source checkout does **not** install a `lumen` executable on `PATH`.
-
-| Context | Form | Behavior |
-| --- | --- | --- |
-| Source checkout | `pnpm dev -- <command>` | Runs the TypeScript CLI; use this below |
-| Built source | `pnpm start -- <command>` | Runs `dist/cli/main.js` |
-| Source dashboard | `pnpm dev` | Blocking Ink UI; open after login/home creation |
-| Installed package | `lumen <command>` | Launcher supplied by MSI/PKG/DEB/RPM |
+Use this guide for a LumenSight 0.9.0 source checkout. If you already
+installed the editor, launch **LumenSight Editor** and go to Step 5 once
+the control plane is ready. For an offline demo, try the sample walk in
+Step 2. Home and device actions live in **Home controls** in the editor.
 
 ## Choose a route
 
 | Goal | Steps | Requirements |
 | --- | --- | --- |
-| Hardware-free proof | 1-3 | Node 24, pnpm 11.5.1, Docker |
-| Desktop backend + CLI | 1, 2, 4, 5, 6, 10 | Bundled loopback HTTP backend |
-| Standalone editor demo | Steps 1-2, then `pnpm dev -- editor` | Git, CMake 3.22+, C++20, graphics dependencies |
-| Managed editor | Real-property Steps 1-8 | Trusted control plane and bound property edge |
-| Real property | All ten | Trusted HTTPS control plane, Linux edge, RTMO, edge TLS, cameras, HA |
-| Android/iOS | Add mobile in 8 | Flutter 3.44.7 and platform toolchain |
+| Hardware-free proof | 1–3 | Node 24, pnpm 11.5.1, Docker Compose |
+| Desktop with a local backend | 1, 2, 4–6, 10 | Editor build and bundled loopback HTTP backend |
+| Standalone editor demo | 1–2 | Node 24, pnpm, Git, CMake 3.22+, C++20, graphics dependencies |
+| Real property | 1–10 | Trusted HTTPS control plane, Linux edge, RTMO, TLS, cameras and Home Assistant |
+| Android or iOS | Add the phone in Step 8 | [Flutter and platform tools](../mobile/README.md#build-and-test) |
 
 > The production edge and physical phone cannot use the bundled HTTP control
 > plane. Both require a reachable, trusted HTTPS/WSS origin. Use Railway or an
@@ -32,9 +21,9 @@ A source checkout does **not** install a `lumen` executable on `PATH`.
 
 ## 1. Check prerequisites
 
-From the repository root:
+Check the tools for your route from the repository root.
 
-```text
+```bash
 node --version
 pnpm --version
 docker compose version
@@ -46,47 +35,47 @@ flutter --version
 Only check tools needed by your route. Choose `http://127.0.0.1:8787` for
 desktop-only work, or a trusted `https://...` origin for a property.
 
-**Gate:** each required tool prints a version and the origin is chosen.
+On Linux, sign-in requires `secret-tool` and an unlocked Secret Service.
+You can edit a local project without signing in.
 
-## 2. Restore and prove the source runner
+## 2. Restore dependencies and start the editor
 
-```text
+For source development, install the dependencies of the components you
+will use. The hardware-free proof needs the JavaScript workspaces.
+
+```bash
 corepack enable
 corepack prepare pnpm@11.5.1 --activate
 pnpm install --frozen-lockfile
 pnpm --dir edge install --frozen-lockfile
 pnpm --dir cloud-worker install --frozen-lockfile
 pnpm --dir guide-site install --frozen-lockfile
-pnpm dev -- --version
-pnpm dev -- --help
 ```
 
-Expected CLI version: `0.9.0`. Build native tools only for editor/simulator:
+On Linux and macOS the source helper builds the editor, companion service
+and guide, then opens the editor. Review the dependency download prompts.
+Use `--build-only` to skip the launch.
 
-```powershell
-# Windows
-./scripts/activate.ps1 -BuildOnly -AcceptDownloads
+```bash
+bash ./scripts/activate.sh
 ```
 
-```sh
-# macOS/Linux
-bash ./scripts/activate.sh --build-only --accept-downloads
-```
+In the untouched demo, select **Timeline → Add sample walk** and press
+**Play**. Scrub to 12 seconds to see the light off and 16 seconds to see it
+back on. Hold Shift while dragging to bypass keyframe snapping. Undo removes
+the sample. This route needs no backend or physical devices.
 
-Run and keep the guide open:
+**Home controls → Settings → Operator guide** opens the local guide. To
+work on the guide separately, run the following command and open the exact
+URL printed after `LUMEN_GUIDE_READY`.
 
-```text
+```bash
 pnpm --dir guide-site dev
 ```
 
-Use its exact `LUMEN_GUIDE_READY` URL. Later commands run in new root
-terminals.
-
-**Gate:** the source CLI responds and the guide is open.
-
 ## 3. Optional hardware-free proof
 
-```text
+```bash
 pnpm run test:e2e:rollout
 ```
 
@@ -103,7 +92,7 @@ image, RTMO, or physical devices.
 
 ### Desktop-only local backend
 
-```text
+```bash
 docker compose -f server/docker-compose.yml up --build -d --wait
 docker compose -f server/docker-compose.yml ps
 ```
@@ -130,86 +119,58 @@ TLS. Set final HTTPS `PUBLIC_URL` before account creation. Production requires
 
 **Gate:** the exact client origin returns 200 from `/readyz`.
 
-## 5. Create the first Owner
+## 5. Create the first Owner or sign in
 
-Set the same CLI-facing origin in this terminal.
+In **Home controls → Account → Change server**, set the same origin you
+verified in Step 4. A fresh profile can also take its initial server from
+`LUMEN_CONTROL_URL`.
 
-```powershell
-# Windows desktop example
-$env:LUMEN_CONTROL_URL = "http://127.0.0.1:8787"
-pnpm run owner:setup
-```
+- For a new account, select **Create owner account**. Enter the email and
+  password, set up the authenticator, save the recovery codes privately
+  offline and verify the first code. If setup was interrupted, check the
+  account state before registering again.
+- For an existing account, sign in with a password and authenticator or
+  recovery code. Alternatively, choose **Use browser** and approve the code
+  shown by the editor on your trusted server.
 
-```sh
-# macOS/Linux desktop example
-export LUMEN_CONTROL_URL=http://127.0.0.1:8787
-pnpm run owner:setup
-```
+Open **Account details** to verify your email, sessions and household roles.
+Keep recovery codes and pairing challenges out of screenshots.
+If you sign out offline, use **Active sessions** on another signed-in
+device to check and revoke the old session.
 
-Use the trusted HTTPS origin for a property. The interactive helper prompts for
-email, household, hidden 12+ character password, displays the authenticator
-secret and eight recovery codes once, then verifies a hidden TOTP. Save
-recovery codes offline before continuing.
+If the editor cannot read your saved sign-in, unlock the system credential
+store and reopen **Account**. If the saved item is gone, **Reset local
+session** removes this computer’s login and local edge bindings after
+confirmation. Sign in again, revoke the old session and rebind the edge.
 
-`LUMEN_CONTROL_URL` is non-secret and selects the CLI/Owner-helper control
-plane. Set it again in each new terminal. It differs from edge
-`LUMEN_CONTROL_PLANE_URL`.
+## 6. Choose a property
 
-**Gate:** `Owner created and TOTP verified` and recovery codes are safe.
+Open **Properties** and select the intended home. Use **Create property**
+only for a new site. Enter its name and, if you have more than one
+household, the household ID from **Account details**. A new home starts in
+Draft with an empty schema-v3 world at revision 0. If interrupted, check the
+list and retry with the same name and household to recover a pending request.
 
-## 6. Login and create the home
+For the desktop-only route, review the draft in **Overview** and skip to
+Step 10. For a new physical edge, an Owner chooses **Property edge →
+Generate edge code** just before the claim in Step 7. Check the expiry.
+Leave a working edge paired. For a replacement, follow the
+[release procedure](deployment.md#claim-and-start) while the old edge is
+still reachable.
 
-Run authentication sequentially:
+## 7. Claim the edge, bind Home Assistant and select lights
 
-```text
-pnpm dev -- login
-pnpm dev -- whoami
-pnpm dev -- homes list
-```
+On the Linux host, prepare a private file. This keeps an existing file
+intact. Preserve the original secret key when upgrading.
 
-Create the home once. PowerShell can capture the returned identifiers without
-an invalid angle-bracket placeholder:
-
-```powershell
-$created = pnpm dev -- homes create --name "Main property" --json | ConvertFrom-Json
-$homeId = $created.home.id
-$created.edge_pairing
-pnpm dev -- home status --home $homeId --json
-```
-
-On macOS/Linux, run creation once, copy `home.id` from its JSON, and set a
-shell convenience variable:
-
-```sh
-pnpm dev -- homes create --name "Main property" --json
-export HOME_ID=PASTE_HOME_ID_FROM_JSON
-pnpm dev -- home status --home "$HOME_ID" --json
-```
-
-1. `login` opens device authorization. Copy the CLI code into the page, enter
-   Owner email/password/TOTP, and wait for `Signed in as`.
-2. `whoami` must show email, household, and `owner`.
-3. `homes list` shows authorized homes.
-4. `homes create` creates and selects an empty schema-v3 `draft`. Record
-   `home_id`, initial pairing code, and expiry.
-5. strict `home status --home` proves the intended scope.
-
-Do not immediately run `homes select` or `edge pair`: creation already does
-both jobs. Use `edge pair` only if the original code expires or is lost.
-Desktop-only users may jump to Step 10.
-
-**Gate:** status succeeds, lifecycle is `draft`, pairing code is unexpired.
-
-## 7. Claim edge, bind HA, select initial lights
-
-This needs the trusted HTTPS control plane. On the Linux edge:
-
-```text
-cp edge/.env.example edge/.env
+```bash
+test -e edge/.env || (umask 077 && set -C && cat edge/.env.example > edge/.env)
 chmod 600 edge/.env
 ```
 
-Replace every `CHANGE_ME` and every site-specific path or hostname. Core variables:
+Edit the file now. Replace every `CHANGE_ME`, path and hostname using
+the [edge variables](deployment.md#edge-variables).
+
 
 | Variable | Meaning |
 | --- | --- |
@@ -223,73 +184,40 @@ Replace every `CHANGE_ME` and every site-specific path or hostname. Core variabl
 
 Verify RTMO:
 
-```text
+```bash
 sha256sum /path/to/rtmo-s-body7-640.onnx
 ```
 
 Expected:
 `d0703d40d19f3921da51ae725402d5fdae4d2478c7442072d3101bd396f370d8`.
 
-```text
+```bash
 docker compose --env-file edge/.env -f edge/compose.yaml up --build -d --wait
 docker compose --env-file edge/.env -f edge/compose.yaml logs --tail 50 edge
 ```
 
-On the authenticated Windows workstation, continue using `$homeId` from Step
-6 and set the exact hostname covered by the trusted edge certificate:
+On the workstation, wait for **Property edge** to show the edge online.
+After a successful claim, remove the pairing code from the file and
+recreate the container while preserving the data volume.
 
-```powershell
-$edgeEndpoint = "https://CHANGE_ME_EDGE_HOST:7341"
-pnpm dev -- edge status --home $homeId
-```
-
-Wait for online. Remove the pairing code from `edge/.env`, recreate the
-container, and preserve `lumen-edge-data`.
-
-Bind without argv secrets:
-
-```powershell
-Get-Content C:\secure\edge-admin-token.txt -Raw | pnpm dev -- edge connect-local --token-stdin --home $homeId --endpoint $edgeEndpoint
-```
-
-```sh
-export EDGE_ENDPOINT=https://CHANGE_ME_EDGE_HOST:7341
-pnpm dev -- edge connect-local --token-stdin --home "$HOME_ID" --endpoint "$EDGE_ENDPOINT" < /secure/edge-admin-token
-```
-
-Create protected HA JSON:
-
-```json
-{"base_url":"http://ha.local:8123","access_token":"..."}
-```
-
-```powershell
-Get-Content C:\secure\ha.json -Raw | pnpm dev -- edge home-assistant --config-stdin --home $homeId
-```
-
-Select each initial light explicitly:
-
-```powershell
-pnpm dev -- lights candidates --home $homeId
-pnpm dev -- lights add --entity light.hall --name "Hall sconces" --home $homeId --json
-pnpm dev -- home shadow --home $homeId
-```
-
-Record light IDs. Actual HA telemetry is initialized, but fixtures remain
-unassigned/unmanaged. Cameras/reconstruction never create lights or zones.
-
-**Gate:** edge online, local binding and HA connected, candidates show actual
-state, light IDs recorded, lifecycle `shadow`.
+1. In **Property edge → Bind local edge**, enter the trusted local HTTPS
+   origin and the administrator token from the edge. Verify the home and
+   hostname before proceeding.
+2. In **Connect Home Assistant**, supply its address and access token. The
+   editor sends the credentials directly to the bound edge.
+3. In **Lights → Choose Home Assistant lights**, check the reported state
+   and use **Add fixture** for each selected entity. Record the light IDs
+   for authoring. New fixtures are unmanaged and unassigned.
+4. Choose **Overview → Use shadow mode** for commissioning. Inspect the
+   decisions while physical automation remains disabled.
 
 ## 8. Map and author
 
-This managed-property step requires the claimed and locally bound edge from
-Step 7. For a standalone native editor demo instead, run `pnpm dev -- editor`
-after Step 2 and do not pass `--home`.
+Use the same trusted control plane and property on the phone and desktop.
+To run from source, replace the placeholder with a hostname trusted by the
+phone. Start a separate shell at the repository root.
 
-Run Flutter against the same trusted HTTPS control plane:
-
-```text
+```bash
 cd mobile
 flutter pub get
 flutter analyze
@@ -297,38 +225,24 @@ flutter test
 flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOST
 ```
 
-`LUMEN_API_ENDPOINT` is non-secret and build-time. It must be reachable/trusted
-by the phone; host localhost is wrong. Replace `CHANGE_ME_CONTROL_PLANE_HOST`
-before running it.
+`LUMEN_API_ENDPOINT` is a non-secret, build-time setting. A physical phone
+cannot reach the workstation at the phone's loopback address.
 
-In another repository-root PowerShell terminal, restore the Step 6 home ID:
+In the editor, use **Property edge → Pair a phone**. In the app, sign in,
+choose the same home and open **Map → Pair local edge**. Enter the trusted
+endpoint and one-time code, then compare the fingerprint. Complete the
+[guided pass](mobile.md#guided-mapping-pass) and wait for acknowledgements.
+After an interruption, review the saved frames before finishing or discarding.
 
-```powershell
-$homeId = "PASTE_HOME_ID_FROM_STEP_6"
-pnpm dev -- edge mobile-pair --home $homeId
-```
+Choose **Overview → Open property model** in the editor. Open the managed
+home schema in the Inspector and confirm the records in this order.
 
-The remaining workstation examples use this PowerShell `$homeId`. On
-macOS/Linux, use `"$HOME_ID"` from Step 6 in the same argument positions.
-
-In the app, log in/select home, choose **Map -> Pair Local Edge**, enter the
-trusted edge endpoint/code, compare fingerprint, finish the guided pass, and
-wait for exact acknowledgements.
-
-Open the editor:
-
-```powershell
-pnpm dev -- editor --home $homeId
-```
-
-Author/confirm in order:
-
-1. property boundary and vertical range;
-2. indoor and bounded outdoor-property sections;
-3. directed portals, including property exits;
-4. camera definitions and expected portal coverage;
-5. fixtures using Step 7 light IDs/entity bindings;
-6. zones with matching two-way fixture mappings.
+1. Property boundary and vertical range
+2. Indoor and bounded outdoor sections
+3. Directed portals, including exits from the property
+4. Camera definitions and expected portal coverage
+5. Fixtures using the light IDs and entity bindings from Step 7
+6. Zones with matching two-way fixture mappings
 
 Save and confirm `world_revision` advances. Capture proposes structural
 surfaces only; it never creates fixtures/zones. Cloud-only fallback is
@@ -337,138 +251,67 @@ read-only.
 **Gate:** capture complete, records confirmed, mappings agree, revision saved.
 
 ## 9. Commission cameras and finalize lights
+1. Select **Cameras → Discover cameras** to check the local inventory.
+   Select **Bind authored camera** and enter the authored ID, ONVIF or
+   RTSP address, optional credentials and the matching profile. Use
+   `manual` for an RTSP source.
+2. Choose **Calibrate**. Enter at least four real correspondences, one
+   `imageX,imageY,worldX,worldZ` row per marker, the floor height in metres
+   and the camera's forward vector. Select **Check calibration** after the
+   edge has processed the request. Verify online state and portal coverage.
+   If the configuration changed during review, reopen **Cameras** or
+   **Property edge** and check the current values before submitting again.
+3. In **Lights → Manage fixture**, choose **Classify fixture** and **Assign
+   zones**. Enable management only after confirming both sides of each
+   mapping. An Owner must explicitly enable inferred occupancy on eligible
+   outdoor fixtures. Verify actual readings and timestamps.
 
-Protected ONVIF JSON:
+## 10. Review, activate and stop
 
-```json
-{"source_address":"http://camera.lan/onvif/device_service","username":"...","password":"...","profile_token":"..."}
+Leave unpaired desktop homes in Draft. Open **Live status** to check the
+connection and last known state. For real properties, stay in Shadow while
+walking across a confirmed portal. Check revisions, occupancy, cameras and
+reported fixture state on desktop and phone. **Issues only** isolates faults.
+See [the illustrated status check](interfaces.md#review-a-property-in-the-editor)
+for an example of a light mismatch in Shadow.
+Save a status snapshot only to a location suitable for private home data.
+
+Once commissioning passes, the Owner can choose **Overview → Activate
+automation**. Use **Use shadow mode** to stop automation. Use **Resume auto**
+to undo a forced light override. Confirm the room is clear before clearing
+an uncertain occupancy count.
+
+For local development, check the affected workspaces. The hardware-free
+proof in Step 3 runs separately. The native suite uses the build directory
+printed by the source helper.
+
+```bash
+pnpm run typecheck
+pnpm test
+pnpm --dir guide-site test
+ctest --test-dir "${BUILD_DIR:?Set BUILD_DIR to the native build directory}" --output-on-failure
 ```
 
-```powershell
-pnpm dev -- cameras discover --home $homeId
-Get-Content C:\secure\camera.json -Raw | pnpm dev -- cameras connect front-camera --name "Front camera" --profile T --source-stdin --home $homeId
-```
+Stop only the development stacks you started. Run each command on its own
+host. Stopping an edge interrupts local automation. These commands preserve
+the data volumes.
 
-Manual RTSP uses `rtsp(s)://` and `--profile manual`. Submit at least four real
-points; these values only demonstrate syntax:
-
-```powershell
-pnpm dev -- cameras calibrate front-camera --home $homeId --point 100,500,0,0 --point 500,500,2,0 --point 100,300,0,2 --point 500,300,2,2 --floor-y 0 --forward 0,-0.2,1
-pnpm dev -- cameras list --home $homeId --json
-```
-
-Calibration queues work. Poll until online/calibrated and confirm coverage.
-
-```powershell
-$lightId = "CHANGE_ME_LIGHT_ID"
-$zoneId = "CHANGE_ME_ZONE_ID"
-pnpm dev -- lights classify $lightId indoor --home $homeId
-pnpm dev -- lights assign $lightId --zone $zoneId --home $homeId
-pnpm dev -- lights list --home $homeId --json
-```
-
-Eligible backyard fixture only:
-
-```powershell
-pnpm dev -- lights classify $lightId outdoor_property --inferred-occupancy --home $homeId
-```
-
-Without `--inferred-occupancy`, blind outdoor demand stays disabled.
-`lights list` separates reported Actual from Desired.
-
-**Gate:** cameras online/calibrated with confirmed coverage; managed lights
-classified, assigned, and reporting telemetry.
-
-## 10. Review, activate, operate, verify, stop
-
-> **Desktop-only route:** an unpaired local-development home remains `draft`.
-> Use the status, dashboard, verification, and shutdown parts of this step.
-> Skip edge, camera, light, shadow, and activation commands.
-
-Review in shadow:
-
-```powershell
-pnpm dev -- home status --home $homeId --json
-pnpm dev -- edge status --home $homeId
-pnpm dev -- cameras list --home $homeId
-pnpm dev -- lights list --home $homeId
-pnpm dev -- occupancy list --home $homeId
-```
-
-Resolve blockers, then activate:
-
-```powershell
-pnpm dev -- home activate --home $homeId
-```
-
-Activation requires current lifecycle `shadow`; a draft cannot jump active.
-Test rollback:
-
-```powershell
-pnpm dev -- home shadow --home $homeId
-```
-
-Reactivate only when intended. Open long-running clients separately:
-
-```powershell
-pnpm dev
-pnpm dev -- editor --home $homeId
-```
-
-Dashboard uses arrows/Enter and `Q`. CLI/editor/mobile should agree on
-revisions, cameras, occupancy, and every light's Actual/Desired/timestamp.
-
-Run verification separately:
-
-```text
-pnpm run test:e2e:rollout
-./scripts/verify.ps1
-```
-
-`verify.ps1` does not include rollout. It may skip Docker, builds iOS only on
-macOS, and skips real RTMO golden inference unless
-`LUMEN_RTMO_GOLDEN_MODEL_PATH` points to the verified model.
-
-Stop while preserving volumes:
-
-```text
+```bash
 docker compose -f server/docker-compose.yml down
 docker compose --env-file edge/.env -f edge/compose.yaml down
 ```
 
-Add `--volumes` only for an intentional destructive reset.
+## Troubleshooting
 
-## Environment summary
-
-### Clients
-
-| Variable | Secret? | Meaning |
-| --- | --- | --- |
-| `LUMEN_CONTROL_URL` | No | CLI/Owner-helper control-plane origin |
-| `LUMEN_EDGE_LOCAL_TOKEN` | Yes | Local-edge admin fallback; stdin preferred |
-| `LUMEN_API_ENDPOINT` | No | Flutter build-time HTTPS control origin |
-| `NO_COLOR` | No | Color-free CLI output |
-| `LUMEN_NATIVE_ROOT` / `LUMEN_GUIDE_ROOT` | No | Activation source overrides |
-
-### Services
-
-Production control plane needs HTTPS `PUBLIC_URL`, signing secret, PostgreSQL,
-Redis, and complete S3 credentials. Edge values are in `edge/.env.example`.
-Camera URLs/passwords and HA tokens use protected stdin or edge secret storage,
-never argv, project files, logs, traces, or crash reports.
-
-Optional cloud inference needs verified RTMO, X25519 private key, the full
-control-plane authorization URL, and matching internal secret. Production edge
-accepts only HTTPS worker; the local HTTP worker profile needs TLS termination.
-
-## Troubleshooting order
-
-1. Check exact control-plane `/readyz`.
-2. Check `LUMEN_CONTROL_URL` in this terminal.
-3. Run `whoami` and strict `home status --home <id> --json`.
-4. Check cloud edge status, then trusted local binding.
-5. Test camera/HA reachability from Linux edge, not workstation.
-6. Poll calibration; submission is not completion.
-7. Treat reported state/timestamp as physical truth, not Desired.
-8. Return to shadow before changing live topology/devices.
-9. Use `pnpm dev -- doctor`; set `NO_COLOR=1` for stable logs.
+1. Verify `/readyz` and the exact server in **Account**. Confirm the signed-in
+   email, home and role. Refresh the affected page before retrying an
+   interrupted change.
+2. Check the edge heartbeat and local binding separately. Test cameras and
+   Home Assistant from the Linux edge. Wait for calibration to complete.
+3. Use reported state and the observation time to check what happened at
+   the fixture. Return to Shadow before changing topology or devices.
+4. Choose **Settings → Diagnostics → Save diagnostics JSON** for a redacted
+   report. Remove identifiers and private home details from any other
+   attachments before sharing.
+5. For service variables, optional cloud inference, backups or recovery,
+   see [Deployment](deployment.md).

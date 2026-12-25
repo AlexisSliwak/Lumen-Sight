@@ -3,7 +3,6 @@ WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@11.5.1 --activate
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json ./
 RUN pnpm install --frozen-lockfile
-COPY cli ./cli
 COPY server ./server
 COPY shared ./shared
 RUN pnpm run build && pnpm prune --prod

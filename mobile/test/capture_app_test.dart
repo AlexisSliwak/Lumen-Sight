@@ -1,19 +1,28 @@
 import "dart:async";
 import "dart:typed_data";
+import "dart:io";
 
-import "package:flutter/material.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:light_engine_capture/src/api_client.dart";
+import "package:light_engine_capture/src/account.dart";
+import "package:light_engine_capture/src/app_controller.dart";
 import "package:light_engine_capture/src/app.dart";
+import "package:light_engine_capture/src/app_settings.dart";
+import "package:light_engine_capture/src/mobile_releases.dart";
 import "package:light_engine_capture/src/capture_platform.dart";
 import "package:light_engine_capture/src/capture_spool.dart";
 import "package:light_engine_capture/src/capture_transport.dart";
 import "package:light_engine_capture/src/edge_pairing.dart";
 import "package:light_engine_capture/src/models.dart";
+import "package:light_engine_capture/src/mapping_controller.dart";
 import "package:light_engine_capture/src/payload_cipher.dart";
 import "package:light_engine_capture/src/secure_store.dart";
+import "package:material_ui/material_ui.dart";
+
+part "phone_flows.dart";
 
 void main() {
+  _phoneFlows();
   testWidgets("uses password and TOTP boundaries before listing homes",
       (tester) async {
     final api = _FakeApi(authenticated: false, requireTotp: true);
@@ -30,7 +39,11 @@ void main() {
     await _pumpAsync(tester);
 
     expect(find.text("Two-factor verification"), findsOneWidget);
+    final verify = find.byKey(const Key("verify-totp"));
+    expect(tester.widget<FilledButton>(verify).onPressed, isNull);
     await tester.enterText(find.byKey(const Key("totp-code")), "123456");
+    await tester.pump();
+    expect(tester.widget<FilledButton>(verify).onPressed, isNotNull);
     await tester.tap(find.byKey(const Key("verify-totp")));
     await _pumpAsync(tester);
 
@@ -186,6 +199,164 @@ void main() {
     expect(find.textContaining("Paired edge fingerprint"), findsOneWidget);
     expect(find.text("Local edge pairing required"), findsNothing);
   });
+  testWidgets("home warnings open the related device or section",
+      (tester) async {
+    final api = _FakeApi(authenticated: true);
+    await _openHome(tester, api);
+    expect(find.text("Needs attention"), findsOneWidget);
+    for (final (name, expected) in [
+      ("Kitchen pendants", "State mismatch"),
+      ("Back patio", "Camera health"),
+      ("Backyard", "Count requires reconciliation"),
+    ]) {
+      final issue = find.text(name);
+      await tester.ensureVisible(issue);
+      await tester.pumpAndSettle();
+      await tester.tap(issue);
+      await tester.pumpAndSettle();
+      expect(find.text(expected), findsOneWidget);
+      await tester.tap(find.text("Home"));
+      await tester.pumpAndSettle();
+    }
+  });
+
+  testWidgets("a viewer sees mode and readings without mutation controls",
+      (tester) async {
+    final api = _FakeApi(authenticated: true, role: HouseholdRole.viewer);
+    await _openHome(tester, api);
+    expect(find.text("Shadow mode"), findsOneWidget);
+    expect(find.byKey(const Key("activate-home")), findsNothing);
+    for (final (page, key) in [
+      ("Lights", "light-actions-light-1"),
+      ("Cameras", "cloud-inference-camera-1"),
+      ("People", "reconcile-section-1"),
+      ("Map", "start-mapping"),
+    ]) {
+      await tester.tap(find.text(page));
+      await tester.pumpAndSettle();
+      expect(find.byKey(Key(key)), findsNothing);
+    }
+  });
+
+  testWidgets("a newer home revision cancels a pending activation",
+      (tester) async {
+    final api = _FakeApi(authenticated: true);
+    await _openHome(tester, api);
+    await tester.tap(find.byKey(const Key("activate-home")));
+    await tester.pumpAndSettle();
+    api.configRevision++;
+    api.runtimeEvents.add(api.snapshot);
+    await _pumpAsync(tester);
+    await tester.tap(find.byKey(const Key("confirm-activate-home")));
+    await _pumpAsync(tester);
+    expect(api.requestedLifecycle, isNull);
+    expect(find.textContaining("Property changed"), findsOneWidget);
+  });
+
+  testWidgets("occupancy validates and rejects a stale count before writing",
+      (tester) async {
+    final api = _FakeApi(authenticated: true);
+    await _openHome(tester, api);
+    await tester.tap(find.descendant(
+        of: find.byType(NavigationRail), matching: find.text("People")));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key("reconcile-section-1")));
+    await tester.pumpAndSettle();
+    final field = find.byKey(const Key("occupancy-count"));
+    final save = find.byKey(const Key("save-occupancy"));
+    await tester.enterText(field, "-1");
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(find.textContaining("positive whole number"), findsOneWidget);
+    await tester.enterText(field, "0");
+    api.people++;
+    api.runtimeEvents.add(api.snapshot);
+    await _pumpAsync(tester);
+    await tester.tap(save);
+    await _pumpAsync(tester);
+    expect(api.reconciled, isNull);
+    expect(find.textContaining("Count changed"), findsOneWidget);
+  });
+
+  testWidgets(
+      "mapping stays visible and property switching returns to the active pass",
+      (tester) async {
+    final root = Directory.systemTemp.createTempSync("lumensight-ui-pass-");
+    addTearDown(() => root.deleteSync(recursive: true));
+    await tester.pumpWidget(_testApp(
+      api: _FakeApi(authenticated: true),
+      capturePlatform: _ReadyCamera(root.path),
+      captureTransport: _FakeCaptureTransport()..paired = true,
+      credentials: MemorySecureCredentialStore(
+        <String, String>{"lumen_selected_home_id": "home-1"},
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final mapping = tester
+        .widgetList<ListenableBuilder>(find.byType(ListenableBuilder))
+        .map((widget) => widget.listenable)
+        .whereType<MappingController>()
+        .single;
+    await tester.runAsync(() async {
+      await mapping.initialize();
+      await mapping.start("home-1");
+    });
+    await tester.pumpAndSettle();
+    expect(find.textContaining("View pass"), findsOneWidget);
+    await tester.tap(find.byTooltip("Switch property"));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key("finish-mapping")), findsOneWidget);
+    expect(find.text("Your properties"), findsNothing);
+    await tester.tap(find.text("Cancel and delete pass"));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text("Keep mapping"));
+    await tester.pumpAndSettle();
+    expect(mapping.capturing, isTrue);
+    // The capture controller tests exercise finish and cancellation with real file I/O.
+  });
+
+  testWidgets(
+      "manager can classify a fixture without enabling inferred occupancy",
+      (tester) async {
+    await _openHome(
+        tester, _FakeApi(authenticated: true, role: HouseholdRole.manager));
+    await tester.tap(find.text("Lights"));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key("light-actions-light-1")));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text("Classify as outside"));
+    await tester.pumpAndSettle();
+    final toggle = tester.widget<SwitchListTile>(
+        find.byKey(const Key("outside-inferred-toggle")));
+    expect(toggle.value, isFalse);
+    expect(toggle.onChanged, isNull);
+  });
+
+  testWidgets("compact phone supports larger text across all five tabs",
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 620);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.65;
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await _openHome(tester, _FakeApi(authenticated: true));
+    for (final label in ["Lights", "Cameras", "People", "Map", "Home"]) {
+      await tester.tap(find.text(label).last);
+      await tester.pumpAndSettle();
+      expect(find.byType(NavigationBar), findsOneWidget);
+    }
+  });
+}
+
+Future<void> _openHome(WidgetTester tester, _FakeApi api) async {
+  await tester.pumpWidget(_testApp(
+    api: api,
+    credentials: MemorySecureCredentialStore(
+      <String, String>{"lumen_selected_home_id": "home-1"},
+    ),
+  ));
+  await tester.pumpAndSettle();
 }
 
 Future<void> _pumpAsync(WidgetTester tester) async {
@@ -197,14 +368,24 @@ Future<void> _pumpAsync(WidgetTester tester) async {
 Widget _testApp({
   required _FakeApi api,
   MemorySecureCredentialStore? credentials,
+  CapturePlatform? capturePlatform,
   CaptureTransport? captureTransport,
   LocalEdgePairingClient? edgePairing,
+  ReleaseSource? releases,
+  PhoneActions? actions,
+  bool fresh = false,
 }) {
   final store = credentials ?? MemorySecureCredentialStore();
+  if (!fresh) {
+    unawaited(store.write(AppSettings.storageKey,
+        '{"settings":${const Preferences().export()}}'));
+  }
   return LumenApp(
+    releases: releases,
+    actions: actions,
     api: api,
     credentials: store,
-    capturePlatform: _FakeCapturePlatform(),
+    capturePlatform: capturePlatform ?? _FakeCapturePlatform(),
     captureTransport: captureTransport,
     edgePairing: edgePairing,
     payloadCipher: _TestCipher(),
@@ -212,7 +393,14 @@ Widget _testApp({
 }
 
 class _FakeApi implements LumenApiClient {
-  _FakeApi({required this.authenticated, this.requireTotp = false});
+  _FakeApi(
+      {required this.authenticated,
+      this.requireTotp = false,
+      this.role = HouseholdRole.owner});
+  final HouseholdRole role;
+  int configRevision = 7;
+  int people = 1;
+  int? reconciled;
 
   bool authenticated;
   final bool requireTotp;
@@ -226,19 +414,19 @@ class _FakeApi implements LumenApiClient {
   final StreamController<HomeRuntimeSnapshot> runtimeEvents =
       StreamController<HomeRuntimeSnapshot>.broadcast();
 
-  static const home = HomeSummary(
-    id: "home-1",
-    name: "Cedar House",
-    lifecycle: HomeLifecycle.shadow,
-    role: HouseholdRole.owner,
-    edgeOnline: true,
-  );
+  HomeSummary get home => HomeSummary(
+        id: "home-1",
+        name: "Cedar House",
+        lifecycle: HomeLifecycle.shadow,
+        role: role,
+        edgeOnline: true,
+      );
 
   HomeRuntimeSnapshot get snapshot => HomeRuntimeSnapshot(
         homeId: "home-1",
         lifecycle: currentLifecycle,
         worldRevision: 4,
-        configRevision: 7,
+        configRevision: configRevision,
         eventSequence: 12,
         edge: const EdgeStatus(
           edgeId: "edge-1",
@@ -270,11 +458,11 @@ class _FakeApi implements LumenApiClient {
             lastReason: "blind_occupancy",
           ),
         ],
-        sections: const [
+        sections: [
           SectionOccupancy(
             sectionId: "section-1",
             name: "Backyard",
-            count: 1,
+            count: people,
             uncertain: true,
             outdoor: true,
             inferredOccupancyEnabled: false,
@@ -302,7 +490,7 @@ class _FakeApi implements LumenApiClient {
   Future<void> logout() async => authenticated = false;
 
   @override
-  Future<List<HomeSummary>> listHomes() async => const [home];
+  Future<List<HomeSummary>> listHomes() async => [home];
 
   @override
   Future<HomeRuntimeSnapshot> getHomeRuntime(String homeId) async => snapshot;
@@ -311,6 +499,7 @@ class _FakeApi implements LumenApiClient {
   Stream<HomeRuntimeSnapshot> watchHomeRuntime(
     String homeId, {
     required int afterSequence,
+    void Function(bool live)? onConnection,
   }) =>
       runtimeEvents.stream;
 
@@ -330,7 +519,9 @@ class _FakeApi implements LumenApiClient {
     String homeId,
     String sectionId,
     int count,
-  ) async {}
+  ) async {
+    reconciled = count;
+  }
 
   @override
   Future<void> setHomeLifecycle(
@@ -360,6 +551,25 @@ class _FakeApi implements LumenApiClient {
     String lightId,
     AutomationMode mode,
   ) async {}
+}
+
+class _ReadyCamera extends _FakeCapturePlatform {
+  _ReadyCamera(this.path);
+  final String path;
+
+  @override
+  Future<String> durableStoragePath() async => path;
+
+  @override
+  Future<bool> requestCameraPermission() async => true;
+
+  @override
+  Future<CaptureCapabilities> capabilities() async => const CaptureCapabilities(
+        cameraAvailable: true,
+        poseTrackingAvailable: true,
+        depthMode: CaptureDepthMode.metric,
+        platform: "test",
+      );
 }
 
 class _FakeCapturePlatform implements CapturePlatform {

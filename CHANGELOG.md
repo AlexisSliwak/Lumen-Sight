@@ -2,24 +2,48 @@
 
 ## 0.9.0
 
-- Fixed frame-local dynamic-obstacle carving so a world-only reevaluation
-  cannot reuse proof from an earlier camera frame.
-- Serialized CLI access-token refreshes and hardened edge cloud-link restarts
-  so concurrent requests and stale socket callbacks cannot race newer state.
-- Pinned Flutter 3.44.7, enforced non-debug Android release signing, added the
-  native Android adapter tests to CI and the contributor verification gate,
-  and removed an unused packaged guide image.
-- Replaced the guide's CSS perspective mockups with locally bundled Three.js
-  WebGL scenes. The hero and elevation diagrams now use real coordinates, and
-  the editor tour renders dimensioned room geometry, door and window openings,
-  furniture, a fixed-camera frustum, light-zone volume, authored path,
-  selection gizmo, and tracked person in one Y-up world.
-- Expanded the packaged local guide with an interactive ten-gate runbook for
-  the complete frontend/backend stack, source-versus-installed CLI forms,
-  per-step environment meanings and success gates, copyable platform commands,
-  persistent completion tracking, health endpoints, and safe shutdown. Added
-  an interactive first-Owner/TOTP helper, a tracked edge environment template,
-  and explicit HTTP-desktop versus trusted-HTTPS property boundaries.
+- Cleared temporary visibility through dynamic obstacles when the world
+  changes without new camera observations.
+- Kept late socket events and heartbeat replies from interrupting a new
+  edge connection. Concurrent desktop requests share one token renewal.
+- Required a protected signing key for Android releases. Added the camera
+  adapter tests and signing checks to mobile CI.
+
+- Reorganized the operator guide into four setup paths with per-step links,
+  local progress, chapter search and a filterable shortcut reference. The
+  illustrated overview links to the editor tour. Locally bundled Three.js
+  scenes load on demand and include a keyboard-accessible fallback.
+- Rebuilt the native workspace around a cutaway demo home, a viewport toolbar,
+  searchable objects, selectable labels and an inspector that follows the
+  selection. Added a 16-second sample walk, keyframe snapping and frame steps.
+  Restored cooldowns on backward seeks and clipped Vulkan grid lines before
+  upload. Fixed a crash when hiding the selected object. Existing dock
+  layouts remain available.
+- Retired the standalone `lumen` command, package launchers and terminal
+  dashboard. Use **Home controls** in LumenSight Editor for enrollment,
+  property management, device setup, live status, issue filtering, occupancy,
+  diagnostics and JSON exports. Integrations can use the home-scoped API.
+- Fixed the Windows installer template and made channel changes replace
+  the private runtime even when the selected build bundles an older version.
+- Added recent layouts, global object search, window and panel restoration,
+  separate crash recovery copies and a dirty-state fix for edits after undo.
+  Recovery keeps the last saved world intact.
+- Redesigned mobile sign-in, home switching, live status and device controls.
+  Paired actual and desired light states, added responsive tablet layouts and
+  kept the recording indicator visible across tabs. Activation and occupancy
+  actions require a fresh review if the underlying data changes.
+- Added in-app preferences, running release notes, independent update alerts,
+  optional automatic checks, manual checks and feedback links. The desktop
+  can stage verified installers with separate permission. Mobile uses
+  confirmed store links. The browser offers a self-contained offline guide.
+  Stable and Nightly selections remain pending until the new build opens.
+- Added personal data export, active session review and remote sign-out on
+  desktop and phone. Account deletion checks identity, ownership and the
+  exact property impact. Owners can invite another Owner from the editor.
+- Added a ten-step property guide with portable progress and safe, separate
+  preparation and launch steps. Guide users can undo a progress replacement.
+  Phone users can pause uploads and review an interrupted mapping pass
+  before finishing it or discarding the local frames.
 - Replaced npm with pinned pnpm 11 workflows, frozen pnpm lockfiles, pnpm-aware
   Docker builds, installer packaging, development scripts, CI caches, and an
   explicit native-build-script dependency allowlist.
@@ -52,20 +76,16 @@
   flows. Fixtures expose separate desired/reported state,
   connectivity, observation time, activation reason, zone OR demand, and
   Auto/Forced On/Forced Off/external override behavior.
-- Added stdin-only Owner configuration of Home Assistant through the bound
-  local edge. Credentials are validated before encrypted replacement, never
-  enter argv/cloud/output, reconnect with bounded backoff after transport
-  loss, and stop retrying on authentication failure until replaced.
+- Added Owner configuration of Home Assistant through the bound local edge.
+  The edge validates credentials before encrypted replacement, reconnects
+  with bounded backoff after transport loss and stops retrying a rejected
+  credential until replaced. The control plane never receives it.
 - Made bounded outdoor-property behavior opt-in per fixture so backyard
   occupancy can drive only explicitly eligible outside lights.
-- Added the home-scoped CLI dashboard and non-interactive login, home, edge,
-  camera, light, occupancy, and managed-editor commands while preserving
-  status, doctor, update, guide, exit codes, non-TTY output, and `NO_COLOR`.
-- Added explicit Owner CLI/mobile lifecycle review and immediate shadow
-  rollback, per-camera encrypted cloud-inference consent, automatic edge
-  pairing when a home is created, and selected-home dashboard actions for
-  camera discovery, light review, mapping, occupancy reconciliation, and the
-  live editor.
+- Added explicit Owner review before activation, a return to Shadow and
+  per-camera consent for encrypted cloud inference. Creating a property and
+  generating its one-time edge code are separate actions. Owners can pair
+  phones and revoke capture access independently of account sessions.
 - Added two-sided edge replacement fencing: the old edge persists an inactive
   lease and signs a release attestation before the control plane revokes its
   credential, closes its socket, and permits a new pairing.
@@ -132,9 +152,9 @@
   builds; SBOM generation; vulnerability scanning; and current architecture,
   protocol, deployment, mobile, README, changelog, and operator-guide
   documentation.
-- Added a one-command Docker rollout test with real PostgreSQL, Redis, MinIO,
+- Added a one-command Docker rollout test with real PostgreSQL, Redis, Silo,
   and control-plane containers. It verifies two-home isolation, signed fixture
-  selection, camera calibration, portal/occupancy lighting state, CLI and
+  selection, camera calibration, portal and occupancy lighting state, desktop and
   protobuf client parity, control-plane interruption, encrypted edge outbox
   recovery, exact sequence resumption, and opt-in cloud-inference degradation.
 

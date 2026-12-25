@@ -267,45 +267,51 @@ test('cloud link negotiates protobuf and sends edge outbox records as binary fra
   }
 });
 
-test('cloud link ignores a stale close when restarted before shutdown completes', async () => {
+test('a late socket close and heartbeat cannot disconnect a restarted link', {timeout: 8000}, async t => {
   const directory = mkdtempSync(join(tmpdir(), 'lumen-restarted-link-'));
   const store = new EdgeStore(join(directory, 'edge.sqlite'));
-  const server = new WebSocketServer({
-    port: 0,
-    handleProtocols(protocols) {
-      return protocols.has(EDGE_PROTOBUF_SUBPROTOCOL)
-        ? EDGE_PROTOBUF_SUBPROTOCOL
-        : false;
-    },
-  });
+  const server = new WebSocketServer({host: '127.0.0.1', port: 0});
   await once(server, 'listening');
   const address = server.address() as AddressInfo;
-  let connections = 0;
-  let resolveFirstClose!: () => void;
-  const firstClosed = new Promise<void>((resolve) => {
-    resolveFirstClose = resolve;
-  });
-  server.on('connection', (socket) => {
-    connections += 1;
-    if (connections === 1) socket.once('close', resolveFirstClose);
-  });
   const link = new CloudLink(store, {
     endpoint: `ws://127.0.0.1:${address.port}/api/v2/events`,
     edgeId: 'edge-restarted',
     sessionToken: 'test-edge-session',
+    heartbeatIntervalMs: 25,
     reconnectDelayMs: 10_000,
   });
+  const requested = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<Response>();
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', () => {
+    if (++requests !== 1) return Promise.resolve(new Response(null, {status: 204}));
+    requested.resolve();
+    return reply.promise;
+  });
+  const stale: string[] = [];
+  for (const event of ['disconnected', 'lease-revoked', 'diagnostic']) {
+    link.on(event, () => stale.push(event));
+  }
   try {
     link.start();
-    await once(link, 'connected');
-
-    const restarted = once(link, 'connected');
+    await requested.promise;
+    const [first] = server.clients;
+    assert.ok(first);
+    // Hold the old close handshake and its HTTP reply past the new open.
+    first.pause();
+    const restarted = once(link, 'connected', {signal: AbortSignal.timeout(3000)});
     link.stop();
     link.start();
-    await Promise.all([restarted, firstClosed]);
-
-    assert.equal(connections, 2);
+    await restarted;
+    assert.equal(server.clients.size, 2);
+    const closed = once(first, 'close', {signal: AbortSignal.timeout(3000)});
+    first.resume();
+    reply.resolve(new Response(null, {status: 401}));
+    await closed;
+    assert.deepEqual(stale, []);
+    await once(link, 'heartbeat', {signal: AbortSignal.timeout(3000)});
     assert.equal(link.connected, true);
+    assert.deepEqual(stale, []);
   } finally {
     link.stop();
     for (const client of server.clients) client.terminate();

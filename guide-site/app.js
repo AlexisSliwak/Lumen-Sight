@@ -1,4 +1,317 @@
-import * as THREE from "./vendor/three.module.min.js";
+import {mountSettings} from "./guide-settings.js";
+
+const $ = (selector) => document.querySelector(selector);
+const all = (selector) => [...document.querySelectorAll(selector)];
+
+// Keep the ten original step numbers so a printed guide, a shared link, and
+// the source runbook all refer to the same command.
+const stageLinks = all("[data-run-stage]");
+const panels = all("[data-run-panel]");
+const stagePicker = $(".stage-picker select");
+const storageKey = "lumensight-local-runbook-v2";
+function readSetting(key) {
+  try {
+    return JSON.parse(localStorage.getItem(key));
+  } catch {
+    return null;
+  }
+}
+const routes = all("[data-route]").map((link) => {
+  const id = link.dataset.route;
+  const steps = link.dataset.steps.split(" ");
+  const key = id === "property" ? storageKey : storageKey + "-" + id;
+  const saved = readSetting(key);
+  const completed = new Set(steps.filter((step) => Array.isArray(saved) && saved.includes(step)));
+  return {id, link, steps, key, completed, name: link.querySelector("h3").textContent};
+});
+const stageHref = (route, stage) => "#setup-" + route.id + "-" + stage;
+let currentRoute = routes.find((route) => route.id === readSetting(storageKey + "-route"));
+const settings = mountSettings(routes, {
+  route: () => currentRoute?.id ?? "",
+  restore: (selected) => {
+    // Importing should never replace an open step with another setup’s controls.
+    if (!location.hash.startsWith("#setup-") && !location.hash.startsWith("#run-panel-")) {
+      currentRoute = routes.find(route => route.id === selected);
+    }
+    updateProgress();
+  },
+});
+
+function updateProgress() {
+  const start = $("[data-start]");
+  start.href = "#run-local";
+  start.querySelector("span").textContent = "Start setup";
+  for (const route of routes) {
+    const {link, completed, steps} = route;
+    const next = steps.find((step) => !completed.has(step));
+    const started = completed.size > 0;
+    link.href = stageHref(route, started && next ? next : steps[0]);
+    link.classList.toggle("has-progress", started);
+    link.querySelector("small").textContent = started
+      ? completed.size + " of " + steps.length + " complete"
+      : steps.length + " steps";
+    if (route !== currentRoute) continue;
+    if (started && next) {
+      start.href = link.href;
+      start.querySelector("span").textContent = "Resume setup";
+    }
+    $("[data-run-progress]").max = steps.length;
+    $("[data-run-progress]").value = completed.size;
+    $("[data-run-progress-label]").textContent = completed.size + " of " + steps.length + " complete";
+    for (const tab of stageLinks) {
+      const id = tab.dataset.runStage;
+      tab.classList.toggle("is-complete", completed.has(id));
+      tab.querySelector("b").textContent = completed.has(id) ? "✓" : id.padStart(2, "0");
+    }
+    all("[data-run-check]").forEach((input) => {
+      input.checked = completed.has(input.dataset.runCheck);
+    });
+  }
+}
+
+const prerequisites = [
+  ["node --version", "24 or newer"],
+  ["pnpm --version", "11.5.1"],
+  ["docker compose version", "Docker Compose", ["proof", "desktop", "property"]],
+  ["git --version", "native build", ["editor", "desktop", "property"]],
+  ["cmake --version", "3.22 or newer", ["editor", "desktop", "property"]],
+  ["flutter --version", "mobile mapping", ["property"]],
+];
+const routeIntro = {
+  proof: "Run the protocol checks in Docker without connecting cameras, lights, or a phone.",
+  desktop: "Use Docker Compose and the desktop editor to create an account and a draft home. Keep the local server on loopback.",
+  editor: "Build the native tools and open the furnished demo. You can work without an account or a property edge.",
+  property: "Prepare a Linux edge, trusted TLS, a phone, fixed cameras, and Home Assistant. Start with the workstation tools below.",
+};
+
+function activateRunStage(route, stage) {
+  currentRoute = route;
+  settings.save();
+  const {steps} = route;
+  const index = steps.indexOf(stage);
+  $("#route-title").textContent = route.name;
+  stagePicker.replaceChildren();
+  for (const tab of stageLinks) {
+    const id = tab.dataset.runStage;
+    tab.hidden = !steps.includes(id);
+    if (tab.hidden) {
+      tab.removeAttribute("aria-current");
+      continue;
+    }
+    tab.href = stageHref(route, id);
+    if (id === stage) tab.setAttribute("aria-current", "step");
+    else tab.removeAttribute("aria-current");
+    const label = id.padStart(2, "0") + " · " + tab.querySelector("span").textContent;
+    stagePicker.add(new Option(label, tab.hash, false, id === stage));
+  }
+  for (const panel of panels) {
+    panel.classList.toggle("outside-route", !steps.includes(panel.dataset.runPanel));
+    panel.hidden = panel.dataset.runPanel !== stage;
+  }
+  all("[data-only]").forEach((node) => {
+    node.hidden = !node.dataset.only.split(" ").includes(route.id);
+  });
+
+  const checks = prerequisites.filter(([, , forRoutes]) => !forRoutes || forRoutes.includes(route.id));
+  $("[data-route-intro]").textContent = routeIntro[route.id] + " Run these checks from the repository root.";
+  $("#run-panel-1 code").textContent = checks.map(([cmd, note]) => cmd.padEnd(24) + "# " + note).join("\n");
+  $("#run-panel-1 .copy").dataset.copy = checks.map(([cmd]) => cmd).join("\n");
+  const desktop = route.id === "desktop";
+  const origin = desktop ? "http://127.0.0.1:8787" : "https://CHANGE_ME_CONTROL_PLANE_HOST";
+  $("[data-control-origin]").textContent = origin;
+  $("#run-panel-10 h3").textContent = desktop ? "Review the local property" : "Review the property in shadow mode";
+  $("#run-panel-10 .panel-heading p").textContent = desktop
+    ? "Open the property from Step 06. Stop services without deleting volumes when you finish."
+    : "Shadow mode computes decisions without sending physical commands. Only the Owner can enable automation.";
+  const prev = $("[data-prev]");
+  prev.href = index ? stageHref(route, steps[index - 1]) : "#run-local";
+  prev.textContent = index ? "← Previous" : "← All setups";
+  const next = $("[data-next]");
+  next.href = steps[index + 1] ? stageHref(route, steps[index + 1]) : "#library";
+  next.textContent = steps[index + 1] ? "Next step →" : "Guide reference →";
+  updateProgress();
+}
+
+stagePicker.addEventListener("change", () => { location.hash = stagePicker.value; });
+all("[data-run-check]").forEach((input) => {
+  input.addEventListener("change", () => {
+    const {completed} = currentRoute;
+    if (input.checked) completed.add(input.dataset.runCheck);
+    else completed.delete(input.dataset.runCheck);
+    settings.save();
+    updateProgress();
+  });
+});
+
+const chapters = all("main > .section");
+const overview = all("#top, #run-local, #library");
+const navLinks = all(".navigation a");
+const guideTitle = document.title;
+function setCurrentLink(id) {
+  for (const link of navLinks) {
+    if (link.hash === "#" + id) link.setAttribute("aria-current", "location");
+    else link.removeAttribute("aria-current");
+  }
+}
+
+// All chapters stay in the document for local search. Conventional hash
+// links work with Back, Forward, bookmarks, and the editor’s local guide server.
+function navigate(initial = false) {
+  const id = location.hash.slice(1);
+  const setup = /^setup-([a-z]+)-(\d+)$/.exec(id.replace(/^run-panel-/, "setup-property-"));
+  const route = routes.find((item) => item.id === setup?.[1] && item.steps.includes(setup[2]));
+  const chapter = chapters.find((item) => item.id === id);
+  const onOverview = !route && !chapter;
+  overview.forEach((section) => { section.hidden = !onOverview; });
+  $("#runbook").hidden = !route;
+  $(".chapter-nav").hidden = !chapter;
+  chapters.forEach((item) => { item.hidden = item !== chapter; });
+  let target;
+  if (route) {
+    activateRunStage(route, setup[2]);
+    target = $("#run-panel-" + setup[2] + " h3");
+    setCurrentLink("run-local");
+  } else if (chapter) {
+    const next = chapters[chapters.indexOf(chapter) + 1];
+    const link = $("[data-next-chapter]");
+    link.href = next ? "#" + next.id : "#top";
+    link.textContent = (next ? next.querySelector("h2").textContent : "Overview") + " →";
+    target = chapter.querySelector("h2");
+    setCurrentLink(["editor", "simulation"].includes(id) ? id : "library");
+  } else {
+    const section = overview.find((item) => item.id === id) ?? overview[0];
+    target = section.querySelector("h1, h2");
+    setCurrentLink(section.id);
+    if (section.id !== "top") section.scrollIntoView();
+  }
+  document.title = onOverview ? guideTitle : target.textContent + " · LumenSight guide";
+  if (!onOverview || !["run-local", "library"].includes(id)) window.scrollTo(0, 0);
+  if (!initial) {
+    target.tabIndex = -1;
+    target.focus({preventScroll: true});
+  }
+}
+$(".skip-link").addEventListener("click", (event) => {
+  event.preventDefault();
+  $("#main").focus();
+  window.scrollTo(0, 0);
+});
+window.addEventListener("hashchange", () => navigate());
+updateProgress();
+navigate(true);
+function markOverviewSection() {
+  if ($("#top").hidden) return;
+  const visible = overview.filter((item) => item.getBoundingClientRect().top < innerHeight * .38);
+  setCurrentLink(visible.at(-1)?.id ?? "top");
+}
+window.addEventListener("scroll", markOverviewSection, {passive: true});
+window.addEventListener("resize", markOverviewSection);
+
+const finder = $(".finder");
+const query = $("#query");
+const results = $(".finder-results");
+const index = [
+  ...overview.map((section) => ({
+    title: section.id === "top" ? "Overview" : section.querySelector("h2").textContent,
+    href: "#" + section.id,
+    kind: "Guide",
+    text: "",
+  })),
+  ...chapters.map((section) => ({
+    title: $('#library a[href="#' + section.id + '"] strong').textContent,
+    href: "#" + section.id,
+    kind: "Reference",
+    text: section.textContent,
+  })),
+  ...routes.map((route) => ({
+    title: route.name,
+    get href() { return route.link.hash; },
+    kind: "Setup",
+    text: route.link.textContent,
+  })),
+  ...panels.map((panel) => ({
+    title: stageLinks.find((tab) => tab.dataset.runStage === panel.dataset.runPanel).querySelector("span").textContent,
+    href: stageHref(routes.find((route) => route.id === "property"), panel.dataset.runPanel),
+    kind: "Step " + panel.dataset.runPanel.padStart(2, "0"),
+    text: panel.textContent,
+    step: panel.dataset.runPanel,
+  })),
+];
+function renderSearch() {
+  const terms = query.value.trim().toLowerCase().split(/\s+/);
+  const matches = index.filter((entry) => {
+    if (!terms[0]) return !entry.step;
+    const body = (entry.title + " " + entry.text).toLowerCase();
+    return terms.every((term) => body.includes(term));
+  });
+  const score = ({title}) => terms.filter((term) => title.toLowerCase().includes(term)).length;
+  matches.sort((a, b) => score(b) - score(a));
+  $(".finder-label").textContent = !terms[0] ? "Browse the guide"
+    : matches.length ? matches.length + (matches.length === 1 ? " result" : " results")
+    : "No matches. Try a tool, key, or command.";
+  results.replaceChildren(...matches.map((entry) => {
+    const link = document.createElement("a");
+    const kind = document.createElement("small");
+    kind.textContent = entry.kind;
+    link.href = entry.step && currentRoute?.steps.includes(entry.step)
+      ? stageHref(currentRoute, entry.step) : entry.href;
+    link.append(entry.title, kind);
+    return link;
+  }));
+  results.scrollTop = 0;
+}
+function openSearch(browse = false) {
+  query.value = "";
+  renderSearch();
+  const start = browse ? results.firstElementChild : query;
+  finder.querySelector("[autofocus]")?.removeAttribute("autofocus");
+  start.setAttribute("autofocus", "");
+  finder.showModal();
+}
+$("[data-search]").addEventListener("click", () => openSearch());
+$("[data-menu]").addEventListener("click", () => openSearch(true));
+$("[data-close]").addEventListener("click", () => finder.close());
+results.addEventListener("click", (event) => {
+  const link = event.target.closest("a");
+  if (!link) return;
+  finder.close();
+  if (link.hash === location.hash) navigate();
+});
+query.addEventListener("input", renderSearch);
+finder.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && event.target === query) results.firstElementChild?.click();
+  if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
+  event.preventDefault();
+  const choices = [query, ...results.children];
+  const direction = event.key === "ArrowDown" ? 1 : -1;
+  choices[(choices.indexOf(document.activeElement) + direction + choices.length) % choices.length].focus();
+});
+document.addEventListener("keydown", (event) => {
+  if ($("dialog[open]") || event.target.matches("input, select, textarea, [contenteditable]")) return;
+  if ((event.key === "/" && !event.ctrlKey && !event.metaKey) ||
+      (event.key.toLowerCase() === "k" && (event.ctrlKey || event.metaKey))) {
+    event.preventDefault();
+    openSearch();
+  }
+});
+
+$(".shortcut-filter input").addEventListener("input", (event) => {
+  const term = event.target.value.trim().toLowerCase();
+  let count = 0;
+  for (const group of all(".key-groups article")) {
+    const keys = [...group.querySelectorAll("kbd")];
+    for (const key of keys) {
+      const action = key.nextElementSibling;
+      const text = [group.querySelector("p"), key, action].map((node) => node.textContent).join(" ");
+      key.hidden = action.hidden = !text.toLowerCase().includes(term);
+      if (!key.hidden) count++;
+    }
+    group.hidden = keys.every((key) => key.hidden);
+  }
+  const movement = $(".movement-keys");
+  movement.hidden = !movement.getAttribute("aria-label").toLowerCase().includes(term);
+  $(".shortcut-status").textContent = count || !movement.hidden ? "" : "No shortcuts match this filter.";
+});
 
 const scenarios = {
   sheet: {
@@ -45,24 +358,6 @@ const scenarios = {
   },
 };
 
-document.querySelectorAll("[data-copy]").forEach((button) => {
-  button.setAttribute("aria-live", "polite");
-  button.addEventListener("click", async () => {
-    const value = button.dataset.copy;
-    try {
-      await navigator.clipboard.writeText(value);
-      button.textContent = "COPIED";
-      button.classList.add("copied");
-      window.setTimeout(() => {
-        button.textContent = "COPY";
-        button.classList.remove("copied");
-      }, 1400);
-    } catch {
-      button.textContent = "SELECT";
-    }
-  });
-});
-
 const scenarioTabs = [...document.querySelectorAll("[data-scenario]")];
 const activateScenario = (tab, moveFocus = false) => {
   const id = tab.dataset.scenario;
@@ -86,71 +381,11 @@ const activateScenario = (tab, moveFocus = false) => {
   if (moveFocus) tab.focus();
 };
 
-scenarioTabs.forEach((tab, index) => {
-  tab.addEventListener("click", () => activateScenario(tab));
-  tab.addEventListener("keydown", (event) => {
-    let next = index;
-    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
-      next = (index + 1) % scenarioTabs.length;
-    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
-      next = (index - 1 + scenarioTabs.length) % scenarioTabs.length;
-    } else if (event.key === "Home") {
-      next = 0;
-    } else if (event.key === "End") {
-      next = scenarioTabs.length - 1;
-    } else {
-      return;
-    }
-    event.preventDefault();
-    activateScenario(scenarioTabs[next], true);
-  });
-});
-
-const sections = [...document.querySelectorAll("main section[id]")];
-const navigation = [...document.querySelectorAll(".desktop-nav a")];
-const observer = new IntersectionObserver(
-  (entries) => {
-    const visible = entries
-      .filter((entry) => entry.isIntersecting)
-      .sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
-    if (!visible) return;
-    navigation.forEach((link) => {
-      link.classList.toggle(
-        "active",
-        link.getAttribute("href") === `#${visible.target.id}`,
-      );
-    });
-  },
-  { rootMargin: "-25% 0px -60% 0px", threshold: [0.05, 0.25, 0.5] },
-);
-sections.forEach((section) => observer.observe(section));
-
-const progress = document.querySelector("#reading-progress");
-const updateProgress = () => {
-  const maximum = document.documentElement.scrollHeight - window.innerHeight;
-  const percent = maximum > 0 ? (window.scrollY / maximum) * 100 : 0;
-  progress.style.height = `${Math.min(100, Math.max(0, percent))}%`;
-};
-window.addEventListener("scroll", updateProgress, { passive: true });
-updateProgress();
-
-const scene = document.querySelector("#hero-scene");
-if (scene && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-  scene.addEventListener("pointermove", (event) => {
-    const bounds = scene.getBoundingClientRect();
-    const x = (event.clientX - bounds.left) / bounds.width - 0.5;
-    const y = (event.clientY - bounds.top) / bounds.height - 0.5;
-    scene.style.transform = `rotateY(${x * 2.5}deg) rotateX(${-y * 2}deg)`;
-  });
-  scene.addEventListener("pointerleave", () => {
-    scene.style.transform = "";
-  });
-}
-
 const mobileDemo = {
   capturing: false,
   offline: false,
   frames: 0,
+  pending: 0,
 };
 const mobileNetwork = document.querySelector("[data-mobile-network]");
 const mobileCapture = document.querySelector("[data-mobile-capture]");
@@ -169,445 +404,43 @@ const renderMobileDemo = () => {
     mobileDemo.offline ? "OFFLINE" : "PAIRED";
   mobileCapture.setAttribute("aria-pressed", String(mobileDemo.capturing));
   mobileCapture.querySelector("b").textContent =
-    mobileDemo.capturing ? "FINISH THIS PASS" : "START WALKTHROUGH";
+    mobileDemo.capturing ? "Finish this pass" : "Start mapping pass";
   mobileGuidance.textContent = mobileDemo.capturing
-    ? "MOVE SLOWLY AROUND THE SPACE"
-    : "READY FOR A NEW PASS";
+    ? "Mapping in progress"
+    : "Ready to capture";
   mobileDetail.textContent = mobileDemo.capturing
     ? "Keep previous surfaces in view. Depth and pose are stable."
     : mobileDemo.offline
       ? "Frames are safe on this device and will resume uploading later."
-      : "The worker is paired. Capture can continue without a connection.";
+      : "The local edge is paired. Capture can continue offline.";
   mobileOverlap.textContent = mobileDemo.frames ? "72%" : "—";
   mobileFrames.textContent = String(mobileDemo.frames);
   mobileSpoolLabel.textContent = mobileDemo.offline ? "SPOOLED" : "UPLOADED";
-  mobileSpool.textContent = String(mobileDemo.frames);
+  mobileSpool.textContent = String(mobileDemo.offline ? mobileDemo.pending : mobileDemo.frames);
   mobileOffline.hidden = !mobileDemo.offline;
 };
 
 mobileNetwork?.addEventListener("click", () => {
   mobileDemo.offline = !mobileDemo.offline;
+  if (!mobileDemo.offline) mobileDemo.pending = 0;
   renderMobileDemo();
 });
 
 mobileCapture?.addEventListener("click", () => {
   mobileDemo.capturing = !mobileDemo.capturing;
-  if (mobileDemo.capturing) mobileDemo.frames += 24;
+  if (mobileDemo.capturing) {
+    const batch = 24;
+    mobileDemo.frames += batch;
+    if (mobileDemo.offline) mobileDemo.pending += batch;
+  }
   renderMobileDemo();
 });
 
 renderMobileDemo();
 
-const createEditorThreeScene = (host) => {
-  const canvas = host?.querySelector("[data-editor-canvas]");
-  const fallback = host?.querySelector("[data-webgl-fallback]");
-  if (!canvas) return null;
-
-  let renderer;
-  try {
-    renderer = new THREE.WebGLRenderer({
-      alpha: true,
-      antialias: true,
-      canvas,
-      powerPreference: "high-performance",
-    });
-  } catch {
-    fallback.hidden = false;
-    canvas.hidden = true;
-    return null;
-  }
-
-  renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.05;
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-
-  const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x07101c);
-  scene.fog = new THREE.FogExp2(0x07101c, 0.035);
-
-  const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 80);
-  const target = new THREE.Vector3(0, 1.05, 0);
-  const orbit = new THREE.Spherical(11.4, 1.03, 0.78);
-
-  const baseGroup = new THREE.Group();
-  const layoutGroup = new THREE.Group();
-  const pathGroup = new THREE.Group();
-  const runtimeGroup = new THREE.Group();
-  scene.add(baseGroup, layoutGroup, pathGroup, runtimeGroup);
-
-  scene.add(new THREE.HemisphereLight(0x9eeaff, 0x07101c, 1.55));
-  const keyLight = new THREE.DirectionalLight(0xffffff, 2.3);
-  keyLight.position.set(5, 8, 6);
-  scene.add(keyLight);
-  const roomLight = new THREE.PointLight(0xffd36d, 18, 8, 1.6);
-  roomLight.position.set(1.45, 2.75, 1.25);
-  scene.add(roomLight);
-
-  const materials = {
-    floor: new THREE.MeshStandardMaterial({ color: 0x0e2633, metalness: 0.08, roughness: 0.76 }),
-    wall: new THREE.MeshStandardMaterial({ color: 0x173c47, metalness: 0.02, roughness: 0.82 }),
-    trim: new THREE.MeshStandardMaterial({ color: 0x65e8ae, emissive: 0x173f37, emissiveIntensity: 0.45, metalness: 0.2, roughness: 0.42 }),
-    cyan: new THREE.MeshStandardMaterial({ color: 0x63d8ff, emissive: 0x123f50, emissiveIntensity: 0.7, metalness: 0.25, roughness: 0.38 }),
-    orange: new THREE.MeshStandardMaterial({ color: 0xffae5e, emissive: 0x5c2710, emissiveIntensity: 0.7, metalness: 0.18, roughness: 0.42 }),
-    dark: new THREE.MeshStandardMaterial({ color: 0x102033, metalness: 0.38, roughness: 0.45 }),
-    glass: new THREE.MeshPhysicalMaterial({ color: 0x63d8ff, transparent: true, opacity: 0.22, transmission: 0.25, roughness: 0.12, metalness: 0.05, side: THREE.DoubleSide }),
-    zone: new THREE.MeshBasicMaterial({ color: 0xffd45c, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false }),
-  };
-
-  const addBox = (parent, size, position, material, edgeColor = 0x4b8090) => {
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(...size), material);
-    mesh.position.set(...position);
-    parent.add(mesh);
-    const edges = new THREE.LineSegments(
-      new THREE.EdgesGeometry(mesh.geometry),
-      new THREE.LineBasicMaterial({ color: edgeColor, transparent: true, opacity: 0.7 }),
-    );
-    mesh.add(edges);
-    return mesh;
-  };
-
-  addBox(baseGroup, [8, 0.08, 6], [0, -0.04, 0], materials.floor, 0x2e6d7f);
-  const grid = new THREE.GridHelper(12, 24, 0x3fa6c2, 0x173e50);
-  grid.position.y = 0.015;
-  baseGroup.add(grid);
-
-  // Back wall with a correctly sized 1 m × 2.15 m door opening.
-  addBox(baseGroup, [1.8, 3.2, 0.1], [-3.1, 1.6, -3], materials.wall);
-  addBox(baseGroup, [5.2, 3.2, 0.1], [1.4, 1.6, -3], materials.wall);
-  addBox(baseGroup, [1, 1.05, 0.1], [-1.7, 2.675, -3], materials.wall);
-  const door = addBox(baseGroup, [0.96, 2.12, 0.07], [-1.7, 1.06, -2.93], materials.dark, 0xffae5e);
-  const handle = new THREE.Mesh(new THREE.SphereGeometry(0.045, 14, 10), materials.trim);
-  handle.position.set(0.34, 0, 0.06);
-  door.add(handle);
-
-  // Left wall with a 1.8 m × 1.2 m glazed opening and real frame depth.
-  addBox(baseGroup, [0.1, 3.2, 2.75], [-4, 1.6, -1.625], materials.wall);
-  addBox(baseGroup, [0.1, 3.2, 1.45], [-4, 1.6, 2.275], materials.wall);
-  addBox(baseGroup, [0.1, 1.05, 1.8], [-4, 0.525, 0.65], materials.wall);
-  addBox(baseGroup, [0.1, 0.95, 1.8], [-4, 2.725, 0.65], materials.wall);
-  addBox(baseGroup, [0.035, 1.18, 1.76], [-3.93, 1.65, 0.65], materials.glass, 0x63d8ff);
-  addBox(baseGroup, [0.09, 1.24, 0.055], [-3.88, 1.65, 0.65], materials.cyan, 0x63d8ff);
-  addBox(baseGroup, [0.09, 0.055, 1.82], [-3.88, 1.65, 0.65], materials.cyan, 0x63d8ff);
-
-  // Low table: 1.20 m × 0.70 m × 0.45 m, matching the inspector.
-  const table = new THREE.Group();
-  table.position.set(-0.25, 0, 0.45);
-  addBox(table, [1.2, 0.12, 0.7], [0, 0.39, 0], materials.cyan, 0x9eeaff);
-  for (const x of [-0.48, 0.48]) {
-    for (const z of [-0.23, 0.23]) addBox(table, [0.08, 0.36, 0.08], [x, 0.18, z], materials.dark, 0x63d8ff);
-  }
-  baseGroup.add(table);
-
-  const fixture = new THREE.Group();
-  fixture.position.set(1.45, 2.82, 1.25);
-  const shade = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.34, 0.28, 24, 1, true), materials.orange);
-  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.11, 20, 14), new THREE.MeshBasicMaterial({ color: 0xffefaf }));
-  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.38, 10), materials.dark);
-  stem.position.y = 0.33;
-  bulb.position.y = -0.15;
-  fixture.add(stem, shade, bulb);
-  baseGroup.add(fixture);
-
-  const zone = new THREE.Mesh(new THREE.BoxGeometry(3, 0.045, 2.2), materials.zone);
-  zone.position.set(1.45, 0.06, 1.25);
-  baseGroup.add(zone);
-  const zoneEdges = new THREE.LineSegments(
-    new THREE.EdgesGeometry(zone.geometry),
-    new THREE.LineBasicMaterial({ color: 0xffd45c, transparent: true, opacity: 0.95 }),
-  );
-  zone.add(zoneEdges);
-
-  const fixedCamera = new THREE.PerspectiveCamera(58, 16 / 9, 0.18, 4.8);
-  fixedCamera.position.set(3.25, 2.48, -2.66);
-  fixedCamera.lookAt(new THREE.Vector3(0.5, 1.0, 0.55));
-  fixedCamera.updateProjectionMatrix();
-  fixedCamera.updateMatrixWorld();
-  const cameraHelper = new THREE.CameraHelper(fixedCamera);
-  cameraHelper.material.transparent = true;
-  cameraHelper.material.opacity = 0.58;
-  baseGroup.add(cameraHelper);
-  const cameraModel = new THREE.Group();
-  cameraModel.position.copy(fixedCamera.position);
-  cameraModel.quaternion.copy(fixedCamera.quaternion);
-  addBox(cameraModel, [0.42, 0.25, 0.3], [0, 0, 0], materials.dark, 0x65e8ae);
-  const lens = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.12, 0.18, 18), materials.trim);
-  lens.rotation.x = Math.PI / 2;
-  lens.position.z = -0.22;
-  cameraModel.add(lens);
-  baseGroup.add(cameraModel);
-
-  const selection = new THREE.Box3Helper(new THREE.Box3().setFromObject(table), 0xffae5e);
-  layoutGroup.add(selection);
-  const gizmoOrigin = new THREE.Vector3(-0.25, 0.58, 0.45);
-  layoutGroup.add(
-    new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), gizmoOrigin, 1.25, 0xf46874, 0.18, 0.1),
-    new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), gizmoOrigin, 1.25, 0x65e8ae, 0.18, 0.1),
-    new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), gizmoOrigin, 1.25, 0x5a96ff, 0.18, 0.1),
-  );
-
-  const pathPoints = [
-    new THREE.Vector3(-2.5, 0.12, 1.9),
-    new THREE.Vector3(2.0, 0.12, 1.5),
-    new THREE.Vector3(2.5, 0.12, -1.45),
-  ];
-  const pathCurve = new THREE.CatmullRomCurve3(pathPoints);
-  pathGroup.add(new THREE.Mesh(new THREE.TubeGeometry(pathCurve, 48, 0.035, 8, false), materials.orange));
-  pathPoints.forEach((point, index) => {
-    const marker = new THREE.Mesh(new THREE.SphereGeometry(0.16, 18, 12), materials.orange);
-    marker.position.copy(point).setY(0.18);
-    pathGroup.add(marker);
-    const gazeDirection = [
-      new THREE.Vector3(0.2, 0.15, -1),
-      new THREE.Vector3(1, 0.1, -0.3),
-      new THREE.Vector3(-0.15, 0.1, -1),
-    ][index].normalize();
-    pathGroup.add(new THREE.ArrowHelper(gazeDirection, point.clone().setY(0.35), 1.05, 0x63d8ff, 0.16, 0.08));
-  });
-  for (let index = 1; index < 12; index += 1) {
-    const sample = pathCurve.getPoint(index / 12);
-    const diamond = new THREE.Mesh(new THREE.OctahedronGeometry(0.065, 0), index < 6 ? materials.cyan : materials.orange);
-    diamond.position.copy(sample).setY(0.16);
-    pathGroup.add(diamond);
-  }
-
-  const addLimb = (parent, start, end, radius, material) => {
-    const vector = end.clone().sub(start);
-    const limb = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, vector.length(), 10), material);
-    limb.position.copy(start).add(end).multiplyScalar(0.5);
-    limb.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), vector.normalize());
-    parent.add(limb);
-  };
-  const person = new THREE.Group();
-  person.position.set(0.55, 0, 0.55);
-  const personMaterial = new THREE.MeshStandardMaterial({ color: 0x63d8ff, emissive: 0x176078, emissiveIntensity: 1.2, roughness: 0.3 });
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.15, 20, 14), personMaterial);
-  head.position.y = 1.72;
-  person.add(head);
-  addLimb(person, new THREE.Vector3(0, 1.5, 0), new THREE.Vector3(0, 0.78, 0), 0.085, personMaterial);
-  addLimb(person, new THREE.Vector3(0, 1.32, 0), new THREE.Vector3(-0.38, 0.88, 0.08), 0.045, personMaterial);
-  addLimb(person, new THREE.Vector3(0, 1.32, 0), new THREE.Vector3(0.38, 0.94, -0.06), 0.045, personMaterial);
-  addLimb(person, new THREE.Vector3(0, 0.78, 0), new THREE.Vector3(-0.24, 0.05, 0.08), 0.06, personMaterial);
-  addLimb(person, new THREE.Vector3(0, 0.78, 0), new THREE.Vector3(0.26, 0.05, -0.08), 0.06, personMaterial);
-  runtimeGroup.add(person);
-  const trackingRing = new THREE.Mesh(
-    new THREE.TorusGeometry(0.42, 0.025, 8, 42),
-    new THREE.MeshBasicMaterial({ color: 0x63d8ff, transparent: true, opacity: 0.9 }),
-  );
-  trackingRing.rotation.x = Math.PI / 2;
-  trackingRing.position.set(0.55, 0.04, 0.55);
-  runtimeGroup.add(trackingRing);
-
-  const anchors = new Map([
-    [host.querySelector(".camera-chip"), fixedCamera.position.clone().add(new THREE.Vector3(0, 0.25, 0))],
-    [host.querySelector(".object-chip"), new THREE.Vector3(-0.25, 0.75, 0.45)],
-    [host.querySelector(".zone-chip"), new THREE.Vector3(1.45, 2.95, 1.25)],
-    [host.querySelector(".path-chip"), pathPoints[1].clone().setY(0.55)],
-    [host.querySelector(".track-chip"), new THREE.Vector3(0.55, 2.05, 0.55)],
-  ]);
-
-  const positionCamera = () => {
-    camera.position.setFromSpherical(orbit).add(target);
-    camera.lookAt(target);
-  };
-
-  const updateLabels = () => {
-    const bounds = canvas.getBoundingClientRect();
-    anchors.forEach((anchor, element) => {
-      if (!element) return;
-      const projected = anchor.clone().project(camera);
-      const x = THREE.MathUtils.clamp((projected.x * 0.5 + 0.5) * bounds.width, 72, bounds.width - 72);
-      const y = THREE.MathUtils.clamp((-projected.y * 0.5 + 0.5) * bounds.height, 42, bounds.height - 30);
-      element.style.left = `${x}px`;
-      element.style.top = `${y}px`;
-      element.classList.toggle("behind-camera", projected.z < -1 || projected.z > 1);
-    });
-  };
-
-  const render = () => {
-    positionCamera();
-    renderer.render(scene, camera);
-    updateLabels();
-  };
-
-  const resize = () => {
-    const width = Math.max(host.clientWidth, 1);
-    const height = Math.max(host.clientHeight, 1);
-    renderer.setSize(width, height, false);
-    camera.aspect = width / height;
-    camera.updateProjectionMatrix();
-    render();
-  };
-
-  let activePointer = null;
-  let previousX = 0;
-  let previousY = 0;
-  canvas.addEventListener("pointerdown", (event) => {
-    activePointer = event.pointerId;
-    previousX = event.clientX;
-    previousY = event.clientY;
-    canvas.setPointerCapture(event.pointerId);
-    canvas.classList.add("is-orbiting");
-  });
-  canvas.addEventListener("pointermove", (event) => {
-    if (event.pointerId !== activePointer) return;
-    orbit.theta -= (event.clientX - previousX) * 0.006;
-    orbit.phi = THREE.MathUtils.clamp(orbit.phi + (event.clientY - previousY) * 0.006, 0.35, 1.42);
-    previousX = event.clientX;
-    previousY = event.clientY;
-    render();
-  });
-  const releasePointer = (event) => {
-    if (event.pointerId !== activePointer) return;
-    activePointer = null;
-    canvas.classList.remove("is-orbiting");
-  };
-  canvas.addEventListener("pointerup", releasePointer);
-  canvas.addEventListener("pointercancel", releasePointer);
-  canvas.addEventListener("wheel", (event) => {
-    event.preventDefault();
-    orbit.radius = THREE.MathUtils.clamp(orbit.radius + event.deltaY * 0.008, 7.4, 15.5);
-    render();
-  }, { passive: false });
-
-  new ResizeObserver(resize).observe(host);
-  resize();
-
-  return {
-    setMode(mode) {
-      layoutGroup.visible = mode === "layout";
-      pathGroup.visible = mode === "path";
-      runtimeGroup.visible = mode === "runtime";
-      cameraHelper.visible = mode !== "layout";
-      const readout = host.querySelector("[data-viewport-readout]");
-      if (readout) {
-        readout.textContent = {
-          layout: "SELECT · LOW TABLE · 1.20 × 0.70 × 0.45 M",
-          path: "PATH · 3 KEYFRAMES · 2.00 S",
-          runtime: "LIVE · TRACK 7 · LIVING OCCUPANCY 1",
-        }[mode];
-      }
-      render();
-    },
-  };
-};
-
-const createStaticThreeScene = (canvas, configure) => {
-  if (!canvas) return;
-  try {
-    const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, canvas });
-    renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.05;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    const scene = new THREE.Scene();
-    const camera = configure(scene);
-    const render = () => renderer.render(scene, camera);
-    const resize = () => {
-      const width = Math.max(canvas.clientWidth, 1);
-      const height = Math.max(canvas.clientHeight, 1);
-      renderer.setSize(width, height, false);
-      camera.aspect = width / height;
-      camera.updateProjectionMatrix();
-      render();
-    };
-    new ResizeObserver(resize).observe(canvas);
-    resize();
-  } catch (error) {
-    console.error("Unable to initialize a guide WebGL diagram", error);
-    canvas.hidden = true;
-  }
-};
-
-createStaticThreeScene(document.querySelector("[data-world-canvas]"), (scene) => {
-  scene.fog = new THREE.FogExp2(0x07101c, 0.045);
-  scene.add(new THREE.HemisphereLight(0xa9ecff, 0x07101c, 2.2));
-  const light = new THREE.DirectionalLight(0xffffff, 2.4);
-  light.position.set(5, 8, 6);
-  scene.add(light);
-  const grid = new THREE.GridHelper(11, 22, 0x4ac4e7, 0x174355);
-  scene.add(grid);
-  const authored = new THREE.MeshStandardMaterial({ color: 0x63d8ff, emissive: 0x113c4d, emissiveIntensity: 0.8, roughness: 0.38 });
-  const reconstructed = new THREE.MeshStandardMaterial({ color: 0x67e8ae, emissive: 0x123d31, emissiveIntensity: 0.65, transparent: true, opacity: 0.68, roughness: 0.5 });
-  const dynamic = new THREE.MeshStandardMaterial({ color: 0xffae5e, emissive: 0x54230d, emissiveIntensity: 0.8, roughness: 0.42 });
-  const box = (size, position, material) => {
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(...size), material);
-    mesh.position.set(...position);
-    scene.add(mesh);
-    mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(mesh.geometry), new THREE.LineBasicMaterial({ color: material.color, transparent: true, opacity: 0.9 })));
-    return mesh;
-  };
-  box([3.2, 1.5, 2.2], [-1.6, 0.75, 0.25], reconstructed);
-  box([2.5, 2.7, 2], [1.55, 1.35, -0.7], reconstructed);
-  const sheet = box([3.8, 0.05, 2.4], [0, 1.75, 0.25], authored);
-  sheet.material.transparent = true;
-  sheet.material.opacity = 0.58;
-  const doorPivot = new THREE.Group();
-  doorPivot.position.set(-0.15, 0, 1.35);
-  const door = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.85, 0.92), dynamic);
-  door.position.set(0, 0.925, 0.46);
-  doorPivot.rotation.y = -0.7;
-  doorPivot.add(door);
-  scene.add(doorPivot);
-  const zone = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.05, 1.4), new THREE.MeshBasicMaterial({ color: 0x63d8ff, transparent: true, opacity: 0.2 }));
-  zone.position.set(1.65, 0.08, 1.45);
-  scene.add(zone, new THREE.AxesHelper(1.5));
-  const fixedCamera = new THREE.PerspectiveCamera(52, 16 / 9, 0.2, 4.2);
-  fixedCamera.position.set(-3.3, 2.8, -2.5);
-  fixedCamera.lookAt(0, 1, 0);
-  fixedCamera.updateProjectionMatrix();
-  fixedCamera.updateMatrixWorld();
-  scene.add(new THREE.CameraHelper(fixedCamera));
-  const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 50);
-  camera.position.set(7.4, 6.2, 7.8);
-  camera.lookAt(0, 1, 0);
-  return camera;
-});
-
-createStaticThreeScene(document.querySelector("[data-principle-canvas]"), (scene) => {
-  scene.background = new THREE.Color(0x0b1422);
-  scene.add(new THREE.HemisphereLight(0xa9ecff, 0x07101c, 1.8));
-  const grid = new THREE.GridHelper(10, 20, 0x347d93, 0x173848);
-  scene.add(grid, new THREE.AxesHelper(4.2));
-  const levels = [
-    [0.65, 0x63d8ff, -0.35],
-    [1.85, 0xffae5e, 0.25],
-    [3.05, 0x67e8ae, -0.2],
-  ];
-  levels.forEach(([height, color, rotation]) => {
-    const surface = new THREE.Mesh(
-      new THREE.BoxGeometry(4.4, 0.055, 2.6),
-      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.24 }),
-    );
-    surface.position.set(0, height, 0);
-    surface.rotation.y = rotation;
-    surface.add(new THREE.LineSegments(new THREE.EdgesGeometry(surface.geometry), new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.95 })));
-    scene.add(surface);
-  });
-  const camera = new THREE.PerspectiveCamera(36, 1, 0.1, 50);
-  camera.position.set(7.5, 5.7, 8.2);
-  camera.lookAt(0, 1.65, 0);
-  return camera;
-});
-
 const editorWindow = document.querySelector(".editor-window");
 const editorScene = document.querySelector("#editor-scene");
 let editorThreeScene = null;
-try {
-  editorThreeScene = createEditorThreeScene(editorScene);
-} catch (error) {
-  console.error("Unable to initialize the editor WebGL scene", error);
-  if (editorScene) {
-    editorScene.querySelector("[data-editor-canvas]")?.setAttribute("hidden", "");
-    const fallback = editorScene.querySelector("[data-webgl-fallback]");
-    if (fallback) {
-      fallback.hidden = false;
-      fallback.querySelector("span").textContent =
-        "The 3D renderer could not initialize. The inspector remains usable.";
-    }
-  }
-  window.__lumenEditorWebglError = String(error?.stack || error);
-}
 const editorViewButtons = [
   ...document.querySelectorAll("[data-editor-view-button]"),
 ];
@@ -616,7 +449,7 @@ const editorInspectors = [
 ];
 const editorTourCopy = document.querySelector("[data-editor-tour-copy]");
 const editorTourDescriptions = {
-  layout: "Shape one selected object in a coherent room.",
+  layout: "Inspect the selected table and its axes.",
   path: "Author position, gaze, timing, and path density without edit overlays.",
   runtime: "Inspect live tracks, occupancy, and actual-versus-desired light state.",
 };
@@ -645,108 +478,95 @@ const activateEditorView = (button, moveFocus = false) => {
   if (moveFocus) button.focus();
 };
 
-editorViewButtons.forEach((button, index) => {
-  button.addEventListener("click", () => activateEditorView(button));
-  button.addEventListener("keydown", (event) => {
-    let next = index;
-    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
-      next = (index + 1) % editorViewButtons.length;
-    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
-      next = (index - 1 + editorViewButtons.length) % editorViewButtons.length;
-    } else if (event.key === "Home") {
-      next = 0;
-    } else if (event.key === "End") {
-      next = editorViewButtons.length - 1;
-    } else {
+function bindTabs(tabs, activate) {
+  tabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => activate(tab));
+    tab.addEventListener("keydown", (event) => {
+      const next = {
+        ArrowRight: index + 1, ArrowDown: index + 1,
+        ArrowLeft: index - 1, ArrowUp: index - 1,
+        Home: 0, End: tabs.length - 1,
+      }[event.key];
+      if (typeof next !== "number") return;
+      event.preventDefault();
+      activate(tabs[(next + tabs.length) % tabs.length], true);
+    });
+  });
+}
+bindTabs(scenarioTabs, activateScenario);
+bindTabs(editorViewButtons, activateEditorView);
+
+for (const button of all("[data-copy]")) {
+  const label = button.getAttribute("aria-label");
+  button.setAttribute("aria-live", "polite");
+  let reset;
+  button.addEventListener("click", async () => {
+    clearTimeout(reset);
+    try {
+      await navigator.clipboard.writeText(button.dataset.copy);
+      button.textContent = "Copied";
+      button.classList.add("copied");
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(button.nextElementSibling);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      button.textContent = "Selected";
+    }
+    button.setAttribute("aria-label", button.textContent);
+    reset = window.setTimeout(() => {
+      button.textContent = "Copy";
+      button.setAttribute("aria-label", label);
+      button.classList.remove("copied");
+    }, 1800);
+  });
+}
+
+// Only create a WebGL context when the corresponding diagram is requested.
+// The checklist, search, and inspectors keep working without a GPU.
+const geometry = $(".model-switch");
+const coverCanvas = $("[data-world-canvas]");
+geometry.hidden = false;
+let worldReady = false;
+geometry.addEventListener("click", async () => {
+  if (!worldReady) {
+    geometry.disabled = true;
+    try {
+      const models = await import("./models.js");
+      worldReady = models.drawWorld(coverCanvas);
+    } catch {
+      worldReady = false;
+    }
+    geometry.disabled = false;
+    if (!worldReady) {
+      geometry.hidden = true;
+      $(".model-label").textContent = "Geometry needs WebGL";
       return;
     }
-    event.preventDefault();
-    activateEditorView(editorViewButtons[next], true);
-  });
+  }
+  coverCanvas.hidden = !coverCanvas.hidden;
+  geometry.setAttribute("aria-pressed", String(!coverCanvas.hidden));
+  $(".model-label").textContent = coverCanvas.hidden ? "Sample home" : "Sample geometry";
 });
 
-editorThreeScene?.setMode("layout");
-
-const runTabs = [...document.querySelectorAll("[data-run-stage]")];
-const runPanels = [...document.querySelectorAll("[data-run-panel]")];
-const runChecks = [...document.querySelectorAll("[data-run-check]")];
-const runProgress = document.querySelector("[data-run-progress]");
-const runProgressLabel = document.querySelector("[data-run-progress-label]");
-const runStorageKey = "lumensight-local-runbook-v2";
-
-const activateRunStage = (tab, moveFocus = false) => {
-  const stage = tab.dataset.runStage;
-  runTabs.forEach((candidate) => {
-    const active = candidate === tab;
-    candidate.setAttribute("aria-selected", String(active));
-    candidate.tabIndex = active ? 0 : -1;
-  });
-  runPanels.forEach((panel) => {
-    panel.hidden = panel.dataset.runPanel !== stage;
-  });
-  if (moveFocus) tab.focus();
-};
-
-runTabs.forEach((tab, index) => {
-  tab.addEventListener("click", () => activateRunStage(tab));
-  tab.addEventListener("keydown", (event) => {
-    let next = index;
-    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
-      next = (index + 1) % runTabs.length;
-    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
-      next = (index - 1 + runTabs.length) % runTabs.length;
-    } else if (event.key === "Home") {
-      next = 0;
-    } else if (event.key === "End") {
-      next = runTabs.length - 1;
-    } else {
-      return;
+const diagrams = new IntersectionObserver(async (entries) => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    diagrams.unobserve(entry.target);
+    const editor = entry.target === editorScene;
+    try {
+      const models = await import("./models.js");
+      if (editor) {
+        editorThreeScene = models.createEditorThreeScene(editorScene);
+        editorThreeScene?.setMode(editorWindow.dataset.editorView);
+      } else if (!models.drawElevations(entry.target)) {
+        $(".principle-fallback").hidden = false;
+      }
+    } catch {
+      $(editor ? "[data-webgl-fallback]" : ".principle-fallback").hidden = false;
     }
-    event.preventDefault();
-    activateRunStage(runTabs[next], true);
-  });
-});
-
-const readRunProgress = () => {
-  try {
-    return new Set(JSON.parse(localStorage.getItem(runStorageKey) ?? "[]"));
-  } catch {
-    return new Set();
   }
-};
-
-const writeRunProgress = (completed) => {
-  try {
-    localStorage.setItem(runStorageKey, JSON.stringify([...completed]));
-  } catch {
-    // Progress remains useful for this visit when storage is unavailable.
-  }
-};
-
-const completedRunStages = readRunProgress();
-const renderRunProgress = () => {
-  runChecks.forEach((checkbox) => {
-    checkbox.checked = completedRunStages.has(checkbox.dataset.runCheck);
-  });
-  runTabs.forEach((tab) => {
-    tab.classList.toggle(
-      "is-complete",
-      completedRunStages.has(tab.dataset.runStage),
-    );
-  });
-  const count = completedRunStages.size;
-  const total = runChecks.length;
-  if (runProgress) runProgress.style.width = `${total ? (count / total) * 100 : 0}%`;
-  if (runProgressLabel) runProgressLabel.textContent = `${count} / ${total} complete`;
-};
-
-runChecks.forEach((checkbox) => {
-  checkbox.addEventListener("change", () => {
-    if (checkbox.checked) completedRunStages.add(checkbox.dataset.runCheck);
-    else completedRunStages.delete(checkbox.dataset.runCheck);
-    writeRunProgress(completedRunStages);
-    renderRunProgress();
-  });
 });
-
-renderRunProgress();
+diagrams.observe(editorScene);
+diagrams.observe($("[data-principle-canvas]"));

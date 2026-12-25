@@ -202,55 +202,35 @@ async function inspectTar(
   limits: RequiredWorldCacheLimits,
 ): Promise<void> {
   const budget = archiveBudget(limits);
-  let inspectionError: Error | undefined;
   await listTar({
     file: bundle,
     strict: true,
-    onentry: (entry) => {
-      if (entry.meta || inspectionError) return;
-      try {
-        assertTarFilesystemEntry(entry);
-        addArchiveEntry(budget, entry.path, entry.type === 'Directory', entry.size);
-      } catch (error) {
-        inspectionError =
-          error instanceof Error ? error : new Error('World archive inspection failed.');
-      }
+    onEntry: (entry) => {
+      assertTarFilesystemEntry(entry);
+      addArchiveEntry(budget, entry.path, entry.type === 'Directory', entry.size);
     },
   });
-  if (inspectionError) throw inspectionError;
   if (budget.entries === 0) {
     throw new Error('World snapshot archive is empty.');
   }
 }
 
 async function safeExtractTar(bundle: string, directory: string): Promise<void> {
-  let extractionError: Error | undefined;
   await extractTar({
     file: bundle,
     cwd: directory,
     strict: true,
     preservePaths: false,
     preserveOwner: false,
-    noChmod: true,
+    chmod: false,
     noMtime: true,
     unlink: false,
-    filter: (path, rawEntry) => {
-      if (extractionError) return false;
-      try {
-        validateArchivePath(path);
-        const entry = rawEntry as ReadEntry;
-        if (typeof entry.type === 'string' && !entry.meta) {
-          assertTarFilesystemEntry(entry);
-        }
-        return true;
-      } catch (error) {
-        extractionError =
-          error instanceof Error ? error : new Error('World archive extraction failed.');
-        return false;
-      }
+    filter: (path, entry) => {
+      validateArchivePath(path);
+      assertTarFilesystemEntry(entry);
+      return true;
     },
   });
-  if (extractionError) throw extractionError;
 }
 
 function assertTarFilesystemEntry(entry: ReadEntry): void {

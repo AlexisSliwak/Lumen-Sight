@@ -1,7 +1,7 @@
 # Protocol v2
 
 LumenSight 0.9.0 introduces a home-scoped protocol shared by the control plane,
-property edge, CLI, editor, and mobile app.
+property edge, desktop editor and mobile app.
 
 The authoritative interfaces are:
 
@@ -13,6 +13,12 @@ The authoritative interfaces are:
 
 Protocol transport is an adapter concern. Protobuf, Fastify, WebSocket, Redis,
 and network libraries are not dependencies of `lumen_core`.
+
+After editing `protocol/lumen_v2.proto`, run `pnpm run protocol:generate`
+from the repository root. The locked Buf and ts-proto packages generate the
+same TypeScript bindings in `shared/generated` and `edge/generated`. CI
+regenerates both and checks for drift. CMake generates the native bindings
+separately.
 
 ## Versioning and home scope
 
@@ -44,19 +50,20 @@ Their JSON bodies include `expected_config_revision` alongside, respectively,
 `lifecycle`, `enabled`, or `classification` plus
 `inferred_occupancy_eligible`. Outdoor inferred-occupancy eligibility, camera
 cloud consent, and activation require Owner access. Returning to `shadow` is
-also an Owner lifecycle mutation. CLI/mobile clients obtain the revision from
+also an Owner lifecycle mutation. Desktop and mobile clients read the revision from
 the current home snapshot; direct API clients must do the same.
 
-Every mutation carries a cryptographically random `Idempotency-Key`. Reusing a
-key with the same request returns the recorded result. Reusing it for different
-content is rejected.
+For replayable home mutations, send a fresh random `Idempotency-Key`.
+Reusing a key with the same request returns the recorded result. Reusing it
+for different content is rejected. Account proof, session and deletion routes
+have separate checks described below.
 
 ## HTTPS API
 
 The JSON/OpenAPI surface covers:
 
-- registration, password/TOTP/recovery login, refresh, logout, and CLI device
-  authorization;
+- registration, password/TOTP/recovery login, refresh, logout, desktop device
+  authorization, account review, data export, session revocation and deletion;
 - household invitations and roles;
 - home catalog, lifecycle, and runtime snapshots;
 - edge pairing and lease status;
@@ -128,23 +135,54 @@ Access tokens are short-lived bearer tokens. Refresh tokens rotate; only their
 hashes persist server-side. Logging out or revoking a session blocks later
 refresh and live-stream authentication.
 
-CLI login uses device authorization:
+The editor supports direct sign-in and **Account → Use browser**. For
+browser authorization, all routes below use the `/api/v2` prefix.
 
 1. `POST /auth/device/start` returns an opaque device code, short user code,
    verification URI, expiry, and polling interval.
 2. The browser signs in with password plus TOTP/recovery code and approves the
    user code.
-3. The CLI polls `POST /auth/device/token`.
-4. Tokens are stored in the per-user protected session file, never argv.
+3. The editor polls `POST /auth/device/token` until approval or expiry.
+4. The editor saves its own protected session. Credentials stay out of process
+   arguments and project files.
 
 Owner setup requires TOTP verification. Recovery codes are single-use. Owner,
 Manager, and Viewer authorization uses one matrix across HTTPS and WebSocket
 operations.
 
+### Personal data and sessions
+
+- `GET /auth/account` returns the signed-in user's ID, email, creation date,
+  active sessions, household roles, properties and deletion outcomes. `review`
+  identifies the impact shown in the confirmation step.
+- `GET /auth/export` returns `id`, `review`, up to 500 activity entries
+  (`action`, `occurred_at`, `home_id`) and a `before` cursor. Send it as
+  `?before=...` until the response has a null cursor. Restart if the ID or
+  review changes, or the server returns `409 export_changed`. The clients
+  combine these fields with the overview for the personal export. It omits
+  credentials, unfiltered audit payloads and property contents.
+- `POST /auth/sessions/revoke` takes `session_id` for a different session
+  belonging to this account. Revocation blocks refresh and closes its live
+  connections. Use logout for the current session. Local phone capture access
+  is a separate edge grant.
+- `POST /auth/account/delete` requires `email`, `password`, a fresh TOTP or
+  recovery `code` and the current `review`. Refresh the impact on
+  `409 account_changed`. An outcome of `leave` removes the membership,
+  while `remove` deletes the sole member's household and its properties.
+  A `release` or `transfer` blocks deletion. Release paired edges in private
+  households or arrange another Owner in shared households. A successful
+  deletion invalidates the account's sessions.
+
+To arrange another Owner, send an invitation with `email` and `role: "owner"`
+to `POST /households/{household_id}/invitations`. The recipient signs in and
+posts `invitation_code` and `accept_ownership: true` to
+`/invitations/accept`. A repeat invitation alone leaves an existing member's
+role unchanged. Review the updated household before deleting an account.
+
 ## Edge claim
 
-`lumen edge pair` creates a single-use, expiring code for one home. The edge
-creates or loads an Ed25519 key pair and signs:
+**Property edge → Generate edge code** creates a single-use, expiring code
+for one home. The edge creates or loads an Ed25519 key pair and signs
 
 ```text
 lumensight-edge-claim-v2\0<pairing-code>\0<version>\0<architecture>
@@ -171,46 +209,28 @@ the credential, close its socket, and permit a new pairing.
 
 ## Local edge administration and phone claim
 
-The cloud access token does not grant access to physical camera credentials or
-mapping frames. An Owner's CLI installation establishes a separate local
-binding:
+An Owner chooses **Property edge → Bind local edge** and supplies the
+edge's trusted HTTPS origin and administrator token. The editor first
+verifies cloud access for the selected `home_id`, then authenticates
+`GET /api/v2/homes` on the edge and rejects a home mismatch. Only the
+normalized origin and home-scoped token enter the protected local binding.
+The operating-system credential provider unseals it for managed editing.
+Private pipes keep credentials out of process arguments, URLs, projects and
+diagnostics. A cloud token alone cannot access physical camera credentials
+or mapping frames.
 
-```text
-lumen edge connect-local --token-stdin --home <home_id> \
-  --endpoint https://edge.home.arpa:7341 < /secure/edge-admin-token
-```
+**Connect Home Assistant** sends `base_url` and `access_token` with an
+idempotency key to `PUT /api/v2/homes/{home_id}/home-assistant` on that
+edge. The edge validates authentication and the state API before atomically
+replacing the encrypted secret. Both the response and `GET` on this route
+return redacted status. The control plane receives neither credential.
 
-The edge administrator bearer token is read from `LUMEN_EDGE_LOCAL_TOKEN` or
-piped stdin. The CLI first verifies its cloud authorization for `home_id`, then
-authenticates `GET /api/v2/homes` on the edge and rejects a home mismatch.
-Only the normalized HTTPS origin and home-scoped token enter its
-permission-restricted session. Machine-readable output omits the token.
-The native editor reads this same selected-home binding only after the
-operating-system credential provider unseals the session. Local tokens are
-passed to the HTTPS client through a private stdin pipe, never argv, URLs,
-projects, or diagnostics.
-
-Home Assistant onboarding uses that same local administrator binding:
-
-```text
-lumen edge home-assistant --config-stdin --home <home_id> \
-  < /secure/ha.json
-```
-
-The stdin object contains exactly `base_url` and `access_token`. The CLI sends
-it to `PUT /api/v2/homes/{home_id}/home-assistant` on the local edge with an
-idempotency key. The edge validates authentication and the state API before
-atomically replacing its encrypted secret. The response and optional `--json`
-output are redacted connection status; neither credential is returned.
-`GET` on the same route returns only that redacted status. The control plane
-never receives either local request.
-
-`lumen lights candidates --home <home_id>` reads
-`GET /api/v2/homes/{home_id}/lights/candidates` from that bound edge. It
+**Lights → Choose Home Assistant lights** reads
+`GET /api/v2/homes/{home_id}/lights/candidates` from the bound edge. It
 returns sanitized entity ID, name, reported state, connectivity, and
 observation time plus a five-minute Ed25519 selection attestation and never
-creates a fixture. The CLI hides the attestation from ordinary output and
-passes it only when `lights add` names that exact entity. The control plane
+creates a fixture. The editor keeps the attestation private and passes it
+only for the entity chosen with **Add fixture**. The control plane
 checks the signature against the active edge, home, entity, state, and expiry
 before creating an unassigned, unmanaged fixture. Home creation rejects
 non-empty `initial_lights`.
@@ -221,28 +241,23 @@ world, require a confirmed authored `LightZone`, and require the fixture and
 zone records to reference each other. A missing, unconfirmed, or one-sided
 mapping returns `invalid_light_topology`.
 
-Fixed-camera connection then uses:
-
-```text
-lumen cameras connect <camera_id> --home <home_id> --source-stdin
-```
-
-The camera ID is the authored world ID. If it is missing from the home catalog,
-the CLI first registers that ID plus a display name, inferred ONVIF/RTSP kind,
+**Cameras → Bind authored camera** takes the authored world ID. If that ID
+is missing from the home catalog, the editor registers it with a display name,
+inferred ONVIF/RTSP kind,
 and T/S/manual profile through the cloud configuration API. The control plane
 sends a catalog sync, not a credential-bearing connect command. Binding the
 private source on the edge does not independently advance
 `config_revision`; the cloud catalog mutation owns that revision.
 
-Stdin is one bounded JSON object containing `source_address` and optional
+The editor builds a bounded object containing `source_address` and optional
 `username`, `password`, and `profile_token`. It goes directly to
 `POST /api/v2/homes/{home_id}/cameras/connect` on the bound edge. The result
 contains sanitized camera metadata, edge origin, and connection state, never
 the source object.
 
-For a phone, the Owner-only
-`lumen edge mobile-pair --home <home_id>` creates an expiring single-use code
-and prints the advertised edge endpoint plus the edge fingerprint. The phone
+For a phone, **Property edge → Pair a phone** lets an Owner request an
+expiring single-use code and displays the advertised edge endpoint and
+fingerprint. The phone
 generates or loads an Ed25519 key and requests a challenge with the code, home,
 and public key. It signs:
 
@@ -388,8 +403,9 @@ per-home HTTPS endpoint and bearer token from device-secure storage.
 POST /api/v2/homes/{home_id}/captures/{capture_id}/start
 ```
 
-The durable edge record returns the current `next_sequence`, allowing a phone
-to resume after either process restarts.
+The edge returns the pass state and acknowledged chunks. The phone resumes
+from its journal after either process restarts. Starting an already completed
+pass returns its completed state while the receipt is retained.
 
 ### Frame and chunk identity
 
@@ -433,9 +449,17 @@ POST .../{capture_id}/finish
 POST .../{capture_id}/cancel
 ```
 
-Cancellation removes the local encrypted payload. Backpressure is bounded by
-the advertised session and client batch limits; a synthetic preview is never
-reported as a live capture.
+The phone sends `capture_id` and `final_sequence` (the next sequence after
+the last frame). The edge checks that the sequences start at zero without
+gaps and returns `home_id`, `capture_id`, `state: complete` and
+`final_sequence`. For older edges the phone can verify the ordered
+`acknowledged` list instead. After reconstruction, the edge atomically
+replaces the pass and frames with a time-limited receipt. Repeating
+`finish` for that property returns the receipt without rerunning
+reconstruction. An expired or unknown pass cannot confirm completion.
+
+Cancelling a pass requests edge cancellation. A confirmed local discard
+from **Saved mapping passes** deletes only the phone's copy.
 
 ## Preview batches
 

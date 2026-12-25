@@ -456,13 +456,15 @@ Use separate `expect` lines to assert two lights at the same timestamp.
   centers so a narrow center obstruction cannot hide the exposed remainder.
   `scenarios/08_person_zone_visibility.sim` also verifies multi-person union.
 - Path transport: combine `person_path` and `waypoint` declarations with
-  playback controls and exact pose assertions.
+  playback controls and exact pose assertions. The ninth scenario also steps
+  past the route endpoint and scrubs back to the starting pose.
 - Path visibility: `scenarios/10_person_path_visibility.sim` demonstrates
   camera election, mirror rejection, frame-local carving, deadline
-  cancellation, and independently looping person paths.
-- Console boundary: `scenarios/11_console_test_contract.sim` is the small,
-  fast fixture proving that CLI polling, installer handoff, and filesystem
-  access cannot affect deterministic visibility behavior.
+  cancellation, independently looping person paths, and restoration of a
+  pending off delay when seeking backward.
+- Desktop controls. `scenarios/11_desktop_control_contract.sim` keeps the
+  off-deadline contract independent of live views, update checks and installer handoff.
+  The desktop integration tests exercise the corresponding service boundary.
 - Graphics policy: `scenarios/12_editor_graphics_preferences.sim` uses mocked
   integrated and discrete adapters to verify deterministic ranking, stale UUID
   fallback, presentation/MSAA/frame normalization, the Performance preset, and

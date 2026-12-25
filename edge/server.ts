@@ -653,6 +653,26 @@ export class EdgeApi {
         toWire(this.#options.captures.start(captureId, homeId)),
       );
     }
+    if (method === 'POST' && tail[1] === 'finish') {
+      const body = request.headers['transfer-encoding'] || Number(request.headers['content-length']) > 0
+        ? await this.#jsonBody(request) : {};
+      const completed = this.#options.captures.completion(captureId);
+      const receipt = completed?.homeId === homeId ? completed : undefined;
+      const current = receipt ?? this.#captureForHome(captureId, homeId);
+      const finalSequence = receipt?.finalSequence ?? current.acknowledged.length;
+      if ((body.capture_id !== undefined && body.capture_id !== captureId) ||
+          (body.final_sequence !== undefined && (body.final_sequence !== finalSequence ||
+            current.acknowledged.some((frame, index) => frame.frameSequence !== index)))) {
+        throw new HttpError(409, 'capture_mismatch', 'The pass does not match the uploaded frames.');
+      }
+      if (receipt) return json(response, 200, toWire(receipt));
+      const capture = this.#options.captures.finish(captureId);
+      const reconstruction = await this.#options.captureProcessor?.finish(homeId, captureId);
+      return json(response, 200, toWire({
+        ...capture, finalSequence,
+        ...(reconstruction ? {reconstruction} : {}),
+      }));
+    }
     const capture = this.#captureForHome(captureId, homeId);
     if (method === 'GET' && tail.length === 1) {
       return json(response, 200, toWire(capture));
@@ -704,19 +724,10 @@ export class EdgeApi {
       });
       return json(response, 200, {
         ...toWire(acknowledgement) as Record<string, unknown>,
+        home_id: homeId,
         sequence: acknowledgement.frameSequence,
         chunk_hashes: acknowledgement.chunkSha256,
       });
-    }
-    if (method === 'POST' && tail[1] === 'finish') {
-      const capture = this.#options.captures.finish(captureId);
-      const reconstruction = this.#options.captureProcessor
-        ? await this.#options.captureProcessor.finish(homeId, captureId)
-        : undefined;
-      return json(response, 200, toWire({
-        ...capture,
-        ...(reconstruction ? {reconstruction} : {}),
-      }));
     }
     if (method === 'POST' && tail[1] === 'cancel') {
       return json(response, 200, toWire(this.#options.captures.cancel(captureId)));

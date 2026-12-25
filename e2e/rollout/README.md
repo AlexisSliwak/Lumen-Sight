@@ -1,27 +1,27 @@
 # Rollout end-to-end test
 
-This is the deterministic release-level integration test for the managed-home
-stack. Run it from the repository root:
+Run the managed-home integration test from the repository root with Node 24,
+pnpm 11 and Docker Compose available.
 
-```text
+```bash
 pnpm run test:e2e:rollout
 ```
 
-The command builds a separate Compose project. It does not use the development
-or production Compose volumes. The project contains the real control-plane
-image plus PostgreSQL, Redis, MinIO, bucket initialization, and a purpose-built
-simulated property adapter. No model weights, cameras, Home Assistant instance,
-or physical lights are required.
+The command builds a separate Compose project with its own test volumes. It
+runs the control plane, PostgreSQL, Redis and a simulated property adapter.
+The same digest-pinned Silo image provides the S3-compatible storage service
+and creates the test bucket. No model weights, cameras, Home Assistant
+instance or physical lights are required.
 
 The three phases verify:
 
 1. registration with Owner TOTP, creation and isolation of two homes, a single
    active edge claim, explicit selection of one edge-attested Home Assistant
    light, camera binding and calibration, owner cloud-inference consent, and a
-   content-addressed world round trip through MinIO;
+   content-addressed world round trip through Silo;
 2. a portal crossing followed by blind-section occupancy, zone demand, and
    actual/desired light telemetry over the binary edge protocol;
-3. identical home-scoped state through the production CLI control-plane client
+3. identical home-scoped state through the desktop editor's control-plane client
    and two independent binary-protobuf consumers representing mobile and the
    editor;
 4. a stopped control plane, encrypted offline edge outbox creation, a fresh

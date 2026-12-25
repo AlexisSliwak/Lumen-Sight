@@ -1,26 +1,18 @@
 plugins {
     id "com.android.application"
-    id "kotlin-android"
     id "dev.flutter.flutter-gradle-plugin"
 }
 
 def releaseSigning = [
-    storeFile: System.getenv("LUMEN_ANDROID_KEYSTORE_PATH"),
-    storePassword: System.getenv("LUMEN_ANDROID_KEYSTORE_PASSWORD"),
-    keyAlias: System.getenv("LUMEN_ANDROID_KEY_ALIAS"),
-    keyPassword: System.getenv("LUMEN_ANDROID_KEY_PASSWORD"),
+    storeFile: providers.environmentVariable("LUMEN_ANDROID_KEYSTORE_PATH").orNull,
+    storePassword: providers.environmentVariable("LUMEN_ANDROID_KEYSTORE_PASSWORD").orNull,
+    keyAlias: providers.environmentVariable("LUMEN_ANDROID_KEY_ALIAS").orNull,
+    keyPassword: providers.environmentVariable("LUMEN_ANDROID_KEY_PASSWORD").orNull,
 ]
-def releaseSigningValues = releaseSigning.values()
-def hasReleaseSigning = releaseSigningValues.every { value ->
-    value != null && !value.trim().isEmpty()
-}
-if (!hasReleaseSigning && releaseSigningValues.any { value ->
-    value != null && !value.trim().isEmpty()
-}) {
-    throw new GradleException(
-        "Android release signing is only partially configured. Set all " +
-        "LUMEN_ANDROID_KEYSTORE_* variables."
-    )
+def supplied = releaseSigning.values().count { it?.trim() }
+def hasReleaseSigning = supplied == releaseSigning.size()
+if (supplied && !hasReleaseSigning) {
+    throw new GradleException("Android release signing is only partially configured. See mobile/README.md.")
 }
 
 android {
@@ -31,10 +23,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_17
     }
 
     defaultConfig {
@@ -61,8 +49,8 @@ android {
     }
 
     signingConfigs {
-        if (hasReleaseSigning) {
-            release {
+        release {
+            if (hasReleaseSigning) {
                 storeFile = file(releaseSigning.storeFile)
                 storePassword = releaseSigning.storePassword
                 keyAlias = releaseSigning.keyAlias
@@ -73,22 +61,28 @@ android {
 
     buildTypes {
         release {
-            if (hasReleaseSigning) {
-                signingConfig = signingConfigs.release
-            }
+            signingConfig = signingConfigs.release
         }
     }
 }
 
-gradle.taskGraph.whenReady { graph ->
-    def releaseRequested = graph.allTasks.any { task ->
-        task.name.toLowerCase().contains("release")
+// Reject unsigned packaging even on a dry run. Debug builds and tests
+// need no release key, including when dependencies have release variants.
+if (!hasReleaseSigning) {
+    gradle.taskGraph.whenReady { graph ->
+        if (graph.allTasks.any { task ->
+            task.project == project && task.name in [
+                "assembleRelease", "bundleRelease", "packageRelease", "signReleaseBundle"
+            ]
+        }) {
+            throw new GradleException("Android release signing is required. See mobile/README.md.")
+        }
     }
-    if (releaseRequested && !hasReleaseSigning) {
-        throw new GradleException(
-            "Android release signing is required. The packaging environment " +
-            "must set all LUMEN_ANDROID_KEYSTORE_* variables."
-        )
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
 }
 

@@ -22,7 +22,7 @@ function Invoke-Checked {
 try {
     Write-Warning (
         "verify.ps1 is a developer verification entry point. " +
-        "The installed Lumen CLI does not contain or invoke this workflow.")
+        "The installed desktop application does not contain or invoke this workflow.")
 
     Invoke-Checked {
         & (Join-Path $PSScriptRoot "activate.ps1") `
@@ -39,8 +39,8 @@ try {
         & ctest --test-dir $Build -C $Configuration --output-on-failure
     } "Native or scenario tests failed"
 
-    Invoke-Checked { & pnpm --dir $Root run typecheck } "CLI typecheck failed"
-    Invoke-Checked { & pnpm --dir $Root test } "CLI tests failed"
+    Invoke-Checked { & pnpm --dir $Root run typecheck } "Desktop typecheck failed"
+    Invoke-Checked { & pnpm --dir $Root test } "Desktop tests failed"
     Invoke-Checked { & pnpm --dir $Edge run typecheck } "Edge typecheck failed"
     Invoke-Checked { & pnpm --dir $Edge test } "Edge tests failed"
     Invoke-Checked {

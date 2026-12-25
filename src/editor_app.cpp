@@ -1,5 +1,7 @@
 #include "lumen/editor_app.hpp"
 
+#include "detail/filesystem_path.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cctype>
@@ -19,19 +21,19 @@ namespace {
 
 constexpr EditorRgba kStructure{91, 132, 163, 255};
 constexpr EditorRgba kFurniture{90, 155, 151, 255};
-constexpr EditorRgba kDoor{64, 190, 184, 255};
+constexpr EditorRgba kDoor{189, 143, 96, 255};
 constexpr EditorRgba kWindow{99, 216, 255, 190};
 constexpr EditorRgba kMirror{144, 180, 214, 210};
-constexpr EditorRgba kCamera{255, 174, 94, 255};
-constexpr EditorRgba kPerson{103, 232, 174, 255};
-constexpr EditorRgba kZoneOff{57, 113, 137, 150};
-constexpr EditorRgba kZoneOn{255, 190, 61, 210};
-constexpr EditorRgba kZoneOnEdge{255, 222, 112, 255};
-constexpr EditorRgba kZonePending{245, 155, 61, 205};
+constexpr EditorRgba kCamera{138, 191, 255, 255};
+constexpr EditorRgba kPerson{125, 255, 210, 255};
+constexpr EditorRgba kZoneOff{105, 160, 193, 28};
+constexpr EditorRgba kZoneOn{255, 177, 60, 58};
+constexpr EditorRgba kZoneOnEdge{255, 194, 100, 255};
+constexpr EditorRgba kZonePending{245, 155, 61, 42};
 constexpr EditorRgba kSelected{255, 174, 94, 255};
 constexpr EditorRgba kSelectedFace{224, 124, 48, 255};
-constexpr EditorRgba kEdge{34, 54, 73, 255};
-constexpr EditorRgba kGrid{39, 58, 75, 255};
+constexpr EditorRgba kEdge{43, 45, 49, 255};
+constexpr EditorRgba kGrid{39, 42, 48, 255};
 constexpr EditorRgba kAxisX{244, 104, 116, 255};
 constexpr EditorRgba kAxisY{103, 232, 174, 255};
 constexpr EditorRgba kAxisZ{90, 150, 255, 255};
@@ -59,7 +61,25 @@ Vec3 crossProduct(const Vec3& left, const Vec3& right) {
     };
 }
 
+const Aabb* singleFloor(const SpatialWorld& world) {
+    const Aabb* floor = nullptr;
+    for (const auto& [id, entity] : world.entities) {
+        if (!entity.active || entity.editorType != "floor") continue;
+        if (floor) return nullptr;
+        floor = &entity.closedBounds;
+    }
+    return floor;
+}
+
+bool isWall(const SpatialEntity& entity) {
+    return entity.editorType == "wall" || entity.editorType.ends_with(" wall");
+}
+
 EditorRgba entityColor(const SpatialEntity& entity) {
+    if (entity.editorType == "floor") return {111, 107, 101, 255};
+    if (isWall(entity) || entity.editorType == "ceiling") {
+        return {220, 210, 195, 255};
+    }
     switch (entity.kind) {
     case EntityKind::HingedDoor:
     case EntityKind::SlidingPanel:
@@ -375,6 +395,8 @@ void appendPersonPathPlot(
             1.0F,
             marker,
             label.str(),
+            {},
+            true,
         });
     }
 }
@@ -511,7 +533,10 @@ void appendMesh(
     EditorRgba color,
     bool objectSelected,
     bool fillDerivedFaces,
-    const std::vector<std::uint16_t>& selectedVertices) {
+    const std::vector<std::uint16_t>& selectedVertices,
+    const SpatialEntity* material = nullptr) {
+    const bool wall = material && isWall(*material);
+    const bool zone = material && material->kind == EntityKind::LightZone;
     const EditorDerivedSelection derived =
         deriveMeshSelection(mesh, selectedVertices);
     for (std::size_t faceIndex = 0;
@@ -540,15 +565,28 @@ void appendMesh(
         const EditorRgba faceColor = shade(
             faceSelected ? kSelectedFace : color,
             directional);
+        // Give walls a darker base and keep the top of a light volume
+        // transparent enough to see through when looking down into it.
+        const auto vertex = [&](std::uint16_t i) {
+            const Vec3& position = mesh.vertices[i];
+            EditorRgba tint = faceColor;
+            if (!faceSelected && (wall || zone)) {
+                const Aabb& bounds = material->closedBounds;
+                const double level = std::clamp(
+                    (position.y - bounds.min.y)
+                        / std::max(1e-6, bounds.max.y - bounds.min.y),
+                    0.0, 1.0);
+                if (wall) tint = shade(faceColor, 0.58 + 0.54 * level);
+                if (zone) {
+                    tint.a = static_cast<std::uint8_t>(
+                        faceColor.a * (1.55 - 1.22 * level));
+                }
+            }
+            return sceneVertex(position, frame.cameraOrigin, tint);
+        };
         for (std::size_t index = 1; index + 1 < face.size(); ++index) {
             frame.triangles.push_back({{
-                sceneVertex(
-                    mesh.vertices[face[0]], frame.cameraOrigin, faceColor),
-                sceneVertex(
-                    mesh.vertices[face[index]], frame.cameraOrigin, faceColor),
-                sceneVertex(
-                    mesh.vertices[face[index + 1]],
-                    frame.cameraOrigin, faceColor),
+                vertex(face[0]), vertex(face[index]), vertex(face[index + 1]),
             }});
         }
     }
@@ -749,12 +787,14 @@ std::uint32_t packEditorRgba(EditorRgba color) {
 }
 
 EditorApplication::EditorApplication()
-    : EditorApplication(defaultEditorHome()) {}
+    : EditorApplication(defaultEditorHome()) {
+    demoWorld_ = store_.snapshot().world;
+}
 
 EditorApplication::EditorApplication(SpatialWorld initialWorld)
     : store_(std::move(initialWorld)),
       editor_(store_),
-      savedRevision_(store_.snapshot().revision) {}
+      savedWorld_(store_.snapshot().world) {}
 
 EditorSession& EditorApplication::session() {
     return editor_;
@@ -785,24 +825,37 @@ EditorApplication::legacyImportSource() const {
     return legacyImportSource_;
 }
 
+bool DraftSchedule::due(const WorldSnapshot& snapshot, std::uint64_t nowMs) {
+    if (!snapshot.world || submitted_.lock() == snapshot.world) {
+        firstChange_.reset();
+        observed_.reset();
+        return false;
+    }
+    if (!firstChange_ || nowMs < changedAt_) firstChange_ = nowMs;
+    if (observed_.lock() != snapshot.world || nowMs < changedAt_) {
+        observed_ = snapshot.world;
+        changedAt_ = nowMs;
+    }
+    if (nowMs - changedAt_ < 3000 && nowMs - *firstChange_ < 30000) return false;
+    submitted_ = snapshot.world;
+    firstChange_.reset();
+    return true;
+}
+
 bool EditorApplication::dirty() const {
-    return store_.snapshot().revision != savedRevision_;
+    return store_.snapshot().world != savedWorld_;
 }
 
 std::string EditorApplication::windowTitle() const {
     std::ostringstream title;
-    title << "Light Engine - Spatial Twin Editor - ";
+    title << "LumenSight Editor - ";
     if (managedTarget_) {
         title << managedTarget_->homeId;
     } else if (projectPath_.empty()) {
-        title << "Default Home";
+        title << (isRecoveredDraft() ? "Recovered draft" : "Demo home");
     } else {
         try {
-            const std::u8string filename =
-                projectPath_.filename().u8string();
-            title.write(
-                reinterpret_cast<const char*>(filename.data()),
-                static_cast<std::streamsize>(filename.size()));
+            title << detail::pathToUtf8(projectPath_.filename());
         } catch (const std::filesystem::filesystem_error&) {
             title << "Layout";
         }
@@ -942,6 +995,8 @@ void EditorApplication::setRuntimeConnectivity(
 
 void EditorApplication::newDefaultHome() {
     store_.reset(defaultEditorHome());
+    demoWorld_ = store_.snapshot().world;
+    cutawayEnabled_ = false;
     editor_.worldReloaded();
     lightingEngine_.reset();
     lightingWorldRevision_ =
@@ -950,9 +1005,36 @@ void EditorApplication::newDefaultHome() {
     lightingStates_.clear();
     projectPath_.clear();
     legacyImportSource_.reset();
-    savedRevision_ = store_.snapshot().revision;
+    savedWorld_ = store_.snapshot().world;
     lastError_.clear();
     clearInput();
+    invalidateRenderFrame();
+}
+
+bool EditorApplication::canAddSampleWalk() const {
+    return !managed() && projectPath_.empty()
+        && demoWorld_.lock() == store_.snapshot().world;
+}
+
+void EditorApplication::addSampleWalk() {
+    if (!canAddSampleWalk()) return;
+    // The sample person's anchor is at the origin. The walk turns away
+    // from the light and then re-enters the zone from the front door.
+    PersonPath walk;
+    walk.keyframes = {
+        {0, {}, {1.0, 0.0, 0.15}},
+        {2'000'000'000LL, {-1.3, 0.0, 1.6}, {-1.0, 0.0, 0.1}},
+        {7'000'000'000LL, {-1.6, 0.0, -0.25}, {-1.0, 0.0, -0.2}},
+        {12'000'000'000LL, {-0.9, 0.0, -2.05}, {0.1, 0.0, -1.0}},
+        {14'000'000'000LL, {1.5, 0.0, -1.7}, {1.0, 0.0, 0.2}},
+        {16'000'000'000LL, {2.1, 0.0, 0.9}, {0.0, 0.0, 1.0}},
+    };
+    for (auto& key : walk.keyframes) {
+        key.gazeDirection = normalized(key.gazeDirection);
+    }
+    editor_.setPersonPath("detected-person", std::move(walk));
+    editor_.setSelection("detected-person");
+    editor_.resetSimulation();
     invalidateRenderFrame();
 }
 
@@ -963,26 +1045,21 @@ bool EditorApplication::openProject(const std::filesystem::path& path) {
         const std::uint32_t schema =
             WorldProjectStore::schemaVersion(path);
         if (schema < 3U) {
-            const std::filesystem::path parent =
-                path.parent_path();
-            const std::string extension =
-                path.extension().string();
-            const std::string base = extension.empty()
-                ? path.filename().string()
-                : path.stem().string();
+            const auto base = path.parent_path() / path.stem();
+            const auto extension = path.extension();
             std::size_t suffix = 1;
             do {
                 const std::string discriminator =
                     suffix == 1
                     ? "-v3"
                     : "-v3-" + std::to_string(suffix);
-                openedPath = parent
-                    / (base + discriminator + extension);
+                openedPath = detail::withSuffix(base, discriminator);
+                openedPath += extension;
                 ++suffix;
             } while (
                 std::filesystem::exists(openedPath)
                 || std::filesystem::exists(
-                    openedPath.string() + ".importing"));
+                    detail::withSuffix(openedPath, ".importing")));
             WorldProjectStore::importAsV3(path, openedPath);
             importedFrom = path;
         }
@@ -995,8 +1072,9 @@ bool EditorApplication::openProject(const std::filesystem::path& path) {
         lightingTimeNs_ = -1;
         lightingStates_.clear();
         projectPath_ = std::move(openedPath);
+        cutawayEnabled_ = false;
         legacyImportSource_ = std::move(importedFrom);
-        savedRevision_ = store_.snapshot().revision;
+        savedWorld_ = store_.snapshot().world;
         lastError_.clear();
         clearInput();
         invalidateRenderFrame();
@@ -1005,6 +1083,36 @@ bool EditorApplication::openProject(const std::filesystem::path& path) {
         lastError_ = error.what();
         return false;
     }
+}
+
+bool EditorApplication::saveDraft(
+    const std::filesystem::path& path) {
+    try {
+        if (!projectPath_.empty()
+            && std::filesystem::exists(path)
+            && std::filesystem::equivalent(projectPath_, path)) {
+            throw std::runtime_error(
+                "Choose a separate draft outside the saved property.");
+        }
+        WorldProjectStore::save(path, store_.snapshot());
+        lastError_.clear();
+        return true;
+    } catch (const std::exception& error) {
+        lastError_ = error.what();
+        return false;
+    }
+}
+
+bool EditorApplication::recoverDraft(const std::filesystem::path& path) {
+    if (managed()) {
+        lastError_ = "Open the local editor to recover a separate draft.";
+        return false;
+    }
+    if (!openProject(path)) return false;
+    projectPath_.clear();
+    savedWorld_.reset();
+    legacyImportSource_.reset();
+    return true;
 }
 
 bool EditorApplication::saveProject() {
@@ -1021,7 +1129,7 @@ bool EditorApplication::saveProjectAs(
         WorldProjectStore::save(path, store_.snapshot());
         projectPath_ = path;
         legacyImportSource_.reset();
-        savedRevision_ = store_.snapshot().revision;
+        savedWorld_ = store_.snapshot().world;
         lastError_.clear();
         return true;
     } catch (const std::exception& error) {
@@ -1041,7 +1149,7 @@ void EditorApplication::acceptManagedSave(
             "Managed editor cache path must not be empty");
     }
     projectPath_ = cachedProjectPath;
-    savedRevision_ = store_.snapshot().revision;
+    savedWorld_ = store_.snapshot().world;
     managedWorldReloadRequired_ = false;
     lastError_.clear();
 }
@@ -1173,10 +1281,73 @@ std::pair<Vec3, Vec3> EditorApplication::viewportRay(
     return {camera.position, direction};
 }
 
+void EditorApplication::setCutawayEnabled(bool enabled) {
+    if (enabled == cutawayEnabled_) return;
+    cutawayEnabled_ = enabled;
+    invalidateRenderFrame();
+}
+
+bool EditorApplication::cutawayEnabled() const {
+    return cutawayEnabled_;
+}
+
+std::set<std::string> EditorApplication::cutawayObjects() const {
+    std::set<std::string> result;
+    if (!cutawayEnabled_) return result;
+
+    // Require one explicit floor. Inferring a perimeter from a scan, a room
+    // partition or several storeys could remove geometry inside the home.
+    const WorldSnapshot current = store_.snapshot();
+    const Aabb* floor = singleFloor(*current.world);
+    if (!floor) return result;
+
+    const Vec3 eye = editor_.camera().position;
+    for (const auto& [id, entity] : current.world->entities) {
+        if (!entity.active || editor_.status().selection == id) continue;
+        const Aabb& bounds = entity.closedBounds;
+        constexpr double bandM = 0.30;
+        if (bounds.min.x < floor->min.x - bandM || bounds.max.x > floor->max.x + bandM
+            || bounds.min.z < floor->min.z - bandM || bounds.max.z > floor->max.z + bandM
+            || bounds.max.y < floor->max.y) continue;
+        if (entity.editorType == "ceiling") {
+            if (eye.y > bounds.max.y) result.insert(id);
+            continue;
+        }
+        const bool wall = isWall(entity);
+        const bool opening = entity.kind == EntityKind::HingedDoor
+            || entity.kind == EntityKind::SlidingPanel
+            || entity.kind == EntityKind::Window;
+        if (!wall && !opening) continue;
+
+        // Test the closed opening so that a door swinging into the room
+        // stays with its facade. Only thin, axis-aligned perimeter pieces
+        // within the outer 30 cm qualify.
+        const auto nearSide = [](double camera, double low, double high,
+                                 double a, double b) {
+            return (camera < low && b <= low + bandM)
+                || (camera > high && a >= high - bandM);
+        };
+        const Vec3 span = bounds.max - bounds.min;
+        if ((span.x < span.z
+                && nearSide(eye.x, floor->min.x, floor->max.x,
+                            bounds.min.x, bounds.max.x))
+            || (span.z < span.x
+                && nearSide(eye.z, floor->min.z, floor->max.z,
+                            bounds.min.z, bounds.max.z))) {
+            result.insert(id);
+        }
+    }
+    for (const auto& vertex : editor_.status().selectedVertexRefs) {
+        result.erase(vertex.entityId);
+    }
+    return result;
+}
+
 std::optional<EditorPickResult> EditorApplication::pick(
     EditorPoint viewportPoint) const {
     const auto [origin, direction] = viewportRay(viewportPoint);
     const WorldSnapshot current = store_.snapshot();
+    const auto cutaway = cutawayObjects();
     std::optional<EditorPickResult> closest;
     const auto consider = [&](const std::string& id, const Aabb& bounds) {
         if (editorObjectHidden(*current.world, id)) return;
@@ -1189,7 +1360,7 @@ std::optional<EditorPickResult> EditorApplication::pick(
         }
     };
     for (const auto& [id, entity] : current.world->entities) {
-        if (!entity.active) continue;
+        if (!entity.active || cutaway.contains(id)) continue;
         consider(
             id,
             evaluatedEntityBounds(
@@ -1435,20 +1606,42 @@ void EditorApplication::refreshLighting(
     }
     if (lightingTimeNs_ == playbackTimeNs) return;
 
-    const Millis timeMs = static_cast<Millis>(
-        playbackTimeNs / 1'000'000LL);
-    if (lightingTimeNs_ >= 0) {
-        static_cast<void>(lightingEngine_->advanceBefore(timeMs));
+    const auto process = [&](std::int64_t ns) {
+        const Millis at = static_cast<Millis>(ns / 1'000'000LL);
+        if (lightingTimeNs_ >= 0) {
+            static_cast<void>(lightingEngine_->advanceBefore(at));
+        }
+        static_cast<void>(lightingEngine_->processFrame(
+            at, detectedPersonObservations(
+                *current.world, lightingEngine_->world(), ns)));
+        static_cast<void>(lightingEngine_->settleAt(at));
+        lightingTimeNs_ = ns;
+    };
+
+    // A seek may cross the last sighting of a zone. Replay the same fixed
+    // path ticks as the scenario transport before evaluating the final pose.
+    // Editor zones turn on immediately and authored observations are standing,
+    // so only the longest off delay plus its preceding tick can affect now.
+    constexpr auto step = TimelineTransport::kStepNs;
+    if (editor_.status().playbackDurationNs > 0
+        && (lightingTimeNs_ < 0 || playbackTimeNs - lightingTimeNs_ > step)) {
+        Millis delay = 0;
+        for (const auto& [id, zone] : lightingEngine_->world().zones) {
+            delay = std::max(delay, zone.offDelayMs);
+        }
+        const std::int64_t earliest = std::max<std::int64_t>(
+            0, playbackTimeNs - delay * 1'000'000LL - step);
+        const auto firstTick = std::max(
+            earliest / step, lightingTimeNs_ < 0 ? 0 : lightingTimeNs_ / step + 1);
+        const auto targetMs = playbackTimeNs / 1'000'000LL;
+        for (auto tick = firstTick; tick <= playbackTimeNs / step; ++tick) {
+            const std::int64_t ns = tick * step;
+            if (ns / 1'000'000LL >= targetMs) break;
+            process(ns);
+        }
     }
-    static_cast<void>(lightingEngine_->processFrame(
-        timeMs,
-        detectedPersonObservations(
-            *current.world,
-            lightingEngine_->world(),
-            playbackTimeNs)));
-    static_cast<void>(lightingEngine_->settleAt(timeMs));
+    process(playbackTimeNs);
     lightingStates_ = lightingEngine_->lightStates();
-    lightingTimeNs_ = playbackTimeNs;
 }
 
 void EditorApplication::rebuildRenderFrame() {
@@ -1474,39 +1667,44 @@ void EditorApplication::rebuildRenderFrame() {
     frame.managedReadOnly = readOnly();
     frame.runtimeResyncRequired = runtimeResyncRequired_;
 
-    constexpr int gridRadius = 20;
+    // Sink the reference grid just below the floor, avoiding coplanar
+    // flicker on both the software depth buffer and Vulkan.
+    constexpr double gridY = -0.025;
+    constexpr int gridRadius = 30;
     for (int offset = -gridRadius; offset <= gridRadius; ++offset) {
         const EditorRgba color = offset == 0
-            ? EditorRgba{52, 76, 95, 255} : kGrid;
+            ? EditorRgba{65, 71, 80, 255} : kGrid;
         frame.lines.push_back({{
             sceneVertex(
-                {static_cast<double>(offset), 0.0, -gridRadius},
+                {static_cast<double>(offset), gridY, -gridRadius},
                 frame.cameraOrigin, color),
             sceneVertex(
-                {static_cast<double>(offset), 0.0, gridRadius},
+                {static_cast<double>(offset), gridY, gridRadius},
                 frame.cameraOrigin, color),
         }});
         frame.lines.push_back({{
             sceneVertex(
-                {-gridRadius, 0.0, static_cast<double>(offset)},
+                {-gridRadius, gridY, static_cast<double>(offset)},
                 frame.cameraOrigin, color),
             sceneVertex(
-                {gridRadius, 0.0, static_cast<double>(offset)},
+                {gridRadius, gridY, static_cast<double>(offset)},
                 frame.cameraOrigin, color),
         }});
     }
-    frame.lines.push_back({{
-        sceneVertex({0.0, 0.002, 0.0}, frame.cameraOrigin, kAxisX),
-        sceneVertex({2.0, 0.002, 0.0}, frame.cameraOrigin, kAxisX),
-    }});
-    frame.lines.push_back({{
-        sceneVertex({0.0, 0.002, 0.0}, frame.cameraOrigin, kAxisY),
-        sceneVertex({0.0, 2.0, 0.0}, frame.cameraOrigin, kAxisY),
-    }});
-    frame.lines.push_back({{
-        sceneVertex({0.0, 0.002, 0.0}, frame.cameraOrigin, kAxisZ),
-        sceneVertex({0.0, 0.002, 2.0}, frame.cameraOrigin, kAxisZ),
-    }});
+    if (!cutawayEnabled_) {
+        frame.lines.push_back({{
+            sceneVertex({0.0, 0.002, 0.0}, frame.cameraOrigin, kAxisX),
+            sceneVertex({2.0, 0.002, 0.0}, frame.cameraOrigin, kAxisX),
+        }});
+        frame.lines.push_back({{
+            sceneVertex({0.0, 0.002, 0.0}, frame.cameraOrigin, kAxisY),
+            sceneVertex({0.0, 2.0, 0.0}, frame.cameraOrigin, kAxisY),
+        }});
+        frame.lines.push_back({{
+            sceneVertex({0.0, 0.002, 0.0}, frame.cameraOrigin, kAxisZ),
+            sceneVertex({0.0, 0.002, 2.0}, frame.cameraOrigin, kAxisZ),
+        }});
+    }
 
     const std::optional<std::string>& selection =
         editor_.status().selection;
@@ -1568,8 +1766,10 @@ void EditorApplication::rebuildRenderFrame() {
             fillDerivedFaces && !hidden,
             hidden ? noSelectedVertices : selectedForSurface);
     }
+    const auto cutaway = cutawayObjects();
+    const auto* floor = cutawayEnabled_ ? singleFloor(*current.world) : nullptr;
     for (const auto& [id, entity] : current.world->entities) {
-        if (!entity.active) continue;
+        if (!entity.active || cutaway.contains(id)) continue;
         const bool hidden =
             editorObjectHidden(*current.world, id);
         const auto selectedVertices =
@@ -1598,7 +1798,35 @@ void EditorApplication::rebuildRenderFrame() {
                 : baseColor,
             objectSelected,
             fillDerivedFaces && !hidden,
-            hidden ? noSelectedVertices : selectedForEntity);
+            hidden ? noSelectedVertices : selectedForEntity,
+            hidden ? nullptr : &entity);
+        if (cutawayEnabled_ && !hidden
+            && (entity.kind == EntityKind::Person || entity.kind == EntityKind::Camera)) {
+            const Aabb bounds = evaluatedEntityBounds(
+                entity, editor_.status().playbackTimeNs);
+            const Vec3 center = bounds.center();
+            if (floor && entity.kind == EntityKind::Camera
+                && floor->min.x <= center.x && center.x <= floor->max.x
+                && floor->min.z <= center.z && center.z <= floor->max.z
+                && floor->max.y < bounds.min.y) {
+                // A ground reference makes the sensor's mounting height
+                // legible without inventing a camera frustum.
+                const Vec3 foot{center.x, floor->max.y + 0.018, center.z};
+                const Vec3 dash{0.0, (bounds.min.y - foot.y) / 24, 0.0};
+                for (int i = 0; i < 24; i += 2) {
+                    appendSceneLine(
+                        frame, foot + dash * i, foot + dash * (i + 1), kCamera);
+                }
+                appendHorizontalDiamond(frame, foot, 0.10, kCamera);
+            }
+            if (const auto anchor = projectOverlayPoint(frame, {
+                    center.x, bounds.max.y, center.z})) {
+                frame.overlays.push_back({
+                    EditorOverlayKind::Text, *anchor, {}, 0.0F, 1.0F,
+                    baseColor, id, id,
+                });
+            }
+        }
         if (entity.kind == EntityKind::LightZone && !hidden) {
             const Aabb bounds = evaluatedEntityBounds(
                 entity, editor_.status().playbackTimeNs);
@@ -1640,6 +1868,7 @@ void EditorApplication::rebuildRenderFrame() {
                     1.0F,
                     outline,
                     lightZoneStateLabel(lightState) + "  |  " + id,
+                    id,
                 });
             }
         }
@@ -1957,20 +2186,10 @@ void EditorApplication::rebuildRenderFrame() {
             0.0F,
             1.0F,
             {155, 190, 207, 255},
-            "PATH DENSITY  |  closer, warmer marks = slower  |  "
-            "large diamonds = keyframes",
+            "PATH DENSITY  |  Close, warm marks show slower movement",
         });
     }
 
-    frame.overlays.push_back({
-        EditorOverlayKind::Text,
-        {16.0F, 16.0F},
-        {},
-        0.0F,
-        1.0F,
-        {132, 151, 171, 255},
-        "WASD + QE fly  |  MMB look  |  wheel FOV",
-    });
     if (managedTarget_) {
         std::ostringstream status;
         status << "HOME " << managedTarget_->homeId << "  |  ";
