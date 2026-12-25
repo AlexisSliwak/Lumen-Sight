@@ -525,6 +525,10 @@ packages and their removal in disposable profiles.
   upgrading a previous installation, the PKG retires only the two matching
   launchers. It leaves unrelated commands and the old support directory
   untouched. Windows and Linux use the operating system's package manager.
+  The Windows package uses WiX 3 and replaces the bundled runtime even
+  when switching to an older build. Windows CI installs an isolated copy,
+  checks the runtime and Home controls across a downgrade, a same-version
+  replacement and an upgrade, then uninstalls it.
 - **Phone.** Build with the matching `LUMEN_RELEASE_VERSION` Dart define.
   Supply `mobile_stores` only for a confirmed listing or test track. Its
   JSON contains `version` and at least one validated `android` or `ios`

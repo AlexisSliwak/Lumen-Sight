@@ -16,6 +16,8 @@
   dashboard. Use **Home controls** in LumenSight Editor for enrollment,
   property management, device setup, live status, issue filtering, occupancy,
   diagnostics and JSON exports. Integrations can use the home-scoped API.
+- Fixed the Windows installer template and made channel changes replace
+  the private runtime even when the selected build bundles an older version.
 - Added recent layouts, global object search, window and panel restoration,
   separate crash recovery copies and a dirty-state fix for edits after undo.
   Recovery keeps the last saved world intact.

@@ -185,6 +185,32 @@ jobs:
           } else {
             ./build/Debug/lumen_editor_native.exe --smoke-test --renderer=portable
           }
+      - uses: pnpm/action-setup@v4
+        if: runner.os == 'Windows'
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Windows'
+        with:
+          node-version: 24.17.0
+      - name: Remember the older private runtime
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "LUMEN_OLDER_NODE=$(node -p 'process.execPath')" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Windows'
+        with:
+          node-version: 24.18.0
+      - name: Install, switch channels and remove the Windows package
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          choco install wixtoolset --no-progress --yes
+          pnpm install --frozen-lockfile
+          pnpm run build
+          pnpm --dir guide-site install --frozen-lockfile
+          pnpm --dir guide-site run build
+          node scripts/check-windows-upgrade.mjs
 
   sanitized:
     runs-on: ubuntu-latest

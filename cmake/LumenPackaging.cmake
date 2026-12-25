@@ -252,6 +252,7 @@ set(CPACK_STRIP_FILES ON)
 
 if(WIN32)
     set(CPACK_GENERATOR "WIX")
+    set(CPACK_WIX_VERSION 3)
     set(CPACK_PACKAGE_INSTALL_DIRECTORY "LumenSight/Lumen")
     set(CPACK_WIX_INSTALL_SCOPE "perMachine")
     set(CPACK_WIX_ARCHITECTURE "${LUMEN_PACKAGE_ARCH}")
@@ -264,12 +265,14 @@ if(WIN32)
             "6A29D77B-C826-4DE4-9E28-2F16EA9F5C01")
     endif()
     set(CPACK_WIX_PROGRAM_MENU_FOLDER "LumenSight")
-    # A user-confirmed channel switch may intentionally install an older
-    # numeric version. Use CPack's WiX 3 template, keeping its upgrade GUID.
-    file(READ "${CMAKE_ROOT}/Modules/Internal/CPack/WIX.template.in" wix)
+    # MSI costs files before removing the previous product. An older private
+    # runtime must still be copied when an operator switches channels.
+    set(CPACK_WIX_PROPERTY_REINSTALLMODE "amus")
+    # CMake 3.30+ keeps the Candle template separately from the WiX 4 one.
+    file(READ "${CMAKE_ROOT}/Modules/Internal/CPack/WIX-v3/WIX.template.in" wix)
     string(REGEX REPLACE "AllowSameVersionUpgrades=\"yes\"[ \r\n]+DowngradeErrorMessage=\"[^\"]+\""
         "AllowDowngrades=\"yes\"" wix "${wix}")
-    if(NOT wix MATCHES "AllowDowngrades=")
+    if(NOT wix MATCHES "AllowDowngrades=" OR NOT wix MATCHES "afterInstallInitialize")
         message(FATAL_ERROR "Review the new WiX template's channel-switch handling.")
     endif()
     set(CPACK_WIX_TEMPLATE "${CMAKE_CURRENT_BINARY_DIR}/packaging/wix.template.in")
