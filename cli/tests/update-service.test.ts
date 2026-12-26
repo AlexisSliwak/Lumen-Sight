@@ -170,6 +170,18 @@ test('crash lock gives an exact recovery path without unsafe automatic deletion'
   assert.equal(await readFile(path, 'utf8'), content);
 });
 
+test('the installer cannot change between review and confirmation', async () => {
+  let staged = false;
+  const service = new UpdateService({
+    source: {check: async () => candidate, stage: async () => { staged = true; return 'bad'; }},
+    installer: new WindowsInstallerAdapter(), currentVersion: '0.8.0',
+    platform: 'win32', arch: 'x64', cacheDirectory: await cacheDirectory(),
+  });
+  const result = await service.install({reviewed: 'different-package', confirm: () => false});
+  assert.equal(result.status, 'failed');
+  assert.equal(staged, false);
+});
+
 test('update installs recheck, stage, report state, stop services, and hand off', async () => {
   const cache = await cacheDirectory();
   await mkdir(cache, {recursive: true});

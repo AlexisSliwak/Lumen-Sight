@@ -5,7 +5,8 @@ jest.mock('../specs/NativeLumenPlatform', () => ({
 // Metro resolves the npm buffer package. Use Node's independent codec only for fixtures.
 jest.mock('buffer', () => jest.requireActual('buffer/index.js'));
 const {Buffer} = jest.requireActual<typeof import('node:buffer')>('node:buffer');
-import {pair, edgeKeys} from '../src/pairing';
+import {createHash} from 'node:crypto';
+import {pair, edgeKeys, forgetPairing, phoneFingerprint} from '../src/pairing';
 import {hash} from '../src/platform';
 import {Mapping} from '../src/mapping';
 import {nativeFixture, memoryCredentials, response, deferred, flush} from './helpers';
@@ -43,6 +44,53 @@ async function setup() {
     );
   return {...f, credentials, fetcher, challenge, fingerprint};
 }
+test('forget removes only this property and coordinator, retaining the device identity and other keys', async () => {
+  const f = await setup();
+  const target = await edgeKeys(f.native, 'home', 'https://one.test');
+  const neighbours = [await edgeKeys(f.native, 'home'), await edgeKeys(f.native, 'other', 'https://one.test')];
+  await f.credentials.write('lumen_mobile_ed25519_private_seed_v1', 'device');
+  for (const keys of neighbours) for (const key of Object.values(keys)) await f.credentials.write(key, 'keep');
+  const retained = new Map(f.credentials.values);
+  for (const key of Object.values(target)) await f.credentials.write(key, 'forget');
+  const remove = (current = true) => forgetPairing(f.native, f.credentials, 'home', () => current, 'https://one.test');
+  await expect(remove(false)).rejects.toThrow(/cancelled/);
+  expect(f.credentials.delete).not.toHaveBeenCalled();
+  await remove();
+  expect(f.credentials.values).toEqual(retained);
+  await remove();
+  expect(f.credentials.values).toEqual(retained);
+});
+
+test('the phone fingerprint matches the controller’s digest of the encoded public key', async () => {
+  const f = await setup();
+  expect(await phoneFingerprint(f.native, f.credentials)).toBeNull();
+  const encoded = Buffer.alloc(32, 255).toString('base64url');
+  const key = 'lumen_mobile_ed25519_public_v1';
+  await f.credentials.write(key, encoded);
+  const fingerprint = createHash('sha256').update(encoded, 'utf8').digest('hex');
+  expect(await phoneFingerprint(f.native, f.credentials)).toBe(fingerprint);
+  expect(f.credentials.read).not.toHaveBeenCalledWith('lumen_mobile_ed25519_private_seed_v1');
+  await f.credentials.write(key, 'malformed');
+  await expect(phoneFingerprint(f.native, f.credentials)).rejects.toThrow(/identity/i);
+});
+
+test.each(['endpoint', 'token', 'expiry'] as const)('forget can retry incomplete removal of %s', async failed => {
+  const f = await setup();
+  const keys = await edgeKeys(f.native, 'home');
+  for (const key of Object.values(keys)) await f.credentials.write(key, 'remove');
+  let blocked = true;
+  f.credentials.delete = jest.fn(async key => {
+    if (blocked && key === keys[failed]) throw new Error('private storage message');
+    f.credentials.values.delete(key);
+  });
+  const remove = () => forgetPairing(f.native, f.credentials, 'home', () => true);
+  await expect(remove()).rejects.toThrow(/retry/i);
+  expect([...f.credentials.values.keys()]).toEqual([keys[failed]]);
+  blocked = false;
+  await remove();
+  expect(f.credentials.values.size).toBe(0);
+});
+
 test('re-pairing cannot mix a previous endpoint with the replacement token', async () => {
   const f = await setup();
   const keys = await edgeKeys(f.native, 'home');

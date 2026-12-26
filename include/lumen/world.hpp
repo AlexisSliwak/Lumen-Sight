@@ -463,13 +463,24 @@ private:
     std::uint64_t checksum_{};
 };
 
+// An editor tracks the last validated commit record for its own open layout.
+// A new token permits an explicit Save As. Further writes with that token
+// must still match the saved manifest, even on equal-revision undo branches.
+class WorldProjectVersion {
+private:
+    friend class WorldProjectStore;
+    std::string manifest_;
+};
+
 class WorldProjectStore {
 public:
     [[nodiscard]] static std::uint32_t schemaVersion(
         const std::filesystem::path& projectDirectory);
     static void save(const std::filesystem::path& projectDirectory,
-                     const WorldSnapshot& snapshot, WorldSaveBuffer* buffer = nullptr);
-    [[nodiscard]] static SpatialWorld load(const std::filesystem::path& projectDirectory);
+                     const WorldSnapshot& snapshot, WorldSaveBuffer* buffer = nullptr,
+                     WorldProjectVersion* version = nullptr);
+    [[nodiscard]] static SpatialWorld load(const std::filesystem::path& projectDirectory,
+                                           WorldProjectVersion* version = nullptr);
     static void importAsV3(
         const std::filesystem::path& sourceProjectDirectory,
         const std::filesystem::path& destinationProjectDirectory);

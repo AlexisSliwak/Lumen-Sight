@@ -44,7 +44,7 @@ test(`cross-client logout fences pending ${operation} credential publication`, a
   await entered.promise;
   await new HttpControlPlaneClient({endpoint: client.endpoint,
     sessionStore: new SessionStore(path, new TestSessionProtector()),
-    fetchImplementation: async () => jsonResponse({})}).logout();
+    fetchImplementation: async () => jsonResponse({logged_out: true})}).logout();
   resume.resolve();
   await pending;
   const result = await sessions.load(client.endpoint);
@@ -121,7 +121,8 @@ test(`a delayed unauthorized mutation preserves account identity across ${replac
     }}));
   } else {
     const other = new HttpControlPlaneClient({endpoint, sessionStore: otherStore,
-      fetchImplementation: async () => jsonResponse({access_token: 'account-b', refresh_token: 'account-b-refresh',
+      fetchImplementation: async url => String(url).endsWith('/auth/logout') ? jsonResponse({logged_out: true})
+        : jsonResponse({access_token: 'account-b', refresh_token: 'account-b-refresh',
         access_token_expires_at: '2099-01-01T00:00:00Z', refresh_token_expires_at: '2099-01-01T00:00:00Z'})});
     if (replacement === 'logout-login') await other.logout();
     await other.pollDeviceLogin({deviceCode: 'device', userCode: 'user', verificationUri: endpoint, interval: 1, expiresIn: 30});
@@ -498,7 +499,7 @@ test(`logout prevents an in-flight refresh from restoring the CLI session (separ
           refresh_token_expires_at: '2099-01-01T00:00:00.000Z',
         });
       }
-      if (url.endsWith('/auth/logout')) return jsonResponse({});
+      if (url.endsWith('/auth/logout')) return jsonResponse({logged_out: true});
       return jsonResponse({error: {code: 'expired', message: 'Expired'}}, 401);
     }) as typeof fetch,
   });
@@ -508,7 +509,7 @@ test(`logout prevents an in-flight refresh from restoring the CLI session (separ
   const logoutClient = separateClient ? new HttpControlPlaneClient({
     endpoint: client.endpoint,
     sessionStore: new SessionStore(join(root, 'session.json'), new TestSessionProtector()),
-    fetchImplementation: async () => jsonResponse({}),
+    fetchImplementation: async () => jsonResponse({logged_out: true}),
   }) : client;
   await logoutClient.logout();
   resume.resolve();
@@ -1134,7 +1135,7 @@ async function cameraRegistration(localRevisions: number[], existing = false) {
     sessionStore: sessions,
     fetchImplementation: fakeFetch,
   });
-  const connect = () => client.connectCamera(
+  const connect = (reviewedRevision?: number) => client.connectCamera(
     'camera.world-entry',
     {
       sourceAddress: 'rtsps://operator:private@camera.lan/low',
@@ -1144,8 +1145,21 @@ async function cameraRegistration(localRevisions: number[], existing = false) {
       profile: 'manual',
     },
     'home-1',
+    reviewedRevision,
   );
   return {requests, connect};
+}
+
+for (const existing of [true, false]) {
+  test('camera bind refuses a stale review before contacting the edge or registering a source, existing=' + existing, async () => {
+    const {requests, connect} = await cameraRegistration(existing ? [5] : [5, 6], existing);
+    await assert.rejects(connect(4), {statusCode: 409, code: 'revision_conflict'});
+    assert.deepEqual(requests.map(r => [r.method, r.url]), [
+      ['GET', 'https://control.example.test/api/v2/homes/home-1'],
+    ]);
+    assert.equal((await connect(5)).camera.id, 'camera.world-entry');
+    assert.equal(requests.filter(r => r.url.endsWith('/cameras/connect')).length, 1);
+  });
 }
 
 test('camera connect registers a missing authored ID without sending its secret to cloud', async () => {
@@ -1478,7 +1492,7 @@ test('local pause is bound, retryable without a coordinator and requires the exa
   const endpoint = 'https://control.example.test';
   const sessions = new SessionStore(join(root, 'session.json'), new TestSessionProtector());
   await sessions.save({endpoint, localEdges: {'home-1': {endpoint: 'https://edge.test', token: 'local-only'}}});
-  const receipt = {id: 'home-1', lifecycle: 'shadow', config_revision: 8};
+  const receipt = {id: 'home-1', edge_id: 'writer', active_lease: true, lifecycle: 'shadow', config_revision: 8};
   const attempts: string[] = [];
   let reply: unknown = receipt;
   let status = 200;
@@ -1490,28 +1504,59 @@ test('local pause is bound, retryable without a coordinator and requires the exa
       assert.equal(init?.method, 'PUT');
       assert.equal(headers.get('authorization'), 'Bearer local-only');
       assert.equal(headers.get('if-config-revision'), '7');
-      assert.deepEqual(JSON.parse(String(init?.body)), {lifecycle: 'shadow'});
+      assert.deepEqual(JSON.parse(String(init?.body)), {lifecycle: 'shadow', edge_id: 'writer'});
       if (attempts.length === 1) throw new Error('Reply lost after commit');
       return jsonResponse(reply, status);
     },
   });
-  await assert.rejects(client.localPause('another-home', 7), /bind this property/);
+  await assert.rejects(client.localPause('another-home', 7, 'writer'), /bind this property/);
   assert.equal(attempts.length, 0);
-  await assert.rejects(client.localPause('home-1', 7), /could not be reached/);
-  assert.equal(await client.localPause('home-1', 7), 8);
+  await assert.rejects(client.localPause('home-1', 7, 'writer'), /could not be reached/);
+  assert.equal(await client.localPause('home-1', 7, 'writer'), 8);
   assert.deepEqual(attempts, ['pause-home-1-7', 'pause-home-1-7']);
   for (reply of [null, {}, {...receipt, id: 'other'}, {...receipt, lifecycle: 'active'},
+    {...receipt, edge_id: 'old-writer'}, {...receipt, active_lease: false},
     ...[undefined, '8', 7, 8.5, 9].map(config_revision => ({...receipt, config_revision}))]) {
-    await assert.rejects(client.localPause('home-1', 7), /not confirmed/);
+    await assert.rejects(client.localPause('home-1', 7, 'writer'), /not confirmed/);
   }
   status = 409;
   reply = receipt;
-  await assert.rejects(client.localPause('home-1', 7), /rejected the request/);
+  await assert.rejects(client.localPause('home-1', 7, 'writer'), /rejected the request/);
+  const current = {id: 'home-1', edge_id: 'writer', active_lease: true, config_revision: 10};
+  for (const invalid of [{...current, id: 'other'}, {...current, edge_id: 'other'}, {...current, active_lease: false},
+    ...[7, -1, 7.5, Number.MAX_SAFE_INTEGER, '9'].map(config_revision => ({...current, config_revision}))]) {
+    reply = {error: {code: 'revision_conflict', current: invalid}};
+    await assert.rejects(client.localPause('home-1', 7, 'writer'), /not confirmed/);
+  }
+  reply = {error: {code: 'revision_conflict', current}};
+  const beforeConflict = attempts.length;
+  assert.deepEqual(await client.localPause('home-1', 7, 'writer'), {retryRevision: 10});
+  assert.equal(attempts.length, beforeConflict + 1, 'an explicit confirmation must precede retry');
+  reply = {error: {code: 'inactive_edge_lease'}};
+  await assert.rejects(client.localPause('home-1', 7, 'writer'), /current controller/);
   const requests = attempts.length;
   for (const invalid of [-1, 7.1, NaN, Number.MAX_SAFE_INTEGER]) {
-    await assert.rejects(client.localPause('home-1', invalid), /revision/);
+    await assert.rejects(client.localPause('home-1', invalid, 'writer'), /revision/);
   }
   assert.equal(attempts.length, requests);
+});
+
+test('a stale pause receipt cannot follow a local binding replacement', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-local-pause-'));
+  roots.push(root);
+  const endpoint = 'https://control.example.test';
+  const sessions = new SessionStore(join(root, 'session.json'), new TestSessionProtector());
+  const bind = (token: string) => sessions.save({endpoint,
+    localEdges: {'home-1': {endpoint: 'https://edge.test', token}}});
+  await bind('previous-binding');
+  const client = new HttpControlPlaneClient({endpoint, sessionStore: sessions,
+    fetchImplementation: async () => {
+      await bind('replacement-binding');
+      return jsonResponse({id: 'home-1', edge_id: 'writer', active_lease: true,
+        lifecycle: 'shadow', config_revision: 8});
+    },
+  });
+  await assert.rejects(client.localPause('home-1', 7, 'writer'), /controller changed/);
 });
 
 test('a calibration frame uses only the selected local binding and the reviewed revision cannot drift', async () => {

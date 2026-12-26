@@ -76,7 +76,7 @@
         <div class="hero-metrics">
           <div><strong>3</strong><span>precision tiers</span></div>
           <div><strong>0</strong><span>floor assumptions</span></div>
-          <div><strong>8</strong><span>release packages</span></div>
+          <div><strong>8</strong><span>Studio installers per channel</span></div>
           <div><strong>100%</strong><span>hardware optional</span></div>
         </div>
       </section>
@@ -110,7 +110,7 @@
         </div>
 
         <div class="command-contract" aria-label="Start the desktop app">
-          <div><strong>Installed app</strong><p>Open the extracted LumenSight desktop archive. For the standalone native installer, open LumenSight Editor from your applications menu.</p></div>
+          <div><strong>Installed app</strong><p>Install the LumenSight Desktop package for your operating system and CPU. Launch LumenSight from your applications menu.</p></div>
           <div><strong>Source checkout</strong><p>Use Bash to build the Electron workspace, editor, guide and private services.</p></div>
           <div><strong>Offline layouts</strong><p>Try Raise partition, explore Light study, or choose Model editor to author a local world.</p></div>
         </div>
@@ -199,7 +199,7 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
             </article>
 
             <article id="run-panel-5" role="tabpanel" aria-labelledby="run-tab-5" data-run-panel="5" hidden>
-              <div class="panel-heading"><h3>Create the first Owner</h3><p>Under Account, use Change server to set the verified address. Select Create owner account, enter your email, household name and a password of at least 12 characters. Save the recovery codes offline, add the setup key to your authenticator and choose Verify enrollment.</p></div>
+              <div class="panel-heading"><h3>Create the first Owner</h3><p>Under Account, use Change server to set the verified address. Select Create owner account, enter your email, household name and a password of at least 12 characters. Save the recovery codes offline, add the setup key to your authenticator and choose Verify enrollment. If interrupted, choose Finish authenticator enrollment. If you lost the key before verification, choose Restart authenticator enrollment and confirm replacement with the original password.</p></div>
               <label class="run-done"><input type="checkbox" data-run-check="5"><span>Your account is signed in and the recovery codes are stored offline.</span></label>
             </article>
 
@@ -225,7 +225,7 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
             </article>
 
             <article id="run-panel-10" role="tabpanel" aria-labelledby="run-tab-10" data-run-panel="10" hidden>
-              <div class="panel-heading"><h3>Review and operate</h3><p>Use Go to (Ctrl+K or ⌘K) to find a property, or search the open property for a light, activation zone, camera or occupancy section by name or ID. Searching and selecting a match never switches a light. In Overview, select Request Shadow. Wait for the applied mode. Check the plan, rays, occupancy and each light’s reported and desired states. An Owner can choose Activate when all readiness checks pass. During a coordinator outage, select Pause locally on the bound Owner desktop. Wait for Local Shadow and the confirmed configuration number. Check the reported state of each light after sync. Pausing automation does not switch off every light. Desktop-only route: leave an unpaired home in draft. Check Application → Installation diagnostics. Stop the private stack in Services or the development stack with <code>docker compose -f server/docker-compose.yml down</code>. The controller runs separately.</p></div>
+              <div class="panel-heading"><h3>Review and operate</h3><p>Use Go to (Ctrl+K or ⌘K) to find a property, or search the open property for a light, activation zone, camera or occupancy section by name or ID. Searching and selecting a match never switches a light. In Overview, select Request Shadow. Wait for the applied mode. Check the plan, rays, occupancy and each light’s reported and desired states. An Owner can choose Activate when all readiness checks pass. During a coordinator outage, select Pause locally on the bound Owner desktop. If the controller reports a newer configuration, review the revision and confirm again. Wait for Local Shadow and the confirmed configuration number. Check the reported state of each light after sync. Pausing automation does not switch off every light. Desktop-only route: leave an unpaired home in draft. Check Application → Installation diagnostics. Stop the private stack in Services or the development stack with <code>docker compose -f server/docker-compose.yml down</code>. The controller runs separately.</p></div>
               <label class="run-done"><input type="checkbox" data-run-check="10"><span>Verify the edge’s applied mode before leaving the property.</span></label>
             </article>
           </div>
@@ -237,28 +237,29 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
         <div class="section-intro">
           <h2>From installer<br>to a living world.</h2>
           <p>
-            The LumenSight desktop archive opens the Electron workspace and includes
-            the private Node runtime, desktop services, native tools, and this
+            The LumenSight Desktop installer includes the Electron workspace,
+            the private Node runtime, desktop services, native tools and this
             prebuilt guide. Operators do not need pnpm, CMake, vcpkg, or a compiler.
-            Check the archive against <code>SHA256SUMS</code> and verify the commit in <code>build.json</code>.
+            Check the package against <code>SHA256SUMS</code> and verify the commit in <code>build.json</code>.
             Keep Nightly on a test property in Shadow. It has a separate desktop profile.
           </p>
         </div>
         <div class="steps">
-          <article class="step-card dark-card"><h3>Open LumenSight</h3><p>Extract the entire x64 or ARM64 desktop archive and launch LumenSight. For the native editor alone, use the MSI on Windows, PKG on macOS, or DEB/RPM on Linux. Open LumenSight Editor from your applications menu.</p></article>
+          <article class="step-card dark-card"><h3>Open LumenSight</h3><p>On the release page, choose the x64 or ARM64 Desktop installer. Use MSI on Windows, PKG on macOS or DEB/RPM on Linux. Choose DEB for Ubuntu or Debian and RPM for Fedora. Install and launch LumenSight. For the standalone editor, choose the separate editor package. Open LumenSight Editor from your applications menu.</p></article>
           <article class="step-card cyan-card"><h3>Open operator guide</h3><p>Choose Application → Operator guide in Studio or Open operator guide in the native workspace. The guide opens on 127.0.0.1 in your browser. Stop local guide or Stop guide closes that server.</p></article>
           <article class="step-card paper-card"><h3>Installation diagnostics</h3><p>Under Application inspect the editor, guide, private runtime, and update feed. The installed app never builds the source tree. Open Get help from your Owner to copy a support template without a GitHub account. On a phone, choose Share support template in Settings.</p></article>
         </div>
         <div class="success-strip"><div>
             <p>At first launch, choose <b>Enable checks</b> to check GitHub at launch and daily while open. Studio and the phone show the channel and version on the main screen. Choose <b>View update</b> for details or dismiss that version until your next launch. <b>No thanks</b> keeps checks manual.</p>
-            <p>To check manually in Studio, choose Application → Stable or Nightly → Check for updates. Confirm Install and select a new folder. Close the old copy, open the new one and check the running version. A pending switch still runs the original build. These packages are intentionally unsigned or ad hoc signed.</p>
+            <p>Choose Application → Stable or Nightly → Check for updates. Read <b>What’s new</b> for the running and offered builds. Choose <b>Download installer</b>, then <b>Open installer</b> or <b>Later</b>. The verified package stays under Application. Reopen the installed channel and check the running version. A pending switch still runs the original build.</p>
             <details>
               <summary>Channels, settings and installer behavior</summary>
-              <p>Stable is the default. Change automatic checks in Application or phone Settings. Choose separate alerts for versions, connectivity and automation. Export, import or restore preferences without changing accounts, saved passes or property data. Use Report a bug or Suggest an improvement to review a draft before sending.</p>
-              <p>For a private release, sign in to GitHub in a browser. Keep the archive, <code>build.json</code> and <code>SHA256SUMS</code> together. Choose Verify a local release, compare the commit independently and extract the complete archive to a fresh folder.</p>
-              <p>On the phone, open Settings to check either channel. Download phone source gives you the matching source archive. Verify it and follow <code>docs/mobile.md</code> on a computer. A signed store build requires a configured distribution track.</p>
-              <p>In the separate native editor, choose Check for updates to inspect the local feed. Open update installer asks for confirmation.</p>
-              <p>Check for updates reads the current feed on demand. The native updater reads <code>%ProgramData%\LumenSight\UpdateFeed</code>, <code>/Library/Application Support/LumenSight/UpdateFeed</code>, or <code>/var/lib/lumensight/update-feed</code>.</p>
+              <p>Stable is the default. Change automatic checks in Application or phone Settings. In Studio, turn on Automatic downloads separately. Use Cancel update to stop a transfer. Importing or resetting preferences turns off automatic downloads. Choose separate alerts for versions, connectivity and automation. Export, import or restore preferences without changing accounts, saved passes or property data. Use Report a bug or Suggest an improvement to review a draft before sending.</p>
+              <p>For a private release, sign in to GitHub in a browser. Keep the installer or portable archive, <code>build.json</code> and <code>SHA256SUMS</code> together. Under Offline and portable options, choose Verify a local release and compare the commit independently. Default packages are intentionally unsigned or ad hoc signed. Keep system protections enabled. If compatibility is unknown, keep the running build and check again later.</p>
+              <p>On the phone, open Settings to check either channel. Use your approved store or <b>Download Android installer</b> if available. Verify the displayed checksum. Android needs a newer build from the same signer. Wait for the next release if the switch is blocked. Removing the app can erase saved passes. For source builds, use Download phone source and follow <code>docs/mobile.md</code> on a computer.</p>
+              <p>To remove Studio, close it and use Installed apps on Windows, move the selected app to Trash on macOS or remove the selected Linux package. Keep projects and backups outside the app. Other channels, user profiles, controllers and hosted services remain in place.</p>
+              <p>In the standalone editor, choose Check local updates to inspect the local feed. Open update installer asks for confirmation.</p>
+              <p>The standalone editor checks its feed on demand at <code>%ProgramData%\LumenSight\UpdateFeed</code>, <code>/Library/Application Support/LumenSight/UpdateFeed</code>, or <code>/var/lib/lumensight/update-feed</code>.</p>
               <p>Before handoff, Lumen rechecks the manifest, takes a single-update lock, copies the selected package to the OS-standard user cache, and verifies its size and SHA-256. Wrong-platform, wrong-architecture, missing, corrupt, older, malformed, symlinked, and path-traversing artifacts are rejected.</p>
               <p>After confirmation, Windows uses MSI, macOS opens the PKG in Installer, and Linux invokes the matching DEB or RPM package manager with its visible privilege prompt. Save your layouts before completing installation.</p>
               <p>The local feed checks file integrity. It cannot establish publisher identity. Public automatic installation requires a signed manifest and signed/notarized platform packages.</p>
@@ -316,6 +317,8 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
           <details>
             <summary>Manage your account and devices</summary>
             <p>In Studio, open Account → Account details. On the phone, open Settings → Load account details. Active sessions shows your sign-ins. Confirm before signing out another device. Export personal data to a trusted destination.</p>
+            <p>Choose Replace authenticator in account details. On the phone, tap Prepare new authenticator. Save the new recovery codes offline. Within ten minutes, enter your password, a current code or an unused recovery code and a code from the new authenticator. If you signed in with a recovery code, use a different one. Keep both sets until the change is confirmed. If disconnected, check the replacement status. Success ends your other coordinator sessions.</p>
+            <p>For a lost phone, also open Controller → Paired phones as an Owner on the bound desktop. Match the complete device fingerprint in Map → Local pairing. Confirm Revoke access for each matching active grant in every affected property. Forget local pairing on the phone keeps encrypted passes.</p>
             <p>To hand over a property, use Invite Owner. The recipient must sign in with the matching email and choose Accept invitation. Refresh the account before you continue.</p>
             <p>Review account deletion lists every affected household and property. A sole Owner must arrange a successor for shared households. Release paired controllers before deleting a private household. Deletion ends all sessions. Device files, local passes and backups stay on their devices.</p>
           </details>
@@ -618,7 +621,7 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
             <ol>
               <li>
                 <span>01</span>
-                <div><h3>Authenticate and choose a home</h3><p>Use the same account and TOTP as the control plane, then select a property. Choose Use this coordinator with the trusted HTTPS address before sign-in. The default <code>mobile/src/config.ts</code> value prompts for an address. Developers run <code>pnpm install --frozen-lockfile</code>, then keep <code>pnpm start</code> running from <code>mobile/</code>. Use <code>pnpm android</code> in another mobile terminal; iOS needs macOS and CocoaPods before <code>pnpm ios</code>.</p></div>
+                <div><h3>Authenticate and choose a home</h3><p>Enter the trusted HTTPS address and choose <b>Use this coordinator</b>. If you opened an existing address, choose <b>Keep current address</b> to cancel. Confirm the destination before entering your password. Use an authenticator code or an unused recovery code, then select a property. The default in <code>mobile/src/config.ts</code> asks for an address. For a source build, run <code>pnpm install --frozen-lockfile</code> and <code>pnpm start</code> in <code>mobile/</code>. Use <code>pnpm android</code> in another mobile terminal. For <code>pnpm ios</code>, use macOS and CocoaPods.</p></div>
               </li>
               <li>
                 <span>02</span>
@@ -630,10 +633,10 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
               </li>
               <li>
                 <span>04</span>
-                <div><h3>Finish or resume</h3><p>Tap <b>Finish this pass</b> when coverage is complete. Check the sampled geometry, extent and revision before choosing Apply reviewed map. Encrypted frames remain until the controller acknowledges them. Repeated failures slow automatic retries to once every ten seconds during capture. Choose Retry upload to try immediately. Switching properties or signing out preserves pending frames. Return to the same property and choose Retry upload.</p></div>
+                <div><h3>Finish or resume</h3><p>Use Return to Map to reach the controls during startup. Tap <b>Finish this pass</b> when coverage is complete. Check the sampled geometry, extent and revision before choosing Apply reviewed map. Encrypted frames remain until the controller acknowledges them. Repeated failures slow automatic retries to once every ten seconds during capture. Choose Retry upload to try immediately. Switching properties or signing out preserves pending frames. If camera shutdown fails when access changes, choose <b>Retry camera stop</b> or close the app. Return to the same property and choose Retry upload.</p></div>
               </li>
             </ol>
-            <p class="implementation-note"><strong>Current scope:</strong> Camera pixels, production pairing credentials, ARCore, CameraX, ARKit scene depth, AVFoundation fallback, device-secure tokens, restart recovery, exact acknowledgements, and real guided mapping are implemented. The phone is mapping-only; fixed cameras provide ongoing occupancy.</p>
+            <p class="implementation-note"><strong>Current scope:</strong> Camera pixels, production pairing credentials, ARCore, CameraX, ARKit scene depth, AVFoundation fallback, device-secure tokens, restart recovery, exact acknowledgements, and real guided mapping are implemented. The phone uses its camera for mapping. Fixed cameras provide ongoing occupancy.</p>
           </div>
         </div>
       </section>
@@ -889,10 +892,10 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
               <li>Hidden objects are translucent references ignored by viewport picking. Use each object's visibility action, <b>SHOW ALL HIDDEN</b>, or <kbd>Alt+H</kbd>. Click anywhere on nested folders to reliably expand or collapse them.</li>
               <li>Open <b>View → Graphics Options</b> to choose the <b>Auto</b>, <b>Vulkan</b>, or <b>Portable</b> backend, automatic or explicit <b>GPU Device</b>, VSync/Low Latency/Uncapped <b>Presentation</b>, display/fixed/custom/unlimited <b>Frame Cap</b>, one to three <b>Frames in Flight</b>, 50–200% <b>Render Scale</b>, Off/2x/4x/8x <b>MSAA</b>, and automatic or 75–200% <b>UI Scale</b>. Performance, Balanced, and Quality presets provide starting points; <b>Apply</b>/<b>Revert</b> makes reconfiguration transactional.</li>
               <li>Enable <b>SHOW FRAMERATE</b> and choose <b>TOP LEFT</b>, <b>TOP RIGHT</b>, <b>BOTTOM LEFT</b>, or <b>BOTTOM RIGHT</b>. Live telemetry reports effective backend/GPU, fallback reason, CPU/GPU frame time, current batch vertex count and draw count, and explicitly labeled lifetime uploads. Per-user settings live in versioned <code>editor-preferences.ini</code>, never in a <code>*.lumenworld</code> project.</li>
-              <li>Use <b>View → Find Object</b> to search names, types and collections. Press Enter to focus a match. Open <b>File → Recent layouts</b> to return to a local project. Clearing the list keeps your files.</li>
+              <li>Use <b>View → Find Object</b> to search names, types and collections. Press Enter to frame a surface or inspect a match. Use Cameras for live permissions and Lights for live overrides. Restore graphics defaults resets display options. Open <b>File → Recent layouts</b> to return to a local project. Clearing the list keeps your files.</li>
               <li>Choose <b>File → Publish Home</b> in a managed editor. You can keep editing while it saves. Publish again to include later changes. A pending close waits for confirmation and keeps your window open if edits remain.</li>
               <li>If the writer does not confirm a save, choose <b>File → Review Latest and Reapply Draft</b> before publishing again. Use <b>Export Local Draft</b> to keep a separate copy outside the editor cache.</li>
-              <li>After an interruption, choose <b>Open local editor → File → Recover draft</b>. Save the unsaved copy under a new name. This leaves the installed property untouched. Recover interrupted saves with this editor before opening the layout in an older version.</li>
+              <li>If another window has saved the layout, use <b>Save As</b> with a new name to keep your changes before reopening the original. After an interruption, choose <b>Open local editor → File → Recover draft</b>. Save the unsaved copy under a new name. This leaves the installed property untouched. Recover interrupted saves with this editor before opening the layout in an older version.</li>
               <li>Use <b>File → Save</b>, <b>Save As</b>, or <b>Open Layout</b> for checksummed <code>*.lumenworld</code> folders. Opening a schema-v1 or schema-v2 layout creates an available <code>-v3.lumenworld</code> sibling and edits that copy; the source remains untouched. <b>New Default Home</b> restores the floor, ceiling, four wall assemblies, teal door, camera, person, and light zone only for the local creative demo; newly created managed homes always use the empty schema-v3 template.</li>
             </ol>
           </article>
@@ -934,8 +937,8 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
             <article><p>PRESETS</p><div><kbd>Alt 1-6</kbd><span>Box / wall / slab / sphere / cylinder / cone</span><kbd>Palette</kbd><span>Door / slide / window / mirror / furniture / camera / person</span><kbd>LMB drag</kbd><span>Size new object</span><kbd>Double LMB</kbd><span>Toggle door</span><kbd>Esc</kbd><span>Cancel drag / preview</span></div></article>
             <article><p>TIMELINE</p><div><kbd>P</kbd><span>Play / pause / resume</span><kbd>Playhead</kbd><span>Drag to seek to a time</span><kbd>RESET</kbd><span>Return to time zero</span><kbd>0.25x–4x</kbd><span>Set deterministic rate</span></div></article>
             <article><p>WORLD</p><div><kbd>`</kbd><span>Voxel / smooth</span><kbd>H / Alt H</kbd><span>Hide selected / show all</span></div></article>
-            <article><p>FILE</p><div><kbd>Ctrl N</kbd><span>New default home</span><kbd>Ctrl O</kbd><span>Open layout</span><kbd>Ctrl S</kbd><span>Save layout</span><kbd>Menu</kbd><span>Save As / Exit</span></div></article>
-            <article><p>ACTIONS</p><div><kbd>G / R</kbd><span>Move / rotate gizmo</span><kbd>F</kbd><span>Frame selection</span><kbd>Delete</kbd><span>Object mode + deletable selection</span><kbd>X / + Face</kbd><span>Extrude one selected face</span><kbd>Ctrl Z</kbd><span>Cancel operation + undo</span><kbd>Ctrl Y</kbd><span>Cancel operation + redo</span></div></article>
+            <article><p>FILE</p><div><kbd>Ctrl N</kbd><span>New default home</span><kbd>Ctrl O</kbd><span>Open layout</span><kbd>Ctrl S</kbd><span>Save layout</span><kbd>Ctrl Shift S</kbd><span>Save As / Export Local Draft</span><kbd>Menu</kbd><span>Exit</span></div></article>
+            <article><p>ACTIONS</p><div><kbd>G / R</kbd><span>Move / rotate gizmo</span><kbd>F</kbd><span>Frame selection</span><kbd>Delete</kbd><span>Object mode + deletable selection</span><kbd>X / + Face</kbd><span>Extrude one selected face</span><kbd>Ctrl Z</kbd><span>Cancel operation + undo</span><kbd>Ctrl Y / Ctrl Shift Z</kbd><span>Cancel operation + redo</span></div></article>
           </div>
         </div>
         <p class="context-note"><strong>The editor legend is contextual.</strong> Navigation remains available, but selection, transform, snap, Delete, and Extrude entries appear only when the active tool, mode, and selection make them valid.</p>

@@ -63,13 +63,17 @@ module.exports = async function verify(win, problems, getStudy) {
   const prompt = '[aria-label="Automatic update checks"]';
   const notice = '[aria-label="Software update"]';
   const launchRequests = [];
+  const {formatMarker} = await import('../../dist/shared/releases.js');
+  const {preferredInstallerKinds} = await import('../../dist/cli/services/platform-paths.js');
   const version = '1.0.0';
   const archive = 'LumenSight-Desktop-' + version + '-' + process.platform + '-' + process.arch +
     (process.platform === 'linux' ? '.tar.gz' : '.zip');
+  const installer = archive.replace(/\.(tar\.gz|zip)$/u, '.' + preferredInstallerKinds(process.platform)[0]);
   globalThis.fetch = async (url, options) => {
     launchRequests.push({url, credentials: options.credentials});
     return Response.json({tag_name: 'v' + version, target_commitish: 'a'.repeat(40), draft: false, prerelease: false,
-      assets: [archive, 'build.json', 'SHA256SUMS'].map(name =>
+      body: formatMarker + '\n## Changes\nBetter draft recovery.',
+      assets: [installer, archive, 'build.json', 'SHA256SUMS'].map(name =>
         ({name, size: 1024, digest: 'sha256:' + 'b'.repeat(64), state: 'uploaded'}))});
   };
   try {
@@ -77,6 +81,12 @@ module.exports = async function verify(win, problems, getStudy) {
     assert.match(await evaluate('document.querySelector(".update-banner").innerText'), /public GitHub releases at launch and daily/);
     await screenshot('update-choice');
     await screenshot('update-choice-compact', 800, 560);
+    await click('[aria-label="Toggle sidebar"]');
+    await until(async () => (await read()).value.collapsedSidebar, 'unrelated edit');
+    win.emit('focus');
+    assert.equal((await read()).askForUpdates, true);
+    await click('[aria-label="Toggle sidebar"]');
+    await until(async () => !(await read()).value.collapsedSidebar, 'undo unrelated edit');
     await click(prompt + ' .ghost');
     await until(() => evaluate('!document.querySelector(".update-banner")'), 'remember decline');
     const {configDirectory} = await import('../../dist/cli/services/platform-paths.js');
@@ -219,6 +229,7 @@ module.exports = async function verify(win, problems, getStudy) {
   await until(() => evaluate('!document.querySelector(".shell.condensed")'), 'restore expanded sidebar');
   await click('[aria-label="Software updates"]');
   await until(() => evaluate(`document.querySelector('[aria-label="Software updates"]').checked`), 'restore notices');
+  await require('./updates.cjs')({evaluate, until, visible, click, screenshot, findResult, settings, read, profile, installer, win});
   await click('[aria-label="Workspace"]');
   await visible('.welcome');
   await click('[data-test="partition"]');
@@ -285,10 +296,41 @@ module.exports = async function verify(win, problems, getStudy) {
       await submit('server',{endpoint});
       await submit('register',{email,password,household:'North House'});
       await visible('.sensitive');
-      const secret = await evaluate(`document.querySelector('.sensitive').textContent.split('\\n')[1]`);
+      const setupKey = () => evaluate(`document.querySelector('.sensitive').textContent.split('\\n')[1]`);
+      const first = await setupKey();
+      await nav('Account');
+      await submit('restartEnrollment',{email,password});
+      await visible('.sensitive');
+      const secret = await setupKey();
+      assert.ok(first && secret && first !== secret, 'Restart must issue a replacement setup key');
       await submit('verify',{password,code:generateTotp(secret)});
       await visible('[data-action="create"]');
       assert.ok(!await evaluate('document.querySelector(".sensitive") !== null'));
+      await nav('Account');
+      await button('identity');
+      await submit('prepareReplacement',{});
+      await visible('.sensitive');
+      const discarded = await setupKey();
+      await button('cancelReplacement');
+      await visible('[data-action="identity"]');
+      assert.equal(await evaluate('document.querySelector(".sensitive")'), null);
+      await button('identity');
+      await submit('prepareReplacement',{});
+      await visible('.sensitive');
+      const next = await setupKey();
+      assert.ok(next && discarded && next !== discarded && next !== secret, 'Replacement setup must be new');
+      assert.equal(await evaluate('document.querySelector(".nav-item[aria-current=page]").innerText.trim()'), 'Account');
+      await assert.rejects(submit('confirmReplacement',{password,code:generateTotp(secret),newCode:'invalid'}),
+        /new authenticator/iu);
+      assert.equal(await evaluate('document.querySelectorAll("dialog input[type=password]").length'), 3);
+      assert.ok(await evaluate('Array.from(document.querySelectorAll("dialog input")).every(field => !field.value)'));
+      await click('[aria-label="Close dialog"]');
+      await submit('confirmReplacement',{password,code:generateTotp(secret),newCode:generateTotp(next)});
+      await visible('[data-action="sessions"]');
+      assert.equal(await evaluate('document.querySelector(".sensitive")'), null);
+      assert.equal(await evaluate('document.querySelector(".workspace h1").textContent'), 'Authenticator replaced');
+      await nav('Properties');
+      await visible('[data-action="create"]');
       await submit('create',{name:'South studio'});
       await nav('Overview');
       await visible('.room .blockers');
@@ -348,7 +390,7 @@ module.exports = async function verify(win, problems, getStudy) {
       await visible('[data-action="login"]');
       assert.equal(await evaluate('document.querySelector(".room,.sensitive,.room-map")'),null);
       assert.equal(await evaluate(`window.lumen.plan('unknown').then(()=>false,()=>true)`),true);
-      console.log('Owner enrollment, keyring, pairing, isolated empty homes, live connection and logout passed.');
+      console.log('Owner enrollment, authenticator replacement, keyring, pairing, isolated empty homes, live connection and logout passed.');
     } finally {
       if (api.connected) api.disconnect();
       const [code] = await exited;
@@ -463,8 +505,12 @@ module.exports = async function verify(win, problems, getStudy) {
   assert.match(await evaluate('document.querySelector("dialog [role=alert]").textContent'),/not confirmed/);
   assert.equal(await mode(),'active');
   await click('dialog [type="submit"]');
+  await until(() => evaluate('document.querySelector("dialog [role=alert]")?.textContent.includes("configuration 9")'), 'explicit pause review');
+  assert.equal(await evaluate('document.querySelector("dialog .fields small")?.textContent'), 'Reviewing local configuration 9');
+  assert.equal(await mode(),'active');
+  await click('dialog [type="submit"]');
   await visible('.banner[role=status]');
-  assert.match(await evaluate('document.querySelector(".banner").textContent'), /confirmed Shadow at configuration 8/);
+  assert.match(await evaluate('document.querySelector(".banner").textContent'), /confirmed Shadow at configuration 10/);
   assert.equal(await mode(),'Local Shadow');
   assert.equal(await evaluate('document.querySelector("dialog,[role=alert],.preflight button,.inspector .controls")'),null);
   await screenshot('local-pause',1152,736);
@@ -482,6 +528,7 @@ module.exports = async function verify(win, problems, getStudy) {
   assert.equal(await mode(),'shadow');
   assert.equal(await evaluate('document.querySelector(".banner")'),null);
   console.log('Rejected pause, offline retry, failed refresh, stale stream and subsequent Shadow receipt passed.');
+  await require('./workspace.cjs')({evaluate, until, visible, click, screenshot});
   assert.deepEqual(problems, []);
   console.log('Desktop sandbox, navigation, sight study, server validation and layout checks passed.');
 };

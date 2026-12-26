@@ -4,6 +4,7 @@ import {mkdtemp, mkdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import test from 'node:test';
+import {dataFormats, runningNotes} from '../../shared/releases.js';
 
 test('local feed resumes promoted artifacts and rejects changed installed bytes', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lumen-feed-recovery-'));
@@ -38,6 +39,8 @@ test('local feed resumes promoted artifacts and rejects changed installed bytes'
     assert.equal(resumed.status, 0, resumed.stderr);
     const manifest = await readFile(join(feed, 'manifest.json'), 'utf8');
     assert.ok(manifest.includes(filename));
+    assert.ok(manifest.includes('"desktopFormat": ' + dataFormats.desktop));
+    assert.ok(manifest.includes(JSON.stringify(runningNotes)));
     assert.equal(publish().status, 0);
     await writeFile(join(installed, filename), 'tampered installer!');
     const changed = publish();

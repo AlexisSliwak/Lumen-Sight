@@ -9,6 +9,8 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const desktop = join(root, 'desktop');
 const {version: base} = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
 const {version,nightly} = releaseVersion(base, process.env.LUMEN_RELEASE_TAG || undefined);
+const run = Number(version.split('.').at(-1));
+const bundleVersion = nightly ? `1.${Math.floor(run / 65536)}.${run % 65536}` : base;
 const title = nightly ? 'LumenSight Nightly' : 'LumenSight';
 const identifier = nightly ? 'io.lumensight.studio.nightly' : 'io.lumensight.studio';
 const require = createRequire(join(desktop, 'package.json'));
@@ -52,7 +54,7 @@ await mkdir(entry, {recursive:true});
 await cp(native, engine, {recursive:true, verbatimSymlinks:true});
 await cp(join(desktop,'dist'), join(engine,'app/desktop/dist'), {recursive:true});
 await writeFile(join(entry,'package.json'), JSON.stringify({
-  name: nightly ? 'lumensight-nightly' : 'lumensight', productName: title, version, main: 'launch.cjs',
+  name: nightly ? 'lumensight-nightly' : 'lumensight', productName: title, version, platform, arch, main: 'launch.cjs',
 },null,2)+'\n');
 await writeFile(join(entry,'launch.cjs'), "require('../engine/app/desktop/dist/main.cjs');\n");
 if (mac) {
@@ -62,7 +64,7 @@ if (mac) {
   const bundle = (folder, display, identifier) => {
     const plist = join(folder,'Contents/Info.plist');
     for (const [key, value] of Object.entries({CFBundleName:display, CFBundleDisplayName:display,
-      CFBundleIdentifier:identifier, CFBundleShortVersionString:base, CFBundleVersion:base})) {
+      CFBundleIdentifier:identifier, CFBundleShortVersionString:base, CFBundleVersion:bundleVersion})) {
       execFileSync('plutil', ['-replace',key,'-string',value,plist]);
     }
   };

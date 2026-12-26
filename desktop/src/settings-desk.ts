@@ -1,4 +1,5 @@
 import {dialog, shell, type BrowserWindow} from 'electron';
+import {watch} from 'node:fs';
 import {dirname} from 'node:path';
 import {
   checkInterval, channelName, defaults, exportPreferences, firstCheckDelay, importPreferences, preferences,
@@ -8,50 +9,54 @@ import {
   loadPreferences, readSmallFile, savePreferences,
 } from '../../dist/cli/services/studio-settings.js';
 import {
-  checkDesktop, installDesktop, verifyLocalRelease, type DesktopOffer,
+  checkDesktop, installDesktop, readyInstaller, stageInstaller, verifyLocalRelease,
+  type DesktopOffer, type DesktopTarget, type ReadyInstaller,
 } from '../../dist/cli/services/studio-updates.js';
 import type {SettingsState} from './contracts';
 
 export class SettingsDesk {
   readonly #win: BrowserWindow;
   readonly #directory: string;
-  readonly #version: string;
+  readonly #target: DesktopTarget;
+  readonly #cache: string;
   readonly #saveJson: (name: string, contents: string) => Promise<string | undefined>;
   readonly #resetLayout: () => void;
   #offer: DesktopOffer | undefined;
-  #checking: AbortController | undefined;
-  #download: AbortController | undefined;
+  #ready: ReadyInstaller | undefined;
+  #operation: AbortController | undefined;
+  #automatic = false;
+  #restorePending = false;
   #timer: NodeJS.Timeout | undefined;
   #dismissedVersion: string | undefined;
-  #generation = 0;
   #state: SettingsState;
 
-  constructor(win: BrowserWindow, directory: string, version: string,
+  constructor(win: BrowserWindow, directory: string, cache: string, version: string,
     saveJson: (name: string, contents: string) => Promise<string | undefined>, resetLayout: () => void) {
     this.#win = win;
     this.#directory = directory;
-    this.#version = version;
+    this.#cache = cache;
+    this.#target = {version, platform: process.platform, arch: process.arch};
     this.#saveJson = saveJson;
     this.#resetLayout = resetLayout;
-    this.#state = {...loadPreferences(directory), phase: 'idle', progress: 0, info: null, checkedAt: null,
+    this.#state = {...loadPreferences(directory), phase: 'idle', progress: 0, info: null, ready: false, checkedAt: null,
       status: '', notification: '', failure: false};
+    void this.#restore();
     this.#schedule(true);
     win.once('closed', () => {
-      ++this.#generation;
       clearTimeout(this.#timer);
-      this.#checking?.abort();
-      this.#download?.abort();
+      this.#operation?.abort();
+      this.#operation = undefined;
     });
     win.on('focus', () => this.#refresh());
   }
 
-  // Stable and Nightly share preferences. Respect a change in the other build even while unfocused.
+  // Stable and Nightly share preferences. A background download must also
+  // notice a withdrawal in the other app while this window is unfocused.
   #refresh() {
     const next = loadPreferences(this.#directory);
     if (JSON.stringify(next.value) !== JSON.stringify(this.#state.value) ||
-        next.warning !== this.#state.warning || next.askForUpdates !== this.#state.askForUpdates) {
-      this.#apply(next.value, next.warning, next.askForUpdates);
-    }
+        next.warning !== this.#state.warning || next.askForUpdates !== this.#state.askForUpdates ||
+        next.automaticDownloads !== this.#state.automaticDownloads) this.#apply(next);
   }
 
   #publish(patch: Partial<SettingsState>) {
@@ -59,29 +64,31 @@ export class SettingsDesk {
     if (!this.#win.isDestroyed()) this.#win.webContents.send('settings-change', this.#state);
   }
 
-  #apply(value: Preferences, warning = '', askForUpdates = false) {
-    const old = this.#state.value;
-    const changed = value.channel !== old.channel;
-    const stop = old.automaticChecks && !value.automaticChecks;
-    const cancelCheck = this.#checking && (changed || stop);
-    if (cancelCheck || changed) {
-      ++this.#generation;
-      this.#checking?.abort();
-      this.#checking = undefined;
-      this.#download?.abort();
-      this.#download = undefined;
+  #apply(next: ReturnType<typeof loadPreferences>) {
+    const old = this.#state;
+    const {value} = next;
+    const changed = value.channel !== old.value.channel;
+    const stop = old.value.automaticChecks && !value.automaticChecks;
+    const revoked = this.#automatic && (stop || (old.phase === 'downloading' && !next.automaticDownloads));
+    if (changed || revoked) this.#operation?.abort();
+    if (changed) {
+      this.#dismissedVersion = undefined;
       this.#offer = undefined;
+      this.#ready = undefined;
     }
-    if (changed) this.#dismissedVersion = undefined;
-    this.#publish({value, warning, askForUpdates, ...(stop || !value.updateNotifications ? {notification: ''} : {}),
-      ...(cancelCheck ? {phase: 'idle'} : {}),
-      ...(changed ? {phase: 'idle', info: null, checkedAt: null, status: '', notification: '', failure: false} : {})});
-    if (changed || old.automaticChecks !== value.automaticChecks) this.#schedule(true);
+    this.#publish({...next, ...(stop || !value.updateNotifications ? {notification: ''} : {}),
+      ...(changed ? {info: null, ready: false, checkedAt: null, status: '', notification: '', failure: false} : {})});
+    if (changed) {
+      // The cancelled operation still owns its partial files until cleanup finishes.
+      if (this.#operation) this.#restorePending = true;
+      else void this.#restore();
+    }
+    if (changed || old.value.automaticChecks !== value.automaticChecks) this.#schedule(true);
   }
 
-  #save(value: Preferences) {
-    savePreferences(this.#directory, value);
-    this.#apply(value);
+  #save(value: Preferences, askForUpdates = false, automaticDownloads = false) {
+    savePreferences(this.#directory, value, {askForUpdates, automaticDownloads});
+    this.#refresh();
   }
 
   #schedule(soon: boolean) {
@@ -92,38 +99,72 @@ export class SettingsDesk {
         this.#timer = undefined;
         this.#refresh();
         if (this.#timer || !this.#state.value.automaticChecks) return;
-        if (this.#state.phase === 'idle') void this.#check(true);
-        else this.#schedule(false);
+        if (this.#operation) this.#schedule(true);
+        else void this.#check(true);
       }, soon ? firstCheckDelay : checkInterval);
     }
+  }
+
+  #begin(phase: SettingsState['phase'], automatic = false) {
+    const operation = new AbortController();
+    this.#operation = operation;
+    this.#automatic = automatic;
+    this.#publish({phase, progress: 0, status: '', failure: false});
+    return operation;
+  }
+
+  #finish(operation: AbortController) {
+    if (operation !== this.#operation) return;
+    this.#operation = undefined;
+    this.#automatic = false;
+    operation.abort();
+    if (this.#restorePending) {
+      this.#restorePending = false;
+      void this.#restore();
+    } else this.#publish({phase: 'idle'});
+  }
+
+  #failure(operation: AbortController, error: unknown) {
+    if (operation !== this.#operation) return;
+    this.#publish(operation.signal.aborted
+      ? {failure: false, status: 'Cancelled. The running version is unchanged.'}
+      : {failure: true, status: error instanceof Error ? error.message : 'Check your connection and retry.'});
+  }
+
+  async #restore() {
+    const operation = this.#begin('verifying');
+    try {
+      const saved = await readyInstaller(this.#cache, this.#target, this.#state.value.channel, operation.signal);
+      if (!saved || operation.signal.aborted) return;
+      this.#ready = saved;
+      this.#publish({ready: true, info: saved.info, status: 'Verified installer ready. Open it when you’re ready to update.'});
+    } catch (error) { this.#failure(operation, error); }
+    finally { this.#finish(operation); }
   }
 
   async #check(automatic: boolean) {
     clearTimeout(this.#timer);
     this.#timer = undefined;
-    const generation = ++this.#generation;
-    this.#offer = undefined;
-    this.#checking = new AbortController();
-    this.#publish({phase: 'checking', status: '', info: null, failure: false, notification: ''});
+    const operation = this.#begin('checking', automatic);
+    this.#publish({notification: ''});
     try {
-      const offer = await checkDesktop({version: this.#version, platform: process.platform, arch: process.arch},
-        this.#state.value.channel, fetch, this.#checking.signal);
-      // Another build may have changed the shared channel or consent during the request.
-      if (automatic && generation === this.#generation) this.#refresh();
-      if (generation !== this.#generation) return;
+      const offer = await checkDesktop(this.#target, this.#state.value.channel, fetch, operation.signal);
+      this.#refresh();
+      if (operation.signal.aborted) return;
       this.#offer = offer;
       const {info} = offer;
-      this.#publish({info, checkedAt: Date.now(),
+      if (info.state !== 'available' || this.#ready?.info.version !== info.version ||
+          this.#ready.sha256 !== offer.installer.sha256) this.#ready = undefined;
+      this.#publish({info, ready: Boolean(this.#ready), checkedAt: Date.now(),
         notification: automatic ? updateNotice(info, this.#state.value, this.#dismissedVersion) : ''});
-    } catch (error) {
-      if (generation === this.#generation) this.#publish({failure: true,
-        status: error instanceof Error ? error.message : 'Check your connection and retry.'});
-    } finally {
-      if (generation === this.#generation) {
-        this.#checking = undefined;
-        this.#publish({phase: 'idle'});
-        this.#schedule(false);
+      if (automatic && info.state === 'available' && !this.#ready && this.#state.automaticDownloads) {
+        this.#finish(operation);
+        await this.#download(offer, true);
       }
+    } catch (error) { this.#failure(operation, error); }
+    finally {
+      this.#finish(operation);
+      if (!this.#timer) this.#schedule(false);
     }
   }
 
@@ -139,75 +180,115 @@ export class SettingsDesk {
   }
 
   async #local(folder: string) {
-    const generation = ++this.#generation;
-    this.#offer = undefined;
-    this.#publish({phase: 'verifying', info: null, notification: '', status: '', failure: false});
+    const operation = this.#begin('verifying');
     try {
-      const build = await verifyLocalRelease(folder, {version: this.#version, platform: process.platform,
-        arch: process.arch}, this.#state.value.channel);
-      if (generation !== this.#generation) return;
+      const build = await verifyLocalRelease(folder, this.#target, this.#state.value.channel, operation.signal);
+      if (operation.signal.aborted) return;
       shell.showItemInFolder(build.file);
       this.#publish({status: 'Checksums match ' + build.tag + ' · ' + build.sha +
-        '. Compare the commit on GitHub. Extract to a new folder only if you trust the source.'});
-    } catch (error) {
-      if (generation === this.#generation) this.#publish({failure: true,
-        status: error instanceof Error ? error.message : 'Check the selected download and retry.'});
-    } finally {
-      if (generation === this.#generation) this.#publish({phase: 'idle'});
-    }
+        '. Compare the commit on GitHub and open the file only if you trust its source.'});
+    } catch (error) { this.#failure(operation, error); }
+    finally { this.#finish(operation); }
   }
 
-  async #install(offer: DesktopOffer, folder: string) {
-    const generation = ++this.#generation;
-    const download = new AbortController();
-    this.#download = download;
-    this.#publish({phase: 'installing', progress: 0, status: '', notification: '', failure: false});
+  async #download(offer: DesktopOffer, automatic: boolean, portableFolder?: string) {
+    const operation = this.#begin(portableFolder ? 'installing' : 'downloading', automatic);
+    const {signal} = operation;
+    const progress = (progress: number) => {
+      if (!signal.aborted) this.#publish({progress});
+    };
     try {
-      const path = await installDesktop(offer, folder, download.signal, progress => {
-        if (generation === this.#generation) this.#publish({progress});
-      });
-      if (generation !== this.#generation) return;
-      shell.showItemInFolder(path);
-      this.#offer = undefined;
-      this.#publish({info: null, status: 'Installed ' + offer.info.version + ' in ' + dirname(path) +
-        '. Close this copy and open the new one. The running version changes after launch.'});
-    } catch (error) {
-      if (generation === this.#generation) this.#publish({failure: !download.signal.aborted,
-        status: error instanceof Error ? error.message : 'The download failed. Check free space and retry.'});
-    } finally {
-      if (generation === this.#generation) {
-        this.#download = undefined;
-        this.#publish({phase: 'idle'});
+      if (automatic) {
+        const watcher = watch(this.#directory, {signal}, (_, name) => {
+          if (!name || name === 'preferences.json') this.#refresh();
+        });
+        watcher.on('error', () => operation.abort());
+        this.#refresh();
+        if (signal.aborted || !this.#state.automaticDownloads) return;
       }
-    }
+      if (portableFolder) {
+        const path = await installDesktop(offer, portableFolder, signal, progress);
+        if (signal.aborted) return;
+        shell.showItemInFolder(path);
+        this.#publish({status: 'Portable copy ' + offer.info.version + ' saved in ' + dirname(path) +
+          '. Close this copy and open the new one. The running version changes after launch.'});
+        return;
+      }
+      const ready = await stageInstaller(offer, this.#cache, signal, progress);
+      this.#refresh();
+      if (signal.aborted) return;
+      this.#ready = ready;
+      this.#publish({ready: true, status: 'Verified installer ready. Save your work before installing.'});
+    } catch (error) { this.#failure(operation, error); }
+    finally { this.#finish(operation); }
+  }
+
+  async #handoff(reveal: boolean) {
+    const saved = this.#ready;
+    if (!saved) throw new Error('Check for updates and download an installer first.');
+    const operation = this.#begin('verifying');
+    try {
+      const checked = await readyInstaller(this.#cache, this.#target, this.#state.value.channel, operation.signal);
+      this.#refresh();
+      if (operation.signal.aborted) return;
+      if (checked?.file !== saved.file || checked.sha256 !== saved.sha256) {
+        throw new Error('The saved installer changed. Check for updates and download it again.');
+      }
+      if (reveal) {
+        shell.showItemInFolder(checked.file);
+        this.#publish({status: 'Open the verified package using your system installer.'});
+      } else {
+        const failure = await shell.openPath(checked.file);
+        if (operation.signal.aborted) return;
+        this.#publish(failure ? {failure: true, status: 'Could not open the installer. Show the file and open it with your system package manager.'}
+          : {status: 'Installer opened. Follow the system prompts, then reopen LumenSight to check the running version.'});
+      }
+    } catch (error) {
+      if (operation === this.#operation && !operation.signal.aborted) {
+        this.#ready = undefined;
+        // A restored package has no live offer for another download.
+        this.#publish({ready: false, info: this.#offer?.info ?? null});
+      }
+      this.#failure(operation, error);
+    } finally { this.#finish(operation); }
   }
 
   async request(action: unknown, value: unknown): Promise<SettingsState> {
     if (action === 'read') return this.#state;
-    if (action === 'dismiss') {
-      if (this.#state.notification) this.#dismissedVersion = this.#state.info?.version;
-      this.#publish({notification: ''});
+    this.#refresh();
+    if (action === 'dismiss' || action === 'later') {
+      this.#dismissedVersion = this.#state.info?.version;
+      this.#publish({notification: '', ...(action === 'later' ? {failure: false,
+        status: 'Saved for later. Find the installer here under Application.'} : {})});
       return this.#state;
     }
     if (action === 'cancel') {
-      this.#download?.abort();
+      this.#operation?.abort();
       return this.#state;
     }
-    const {phase} = this.#state;
-    if (phase !== 'idle' && !(phase === 'checking' && action === 'change')) {
-      throw new Error('Wait for the current update operation to finish.');
+    if (this.#operation && !['change', 'allowDownloads', 'stopDownloads'].includes(String(action))) {
+      throw new Error('Wait for the current update operation to finish or cancel it.');
     }
     switch (action) {
+      case 'allowDownloads':
+      case 'stopDownloads': {
+        const {value, warning} = this.#state;
+        if (warning) throw new Error(warning);
+        if (action === 'allowDownloads' && !value.automaticChecks) throw new Error('Enable automatic checks first.');
+        this.#save(value, this.#state.askForUpdates, action === 'allowDownloads');
+        break;
+      }
       case 'change': {
         if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid selection.');
-        const saved = loadPreferences(this.#directory);
+        const saved = this.#state;
         if (saved.warning) throw new Error(saved.warning);
-        this.#save(preferences({...saved.value, ...value}));
+        this.#save(preferences({...saved.value, ...value}), saved.askForUpdates && !('automaticChecks' in value),
+          saved.automaticDownloads);
         break;
       }
       case 'reset':
         if (await this.#confirm('Restore default preferences?',
-          'Reset the release channel, notifications and window layout. Your accounts, properties, files and services stay as they are.', 'Restore defaults')) {
+          'Reset the release channel, automatic checks and downloads, notifications and window layout. Your accounts, properties, files and services stay as they are.', 'Restore defaults')) {
           this.#save(defaults);
           this.#resetLayout();
         }
@@ -224,25 +305,32 @@ export class SettingsDesk {
         try { imported = importPreferences(readSmallFile(file)); }
         catch { throw new Error('Choose a valid LumenSight preferences export. Your current settings are unchanged.'); }
         if (await this.#confirm('Replace your preferences?', channelName(imported.channel) + ' · Automatic GitHub checks ' +
-          (imported.automaticChecks ? 'on' : 'off') + '. This also restores notification and layout choices.', 'Import')) {
+          (imported.automaticChecks ? 'on' : 'off') + '. This restores notification and layout choices. Automatic downloads will be off.', 'Import')) {
           this.#save(imported);
         }
         break;
       }
       case 'check': void this.#check(false); break;
       case 'verify': {
-        const folder = await this.#folder('Choose the folder with the archive, build.json and SHA256SUMS');
-        if (folder) void this.#local(folder);
+        const folder = await this.#folder('Choose the folder with the installer or archive, build.json and SHA256SUMS');
+        if (folder && !this.#operation) void this.#local(folder);
         break;
       }
+      case 'openInstaller':
+      case 'reveal': void this.#handoff(action === 'reveal'); break;
+      case 'download':
       case 'install': {
         const offer = this.#offer;
         if (!offer || offer.info.state !== 'available') throw new Error('Check the selected channel again before installing.');
-        if (!await this.#confirm('Install LumenSight ' + offer.info.version + '?',
+        if (action === 'download') {
+          void this.#download(offer, false);
+          break;
+        }
+        if (!await this.#confirm('Save a portable copy of LumenSight ' + offer.info.version + '?',
           'Download from GitHub and verify the archive. This portable build has no certified publisher signature. Keep OS protections on. Your current copy stays in place.',
           'Choose folder')) break;
         const folder = await this.#folder('Choose where to install the new copy');
-        if (folder && offer === this.#offer) void this.#install(offer, folder);
+        if (folder && !this.#operation && offer === this.#offer) void this.#download(offer, false, folder);
         break;
       }
       default: throw new Error('Unknown application setting.');

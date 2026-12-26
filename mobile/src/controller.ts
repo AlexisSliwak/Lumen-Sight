@@ -1,7 +1,7 @@
-import {Api} from './api';
+import {Api, ApiError, type AccountAction, type CommandKind} from './api';
 import {watch} from './live';
 import {Mapping} from './mapping';
-import {pair} from './pairing';
+import {forgetPairing, pair, phoneFingerprint} from './pairing';
 import {credentialsFor, randomId, type Platform} from './platform';
 import {observeFreshness, type Home, type Runtime} from './models';
 import {coordinatorEndpoint, type Json} from './validation';
@@ -13,6 +13,7 @@ export interface State {
   busy: boolean;
   signOutPending: boolean;
   error: string | null;
+  commandStatus: string | null;
   live: string;
 }
 export class Controller {
@@ -24,6 +25,7 @@ export class Controller {
     busy: false,
     signOutPending: false,
     error: null,
+    commandStatus: null,
     live: 'Stopped',
   };
   private listeners = new Set<() => void>();
@@ -46,7 +48,7 @@ export class Controller {
     origin: string,
   ) {
     const credentials = credentialsFor(native);
-    this.api = new Api(origin, credentials, () => randomId(native));
+    this.api = new Api(origin, credentials, () => randomId(native), undefined, native);
     this.legacyOrigin = this.api.origin;
     this.mapping = new Mapping(native, credentials, () => this.publish({}));
   }
@@ -55,21 +57,25 @@ export class Controller {
     if (origin === this.api.origin && scope === this.mapping.coordinator) return;
     await this.mapping.dispose();
     const credentials = this.api.credentials;
-    this.api = new Api(origin, credentials, () => randomId(this.native));
+    this.api = new Api(origin, credentials, () => randomId(this.native), undefined, this.native);
     this.mapping = new Mapping(this.native, credentials, () => this.publish({}), undefined, scope);
   }
-  changeCoordinator(address: string): Promise<void> {
-    return this.run(async () => {
+  async changeCoordinator(address: string): Promise<boolean> {
+    let confirmed = false;
+    await this.run(async () => {
       if (this.state.session !== 'signedOut' || await this.api.restore())
         throw new Error('Sign out before switching coordinators.');
       const origin = coordinatorEndpoint(address);
-      if (origin === this.api.origin) return;
       if (new URL(origin).hostname.endsWith('.invalid'))
         throw new Error('Enter your own HTTPS coordinator address.');
-      await this.api.credentials.write('lumen_coordinator', origin);
-      await this.useCoordinator(origin);
-      this.publish({homes: [], home: null, runtime: null});
+      if (origin !== this.api.origin) {
+        await this.api.credentials.write('lumen_coordinator', origin);
+        await this.useCoordinator(origin);
+        this.publish({homes: [], home: null, runtime: null});
+      }
+      confirmed = true;
     });
+    return confirmed;
   }
   getSnapshot = (): State => this.state;
   subscribe = (listener: () => void): (() => void) => {
@@ -151,21 +157,52 @@ export class Controller {
       const session = this.sessionGeneration,
         challenge = this.challenge;
       if (!challenge) return;
-      await this.api.totp(challenge, code);
+      try {
+        await this.api.totp(challenge, code);
+      } catch (error) {
+        if (session !== this.sessionGeneration || this.disposed) return;
+        if (error instanceof ApiError && error.code === 'invalid_totp_challenge') {
+          this.challenge = null;
+          this.publish({session: 'signedOut'});
+        } else if (error instanceof ApiError && error.code === 'invalid_credentials') {
+          throw new Error('Check your authenticator or recovery code and try again.');
+        }
+        throw error;
+      }
       if (session !== this.sessionGeneration || this.disposed) return;
       this.challenge = null;
       this.publish({session: 'ready'});
       await this.loadHomes();
     });
   }
+  /** Only authenticated coordinator responses can invalidate the phone session. */
+  private async authenticated<T>(request: Promise<T>): Promise<T> {
+    const session = this.sessionGeneration;
+    try {
+      return await request;
+    } catch (error) {
+      if (session === this.sessionGeneration && error instanceof ApiError && error.sessionRejected)
+        await this.endSession(true, error.message);
+      throw error;
+    }
+  }
   /** Keep private responses inside the session and foreground that requested them. */
-  accountAction<T>(operation: (api: Api) => Promise<T>, accept: (value: T) => void): Promise<void> {
+  accountAction<T>(operation: (api: Api, action: AccountAction) => Promise<T>, accept: (value: T) => void): Promise<void> {
     return this.run(async () => {
       if (this.state.session !== 'ready' || !this.foreground) return;
       const session = this.sessionGeneration;
       const epoch = this.accountEpoch;
-      const value = await operation(this.api);
-      if (!this.disposed && this.foreground && epoch === this.accountEpoch && session === this.sessionGeneration) accept(value);
+      const action: AccountAction = {
+        current: () => !this.disposed && this.foreground && epoch === this.accountEpoch && session === this.sessionGeneration,
+      };
+      try {
+        const value = await this.authenticated(operation(this.api, action));
+        if (!action.current()) return;
+        accept(value);
+        await action.delivered?.();
+      } catch (error) {
+        if (action.current()) throw error;
+      }
     });
   }
   deleteAccount(review: string, email: string, password: string, code: string): Promise<void> {
@@ -173,14 +210,14 @@ export class Controller {
       if (this.state.session !== 'ready' || !this.foreground) return;
       if (this.mapping.active) throw new Error('Finish or cancel the mapping pass before deleting your account.');
       const session = this.sessionGeneration;
-      await this.api.deleteAccount(review, email, password, code);
+      await this.authenticated(this.api.deleteAccount(review, email, password, code));
       if (session === this.sessionGeneration) await this.endSession(true);
     });
   }
   logout(): Promise<void> {
     return this.endSession(false);
   }
-  private endSession(alreadyRevoked: boolean): Promise<void> {
+  private endSession(alreadyRevoked: boolean, reason: string | null = null): Promise<void> {
     if (this.signingOut) return this.signingOut;
     if (this.disposed) return Promise.resolve();
     ++this.generation;
@@ -199,7 +236,8 @@ export class Controller {
       runtime: null,
       homes: [],
       live: 'Stopped',
-      error: null,
+      error: reason,
+      commandStatus: null,
     });
     this.signingOut = (async () => {
       // Invalidate authentication immediately, even when native camera shutdown is pending.
@@ -214,7 +252,7 @@ export class Controller {
           ? 'Sign-out cleanup is incomplete. Retry sign out before sharing this device.'
           : outcomes[1].status === 'fulfilled' && !outcomes[1].value
             ? 'Signed out on this device. Server sign-out could not be confirmed.'
-            : null,
+            : reason,
       });
     })().finally(() => {
       this.signingOut = undefined;
@@ -246,7 +284,7 @@ export class Controller {
   }
   private async loadHomes(): Promise<void> {
     const generation = this.generation;
-    const homes = await this.api.homes();
+    const homes = await this.authenticated(this.api.homes());
     if (generation !== this.generation) return;
     this.publish({homes});
     const saved = await this.api.credentials.read('lumen_selected_home_id');
@@ -261,13 +299,13 @@ export class Controller {
     this.stopLive = undefined;
     clearTimeout(this.freshnessTimer);
     const selection = this.mapping.select(home && home.role !== 'viewer' ? home.id : null);
-    this.publish({home, runtime: null, live: 'Connecting', error: null});
+    this.publish({home, runtime: null, live: home ? 'Connecting' : 'Stopped', error: null, commandStatus: null});
     try {
       try {
         await selection;
       } catch {
-        this.mapping.detail =
-          'Mapping recovery is unavailable. Encrypted frames have been preserved.';
+        if (generation === this.generation && !this.mapping.shutdownError)
+          this.mapping.detail = 'Mapping recovery is unavailable. Encrypted frames have been preserved.';
       }
       if (generation !== this.generation) return;
       if (!home) {
@@ -285,8 +323,24 @@ export class Controller {
         });
     }
   }
+  private async removeProperty(home: string): Promise<void> {
+    ++this.accountEpoch;
+    const clearing = this.select(null);
+    this.publish({
+      homes: this.state.homes.filter(item => item.id !== home),
+      error: 'This property is no longer available. Refresh properties or check your access with the Owner.',
+    });
+    await clearing;
+  }
   private async loadRuntime(home: string, generation: number): Promise<void> {
-    const runtime = await this.api.runtime(home);
+    let runtime: Runtime;
+    try {
+      runtime = await this.authenticated(this.api.runtime(home));
+    } catch (error) {
+      if (generation === this.generation && !this.disposed && error instanceof ApiError && error.propertyRejected)
+        await this.removeProperty(home);
+      throw error;
+    }
     if (generation !== this.generation || this.disposed) return;
     this.apply(runtime);
     // Live events can advance the displayed snapshot while the request is pending.
@@ -306,19 +360,25 @@ export class Controller {
           if (generation === this.generation && this.foreground)
             this.publish({live});
         },
+        (error) => {
+          if (generation !== this.generation || !this.foreground || this.disposed) return;
+          if (error.sessionRejected) void this.endSession(true, error.message);
+          else if (error.propertyRejected) void this.removeProperty(home);
+        },
       );
     }
   }
   private apply(runtime: Runtime): void {
     const old = this.state.runtime;
-    if (
-      this.state.home?.id !== runtime.homeId ||
-      (old &&
-        (runtime.eventSequence < old.eventSequence ||
-          runtime.worldRevision < old.worldRevision ||
-          runtime.configRevision < old.configRevision))
-    )
-      return;
+    if (this.state.home?.id !== runtime.homeId) return;
+    if (old && (runtime.eventSequence < old.eventSequence ||
+        runtime.worldRevision < old.worldRevision || runtime.configRevision < old.configRevision)) {
+      // A live frame can overtake the HTTP role check. Keep the newer observations
+      // but honor a restriction immediately. A stale response cannot raise access.
+      const rank = {viewer: 0, manager: 1, owner: 2};
+      if (!runtime.home || rank[runtime.home.role] >= rank[this.state.home.role]) return;
+      runtime = {...old, home: {...this.state.home, role: runtime.home.role}};
+    }
     clearTimeout(this.freshnessTimer);
     const now = Date.now();
     const observed = observeFreshness(runtime, now);
@@ -329,7 +389,22 @@ export class Controller {
           this.apply(this.state.runtime);
       }, Math.max(1, observed.nextAt - now));
     }
-    this.publish({runtime: observed.runtime});
+    const summary = runtime.home;
+    if (summary && summary.role !== this.state.home.role) {
+      ++this.accountEpoch;
+      if (summary.role === 'viewer' || this.state.home.role === 'viewer') {
+        const generation = this.generation;
+        void this.mapping.select(summary.role === 'viewer' ? null : summary.id).catch(() => {
+          if (generation === this.generation && !this.mapping.shutdownError)
+            this.publish({error: 'Mapping could not change access. Check camera status and reopen the property.'});
+        });
+      }
+    }
+    this.publish({runtime: observed.runtime,
+      ...(summary && summary !== this.state.home
+        ? {home: summary, homes: this.state.homes.map(item => item.id === summary.id ? summary : item)}
+        : {}),
+    });
   }
   refresh(): Promise<void> {
     return this.run(async () => {
@@ -339,13 +414,14 @@ export class Controller {
     });
   }
   command(
-    kind: 'mode' | 'lifecycle' | 'cloud' | 'classification' | 'occupancy',
+    kind: CommandKind,
     id: string,
     body: Json,
   ): Promise<void> {
     return this.run(async () => {
       const {home, runtime} = this.state,
         generation = this.generation;
+      this.publish({commandStatus: null});
       if (
         !home ||
         !runtime ||
@@ -361,29 +437,43 @@ export class Controller {
         throw new Error(
           'Only the Owner can enable inferred outdoor occupancy.',
         );
-      const paths = {
-        mode: `lights/${encodeURIComponent(id)}/mode`,
-        lifecycle: 'lifecycle',
-        cloud: `cameras/${encodeURIComponent(id)}/cloud-inference`,
-        classification: `lights/${encodeURIComponent(id)}/classification`,
-        occupancy: `occupancy/${encodeURIComponent(id)}/reconcile`,
-      };
-      const revisioned =
-        kind === 'lifecycle' || kind === 'cloud' || kind === 'classification';
-      await this.api.mutation(
-        home.id,
-        kind === 'mode' || kind === 'classification' ? 'PATCH' : 'POST',
-        paths[kind],
-        {
-          ...body,
-          ...(revisioned
-            ? {expected_config_revision: runtime.configRevision}
-            : {}),
-        },
-      );
-      if (generation === this.generation)
+      const section = kind === 'occupancy' ? runtime.sections.find(item => item.id === id) : undefined;
+      if (kind === 'occupancy' && (!section || typeof body.count !== 'number' ||
+          !Number.isSafeInteger(body.count) || body.count < 0 || body.count > 10_000))
+        throw new Error('Select a current section and enter a whole number from 0 to 10,000.');
+      try {
+        await this.authenticated(this.api.mutation(home.id, kind, id, kind === 'occupancy'
+          ? {count: body.count} : {...body, expected_config_revision: runtime.configRevision}));
+      } catch (error) {
+        // A denied write may mean a lower role. Only the read can establish loss of access.
+        if (generation === this.generation && error instanceof ApiError && error.propertyRejected)
+          await this.loadRuntime(home.id, generation);
+        throw error;
+      }
+      if (generation !== this.generation || this.disposed) return;
+      this.publish({commandStatus: section
+        ? `Queued correction for ${section.name} to ${body.count}. Check the next controller report.`
+        : 'Request accepted. Check reported state for confirmation.'});
+      try {
         await this.loadRuntime(home.id, generation);
+      } catch {
+        if (generation === this.generation)
+          this.publish({error: 'The latest state is unavailable. Refresh this property before sending another request.'});
+      }
     });
+  }
+  forgetPairing(): Promise<void> {
+    return this.run(async () => {
+      const {home} = this.state;
+      if (!home || home.role === 'viewer' || !this.foreground)
+        throw new Error('Select a property you can configure.');
+      await this.mapping.replacePairing(home.id, current => forgetPairing(
+        this.native, this.api.credentials, home.id, () => this.foreground && current(), this.mapping.coordinator,
+      ), 'forget');
+    });
+  }
+  phoneFingerprint(): Promise<string | null> {
+    return phoneFingerprint(this.native, this.api.credentials);
   }
   pair(
     address: string,
@@ -408,6 +498,18 @@ export class Controller {
       ));
     });
   }
+  async retryCameraStop(): Promise<void> {
+    if (!this.mapping.shutdownError || this.disposed || this.state.signOutPending) return;
+    const generation = this.generation;
+    const {home} = this.state;
+    try {
+      // Allow cleanup even when the original home or role is no longer available.
+      await this.mapping.select(home && home.role !== 'viewer' ? home.id : null);
+    } catch {
+      if (generation === this.generation && !this.mapping.active)
+        this.publish({error: 'Camera stopped. Check storage and reopen the property to recover saved frames.'});
+    }
+  }
   capture(action: 'start' | 'finish' | 'cancel' | 'sync'): Promise<void> {
     if (this.disposed || this.signingOut) return Promise.resolve();
     if (
@@ -419,7 +521,8 @@ export class Controller {
       return this.mapping.cancel(this.state.home.id).catch(() => {
         if (generation === this.generation)
           this.publish({
-            error: 'Capture cancellation failed. Retry to release the camera.',
+            error: this.mapping.active ? 'Capture cancellation failed. Retry to release the camera.'
+              : 'The pass was not deleted. Check storage and retry Discard saved pass.',
           });
       });
     }
@@ -463,7 +566,7 @@ export class Controller {
       this.stopLive?.();
       this.stopLive = undefined;
       clearTimeout(this.freshnessTimer);
-      await this.mapping.finish(false);
+      await this.mapping.background();
       if (!this.foreground && generation === this.generation)
         this.publish({live: 'Paused in background'});
     } else if (this.state.session === 'ready' || this.state.home) {

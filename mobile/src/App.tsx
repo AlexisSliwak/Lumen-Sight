@@ -19,7 +19,7 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
-import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import { initialWindowMetrics, SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { Controller } from "./controller";
 import { platform } from "./platform";
 import { API_ENDPOINT } from "./config";
@@ -31,46 +31,47 @@ import { PhoneSettings } from "./preferences";
 import { MappingScreen } from "./MappingScreen";
 import type { Runtime } from "./models";
 
-function CoordinatorSettings({controller, disabled, reset}: {
+function CoordinatorSettings({controller, disabled, reset, draft, setAddress}: {
   controller: Controller;
   disabled: boolean;
   reset: () => void;
+  draft: string | null;
+  setAddress: (value: string | null) => void;
 }) {
   const origin = controller.api.origin;
-  const [address, setAddress] = useState(origin);
   const required = new URL(origin).hostname.endsWith(".invalid");
-  const [open, setOpen] = useState(required);
-  useEffect(() => {
-    setAddress(origin);
-    setOpen(new URL(origin).hostname.endsWith(".invalid"));
-  }, [origin]);
+  const open = required || draft !== null;
+  const address = draft ?? "";
   return (
     <View style={styles.card}>
       <Text style={styles.kicker}>COORDINATOR</Text>
       {open ? (
         <>
+          {!required && <Text style={styles.label} selectable>Current address · {origin}</Text>}
           <Text style={styles.note}>
-            Use the HTTPS address supplied by your property owner. Verify the address before signing in.
+            Use the HTTPS address supplied by your property owner. Confirm the address before entering your password.
             Each coordinator keeps its own local pairings and saved passes.
           </Text>
-          <Field label="HTTPS address" value={address} onChange={setAddress} />
+          <Field label="HTTPS address" inputMode="url" placeholder="https://…" value={address}
+            editable={!disabled} onChange={setAddress} />
           <Button
             title="Use this coordinator"
             disabled={disabled || !address.trim() || address === origin}
             onPress={() => {
               reset();
-              void controller.changeCoordinator(address);
+              void controller.changeCoordinator(address).then(confirmed => {
+                if (confirmed) setAddress(null);
+              });
             }}
           />
-          {!required && <Button title="Keep current address" tone="quiet" onPress={() => {
-            setAddress(origin);
-            setOpen(false);
-          }} />}
+          {!required && <Button title="Keep current address" tone="quiet" disabled={disabled}
+            onPress={() => { reset(); setAddress(null); }} />}
         </>
       ) : (
         <>
           <Text style={styles.label}>{origin}</Text>
-          <Button title="Change coordinator" tone="quiet" disabled={disabled} onPress={() => setOpen(true)} />
+          <Button title="Change coordinator" tone="quiet" disabled={disabled}
+            onPress={() => { reset(); setAddress(origin); }} />
         </>
       )}
     </View>
@@ -96,6 +97,7 @@ export function Application({ controller }: { controller: Controller }) {
   const [tab, setTab] = useState<
     "lights" | "cameras" | "occupancy" | "mapping"
   >("lights");
+  const subtitle = state.home ? state.home.name + " · " + state.home.role : "Secure property control";
   const dark = useColorScheme() === "dark";
   const {width, height, fontScale} = useWindowDimensions();
   const compact = height < 680 || width < 355 || fontScale > 1.15;
@@ -125,6 +127,23 @@ export function Application({ controller }: { controller: Controller }) {
   const configure = state.home?.role !== "viewer" && !!state.home;
   const disabled = state.busy || !configure;
   const needsAddress = new URL(controller.api.origin).hostname.endsWith(".invalid");
+  const [coordinatorDraft, editCoordinator] = useState<string | null>(null);
+  const signInLocked = state.busy || state.signOutPending || needsAddress || coordinatorDraft !== null;
+  useEffect(() => { editCoordinator(null); }, [controller.api.origin, state.session]);
+  if (state.session === "loading") {
+    return (
+      <SafeAreaView style={[styles.root, styles.dark, styles.startup]}>
+        <StatusBar barStyle="light-content" />
+        <Text style={styles.brand}>LumenSight</Text>
+        <ActivityIndicator color="#9cedcf" accessibilityLabel="Restoring session" />
+        <Text style={styles.subtitle} accessible={false}>Restoring session…</Text>
+      </SafeAreaView>
+    );
+  }
+  const coordinator = state.session === "signedOut" && (
+    <CoordinatorSettings controller={controller} draft={coordinatorDraft} setAddress={editCoordinator}
+      disabled={state.busy || state.signOutPending} reset={() => { setPassword(""); setCode(""); }}/>
+  );
   return (
     <SafeAreaView style={[styles.root, dark && styles.dark]}>
       <StatusBar barStyle={dark ? "light-content" : "dark-content"} />
@@ -140,11 +159,9 @@ export function Application({ controller }: { controller: Controller }) {
           </View>
           <View style={styles.fill}>
             <Text accessibilityRole="header" style={styles.brand}>LumenSight</Text>
-            <Text style={styles.subtitle}>
-              {state.home ? `${state.home.name} · ${state.home.role}` : "Secure property control"}
-            </Text>
+            <Text style={styles.subtitle} numberOfLines={2} accessibilityLabel={subtitle}>{subtitle}</Text>
           </View>
-          <Pressable accessibilityRole="button" accessibilityLabel={panel ? "Close " + panel : "Settings"}
+          <Pressable accessibilityRole="button" accessibilityLabel={panel ? "Done · Close " + panel : "Settings"}
             style={styles.settingsButton} disabled={state.busy || !!controller.mapping.active}
             accessibilityState={{disabled: state.busy || !!controller.mapping.active}}
             onPress={() => openPanel(panel ? null : "settings")}>
@@ -153,22 +170,24 @@ export function Application({ controller }: { controller: Controller }) {
         </View>
         {!panel && !controller.mapping.active &&
           <PhoneNotice state={state} settings={preferences} viewUpdate={() => openPanel("update")}/>}
-        {state.error && (
+        {(controller.mapping.shutdownError || state.error) && (
           <ScrollView style={[styles.errorBox, {maxHeight: Math.min(132, height * 0.2)}]}>
             <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>
-              {state.error}
+              {[controller.mapping.shutdownError, state.error].filter(Boolean).join(" ")}
             </Text>
           </ScrollView>
         )}
+        {controller.mapping.stoppingCamera &&
+          <Text style={styles.status} accessibilityLiveRegion="polite">Stopping camera…</Text>}
+        {!!controller.mapping.shutdownError && !state.signOutPending &&
+          <Button title="Retry camera stop" onPress={() => void controller.retryCameraStop()} />}
         {state.busy && <ActivityIndicator accessibilityLabel="Working" />}
-        {state.session === "loading" ? (
-          <ActivityIndicator accessibilityLabel="Restoring session" />
-        ) : panel ? (
+        {panel ? (
           <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
             <Text style={styles.title} accessibilityRole="header">{panel === "update" ? "Software update" : "Settings"}</Text>
-            {panel === "settings" && state.session === "ready" && <AccountPanel controller={controller} busy={state.busy}/>}
-            {panel === "settings" && state.session === "signedOut" && <CoordinatorSettings controller={controller}
-              disabled={state.busy || state.signOutPending} reset={() => { setPassword(""); setCode(""); }}/>}
+            {panel === "settings" && state.session === "ready" &&
+              <AccountPanel key={state.home?.id + "/" + state.home?.role} controller={controller} busy={state.busy}/>}
+            {panel === "settings" && coordinator}
             <SettingsPanel settings={preferences} updateOnly={panel === "update"}/>
           </ScrollView>
         ) : state.session === "signedOut" ? (
@@ -176,22 +195,19 @@ export function Application({ controller }: { controller: Controller }) {
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={styles.content}
           >
-            <CoordinatorSettings
-              controller={controller}
-              disabled={state.busy || state.signOutPending}
-              reset={() => { setPassword(""); setCode(""); }}
-            />
+            {coordinator}
             <Text style={styles.title}>Sign in</Text>
-            <Field label="Email" value={email} onChange={setEmail} />
+            <Field label="Email" inputMode="email" value={email} onChange={setEmail} />
             <Field
               label="Password"
+              editable={!signInLocked}
               value={password}
               onChange={setPassword}
               secret
             />
             <Button
               title="Sign in"
-              disabled={state.busy || state.signOutPending || needsAddress || !email || !password}
+              disabled={signInLocked || !email || !password}
               onPress={() => {
                 const submitted = password;
                 setPassword("");
@@ -211,15 +227,16 @@ export function Application({ controller }: { controller: Controller }) {
         ) : state.session === "totp" ? (
           <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
             <Text style={styles.title}>Two-factor verification</Text>
+            <Text style={styles.note}>Use your authenticator or enter a one-time recovery code with its hyphens.</Text>
             <Field
-              label="Authenticator code"
+              label="Authenticator or recovery code"
               value={code}
               onChange={setCode}
-              numeric
+              secret
             />
             <Button
               title="Verify"
-              disabled={state.busy || !code}
+              disabled={state.busy || !code.trim()}
               onPress={() => {
                 void controller.totp(code);
                 setCode("");
@@ -228,6 +245,7 @@ export function Application({ controller }: { controller: Controller }) {
             <Button
               title="Cancel sign in"
               onPress={() => {
+                setCode("");
                 void controller.logout();
               }}
             />
@@ -272,7 +290,8 @@ export function Application({ controller }: { controller: Controller }) {
               <View style={styles.actions}>
                 <Text style={[styles.note, styles.fill]}>
                   Last applied {state.runtime?.applied ?? "unknown"}
-                  {" · "}{state.runtime ? edgeLabel(state.runtime.edge) : state.live}
+                  {state.runtime && " · " + edgeLabel(state.runtime.edge)}
+                  {" · "}{state.live}
                 </Text>
                 <Button title={showControls ? "Close controls" : "Property controls"} tone="quiet"
                   onPress={() => setShowControls(open => !open)} />
@@ -357,23 +376,28 @@ export function Application({ controller }: { controller: Controller }) {
               </ScrollView>
             )}
             <View style={styles.row}>
-              {(["lights", "cameras", "occupancy", "mapping"] as const).map(
-                (name) => (
+              {([["lights", "lights"], ["cameras", "cameras"], ["occupancy", "People"], ["mapping", "Map"]] as const).map(
+                ([name, label]) => (
                   <Pressable
                     key={name}
                     accessibilityRole="tab"
                     accessibilityState={{ selected: name === tab }}
-                    accessibilityLabel={name}
+                    accessibilityLabel={label}
                     onPress={() => setTab(name)}
                     style={[styles.tab, tab === name && styles.selected]}
                   >
                     <Text style={[styles.tabText, tab === name && styles.selectedText]}>
-                      {name === "mapping" ? "Map" : name === "occupancy" ? "People" : name}
+                      {label}
                     </Text>
                   </Pressable>
                 ),
               )}
             </View>
+            {controller.mapping.capturing(state.home.id) && tab !== "mapping" && (
+              <Button title="Mapping pass active · Return to Map" onPress={() => setTab("mapping")} />
+            )}
+            {state.commandStatus && tab !== "mapping" &&
+              <Text style={styles.status} accessibilityLiveRegion="polite">{state.commandStatus}</Text>}
             {tab === "lights" ? (
               <FlatList
                 data={state.runtime?.lights ?? []}
@@ -414,9 +438,19 @@ export function Application({ controller }: { controller: Controller }) {
                           disabled={disabled || item.managed === false}
                           tone={item.mode === action.mode ? "primary" : "quiet"}
                           onPress={() => {
-                            void controller.command("mode", item.id, {
-                              mode: action.mode,
-                            });
+                            void controller.confirm(
+                              () => confirm(
+                                action.label + " for " + item.name + "?",
+                                (item.entity ?? item.id) + " · " + (action.mode === "auto"
+                                  ? "Clear the manual override and let automation control this fixture."
+                                  : "This overrides automation and can switch the fixture immediately. Choose Resume Auto to release it."),
+                              ),
+                              () => controller.command("mode", item.id, {mode: action.mode}),
+                              false,
+                              current => current?.lights.some(light => light.id === item.id &&
+                                light.entity === item.entity && light.name === item.name &&
+                                light.managed === item.managed && light.mode === item.mode) === true,
+                            );
                           }}
                         />
                       ))}
@@ -540,8 +574,17 @@ export function Application({ controller }: { controller: Controller }) {
                   <Occupancy
                     section={item}
                     disabled={disabled}
-                    save={(count) => {
-                      void controller.command("occupancy", item.id, { count });
+                    save={(count, unchanged) => {
+                      void controller.confirm(
+                        () => confirm(
+                          "Correct " + item.name + " to " + count + "?",
+                          "The last reported count is " + item.count + ". This queues a correction and can affect automatic lighting.",
+                        ),
+                        () => controller.command("occupancy", item.id, {count}),
+                        false,
+                        current => unchanged() && current?.sections.some(section =>
+                          section.id === item.id && section.name === item.name && section.count === item.count) === true,
+                      );
                     }}
                   />
                 )}
@@ -568,11 +611,13 @@ function Occupancy({
 }: {
   section: Runtime["sections"][number];
   disabled: boolean;
-  save: (count: number) => void;
+  save: (count: number, unchanged: () => boolean) => void;
 }) {
   const {name, count, uncertainCount, outdoor, inferred} = section;
   const [value, setValue] = useState(String(count));
   const previousCount = useRef(count);
+  const edit = useRef(0);
+  const valid = /^\d+$/.test(value) && Number(value) <= 10_000;
   useEffect(() => {
     const previous = previousCount.current;
     previousCount.current = count;
@@ -599,17 +644,17 @@ function Occupancy({
       <Field
         label={`Correct count for ${name}`}
         value={value}
-        onChange={setValue}
+        onChange={text => { ++edit.current; setValue(text); }}
         numeric
       />
+      {!valid && <Text style={styles.highlight}>Enter a whole number from 0 to 10,000.</Text>}
       <Button
         title={`Reconcile ${name}`}
-        disabled={
-          disabled ||
-          !/^\d+$/.test(value) ||
-          !Number.isSafeInteger(Number(value))
-        }
-        onPress={() => save(Number(value))}
+        disabled={disabled || !valid}
+        onPress={() => {
+          const reviewed = edit.current;
+          save(Number(value), () => reviewed === edit.current);
+        }}
       />
     </View>
   );
@@ -617,7 +662,7 @@ function Occupancy({
 export default function App() {
   const [controller] = useState(() => new Controller(platform, API_ENDPOINT));
   return (
-    <SafeAreaProvider>
+    <SafeAreaProvider initialMetrics={initialWindowMetrics}>
       <Application controller={controller} />
     </SafeAreaProvider>
   );

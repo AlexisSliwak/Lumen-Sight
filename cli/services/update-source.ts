@@ -1,4 +1,5 @@
 import {createHash, randomUUID} from 'node:crypto';
+import {dataFormats, incompatibleBuild} from '../../shared/releases.js';
 import {
   createReadStream,
   createWriteStream,
@@ -36,6 +37,8 @@ export interface ReleaseArtifact {
 
 export interface Release {
   readonly version: string;
+  readonly desktopFormat: number | undefined;
+  readonly notes: string;
   readonly artifacts: readonly ReleaseArtifact[];
 }
 
@@ -46,6 +49,7 @@ export interface ReleaseManifest {
 
 export interface UpdateCandidate {
   readonly version: string;
+  readonly notes?: string;
   readonly artifact: ReleaseArtifact;
   readonly sourcePath: string;
 }
@@ -165,6 +169,8 @@ export function parseManifest(value: unknown): ReleaseManifest {
     }
     return {
       version: entry.version,
+      desktopFormat: typeof entry.desktopFormat === 'number' ? entry.desktopFormat : undefined,
+      notes: typeof entry.notes === 'string' ? entry.notes.slice(0, 16_384) : '',
       artifacts: entry.artifacts.map(parseArtifact),
     };
   });
@@ -325,6 +331,7 @@ export class DirectoryUpdateSource implements UpdateSource {
       return undefined;
     }
 
+    if (compatible.release.desktopFormat !== dataFormats.desktop) throw new Error(incompatibleBuild);
     const segments = safeArtifactSegments(compatible.artifact.path);
     const sourcePath = await assertNoSymlink(this.#root, segments);
     const identity = JSON.stringify([
@@ -345,6 +352,7 @@ export class DirectoryUpdateSource implements UpdateSource {
     availability.verified = {identity, metadata: before};
     return {
       version: compatible.release.version,
+      notes: compatible.release.notes,
       artifact: compatible.artifact,
       sourcePath,
     };

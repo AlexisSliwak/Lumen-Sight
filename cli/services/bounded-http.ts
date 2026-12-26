@@ -20,7 +20,9 @@ export async function fetchBoundedBytes(
 ): Promise<{response: Response; bytes: Buffer}> {
   const controller = new AbortController();
   const deadline = Promise.withResolvers<never>();
-  const timeoutError = new Error('The request timed out. Retry the operation.');
+  const timeoutError = new Error(options.method && options.method !== 'GET'
+    ? 'The request timed out. Check the current state before submitting again.'
+    : 'The request timed out. Check your connection and retry.');
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   const timer = setTimeout(() => {
     controller.abort(timeoutError);

@@ -39,12 +39,28 @@ for (const cleanupFails of [false, true]) test(cleanupFails
     saveAccount: async value => { archive = value; return 'private.json'; },
     connect: address => new HttpControlPlaneClient({endpoint: address, sessionStore: session}),
     guide: async () => '', stopGuide: async () => {}, diagnostics: async () => ({description: '', healthy: true}),
-    update: async () => '', openModel: async (id, address) => { opened.push([id, address]); },
+    update: async reviewed => reviewed ? {description: 'Opening ' + reviewed}
+      : {description: 'Review the package', target: 'reviewed-digest'}, openModel: async (id, address) => { opened.push([id, address]); },
   });
+  const application = await workspace.request('tools', '', '', {});
+  assert.match(application.description ?? '', /LumenSight Editor · Stable v/u);
+  assert.ok(application.actions?.some(item => item.key === 'notes'));
+  assert.ok(application.actions?.some(item => item.key === 'idea'));
+  assert.ok(application.actions?.some(item => item.key === 'bug'));
+  assert.equal(application.actions?.some(item => item.key === 'install'), false);
+  assert.match((await workspace.request('notes', '', '', {})).description ?? '', /room/u);
+  const available = await workspace.request('check', '', '', {});
+  const install = available.actions?.find(item => item.key === 'install');
+  assert.ok(install?.target && install.confirm);
+  assert.equal((await workspace.request('install', '', install.target, {})).description, 'Opening reviewed-digest');
   const credentials = {email: 'owner@desktop.test', password: 'fixture-only-password'};
-  assert.equal((await workspace.request('start', '', '', {})).title, 'Account');
+  const account = await workspace.request('start', '', '', {});
+  assert.equal(account.title, 'Account');
+  assert.ok(account.actions?.some(action => action.key === 'restartEnrollment' && action.confirm));
   const enrollment = await workspace.request('register', '', '', {...credentials, household: 'Test household'});
-  const secret = enrollment.description?.split('\n')[1];
+  const setup = cleanupFails ? enrollment : await workspace.request('restartEnrollment', '', '', credentials);
+  const secret = setup.description?.split('\n')[1];
+  if (!cleanupFails) assert.ok(secret !== enrollment.description?.split('\n')[1]);
   assert.ok(secret);
   const code = generateTotp(secret);
   await workspace.request('verify', '', '', {...credentials, code});
@@ -66,6 +82,28 @@ for (const cleanupFails of [false, true]) test(cleanupFails
   assert.deepEqual(opened, [[home, endpoint]]);
   await assert.rejects(workspace.request('active', home, '', {}));
   assert.ok(workspace.selected);
+  if (!cleanupFails) {
+    // Drop each first successful response after the real coordinator commits it.
+    const replies: (string | null)[] = [];
+    const client = () => new HttpControlPlaneClient({endpoint, sessionStore: session,
+      fetchImplementation: async (url, init) => {
+        const response = await fetch(url, init);
+        if (response.ok && String(url).includes('/invitations')) {
+          replies.push(response.headers.get('Idempotency-Replayed'));
+          if (replies.length % 2 === 1) {
+            await response.body?.cancel();
+            throw new TypeError('fetch failed');
+          }
+        }
+        return response;
+      }});
+    const family = workspace.selected.householdId;
+    await assert.rejects(client().inviteOwner(family, credentials.email), /unconfirmed/);
+    const invitation = await client().inviteOwner(family, credentials.email);
+    await assert.rejects(client().acceptInvitation(invitation), /unconfirmed/);
+    await client().acceptInvitation(invitation);
+    assert.deepEqual(replies, ['false', 'true', 'false', 'true']);
+  }
   const pendingAt = workspace.selected.configRevision + 1;
   workspace.recordLocalPause(home, 'original-controller', pendingAt);
   const paused = await workspace.request('homes', home, '', {});
@@ -113,15 +151,17 @@ test('local Shadow survives stale cloud data only for its original property and 
   const workspace = new DesktopWorkspace('https://example.test', {
     connect: endpoint => new HttpControlPlaneClient({endpoint, sessionStore: new SessionStore('unused')}),
     guide: async () => '', stopGuide: async () => {}, diagnostics: async () => ({description: '', healthy: true}),
-    update: async () => '', openModel: async () => {},
+    update: async () => ({description: ''}), openModel: async () => {},
   });
   const home: HomeSummary = {
     id: 'studio', name: 'Studio', householdId: 'family', role: 'owner', lifecycle: 'active',
     configRevision: 10, eventSequence: 25, worldRevision: 3, createdAt: '', updatedAt: '',
     lifecycleStatus: 'queued', appliedLifecycle: 'active', appliedConfigRevision: 6,
   };
-  const pause = () => workspace.recordLocalPause(home.id, 'writer', 8);
+  const pause = () => workspace.recordLocalPause(home.id, 'writer', 8, home.eventSequence);
   pause();
+  assert.equal(workspace.pendingLocalPause({...home, eventSequence: 24}, 'previous-writer'), 8);
+  assert.equal(workspace.pendingLocalPause({...home, eventSequence: 24, role: 'viewer'}), 8);
   assert.equal(workspace.pendingLocalPause({...home, id: 'another'}), null);
   assert.equal(workspace.pendingLocalPause(home, 'writer'), 8);
   assert.equal(workspace.pendingLocalPause({...home, appliedConfigRevision: 8}, 'writer'), 8);

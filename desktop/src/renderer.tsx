@@ -11,7 +11,7 @@ import {ApplicationPanel, StudioNotice, UpdateBanner, useSettings} from './appli
 import {Atelier} from './atelier';
 import {Dialog, message, ReviewForm, type Review} from './forms';
 import {Room} from './room';
-import {Services} from './services-panel';
+import {Services, useServiceDesk} from './services-panel';
 import './room.css';
 
 type Act = (action: Action) => void;
@@ -31,9 +31,10 @@ const icons = new globalThis.Map<string, LucideIcon>([
   ['pair', Radio], ['doctor', Activity], ['check', RefreshCw], ['install', Hammer], ['phone', Radio],
 ]);
 const pages = new Set(['overview','homes','lights','cameras','occupancy','edge','account','tools']);
-const accountPages = new Set(['identity','sessions','reviewDeletion','inviteOwner','acceptInvite','exportAccount','revokeSession','deleteAccount']);
+const accountPages = new Set(['register','restartEnrollment','identity','sessions','reviewDeletion','inviteOwner','acceptInvite',
+  'exportAccount','revokeSession','deleteAccount','prepareReplacement','confirmReplacement','cancelReplacement','checkReplacement']);
 const revisionActions = new Set(['active','shadow','classify','assign','on','off','auto','cloud-on','cloud-off','remove',
-  'calibrate','pair','release','pause','restore']);
+  'connect','calibrate','pair','release','pause','restore']);
 const backToRoom = new Set(['on','off','auto','assign','classify','model','active','shadow']);
 function icon(key: string, size = 17) {
   const Icon = icons.get(key) ?? ChevronRight;
@@ -81,7 +82,7 @@ function Welcome({page, act}: {page: WorkspacePage; act: Act}) {
 function Buttons({items = [], act, primary = false}: {items: Action[] | undefined; act: Act; primary?: boolean}) {
   return <div className="row wrap">
     {items.map((a,i) => <button onClick={() => act(a)} data-action={a.key} key={a.key + (a.target ?? '')}
-      className={primary && !i ? 'primary' : ['remove','release','deleteAccount','revokeSession'].includes(a.key) ? 'danger' : 'ghost'}>
+      className={primary && !i ? 'primary' : ['remove','release','deleteAccount','revokeSession','revokePhone'].includes(a.key) ? 'danger' : 'ghost'}>
       {icons.has(a.key) && icon(a.key,15)}{a.label}
     </button>)}
   </div>;
@@ -105,7 +106,7 @@ function Workspace({page, screen, act, snapshot, focused, showAll}: {
   const empty = !rows.length && !focused && !query && ['homes','cameras','occupancy','lights'].includes(screen);
   const fallback = accountPages.has(screen) ? account : page.home ? nav('overview','Room') : page.signedIn ? nav('homes','Properties') : welcome;
   const detailPage = !pages.has(screen);
-  const sensitive = ['register','pair','phone','inviteOwner'].includes(screen);
+  const sensitive = ['register','restartEnrollment','prepareReplacement','pair','phone','inviteOwner'].includes(screen);
   const compact = !['edge','tools','account','fixture'].includes(screen) && (page.actions?.length ?? 0) <= 2;
   const body = <>
     {page.description && <p className={sensitive ? 'sensitive' : 'description'}>{page.description}</p>}
@@ -242,11 +243,13 @@ function CommandMenu({items, page, snapshot, close, go}: {
 function App() {
   const [state, set] = useState<StudioState>();
   const [screen, show] = useState('start');
-  const [review, ask] = useState<Review>();
+  const [review, ask] = useState<Review & {edgeId: string | null | undefined}>();
   const [palette, search] = useState(false);
   const [rowId, focusRow] = useState('');
   const [selection, selectObject] = useState<{fixture: string | null; zone: string}>();
   const settings = useSettings();
+  const serviceDesk = useServiceDesk();
+  const [retry, offerRetry] = useState<Action>();
   const collapsed = settings.state.value.collapsedSidebar;
   const [connection, setConnection] = useState<HomeLiveConnectionState>('stopped');
   const [error, fail] = useState('');
@@ -280,7 +283,7 @@ function App() {
     }
     const fixture = snapshot.lights.find(l => l.homeId === home && (kind === 'light' ? l.id === id : l.zoneIds.includes(id)));
     if (kind === 'light' ? !fixture : !snapshot.zones.some(z => z.homeId === home && z.id === id)) return stale();
-    fail(''); inform('');
+    fail(''); inform(''); offerRetry(undefined);
     selectObject({fixture:fixture?.id ?? null, zone:kind === 'zone' ? id : ''});
     show('overview');
     view.current?.scrollTo({top:0});
@@ -288,9 +291,9 @@ function App() {
 
   function act(action: Action) {
     if (lock.current) return;
-    fail(''); inform(''); search(false);
+    fail(''); inform(''); offerRetry(undefined); search(false);
     if (action.fields?.length || action.confirm) {
-      ask({action, home, worldRevision:snapshot?.worldRevision, revision: revisionActions.has(action.key) ?
+      ask({action, home, edgeId:snapshot?.edge.id, worldRevision:snapshot?.worldRevision, revision: revisionActions.has(action.key) ?
         (screen === 'fixture' || screen === 'cameras' ? page?.revision : snapshot?.configRevision ?? page?.revision) : undefined});
       return;
     }
@@ -302,12 +305,14 @@ function App() {
     lock.current = true;
     working(true);
     const {key, target = ''} = action;
+    let completed: {description: string; retry: Action} | undefined;
     fail('');
     try {
       if (review && review.home !== home) throw new Error('The selected property changed. Reopen the action.');
       if (review?.revision !== undefined && snapshot && snapshot.configRevision !== review.revision) {
         throw new Error('Configuration changed while reviewing. Reopen this view before continuing.');
       }
+      if (key === 'server' || key === 'logout' || key === 'deleteAccount') serviceDesk.clear();
       if (key === 'services' || key === 'tools') {show(key); view.current?.scrollTo({top: 0}); return;}
       if (key === 'study' || key === 'editor' || key === 'guide' || key === 'railway') {
         await window.lumen.open(key);
@@ -316,7 +321,16 @@ function App() {
       if (key === 'pause') {
         // The existing event stream will reconcile the local receipt. A second
         // request to an unavailable coordinator must not undo this confirmation.
-        const room = await window.lumen.pause(home, Number(target));
+        if (!review?.edgeId || snapshot?.edge.id !== review.edgeId) {
+          throw new Error('The selected controller changed. Reopen Pause locally.');
+        }
+        const room = await window.lumen.pause(home, Number(target), review.edgeId);
+        if (current.current !== home) return;
+        if ('retryRevision' in room) {
+          ask({...review, action: {...action, target: String(room.retryRevision)}});
+          fail(`The controller is now at configuration ${room.retryRevision}. Confirm again to pause this configuration.`);
+          return;
+        }
         updateRoom(room);
         if (room.localPause === null) {
           if (room.snapshot.home.appliedLifecycle === 'shadow') inform('The controller and coordinator confirmed Shadow.');
@@ -330,44 +344,52 @@ function App() {
         if (key === 'restore') {
           if (!snapshot || review?.worldRevision === undefined || review.worldRevision !== snapshot.worldRevision) throw new Error('Review the previous world first.');
           const sync = await window.lumen.restore(home, review.worldRevision, target);
-          inform(`World restored locally. Coordinator sync ${sync}.`);
+          completed = {description: `World restored locally. Coordinator sync ${sync}.`, retry: nav('overview', 'Retry overview')};
         } else if (key === 'rebind') {
           await window.lumen.rebind(home);
-          inform('Controller verified and reconnected.');
+          completed = {description: 'Controller verified and reconnected.', retry: nav('overview', 'Retry overview')};
         } else {
           await window.lumen.setupEdge(home, fields.code ?? '', fields.endpoint ?? '');
-          inform('Controller paired and bound to this computer.');
+          completed = {description: 'Controller paired and bound to this computer.', retry: nav('overview', 'Retry overview')};
         }
+        if (current.current !== home) return;
         ask(undefined);
+        inform(completed.description);
       }
       const request = async (name: string, scope: string, selected = '', input: Record<string,string> = {}) => {
         const result = await window.lumen.request({key:name, home:scope, target:selected, fields:input});
+        if (scope && current.current !== scope) return undefined;
         current.current = result.page.home;
+        if ((signed || completed) && !result.page.signedIn) serviceDesk.clear();
         setConnection(result.connection);
         if ('failed' in result.page) {
-          if (localAction && name === 'overview' && result.page.home === scope) {
-            inform(message => message + ' The coordinator could not refresh the overview.');
-            return undefined;
-          }
-          if (result.page.home === scope && (review || (screen === 'overview' && result.snapshot))) {
+          if (result.page.home === scope && result.page.signedIn === (completed ? true : signed) &&
+              (completed || review || (state && result.page.retry) || (screen === 'overview' && result.snapshot))) {
+            if (!review) offerRetry(result.page.retry);
             throw new Error(result.page.description || 'Could not finish the request.');
           }
-          set(result); show('failure'); ask(undefined);
+          set(result); show('failure'); ask(undefined); focusRow(''); selectObject(undefined);
           return undefined;
         }
         return result;
       };
-      const route = key === 'welcome' ? 'account' : localAction ? 'overview' : key;
-      let result = await request(route, home, target, fields);
+      let result = localAction ? await request('overview', home)
+        : await request(key === 'welcome' ? 'account' : key, home, target, fields);
       if (!result) return;
       let next = key;
-      if (key === 'login' || key === 'verify') {
-        result = await request('homes', result.page.home);
-        next = 'homes';
-      } else if (backToRoom.has(key) || key === 'add') {
+      const login = key === 'login' || key === 'verify';
+      if (login || backToRoom.has(key) || key === 'add') {
+        // Publish the receipt and retire the form before making a second,
+        // independent read. A failure here must never replay the action.
+        set(result);
+        show(key);
         ask(undefined);
-        result = await request('overview', result.page.home);
-        next = 'overview';
+        focusRow('');
+        view.current?.scrollTo({top: 0});
+        next = login ? 'homes' : 'overview';
+        completed = login ? {description: 'Signed in.', retry: nav('homes', 'Retry properties')}
+          : {description: key === 'model' ? 'The model editor is opening.' : 'Request accepted.', retry: nav('overview', 'Retry overview')};
+        result = await request(next, result.page.home);
       } else if (key === 'select' || key === 'create' || localAction) next = 'overview';
       else if (key === 'start') next = result.page.signedIn ? 'homes' : 'welcome';
       else if (key === 'logout' || key === 'server') next = 'account';
@@ -381,13 +403,46 @@ function App() {
       if (key === 'model') inform('Opening the property in the model editor.');
       if (['on','off','auto'].includes(key)) inform('Control request accepted. Check the reported state for confirmation.');
       view.current?.scrollTo({top:0});
-    } catch (err) { fail(message(err)); }
-    finally { lock.current = false; working(false); }
+    } catch (err) {
+      if (home && current.current !== home) return;
+      if (completed) offerRetry(completed.retry);
+      fail(completed ? completed.description + ' ' + message(err) : message(err));
+      if (!review || completed) view.current?.scrollTo({top: 0});
+    } finally { lock.current = false; working(false); }
   }
+
+  useEffect(() => {
+    const until = page?.expiresAtMs;
+    if (until === undefined) return;
+    const discardSetup = () => {
+      set(prior => {
+        if (!prior || prior.page.expiresAtMs !== until) return prior;
+        const {expiresAtMs: _expired, ...cleared} = prior.page;
+        return {...prior, page: {...cleared, title: 'Replacement setup closed',
+          description: 'The private key and codes are no longer displayed. Wait for any pending confirmation before starting again.',
+          actions: [nav('identity', 'Account details')]}};
+      });
+      ask(undefined);
+    };
+    // Some local views share the last workspace response. Drop the setup when leaving it.
+    if (screen !== 'prepareReplacement') {discardSetup(); return;}
+    const timeout = setTimeout(discardSetup, Math.max(0, Math.min(until - Date.now(), 10 * 60_000)));
+    return () => clearTimeout(timeout);
+  }, [page?.expiresAtMs, screen]);
 
   useEffect(() => {
     const unsubscribe = window.lumen.watch(feed => {
       if (feed.home !== current.current) return;
+      if (feed.type === 'access-lost') {
+        current.current = '';
+        setConnection('stopped');
+        if (!feed.page.signedIn) serviceDesk.clear();
+        set(prior => prior && {version: prior.version, page: feed.page, connection: 'stopped'});
+        fail(''); inform(''); offerRetry(undefined); focusRow(''); selectObject(undefined);
+        search(false); ask(undefined); show('failure');
+        view.current?.scrollTo({top: 0});
+        return;
+      }
       if (feed.type === 'state') { setConnection(feed.state); return; }
       if (feed.snapshot.homeId === feed.home) updateRoom(feed);
     });
@@ -419,7 +474,7 @@ function App() {
 
   let content: ReactNode = <div className="empty-state"><img width="48" src="mark.svg" alt="LumenSight"/>
     {error ? <button onClick={() => act(nav('start','Start'))}>Try again</button> : 'Opening studio…'}</div>;
-  if (screen === 'services') content = <Services home={home} owner={owner} act={act}/>;
+  if (screen === 'services') content = <Services home={home} owner={owner} act={act} desk={serviceDesk}/>;
   else if (screen === 'tools' && state) content = <ApplicationPanel version={state.version} settings={settings} act={act}/>;
   else if (page && screen === 'welcome' && !signed) content = <Welcome page={page} act={act}/>;
   else if (snapshot && screen === 'overview') content = <Room key={home} selection={selection} snapshot={snapshot} connection={connection}
@@ -464,7 +519,12 @@ function App() {
       {!review && (error || notice) && <div className={error ? 'banner alert' : 'banner'} role={error ? 'alert' : 'status'}>
         {error ? <CircleAlert size={17}/> : <CheckCircle2 size={17}/>}
         <span>{error || notice}</span>
-        <button className="icon" aria-label="Dismiss" onClick={() => {fail(''); inform('');}}><X size={16}/></button>
+        {retry && <button className="plain" data-action={retry.key} disabled={busy} onClick={() => act(retry)}>{retry.label}</button>}
+        <button className="icon" aria-label="Dismiss" onClick={() => {fail(''); inform(''); offerRetry(undefined);}}><X size={16}/></button>
+      </div>}
+      {screen !== 'services' && !review && serviceDesk.busy && <div className="banner" role="status">
+        <Server size={17}/><span>{serviceDesk.busy}…</span>
+        <button className="plain" onClick={() => act(services)}>View Services</button>
       </div>}
       {content}
     </div>

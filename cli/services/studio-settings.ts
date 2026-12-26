@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {
-  defaults, exportPreferences, importPreferences, maximumPreferenceBytes, type Preferences,
+  defaults, exportPreferences, importPreferences, maximumPreferenceBytes, preferenceFormat, preferences, type Preferences,
 } from '../../shared/preferences.js';
 
 export interface Bounds {x: number; y: number; width: number; height: number}
@@ -32,20 +32,47 @@ function write(path: string, contents: string): void {
   }
 }
 
+interface UpdateChoices {
+  readonly askForUpdates: boolean;
+  readonly automaticDownloads: boolean;
+}
+const answered: UpdateChoices = {askForUpdates: false, automaticDownloads: false};
+
 /** Only nonsecret preferences cross channels. Credentials and controller state stay in their profiles. */
 export function loadPreferences(directory: string) {
   try {
-    const value = importPreferences(readSmallFile(join(directory, 'preferences.json')));
-    return {value, warning: '', askForUpdates: false};
+    const source = readSmallFile(join(directory, 'preferences.json'));
+    const stored: unknown = JSON.parse(source);
+    if (!stored || typeof stored !== 'object' || !('studio' in stored)) {
+      // Existing v1 files were written after a choice. Never opt them into downloads.
+      return {value: importPreferences(source), warning: '', ...answered};
+    }
+    const {studio} = stored;
+    if (!('format' in stored) || stored.format !== preferenceFormat || !('preferences' in stored) ||
+        Object.keys(stored).length !== 3 || !studio || typeof studio !== 'object' ||
+        !('askForUpdates' in studio) || typeof studio.askForUpdates !== 'boolean' ||
+        !('automaticDownloads' in studio) || typeof studio.automaticDownloads !== 'boolean' ||
+        Object.keys(studio).length !== 2) throw new Error('Invalid update choices.');
+    const value = preferences(stored.preferences);
+    if (studio.askForUpdates && value.automaticChecks || studio.automaticDownloads && !value.automaticChecks) {
+      throw new Error('Inconsistent update choices.');
+    }
+    return {value, warning: '', askForUpdates: studio.askForUpdates, automaticDownloads: studio.automaticDownloads};
   } catch (error) {
     const missing = error instanceof Error && 'code' in error && error.code === 'ENOENT';
-    return {value: defaults, askForUpdates: missing, warning: missing ? '' :
+    return {value: defaults, automaticDownloads: false, askForUpdates: missing, warning: missing ? '' :
       'Could not load preferences. Defaults are in use. Import a saved copy or restore defaults.'};
   }
 }
 
-export function savePreferences(directory: string, value: Preferences): void {
-  write(join(directory, 'preferences.json'), exportPreferences(value));
+export function savePreferences(directory: string, value: Preferences, choices: UpdateChoices = answered): void {
+  // Store local permissions atomically with the settings they qualify. Portable
+  // exports never transfer permission to download files to another computer.
+  const studio = {askForUpdates: !value.automaticChecks && choices.askForUpdates,
+    automaticDownloads: value.automaticChecks && choices.automaticDownloads};
+  write(join(directory, 'preferences.json'), studio.askForUpdates || studio.automaticDownloads
+    ? JSON.stringify({format: preferenceFormat, preferences: preferences(value), studio}) + '\n'
+    : exportPreferences(value));
 }
 
 type WindowName = 'studio' | 'study';

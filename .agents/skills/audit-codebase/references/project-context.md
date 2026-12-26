@@ -138,6 +138,12 @@ stop/release before a late reply; occupancy-clear acknowledgement.
 Check request-bound idempotency across payload, operation, home and revision,
 including in-flight work, durable restart, legacy records and changed JSON key
 order. Preserve local lighting when only the cloud disconnects.
+Queue Force on and Resume Auto offline, then reconnect through another
+replica. Compare Home Assistant calls with the coordinator dispatch marker.
+Repeat after dispatch and with an older command record. Confirm controller
+identity and active lease on local pause, including a conflicting revision,
+a lost reply and later reactivation. Verify that changing an override cannot
+make an old device report appear fresh.
 
 **Evidence:** `edge/tests/runtime-races.test.ts`,
 `command-idempotency.test.ts`, `home-assistant.test.ts`,
@@ -255,6 +261,15 @@ live events. Race deletion with another membership or controller change and
 retry a removed invitation. Check [personal exports](../../../../shared/account.ts)
 and error messages for credentials, invitation codes and cross-account data.
 Use `server/tests/account.test.ts` with isolated PostgreSQL for reload coverage.
+Drop an unverified registration response and restart enrollment. Check that
+a verified user cannot enter this flow. For replacement by a signed-in user,
+race cancellation and session revocation against confirmation. Check the old
+and new factors, one-use recovery codes, other sessions, lost receipts and
+redaction after a restart. Verify that one-time device approval
+and bootstrap leave no unused sessions. Test logout after bearer expiry.
+Distinguish coordinator sign-out from revoking each phone grant on its bound
+controller. Observe a rejected upload, foregrounding, local removal and
+re-pairing without losing saved frames.
 
 **Evidence:** `cli/tests/control-plane.test.ts`, `session-store.test.ts`,
 `home-live-stream.test.ts`, `edge/tests/protocol-v2.test.ts`,
@@ -339,16 +354,24 @@ owned process cleanup, rollback, the native installer feed and guide failures.
 Trace [Studio preferences](../../../../desktop/src/settings-desk.ts) and
 [phone settings](../../../../mobile/src/preferences.ts) through the
 [channel selection](../../../../shared/releases.ts) and the
-[archive verifier](../../../../cli/services/studio-updates.ts). Test Stable to
+[installer verifier](../../../../cli/services/studio-updates.ts). Test Stable to
 Nightly and back. Compare selected, downloaded and running versions. Exercise
 both launch choices across restarts. Check for no request before consent and
 for visible launch and later release notices outside Settings after opt-in.
 Interrupt a phone check and resume it. Confirm a disabled check cannot post
-a late alert. Verify a private download offline and cancel an installation.
-Use `cli/tests/studio-updates.test.ts`, `desktop/tests/verify.cjs` and
+a late alert. Opt into downloads separately and withdraw permission from
+the other desktop channel while typing. Reopen a postponed installer, corrupt
+its contents and check that handoff stops. Reject missing or incompatible data
+formats. Verify an offline package without launching it. Follow the primary
+release links through [Studio packaging](../../../../packaging/studio/CMakeLists.txt)
+and [installation checks](../../../../scripts/ci/smoke-studio-installer.sh).
+Check retained drafts and the other channel after removal in a disposable OS.
+Use `cli/tests/studio-updates.test.ts`, `desktop/tests/updates.cjs` and
 `mobile/__tests__/preferences.test.ts`.
-Include [mobile source packaging](../../../../scripts/ci/package-mobile-source.sh)
-in the artifact inventory. Verify its embedded version and shared contracts.
+Trace [mobile source](../../../../scripts/ci/package-mobile-source.sh) and
+[optional Android signing](../../../../scripts/ci/package-android.sh).
+Verify the embedded version, signer, increasing Android code and native
+architectures. Keep test keys out of release artifacts and logs.
 Trace [release operations](../../../../docs/releases.md) through the default
 branch guard, immutable tag reservation, uploaded digest checks and container
 promotion. Verify profile separation, exact filenames, clean archive extraction

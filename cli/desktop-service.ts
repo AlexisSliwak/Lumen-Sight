@@ -12,7 +12,7 @@ import {preferredInstallerKinds, resolveRuntimePaths, supportedArch, supportedPl
 import {ApplicationProcesses, GuideServer} from './services/processes.js';
 import {SessionStore} from './services/session-store.js';
 import {DirectoryUpdateSource} from './services/update-source.js';
-import {UpdateService} from './services/update-service.js';
+import {updateIdentity, UpdateService} from './services/update-service.js';
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -49,7 +49,9 @@ export async function createDesktopRuntime(editor?: string,
   const fallback = 'http://127.0.0.1:8787';
   const endpoint = process.env.LUMEN_CONTROL_URL ?? (await session.load(fallback).catch(() => undefined))?.endpoint ?? fallback;
   let client: HttpControlPlaneClient | undefined;
+  const studioVersion = process.env.LUMEN_STUDIO_VERSION;
   const workspace = new DesktopWorkspace(endpoint, {
+    ...(studioVersion ? {studioVersion} : {}),
     connect: address => {
       client = new HttpControlPlaneClient({endpoint: address, sessionStore: session});
       return client;
@@ -66,11 +68,16 @@ export async function createDesktopRuntime(editor?: string,
       const report = await collectDoctor({version: lumenVersion, platform, arch, paths: {...paths, editor: native}, updates});
       return {description: renderDoctor(report), healthy: report.healthy};
     },
-    update: async install => {
-      if (process.env.LUMEN_RELEASE_CHANNEL === 'nightly') {
-        return 'Download a nightly desktop archive from GitHub Releases to update this build.';
+    update: async reviewed => {
+      if (studioVersion || process.env.LUMEN_RELEASE_CHANNEL === 'nightly') {
+        return {description: 'Use Application in LumenSight Studio to check for the full studio and editor update.'};
       }
-      return updateStatusText(install ? await updates.install({confirm: () => true}) : await updates.check());
+      const state = reviewed === undefined ? await updates.check()
+        : await updates.install({reviewed, confirm: () => true});
+      const description = updateStatusText(state);
+      if (state.status !== 'available') return {description};
+      return {description: description + '\n\n' + (state.candidate.notes || 'Ask your administrator for the release notes.'),
+        target: updateIdentity(state.candidate)};
     },
     openModel: (home, address) => models.launchEditor(['--home', home, '--endpoint', address]),
   });
@@ -103,11 +110,12 @@ async function main() {
         const line = pending.slice(0, newline);
         pending = pending.slice(newline + 1);
         let result;
+        let request: FormRequest | undefined;
         try {
-          const r = decodeDesktopRequest(line);
-          result = await workspace.request(r.key, r.home, r.target, r.fields);
+          request = decodeDesktopRequest(line);
+          result = await workspace.request(request.key, request.home, request.target, request.fields);
         } catch (error) {
-          result = workspace.failure(error instanceof Error ? error.message : 'Request failed.');
+          result = workspace.failure(error, request);
         }
         const reply = JSON.stringify(result);
         process.stdout.write((Buffer.byteLength(reply) <= 8 * 1024 * 1024 ? reply : JSON.stringify(workspace.failure('Too many results to display.'))) + '\n');

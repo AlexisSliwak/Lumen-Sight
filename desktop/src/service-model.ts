@@ -89,17 +89,25 @@ export function localCommand(id: string, action: Operation, edgeUsesGateway: boo
 export class Railway {
   readonly #token: string;
   readonly #request: typeof fetch;
+  readonly #session = new AbortController();
   constructor(token: string, request = fetch) {
     this.#token = token;
     this.#request = request;
   }
 
+  disconnect() { this.#session.abort(); }
+
   async #query(query: string, variables: {id?: string} = {}) {
+    const ended = this.#session.signal;
+    if (ended.aborted) throw new Error('The Railway session has ended.');
     const response = await this.#request('https://backboard.railway.com/graphql/v2', {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15_000),
+      method: 'POST', redirect: 'error', signal: AbortSignal.any([ended, AbortSignal.timeout(15_000)]),
       headers: {'Content-Type': 'application/json', 'Project-Access-Token': this.#token},
       body: JSON.stringify({query, variables}),
+    }).catch(() => {
+      throw new Error(ended.aborted ? 'The Railway session has ended.' : 'Could not reach Railway. Check your connection.');
     });
+    if (ended.aborted) throw new Error('The Railway session has ended.');
     if (!response.ok || !response.body) throw new Error('Railway is unavailable. Check your project token and connection.');
     const output: Uint8Array[] = [];
     let size = 0;
@@ -108,7 +116,11 @@ export class Railway {
       if (size > 1024 * 1024) throw new Error('Railway service list is too large.');
       output.push(part);
     }
-    const result = record(JSON.parse(Buffer.concat(output).toString('utf8')));
+    if (ended.aborted) throw new Error('The Railway session has ended.');
+    let decoded: unknown;
+    try { decoded = JSON.parse(Buffer.concat(output).toString('utf8')); }
+    catch { throw new Error('Railway returned an invalid response. Refresh Services.'); }
+    const result = record(decoded);
     if (result.errors) throw new Error('Railway refused this request. Check the project token and environment permissions.');
     return record(result.data);
   }

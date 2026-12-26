@@ -95,6 +95,8 @@ export class ServiceDesk {
   readonly #version: string;
   readonly #win: BrowserWindow;
   #remote?: Railway | undefined;
+  #connecting: Railway | undefined;
+  readonly #needsRefresh = new Set<string>();
   #busy = false;
 
   constructor(win: BrowserWindow, directory: string, version: string) {
@@ -186,25 +188,58 @@ export class ServiceDesk {
   }
 
   async inspect(provider: string): Promise<ServiceList> {
-    if (provider === 'local') return (await this.#local()).list;
-    if (provider !== 'railway') throw new Error('Unknown service provider.');
-    return this.#remote?.inspect() ?? {provider, name: 'Railway', identity: '', components: [], connected: false,
-      detail: 'Link a project token to inspect one Railway environment.'};
+    const pending = this.#needsRefresh.has(provider);
+    let list: ServiceList;
+    if (provider === 'local') list = (await this.#local()).list;
+    else if (provider === 'railway') {
+      const remote = this.#remote;
+      list = remote ? await remote.inspect() : {provider, name: 'Railway', identity: '', components: [], connected: false,
+        detail: 'Link a project token to inspect one Railway environment.'};
+      if (remote !== this.#remote) throw new Error('The Railway session has ended.');
+    } else throw new Error('Unknown service provider.');
+    if (pending) this.#needsRefresh.delete(provider);
+    return list;
   }
 
   async connectRailway(value: string) {
     return this.#exclusive(async () => {
       const provider = new Railway(value.trim());
-      const list = await provider.inspect();
-      this.#remote = provider;
-      return list;
+      this.#connecting = provider;
+      try {
+        const list = await provider.inspect();
+        if (this.#connecting !== provider) throw new Error('The Railway session has ended.');
+        this.#remote?.disconnect();
+        this.#remote = provider;
+        this.#needsRefresh.delete('railway');
+        return list;
+      } finally { this.#connecting = undefined; }
     });
   }
 
-  forgetRailway() { this.#remote = undefined; }
+  forgetRailway() {
+    this.#connecting?.disconnect();
+    this.#connecting = undefined;
+    this.#remote?.disconnect();
+    this.#remote = undefined;
+    this.#needsRefresh.delete('railway');
+  }
+
+  async #change(provider: string, verb: string, send: () => Promise<unknown>) {
+    let accepted = false;
+    try {
+      await send();
+      accepted = true;
+      return await this.inspect(provider);
+    } catch {
+      this.#needsRefresh.add(provider);
+      const outcome = accepted ? 'was accepted, but the status check failed' : 'could not be confirmed';
+      throw new Error(`${verb} ${outcome}. Refresh Services and check the current state before trying again.`);
+    }
+  }
 
   async operate(provider: string, identity: string, id: string, revision: string, operation: string) {
     return this.#exclusive(async () => {
+      if (this.#needsRefresh.has(provider)) throw new Error('Refresh Services before making another change.');
       const list = await this.inspect(provider);
       const {item, action} = verifyTarget(list, identity, id, revision, operation);
       const local = provider === 'local';
@@ -220,15 +255,15 @@ export class ServiceDesk {
         verifyTarget(current.list, identity, id, revision, operation);
         const data = current.data ?? settings();
         if (!current.data) await this.#write(data);
-        await this.#compose(current.name, data, localCommand(id, action, data.CONTROL === privateUrl));
+        return this.#change(provider, verb, () =>
+          this.#compose(current.name, data, localCommand(id, action, data.CONTROL === privateUrl)));
       } else {
         const remote = this.#remote;
         if (!remote) throw new Error('Reconnect the Railway environment.');
         verifyTarget(await remote.inspect(), identity, id, revision, operation);
         if (remote !== this.#remote) throw new Error('The Railway session has ended.');
-        await remote.operate(revision, action);
+        return this.#change(provider, verb, () => remote.operate(revision, action));
       }
-      return this.inspect(provider);
     });
   }
 

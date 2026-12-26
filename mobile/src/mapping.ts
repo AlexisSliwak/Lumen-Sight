@@ -1,5 +1,5 @@
-import {ApiError, request, nativeRequest, type Requester} from './api';
-import {readEdgeAccess} from './pairing';
+import {ApiError, request, nativeRequest, type Requester, type RequestOptions} from './api';
+import {PairingRejected, readEdgeAccess, rejectPairing} from './pairing';
 import {decode, type Credentials, type Platform} from './platform';
 import {Spool, type PassSummary} from './spool';
 import {
@@ -13,6 +13,9 @@ import {
   string,
   type Json,
 } from './validation';
+const stoppedWithoutSave = 'Camera stopped. The last save failed. Free storage and retry upload. Encrypted frames are preserved.';
+const unconfirmedStop = 'Capture shutdown failed. Close the app to release the camera.';
+
 export class Mapping {
   readonly spool: Spool;
   capabilities: Json | null = null;
@@ -27,6 +30,8 @@ export class Mapping {
   private ready = false;
   private reviewing = false;
   private pairing = false;
+  pairingRejected = false;
+  shutdownError = '';
   private requestedMarker?: SurveyMarker;
   private capabilityRequest = 0;
   surveyCount = 0;
@@ -67,27 +72,28 @@ export class Mapping {
       pass.home_id === home && pass.coordinator === this.coordinator);
   }
   capturing(home: string): boolean {
-    return this.ready && this.selected === home && this.owner?.home === home &&
+    return this.ready && !this.cancelling && this.selected === home && this.owner?.home === home &&
       this.owner.generation === this.generation && this.owner.id === this.active;
   }
   get available(): boolean {
     return this.ready && !this.cancelling && !this.reviewing && !this.pairing;
   }
+  get stoppingCamera(): boolean {
+    return !this.ready && !!this.active && !this.shutdownError;
+  }
+  get canForgetPairing(): boolean {
+    // A broken capture journal must not prevent retiring this phone.
+    return !this.active && !this.cancelling && !this.reviewing && !this.pairing;
+  }
   async checkCapabilities(home: string): Promise<void> {
-    if (!this.ready || this.selected !== home) return;
+    if (!this.available || this.selected !== home || this.pairingRejected) return;
     const generation = this.generation, requestId = ++this.capabilityRequest;
     const current = () => this.generation === generation && this.capabilityRequest === requestId;
     this.status = null;
     this.statusDetail = 'Checking local controller…';
     this.notify();
     try {
-      const access = await this.access(home);
-      if (!current()) return;
-      const response = await request(
-        `${access.origin}/api/v2/homes/${encodeURIComponent(home)}/captures`,
-        {headers: {authorization: `Bearer ${access.token}`, 'x-lumen-home-id': home, 'x-lumen-api-version': '2'}},
-        this.fetcher,
-      );
+      const response = await this.captureRequest(home, '', {}, current);
       if (!current()) return;
       this.status = mappingStatus(response, home);
       this.statusDetail = '';
@@ -97,14 +103,20 @@ export class Mapping {
     }
     this.notify();
   }
-  async replacePairing(home: string, replace: (current: () => boolean) => Promise<void>): Promise<void> {
+  async replacePairing(
+    home: string, replace: (current: () => boolean) => Promise<void>, action: 'pair' | 'forget' = 'pair',
+  ): Promise<void> {
     const generation = this.generation;
     const current = () => generation === this.generation && this.selected === home &&
       !this.disposed && !this.active;
-    if (!this.available || !current()) throw new Error('Finish this pass before replacing the pairing.');
+    if (!current() || !this.canForgetPairing || (action === 'pair' && !this.ready))
+      throw new Error('Finish this pass before changing the pairing.');
     // A single frame may span several requests. Drain the old transport
     // before replacing credentials or opening any session at the new address.
     this.pairing = true;
+    ++this.capabilityRequest;
+    this.status = null;
+    this.statusDetail = '';
     this.notify();
     try {
       await this.uploading;
@@ -112,10 +124,13 @@ export class Mapping {
       await replace(current);
       if (!current()) return;
       this.opened = undefined;
-      this.status = null;
-      this.detail = 'Local edge paired securely.';
+      this.pairingRejected = false;
+      this.previews.clear();
+      this.detail = action === 'pair' ? 'Local edge paired securely.' :
+        'Local pairing removed. Saved passes remain on this phone.' + (this.ready ? '' : ' Mapping recovery is unavailable.');
     } finally {
       this.pairing = false;
+      if (this.pairingRejected) this.statusDetail = new PairingRejected().message;
       this.notify();
     }
   }
@@ -148,14 +163,26 @@ export class Mapping {
     if (this.disposed && home !== null) return;
     if (home !== this.selected) this.detail = '';
     this.ready = false;
+    this.pairingRejected = false;
     this.status = null;
     this.statusDetail = '';
     this.previews.clear();
     this.opened = undefined;
     this.selected = home;
     const generation = ++this.generation;
-    if (this.starting) await this.native.invoke('capture.stopPass');
-    await this.finish(false);
+    if (this.shutdownError) {
+      this.shutdownError = '';
+      this.notify();
+    }
+    try {
+      await this.finish(false);
+    } catch (error) {
+      if (generation === this.generation && this.active && !this.disposed) {
+        this.shutdownError = unconfirmedStop;
+        this.notify();
+      }
+      throw error;
+    }
     await this.uploading;
     if (generation === this.generation && home) {
       await this.initialize();
@@ -166,7 +193,28 @@ export class Mapping {
     }
   }
   async access(home: string): Promise<{origin: string; token: string}> {
-    return readEdgeAccess(this.native, this.credentials, home, this.coordinator);
+    if (this.pairingRejected && this.selected === home) throw new PairingRejected();
+    const generation = this.generation;
+    try {
+      return await readEdgeAccess(this.native, this.credentials, home, this.coordinator);
+    } catch (error) {
+      if (error instanceof PairingRejected && this.selected === home && generation === this.generation)
+        this.blockPairing();
+      throw error;
+    }
+  }
+  private blockPairing(): void {
+    if (this.pairingRejected) return;
+    this.pairingRejected = true;
+    ++this.capabilityRequest;
+    ++this.startFence;
+    this.opened = undefined;
+    this.status = null;
+    this.previews.clear();
+    this.statusDetail = new PairingRejected().message;
+    this.detail = 'Encrypted passes remain on this phone.';
+    if (this.active && !this.cancelling) this.fail('Capture stopped. ' + this.detail);
+    else this.notify();
   }
   start(home: string): Promise<void> {
     const generation = this.generation,
@@ -219,11 +267,8 @@ export class Mapping {
         this.detail = 'Capturing real device frames';
       } catch (e) {
         await this.native.invoke('capture.stopPass');
-        await this.frameWork;
-        // Cancellation owns destructive cleanup. Always finalize storage here
-        // so a concurrent property switch can still preserve this pass.
-        await this.spool.finish(pass.capture_id);
-        this.active = null;
+        // A concurrent property switch must still preserve every startup frame.
+        await this.saveStoppedPass(pass.capture_id);
         throw e;
       } finally {
         this.starting = false;
@@ -231,6 +276,23 @@ export class Mapping {
       }
       void this.sync(true);
     });
+  }
+  private async saveStoppedPass(id: string): Promise<void> {
+    // A final frame may already be in transit when native stop completes.
+    let pending;
+    do {
+      pending = this.frameWork;
+      await pending;
+    } while (pending !== this.frameWork);
+    this.active = null;
+    this.shutdownError = '';
+    try {
+      await this.spool.finish(id);
+    } catch {
+      if (this.owner?.generation === this.generation) this.detail = stoppedWithoutSave;
+      this.notify();
+      throw new Error(stoppedWithoutSave);
+    }
   }
   async finish(upload = true, expectedId?: string): Promise<void> {
     if (expectedId !== undefined && this.active !== expectedId) return;
@@ -240,17 +302,29 @@ export class Mapping {
       const id = this.active;
       if (!id || (expectedId !== undefined && id !== expectedId)) return;
       await this.native.invoke('capture.stopPass');
-      await this.frameWork;
-      await this.spool.finish(id);
-      this.active = null;
-      if (this.selected && this.passes(this.selected).some((pass) => pass.capture_id === id))
-        this.detail = 'Pass saved; frames stay encrypted until accepted.';
+      await this.saveStoppedPass(id);
+      if (this.selected && this.owner?.generation === this.generation)
+        this.detail = this.passes(this.selected).some(pass => pass.capture_id === id)
+          ? 'Pass saved. Frames stay encrypted until accepted.'
+          : 'No frames were captured. Start a new pass.';
       this.notify();
       if (upload) {
         await this.uploading;
         await this.sync();
       }
     });
+  }
+  private async discardLocal(pass: PassSummary, current: () => boolean): Promise<string> {
+    try {
+      await this.spool.removePass(pass, true, current);
+      return '';
+    } catch {
+      if (!current()) return '';
+      // The manifest commits before unreferenced ciphertext is removed.
+      if (!this.passes(pass.home_id).some(p => p.capture_id === pass.capture_id))
+        return ' Reopen the app to finish clearing encrypted files.';
+      throw new Error('The pass was not deleted. Check storage and retry Discard saved pass.');
+    }
   }
   async cancel(home = this.selected): Promise<void> {
     if (!home || !this.capturing(home) || this.cancelling) return;
@@ -260,6 +334,8 @@ export class Mapping {
       this.selected === home && !this.disposed;
     this.cancelling = true;
     ++this.startFence;
+    this.detail = 'Cancelling mapping pass…';
+    this.notify();
     try {
       if (this.starting) await this.native.invoke('capture.cancelPass');
       await this.lifecycle.run(async () => {
@@ -269,7 +345,10 @@ export class Mapping {
         await this.uploading;
         if (!current()) return;
         const pass = this.passes(home).find(p => p.capture_id === owner.id);
-        if (!pass) return;
+        if (!pass) {
+          this.detail = 'Mapping pass cancelled.';
+          return;
+        }
         let confirmed = false;
         try {
           const receipt = await this.send(home, owner.id, 'cancel', {capture_id: owner.id});
@@ -278,12 +357,23 @@ export class Mapping {
           // The user explicitly chose local deletion. The edge may be offline.
         }
         if (!current()) return;
-        await this.spool.removePass(pass, true, current);
-        this.opened = undefined;
-        this.active = null;
-        if (current()) this.detail = confirmed ? 'Mapping pass cancelled.'
-          : 'Local pass deleted. Edge cancellation could not be confirmed.';
+        try {
+          const cleanup = await this.discardLocal(pass, current);
+          if (current()) this.detail = (confirmed ? 'Mapping pass cancelled.'
+            : 'Local pass deleted. Edge cancellation could not be confirmed.') + cleanup;
+        } catch (error) {
+          if (current()) this.detail = 'Camera stopped. The pass was not deleted. Check storage and retry Discard saved pass.';
+          throw error;
+        } finally {
+          if (current()) {
+            this.opened = undefined;
+            this.active = null;
+          }
+        }
       });
+    } catch (error) {
+      if (current() && this.active) this.detail = 'Camera stop unconfirmed. Retry cancellation or close the app.';
+      throw error;
     } finally {
       this.cancelling = false;
       this.notify();
@@ -296,6 +386,8 @@ export class Mapping {
       if (event.type !== 'frame') {
         if (!this.ready || (event.capture_id !== undefined && event.capture_id !== this.active))
           return;
+        // Stop notifications can arrive after the journal outcome.
+        if (event.state === 'stopped' || event.state === 'cancelled') return;
         if (event.state === 'degraded') this.tracked = false;
         if (event.state === 'failed' || event.state === 'error') {
           if (this.active && event.capture_id === this.active)
@@ -309,8 +401,11 @@ export class Mapping {
         this.notify();
         return;
       }
+      // Drain already accepted frames, but never accept another frame after
+      // losing access, even if the native camera is slow to stop.
       if (
         !this.active ||
+        this.owner?.generation !== this.generation ||
         event.capture_id !== this.active ||
         this.failed ||
         this.cancelling
@@ -406,13 +501,12 @@ export class Mapping {
       })
       .catch(() => {
         if (!current()) return;
-        this.detail =
-          'Capture shutdown failed. Close the app to release the camera.';
+        this.detail = this.active ? unconfirmedStop : stoppedWithoutSave;
         this.notify();
       });
   }
   sync(activeOnly = false): Promise<void> {
-    if (this.disposed || !this.initialized || this.starting || !this.available || !this.selected)
+    if (this.disposed || !this.initialized || this.starting || !this.available || !this.selected || this.pairingRejected)
       return Promise.resolve();
     const generation = this.generation;
     if (this.uploading) {
@@ -427,10 +521,12 @@ export class Mapping {
     // an upload. Manual retry and finish always bypass the delay.
     const retry = this.owner?.retry;
     if (activeOnly && retry && performance.now() < retry.afterMs) return Promise.resolve();
+    const capture = this.active;
     this.uploading = this.upload(activeOnly)
       .catch((error: unknown) => {
-        if (generation !== this.generation) return;
+        if (generation !== this.generation || this.pairingRejected) return;
         this.opened = undefined;
+        if (activeOnly && this.active !== capture) return;
         this.detail = `Upload paused. ${uploadProblem(error)} Encrypted frames are retained.`;
         this.notify();
       })
@@ -444,7 +540,7 @@ export class Mapping {
   private async upload(activeOnly: boolean): Promise<void> {
     const generation = this.generation,
       home = this.selected;
-    const valid = () => generation === this.generation && this.available;
+    const valid = () => generation === this.generation && this.available && !this.pairingRejected;
     if (!home) return;
     let rejected = 0, reason = '';
     for (const pass of this.passes(home)) {
@@ -452,6 +548,13 @@ export class Mapping {
       if (this.previews.has(pass.capture_id) ||
           (activeOnly && pass.capture_id !== this.active)) continue;
       try {
+        // Recover only this property's interrupted startup records. A drained
+        // positive sequence still needs its completion receipt.
+        if (pass.state !== 'active' && !pass.next_sequence) {
+          await this.spool.removePass(pass, false, valid);
+          if (valid()) this.notify();
+          continue;
+        }
         await this.uploadPass(pass, valid);
         if (this.owner?.id === pass.capture_id) this.owner.retry = undefined;
       } catch (error) {
@@ -473,7 +576,7 @@ export class Mapping {
         rejected++;
       }
     }
-    if (valid() && rejected) {
+    if (valid() && rejected && (!activeOnly || this.active)) {
       this.detail = `The edge rejected ${rejected} capture ${rejected === 1 ? 'pass' : 'passes'}. ${reason} Encrypted data is retained for retry.`;
       this.notify();
     }
@@ -603,10 +706,10 @@ export class Mapping {
           if (preview && (!(error instanceof ApiError) || error.status !== 404)) throw error;
         }
         if (!valid()) return;
-        await this.spool.removePass(pass, true, valid);
+        const cleanup = await this.discardLocal(pass, valid);
         if (valid()) {
           this.previews.delete(captureId);
-          this.detail = confirmed ? 'Pass discarded.' : 'Local pass deleted. Edge cleanup is unconfirmed.';
+          this.detail = (confirmed ? 'Pass discarded.' : 'Local pass deleted. Edge cleanup is unconfirmed.') + cleanup;
         }
       });
     } finally {
@@ -614,7 +717,7 @@ export class Mapping {
       this.notify();
     }
   }
-  private async send(
+  private send(
     home: string,
     capture: string,
     suffix: string,
@@ -623,26 +726,57 @@ export class Mapping {
     headers: Record<string, string> = {},
   ): Promise<Json> {
     const generation = this.generation;
+    return this.captureRequest(home, `/${encodeURIComponent(capture)}/${suffix}`, {
+      method: bytes ? 'PUT' : 'POST',
+      headers: {'content-type': bytes ? 'application/octet-stream' : 'application/json', ...headers},
+      body: bytes ?? JSON.stringify(body),
+    }, () => generation === this.generation && home === this.selected);
+  }
+  private async captureRequest(
+    home: string, suffix: string, options: RequestOptions, current: () => boolean,
+  ): Promise<Json> {
     const access = await this.access(home);
-    if (generation !== this.generation || home !== this.selected)
-      throw new Error('Mapping access changed.');
-    return request(
-      `${access.origin}/api/v2/homes/${encodeURIComponent(home)}/captures/${encodeURIComponent(capture)}/${suffix}`,
-      {
-        method: bytes ? 'PUT' : 'POST',
+    if (!current() || this.pairingRejected) throw new Error('Mapping access changed.');
+    try {
+      return await request(`${access.origin}/api/v2/homes/${encodeURIComponent(home)}/captures${suffix}`, {
+        ...options,
         headers: {
+          ...options.headers,
           authorization: `Bearer ${access.token}`,
           'x-lumen-api-version': '2',
           'x-lumen-home-id': home,
-          'content-type': bytes
-            ? 'application/octet-stream'
-            : 'application/json',
-          ...headers,
         },
-        body: bytes ? bytes : JSON.stringify(body),
-      },
-      this.fetcher,
-    );
+      }, this.fetcher);
+    } catch (error) {
+      if (!(error instanceof ApiError) ||
+          !((error.status === 401 && error.code === 'unauthorized') ||
+            (error.status === 403 && error.code === 'mobile_scope_denied'))) throw error;
+      const generation = this.generation;
+      // A newer status check can supersede the display, never a denial for
+      // the same grant. Retire that grant even after leaving the property.
+      if (current()) this.blockPairing();
+      try {
+        await rejectPairing(this.native, this.credentials, home, access.token, () => {
+          if (!this.disposed && this.selected === home) this.blockPairing();
+        }, this.coordinator);
+      } catch {
+        if (generation === this.generation && this.selected === home && this.pairingRejected) {
+          this.statusDetail += ' Could not save this status. Forget this pairing before closing the app.';
+          this.notify();
+        }
+      }
+      throw new PairingRejected();
+    }
+  }
+  async background(): Promise<void> {
+    const generation = this.generation;
+    try {
+      await this.finish(false);
+    } catch {
+      if (generation !== this.generation) return;
+      this.detail = this.active ? unconfirmedStop : stoppedWithoutSave;
+      this.notify();
+    }
   }
   async dispose(): Promise<void> {
     // Fence initialization before awaiting camera/upload shutdown: recovery may

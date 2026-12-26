@@ -28,19 +28,24 @@ Object.defineProperty(process.stdout, 'isTTY', {value: true});
   }
 });
 
-for (const suffix of ['/control', '/control/']) {
-  test(`interactive owner setup preserves the configured base path ${suffix}`, async () => {
+for (const [suffix, restart] of [['/control', false], ['/control/', false], ['/control', true]] as const) {
+  test(`interactive owner ${restart ? 're-enrollment' : 'setup'} preserves the configured base path ${suffix}`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'lumen-owner-prefix-'));
     const requests: string[] = [];
-    const source = createServer((request, response) => {
+    const setup = '/control/api/v2/auth/' + (restart ? 'totp/restart' : 'register');
+    let verification = '';
+    const source = createServer(async (request, response) => {
       requests.push(request.url ?? '');
-      request.resume();
+      let body = '';
+      for await (const chunk of request) body += String(chunk);
       response.setHeader('content-type', 'application/json');
-      if (request.url === '/control/api/v2/auth/register') {
-        response.end(JSON.stringify({totp_secret: 'synthetic',
-          otpauth_uri: 'synthetic', recovery_codes: ['synthetic']}));
+      if (request.url === setup) {
+        response.end(JSON.stringify({totp_secret: 'A'.repeat(32),
+          otpauth_uri: 'otpauth://totp/LumenSight:owner%40example.test?secret=' + 'A'.repeat(32) + '&issuer=LumenSight',
+          recovery_codes: Array.from({length: 8}, (_, i) => 'ABCDE-12345-ABCDE-1234' + i)}));
       } else if (request.url === '/control/api/v2/auth/totp/verify') {
-        response.end('{}');
+        verification = body;
+        response.end('{"verified":true}');
       } else {
         response.writeHead(404).end('{"error":{"message":"Wrong base path"}}');
       }
@@ -62,18 +67,21 @@ process.stdin.resume = () => {
   return process.stdin;
 };
 readline.createInterface = () => ({
-  question: async (label) => label.includes('email') ? 'owner@example.test' : 'Test home',
+  question: async label => label.includes('REPLACE') ? 'REPLACE' : label.includes('email') ? 'owner@example.test' : 'Test home',
   close() {},
 });
 syncBuiltinESMExports();
 `);
       const result = await promisify(execFile)(process.execPath,
-        ['--import', pathToFileURL(preload).href, resolve('scripts/setup-owner.mjs')],
+        ['--import', pathToFileURL(preload).href, resolve('scripts/setup-owner.mjs'), ...(restart ? ['--restart-enrollment'] : [])],
         {env: {...process.env, LUMEN_CONTROL_URL: `http://127.0.0.1:${address.port}${suffix}`},
           timeout: 10_000, windowsHide: true});
-      assert.deepEqual(requests, ['/control/api/v2/auth/register', '/control/api/v2/auth/totp/verify']);
+      assert.deepEqual(requests, [setup, '/control/api/v2/auth/totp/verify']);
+      const proof: unknown = JSON.parse(verification);
+      assert.ok(proof && typeof proof === 'object' && 'issue_session' in proof && proof.issue_session === false);
+      assert.doesNotMatch(result.stdout + result.stderr, /synthetic-test-password|123456/u);
       assert.match(result.stdout, /\/control/u);
-      assert.match(result.stdout, /Owner created and TOTP verified/u);
+      assert.match(result.stdout, restart ? /Owner setup replaced and TOTP verified/u : /Owner created and TOTP verified/u);
     } finally {
       source.closeAllConnections();
       await new Promise<void>((done) => source.close(() => done()));

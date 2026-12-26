@@ -32,7 +32,12 @@ export type UpdateState =
   | {readonly status: 'unavailable'; readonly reason: string}
   | {readonly status: 'failed'; readonly reason: string};
 
+export function updateIdentity({version, artifact}: UpdateCandidate) {
+  return [version, artifact.platform, artifact.arch, artifact.kind, artifact.sha256].join('/');
+}
+
 export interface InstallUpdateOptions {
+  readonly reviewed?: string;
   readonly confirm: (request: {
     readonly candidate: UpdateCandidate;
     readonly installerPath: string;
@@ -162,6 +167,10 @@ export class UpdateService {
     const checked = await this.check();
     if (checked.status !== 'available') {
       return checked;
+    }
+
+    if (options.reviewed !== undefined && options.reviewed !== updateIdentity(checked.candidate)) {
+      return {status: 'failed', reason: 'The package changed after review. Check for updates and confirm the new version.'};
     }
 
     const lock = new UpdateLock(this.#cacheDirectory);

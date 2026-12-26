@@ -142,6 +142,48 @@ test('the local API reports changed-content reuse as HTTP 409 idempotency_confli
   }
 });
 
+test('local pause verifies the writer and offers the current revision only on a scoped conflict', async t => {
+  const {runtime, directory, secrets, store} = fixture(t);
+  const captures = new CaptureSpool(join(directory, 'captures.sqlite'), join(directory, 'frames'));
+  const api = new EdgeApi({runtime, captures, identity: await DeviceIdentity.loadOrCreate(secrets),
+    bearerToken: 'edge-admin-token', host: '127.0.0.1', port: 0});
+  try {
+    const address = await api.listen();
+    const target = `http://${address.host}:${address.port}/api/v2/homes/home-1/lifecycle`;
+    const pause = (edgeId: string, revision: number) => fetch(target, {
+      method: 'PUT', headers: {authorization: 'Bearer edge-admin-token', 'content-type': 'application/json',
+        'idempotency-key': `pause-home-1-${revision}`, 'if-config-revision': String(revision)},
+      body: JSON.stringify({lifecycle: 'shadow', edge_id: edgeId}),
+    });
+    runtime.setActiveLease(true);
+    const mismatch = await pause('former-edge', 0);
+    assert.equal(mismatch.status, 409);
+    assert.equal(store.commandResult('pause-home-1-0'), undefined);
+    const first = await pause('edge-1', 0);
+    assert.equal(first.status, 200);
+    const receipt = await first.json();
+    assert.ok(receipt && typeof receipt === 'object' && 'edge_id' in receipt && receipt.edge_id === 'edge-1' &&
+      'active_lease' in receipt && receipt.active_lease === true);
+    assert.deepEqual(await (await pause('edge-1', 0)).json(), receipt);
+    runtime.setLifecycle('home-1', 'draft', 1);
+    const stale = await pause('edge-1', 0);
+    assert.equal(stale.status, 409);
+    const conflict = await stale.json();
+    assert.ok(conflict && typeof conflict === 'object' && 'error' in conflict && conflict.error &&
+      typeof conflict.error === 'object' && 'current' in conflict.error);
+    assert.deepEqual(conflict.error.current, {id: 'home-1', edge_id: 'edge-1', active_lease: true, config_revision: 2});
+    assert.equal(store.home('home-1')?.lifecycle, 'draft');
+    assert.equal((await pause('edge-1', 2)).status, 200);
+    runtime.releaseAuthority('home-1');
+    const released = await pause('edge-1', 2);
+    assert.equal(released.status, 409);
+    assert.doesNotMatch(await released.text(), /"current"/u);
+  } finally {
+    await api.close();
+    captures.close();
+  }
+});
+
 test('local edge enum validation rejects malformed requests before persistence or actuation', async (t) => {
   const {runtime, store, directory, secrets} = fixture(t);
   const captures = new CaptureSpool(join(directory, 'captures.sqlite'), join(directory, 'frames'));

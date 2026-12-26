@@ -64,6 +64,14 @@ export interface InvitationRecord {
 
 export interface RefreshSessionRecord {
   readonly client?: SessionClient;
+  readonly authenticatorReplacement?: {
+    readonly id: string;
+    readonly currentFactorHash: string;
+    readonly totpSecretCiphertext: string;
+    readonly recoveryCodeHashes: readonly string[];
+    readonly expiresAt: string;
+  };
+  readonly lastAuthenticatorReplacementId?: string;
   readonly id: string;
   readonly userId: string;
   readonly refreshHash: string;
@@ -112,6 +120,8 @@ export interface EdgeSequenceRecord {
 }
 
 export interface EdgeCommandRecord {
+  /** False proves this mode has never been handed to a controller. Older records have no proof. */
+  readonly dispatchStarted?: boolean;
   /** Retains request identity after a completed command's payload is compacted. */
   readonly payloadDigest?: string;
   readonly edgeId: string;
@@ -415,11 +425,38 @@ function unexpired<T extends {readonly expiresAt: string}>(records: T[], now: nu
   return records;
 }
 
+export function withoutAuthenticatorReplacement(session: RefreshSessionRecord): RefreshSessionRecord {
+  const {authenticatorReplacement: _pending, ...rest} = session;
+  return rest;
+}
+
+function unexpiredSessions(records: RefreshSessionRecord[], now: number) {
+  if ((expiry.get(records) ?? -Infinity) > now) return records;
+  const live = unexpired(records, now);
+  let first = expiry.get(live) ?? Infinity;
+  let updated: RefreshSessionRecord[] | undefined;
+  // Include the short-lived setup deadline in the immutable session list's cache.
+  for (const [index, session] of live.entries()) {
+    const pending = session.authenticatorReplacement;
+    if (!pending) continue;
+    const deadline = Date.parse(pending.expiresAt);
+    if (session.revokedAt !== null || !(deadline > now)) {
+      updated ??= live.slice();
+      updated[index] = withoutAuthenticatorReplacement(session);
+    } else {
+      first = Math.min(first, deadline);
+    }
+  }
+  if (updated) expiry.delete(live);
+  else if (Object.isFrozen(live)) expiry.set(live, first);
+  return updated ?? live;
+}
+
 /** Expired credentials cannot authorize a request; discard them on durable writes.
  * Keep unexpired consumed/revoked records and independent idempotency receipts.
  */
 export function pruneExpiredAuthorizations(state: ControlState, now: number): void {
-  state.refreshSessions = unexpired(state.refreshSessions, now);
+  state.refreshSessions = unexpiredSessions(state.refreshSessions, now);
   state.deviceAuthorizations = unexpired(state.deviceAuthorizations, now);
   state.totpChallenges = unexpired(state.totpChallenges, now);
   state.invitations = unexpired(state.invitations, now);

@@ -1,4 +1,19 @@
-import type {SectionOccupancy} from './contracts.js';
+import type {OccupancyReconciliationReceipt, SectionOccupancy} from './contracts.js';
+
+/** A queue receipt confirms this request only. The controller still owns the observed count. */
+export function parseOccupancyReceipt(
+  value: unknown, homeId: string, sectionId: string, requestId: string, requestedCount: number,
+): OccupancyReconciliationReceipt {
+  if (!value || typeof value !== 'object' ||
+      !('homeId' in value) || value.homeId !== homeId ||
+      !('sectionId' in value) || value.sectionId !== sectionId ||
+      !('requestId' in value) || value.requestId !== requestId ||
+      !('requestedCount' in value) || value.requestedCount !== requestedCount ||
+      !('status' in value) || value.status !== 'queued') {
+    throw new Error('Could not confirm this occupancy correction. Refresh the section before retrying.');
+  }
+  return {homeId, sectionId, requestId, requestedCount, status: 'queued'};
+}
 
 interface Detail {
   uncertainCount?: unknown;

@@ -6,7 +6,8 @@ React Native app, cameras, Home Assistant lights, lifecycle, tests, and shutdown
 
 ## Open the app
 
-Launch **LumenSight** from the desktop archive or run `bash scripts/activate.sh`
+Launch **LumenSight** after [installing Studio](releases.md#install-and-verify)
+or run `bash scripts/activate.sh`
 from a fresh source checkout. The helper builds and opens Electron. Select
 **Light study** for an isolated example or **Model editor** for an offline
 layout. The native editor installer can also launch **LumenSight Editor**
@@ -216,9 +217,22 @@ for direct local access; see the deployment reference for proxy requirements.
 
 In **Account → Change server**, enter the verified control-plane address, including any path prefix. Choose **Create owner account** and enter an email, household name, and password of at least 12 characters. Add the setup key to your authenticator, save the recovery codes offline, and select **Verify enrollment**. If interrupted after saving the key, choose **Finish authenticator enrollment**.
 
+If the key or recovery codes never arrived, choose **Restart authenticator
+enrollment**. Enter the original email and password and confirm replacement.
+Keep only the new key and recovery codes. This works only before verification
+and preserves your original household. If verification already succeeded,
+choose **Sign in** instead. For the interactive bootstrap equivalent, use
+`pnpm run owner:setup --restart-enrollment` and review the replacement prompt.
+
 ## 6. Sign in and create a property
 
 Choose **Sign in** for an existing account. **Account details** shows your household memberships. In **Properties**, open an authorized property or choose **Create property**. Supply a household ID if you own several households. A new property starts as an empty draft. Choose **Generate edge code** for Step 7.
+
+To replace a verified authenticator, sign in and use **Account details →
+Replace authenticator**. You need your password, a current code or unused
+recovery code, and a code from the new authenticator. Follow the
+[session and recovery steps](deployment.md#sessions-ownership-and-deletion)
+before retiring the original device.
 
 ## 7. Claim edge, bind HA, select initial lights
 
@@ -333,8 +347,12 @@ only the running version, client type and questions for you to answer.
 In the local model editor, **File → Recent layouts** lists up to ten local
 projects. Clearing the list preserves the projects. Use **View → Find Object**
 (`Ctrl+F` or `⌘F`) to search the entire layout by object ID, type or collection.
-Press Enter to focus the first match. **View → Reset Workspace** restores
-the editor panels. Window placement is adjusted to the available displays.
+Press Enter to focus the first match. A surface result frames its bounds.
+A boundary, section, portal, camera, fixture or zone opens its Inspector.
+Live camera permission belongs in **Cameras** and live overrides in **Lights**.
+**View → Reset Workspace** restores the panels. **Restore graphics defaults**
+resets display preferences, including the frame-rate overlay. A renderer,
+GPU or scale change may require reopening the editor.
 
 After a crash, choose **Open local editor → File → Recover draft**. An
 automatic copy can lag recent edits. Save the recovered layout under a
@@ -345,6 +363,12 @@ folder. Reopen it with **Open Layout**. Save outside the private Recovery
 and editor cache folders of both release channels. **Save As** asks before
 replacing an existing layout. **Export Local Draft** requires a new name.
 Keep a separate backup before changing a property.
+
+Use `Ctrl+Shift+S` or `⌘⇧S` for **Save As** or **Export Local Draft**.
+`Ctrl+Shift+Z` or `⌘⇧Z` redoes the last undone edit. If another window
+has saved the project or its manifest disappeared, a normal save stops.
+Keep the unsaved edits with **Save As** in a new location, then reopen the
+original to compare. Recovery and draft exports never publish a layout.
 
 **File → Publish Home** sends the current snapshot to the bound writer.
 You can keep editing while it saves. Publish again to include later edits.
@@ -371,8 +395,12 @@ or eye estimate is missing. Check camera health before drawing conclusions
 about an empty room.
 
 A desktop-only property can stay in draft. For a real property, review cameras, reported and desired light states, occupancy, and the published world in shadow. An Owner selects **Overview → Activate** when readiness checks pass. **Request Shadow** queues a pause. Use **Force on**, **Force off**, or **Resume auto** for a specific light.
+Confirm the fixture and check the reported state afterward. If refreshing
+fails after the request was accepted, retry the read first. A queued change
+is not evidence that the lamp switched.
 
-If the coordinator is unavailable, choose **Pause locally** from the bound Owner desktop. Wait for **Local Shadow** and the confirmed configuration number. Fixture readings show the last report while the coordinator catches up. A pause stops automation and does not guarantee that a lamp is off. After reconnection, verify **Shadow** and the reported light state before reviewing activation again.
+If the coordinator is unavailable, choose **Pause locally** from the bound Owner desktop. If the controller reports a newer configuration, review that number and
+confirm the pause again. Wait for **Local Shadow** and the confirmed configuration number. Fixture readings show the last report while the coordinator catches up. A pause stops automation and does not guarantee that a lamp is off. After reconnection, verify **Shadow** and the reported light state before reviewing activation again.
 
 Before full verification, follow the [mobile build setup](mobile.md#build-and-launch)
 to prepare JDK 17 and install the Android SDK packages. Run both commands from
@@ -445,7 +473,15 @@ and old keychain items intact. Sign back in and rebind the local controller.
 For Studio updates, check the running version and the selected channel
 under **Application**. [Release operations](releases.md#update-from-the-app)
 covers private repositories, offline verification and switching back to
-Stable. Preferences export and restore preserve accounts and property data.
+Stable. Automatic downloads need a separate choice. **Later** keeps a verified
+package available in **Application**. Preferences export and restore preserve
+accounts and property data. The import never enables automatic downloads.
+
+To retire a phone, sign it out under **Account details → Active sessions**.
+From each affected property, an Owner with the local controller bound can
+open **Controller → Paired phones**, compare the full fingerprint under
+**Map → Local pairing** and confirm **Revoke access** on every matching
+active session. See [phone pairing](mobile.md#pair-the-phone-to-the-local-edge).
 
 If the native installer updater reports a leftover lock, it prints the exact path and whether
 the recorded owner process still exists. Stop all Lumen updaters before manually

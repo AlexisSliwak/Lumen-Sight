@@ -13,6 +13,7 @@ public:
 
     // Returns true when the operator chooses the local layout editor.
     bool draw(float scale, bool resumeLayout, bool connect = true);
+    [[nodiscard]] static bool checkFormRecovery();
     void checkInstallation();
     [[nodiscard]] bool checkingInstallation() const;
     [[nodiscard]] bool installationHealthy() const;

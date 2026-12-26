@@ -106,7 +106,7 @@ docker build -t "$registry/lumensight-edge:$tag" -f edge/Dockerfile .
 docker build -t "$registry/lumensight-worker:$tag" -f cloud-worker/Dockerfile .
 ```
 
-Nightly archives require their exact release tag. **Update** pulls from the
+Nightly installations require their exact release tag. **Update** pulls from the
 registry. Keep the matching models and controller certificate files on the
 host. The desktop encrypts service settings in `services.vault` with the
 current OS account’s keyring. Preserve both the volume backups and the
@@ -246,7 +246,10 @@ POST /api/v2/auth/register
 POST /api/v2/auth/totp/verify
 ```
 
-In **LumenSight → Account → Change server**, enter the verified HTTPS address. Choose **Create owner account** and save the recovery codes offline. **Verify enrollment** confirms the authenticator code and signs in. Existing users choose **Sign in**.
+In **LumenSight → Account → Change server**, enter the verified HTTPS address. Choose **Create owner account** and save the recovery codes offline. **Verify enrollment** confirms the authenticator code and signs in. If a setup
+reply was lost before verification, use **Restart authenticator enrollment**
+with the original password. It replaces the setup key and codes without
+creating another household. Existing verified users choose **Sign in**.
 
 ### Sessions, ownership and deletion
 
@@ -256,6 +259,14 @@ shows sign-in time, expiry and the client type supplied at sign-in. Revoke
 unrecognized sessions. **Export personal data** creates a sensitive JSON
 copy. Store it outside shared or synchronized folders unless you intend
 to share it. Use the model editor for a portable property layout.
+
+To move to a new authenticator after enrollment, open **Replace authenticator**
+in account details. Save the new codes offline. Within ten minutes, prove
+your password, the current factor or an unused recovery code, and the new
+authenticator code. A recovery code used to sign in cannot be reused here.
+Keep the old credentials until you have confirmed the change. If the reply
+is lost, check the status before retrying. Success ends the other coordinator
+sessions and retires old recovery codes. Review local phone access separately.
 
 Before removing the last Owner, use **Invite Owner** and have the recipient
 choose **Accept invitation** with the matching account. Wait for acceptance
@@ -466,8 +477,14 @@ The underlying authenticated route is
 `POST /api/v2/homes/{home_id}/mobile-pairings`; ordinary operators should use
 the desktop pairing form.
 
-The resulting capture-only phone session expires after 30 days. Inventory
-paired phones and revoke a lost or retired device through the local edge:
+The resulting capture-only phone session expires after 30 days. In Studio,
+use **Controller → Paired phones**. Match **Map → Local pairing → Device
+fingerprint** on the phone and revoke every matching active session in
+each property. This is separate from ending the phone’s coordinator sign-in.
+**Forget local pairing** on the phone removes the selected local credential
+and preserves pending passes.
+
+The corresponding local edge routes are
 
 ```text
 GET    /api/v2/homes/{home_id}/mobile-sessions
@@ -618,6 +635,12 @@ writers cannot share the migrated database.
    on each replica. Verify per-property revisions, leases and queued writes.
    Upgrade any inference worker before its controllers. Review Shadow and
    device feedback before authorizing further changes.
+
+Deploy all coordinator replicas together before relying on cancellation of
+unsent fixture overrides. The command record now tracks whether dispatch
+has started. Existing records without that flag keep their original order.
+Upgrade the bound controller before relying on Local Shadow in a new Studio
+build. It requires the current writer ID and active lease in the receipt.
 
 Prefer restoring the tested backup when rolling back. A source-only downgrade
 to schema 001 is available when 002 is the latest migration. Drain commands

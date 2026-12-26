@@ -1,11 +1,11 @@
 import {useEffect, useRef, useState} from 'react';
 import {
-  Activity, ArrowDownToLine, ArrowUpRight, Bell, BookOpen, Bug, Check, CheckCircle2,
+  Activity, ArrowDownToLine, ArrowUpRight, Bell, BookOpen, Bug, Check, CheckCircle2, ChevronRight,
   Download, FolderCheck, Layers3, Lightbulb, Map, Moon, PanelLeft, RefreshCw, RotateCcw,
   Settings2, Sun, Upload, X,
 } from 'lucide-react';
 import {channelName, defaults, deviceNotice, updatePrompt, type Preferences} from '../../shared/preferences';
-import {feedbackDraft, runningChannel} from '../../shared/releases';
+import {feedbackDraft, runningChannel, runningNotes} from '../../shared/releases';
 import type {
   Action, HomeLiveConnectionState, RuntimeSnapshot, SettingsAction, SettingsState, SupportLink,
 } from './contracts';
@@ -13,7 +13,7 @@ import {message} from './forms';
 
 export function useSettings() {
   const [state, update] = useState<SettingsState>({
-    value: defaults, askForUpdates: false, phase: 'idle', progress: 0, warning: '', checkedAt: null, info: null,
+    value: defaults, askForUpdates: false, automaticDownloads: false, ready: false, phase: 'idle', progress: 0, warning: '', checkedAt: null, info: null,
     status: '', notification: '', failure: false,
   });
   const [problem, report] = useState('');
@@ -91,6 +91,13 @@ export function StudioNotice({settings, snapshot, connection}: {
   </div>;
 }
 
+function ReleaseNotes({version, notes}: {version: string; notes: string}) {
+  return <details className="release-notes">
+    <summary><ChevronRight size={15}/>What’s new in v{version}</summary>
+    <div tabIndex={0}>{notes}</div>
+  </details>;
+}
+
 function Toggle({title, detail, checked, disabled, onChange}: {
   title: string; detail: string; checked: boolean; disabled: boolean; onChange: (value: boolean) => void;
 }) {
@@ -108,7 +115,9 @@ export function ApplicationPanel({version, settings, act}: {
   const {value, info, phase, checkedAt} = state;
   const channel = runningChannel(version);
   const busy = saving || phase !== 'idle';
-  const lockSettings = saving || phase === 'verifying' || phase === 'installing';
+  const lockSettings = saving || phase === 'installing';
+  const offered = info?.state === 'available';
+  const downloading = phase === 'installing' || phase === 'downloading';
   const pending = value.channel !== channel;
   return <section className="content settings-page">
     <div className="row spread wrap">
@@ -125,6 +134,7 @@ export function ApplicationPanel({version, settings, act}: {
               <small>Running {channelName(channel)} · v{version}</small></div>
           </div>
           <div className="release-content">
+            <ReleaseNotes version={version} notes={runningNotes}/>
             <h3>Release channel</h3>
             <div className="segmented channel-choice" role="group" aria-label="Release channel">
               {(['stable','nightly'] as const).map(key => <button key={key} disabled={lockSettings}
@@ -137,35 +147,55 @@ export function ApplicationPanel({version, settings, act}: {
             {pending && <div className="switch-note">Switch pending · Open a {channelName(value.channel)} build to finish.</div>}
             <div className="version-state" aria-live="polite">
               {phase === 'checking' ? 'Checking GitHub Releases…' :
-                phase === 'verifying' ? 'Verifying the local archive…' :
-                phase === 'installing' ? <><progress value={state.progress} max={100} aria-label="Update progress"/>
-                  {state.progress < 100 ? 'Downloading · ' + state.progress + '%' : 'Verifying and unpacking…'}</> :
-                state.status ? <div className={state.failure ? 'error' : 'mint'}>{state.status}</div> :
-                info?.state === 'available' ? <span className="mint">Available · v{info.version} · {Math.ceil(info.bytes / 1048576)} MB</span> :
+                phase === 'verifying' ? 'Verifying the package…' :
+                downloading ? <><progress value={state.progress} max={100} aria-label="Update progress"/>
+                  {state.progress < 100 ? 'Downloading · ' + state.progress + '%' :
+                    phase === 'installing' ? 'Verifying and unpacking…' : 'Verifying installer…'}</> :
+                info?.state === 'blocked' ? <div className="error">v{info.version} · {info.blockedReason}</div> :
+                offered ? <strong className="mint">{state.ready ? 'Ready' : 'Available'} · v{info.version} · {Math.ceil(info.bytes / 1048576)} MB</strong> :
                 info ? <span className="row mint"><CheckCircle2 size={15}/>{info.state === 'current'
                   ? 'You’re up to date.' : 'You’re ahead of the latest release.'}</span> :
-                'Check for the newest ' + channelName(value.channel) + ' build.'}
+                !state.status && 'Check for the newest ' + channelName(value.channel) + ' build.'}
+              {state.status && <div className={state.failure ? 'error' : 'update-status'}>{state.status}</div>}
               {checkedAt !== null && <small>Last successful check · {new Date(checkedAt).toLocaleString()}</small>}
             </div>
+            {info && info.version !== version && <ReleaseNotes key={info.version} version={info.version} notes={info.notes}/>}
             <div className="row wrap">
-              {phase === 'installing' ? <button disabled={saving} onClick={() => void perform('cancel')}>Cancel update</button> : <>
-                {info?.state === 'available' && <button className="primary" disabled={busy} onClick={() => void perform('install')}>
-                  <Download size={16}/> Install {channelName(info.channel)}</button>}
-                <button className={info?.state === 'available' ? 'ghost' : 'primary'} disabled={busy} onClick={() => void perform('check')}>
+              {phase !== 'idle' ? <button disabled={saving} onClick={() => void perform('cancel')}>Cancel update</button> : <>
+                {offered && (state.ready ? <>
+                  <button className="primary" disabled={busy} onClick={() => void perform('openInstaller')}>
+                    <ArrowUpRight size={16}/> Open installer</button>
+                  <button disabled={busy} onClick={() => void perform('later')}>Later</button>
+                  <button className="plain" disabled={busy} onClick={() => void perform('reveal')}>Show file</button>
+                </> : <button className="primary" disabled={busy} onClick={() => void perform('download')}>
+                  <Download size={16}/> Download installer</button>)}
+                <button className={offered ? 'ghost' : 'primary'} disabled={busy} onClick={() => void perform('check')}>
                   <RefreshCw size={15}/> Check for updates</button>
                 <button className="plain" onClick={() => void support('releases')}>Releases <ArrowUpRight size={14}/></button>
               </>}
             </div>
+            {offered && <small>Your system installer handles installation and removal. Keep device protections on.
+              Reopen LumenSight after installing to use the new version.</small>}
             <Toggle title="Automatic checks" detail="Contact GitHub on launch and once a day while open."
               checked={value.automaticChecks} disabled={lockSettings} onChange={automaticChecks => change({automaticChecks})}/>
-            <button className="plain" disabled={busy} onClick={() => void perform('verify')}>
-              <FolderCheck size={16}/> Verify a local release</button>
-            <small>For private or offline downloads, keep the archive, build.json and SHA256SUMS together.</small>
+            <Toggle title="Automatic downloads" detail={value.automaticChecks
+              ? 'Save verified installers in the background. You choose when to open them.'
+              : 'Enable automatic checks first. Downloads are off.'}
+              checked={state.automaticDownloads} disabled={saving || !value.automaticChecks}
+              onChange={allowed => void perform(allowed ? 'allowDownloads' : 'stopDownloads')}/>
+            <details className="release-notes">
+              <summary><ChevronRight size={15}/>Offline and portable options</summary>
+              <button className="plain" disabled={busy} onClick={() => void perform('verify')}>
+                <FolderCheck size={16}/> Verify a local release</button>
+              <small>Keep the installer or archive, build.json and SHA256SUMS together.</small>
+              {offered && !state.ready && <button className="plain" disabled={busy} onClick={() => void perform('install')}>
+                <Download size={16}/> Save a portable copy</button>}
+            </details>
           </div>
         </section>
         <section className="card settings-card">
           <h2><Settings2 size={18}/> Preferences</h2>
-          <p>Save your choices to a file. Accounts, service credentials and property data stay separate.</p>
+          <p>Export settings without accounts, service credentials, property data or background download permission.</p>
           <div className="row wrap">
             <button disabled={busy} onClick={() => void perform('export')}><ArrowDownToLine size={15}/>Export</button>
             <button disabled={busy} onClick={() => void perform('import')}><Upload size={15}/>Import</button>

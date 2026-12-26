@@ -342,6 +342,7 @@ public:
     // Only WorldProjectStore may read or change the encoding, under its lock.
     [[nodiscard]] std::shared_ptr<WorldSaveBuffer> saveBuffer();
     [[nodiscard]] bool saveProject();
+    // A managed Save As exports a local draft without changing the bound home.
     [[nodiscard]] bool saveProjectAs(const std::filesystem::path& path);
     // A recovery copy never changes the open project, clears dirty state or
     // acknowledges a managed publication. The caller chooses a private path.
@@ -390,6 +391,7 @@ private:
     InMemoryWorldStore store_;
     EditorSession editor_;
     std::filesystem::path projectPath_;
+    WorldProjectVersion projectVersion_;
     std::optional<std::filesystem::path> legacyImportSource_;
     std::shared_ptr<const SpatialWorld> savedWorld_;
     std::shared_ptr<WorldSaveBuffer> saveBuffer_;
@@ -422,6 +424,8 @@ private:
     std::optional<EditorSightFrame> localSight_;
     bool localWriterReachable_{};
 
+    [[nodiscard]] bool writeProject(const std::filesystem::path& path,
+                                    WorldProjectVersion* version);
     [[nodiscard]] std::pair<Vec3, Vec3> viewportRay(
         EditorPoint viewportPoint) const;
     [[nodiscard]] std::string nextObjectName(const std::string& prefix);

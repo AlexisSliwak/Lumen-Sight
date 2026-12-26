@@ -445,10 +445,28 @@ export class EdgeApi {
       if (parseHomeLifecycle(body.lifecycle) !== 'shadow') {
         throw new HttpError(409, 'coordinator_required', 'Use the coordinator to activate automation.');
       }
-      const result = await this.#options.runtime.pauseLocally(
-        homeId, expectedRevision(context.request), idempotencyKey(context.request),
-      );
-      return json(response, 200, toWire(result));
+      const runtime = this.#options.runtime;
+      const {edgeId, activeLease} = runtime.homeStatus(homeId);
+      if (!activeLease) throw new InactiveEdgeLeaseError();
+      if (body.edge_id !== undefined && body.edge_id !== edgeId) {
+        throw new HttpError(409, 'controller_changed', 'Reconnect the controller assigned to this property.');
+      }
+      try {
+        const result = await runtime.pauseLocally(
+          homeId, expectedRevision(context.request), idempotencyKey(context.request),
+        );
+        return json(response, 200, toWire({...result, edgeId, activeLease}));
+      } catch (error) {
+        if (!(error instanceof RevisionConflictError)) throw error;
+        // A bound Owner can review a fresh revision during an outage. This
+        // response must never be treated as proof that a pause was applied.
+        const {home, activeLease} = runtime.homeStatus(homeId);
+        if (!activeLease) throw new InactiveEdgeLeaseError();
+        return json(response, 409, toWire({error: {
+          code: 'revision_conflict', message: error.message,
+          current: {id: home.id, edgeId, activeLease, configRevision: home.configRevision},
+        }}));
+      }
     }
     if (resource === 'cameras') {
       if (method === 'GET' && tail.length === 0) {

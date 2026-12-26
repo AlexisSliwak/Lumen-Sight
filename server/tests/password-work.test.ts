@@ -63,6 +63,7 @@ test('queued password derivation leaves unrelated reads and durable writes avail
 
 const changes: Record<string, (user: UserRecord) => UserRecord | undefined> = {
   disabled: user => ({...user, disabled: true}),
+  authenticator: user => ({...user, totpSecretCiphertext: sealSecret('KRUGS4ZANFZSAYJA', secret)}),
   deleted: () => undefined,
   replaced: user => ({...user, id: 'replacement'}),
   password: user => ({...user, password: {...user.password, digest: 'changed'}}),
@@ -91,6 +92,49 @@ for (const route of ['enrollment', 'challenge', 'recovery'] as const) {
       } finally {f.release.resolve(); await request; await f.app.close();}
     });
   }
+}
+
+for (const change of ['password', 'authenticator', 'used recovery code', 'revoked session', 'cancelled', 'expired']) {
+  test(`authenticator replacement rechecks ${change} after password verification`, async () => {
+    const f = await fixture();
+    const prepare = await f.app.inject({method: 'POST', headers: f.headers,
+      url: '/api/v2/auth/totp/replacement', payload: {}});
+    assert.equal(prepare.statusCode, 200);
+    const setup = prepare.json<{replacement_id: string; totp_secret: string}>();
+    const pending = f.app.inject({method: 'POST', headers: f.headers, url: '/api/v2/auth/totp/replace',
+      payload: {replacement_id: setup.replacement_id, password: 'nonsecret fixture password',
+        code: 'recovery-fixture', new_code: generateTotp(setup.totp_secret)}}).then(response => response);
+    try {
+      await f.entered.promise;
+      const status = await within(f.app.inject({method: 'POST', headers: f.headers,
+        url: '/api/v2/auth/totp/replacement/status', payload: {replacement_id: setup.replacement_id}}));
+      assert.deepEqual(status.json<unknown>(), {status: 'pending'});
+      if (change === 'cancelled') {
+        const cancelled = await within(f.app.inject({method: 'DELETE', headers: f.headers,
+          url: '/api/v2/auth/totp/replacement', payload: {replacement_id: setup.replacement_id}}));
+        assert.equal(cancelled.statusCode, 200);
+      } else {
+        await within(f.repository.mutate(state => {
+          const user = state.users[0];
+          const session = state.refreshSessions[0];
+          assert.ok(user && session?.authenticatorReplacement);
+          if (change === 'password') state.users[0] = {...user, password: {...user.password, digest: 'changed'}};
+          if (change === 'authenticator') state.users[0] = {...user, totpSecretCiphertext: sealSecret(totp, secret)};
+          if (change === 'used recovery code') state.users[0] = {...user, recoveryCodeHashes: []};
+          if (change === 'revoked session') state.refreshSessions[0] = {...session, revokedAt: new Date().toISOString()};
+          if (change === 'expired') state.refreshSessions[0] = {...session, authenticatorReplacement: {
+            ...session.authenticatorReplacement, expiresAt: new Date(0).toISOString()}};
+        }));
+      }
+      const before = f.repository.read(state => JSON.stringify(state));
+      f.release.resolve();
+      const reply = await pending;
+      assert.equal(reply.statusCode, change === 'revoked session' ? 401 :
+        change === 'password' || change === 'used recovery code' ? 403 : 409);
+      assert.ok(f.repository.read(state => JSON.stringify(state)) === before);
+      assert.equal(f.jobs(), 1);
+    } finally {f.release.resolve(); await pending; await f.app.close();}
+  });
 }
 
 test('registration still enforces unique email when another writer registers during hashing', async () => {
@@ -195,3 +239,30 @@ test('prepared account lookup never exposes repository-owned password or recover
     assert.equal(f.repository.userByEmail('missing'), undefined);
   } finally {await f.app.close();}
 });
+
+for (const change of ['verified', 'restarted', 'disabled', 'password'] as const) {
+  test(`replacement setup rejects a concurrent change (${change}) after checking the password`, async () => {
+    const f = await fixture();
+    await f.repository.mutate(state => {
+      state.users = state.users.map(user => ({...user, totpVerified: false}));
+      state.refreshSessions = [];
+    });
+    const pending = f.app.inject({method: 'POST', url: '/api/v2/auth/totp/restart',
+      payload: {email: 'owner@example.test', password: 'nonsecret fixture password'}}).then(response => response);
+    try {
+      await f.entered.promise;
+      await within(f.repository.mutate(state => {
+        const user = state.users[0];
+        assert.ok(user);
+        if (change === 'verified') state.users[0] = {...user, totpVerified: true};
+        else if (change === 'restarted') state.users[0] = {...user, totpSecretCiphertext: sealSecret(totp, secret)};
+        else if (change === 'disabled') state.users[0] = {...user, disabled: true};
+        else state.users[0] = {...user, password: {...user.password, digest: 'new-password'}};
+      }));
+      const before = f.repository.read(state => state);
+      f.release.resolve();
+      assert.equal((await pending).statusCode, 401);
+      assert.deepEqual(f.repository.read(state => state), before);
+    } finally {f.release.resolve(); await pending; await f.app.close();}
+  });
+}

@@ -527,6 +527,11 @@ void testVoxelPickingPreservesPrecision() {
     application.undo();
     application.session().handleKey("1");
     application.primaryAction({640.0F, 360.0F});
+    const auto beforeHide = application.snapshot().world;
+    application.hideSelection();
+    require(application.snapshot().world == beforeHide && !application.session().hasObjectSelection()
+                && application.session().status().selection == lumen::voxelObjectId(pickedKey),
+            "unsupported object commands must leave the picked voxel selected for deletion");
     application.session().deleteSelection();
     require(!application.snapshot().world->voxels.contains(pickedKey)
                 && application.snapshot().world->voxels.size() == 1,
@@ -538,6 +543,32 @@ void testVoxelPickingPreservesPrecision() {
     application.primaryAction({640.0F, 360.0F});
     require(application.snapshot().world == beforeReadOnlyAction,
             "a read-only managed primary action must not mutate a picked voxel");
+}
+
+void testVoxelSelectionTracksTheExactAddress() {
+    lumen::EditorApplication app(lumen::SpatialWorld{});
+    auto& editor = app.session();
+    for (const auto level : {lumen::PrecisionLevel::Base, lumen::PrecisionLevel::Fine,
+                             lumen::PrecisionLevel::Detail}) {
+        const lumen::VoxelKey key{{-3, 2, -1, level}, 32767};
+        const auto id = lumen::voxelObjectId(key);
+        static_cast<void>(app.store().apply({
+            id, "test", 0, {lumen::SetVoxelEdit{key, lumen::VoxelCell{}}},
+        }));
+        editor.setSelection(id + "x");
+        require(!editor.status().selection, "reject trailing data in a voxel identifier");
+        editor.setSelection(id);
+        require(editor.status().selection == id && !editor.hasObjectSelection(),
+                "select a voxel in a signed chunk at any resolution");
+        app.undo();
+        require(!editor.status().selection && !app.dirty(), "undo must clear an absent cell");
+        app.redo();
+        editor.setSelection(id);
+        editor.deleteSelection();
+        require(app.snapshot().world->voxels.empty(), "delete only the addressed voxel");
+        app.undo();
+        app.undo();
+    }
 }
 
 void testPickCacheFollowsWorldIdentity() {
@@ -668,6 +699,67 @@ void testConcurrentDraftAndForegroundSaves() {
     std::filesystem::remove_all(root);
 }
 
+void testSavingConflictsKeepBothLayouts() {
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto root = std::filesystem::temp_directory_path()
+        / ("lumen-editor-save-conflict-" + std::to_string(nonce));
+    require(std::filesystem::create_directory(root), "expected a private save fixture");
+    const auto project = root / "house.lumenworld";
+    const auto copy = root / "my-edits.lumenworld";
+    const auto draft = root / "recovery.lumenworld";
+    lumen::EditorApplication first(lumen::SpatialWorld{});
+    lumen::EditorApplication second(lumen::SpatialWorld{});
+    const auto edit = [](lumen::EditorApplication& app, const std::string& note) {
+        return app.store().apply({note, "test", 0, {lumen::SetLabelEdit{"note", note}}});
+    };
+    const auto noteAt = [](const std::filesystem::path& path) {
+        return lumen::WorldProjectStore::load(path).labels.at("note");
+    };
+    const auto original = edit(first, "original");
+    require(first.saveProjectAs(project) && second.openProject(project),
+            "two editors must be able to open a saved layout");
+    first.undo();
+    const auto branch = edit(first, "new branch");
+    const auto other = edit(second, "local work");
+    require(original.revision == branch.revision && branch.revision == other.revision,
+            "fixture requires different branches at the same revision");
+    require(first.saveProject() && first.saveProject(), "a writer can update its own branch");
+    require(!second.saveProject() && second.lastError().find("Save As") != std::string::npos
+                && second.dirty() && second.projectPath() == project
+                && second.snapshot().world == other.world && noteAt(project) == "new branch",
+            "stale Save must protect the newer layout and retain unsaved work");
+    require(!second.saveDraft(project / ".") && !second.saveProjectAs(project / "manifest.json" / "bad")
+                && second.projectPath() == project && second.dirty() && noteAt(project) == "new branch",
+            "an alias of the saved layout is never a recovery destination, even after a conflict");
+    require(second.saveDraft(draft) && noteAt(draft) == "local work"
+                && !second.saveProject() && second.dirty() && noteAt(project) == "new branch",
+            "saving a checkpoint must not bypass conflict detection on retry");
+    require(second.saveProjectAs(copy) && !second.dirty() && second.projectPath() == copy
+                && noteAt(copy) == "local work" && noteAt(project) == "new branch",
+            "Save As must preserve both authors' work");
+    second.undo();
+    require(second.dirty() && second.saveProject() && noteAt(copy) == "original",
+            "after Save As the next normal save must target the new layout");
+    require(second.openProject(project), "the newer layout should reopen after a conflict");
+    edit(second, "merged");
+    require(second.saveProject() && noteAt(project) == "merged",
+            "reopening must pick up the latest saved version");
+    edit(second, "more work");
+    std::filesystem::remove(project / "manifest.json");
+    require(!second.saveProject() && second.dirty()
+                && second.lastError().find("Save As") != std::string::npos
+                && !std::filesystem::exists(project / "manifest.json"),
+            "a missing manifest must not be silently replaced");
+    std::filesystem::remove_all(project);
+    require(!second.saveDraft(project) && !second.saveProject() && second.dirty()
+                && second.lastError().find("Save As") != std::string::npos
+                && !std::filesystem::exists(project),
+            "a removed project must not be silently recreated");
+    require(second.saveProjectAs(copy) && noteAt(copy) == "more work",
+            "an explicit replacement should still work after a conflict");
+    std::filesystem::remove_all(root);
+}
+
 void testSavedStateSurvivesUndoBranches() {
     lumen::EditorApplication application(lumen::SpatialWorld{});
     const auto edit = [&](const std::string& value) {
@@ -696,6 +788,10 @@ void testSavedStateSurvivesUndoBranches() {
     application.attachManagedHome({"home", "https://example.test"});
     application.requireManagedWorldReload();
     edit("unpublished");
+    require(!application.saveProject() && !application.saveProjectAs(path)
+                && application.saveProjectAs(draft) && application.managed() && application.dirty()
+                && application.projectPath() == path && lumen::WorldProjectStore::load(draft).labels.at("note") == "unpublished",
+            "managed Save As must export a copy and preserve the bound project and unsent changes");
     require(!application.saveDraft(path)
                 && lumen::WorldProjectStore::load(path).labels.at("note") == "saved",
             "a managed draft must not overwrite the installed project");
@@ -898,6 +994,88 @@ void testShowAllHiddenIsOneTransaction() {
     empty.showAllHidden();
     require(empty.snapshot().world == emptyWorld && !empty.store().canUndo(),
             "Show all on an empty world must leave history untouched");
+}
+
+void testRejectedBoundsOnlyExtrusionsLeaveHistoryIntact() {
+    lumen::SpatialWorld world;
+    lumen::SpatialEntity box;
+    box.id = "box";
+    box.closedBounds = {{0, 0, 0}, {1, 1, 1}};
+    world.entities.emplace(box.id, box);
+    box.id = "locked";
+    box.locked = true;
+    world.entities.emplace(box.id, box);
+    lumen::EditorApplication app(std::move(world));
+    const auto initial = app.snapshot();
+    auto& editor = app.session();
+    bool invalidFace = false;
+    try {
+        editor.extrudeEntityFace("box", 6, 0.5);
+    } catch (const std::out_of_range&) {
+        invalidFace = true;
+    }
+    bool locked = false;
+    try {
+        editor.extrudeEntityFace("locked", 1, 0.5);
+    } catch (const std::invalid_argument&) {
+        locked = true;
+    }
+    require(invalidFace && locked && app.snapshot().world == initial.world
+                && !app.dirty() && !app.store().canUndo(),
+            "invalid or locked extrusions cannot materialize geometry or add to history");
+}
+
+void testSelectionFollowsHistoryAndObjectIdentity() {
+    lumen::EditorApplication app(lumen::SpatialWorld{});
+    auto& editor = app.session();
+    lumen::SpatialEntity entity;
+    entity.id = "desk";
+    entity.closedBounds = {{0, 0, 0}, {1, 1, 1}};
+    editor.placeComponent(entity);
+    app.undo();
+    require(!editor.status().selection, "undoing placement must clear the missing selection");
+    app.hideSelection();
+    require(!app.dirty() && app.store().canRedo(), "Hide after undo must preserve redo");
+    app.redo();
+    editor.setObjectCollection(entity.id, "Office");
+    editor.setObjectHidden(entity.id, true);
+    editor.setSelection(entity.id);
+    const auto hidden = app.snapshot();
+    editor.deleteSelection();
+    const auto removed = app.snapshot();
+    require(removed.revision == hidden.revision + 1 && !removed.world->entities.contains(entity.id)
+                && !removed.world->labels.contains("editor.hidden.desk")
+                && !removed.world->labels.contains("editor.collection_of.desk")
+                && removed.world->labels.contains("editor.collection.Office"),
+            "deleting geometry should remove only its own metadata in the same transaction");
+    app.undo();
+    require(app.snapshot().world == hidden.world, "undo must restore geometry and metadata together");
+    app.redo();
+    editor.placeComponent(entity);
+    require(!lumen::editorObjectHidden(*app.snapshot().world, entity.id)
+                && lumen::editorObjectCollection(*app.snapshot().world, entity.id).empty(),
+            "a new component reusing an identifier must start visible and unassigned");
+
+    lumen::SurfacePrimitive surface;
+    surface.id = entity.id;
+    surface.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    surface.normal = {0, 0, 1};
+    static_cast<void>(app.store().apply({
+        "shared", "test", 0, {lumen::SetSurfaceEdit{surface.id, surface}},
+    }));
+    editor.setObjectCollection(entity.id, "Office");
+    editor.deleteSelection();
+    require(app.snapshot().world->surfaces.contains(surface.id)
+                && lumen::editorObjectCollection(*app.snapshot().world, surface.id) == "Office",
+            "a surviving surface sharing the identifier must keep its metadata");
+    editor.setSelection(surface.id);
+    editor.deleteSelection();
+    require(!app.snapshot().world->labels.contains("editor.collection_of.desk"),
+            "deleting the last surface should retire the shared metadata");
+    app.undo();
+    editor.setSelection(surface.id);
+    app.redo();
+    require(!editor.status().selection, "redoing a surface deletion must clear the selection");
 }
 
 void testEditingAndHiddenStateUseWorldTransactions() {
@@ -2189,13 +2367,17 @@ int main() {
         testPaintingRejectsClippedVoxels();
         testOffAxisPickingUsesCameraDepth();
         testVoxelPickingPreservesPrecision();
+        testVoxelSelectionTracksTheExactAddress();
         testPickCacheFollowsWorldIdentity();
         testDraftSchedule();
+        testSavingConflictsKeepBothLayouts();
         testSavedStateSurvivesUndoBranches();
         testConcurrentDraftAndForegroundSaves();
         testRenderingSurvivesUndoBranches();
         testGeometryOnlyLightingTransitions();
         testDefaultCameraFramesTheHome();
+        testRejectedBoundsOnlyExtrusionsLeaveHistoryIntact();
+        testSelectionFollowsHistoryAndObjectIdentity();
         testEditingAndHiddenStateUseWorldTransactions();
         testShowAllHiddenIsOneTransaction();
         testExplicitFixedPlaybackTime();

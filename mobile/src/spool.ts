@@ -572,13 +572,17 @@ export class Spool {
   }
   finish(id: string): Promise<void> {
     return this.serial.run(async () => {
-      const p = this.records.find((v) => v.capture_id === id);
+      const index = this.records.findIndex(p => p.capture_id === id);
+      const p = this.records[index];
       if (!p || p.state !== 'active') return;
-      p.state = 'finished';
+      if (!p.next_sequence) this.records.splice(index, 1);
+      else p.state = 'finished';
       try {
         await this.persist();
       } catch (e) {
-        p.state = 'active';
+        // The camera has already stopped. A restart also treats the old
+        // active journal as interrupted and keeps all committed frames.
+        if (p.next_sequence) p.state = 'interrupted';
         throw e;
       }
     });
@@ -600,6 +604,7 @@ export class Spool {
       try {
         await this.persist();
       } catch (e) {
+        if (p.state === 'active') p.state = 'interrupted';
         this.records.splice(index, 0, p);
         throw e;
       }

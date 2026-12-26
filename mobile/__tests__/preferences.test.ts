@@ -2,7 +2,7 @@ jest.mock('../specs/NativeLumenPlatform', () => ({
   invoke: jest.fn(), onCaptureEvent: jest.fn(),
 }));
 import {checkInterval, defaults, deviceNotice, exportPreferences, importPreferences} from '../../shared/preferences';
-import {feedbackUrl} from '../../shared/releases';
+import {androidMarker, androidPackageName, feedbackUrl, formatMarker, incompatibleBuild} from '../../shared/releases';
 import type {HttpResponse, Requester} from '../src/api';
 import {mobileRelease, PhoneSettings, storeUrl} from '../src/preferences';
 import {deferred, flush, memoryCredentials, response} from './helpers';
@@ -12,8 +12,26 @@ const nightly = '1.0.0-nightly.202612120600.42';
 const assetName = (version: string) => 'LumenSight-Mobile-' + version + '-source.tar.gz';
 const release = (version: string) => ({
   tag_name: 'v' + version, target_commitish: 'b'.repeat(40), draft: false, prerelease: version.includes('nightly'),
+  body: formatMarker + '\n## Changes\nRecover interrupted phone passes.',
   assets: [{name: assetName(version), size: 1999, digest: 'sha256:' + 'd'.repeat(64), state: 'uploaded',
     browser_download_url: 'https://unknown.invalid/ignore'}],
+});
+
+test.each([undefined, '<!-- lumensight-data desktop=1 mobile=2 -->'])(
+  'unverified phone compatibility (%s) blocks the update and keeps its notes readable',
+  async marker => {
+    const http: Requester = async () => response({...release(stable), body: (marker ?? '') + '\n## Changes\nReview saved passes.'});
+    const result = await mobileRelease(nightly, 'stable', http);
+    expect(result).toMatchObject({state: 'blocked', blockedReason: incompatibleBuild, notes: 'Review saved passes.'});
+    expect(result.url).toBeUndefined();
+  },
+);
+
+test('only the phone format controls a phone offer', async () => {
+  const result = await mobileRelease(nightly, 'stable', async () => response({
+    ...release(stable), body: formatMarker.replace('desktop=1', 'desktop=2') + '\n## Changes\nPhone fixes.',
+  }));
+  expect(result).toMatchObject({state: 'available', notes: 'Phone fixes.'});
 });
 const published: Requester = async url => url.endsWith('/latest')
   ? response(release(stable)) : response([release(stable), release(nightly)]);
@@ -30,6 +48,31 @@ test('both channel switches fetch the exact source release without sending prope
     expect(options).toEqual({method: 'GET', timeout: 12000, headers: {
       Accept: 'application/vnd.github+json', 'User-Agent': 'LumenSight-Updates',
     }});
+  }
+});
+
+test.each([[stable, nightly], [nightly, stable]])('direct Android offers the exact package only to a matching installation of %s', async (from, to) => {
+  const installed = {versionCode: 12, signer: 'a'.repeat(64)};
+  const next = {...installed, versionCode: 13};
+  const channel = to === stable ? 'stable' : 'nightly';
+  const apk = {name: androidPackageName(to), state: 'uploaded', size: 99, digest: 'sha256:' + 'c'.repeat(64)};
+  const build = release(to);
+  const read = (marker: string, assets = [...build.assets, apk]): Requester => async () => {
+    const row = {...build, assets, body: marker + '\n' + build.body};
+    return response(channel === 'nightly' ? [row] : row);
+  };
+  const ok = read(androidMarker(next));
+  expect(await mobileRelease(from, channel, ok, installed)).toMatchObject({
+    state: 'available', apk: true, sha256: 'c'.repeat(64), bytes: 99,
+    url: 'https://github.com/AlexisSliwak/Lumen-Sight/releases/download/v' + to + '/' + apk.name,
+  });
+  expect((await mobileRelease(from, channel, ok)).url).toContain('-source.tar.gz');
+  for (const http of [read(''), read(androidMarker(next), build.assets), read(androidMarker(installed)),
+    read(androidMarker({...next, signer: 'b'.repeat(64)})), read(androidMarker(next) + '\n' + androidMarker(next))]) {
+    const update = await mobileRelease(from, channel, http, installed);
+    expect(update.state).toBe('blocked');
+    expect(update.url).toBeUndefined();
+    expect(update.blockedReason).toContain('Keep this installation');
   }
 });
 
@@ -137,6 +180,52 @@ test.each([true, false])('the launch choice (%s) survives restart without anothe
     restart.dispose();
     jest.useRealTimers();
   }
+});
+
+test('unrelated changes survive restart with the update question still unanswered', async () => {
+  jest.useFakeTimers();
+  const store = memoryCredentials();
+  const http = jest.fn(published);
+  const first = new PhoneSettings(store, http);
+  const restart = new PhoneSettings(store, http);
+  const answered = new PhoneSettings(store, http);
+  try {
+    await first.initialize();
+    const changed = {...defaults, channel: 'nightly' as const, updateNotifications: false};
+    expect(await first.save(changed, false)).toBe(true);
+    expect(first.getSnapshot().askForUpdates).toBe(true);
+    first.dispose();
+    await restart.initialize();
+    expect(restart.getSnapshot()).toMatchObject({value: changed, askForUpdates: true});
+    await jest.advanceTimersByTimeAsync(checkInterval);
+    expect(http).not.toHaveBeenCalled();
+    expect(await restart.save(changed)).toBe(true);
+    restart.dispose();
+    await answered.initialize();
+    expect(answered.getSnapshot()).toMatchObject({value: changed, askForUpdates: false});
+    await jest.advanceTimersByTimeAsync(checkInterval);
+    expect(http).not.toHaveBeenCalled();
+  } finally {
+    first.dispose();
+    restart.dispose();
+    answered.dispose();
+    jest.useRealTimers();
+  }
+});
+
+test('an interrupted answer leaves automatic checks off on restart', async () => {
+  const store = memoryCredentials();
+  const first = new PhoneSettings(store);
+  await first.initialize();
+  jest.spyOn(store, 'delete').mockRejectedValueOnce(new Error('locked'));
+  expect(await first.save({...defaults, automaticChecks: true})).toBe(false);
+  first.dispose();
+  const restart = new PhoneSettings(store);
+  await restart.initialize();
+  expect(restart.getSnapshot()).toMatchObject({askForUpdates: true, value: {automaticChecks: false}});
+  expect(await restart.save({...defaults, automaticChecks: true})).toBe(true);
+  expect(restart.getSnapshot()).toMatchObject({askForUpdates: false, value: {automaticChecks: true}});
+  restart.dispose();
 });
 
 test('enabling checks after a manual check starts now and retries a failed lookup the next day', async () => {

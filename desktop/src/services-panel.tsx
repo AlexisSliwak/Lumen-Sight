@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {Box, Cable, CircleHelp, Cloud, Database, ExternalLink, HardDrive, KeyRound, Laptop, RefreshCw,
   Server, ShieldCheck, Unplug, Workflow} from 'lucide-react';
 import type {Action, Operation, Provider, ServiceList} from './contracts';
@@ -11,22 +11,53 @@ function ServiceIcon({id}: {id: string}) {
   return <div className="symbol"><Icon size={19}/></div>;
 }
 
-export function Services({home, owner, act}: {home: string; owner: boolean; act: (a: Action) => void}) {
+// Keep the job and its outcome across navigation. The token field belongs
+// only to the mounted form and is never copied into this state.
+export function useServiceDesk() {
+  const generation = useRef(0);
   const [provider, select] = useState<Provider>('local');
   const [services, set] = useState<ServiceList>();
   const [busy, working] = useState('');
   const [error, fail] = useState('');
-  const local = provider === 'local';
-  const list = services?.provider === provider ? services : undefined;
-  async function perform(label: string, operation: () => Promise<ServiceList>) {
+  const [outcome, notify] = useState('');
+  function clear() {
+    generation.current++;
+    select('local');
+    set(undefined);
+    working('');
+    fail('');
+    notify('');
+  }
+  async function perform(label: string, operation: () => Promise<ServiceList>, change = false) {
+    if (busy) return;
+    const request = ++generation.current;
     working(label);
     fail('');
-    try { set(await operation()); }
-    catch (e) { fail(message(e)); }
-    finally { working(''); }
+    notify('');
+    try {
+      const result = await operation();
+      if (generation.current !== request) return;
+      set(result);
+      if (change) notify(label + ' accepted. Check the latest service status below.');
+    } catch (e) {
+      if (generation.current === request) fail(message(e));
+    } finally {
+      if (generation.current === request) working('');
+    }
   }
+  return {provider, select, services, busy, error, outcome, clear, perform};
+}
+
+export function Services({home, owner, act, desk}: {
+  home: string; owner: boolean; act: (a: Action) => void; desk: ReturnType<typeof useServiceDesk>;
+}) {
+  const {provider, select, services, busy, error, outcome, perform} = desk;
+  const local = provider === 'local';
+  const list = services?.provider === provider ? services : undefined;
   function refresh() { void perform('Checking services', () => window.lumen.inspect(provider)); }
-  useEffect(refresh, [provider]);
+  useEffect(() => {
+    if (!list || (!error && !outcome)) refresh();
+  }, [provider]);
   return <section className="content">
     <div className="row spread">
       <div><span className="eyebrow">Infrastructure</span><h1>Services</h1></div>
@@ -52,10 +83,9 @@ export function Services({home, owner, act}: {home: string; owner: boolean; act:
         event.preventDefault();
         const field = new FormData(event.currentTarget).get('token');
         if (typeof field !== 'string') return;
-        event.currentTarget.reset();
         void perform('Connecting to Railway', () => window.lumen.connectRailway(field));
       }}>
-        <label>Railway project token<input name="token" type="password" required maxLength={4096} autoComplete="off"/></label>
+        <label>Railway project token<input name="token" type="password" disabled={!!busy} required maxLength={4096} autoComplete="off"/></label>
         <button disabled={!!busy} className="primary"><KeyRound size={16}/> Connect</button>
       </form>}
       <div className="row spread wrap">
@@ -67,6 +97,7 @@ export function Services({home, owner, act}: {home: string; owner: boolean; act:
     </div>
     {error && <div className="notice" role="alert">{error}</div>}
     {busy && <div className="working" role="status">{busy}…</div>}
+    {outcome && <div className="working" role="status">{outcome}</div>}
     <div className="list">
       {list?.components.map(service => {
         const online = service.status === 'running' || service.status === 'SUCCESS';
@@ -74,8 +105,8 @@ export function Services({home, owner, act}: {home: string; owner: boolean; act:
           <ServiceIcon id={service.id}/>
           <div className="grow">
             <h3>{service.name}</h3>
-            <small className={online && service.health !== 'unhealthy' ? 'mint' : ''}>
-              {service.status.toLowerCase()}{service.health && ' · ' + service.health}
+            <small className={!error && online && service.health !== 'unhealthy' ? 'mint' : ''}>
+              {error && 'Last known · '}{service.status.toLowerCase()}{service.health && ' · ' + service.health}
             </small>
           </div>
           <div className="row wrap">
@@ -84,10 +115,10 @@ export function Services({home, owner, act}: {home: string; owner: boolean; act:
             </button>}
             {service.operations.map(operation => {
               const label = !local && ['start', 'update'].includes(operation) ? 'Redeploy' : names[operation];
-              return <button disabled={!!busy} key={operation}
+              return <button disabled={!!busy || !!error} key={operation}
                 className={service.id === 'stack' && operation === 'start' ? 'primary' : 'ghost'}
                 onClick={() => void perform(label + ' · ' + service.name,
-                  () => window.lumen.operate(provider, list.identity, service.id, service.revision, operation))}>{label}</button>;
+                  () => window.lumen.operate(provider, list.identity, service.id, service.revision, operation), true)}>{label}</button>;
             })}
           </div>
         </div>;

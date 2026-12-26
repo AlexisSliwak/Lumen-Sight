@@ -1,4 +1,4 @@
-/** Public account data. Authentication material and property payloads never cross this boundary. */
+/** Public account data. The private setup response is separate from account views and exports. */
 export type SessionClient = 'desktop' | 'mobile' | 'browser' | 'cli' | 'unknown';
 export interface AccountSession {
   readonly id: string;
@@ -69,6 +69,51 @@ function instant(value: unknown): string {
 }
 function flag(value: unknown): boolean {
   return typeof value === 'boolean' ? value : invalid();
+}
+
+/** Private setup details. Keep these in the active enrollment view only. */
+export interface AuthenticatorReplacement {
+  readonly replacementId: string;
+  readonly totpSecret: string;
+  readonly recoveryCodes: readonly string[];
+  readonly expiresAt: string;
+}
+
+export function parseAuthenticatorSetup(value: unknown) {
+  if (!value || typeof value !== 'object' || !('totpSecret' in value) ||
+      typeof value.totpSecret !== 'string' || !/^[A-Z2-7]{32}$/u.test(value.totpSecret) ||
+      !('recoveryCodes' in value) || !Array.isArray(value.recoveryCodes) || value.recoveryCodes.length !== 8 ||
+      !value.recoveryCodes.every((code: unknown): code is string =>
+        typeof code === 'string' && /^(?:[A-F0-9]{5}-){3}[A-F0-9]{5}$/u.test(code)) ||
+      new Set(value.recoveryCodes).size !== value.recoveryCodes.length) {
+    throw new Error('Setup details were incomplete. Request a new setup key.');
+  }
+  return {totpSecret: value.totpSecret, recoveryCodes: value.recoveryCodes};
+}
+
+export function parseAuthenticatorReplacement(value: unknown): AuthenticatorReplacement {
+  const setup = parseAuthenticatorSetup(value);
+  if (!value || typeof value !== 'object' || !('replacementId' in value) ||
+      typeof value.replacementId !== 'string' ||
+      !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu.test(value.replacementId) ||
+      !('expiresAt' in value) || typeof value.expiresAt !== 'string' || !Number.isFinite(Date.parse(value.expiresAt))) {
+    throw new Error('Setup details were incomplete. Request a new setup key.');
+  }
+  return {...setup, replacementId: value.replacementId, expiresAt: value.expiresAt};
+}
+
+export function parseAuthenticatorReplaced(value: unknown): void {
+  if (!value || typeof value !== 'object' || !('replaced' in value) || value.replaced !== true) {
+    throw new Error('Authenticator replacement was not confirmed. Check your account before trying again.');
+  }
+}
+
+export function parseAuthenticatorReplacementStatus(value: unknown): 'replaced' | 'pending' | 'unavailable' {
+  if (value && typeof value === 'object' && 'status' in value &&
+      (value.status === 'replaced' || value.status === 'pending' || value.status === 'unavailable')) {
+    return value.status;
+  }
+  throw new Error('The replacement status was not confirmed. Keep both sets of codes until you check your account.');
 }
 
 /** Reconstruct allowlisted fields for display and export, even on self-hosted servers. */

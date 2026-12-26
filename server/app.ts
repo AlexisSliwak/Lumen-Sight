@@ -83,6 +83,7 @@ import {
   RedisEventBus,
   RedisRateLimiter,
   S3SnapshotStore,
+  withoutAuthenticatorReplacement,
   type AuditRecord,
   type EdgeDraft,
   type ControlState,
@@ -964,13 +965,31 @@ function enqueueEdgeCommand(
     }
     return;
   }
+  const createdAt = new Date().toISOString();
+  if (action === 'light.mode') {
+    const lightId = recordValue(payload)?.lightId;
+    for (let i = insertAt - 1; i >= 0; --i) {
+      const prior = state.edgeCommands[i];
+      if (!prior || prior.edgeId !== home.edge.id || prior.homeId !== home.summary.id) continue;
+      if (prior.expectedConfigRevision !== expectedConfigRevision || prior.command.action === 'home.sync') break;
+      if (prior.command.action !== 'light.mode' || prior.completedAt !== null ||
+          typeof lightId !== 'string' || recordValue(prior.command.payload)?.lightId !== lightId) continue;
+      // Preserve the request identity for retries. A delivered force must still
+      // settle before a reversal, even after reconnecting to another coordinator.
+      if (prior.dispatchStarted === false) {
+        state.edgeCommands[i] = {...prior, completedAt: createdAt, result: {ok: false}};
+      }
+      break;
+    }
+  }
   state.edgeCommands.splice(insertAt, 0, {
     edgeId: home.edge.id,
     homeId: home.summary.id,
     idempotencyKey,
     expectedConfigRevision,
     command: {action, payload: redactSecrets(payload)},
-    createdAt: new Date().toISOString(),
+    ...(action === 'light.mode' ? {dispatchStarted: false} : {}),
+    createdAt,
     completedAt: null,
     result: null,
   });
@@ -1170,6 +1189,15 @@ function audit(
   if (state.audit.length > 100_000) state.audit.splice(0, 1_000);
 }
 
+function enrollmentDetails(email: string) {
+  const totpSecret = createTotpSecret();
+  return {
+    totpSecret,
+    otpauthUri: `otpauth://totp/LumenSight:${encodeURIComponent(email)}?secret=${totpSecret}&issuer=LumenSight`,
+    recoveryCodes: createRecoveryCodes(),
+  };
+}
+
 function consumeSecondFactor(
   state: ControlState,
   user: UserRecord,
@@ -1212,6 +1240,19 @@ function issueSession(
   };
   state.refreshSessions.push(session);
   return issued.tokens;
+}
+
+function approveDevice(state: ControlState, userId: string, userCode: string) {
+  const index = state.deviceAuthorizations.findIndex(authorization =>
+    authorization.userCode === userCode && authorization.consumedAt === null &&
+    Date.parse(authorization.expiresAt) > Date.now());
+  const record = state.deviceAuthorizations[index];
+  if (!record) throw new HttpError(404, 'device_code_not_found', 'Device code is invalid or expired.');
+  if (record.userId !== null && record.userId !== userId) {
+    throw new HttpError(409, 'device_already_approved', 'Device code is already approved.');
+  }
+  state.deviceAuthorizations[index] = {...record, userId};
+  return {approved: true};
 }
 
 function currentUser(
@@ -1453,8 +1494,48 @@ function devicePage(publicUrl: string): string {
 <title>LumenSight device sign-in</title>
 <style>body{font:16px system-ui;max-width:32rem;margin:4rem auto;padding:1rem}label{display:block;margin:.8rem 0}input,button{font:inherit;padding:.65rem;width:100%;box-sizing:border-box}#result{margin-top:1rem}</style>
 <h1>Sign in to LumenSight</h1>
-<form id="login"><label>Device code<input name="user_code" required></label><label>Email<input name="email" type="email" required></label><label>Password<input name="password" type="password" required></label><label>Authenticator or recovery code<input name="totp_code" required></label><button>Authorize device</button></form><p id="result"></p>
-<script>login.onsubmit=async(e)=>{e.preventDefault();const v=Object.fromEntries(new FormData(login));const r=await fetch('${api}/auth/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...v,client:'browser'})});const j=await r.json();if(!r.ok){result.textContent=j.error?.message||'Sign-in failed';return}const a=await fetch('${api}/auth/device/approve',{method:'POST',headers:{'content-type':'application/json','authorization':'Bearer '+j.access_token},body:JSON.stringify({user_code:v.user_code})});result.textContent=a.ok?'Device authorized. You may close this window.':'Unable to authorize device.'}</script>`;
+<p>Enter the code shown in your own terminal. Only authorize a device you recognize.</p>
+<form id="login">
+<label>Device code<input name="user_code" required autocomplete="off"></label>
+<label>Email<input name="email" type="email" required autocomplete="username"></label>
+<label>Password<input name="password" type="password" required autocomplete="current-password"></label>
+<label>Authenticator or recovery code<input name="totp_code" type="password" required autocomplete="one-time-code"></label>
+<button>Authorize device</button></form><p id="result" role="status"></p>
+<script>
+const form = document.getElementById('login');
+const button = form.querySelector('button');
+const result = document.getElementById('result');
+form.onsubmit = async event => {
+  event.preventDefault();
+  if (button.disabled) return;
+  const body = JSON.stringify(Object.fromEntries(new FormData(form)));
+  button.disabled = true;
+  result.textContent = 'Checking your sign-in and device code…';
+  const uncertain = 'Approval could not be confirmed. Check your terminal before trying again.';
+  try {
+    const response = await fetch(${JSON.stringify(api + '/auth/device/authorize').replaceAll('<', '\\u003c')}, {
+      method: 'POST', headers: {'content-type': 'application/json'}, body,
+      redirect: 'error', signal: AbortSignal.timeout(30000),
+    });
+    const data = await response.json();
+    if (response.ok && data?.approved === true) {
+      form.reset();
+      form.hidden = true;
+      result.textContent = 'Device authorized. You may close this window.';
+      return;
+    }
+    if (response.status === 401) result.textContent = 'Check your email, password and authenticator or recovery code.';
+    else if (response.status === 404 || response.status === 409)
+      result.textContent = 'Check your terminal. If the code expired or was already used, start again with a new device code.';
+    else if (response.status === 429) result.textContent = 'Too many attempts. Wait a minute before trying again.';
+    else result.textContent = uncertain;
+  } catch {
+    result.textContent = uncertain;
+  } finally {
+    button.disabled = form.hidden;
+  }
+};
+</script>`;
 }
 
 export async function createControlPlane(
@@ -1525,6 +1606,7 @@ export async function createControlPlane(
   const edgeSockets = new Map<string, WebSocket>();
   const readyEdgeSockets = new Set<string>();
   const dispatchedCommand = new WeakMap<WebSocket, string>();
+  const preparingMode = new Set<string>();
   const sendEdgeMessage = (
     socket: WebSocket,
     edgeId: string,
@@ -1562,6 +1644,30 @@ export async function createControlPlane(
         continue;
       }
       if (dispatchedCommand.get(socket) === command.idempotencyKey) continue;
+      if (command.dispatchStarted === false) {
+        if (preparingMode.has(edgeId)) continue;
+        preparingMode.add(edgeId);
+        // Serialize the first send with withdrawals on every coordinator. A
+        // socket-local flag cannot distinguish an unsent request after restart.
+        void repository.mutateEdge(edgeId, state => {
+          const home = state.homes[0];
+          if (!home || !hasActiveEdgeLease(home, edgeId) || edgeSockets.get(edgeId) !== socket ||
+              socket.readyState !== socket.OPEN || !readyEdgeSockets.has(edgeId)) return;
+          const index = state.edgeCommands.findIndex(row => row.completedAt === null);
+          const head = state.edgeCommands[index];
+          if (head?.idempotencyKey === command.idempotencyKey && head.dispatchStarted === false) {
+            state.edgeCommands[index] = {...head, dispatchStarted: true};
+          }
+        }).then(() => {
+          preparingMode.delete(edgeId);
+          flushEdgeCommands([edgeId]);
+        }).catch((error: unknown) => {
+          preparingMode.delete(edgeId);
+          app.log.error({err: error}, 'could not reserve light command');
+          if (edgeSockets.get(edgeId) === socket) socket.close(1011, 'Retry pending commands.');
+        });
+        continue;
+      }
       sendEdgeMessage(socket, edgeId, {
         type: 'command',
         homeId: command.homeId,
@@ -2220,31 +2326,50 @@ export async function createControlPlane(
       const now = new Date().toISOString();
       const userId = randomUUID();
       const householdId = randomUUID();
-      const totpSecret = createTotpSecret();
-      const recoveryCodes = createRecoveryCodes();
+      const enrollment = enrollmentDetails(email);
       state.users.push({
         id: userId,
         email,
         password: passwordHash,
-        totpSecretCiphertext: sealSecret(totpSecret, config.signingSecret),
+        totpSecretCiphertext: sealSecret(enrollment.totpSecret, config.signingSecret),
         totpVerified: false,
-        recoveryCodeHashes: recoveryCodes.map((code) => sha256(code)),
+        recoveryCodeHashes: enrollment.recoveryCodes.map(code => sha256(code)),
         disabled: false,
         createdAt: now,
       });
       state.households.push({id: householdId, name: householdName, createdAt: now});
       state.memberships.push({userId, householdId, role: 'owner'});
       audit(state, userId, 'account.registered', {email}, undefined);
-      return {
-        userId,
-        householdId,
-        totpSecret,
-        otpauthUri: `otpauth://totp/LumenSight:${encodeURIComponent(email)}?secret=${totpSecret}&issuer=LumenSight`,
-        recoveryCodes,
-      };
+      return {userId, householdId, ...enrollment};
     });
     reply.code(201);
     return result;
+  });
+
+  app.post(`${API_PREFIX}/auth/totp/restart`, async request => {
+    await limitAuthentication(request);
+    const body = objectBody(request);
+    const email = stringField(body, 'email')!.toLowerCase();
+    const password = stringField(body, 'password', {trim: false})!;
+    const prepared = repository.userByEmail(email);
+    const denied = new HttpError(401, 'invalid_credentials',
+      'Could not restart setup. Check the email and password. If you already verified your authenticator, sign in.');
+    if (!prepared || prepared.disabled || prepared.totpVerified ||
+        !(await passwords.verify(password, prepared.password))) throw denied;
+    return repository.mutateCommand(undefined, state => {
+      const index = state.users.findIndex(user => user.id === prepared.id);
+      const user = state.users[index];
+      // A concurrent verification or replacement wins while the password proof is pending.
+      if (!user || user.email !== email || user.disabled || user.totpVerified ||
+          !samePasswordHash(user.password, prepared.password) ||
+          user.totpSecretCiphertext !== prepared.totpSecretCiphertext) throw denied;
+      const enrollment = enrollmentDetails(email);
+      state.users[index] = {...user,
+        totpSecretCiphertext: sealSecret(enrollment.totpSecret, config.signingSecret),
+        recoveryCodeHashes: enrollment.recoveryCodes.map(code => sha256(code))};
+      audit(state, user.id, 'account.enrollment_restarted', {});
+      return enrollment;
+    });
   });
 
   app.post(`${API_PREFIX}/auth/totp/verify`, async (request) => {
@@ -2253,6 +2378,7 @@ export async function createControlPlane(
     const email = stringField(body, 'email')!.toLowerCase();
     const password = stringField(body, 'password', {trim: false})!;
     const code = stringField(body, 'code')!;
+    const signIn = booleanField(body, 'issueSession', true);
     const prepared = repository.userByEmail(email);
     if (!prepared || prepared.disabled || !(await passwords.verify(password, prepared.password))) {
       throw new HttpError(401, 'invalid_credentials', 'Verification failed.');
@@ -2264,6 +2390,7 @@ export async function createControlPlane(
         !user ||
         user.disabled ||
         user.id !== prepared.id ||
+        user.totpSecretCiphertext !== prepared.totpSecretCiphertext ||
         !samePasswordHash(user.password, prepared.password) ||
         !verifyTotp(
           openSecret(user.totpSecretCiphertext, config.signingSecret),
@@ -2272,19 +2399,21 @@ export async function createControlPlane(
       ) {
         throw new HttpError(401, 'invalid_credentials', 'Verification failed.');
       }
-      state.users[index] = {...user, totpVerified: true};
-      audit(state, user.id, 'account.totp_verified', {}, undefined);
-      return issueSession(state, user.id, config.signingSecret, sessionClient(body.client));
+      if (!user.totpVerified) {
+        state.users[index] = {...user, totpVerified: true};
+        audit(state, user.id, 'account.totp_verified', {});
+      }
+      return signIn ? issueSession(state, user.id, config.signingSecret, sessionClient(body.client)) : {verified: true};
     });
   });
 
-  app.post(`${API_PREFIX}/auth/login`, async (request) => {
+  async function authenticate(request: FastifyRequest, purpose: 'login' | 'device') {
     await limitAuthentication(request);
     const body = objectBody(request);
     const email = stringField(body, 'email')!.toLowerCase();
     const password = stringField(body, 'password', {trim: false})!;
-    const code =
-      stringField(body, 'totpCode', {optional: true}) ??
+    const userCode = purpose === 'device' ? stringField(body, 'userCode')!.toUpperCase() : undefined;
+    const code = stringField(body, 'totpCode', {optional: purpose === 'login'}) ??
       stringField(body, 'recoveryCode', {optional: true});
     const prepared = repository.userByEmail(email);
     if (!prepared || prepared.disabled || !prepared.totpVerified ||
@@ -2298,6 +2427,7 @@ export async function createControlPlane(
           !user ||
           user.disabled ||
           user.id !== prepared.id ||
+          user.totpSecretCiphertext !== prepared.totpSecretCiphertext ||
           !samePasswordHash(user.password, prepared.password) ||
           !user.totpVerified
         ) {
@@ -2320,14 +2450,23 @@ export async function createControlPlane(
       const index = state.users.findIndex((user) => user.email === email);
       const user = state.users[index];
       if (!user || user.disabled || user.id !== prepared.id ||
+          user.totpSecretCiphertext !== prepared.totpSecretCiphertext ||
           !samePasswordHash(user.password, prepared.password) || !user.totpVerified) {
         throw new HttpError(401, 'invalid_credentials', 'Sign-in failed.');
       }
       consumeSecondFactor(state, user, code, config.signingSecret);
+      if (userCode) {
+        // Commit the proof and approval together. Only the polling device needs a session.
+        const approval = approveDevice(state, user.id, userCode);
+        audit(state, user.id, 'account.device_approved', {});
+        return approval;
+      }
       audit(state, user.id, 'account.login', {}, undefined);
       return issueSession(state, user.id, config.signingSecret, sessionClient(body.client));
     });
-  });
+  }
+  app.post(`${API_PREFIX}/auth/login`, request => authenticate(request, 'login'));
+  app.post(`${API_PREFIX}/auth/device/authorize`, request => authenticate(request, 'device'));
 
   app.post(`${API_PREFIX}/auth/totp`, async (request) => {
     await limitAuthentication(request);
@@ -2404,7 +2543,7 @@ export async function createControlPlane(
       const session = state.refreshSessions[index];
       if (session) {
         state.refreshSessions[index] = {
-          ...session,
+          ...withoutAuthenticatorReplacement(session),
           revokedAt: new Date().toISOString(),
         };
       }
@@ -2444,21 +2583,7 @@ export async function createControlPlane(
     const userCode = stringField(body, 'userCode')!.toUpperCase();
     return repository.mutateCommand(undefined, (state) => {
       const actor = actorFor(request, state, config.signingSecret);
-      const index = state.deviceAuthorizations.findIndex(
-        (authorization) =>
-          authorization.userCode === userCode &&
-          authorization.consumedAt === null &&
-          new Date(authorization.expiresAt).getTime() > Date.now(),
-      );
-      const record = state.deviceAuthorizations[index];
-      if (!record) {
-        throw new HttpError(404, 'device_code_not_found', 'Device code is invalid.');
-      }
-      if (record.userId !== null && record.userId !== actor.userId) {
-        throw new HttpError(409, 'device_already_approved', 'Device code is already approved.');
-      }
-      state.deviceAuthorizations[index] = {...record, userId: actor.userId};
-      return {approved: true};
+      return approveDevice(state, actor.userId, userCode);
     });
   });
 
@@ -2494,6 +2619,98 @@ export async function createControlPlane(
     return {user, sessionId: actor.sessionId};
   }
 
+  function replacementSession(request: FastifyRequest, state: ControlState) {
+    const {user, sessionId} = signedInAccount(request, state);
+    const index = state.refreshSessions.findIndex(s => s.id === sessionId && s.userId === user.id);
+    const session = state.refreshSessions[index];
+    if (!session) throw new HttpError(401, 'session_revoked', 'The session is no longer valid.');
+    return {user, session, index};
+  }
+
+  function matchingSetup(session: RefreshSessionRecord, user: UserRecord, id: string) {
+    const pending = session.authenticatorReplacement;
+    if (pending?.id === id && Date.parse(pending.expiresAt) > Date.now() &&
+        pending.currentFactorHash === sha256(user.totpSecretCiphertext)) return pending;
+    return undefined;
+  }
+
+  function setupChanged() {
+    return new HttpError(409, 'replacement_changed', 'This setup expired or changed. Request a new setup key.');
+  }
+
+  app.post(`${API_PREFIX}/auth/totp/replacement`, async request => {
+    await limitAuthentication(request);
+    return repository.mutateCommand(undefined, state => {
+      const {user, session, index} = replacementSession(request, state);
+      const totpSecret = createTotpSecret();
+      const recoveryCodes = createRecoveryCodes();
+      const replacementId = randomUUID();
+      const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+      state.refreshSessions[index] = {...session, authenticatorReplacement: {
+        id: replacementId, currentFactorHash: sha256(user.totpSecretCiphertext), expiresAt,
+        totpSecretCiphertext: sealSecret(totpSecret, config.signingSecret),
+        recoveryCodeHashes: recoveryCodes.map(code => sha256(code)),
+      }};
+      return {replacementId, totpSecret, recoveryCodes, expiresAt};
+    });
+  });
+
+  app.delete(`${API_PREFIX}/auth/totp/replacement`, async request => {
+    const id = stringField(objectBody(request), 'replacementId')!;
+    return repository.mutateCommand(undefined, state => {
+      const {user, session, index} = replacementSession(request, state);
+      if (!matchingSetup(session, user, id)) throw setupChanged();
+      state.refreshSessions[index] = withoutAuthenticatorReplacement(session);
+      return {cancelled: true};
+    });
+  });
+
+  app.post(`${API_PREFIX}/auth/totp/replacement/status`, async request => {
+    const id = stringField(objectBody(request), 'replacementId')!;
+    return repository.project(undefined, state => {
+      const {user, session} = replacementSession(request, state);
+      if (session.lastAuthenticatorReplacementId === id) return {status: 'replaced'};
+      return {status: matchingSetup(session, user, id) ? 'pending' : 'unavailable'};
+    });
+  });
+
+  app.post(`${API_PREFIX}/auth/totp/replace`, async request => {
+    await limitAuthentication(request);
+    const body = objectBody(request);
+    const id = stringField(body, 'replacementId')!;
+    const password = stringField(body, 'password', {trim: false})!;
+    const code = stringField(body, 'code')!;
+    const newCode = stringField(body, 'newCode')!;
+    const prepared = repository.project(undefined, state => {
+      const {user, session} = replacementSession(request, state);
+      if (!matchingSetup(session, user, id)) throw setupChanged();
+      return {id: user.id, password: user.password, sessionId: session.id};
+    });
+    const denied = new HttpError(403, 'confirmation_failed',
+      'Check your password and current authenticator or unused recovery code.');
+    if (!(await passwords.verify(password, prepared.password))) throw denied;
+    return repository.mutateCommand(undefined, state => {
+      const {user, session, index} = replacementSession(request, state);
+      if (user.id !== prepared.id || session.id !== prepared.sessionId ||
+          !samePasswordHash(user.password, prepared.password)) throw denied;
+      const pending = matchingSetup(session, user, id);
+      if (!pending) throw setupChanged();
+      if (!verifyTotp(openSecret(user.totpSecretCiphertext, config.signingSecret), code) &&
+          !user.recoveryCodeHashes.includes(sha256(code))) throw denied;
+      if (!verifyTotp(openSecret(pending.totpSecretCiphertext, config.signingSecret), newCode)) {
+        throw new HttpError(403, 'invalid_new_totp', 'Enter the current code from the new authenticator.');
+      }
+      state.users[state.users.indexOf(user)] = {...user,
+        totpSecretCiphertext: pending.totpSecretCiphertext, recoveryCodeHashes: pending.recoveryCodeHashes};
+      state.refreshSessions[index] = {...withoutAuthenticatorReplacement(session), lastAuthenticatorReplacementId: id};
+      state.refreshSessions = state.refreshSessions.filter(s => s.userId !== user.id || s.id === session.id);
+      state.totpChallenges = state.totpChallenges.filter(challenge => challenge.userId !== user.id);
+      state.deviceAuthorizations = state.deviceAuthorizations.filter(device => device.userId !== user.id);
+      audit(state, user.id, 'account.authenticator_replaced', {});
+      return {replaced: true};
+    });
+  });
+
   app.get(`${API_PREFIX}/auth/account`, async request =>
     repository.project(undefined, state => {
       const {user, sessionId} = signedInAccount(request, state);
@@ -2522,7 +2739,7 @@ export async function createControlPlane(
       const session = state.refreshSessions[index];
       if (!session) throw new HttpError(404, 'session_missing', 'Refresh your list of active sessions.');
       if (!session.revokedAt) {
-        state.refreshSessions[index] = {...session, revokedAt: new Date().toISOString()};
+        state.refreshSessions[index] = {...withoutAuthenticatorReplacement(session), revokedAt: new Date().toISOString()};
         audit(state, actor.userId, 'account.session_revoked', {});
       }
       return {revoked: true};
@@ -3858,7 +4075,7 @@ export async function createControlPlane(
       ),
       (state, actor, home) => {
         const body = objectBody(request);
-        if (options.requireRevision !== false) {
+        if (options.requireRevision !== false || 'expectedConfigRevision' in body) {
           requireConfigRevision(body, home);
         }
         const light = home.lights.find((candidate) => candidate.id === lightId);

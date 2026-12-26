@@ -53,13 +53,19 @@ export function Field({
   value,
   onChange,
   secret = false,
+  editable = true,
   numeric = false,
+  inputMode,
+  placeholder,
 }: {
   label: string;
   value: string;
   onChange: (text: string) => void;
   secret?: boolean;
+  editable?: boolean;
   numeric?: boolean;
+  inputMode?: "url" | "email";
+  placeholder?: string;
 }) {
   return (
     <View>
@@ -69,8 +75,12 @@ export function Field({
         value={value}
         onChangeText={onChange}
         secureTextEntry={secret}
+        editable={editable}
         autoCapitalize="none"
         autoCorrect={false}
+        inputMode={inputMode}
+        placeholder={placeholder}
+        placeholderTextColor="#9eb3b3"
         keyboardType={numeric ? "number-pad" : "default"}
         style={styles.input}
       />
@@ -83,6 +93,7 @@ export const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: "#e0f5ec" },
   dark: { backgroundColor: "#101b1e" },
   canvas: { flex: 1, backgroundColor: "#101b1e" },
+  startup: { alignItems: "center", justifyContent: "center", gap: 12, padding: 20 },
   header: {
     paddingHorizontal: 18, paddingVertical: 13, flexDirection: "row",
     gap: 15, alignItems: "center", backgroundColor: "#132326",
@@ -131,7 +142,8 @@ export const styles = StyleSheet.create({
     backgroundColor: "#19292c",
   },
   status: { paddingHorizontal: 16, paddingVertical: 3, fontSize: 14, color: "#cfdfdd" },
-  updateArea: { flexGrow: 0, maxHeight: "40%" },
+  // Reserve the prompt's natural height before the longer sign-in form scrolls.
+  updateArea: { flexGrow: 0, flexShrink: 0, maxHeight: "40%" },
   updateBanner: {
     paddingHorizontal: 16, paddingVertical: 10, gap: 5, backgroundColor: "#192e2d",
     borderBottomWidth: 1, borderBottomColor: "#365054",

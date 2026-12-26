@@ -16,7 +16,9 @@ import type {
   SectionOccupancy,
   OccupancyReconciliationReceipt,
 } from '../../shared/contracts.js';
-import {parseAccount, personalExport, type AccountOverview} from '../../shared/account.js';
+import {parseAccount, parseAuthenticatorReplaced, parseAuthenticatorReplacement, parseAuthenticatorReplacementStatus,
+  parseAuthenticatorSetup, personalExport, type AccountOverview} from '../../shared/account.js';
+import {parseOccupancyReceipt} from '../../shared/occupancy.js';
 import {observeFreshness} from './live-freshness.js';
 import {decodePlan, decodeSight, type RoomPlan, type SightReport} from './room-plan.js';
 import {performance} from 'node:perf_hooks';
@@ -54,6 +56,17 @@ export class ControlPlaneError extends Error {
   }
 }
 
+class LocalRevisionConflict extends ControlPlaneError {
+  constructor(readonly current: unknown) {
+    super(409, 'revision_conflict', 'The local configuration changed. Review its current revision.');
+  }
+}
+
+export function isAccessLoss(error: unknown): error is ControlPlaneError {
+  return error instanceof ControlPlaneError &&
+    ['home_access_lost', 'session_ended', 'signed_out', 'session_changed', 'session_cleanup_failed'].includes(error.code);
+}
+
 export interface DeviceAuthorization {
   readonly deviceCode: string;
   readonly userCode: string;
@@ -74,6 +87,23 @@ export interface MobilePairing {
   readonly pairingCode: string;
   readonly expiresAt: string;
   readonly edgeFingerprint: string;
+}
+
+function mobileSession(value: unknown) {
+  if (!value || typeof value !== 'object' ||
+      !('sessionId' in value) || typeof value.sessionId !== 'string' || !/^[\w-]{1,128}$/u.test(value.sessionId) ||
+      !('deviceFingerprint' in value) || typeof value.deviceFingerprint !== 'string' || !/^[a-f0-9]{64}$/u.test(value.deviceFingerprint) ||
+      !('active' in value) || typeof value.active !== 'boolean' ||
+      !('createdAt' in value) || typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt)) ||
+      !('expiresAt' in value) || typeof value.expiresAt !== 'string' || !Number.isFinite(Date.parse(value.expiresAt))) {
+    throw new Error('The controller returned an invalid phone session. Refresh Paired phones.');
+  }
+  const {sessionId, deviceFingerprint, active, createdAt, expiresAt} = value;
+  const revokedAt = 'revokedAt' in value ? value.revokedAt : undefined;
+  if (revokedAt !== undefined && (active || typeof revokedAt !== 'string' || !Number.isFinite(Date.parse(revokedAt)))) {
+    throw new Error('The controller returned an invalid revocation. Refresh Paired phones.');
+  }
+  return {sessionId, deviceFingerprint, active, createdAt, expiresAt, revokedAt};
 }
 
 export interface CameraDiscoveryResult {
@@ -199,6 +229,7 @@ export interface ManagedHomeClient {
     cameraId: string,
     source: CameraSourceInput,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<CameraConnectionResult>;
   calibrateCamera(
     cameraId: string,
@@ -259,7 +290,7 @@ interface RequestOptions {
   readonly body?: unknown;
   readonly authenticated?: boolean;
   readonly mutation?: boolean;
-  readonly retry?: boolean;
+  readonly retry?: boolean | 'refresh-only';
   readonly idempotencyKey?: string;
 }
 
@@ -355,6 +386,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   #refreshInFlight: Promise<CliSession> | undefined;
   #sessionChanges: Promise<void> = Promise.resolve();
   #authGeneration = 0;
+  #replacement: {id: string; authGeneration: string | undefined} | undefined;
   #deletedSession: Pick<CliSession, 'endpoint' | 'authGeneration'> | undefined;
 
   constructor(options: {
@@ -444,6 +476,23 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     }
   }
 
+  async #endRejectedSession(session: CliSession): Promise<never> {
+    try {
+      await this.#updateSession(current => {
+        assertSessionIdentity(current, session);
+        if (current.tokens?.refreshToken !== session.tokens?.refreshToken) {
+          throw new ControlPlaneError(409, 'token_rotated', 'The session was renewed. Retry the request.');
+        }
+        return {endpoint: this.endpoint, authGeneration: randomUUID()};
+      });
+    } catch (error) {
+      if (error instanceof ControlPlaneError) throw error;
+      throw new ControlPlaneError(401, 'session_cleanup_failed',
+        'This session ended. Unlock your credential store and sign out to clear the saved credentials.');
+    }
+    throw new ControlPlaneError(401, 'session_ended', 'This session ended. Sign in again to continue.');
+  }
+
   async #performRefresh(session: CliSession): Promise<CliSession> {
     const generation = this.#authGeneration;
     if (!session.tokens) {
@@ -454,6 +503,12 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       body: {refreshToken: session.tokens.refreshToken},
       authenticated: false,
       retry: false,
+    }).catch((error: unknown) => {
+      if (error instanceof ControlPlaneError && error.statusCode === 401 &&
+          ['invalid_refresh_token', 'account_disabled', 'session_revoked'].includes(error.code)) {
+        return this.#endRejectedSession(session);
+      }
+      throw error;
     });
     return this.#updateSession((current) => {
       if (generation !== this.#authGeneration || current.authGeneration !== session.authGeneration ||
@@ -500,7 +555,13 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       ...(options.body !== undefined
         ? {body: JSON.stringify(toWire(options.body))}
         : {}),
-    }, this.#requestTimeoutMilliseconds);
+    }, this.#requestTimeoutMilliseconds).catch((error: unknown) => {
+      if (!(error instanceof TypeError)) throw error;
+      const next = options.method && options.method !== 'GET'
+        ? 'The result is unconfirmed. Check the current state before submitting again.'
+        : 'Retry when you’re connected.';
+      throw new Error('Could not reach the coordinator. Check your connection and server address. ' + next);
+    });
     let decoded: unknown;
     try {
       decoded = raw.length > 0 ? fromWire(JSON.parse(raw) as unknown) : undefined;
@@ -531,11 +592,18 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         session.tokens
       ) {
         await this.#refresh(session);
+        if (options.retry === 'refresh-only') {
+          throw new ControlPlaneError(401, 'session_renewed', 'The session was renewed. Confirm the action again.');
+        }
         return this.#request<T>(path, {
           ...options,
           retry: false,
           ...(idempotencyKey ? {idempotencyKey} : {}),
         }, expectedSession ?? session);
+      }
+      if (response.status === 401 && authenticated && options.retry === false &&
+          ['session_revoked', 'account_disabled', 'unauthorized'].includes(code)) {
+        return this.#endRejectedSession(session);
       }
       const blockers = error?.details?.blockers;
       const reasons = Array.isArray(blockers)
@@ -596,10 +664,11 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       );
     }
     if (!response.ok) {
-      const error =
-        typeof decoded === 'object' && decoded !== null && 'error' in decoded
-          ? (decoded as {error?: {code?: unknown}}).error
-          : undefined;
+      const error = decoded && typeof decoded === 'object' && 'error' in decoded &&
+        decoded.error && typeof decoded.error === 'object' && 'code' in decoded.error ? decoded.error : undefined;
+      if (response.status === 409 && error?.code === 'revision_conflict' && 'current' in error) {
+        throw new LocalRevisionConflict(error.current);
+      }
       throw new ControlPlaneError(
         response.status,
         typeof error?.code === 'string'
@@ -613,8 +682,9 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
 
   async #requiredLocalBinding(
     homeId: string,
+    session?: CliSession,
   ): Promise<LocalEdgeSessionBinding> {
-    const binding = (await this.#session()).localEdges?.[homeId];
+    const binding = (session ?? await this.#session()).localEdges?.[homeId];
     if (!binding) {
       throw new ControlPlaneError(
         428,
@@ -652,8 +722,9 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   async #requireCloudHomeRole(
     homeId: string,
     minimum: 'owner' | 'manager',
+    session?: CliSession,
   ): Promise<HomeSummary> {
-    const home = await this.#request<HomeSummary>(`/homes/${homeId}`);
+    const home = await this.#request<HomeSummary>(`/homes/${homeId}`, {}, session);
     const rank = home.role === 'owner' ? 3 : home.role === 'manager' ? 2 : 1;
     const required = minimum === 'owner' ? 3 : 2;
     if (rank < required) {
@@ -676,10 +747,113 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   }
 
   async registerOwner(email: string, password: string, householdName: string) {
+    return this.#enrollment('/auth/register', {email, password, householdName});
+  }
+
+  async restartOwnerEnrollment(email: string, password: string) {
+    return this.#enrollment('/auth/totp/restart', {email, password});
+  }
+
+  async #enrollment(path: string, body: Record<string, string>) {
     await this.#sessions.verifyProtection();
-    return this.#request<{totpSecret: string; recoveryCodes: readonly string[]}>(
-      '/auth/register', {method: 'POST', authenticated: false, body: {email, password, householdName}},
-    );
+    const setup = await this.#request<unknown>(path, {method: 'POST', authenticated: false, body}).catch((error: unknown) => {
+      if (error instanceof ControlPlaneError && error.code === 'email_exists') {
+        throw new Error('Email already in use. Sign in or finish enrollment. If you lost the setup key before verification, choose Restart authenticator enrollment in Account.');
+      }
+      if (error instanceof ControlPlaneError && error.statusCode >= 400 && error.statusCode < 500) throw error;
+      throw new Error('Setup was not confirmed. Check your connection. If the account was created without a setup key, choose Restart authenticator enrollment in Account.');
+    });
+    try { return parseAuthenticatorSetup(setup); }
+    catch { throw new Error('Setup details were incomplete. Choose Restart authenticator enrollment in Account.'); }
+  }
+
+  async prepareAuthenticatorReplacement() {
+    const session = await this.#session();
+    const reply = await this.#request<unknown>('/auth/totp/replacement',
+      {method: 'POST', body: {}, retry: 'refresh-only'}, session);
+    assertSessionIdentity(await this.#session(), session);
+    const setup = parseAuthenticatorReplacement(reply);
+    if (Date.parse(setup.expiresAt) <= Date.now()) throw new Error('This setup expired. Request a new setup key.');
+    this.#replacement = {id: setup.replacementId, authGeneration: session.authGeneration};
+    return setup;
+  }
+
+  #forgetReplacement(id: string) {
+    if (this.#replacement?.id === id) this.#replacement = undefined;
+  }
+
+  async #replacementSession(id: string) {
+    const session = await this.#session();
+    if (!this.#replacement || this.#replacement.id !== id) {
+      throw new Error('This setup changed. Reopen Account details for a new setup key.');
+    }
+    if (!session.tokens || session.authGeneration !== this.#replacement.authGeneration) {
+      throw new ControlPlaneError(401, 'session_changed', 'The session changed. Reopen Account details.');
+    }
+    return session;
+  }
+
+  async checkAuthenticatorReplacement(replacementId: string): Promise<'replaced' | 'unconfirmed'> {
+    const session = await this.#replacementSession(replacementId);
+    try {
+      const reply = await this.#request<unknown>('/auth/totp/replacement/status',
+        {method: 'POST', body: {replacementId}, retry: 'refresh-only'}, session);
+      assertSessionIdentity(await this.#session(), session);
+      if (parseAuthenticatorReplacementStatus(reply) === 'replaced') {
+        this.#forgetReplacement(replacementId);
+        return 'replaced';
+      }
+    } catch (error) {
+      if (isAccessLoss(error)) throw error;
+      assertSessionIdentity(await this.#session(), session);
+    }
+    return 'unconfirmed';
+  }
+
+  async replaceAuthenticator(replacementId: string, password: string, code: string,
+      newCode: string): Promise<'replaced' | 'unconfirmed' | 'expired'> {
+    const session = await this.#replacementSession(replacementId);
+    try {
+      const reply = await this.#request<unknown>('/auth/totp/replace',
+        {method: 'POST', body: {replacementId, password, code, newCode}, retry: 'refresh-only'}, session);
+      assertSessionIdentity(await this.#session(), session);
+      parseAuthenticatorReplaced(reply);
+      this.#forgetReplacement(replacementId);
+      return 'replaced';
+    } catch (error) {
+      if (isAccessLoss(error)) throw error;
+      assertSessionIdentity(await this.#session(), session);
+      if (error instanceof ControlPlaneError && error.statusCode >= 400 && error.statusCode < 500 &&
+          error.statusCode !== 408 && error.code !== 'invalid_response') {
+        if (error.code === 'replacement_changed') {
+          this.#forgetReplacement(replacementId);
+          return 'expired';
+        }
+        if (error.code === 'session_renewed') throw new Error('The session was renewed. Confirm the action again.');
+        if (error.code === 'invalid_new_totp') throw new Error('Enter the current code from the new authenticator.');
+        if (error.code === 'confirmation_failed') throw new Error('Check your password and current authenticator or unused recovery code.');
+        if (error.statusCode === 429) throw new Error('Too many attempts. Wait a minute before trying again.');
+        throw new Error('Confirmation was refused. Check your sign-in and try again.');
+      }
+      // A transport error or malformed acknowledgement can arrive after the old codes were retired.
+      return this.checkAuthenticatorReplacement(replacementId);
+    }
+  }
+
+  async cancelAuthenticatorReplacement(replacementId: string) {
+    const session = await this.#replacementSession(replacementId);
+    try {
+      const reply = await this.#request<unknown>('/auth/totp/replacement',
+        {method: 'DELETE', body: {replacementId}, retry: 'refresh-only'}, session);
+      assertSessionIdentity(await this.#session(), session);
+      return !!reply && typeof reply === 'object' && 'cancelled' in reply && reply.cancelled === true;
+    } catch (error) {
+      if (isAccessLoss(error)) throw error;
+      assertSessionIdentity(await this.#session(), session);
+      return false;
+    } finally {
+      this.#forgetReplacement(replacementId);
+    }
   }
 
   async signInFromDesktop(email: string, password: string, code: string, enroll: boolean): Promise<void> {
@@ -723,7 +897,8 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
           if (generation !== this.#authGeneration || existing.authGeneration !== startingSession.authGeneration) {
             throw new ControlPlaneError(401, 'signed_out', 'The sign-in request is no longer active.');
           }
-          return {...existing, endpoint: this.endpoint, authGeneration: randomUUID(), tokens};
+          // Local controller capabilities and pending actions belong to the original sign-in.
+          return {endpoint: this.endpoint, authGeneration: randomUUID(), tokens};
         });
         return;
       } catch (error) {
@@ -747,18 +922,40 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
 
   async logout(): Promise<void> {
     ++this.#authGeneration;
-    let accessToken: string | undefined;
-    await this.#updateSession((current) => {
-      accessToken = current.tokens?.accessToken;
+    let removed: AuthTokens | undefined;
+    await this.#updateSession(current => {
+      removed = current.tokens;
       return {endpoint: this.endpoint, authGeneration: randomUUID()};
     }, true);
-    if (accessToken) {
-      const {response} = await fetchBoundedText(this.#fetch, `${this.endpoint}${API_PREFIX}/auth/logout`, {
+    if (!removed) return;
+    let status = 0;
+    const revoke = async (accessToken: string) => {
+      const {response, text} = await fetchBoundedText(this.#fetch, `${this.endpoint}${API_PREFIX}/auth/logout`, {
         method: 'POST',
         headers: {Authorization: `Bearer ${accessToken}`, 'Idempotency-Key': randomUUID()},
       }, this.#requestTimeoutMilliseconds);
-      if (!response.ok) throw new ControlPlaneError(response.status, 'logout_failed', 'Local credentials were removed, but server logout failed.');
-    }
+      status = response.status;
+      const result: unknown = JSON.parse(text);
+      if (result && typeof result === 'object') {
+        if (response.ok && 'logged_out' in result && result.logged_out === true) return 'confirmed';
+        if (status === 401 && 'error' in result && result.error && typeof result.error === 'object' &&
+            'code' in result.error && result.error.code === 'unauthorized') return 'expired';
+      }
+      return 'unconfirmed';
+    };
+    try {
+      const result = await revoke(removed.accessToken);
+      if (result === 'confirmed') return;
+      if (result === 'expired') {
+        // Renew only the departing session. A newer local sign-in must never be read or replaced.
+        const fresh = await this.#request<unknown>('/auth/refresh', {method: 'POST', authenticated: false,
+          body: {refreshToken: removed.refreshToken}});
+        if (fresh && typeof fresh === 'object' && 'accessToken' in fresh &&
+            typeof fresh.accessToken === 'string' && fresh.accessToken && await revoke(fresh.accessToken) === 'confirmed') return;
+      }
+    } catch { /* Local sign-out is complete even when remote confirmation is unavailable. */ }
+    throw new ControlPlaneError(status, 'logout_failed',
+      'Signed out locally. The server could not confirm sign-out. If offline, reconnect and check Active sessions in Account details.');
   }
 
   async account(): Promise<AccountOverview> {
@@ -782,22 +979,28 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   }
 
   async inviteOwner(householdId: string, email: string): Promise<string> {
-    const invitation = await this.#request<unknown>('/households/' + encodeURIComponent(householdId) + '/invitations',
-      {method: 'POST', mutation: true, body: {email, role: 'owner'}});
-    if (!invitation || typeof invitation !== 'object' || !('invitationCode' in invitation) ||
-        typeof invitation.invitationCode !== 'string' || !invitation.invitationCode) {
-      throw new Error('The invitation was not confirmed. Review the household before retrying.');
-    }
-    return invitation.invitationCode;
+    const recipient = email.trim().toLowerCase();
+    return this.#postWithReceipt('/households/' + encodeURIComponent(householdId) + '/invitations',
+      {email: recipient, role: 'owner'}, invitation => {
+        if (!invitation || typeof invitation !== 'object' || !('invitationCode' in invitation) ||
+            typeof invitation.invitationCode !== 'string' || !invitation.invitationCode.trim() ||
+            !('email' in invitation) || invitation.email !== recipient ||
+            !('role' in invitation) || invitation.role !== 'owner') {
+          throw new Error('The invitation was not confirmed. Review the household before retrying.');
+        }
+        return invitation.invitationCode;
+      });
   }
 
   async acceptInvitation(invitationCode: string): Promise<void> {
-    const result = await this.#request<unknown>('/invitations/accept', {
-      method: 'POST', mutation: true, body: {invitationCode, acceptOwnership: true},
-    });
-    if (!result || typeof result !== 'object' || !('householdId' in result) || typeof result.householdId !== 'string') {
-      throw new Error('Refresh your account to check whether the invitation was accepted.');
-    }
+    return this.#postWithReceipt('/invitations/accept',
+      {invitationCode: invitationCode.trim(), acceptOwnership: true}, result => {
+        if (!result || typeof result !== 'object' || !('householdId' in result) ||
+            typeof result.householdId !== 'string' || !result.householdId.trim() ||
+            !('role' in result) || (result.role !== 'owner' && result.role !== 'manager' && result.role !== 'viewer')) {
+          throw new Error('Refresh your account to check whether the invitation was accepted.');
+        }
+      });
   }
 
   async deleteAccount(review: string, email: string, password: string, code: string): Promise<{cleanupPending: boolean}> {
@@ -831,41 +1034,58 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     readonly name: string;
     readonly householdId?: string;
   }): Promise<RuntimeSnapshot> {
-    const intent = createHash('sha256').update(JSON.stringify([input.householdId ?? null, input.name])).digest('hex');
+    return this.#postWithReceipt('/homes', input, (home: RuntimeSnapshot) => {
+      if (!home?.homeId) throw new Error('Property creation returned an incomplete receipt. Retry the same name.');
+      return home;
+    }, [input.householdId ?? null, input.name]);
+  }
+
+  async #postWithReceipt<Payload, Receipt>(
+    path: string, body: unknown, read: (response: Payload, key: string) => Receipt,
+    // Keep outstanding creation requests from earlier versions retryable.
+    propertyIntent?: readonly [string | null, string],
+  ): Promise<Receipt> {
+    const bucket = propertyIntent ? 'pendingHomeCreations' : 'pendingMutations';
     const starting = await this.#session();
     if (!starting.tokens) throw new ControlPlaneError(401, 'signed_out', 'Sign in to LumenSight first.');
-    // Publish the operation ID under the cross-process session lock before any
-    // network I/O. Lost replies and process restarts must reuse the same receipt.
+    const intent = createHash('sha256').update(JSON.stringify(
+      propertyIntent ?? [starting.authGeneration, path, body])).digest('hex');
+    // Reserve under the cross-process session lock before any network I/O.
+    // Persist only the digest and UUID, never the invitation or form values.
     const reserved = await this.#updateSession(current => {
       assertSessionIdentity(current, starting);
-      const pending = {...current.pendingHomeCreations};
+      const pending = {...current[bucket]};
       if (!pending[intent] && Object.keys(pending).length >= 32) {
-        throw new Error('Too many unresolved property requests. Retry one of the original names first.');
+        throw new Error(propertyIntent
+          ? 'Too many unresolved property requests. Retry one of the original names first.'
+          : 'Too many unconfirmed requests. Retry a previous correction or invitation first.');
       }
       pending[intent] ??= randomUUID();
-      return {...current, pendingHomeCreations: pending};
+      return {...current, [bucket]: pending};
     });
-    const key = reserved.pendingHomeCreations?.[intent];
-    if (!key) throw new Error('Could not reserve the property request.');
+    const key = reserved[bucket]?.[intent];
+    if (!key) throw new Error('Could not reserve the request.');
     const finish = () => this.#updateSession(current => {
       assertSessionIdentity(current, starting);
-      if (current.pendingHomeCreations?.[intent] !== key) return current;
-      const pending = {...current.pendingHomeCreations};
+      if (current[bucket]?.[intent] !== key) return current;
+      const pending = {...current[bucket]};
       delete pending[intent];
-      return {...current, pendingHomeCreations: pending};
+      return {...current, [bucket]: pending};
     });
-    let home: RuntimeSnapshot;
+    let receipt: Receipt;
     try {
-      home = await this.#request<RuntimeSnapshot>('/homes', {
-        method: 'POST', body: input, mutation: true, idempotencyKey: key,
-      }, starting, reserved);
+      receipt = read(await this.#request<Payload>(path, {
+        method: 'POST', body, mutation: true, idempotencyKey: key,
+      }, starting, reserved), key);
     } catch (error) {
-      if (error instanceof ControlPlaneError && [400, 403, 404, 422].includes(error.statusCode)) await finish();
+      if (error instanceof ControlPlaneError && error.code !== 'invalid_response' &&
+          ([400, 403, 404, 422].includes(error.statusCode) || error.code === 'invalid_invitation' ||
+            (error.statusCode === 410 && error.code === 'invitation_removed') ||
+            error.code === 'edge_required')) await finish();
       throw error;
     }
-    if (!home?.homeId) throw new Error('Property creation returned an incomplete receipt. Retry the same name.');
     await finish();
-    return home;
+    return receipt;
   }
 
   async setHomeLifecycle(
@@ -913,7 +1133,15 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
 
   async homeStatus(homeId?: string): Promise<RuntimeSnapshot> {
     const id = await this.selectedHome(homeId);
-    const report = await this.#request<RuntimeSnapshot>(`/homes/${id}/runtime`);
+    const report = await this.#request<RuntimeSnapshot>(`/homes/${id}/runtime`).catch((error: unknown) => {
+      // A missing item or an Owner-only action being refused does not revoke viewer access.
+      if (error instanceof ControlPlaneError && ((error.statusCode === 403 && error.code === 'forbidden') ||
+          (error.statusCode === 404 && error.code === 'home_not_found'))) {
+        throw new ControlPlaneError(error.statusCode, 'home_access_lost',
+          'This property is no longer available to your account. Open Properties to check your access.');
+      }
+      throw error;
+    });
     if (report.homeId !== id || report.home.id !== id || report.edge.homeId !== id) {
       throw new Error('The runtime belongs to another property.');
     }
@@ -979,24 +1207,49 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     return {...result, canActivate: (local || result.canActivate) && result.activeLease && result.blockers.length === 0};
   }
 
-  async localPause(homeId: string, revision: number): Promise<number> {
+  async localPause(homeId: string, revision: number, edgeId: string): Promise<number | {retryRevision: number}> {
+    if (!edgeId) throw new Error('Open the property with its current controller before pausing.');
     if (!Number.isSafeInteger(revision) || revision < 0 || revision === Number.MAX_SAFE_INTEGER) {
       throw new Error('Review the latest local revision first.');
     }
     // The per-account Owner-only binding is the local capability. An outage
     // must not turn an emergency stop into a request for a remote token.
-    const binding = await this.#requiredLocalBinding(homeId);
+    const session = await this.#session();
+    const binding = await this.#requiredLocalBinding(homeId, session);
     const result = await this.#localRequest<unknown>(binding,
       `/homes/${encodeURIComponent(homeId)}/lifecycle`, {
         method: 'PUT', mutation: true, expectedConfigRevision: revision,
-        idempotencyKey: `pause-${homeId}-${revision}`, body: {lifecycle: 'shadow'},
+        idempotencyKey: `pause-${homeId}-${revision}`, body: {lifecycle: 'shadow', edgeId},
+      }).catch((error: unknown) => {
+        if (error instanceof LocalRevisionConflict) return error;
+        if (error instanceof ControlPlaneError && ['controller_changed', 'inactive_edge_lease'].includes(error.code)) {
+          throw new Error('Local pause was not confirmed. Reconnect this property’s current controller.');
+        }
+        throw error;
       });
-    if (typeof result !== 'object' || !result || !('id' in result) || result.id !== homeId ||
-        !('lifecycle' in result) || result.lifecycle !== 'shadow' ||
-        !('configRevision' in result) || result.configRevision !== revision + 1) {
+    const latest = await this.#session();
+    const bound = latest.localEdges?.[homeId];
+    if (session.authGeneration !== latest.authGeneration || bound?.endpoint !== binding.endpoint ||
+        bound.token !== binding.token) {
+      throw new Error('The local controller changed. Check its current mode.');
+    }
+    const proof = result instanceof LocalRevisionConflict ? result.current : result;
+    if (!proof || typeof proof !== 'object' || !('id' in proof) || proof.id !== homeId ||
+        !('edgeId' in proof) || proof.edgeId !== edgeId || !('activeLease' in proof) || proof.activeLease !== true ||
+        !('configRevision' in proof) || typeof proof.configRevision !== 'number' ||
+        !Number.isSafeInteger(proof.configRevision) || proof.configRevision < 0) {
       throw new Error('Local pause was not confirmed.');
     }
-    return result.configRevision;
+    if (result instanceof LocalRevisionConflict) {
+      if (proof.configRevision === revision || proof.configRevision === Number.MAX_SAFE_INTEGER) {
+        throw new Error('Local pause was not confirmed. Review the current configuration.');
+      }
+      return {retryRevision: proof.configRevision};
+    }
+    if (!('lifecycle' in proof) || proof.lifecycle !== 'shadow' || proof.configRevision !== revision + 1) {
+      throw new Error('Local pause was not confirmed.');
+    }
+    return proof.configRevision;
   }
 
   async restoreWorld(homeId: string, revision: number, digest: string): Promise<'queued' | 'complete'> {
@@ -1183,6 +1436,41 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     };
   }
 
+  async #phoneRequest(homeId: string, sessionId?: string) {
+    const session = await this.#session();
+    const home = await this.#requireCloudHomeRole(homeId, 'owner', session);
+    if (home.id !== homeId) throw new Error('Reopen the selected property.');
+    const binding = await this.#requiredLocalBinding(homeId, session);
+    await this.#localHome(binding, homeId);
+    const current = await this.#session();
+    assertSessionIdentity(current, session);
+    const bound = current.localEdges?.[homeId];
+    if (bound?.endpoint !== binding.endpoint || bound.token !== binding.token) {
+      throw new Error('The local controller changed. Refresh Paired phones.');
+    }
+    const path = `/homes/${encodeURIComponent(homeId)}/mobile-sessions`;
+    const result = sessionId === undefined ? await this.#localRequest<unknown>(binding, path)
+      : await this.#localRequest<unknown>(binding, path + '/' + encodeURIComponent(sessionId), {method: 'DELETE'});
+    assertSessionIdentity(await this.#session(), session);
+    return result;
+  }
+
+  async pairedPhones(homeId: string) {
+    const result = await this.#phoneRequest(homeId);
+    if (!result || typeof result !== 'object' || !('sessions' in result) || !Array.isArray(result.sessions)) {
+      throw new Error('The controller could not confirm the paired phones. Refresh the list.');
+    }
+    return result.sessions.map(mobileSession);
+  }
+
+  async revokePhone(homeId: string, sessionId: string): Promise<void> {
+    if (!/^[\w-]{1,128}$/u.test(sessionId)) throw new Error('Choose a phone in Paired phones.');
+    const result = mobileSession(await this.#phoneRequest(homeId, sessionId));
+    if (result.sessionId !== sessionId || result.active || !result.revokedAt) {
+      throw new Error('Revocation was not confirmed. Refresh Paired phones before trying again.');
+    }
+  }
+
   async listCameras(homeId?: string): Promise<readonly CameraStatus[]> {
     const id = await this.selectedHome(homeId);
     return (await this.#request<{cameras: readonly CameraStatus[]}>(
@@ -1244,9 +1532,14 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     cameraId: string,
     source: CameraSourceInput,
     homeId?: string,
+    reviewedRevision?: number,
   ): Promise<CameraConnectionResult> {
     const id = await this.selectedHome(homeId);
     const cloudHome = await this.#requireCloudHomeRole(id, 'manager');
+    if (reviewedRevision !== undefined && reviewedRevision !== cloudHome.configRevision) {
+      throw new ControlPlaneError(409, 'revision_conflict',
+        'Configuration changed. Refresh Cameras and review the authored camera before binding its source.');
+    }
     let camera = (await this.listCameras(id)).find(
       (candidate) => candidate.id === cameraId,
     );
@@ -1575,11 +1868,8 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     homeId?: string,
   ): Promise<OccupancyReconciliationReceipt> {
     const id = await this.selectedHome(homeId);
-    return this.#request(`/homes/${id}/occupancy/${sectionId}/clear`, {
-      method: 'POST',
-      body: {},
-      mutation: true,
-    });
+    return this.#postWithReceipt(`/homes/${id}/occupancy/${encodeURIComponent(sectionId)}/clear`, {},
+      (result, key) => parseOccupancyReceipt(result, id, sectionId, key, 0));
   }
 }
 

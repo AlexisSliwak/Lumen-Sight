@@ -35,6 +35,7 @@ let trial: Trial = 'live';
 let stream: ((event: Feed) => void) | undefined;
 let paused = false;
 let firstPause = true;
+let reviewedNewRevision = false;
 function active(): RuntimeSnapshot {
   const previous = roomSnapshot();
   return {...previous, lifecycle:'active', home:{...previous.home, lifecycle:'active',
@@ -43,7 +44,7 @@ function active(): RuntimeSnapshot {
 window.roomProbe = {
   watchSettings() { return () => {}; },
   async settings() {
-    return {value: defaults, askForUpdates: false, phase: 'idle', progress: 0, info: null, warning: '', status: '',
+    return {value: defaults, askForUpdates: false, automaticDownloads: false, ready: false, phase: 'idle', progress: 0, info: null, warning: '', status: '',
       checkedAt: null, failure: false, notification: ''};
   },
   watch(listener) { stream = listener; return () => { stream = undefined; }; },
@@ -60,14 +61,17 @@ window.roomProbe = {
       return {...state, connection:'reconnecting', page:{...page,
         rows:[{id:'other', title:'Other item'}, {id:target, title:key === 'cameras' ? 'Wall' : 'Reading area'}]}};
     }
-    return {...state, connection:'reconnecting', localPause:paused ? 8 : null,
+    return {...state, connection:'reconnecting', localPause:paused ? 10 : null,
       page:{...page, failed:true, description:'Coordinator unavailable'}};
   },
-  async pause(home, expected) {
-    if (home !== homeId || expected !== revision.configRevision) throw new Error('Wrong property or revision');
+  async pause(home, expected, edgeId) {
+    if (home !== homeId || edgeId !== 'controller' || expected !== (reviewedNewRevision ? 9 : revision.configRevision)) {
+      throw new Error('Wrong property, writer or revision');
+    }
     if (firstPause) { firstPause = false; throw new Error('Local pause was not confirmed.'); }
+    if (!reviewedNewRevision) { reviewedNewRevision = true; return {retryRevision: 9}; }
     paused = true;
-    return {snapshot:active(), localPause:8};
+    return {snapshot:active(), localPause:10};
   },
   async plan() { return {...plan, worldRevision:trial === 'stale-plan' ? 2 : 3}; },
   async sight(): Promise<SightReport> {
@@ -144,9 +148,9 @@ window.syncPause = confirmed => {
   stream?.({type:'state', home:homeId, state:'live'});
   const prior = active();
   const snapshot: RuntimeSnapshot = confirmed ? {
-    ...prior, eventSequence:11, configRevision:8, lifecycle:'shadow',
-    home:{...prior.home, eventSequence:11, configRevision:8, lifecycle:'shadow',
-      appliedLifecycle:'shadow', appliedConfigRevision:8},
+    ...prior, eventSequence:11, configRevision:10, lifecycle:'shadow',
+    home:{...prior.home, eventSequence:11, configRevision:10, lifecycle:'shadow',
+      appliedLifecycle:'shadow', appliedConfigRevision:10},
   } : {...prior, eventSequence:10};
-  stream?.({type:'snapshot', home:homeId, snapshot, localPause:confirmed ? null : 8});
+  stream?.({type:'snapshot', home:homeId, snapshot, localPause:confirmed ? null : 10});
 };

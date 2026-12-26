@@ -1,10 +1,12 @@
-import {version} from '../package.json';
+import {Platform} from 'react-native';
+import {androidRelease, version} from '../package.json';
 import {
   checkInterval, defaults, exportPreferences, firstCheckDelay, importPreferences, preferences, updateNotice,
   type Channel, type Preferences,
 } from '../../shared/preferences';
 import {
-  assetUrl, latestRelease, releaseFailure, releaseHeaders, requireAsset, updateInfo, type UpdateInfo,
+  androidPackageName, assetUrl, latestRelease, releaseFailure, releaseHeaders, requireAsset, updateInfo,
+  type AndroidRelease, type UpdateInfo,
 } from '../../shared/releases';
 import {nativeRequest, type Requester} from './api';
 import type {Credentials} from './platform';
@@ -12,7 +14,9 @@ import {DISTRIBUTION} from './config';
 
 export const mobileVersion = version;
 const key = 'lumen_preferences_v1';
+const unanswered = 'lumen_update_question_pending';
 type MobilePlatform = 'ios' | 'android';
+type MobileRelease = UpdateInfo & {url?: string; sha256?: string; apk?: boolean};
 
 export function storeUrl(platform: MobilePlatform, channel: Channel, urls = DISTRIBUTION): string | undefined {
   const url = urls[platform][channel];
@@ -25,7 +29,12 @@ export function storeUrl(platform: MobilePlatform, channel: Channel, urls = DIST
   return allowed ? url : undefined;
 }
 
-export async function mobileRelease(installed: string, channel: Channel, http: Requester = nativeRequest) {
+// Self-built and store apps never inherit a publisher’s direct installation path.
+export const directAndroid = Platform.OS === 'android' && !!androidRelease.signer &&
+  !storeUrl('android', 'stable') && !storeUrl('android', 'nightly') ? androidRelease : undefined;
+
+export async function mobileRelease(installed: string, channel: Channel, http: Requester = nativeRequest,
+  direct: AndroidRelease | undefined = directAndroid): Promise<MobileRelease> {
   const release = await latestRelease(channel, async url => {
     const response = await http(url, {method: 'GET', headers: releaseHeaders, timeout: 12_000})
       .catch(() => { throw new Error(releaseFailure(0)); });
@@ -35,8 +44,17 @@ export async function mobileRelease(installed: string, channel: Channel, http: R
     try { return JSON.parse(source) as unknown; }
     catch { throw new Error('Could not read release information. Check the connection and try again.'); }
   });
-  const file = requireAsset(release, 'LumenSight-Mobile-' + release.version + '-source.tar.gz');
-  return {...updateInfo(installed, release, file), url: assetUrl(release, file), sha256: file.sha256};
+  const source = requireAsset(release, 'LumenSight-Mobile-' + release.version + '-source.tar.gz');
+  const apk = direct && release.assets.find(item => item.name === androidPackageName(release.version));
+  const file = apk ?? source;
+  const update = updateInfo(installed, release, file, 'mobile');
+  if (update.state !== 'available') return update;
+  if (direct && (!apk || release.android?.signer !== direct.signer ||
+      release.android.versionCode <= direct.versionCode)) {
+    return {...update, state: 'blocked', blockedReason:
+      'This channel has no newer Android package signed for this app. Keep this installation and check again after the next release. Uninstalling can erase saved passes.'};
+  }
+  return {...update, url: assetUrl(release, file), sha256: file.sha256, ...(apk ? {apk: true} : {})};
 }
 
 interface Settings {
@@ -46,7 +64,7 @@ interface Settings {
   busy: boolean;
   checking: boolean;
   checkedAt: number | null;
-  update: (UpdateInfo & {url: string; sha256: string}) | null;
+  update: MobileRelease | null;
   error: string;
   notification: string;
 }
@@ -75,7 +93,9 @@ export class PhoneSettings {
   async initialize(): Promise<void> {
     try {
       const stored = await this.credentials.read(key);
-      this.publish({value: stored === null ? defaults : importPreferences(stored), askForUpdates: stored === null});
+      const askForUpdates = stored === null || await this.credentials.read(unanswered) !== null;
+      const value = stored === null ? defaults : importPreferences(stored);
+      this.publish({value: askForUpdates ? {...value, automaticChecks: false} : value, askForUpdates});
     } catch {
       this.publish({warning: 'Could not load settings. Restore defaults or import your saved preferences.'});
     }
@@ -107,18 +127,22 @@ export class PhoneSettings {
     if (this.state.notification) this.dismissedVersion = this.state.update?.version;
     this.publish({notification: ''});
   }
-  async save(value: Preferences): Promise<boolean> {
+  async save(value: Preferences, answersUpdateQuestion = true): Promise<boolean> {
     if (this.disposed || this.state.busy) return false;
     this.publish({busy: true});
     try {
-      const next = preferences(value);
+      const askForUpdates = this.state.askForUpdates && !answersUpdateQuestion;
+      const next = preferences(askForUpdates ? {...value, automaticChecks: false} : value);
+      // An interrupted edit must never turn an unanswered question into consent.
+      if (this.state.askForUpdates) await this.credentials.write(unanswered, '1');
       await this.credentials.write(key, exportPreferences(next));
+      if (!askForUpdates && this.state.askForUpdates) await this.credentials.delete(unanswered);
       const changed = next.channel !== this.state.value.channel;
       const cancel = changed || (this.state.value.automaticChecks && !next.automaticChecks);
       if (changed) this.dismissedVersion = undefined;
       if (changed || next.automaticChecks !== this.state.value.automaticChecks) this.nextCheckAt = 0;
       if (cancel) ++this.generation;
-      this.publish({value: next, askForUpdates: false, warning: '', error: '',
+      this.publish({value: next, askForUpdates, warning: '', error: '',
         ...(changed ? {checkedAt: null, update: null} : {}),
         ...(cancel ? {checking: false} : {}),
         ...(cancel || !next.updateNotifications ? {notification: ''} : {})});

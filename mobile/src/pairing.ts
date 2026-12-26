@@ -21,6 +21,10 @@ function accessSerial(credentials: Credentials): Serial {
   return serial;
 }
 export class PairingRequired extends Error {}
+export class PairingRejected extends PairingRequired {
+  constructor() { super('The controller rejected this pairing. Pair this phone again.'); }
+}
+const pubKey = 'lumen_mobile_ed25519_public_v1';
 
 export async function readEdgeAccess(
   native: Platform,
@@ -36,10 +40,24 @@ export async function readEdgeAccess(
       throw new PairingRequired('Pair the local edge first. Ask an Owner for a Pair a phone code.');
     }
     const expires = await credentials.read(keys.expiry);
+    if (expires === 'rejected') throw new PairingRejected();
     if (expires && (!Number.isFinite(Date.parse(expires)) || Date.parse(expires) <= Date.now())) {
       throw new PairingRequired('Phone pairing expired. Ask an Owner for a fresh Pair a phone code.');
     }
     return {origin: endpoint(address), token};
+  });
+}
+export async function rejectPairing(
+  native: Platform, credentials: Credentials, home: string, token: string,
+  onRejected: () => void, coordinator?: string,
+): Promise<void> {
+  const keys = await edgeKeys(native, home, coordinator);
+  await accessSerial(credentials).run(async () => {
+    // A rejected grant has no remaining lifetime. Re-pairing replaces this
+    // marker along with the token. A late response cannot reject a new grant.
+    if (await credentials.read(keys.token) !== token) return;
+    onRejected();
+    await credentials.write(keys.expiry, 'rejected');
   });
 }
 export async function edgeKeys(native: Platform, home: string, coordinator?: string) {
@@ -51,6 +69,23 @@ export async function edgeKeys(native: Platform, home: string, coordinator?: str
     expiry: `lumen_edge_${key}_expiry`,
   };
 }
+export async function forgetPairing(
+  native: Platform, credentials: Credentials, home: string, current: () => boolean, coordinator?: string,
+): Promise<void> {
+  const keys = await edgeKeys(native, home, coordinator);
+  await accessSerial(credentials).run(async () => {
+    if (!current()) throw new Error('Pairing removal cancelled.');
+    // Finish this scoped deletion even if the operator leaves after it starts.
+    let failed = 0;
+    for (const key of [keys.endpoint, keys.token, keys.expiry]) {
+      // Keep the expiry if both credentials survived a storage failure.
+      if (failed === 2) break;
+      try { await credentials.delete(key); }
+      catch { ++failed; }
+    }
+    if (failed) throw new Error('Pairing removal is incomplete. Unlock this phone and retry.');
+  });
+}
 const url64 = (bytes: Uint8Array) =>
   encode(bytes).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 function wire(value: unknown, length: number): Uint8Array {
@@ -60,6 +95,13 @@ function wire(value: unknown, length: number): Uint8Array {
   if (bytes.length !== length || url64(bytes) !== text)
     throw new Error('Invalid pairing identity.');
   return bytes;
+}
+export async function phoneFingerprint(native: Platform, credentials: Credentials): Promise<string | null> {
+  const key = await credentials.read(pubKey);
+  if (!key) return null;
+  wire(key, 32);
+  // Paired phones hashes the canonical base64url text, not the decoded bytes.
+  return hash(native, utf8(key));
 }
 export async function pair(
   native: Platform,
@@ -76,8 +118,7 @@ export async function pair(
     normalized = code.trim().toUpperCase();
   if (!/^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$/.test(normalized))
     throw new Error('Enter the one-time pairing code from the desktop app.');
-  const privKey = 'lumen_mobile_ed25519_private_seed_v1',
-    pubKey = 'lumen_mobile_ed25519_public_v1';
+  const privKey = 'lumen_mobile_ed25519_private_seed_v1';
   let priv = await credentials.read(privKey),
     pub = await credentials.read(pubKey);
   // A terminated first-time setup can leave only one credential committed.

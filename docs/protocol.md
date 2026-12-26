@@ -55,7 +55,8 @@ Owner invitation. Ordinary invitations do not change an existing role.
 The server removes personal sign-in material and active account records,
 revokes invitations and keeps shared operational history without the
 departing identity. Retrying another Owner’s canceled invitation with
-the same idempotency key returns 410. It cannot generate a replacement
+the same idempotency key returns 410. The clients retire that key and
+require a new deliberate invitation. The retired request cannot generate a replacement
 code. Personal exports omit credentials, review digests, other users’
 details, event payloads and property models.
 
@@ -76,6 +77,19 @@ Three counters are independent:
 Configuration mutations supply `expected_config_revision`; world writes supply
 the expected world revision. A mismatch returns conflict rather than applying
 over stale state.
+
+Manual light commands (`POST …/set`, `POST …/resume-auto` and `PATCH …/mode`)
+also accept `expected_config_revision`. Clients that ask an operator to review
+a fixture send the revision shown at confirmation. An invalid revision returns
+428. A stale revision returns 409 without changing the light or queuing a
+command. Refresh and confirm again before retrying. Older operational clients
+may omit the field. A mode change advances the event sequence only.
+
+A newer manual mode replaces a provably unsent mode for the same fixture,
+home, writer and configuration. The coordinator records the start of delivery
+before sending. It preserves the order of attempts whose delivery may have
+started, including older records without that marker. Target changes do not
+refresh a device observation timestamp.
 
 In particular, the three Owner/mobile configuration flows use:
 
@@ -102,6 +116,17 @@ retain a payload fingerprint and outcome instead of the full catalog payload;
 their retry identity remains available after compaction.
 Replay still checks current authorization before returning a cached result;
 role removal or downgrade cannot recover a formerly permitted mutation response.
+
+For invitations and count corrections the clients reserve a request ID in
+protected session storage before sending. The pending set holds up to 32
+entries indexed by a digest of the operation, scope and normalized input.
+A lost or malformed response keeps the ID available across restarts. Retry
+with the same details in the same session to recover the original receipt.
+On the phone, a new choice for the same target supersedes an earlier one.
+For example, On → Off → On needs a fresh ID for the final On, even if
+both prior replies were lost. Other targets and invitations remain independent.
+No raw invitation codes or form values belong in this retry index. Only
+validated controller telemetry changes a reported section count.
 
 Local edge command receipts bind the key to the home, operation, effective
 arguments and any expected revision. Identical concurrent or completed retries
@@ -211,12 +236,42 @@ Access tokens are short-lived bearer tokens. Refresh tokens rotate; only their
 hashes persist server-side. Logging out or revoking a session blocks later
 refresh and live-stream authentication.
 
-The source automation client supports device authorization. The desktop app signs in with email, password and a second factor at `POST /auth/login`. The device flow has three steps.
+If an Owner loses the setup reply before verification, an explicit
+`POST /auth/totp/restart` with the original `email` and `password` replaces
+the pending secret and recovery codes. The coordinator rechecks account
+identity, password version, enabled state and unverified enrollment when
+committing. The household and user stay intact. A verified account cannot
+use this route. Interactive owner bootstrap sends `issue_session: false`
+to `POST /auth/totp/verify` to receive `{"verified":true}` without retaining
+a signed-in device. Ordinary verification still issues a session.
+
+To change an already verified authenticator, use the same signed-in session
+for the entire replacement. All paths below are under `/api/v2`.
+
+1. `POST /auth/totp/replacement` with `{}` prepares a new setup for ten minutes.
+   Keep the returned `replacement_id`, `expires_at`, `totp_secret` and single-use
+   `recovery_codes` private. Preparation leaves the existing factor active.
+2. `DELETE /auth/totp/replacement` with `replacement_id` cancels that setup.
+   To confirm instead, use `POST /auth/totp/replace` with `replacement_id`,
+   `password`, `code` (current authenticator or an unused recovery code)
+   and `new_code` (six digits from the new authenticator).
+3. After a lost confirmation, `POST /auth/totp/replacement/status` with
+   `replacement_id` reads `status` as `pending`, `replaced` or `unavailable`.
+   Keep both sets of codes until you know which is active. Never replay a
+   confirmation automatically.
+
+Success retires the old factor and recovery codes, other coordinator sessions
+and outstanding device approvals. Local controller pairings are separate.
+
+The desktop app signs in with email, password and a second factor at
+`POST /auth/login`. The source automation client supports device authorization.
 
 1. `POST /auth/device/start` returns an opaque device code, short user code,
    verification URI, expiry, and polling interval.
-2. The browser signs in with password plus TOTP/recovery code and approves the
-   user code.
+2. The browser sends `user_code`, `email`, `password` and `totp_code`
+   (authenticator or recovery code) to `POST /auth/device/authorize`.
+   The approval creates no browser session. Existing authenticated clients
+   may use `POST /auth/device/approve`.
 3. The CLI polls `POST /auth/device/token`.
 4. Tokens are stored in the per-user protected session file, never argv.
 
@@ -273,10 +328,14 @@ the same home prefix.
 - `GET /sight` returns anonymous zone evidence for the current revision.
   Missing evidence, a stopped pipeline or a sample older than five seconds
   returns an empty list with a null age. No video or track IDs are included.
-- `PUT /lifecycle` accepts only `{"lifecycle":"shadow"}` with
-  `If-Config-Revision` and `Idempotency-Key`. This lets a bound operator
-  pause without waiting for a round trip to the coordinator. Activation
-  always goes through the coordinator.
+- `PUT /lifecycle` accepts only Shadow. Studio supplies `lifecycle: "shadow"`
+  and the selected `edge_id`, with `If-Config-Revision` and `Idempotency-Key`.
+  Confirm the home, writer, active lease, applied mode and revision before
+  displaying Local Shadow. A cached receipt from a prior activation cannot
+  confirm the current controller. On `409 revision_conflict`, a bound Owner
+  can review the current controller revision in `error.current` and confirm
+  again without a coordinator round trip. Activation always goes through the
+  coordinator.
 
 
 The cloud access token does not grant access to physical camera credentials or
@@ -312,6 +371,9 @@ zone records to reference each other. A missing, unconfirmed, or one-sided
 mapping returns `invalid_light_topology`.
 
 Use **Cameras → Bind authored camera** to supply the authored ID and local source fields.
+Studio checks the configuration revision shown on the Cameras page before
+registering metadata or sending credentials. If it changed while the form was
+open, refresh Cameras and review the authored ID again.
 
 The camera ID is the authored world ID. If it is missing from the home catalog,
 the desktop service first registers that ID plus a display name, inferred ONVIF/RTSP kind,

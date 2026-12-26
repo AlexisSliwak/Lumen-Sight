@@ -43,7 +43,7 @@ import {
   type SupportedPlatform,
 } from './services/platform-paths.js';
 import {DirectoryUpdateSource} from './services/update-source.js';
-import {UpdateService} from './services/update-service.js';
+import {updateIdentity, UpdateService} from './services/update-service.js';
 import {lumenVersion, packageRoot} from './runtime.js';
 
 interface JsonOption {
@@ -1161,9 +1161,11 @@ export function createProgram(
         dependencies.stdout,
         `Update available · v${checked.version}`,
       );
+      if (checked.candidate.notes) writeLine(dependencies.stdout, checked.candidate.notes);
       let lastProgress = '';
       let confirmed = false;
       const finalState = await dependencies.updates.install({
+        reviewed: updateIdentity(checked.candidate),
         confirm: async () => {
           confirmed = options.yes || (await confirmUpdate(dependencies));
           return confirmed;

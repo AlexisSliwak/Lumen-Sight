@@ -2,7 +2,7 @@
 # Exercise the archive users receive, including extraction into a path with spaces.
 set -euo pipefail
 shopt -s nullglob
-archives=(outputs/desktop/LumenSight-Desktop-*.*)
+archives=(outputs/desktop/LumenSight-Desktop-*.{zip,tar.gz})
 [[ ${#archives[@]} == 1 ]]
 work=$(mktemp -d "${TMPDIR:-/tmp}/lumensight-smoke.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT

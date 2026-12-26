@@ -423,7 +423,16 @@ dialog.wide { width: min(980px,94vw); }
 .channel-choice button:last-child[aria-pressed=true] { background: #3b334a; color: #e3d4ff; }
 .switch-note { color: var(--gold); font-size: 13px; }
 .version-state { overflow-wrap: anywhere; padding-top: 6px; font-size: 13px; }
-.version-state small { margin-top: 5px; }
+.version-state small, .update-status { margin-top: 5px; }
+.release-notes { font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.release-notes summary { color: var(--mint); gap: 7px; }
+.release-notes summary svg { flex-shrink: 0; }
+.release-notes > div {
+  max-height: 14rem; overflow: auto; padding: 12px 14px; margin: 9px 0 3px;
+  white-space: pre-wrap; background: #121c1c; border-left: 2px solid #42665d; border-radius: 3px;
+}
+.release-notes button { margin-top: 9px; }
+.release-notes:first-child { padding-bottom: 12px; border-bottom: 1px solid var(--line); }
 .version-state progress { width: 100%; accent-color: var(--mint); }
 .preference-row {
   display: flex; align-items: center; justify-content: space-between; gap: 18px; min-height: 48px;

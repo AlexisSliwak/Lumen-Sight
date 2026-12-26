@@ -550,7 +550,10 @@ export class HomeLiveStream implements HomeLiveSubscription {
         if (socket !== this.#socket) return;
         this.#detachSocket();
         if (this.#stopped || this.#resyncing) return;
-        if (code === 4401 || code === 4403) this.#forceRefresh = true;
+        if (code === 4401) this.#forceRefresh = true;
+        // The coordinator also uses 4403 for transport and subscription errors.
+        // Confirm viewer access with a scoped read before retiring the room.
+        if (code === 4403) { void this.#fullResync(); return; }
         this.#scheduleReconnect();
       });
     } catch (error) {

@@ -3,7 +3,7 @@ import {afterEach, test} from 'node:test';
 import {cleanup, render} from 'ink-testing-library';
 import {Dashboard} from '../dashboard.js';
 import type {RuntimeSnapshot} from '../../shared/contracts.js';
-import type {ManagedHomeClient} from '../services/control-plane.js';
+import {ControlPlaneError, type ManagedHomeClient} from '../services/control-plane.js';
 import type {DoctorReport} from '../services/diagnostics.js';
 import type {HomeLiveStreamHandlers} from '../services/home-live-stream.js';
 import type {ApplicationProcesses} from '../services/processes.js';
@@ -291,7 +291,7 @@ test('available update is announced and requires dashboard confirmation', async 
   instance.unmount();
 });
 
-test('signed-in dashboard flows from the home list to a complete live snapshot', async () => {
+test('signed-in dashboard flows from the home list to a complete live snapshot', async context => {
   const actions: string[] = [];
   let liveHandlers: HomeLiveStreamHandlers | undefined;
   let streamStops = 0;
@@ -510,6 +510,16 @@ test('signed-in dashboard flows from the home list to a complete live snapshot',
   await tick();
   await tick();
   await tick();
+  liveHandlers?.onError?.(new Error('Network interrupted.'));
+  await tick();
+  await tick();
+  assert.match(instance.lastFrame() ?? '', /Kitchen/);
+  liveHandlers?.onError?.(new ControlPlaneError(403, 'home_access_lost', 'Property access ended.'));
+  await context.waitFor(() => {
+    assert.doesNotMatch(instance.lastFrame() ?? '', /Kitchen|Main Property/);
+    assert.match(instance.lastFrame() ?? '', /Property access ended/);
+    assert.equal(streamStops, 2);
+  });
   instance.unmount();
   assert.equal(streamStops, 2);
 });

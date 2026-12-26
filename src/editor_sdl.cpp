@@ -122,15 +122,17 @@ constexpr char kWorkspaceDockspaceName[] =
 constexpr char kNewShortcut[] = "Cmd+N";
 constexpr char kOpenShortcut[] = "Cmd+O";
 constexpr char kSaveShortcut[] = "Cmd+S";
+constexpr char kSaveAsShortcut[] = "Cmd+Shift+S";
 constexpr char kUndoShortcut[] = "Cmd+Z";
-constexpr char kRedoShortcut[] = "Cmd+Y";
+constexpr char kRedoShortcut[] = "Cmd+Shift+Z";
 constexpr char kFindShortcut[] = "Cmd+F";
 #else
 constexpr char kNewShortcut[] = "Ctrl+N";
 constexpr char kOpenShortcut[] = "Ctrl+O";
 constexpr char kSaveShortcut[] = "Ctrl+S";
+constexpr char kSaveAsShortcut[] = "Ctrl+Shift+S";
 constexpr char kUndoShortcut[] = "Ctrl+Z";
-constexpr char kRedoShortcut[] = "Ctrl+Y";
+constexpr char kRedoShortcut[] = "Ctrl+Y / Ctrl+Shift+Z";
 constexpr char kFindShortcut[] = "Ctrl+F";
 #endif
 
@@ -3524,6 +3526,16 @@ struct PathEditDraft {
     std::array<double, 3> gazeDirection{};
 };
 
+enum class ExplorerKind { Object, Boundary, Section, Portal, Camera, Fixture, Zone };
+
+struct ExplorerMatch {
+    ExplorerKind kind;
+    std::string id;
+    std::string label;
+};
+
+constexpr std::size_t kExplorerResultLimit = 100;
+
 struct OutlinerCache {
     std::shared_ptr<const lumen::SpatialWorld> world;
     std::vector<std::string> objectIds;
@@ -3533,7 +3545,7 @@ struct OutlinerCache {
         childCollections;
     bool hasHidden{};
     std::string query;
-    std::vector<std::string> matches;
+    std::vector<ExplorerMatch> matches;
 };
 
 class EditorShell {
@@ -3604,6 +3616,7 @@ public:
         if (commandLine_.backendOverride) {
             preferences_.backend = *commandLine_.backendOverride;
         }
+        startupPreferences_ = preferences_;
         stagedPreferences_ = preferences_;
 
         IMGUI_CHECKVERSION();
@@ -3760,6 +3773,7 @@ private:
     std::string notification_;
     DialogMailbox dialog_;
     lumen::GraphicsPreferences preferences_;
+    lumen::GraphicsPreferences startupPreferences_;
     lumen::GraphicsPreferences stagedPreferences_;
     std::filesystem::path preferencesPath_;
     bool preferencesReadFailed_{};
@@ -3821,6 +3835,7 @@ private:
     std::vector<std::string> cachedAdapterLabels_;
     std::vector<const char*> cachedAdapterLabelPointers_;
     OutlinerCache outlinerCache_;
+    std::optional<ExplorerMatch> revealInInspector_;
     std::array<char, 128> findText_{};
     bool focusFind_{};
     DeferredFileAction deferredFileAction_{DeferredFileAction::None};
@@ -3895,9 +3910,9 @@ private:
             displayScale = 1.0F;
         }
         dpiScale_ = std::max(0.75F, displayScale);
-        if (preferences_.uiScalePercent != 0) {
+        if (startupPreferences_.uiScalePercent != 0) {
             dpiScale_ = static_cast<float>(
-                preferences_.uiScalePercent) / 100.0F;
+                startupPreferences_.uiScalePercent) / 100.0F;
         }
         ImGui::GetStyle() = ImGuiStyle{};
         ImGui::StyleColorsDark();
@@ -4246,7 +4261,7 @@ private:
                 || event.type
                     == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
                 updateDisplayRefreshRate();
-                if (preferences_.uiScalePercent == 0) configureStyle();
+                if (startupPreferences_.uiScalePercent == 0) configureStyle();
             } else if (event.type == SDL_EVENT_KEY_DOWN
                        && !event.key.repeat) {
                 handleShortcut(event.key.key, event.key.mod);
@@ -4434,7 +4449,7 @@ private:
             return;
         }
         if (primary && key == SDLK_S) {
-            requestSave(false);
+            requestSave(shift);
         } else if (primary && key == SDLK_O) {
             requestOpen();
         } else if (primary && key == SDLK_N) {
@@ -4443,10 +4458,10 @@ private:
                     DeferredFileAction::NewLayout)) {
                 newLocalLayout();
             }
+        } else if (primary && (key == SDLK_Y || (key == SDLK_Z && shift))) {
+            application_.redo();
         } else if (primary && key == SDLK_Z) {
             application_.undo();
-        } else if (primary && key == SDLK_Y) {
-            application_.redo();
         } else if (alternate && key == SDLK_H) {
             application_.showAllHidden();
         } else if (key == SDLK_H) {
@@ -4759,7 +4774,8 @@ private:
                     !application_.managed() || (canAuthor && !publishing_))) {
                 requestSave(false);
             }
-            if (ImGui::MenuItem(application_.managed() ? "Export Local Draft..." : "Save As...")) {
+            if (ImGui::MenuItem(application_.managed() ? "Export Local Draft..." : "Save As...",
+                                kSaveAsShortcut)) {
                 requestSave(true);
             }
             if (application_.managed()) {
@@ -4815,9 +4831,7 @@ private:
         if (ImGui::BeginMenu("Object")) {
             if (ImGui::MenuItem(
                     "Hide Selected", "H", false,
-                    canAuthor
-                        && application_.session()
-                            .status().selection.has_value())) {
+                    canAuthor && application_.session().hasObjectSelection())) {
                 application_.hideSelection();
             }
             if (ImGui::MenuItem(
@@ -6354,6 +6368,9 @@ private:
                 focus = lumen::evaluatedEntityBounds(
                     entity->second,
                     application_.session().status().playbackTimeNs).center();
+            } else if (const auto surface = current.world->surfaces.find(*selection);
+                       surface != current.world->surfaces.end() && !surface->second.vertices.empty()) {
+                focus = lumen::boundsForVertices(surface->second.vertices).center();
             }
         }
         if (!focus) return;
@@ -6370,9 +6387,13 @@ private:
         if (status.selection
             && status.selectionMode == lumen::EditorSelectionMode::Face
             && status.selectedElement) {
-            application_.session().extrudeEntityFace(
-                *status.selection, *status.selectedElement, 0.5);
-            application_.invalidateRenderFrame();
+            try {
+                application_.session().extrudeEntityFace(
+                    *status.selection, *status.selectedElement, 0.5);
+                application_.invalidateRenderFrame();
+            } catch (const std::exception& error) {
+                notification_ = error.what();
+            }
         }
     }
 
@@ -6870,6 +6891,10 @@ private:
                 collectionParent(collection)].push_back(
                     collection);
         }
+        if (selectedCollection_ && !outlinerCache_.childCollections.contains(*selectedCollection_)) {
+            selectedCollection_.reset();
+        }
+        revealInInspector_.reset();
         outlinerCache_.world = current.world;
     }
 
@@ -6884,18 +6909,73 @@ private:
             return std::search(text.begin(), text.end(), query.begin(), query.end(),
                 [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); }) != text.end();
         };
+        const auto& world = *current.world;
         for (const auto& id : outlinerCache_.objectIds) {
-            const auto entity = current.world->entities.find(id);
-            if (contains(id) || contains(lumen::editorObjectCollection(*current.world, id))
-                || (entity != current.world->entities.end() && contains(lumen::toString(entity->second.kind)))) {
-                matches.push_back(id);
-                if (matches.size() == 101) break;
+            if (!matches.empty() && matches.back().id == id) continue;
+            const auto entity = world.entities.find(id);
+            const auto surface = world.surfaces.find(id);
+            if (contains(id) || contains(lumen::editorObjectCollection(world, id))
+                || (entity != world.entities.end() && (contains(entity->second.editorType)
+                    || contains(lumen::toString(entity->second.kind))))
+                || (surface != world.surfaces.end() && (contains("surface")
+                    || contains(lumen::toString(surface->second.semantic))
+                    || contains(lumen::toString(surface->second.material))))) {
+                matches.push_back({ExplorerKind::Object, id,
+                    (lumen::editorObjectHidden(world, id) ? "[hidden] " : "") + id});
+                if (matches.size() > kExplorerResultLimit) return;
             }
+        }
+        // Managed records live in separate ID namespaces. Opening their
+        // Inspector rows must never select same-named editable geometry.
+        const auto add = [&](ExplorerKind kind, const std::string& id, const char* type,
+                             const std::string& name = {}, const std::string& detail = {}) {
+            if (contains(id) || contains(type) || contains(name) || contains(detail)) {
+                auto label = std::string("[") + type + "] " + (name.empty() ? id : name + " (" + id + ")");
+                matches.push_back({kind, id, std::move(label)});
+            }
+        };
+        if (world.propertyBoundary && contains("Property Boundary")) {
+            matches.push_back({ExplorerKind::Boundary, "Property Boundary", "Property Boundary"});
+        }
+        for (const auto& [id, section] : world.sections) {
+            if (matches.size() > kExplorerResultLimit) return;
+            add(ExplorerKind::Section, id, "Section", section.name, lumen::toString(section.kind));
+        }
+        for (const auto& [id, portal] : world.portals) {
+            if (matches.size() > kExplorerResultLimit) return;
+            add(ExplorerKind::Portal, id, "Portal", {}, portal.fromSectionId + " " + portal.toSectionId);
+        }
+        for (const auto& [id, camera] : world.cameraDefinitions) {
+            if (matches.size() > kExplorerResultLimit) return;
+            add(ExplorerKind::Camera, id, "Camera", {}, camera.sourceBindingId);
+        }
+        for (const auto& [id, fixture] : world.lightFixtures) {
+            if (matches.size() > kExplorerResultLimit) return;
+            add(ExplorerKind::Fixture, id, "Light fixture", fixture.displayName, fixture.entityBindingId);
+        }
+        for (const auto& [id, zone] : world.lightZones) {
+            if (matches.size() > kExplorerResultLimit) return;
+            add(ExplorerKind::Zone, id, "Light zone", {}, lumen::toString(zone.category));
         }
     }
 
+    void openExplorerMatch(const ExplorerMatch& match) {
+        if (match.kind == ExplorerKind::Object) {
+            application_.session().setSelection(match.id);
+            focusSelection();
+        } else {
+            application_.session().setSelection(std::nullopt);
+            revealInInspector_ = match;
+            showInspector_ = true;
+        }
+        application_.invalidateRenderFrame();
+    }
+
     void drawOutliner() {
-        if (focusFind_) ImGui::SetNextWindowFocus();
+        if (focusFind_) {
+            ImGui::SetNextWindowCollapsed(false);
+            ImGui::SetNextWindowFocus();
+        }
         ImGui::SetNextWindowSize(
             ImVec2(360.0F * dpiScale_, 560.0F * dpiScale_),
             ImGuiCond_FirstUseEver);
@@ -6913,16 +6993,18 @@ private:
         if (findText_[0] != '\0') {
             const auto& matches = outlinerCache_.matches;
             if (matches.empty()) ImGui::TextDisabled("No matching objects");
-            if (matches.size() > 100) ImGui::TextDisabled("First 100 results. Refine your search.");
-            for (std::size_t i = 0; i < std::min<std::size_t>(100, matches.size()); ++i) {
-                const auto& id = matches[i];
-                const auto label = (lumen::editorObjectHidden(*current.world, id) ? "[hidden] " : "") + id;
-                if (ImGui::Selectable(label.c_str(), application_.session().status().selection == id)
-                    || (submitted && i == 0)) {
-                    application_.session().setSelection(id);
-                    focusSelection();
-                    application_.invalidateRenderFrame();
+            if (matches.size() > kExplorerResultLimit) {
+                ImGui::TextDisabled("First %zu results. Refine your search.", kExplorerResultLimit);
+            }
+            for (std::size_t i = 0; i < std::min(kExplorerResultLimit, matches.size()); ++i) {
+                const auto& match = matches[i];
+                const bool selected = match.kind == ExplorerKind::Object
+                    && application_.session().status().selection == match.id;
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::Selectable(match.label.c_str(), selected) || (submitted && i == 0)) {
+                    openExplorerMatch(match);
                 }
+                ImGui::PopID();
             }
             ImGui::End();
             return;
@@ -6950,7 +7032,7 @@ private:
             application_.showAllHidden();
             application_.invalidateRenderFrame();
         }
-        if (application_.session().status().selection) {
+        if (application_.session().hasObjectSelection()) {
             const std::string destination =
                 selectedCollection_.value_or("");
             if (ImGui::Button(
@@ -7450,6 +7532,19 @@ private:
         }
     }
 
+    [[nodiscard]] bool inspectorRecord(ExplorerKind kind, const std::string& id,
+                                       ImGuiTreeNodeFlags flags = 0) {
+        const bool reveal = revealInInspector_ && revealInInspector_->kind == kind
+            && revealInInspector_->id == id;
+        if (reveal) ImGui::SetNextItemOpen(true);
+        const bool open = ImGui::TreeNodeEx(id.c_str(), flags);
+        if (reveal) {
+            ImGui::SetScrollHereY(0.1F);
+            revealInInspector_.reset();
+        }
+        return open;
+    }
+
     void drawManagedHomeSchema() {
         const lumen::WorldSnapshot snapshot =
             application_.snapshot();
@@ -7464,6 +7559,7 @@ private:
             (application_.managed() || empty)
             ? ImGuiTreeNodeFlags_DefaultOpen
             : ImGuiTreeNodeFlags_None;
+        if (revealInInspector_) ImGui::SetNextItemOpen(true);
         if (!ImGui::CollapsingHeader(
                 "Managed Home Schema", flags)) {
             return;
@@ -7483,8 +7579,8 @@ private:
                         .setPropertyBoundary(boundary);
                 });
             }
-        } else if (ImGui::TreeNodeEx(
-                       "Property Boundary",
+        } else if (inspectorRecord(
+                       ExplorerKind::Boundary, "Property Boundary",
                        ImGuiTreeNodeFlags_DefaultOpen)) {
             lumen::PropertyBoundary boundary =
                 *snapshot.world->propertyBoundary;
@@ -7538,7 +7634,7 @@ private:
         for (const auto& [id, stored] :
              snapshot.world->sections) {
             ImGui::PushID(("section-" + id).c_str());
-            if (ImGui::TreeNode(id.c_str())) {
+            if (inspectorRecord(ExplorerKind::Section, id)) {
                 lumen::Section section = stored;
                 const auto commit = [&] {
                     applyManagedSchemaEdit([&] {
@@ -7648,7 +7744,7 @@ private:
         for (const auto& [id, stored] :
              snapshot.world->portals) {
             ImGui::PushID(("portal-" + id).c_str());
-            if (ImGui::TreeNode(id.c_str())) {
+            if (inspectorRecord(ExplorerKind::Portal, id)) {
                 lumen::Portal portal = stored;
                 const auto commit = [&] {
                     applyManagedSchemaEdit([&] {
@@ -7768,7 +7864,7 @@ private:
         for (const auto& [id, stored] :
              snapshot.world->cameraDefinitions) {
             ImGui::PushID(("camera-" + id).c_str());
-            if (ImGui::TreeNode(id.c_str())) {
+            if (inspectorRecord(ExplorerKind::Camera, id)) {
                 lumen::CameraDefinition camera = stored;
                 const auto commit = [&] {
                     applyManagedSchemaEdit([&] {
@@ -7852,11 +7948,11 @@ private:
                     commit();
                 }
                 drawManagedBounds(camera.frustumBounds, commit);
-                if (ImGui::Checkbox(
-                        "Owner cloud fallback opt-in",
-                        &camera.cloudFallbackEnabled)) {
-                    commit();
-                }
+                ImGui::TextDisabled("Cloud fallback flag in layout: %s",
+                    camera.cloudFallbackEnabled ? "On" : "Off");
+                ImGui::TextWrapped(
+                    "An Owner controls cloud processing in Cameras. "
+                    "Publishing this layout does not change that permission.");
                 if (!snapshot.world->sections.empty()
                     && ImGui::TreeNode("Covered sections")) {
                     for (const auto& [sectionId, section] :
@@ -7918,7 +8014,7 @@ private:
         for (const auto& [id, stored] :
              snapshot.world->lightFixtures) {
             ImGui::PushID(("fixture-" + id).c_str());
-            if (ImGui::TreeNode(id.c_str())) {
+            if (inspectorRecord(ExplorerKind::Fixture, id)) {
                 lumen::LightFixture fixture = stored;
                 const auto commit = [&] {
                     applyManagedSchemaEdit([&] {
@@ -7974,13 +8070,15 @@ private:
                     "External override",
                 };
                 if (ImGui::Combo(
-                        "Automation mode", &mode,
+                        "Layout automation mode", &mode,
                         modes.data(),
                         static_cast<int>(modes.size()))) {
                     fixture.automationMode =
                         static_cast<lumen::AutomationMode>(mode);
                     commit();
                 }
+                ImGui::TextWrapped(
+                    "This mode describes the layout. Use Lights to control the fixture.");
                 if (ImGui::Button(
                         "Delete Fixture + Clear Zone Mappings")) {
                     applyManagedSchemaEdit([&] {
@@ -8010,7 +8108,7 @@ private:
         for (const auto& [id, stored] :
              snapshot.world->lightZones) {
             ImGui::PushID(("zone-" + id).c_str());
-            if (ImGui::TreeNode(id.c_str())) {
+            if (inspectorRecord(ExplorerKind::Zone, id)) {
                 lumen::Zone zone = stored;
                 const auto commit = [&] {
                     applyManagedSchemaEdit([&] {
@@ -8184,6 +8282,10 @@ private:
     }
 
     void drawInspector() {
+        if (revealInInspector_) {
+            ImGui::SetNextWindowCollapsed(false);
+            ImGui::SetNextWindowFocus();
+        }
         ImGui::SetNextWindowSize(
             ImVec2(350.0F * dpiScale_, 600.0F * dpiScale_),
             ImGuiCond_FirstUseEver);
@@ -8581,10 +8683,13 @@ private:
             stagedPreferences_ = preferences_;
         }
         if (!graphicsApplyPending_) ImGui::EndDisabled();
+        if (ImGui::Button("Restore graphics defaults")) {
+            pendingGraphicsPreferences_ = lumen::defaultGraphicsPreferences();
+        }
         if (graphicsRestartRequired_) {
             ImGui::TextColored(
                 ImVec4(1.0F, 0.68F, 0.37F, 1.0F),
-                "Backend or UI scale change applies after restart.");
+                "Renderer, GPU or UI scale changes apply after restart.");
         }
         drawGraphicsStatus();
         ImGui::End();
@@ -8910,13 +9015,15 @@ private:
         applyGraphicsPreferencesAtFrameBoundary(requested);
     }
 
+    [[nodiscard]] bool needsGraphicsRestart(const lumen::GraphicsPreferences& requested) const {
+        return requested.backend != startupPreferences_.backend
+            || requested.gpuUuid != startupPreferences_.gpuUuid
+            || requested.uiScalePercent != startupPreferences_.uiScalePercent;
+    }
+
     void applyGraphicsPreferencesAtFrameBoundary(
         const lumen::GraphicsPreferences& requested) {
-        const bool needsRestart =
-            requested.backend != preferences_.backend
-            || requested.gpuUuid != preferences_.gpuUuid
-            || requested.uiScalePercent
-                != preferences_.uiScalePercent;
+        const bool needsRestart = needsGraphicsRestart(requested);
 #if LUMEN_SDL_HAS_VULKAN
         if (gpuRenderer_ && !needsRestart) {
             std::string error;
@@ -9393,9 +9500,10 @@ private:
             failGraphics(std::move(reason) + " Portable renderer initialization also failed.");
             return;
         }
+        startupPreferences_.backend = lumen::GraphicsBackend::Portable;
         preferences_.backend = lumen::GraphicsBackend::Portable;
         stagedPreferences_ = preferences_;
-        graphicsRestartRequired_ = false;
+        graphicsRestartRequired_ = needsGraphicsRestart(preferences_);
         middleLook_ = false;
         application_.clearInput();
         cancelViewportInteraction();
@@ -9951,6 +10059,10 @@ private:
     }
 
     [[nodiscard]] bool runSmokeTest() {
+        if (!lumen::DesktopWorkspace::checkFormRecovery()) {
+            std::fputs("Workspace retry lost input or retained another session's fields\n", stderr);
+            return false;
+        }
         if (!PortableViewportRenderer::checkTriangleCoverage()) {
             std::fputs("Portable triangles have overlapping or missing shared-edge pixels\n", stderr);
             return false;
@@ -10063,16 +10175,51 @@ private:
         first->entities["first"] = lumen::SpatialEntity{};
         auto second = std::make_shared<lumen::SpatialWorld>();
         second->entities["second"] = lumen::SpatialEntity{};
+        const auto singleMatch = [&](ExplorerKind kind, std::string_view id) {
+            return outlinerCache_.matches.size() == 1 && outlinerCache_.matches.front().kind == kind
+                && outlinerCache_.matches.front().id == id;
+        };
         findObjects({0, first}, "FIRST");
-        if (outlinerCache_.matches != std::vector<std::string>{"first"}) return false;
+        if (!singleMatch(ExplorerKind::Object, "first")) return false;
         findObjects({0, second}, "FIRST");
         if (!outlinerCache_.matches.empty()) return false;
         findObjects({0, second}, "fUrNiTuRe");
-        if (outlinerCache_.matches != std::vector<std::string>{"second"}) return false;
+        if (!singleMatch(ExplorerKind::Object, "second")) return false;
         if (outlinerCache_.objectIds != std::vector<std::string>{"second"}) {
             std::fputs("Outliner cache retained a different world at the same revision\n", stderr);
             return false;
         }
+        auto searchable = std::make_shared<lumen::SpatialWorld>();
+        searchable->entities["desk"].editorType = "Oak bench";
+        searchable->labels["editor.hidden.desk"] = "true";
+        searchable->labels["editor.collection_of.desk"] = "Reading nook";
+        searchable->surfaces["pane"].semantic = lumen::SemanticClass::Window;
+        searchable->sections["desk"].name = "Landing";
+        searchable->cameraDefinitions["iris"].sourceBindingId = "lens-1";
+        searchable->portals["doorway"] = {};
+        searchable->lightZones["upper"] = {};
+        searchable->lightFixtures["lamp"].displayName = "Desk light";
+        searchable->propertyBoundary.emplace();
+        const auto checkSearch = [&](const char* text, ExplorerKind kind, const char* id) {
+            findObjects({0, searchable}, text);
+            return singleMatch(kind, id);
+        };
+        if (!checkSearch("BENCH", ExplorerKind::Object, "desk")
+            || !outlinerCache_.matches.front().label.starts_with("[hidden]")
+            || !checkSearch("nook", ExplorerKind::Object, "desk")
+            || !checkSearch("Window", ExplorerKind::Object, "pane")
+            || !checkSearch("Landing", ExplorerKind::Section, "desk")
+            || !checkSearch("lens-1", ExplorerKind::Camera, "iris")
+            || !checkSearch("Portal", ExplorerKind::Portal, "doorway")
+            || !checkSearch("Light zone", ExplorerKind::Zone, "upper")
+            || !checkSearch("desk LIGHT", ExplorerKind::Fixture, "lamp")
+            || !checkSearch("Boundary", ExplorerKind::Boundary, "Property Boundary")) return false;
+        findObjects({0, searchable}, "");
+        if (!outlinerCache_.matches.empty()) return false;
+        auto many = std::make_shared<lumen::SpatialWorld>();
+        for (int i = 0; i < 120; ++i) many->lightFixtures[std::to_string(i)] = {};
+        findObjects({0, many}, "fixture");
+        if (outlinerCache_.matches.size() != kExplorerResultLimit + 1) return false;
         outlinerCache_ = {};
         if (!application_.managed()) {
             recoveryRoot_ = createRendererSmokeDirectory();
@@ -10127,9 +10274,60 @@ private:
                 "undo", "test", 0, {lumen::SetLabelEdit{"undo-test", "not kept"}},
             }));
             checkpointDirectory_ = saved;
-            application_.undo();
+#if defined(__APPLE__)
+            constexpr SDL_Keymod primary = SDL_KMOD_GUI;
+#else
+            constexpr SDL_Keymod primary = SDL_KMOD_CTRL;
+#endif
+            constexpr auto shifted = static_cast<SDL_Keymod>(primary | SDL_KMOD_SHIFT);
+            handleShortcut(SDLK_Z, primary);
+            if (application_.dirty()) return false;
+            handleShortcut(SDLK_Z, shifted);
+            if (!application_.dirty()) return false;
+            handleShortcut(SDLK_Z, primary);
+            handleShortcut(SDLK_Y, primary);
+            if (!application_.dirty()) return false;
+            handleShortcut(SDLK_Z, primary);
             checkDraft(6600);
             if (application_.dirty() || std::filesystem::exists(saved)) return false;
+            const auto destination = recoveryRoot_ / "shortcuts.lumenworld";
+            if (!application_.saveProjectAs(destination)) return false;
+            static_cast<void>(application_.store().apply({
+                "save-as", "test", 0, {lumen::SetLabelEdit{"shortcut", "saved"}},
+            }));
+            // A pending dialog suppresses the native chooser. An accidental
+            // plain Save would still overwrite this existing layout.
+            dialog_.operation = DialogOperation::SaveAs;
+            handleShortcut(SDLK_S, shifted);
+            dialog_.operation = DialogOperation::None;
+            if (!application_.dirty()
+                || lumen::WorldProjectStore::load(destination).labels.contains("shortcut")) return false;
+            if (sdlRenderer_) {
+                const auto edited = application_.snapshot();
+                const auto savedPath = std::exchange(preferencesPath_, recoveryRoot_ / "graphics.ini");
+                auto changed = preferences_;
+                changed.uiScalePercent = changed.uiScalePercent == 150 ? 100 : 150;
+                changed.showFps = true;
+                changed.fpsCorner = lumen::FpsCorner::BottomLeft;
+                applyGraphicsPreferencesAtFrameBoundary(changed);
+                if (!graphicsRestartRequired_) return false;
+                changed.frameCap = lumen::GraphicsFrameCap::Fps60;
+                applyGraphicsPreferencesAtFrameBoundary(changed);
+                if (!graphicsRestartRequired_) return false;
+                pendingGraphicsPreferences_ = lumen::defaultGraphicsPreferences();
+                applyPendingGraphicsPreferences();
+                if (preferences_ != lumen::defaultGraphicsPreferences()
+                    || stagedPreferences_ != preferences_
+                    || lumen::loadGraphicsPreferences(preferencesPath_).preferences != preferences_
+                    || !application_.dirty() || application_.snapshot().world != edited.world) return false;
+                std::filesystem::remove(preferencesPath_);
+                preferencesPath_ = savedPath;
+            }
+            handleShortcut(SDLK_S, primary);
+            if (application_.dirty()
+                || lumen::WorldProjectStore::load(destination).labels.at("shortcut") != "saved") return false;
+            newLocalLayout();
+            std::filesystem::remove_all(destination);
             std::filesystem::remove(recoveryRoot_);
             recoveryRoot_.clear();
             std::puts("Editor search, recovery and undo cleanup passed");
@@ -10138,6 +10336,32 @@ private:
         SDL_SetWindowSize(window_, kInitialWidth - 80, kInitialHeight - 50);
         SDL_SyncWindow(window_);
         if (!presentSmokeUi(true) || !presentSmokeUi(false)) return false;
+        if (!application_.managed()) {
+            const auto camera = application_.session().camera();
+            lumen::SurfacePrimitive surface;
+            surface.id = "search-panel";
+            surface.vertices = {{1, 0, 0}, {3, 0, 0}, {3, 2, 0}, {1, 2, 0}};
+            surface.normal = {0, 0, 1};
+            lumen::Zone zone;
+            zone.id = "search-zone";
+            zone.bounds = {{0, 0, 0}, {1, 1, 1}};
+            const auto edited = application_.store().apply({"find", "test", 0, {
+                lumen::SetSurfaceEdit{surface.id, surface}, lumen::SetLightZoneEdit{zone.id, zone}}});
+            findObjects(edited, surface.id);
+            if (!singleMatch(ExplorerKind::Object, surface.id)) return false;
+            openExplorerMatch(outlinerCache_.matches.front());
+            const auto center = application_.session().camera().position + lumen::cameraBasis(camera).forward * 5.0;
+            if (lumen::length(center - lumen::Vec3{2, 1, 0}) > 1e-6) return false;
+            findObjects(edited, zone.id);
+            if (!singleMatch(ExplorerKind::Zone, zone.id)) return false;
+            showInspector_ = false;
+            openExplorerMatch(outlinerCache_.matches.front());
+            if (!showInspector_ || !revealInInspector_ || !presentSmokeUi(false) || revealInInspector_
+                || application_.session().status().selection || application_.snapshot().world != edited.world) return false;
+            application_.session().setCamera(camera);
+            application_.undo();
+            if (application_.dirty()) return false;
+        }
         visitedLocalLayout_ = true;
         // Exercise both background paths even on compositors that ignore a
         // minimize request. Waiting must leave the wake event for pumpEvents.

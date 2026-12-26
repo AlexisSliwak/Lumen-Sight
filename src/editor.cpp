@@ -835,6 +835,28 @@ std::vector<Observation> detectedPersonObservations(
 
 namespace {
 
+// Selection IDs also identify individual cells. Resolve the exact key without
+// walking a potentially large voxel grid after every edit or history change.
+[[nodiscard]] std::optional<VoxelKey> selectedVoxelKey(
+    const SpatialWorld& world, const std::string& id) {
+    if (!id.starts_with("voxel:")) return std::nullopt;
+    std::istringstream input(id.substr(6));
+    std::string precision;
+    VoxelKey key;
+    char separator{};
+    if (!std::getline(input, precision, ':')
+        || !(input >> key.chunk.x >> separator >> key.chunk.y
+                   >> separator >> key.chunk.z >> separator >> key.localIndex)) {
+        return std::nullopt;
+    }
+    for (const auto level : {PrecisionLevel::Base, PrecisionLevel::Fine, PrecisionLevel::Detail}) {
+        if (precision != toString(level)) continue;
+        key.chunk.precision = level;
+        if (voxelObjectId(key) == id && world.voxels.contains(key)) return key;
+    }
+    return std::nullopt;
+}
+
 [[nodiscard]] EditorMesh editableMesh(const SpatialEntity& entity) {
     if (entity.controlVertices.empty()) {
         return boxMesh(entity.closedBounds);
@@ -1586,6 +1608,11 @@ void EditorSession::reconcileSelection() {
         status_.selection =
             status_.selectedVertexRefs.begin()->entityId;
     }
+    if (status_.selection && !snapshot.world->entities.contains(*status_.selection)
+        && !snapshot.world->surfaces.contains(*status_.selection)
+        && !selectedVoxelKey(*snapshot.world, *status_.selection)) {
+        status_.selection.reset();
+    }
     status_.selectedVertices.clear();
     status_.selectedEdges.clear();
     status_.selectedFaces.clear();
@@ -1911,6 +1938,13 @@ void EditorSession::setSelection(std::optional<std::string> id) {
     status_.message = status_.selection
         ? "Selected " + *status_.selection
         : "Selection cleared";
+}
+
+bool EditorSession::hasObjectSelection() const {
+    if (!status_.selection) return false;
+    const auto snapshot = store_.snapshot();
+    return snapshot.world->entities.contains(*status_.selection)
+        || snapshot.world->surfaces.contains(*status_.selection);
 }
 
 void EditorSession::setSelectedElement(std::optional<std::size_t> index) {
@@ -2313,15 +2347,10 @@ void EditorSession::extrudeEntityFace(
         throw std::out_of_range("Unknown component: " + id);
     }
     const SpatialEntity& entity = found->second;
-    if (faceIndex >= entity.controlFaces.size()
-        || entity.controlFaces[faceIndex].size() < 3) {
+    EditorMesh mesh = editableMesh(entity);
+    if (faceIndex >= mesh.faces.size() || mesh.faces[faceIndex].size() < 3) {
         throw std::out_of_range("Unknown editable face");
     }
-    EditorMesh mesh{
-        entity.controlVertices,
-        entity.controlEdges,
-        entity.controlFaces,
-    };
     const std::vector<std::uint16_t> sourceFace = mesh.faces[faceIndex];
     const Vec3 a = mesh.vertices[sourceFace[0]];
     const Vec3 b = mesh.vertices[sourceFace[1]];
@@ -2471,31 +2500,34 @@ void EditorSession::deleteSelection() {
     if (!status_.selection) return;
     const auto snapshot = store_.snapshot();
     const std::string id = *status_.selection;
-    if (snapshot.world->entities.contains(id)) {
-        if (snapshot.world->entities.at(id).locked) {
+    const auto entity = snapshot.world->entities.find(id);
+    const auto surface = snapshot.world->surfaces.find(id);
+    const bool hasEntity = entity != snapshot.world->entities.end();
+    const bool hasSurface = surface != snapshot.world->surfaces.end();
+    std::vector<WorldEdit> edits;
+    if (hasEntity || hasSurface) {
+        if (hasEntity ? entity->second.locked : surface->second.locked) {
             status_.message = "Selection is locked";
             return;
         }
-        store_.apply({transactionId(), "editor", 0,
-            {SetEntityEdit{id, std::nullopt}}});
-    } else if (snapshot.world->surfaces.contains(id)) {
-        if (snapshot.world->surfaces.at(id).locked) {
-            status_.message = "Selection is locked";
-            return;
-        }
-        store_.apply({transactionId(), "editor", 0,
-            {SetSurfaceEdit{id, std::nullopt}}});
-    } else if (id.starts_with("voxel:")) {
-        for (const auto& [key, cell] : snapshot.world->voxels) {
-            static_cast<void>(cell);
-            const std::string candidate = voxelObjectId(key);
-            if (candidate == id) {
-                store_.apply({transactionId(), "editor", 0,
-                    {SetVoxelEdit{key, std::nullopt}}});
-                break;
+        if (hasEntity) edits.emplace_back(SetEntityEdit{id, std::nullopt});
+        else edits.emplace_back(SetSurfaceEdit{id, std::nullopt});
+        // An entity and a surface can share an ID and its editor metadata.
+        if (!(hasEntity && hasSurface)) {
+            for (const auto* prefix : {"editor.hidden.", "editor.collection_of."}) {
+                const auto key = prefix + id;
+                if (snapshot.world->labels.contains(key)) {
+                    edits.emplace_back(SetLabelEdit{key, std::nullopt});
+                }
             }
         }
+    } else if (const auto voxel = selectedVoxelKey(*snapshot.world, id)) {
+        edits.emplace_back(SetVoxelEdit{*voxel, std::nullopt});
+    } else {
+        setSelection(std::nullopt);
+        return;
     }
+    store_.apply({transactionId(), "editor", 0, std::move(edits)});
     status_.selection.reset();
     status_.selectedElement.reset();
     std::erase_if(

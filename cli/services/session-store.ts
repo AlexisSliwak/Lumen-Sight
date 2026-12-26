@@ -23,6 +23,7 @@ export interface CliSession {
   readonly endpoint: string;
   readonly authGeneration?: string;
   readonly pendingHomeCreations?: Readonly<Record<string, string>>;
+  readonly pendingMutations?: Readonly<Record<string, string>>;
   readonly tokens?: AuthTokens;
   readonly selectedHomeId?: string;
   readonly localEdges?: Readonly<Record<string, LocalEdgeSessionBinding>>;
@@ -80,17 +81,20 @@ function isTokens(value: unknown): value is AuthTokens {
   );
 }
 
+function validPendingRequests(pending: unknown): boolean {
+  return pending === undefined || (pending !== null && typeof pending === 'object' &&
+    !Array.isArray(pending) && Object.keys(pending).length <= 32 &&
+    Object.entries(pending).every(([digest, id]) =>
+      /^[a-f0-9]{64}$/u.test(digest) && typeof id === 'string' && /^[a-f0-9-]{36}$/u.test(id)));
+}
+
 function isSession(value: unknown): value is CliSession {
   if (typeof value !== 'object' || value === null) return false;
   const record = value as Record<string, unknown>;
   const localEdges = record.localEdges;
-  const pending = record.pendingHomeCreations;
   return (
     typeof record.endpoint === 'string' &&
-    (pending === undefined || (pending !== null && typeof pending === 'object' &&
-      !Array.isArray(pending) && Object.keys(pending).length <= 32 &&
-      Object.entries(pending).every(([digest, id]) =>
-        /^[a-f0-9]{64}$/u.test(digest) && typeof id === 'string' && /^[a-f0-9-]{36}$/u.test(id)))) &&
+    validPendingRequests(record.pendingHomeCreations) && validPendingRequests(record.pendingMutations) &&
     (record.authGeneration === undefined || typeof record.authGeneration === 'string') &&
     (record.tokens === undefined || isTokens(record.tokens)) &&
     (record.selectedHomeId === undefined ||

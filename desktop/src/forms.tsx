@@ -134,6 +134,7 @@ export function ReviewForm({review, owner, submit, close, error, busy}: {
       const values: Record<string, string> = {};
       for (const [key,value] of new FormData(event.currentTarget)) if (typeof value === 'string') values[key] = value;
       if (revision !== undefined) values.reviewedRevision = String(revision);
+      if (action.key === 'confirmReplacement') event.currentTarget.reset();
       submit(values);
     }}>
       <div className="fields">
@@ -146,7 +147,9 @@ export function ReviewForm({review, owner, submit, close, error, busy}: {
           ? <Calibration key={input.key} home={home} camera={action.target}/>
           : <Field key={input.key} input={input}/>)}
         {calibrating && <small>Reachable checks for a clear path in any direction. In view also requires a measured viewing direction.</small>}
-        {revision !== undefined && <small>Reviewing configuration {revision}</small>}
+        {action.key === 'pause'
+          ? <small>Reviewing local configuration {action.target}</small>
+          : revision !== undefined && <small>Reviewing configuration {revision}</small>}
         {error && <p role="alert" className="error">{error}</p>}
       </div>
       <div className="dialog-end">

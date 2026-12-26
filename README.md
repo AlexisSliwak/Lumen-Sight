@@ -10,10 +10,11 @@ when to let automation take over.
 
 ## Try a room without hardware
 
-Open the **LumenSight Desktop** archive for your platform from
-[GitHub Releases](https://github.com/AlexisSliwak/Lumen-Sight/releases).
-[Check the download](docs/releases.md) before running it. Extract the whole
-archive together. The separate native editor installer opens the model editor.
+Choose the **LumenSight Desktop** installer for your operating system and CPU
+on [GitHub Releases](https://github.com/AlexisSliwak/Lumen-Sight/releases).
+[Verify the package](docs/releases.md#install-and-verify), install it and
+open **LumenSight**. The full Studio package includes the model editor and
+offline guide. Older releases may offer only a portable archive.
 
 To build from source, use Bash in a graphical session with Git, Node 24,
 pnpm 11.5.1, CMake 3.22+ and a C++20 compiler. On macOS, use Xcode 26 or
@@ -63,12 +64,18 @@ On first launch, choose **Enable checks** to check GitHub for
 [Stable or Nightly updates](docs/releases.md) at launch and daily while open.
 Studio and the phone show **View update** when a release is available.
 Choose **No thanks** to keep checks manual. Stable is the default.
-**Application** includes update controls, the operator guide and diagnostics.
+Open **Application** to read **What’s new**, check manually or allow
+automatic downloads separately. Choose **Later** to keep a verified installer
+for another session. The operating system handles installation and removal.
+
 Open **Account → Account details** to review sessions, export personal data
-or arrange an Owner handoff.
+or arrange an Owner handoff. When retiring a phone, also review **Controller
+→ Paired phones** in each property. Revoke every active grant matching the
+device fingerprint shown in **Map → Local pairing** on the phone.
 
 In the model editor, use **File → Recover draft** to open a local copy after
-an interruption. Choose **Save As** to keep it. See
+an interruption. **Save As** keeps a separate copy if another window changed
+the saved project. For a managed property use **Export Local Draft**. See
 [Deployment](docs/deployment.md) for model checksums, networking, permissions,
 upgrades and backups.
 

@@ -170,10 +170,19 @@ All clients use the same home-scoped authorization and runtime model:
   Stable and nightly sessions, service credentials, caches and editor recovery
   directories are separate. Window placement, panels and editor preferences
   also use the running channel's profile. The controller remains the only live world writer.
+  The two Studio channels share nonsecret preferences. The local permission
+  to download installers stays out of portable exports. Automatic checks and
+  notifications are independent. A staged installer belongs to the running
+  profile and selected channel. Studio revalidates its digest before an
+  explicit handoff to the system package manager. Both clients reject offers
+  without a matching [saved-data family](../shared/releases.ts).
 - The Services view uses Docker Compose with a fixed manifest or a project
   token restricted to one Railway environment. A local confirmation names
   the action and target. The app inspects the service again before acting.
   Stopping the coordinator stack leaves the property controller independent.
+  Signing out or forgetting Railway retires its in-memory connection and
+  pending requests. An uncertain change requires a new inspection before a
+  subsequent operation. Last-known service status stays visible on failure.
 - `mobile/` provides React Native Android/iOS account, home, camera, light,
   occupancy, and guided mapping flows. Strict TypeScript handles UI and client
   coordination; Codegen TurboModules retain native capture and secure storage
@@ -186,6 +195,11 @@ Session lists, revocation and personal export are scoped to the authenticated
 user. The coordinator computes household impact from the current directory.
 Deletion must verify fresh proof and the reviewed impact in a serialized
 operation. [Protocol v2](protocol.md#account-management) describes the checks.
+Local phone grants are independent of coordinator sessions. A bound Owner
+can identify and revoke each paired grant by comparing its device fingerprint
+with the phone. Local removal preserves encrypted passes. Rejected property
+access clears the affected view and stops capture. Transport failures retain
+last-known state until the next authorized read or event.
 
 The native model editor remembers local file paths and normal window bounds
 in the device profile. Its single background writer checkpoints immutable
@@ -193,7 +207,10 @@ edits after three quiet seconds or thirty seconds of continuous changes.
 A clean save, undo back to the saved world or confirmed discard retires
 the current automatic copy. The user can reopen an interrupted session as an
 unsaved local layout. This never writes to the installed world, publishes a
-revision or restores a server session.
+revision or restores a server session. A local save compares the originally
+loaded manifest under the same project lock that commits the replacement.
+A missing project or a concurrent save leaves the conflicting changes dirty.
+An explicit Save As to a different project remains available.
 
 Home selection is local client state only. A request without an explicit
 server-side `home_id` is never authorized by a selected-home shortcut.

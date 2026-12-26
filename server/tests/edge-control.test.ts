@@ -315,6 +315,135 @@ test('offline lifecycle requests retain effective state across restart and only 
   assert.deepEqual(await f.read(second.app), settled);
 });
 
+test('withdrawn offline forces never reach the controller and retries preserve the latest choice', async t => {
+  const f = await property(t, true);
+  await f.repository.mutate(state => {
+    state.homes = state.homes.map(home => ({...home,
+      edge: {...home.edge, state: 'offline', leaseExpiresAt: null},
+      lights: home.lights.flatMap(light => [light, {...light, id: 'other-light', entityId: 'light.other'}]),
+    }));
+  });
+  const force = {mode: 'forced_on', expected_config_revision: 1};
+  const target = '/lights/selected-light/';
+  const first = await f.post(target + 'set', force, 'withdrawn-force');
+  assert.equal(first.statusCode, 200, first.body);
+  assert.equal((await f.post('/lights/other-light/set', force, 'keep-other-light')).statusCode, 200);
+  const mobile = await f.app.inject({method: 'PATCH', url: f.path + target + 'mode',
+    headers: authenticated(f.accessToken, 'replacement-force'),
+    payload: {mode: 'forced_off', expected_config_revision: 1}});
+  assert.equal(mobile.statusCode, 200, mobile.body);
+  assert.equal((await f.post(target + 'resume-auto', {expected_config_revision: 1}, 'resume-offline')).statusCode, 200);
+  const replay = await f.post(target + 'set', force, 'withdrawn-force');
+  assert.equal(replay.headers['idempotency-replayed'], 'true');
+  assert.deepEqual(replay.json(), first.json());
+  assert.equal((await f.read()).lights[0]?.override_mode, 'auto');
+  const pending = f.repository.edgeDispatch([writer.id]).get(writer.id)?.commands;
+  assert.deepEqual(pending?.map(command => command.idempotencyKey), ['keep-other-light', 'resume-offline']);
+  const second = await coordinator(t, f.persistence, f.snapshots);
+  const edge = await connect(t, second.app, f.homeId);
+  for (const key of ['keep-other-light', 'resume-offline']) {
+    const request = await edge.command('light.mode');
+    assert.equal(request.idempotencyKey, key);
+    edge.respond(request, true, 1, {completed: true});
+    assert.deepEqual((await committed(second.repository, key)).result, {ok: true});
+  }
+  assert.equal(second.repository.edgeDispatch([writer.id]).get(writer.id)?.commands.length, 0);
+});
+
+test('a withdrawal committed during first dispatch wins the coordinator write race', {timeout: 10_000}, async t => {
+  const f = await property(t, true);
+  const edge = await connect(t, f.app, f.homeId);
+  const second = await coordinator(t, f.persistence, f.snapshots);
+  const entering = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const save = f.persistence.save.bind(f.persistence);
+  t.mock.method(f.persistence, 'save', async (...args: Parameters<typeof save>) => {
+    if (args[0].edgeCommands.some(row => row.idempotencyKey === 'pending-first-send' && row.dispatchStarted)) {
+      entering.resolve();
+      await resume.promise;
+    }
+    return save(...args);
+  });
+  try {
+    assert.equal((await f.post('/lights/selected-light/set', {mode: 'forced_on'}, 'pending-first-send')).statusCode, 200);
+    await entering.promise;
+    const reversal = await second.app.inject({method: 'POST', url: f.path + '/lights/selected-light/resume-auto',
+      headers: authenticated(f.accessToken, 'cancel-before-send'), payload: {expected_config_revision: 1}});
+    assert.equal(reversal.statusCode, 200, reversal.body);
+  } finally {
+    resume.resolve();
+  }
+  const only = await edge.command('light.mode');
+  assert.equal(only.idempotencyKey, 'cancel-before-send');
+  edge.respond(only, true, 1, {completed: true});
+  await committed(f.repository, only.idempotencyKey);
+  assert.equal(f.repository.edgeDispatch([writer.id]).get(writer.id)?.commands.length, 0);
+});
+
+test('a failed dispatch reservation sends nothing and leaves the choice reversible', {timeout: 10_000}, async t => {
+  const f = await property(t, true);
+  const edge = await connect(t, f.app, f.homeId);
+  let deliveries = 0;
+  edge.socket.on('message', () => {deliveries++;});
+  const closed = once(edge.socket, 'close');
+  const save = f.persistence.save.bind(f.persistence);
+  t.mock.method(f.persistence, 'save', async (...args: Parameters<typeof save>) => {
+    if (args[0].edgeCommands.some(row => row.idempotencyKey === 'failed-first-send' && row.dispatchStarted)) {
+      throw new Error('Synthetic persistence failure');
+    }
+    return save(...args);
+  });
+  assert.equal((await f.post('/lights/selected-light/set', {mode: 'forced_on'}, 'failed-first-send')).statusCode, 200);
+  assert.equal((await closed)[0], 1011);
+  assert.equal(deliveries, 0);
+  assert.equal((await f.post('/lights/selected-light/resume-auto', {}, 'undo-after-failure')).statusCode, 200);
+  const retry = await connect(t, f.app, f.homeId);
+  const only = await retry.command('light.mode');
+  assert.equal(only.idempotencyKey, 'undo-after-failure');
+  retry.respond(only, true, 1, {completed: true});
+  await committed(f.repository, only.idempotencyKey);
+});
+
+test('a delivered force survives cross-coordinator reversal and reconnect until its receipt', async t => {
+  const f = await property(t, true);
+  const edge = await connect(t, f.app, f.homeId);
+  const target = '/lights/selected-light/set';
+  assert.equal((await f.post(target, {mode: 'forced_on'}, 'in-flight-force')).statusCode, 200);
+  const started = await edge.command('light.mode');
+  assert.equal(started.idempotencyKey, 'in-flight-force');
+  edge.socket.terminate();
+  await once(edge.socket, 'close');
+  const second = await coordinator(t, f.persistence, f.snapshots);
+  const reversal = await second.app.inject({method: 'POST', url: f.path + target,
+    headers: authenticated(f.accessToken, 'confirmed-reversal'),
+    payload: {mode: 'forced_off', expected_config_revision: 1}});
+  assert.equal(reversal.statusCode, 200, reversal.body);
+  const resumed = await connect(t, second.app, f.homeId);
+  const retry = await resumed.command('light.mode');
+  assert.deepEqual(retry, started);
+  resumed.respond(retry, true, 1, {completed: true});
+  const reverse = await resumed.command('light.mode');
+  assert.equal(reverse.idempotencyKey, 'confirmed-reversal');
+  resumed.respond(reverse, true, 1, {completed: true});
+  await committed(second.repository, reverse.idempotencyKey);
+  assert.equal((await f.read(second.app)).lights[0]?.override_mode, 'forced_off');
+});
+
+test('mode supersession respects unknown delivery and intervening configuration', async t => {
+  const f = await property(t, true);
+  const target = '/lights/selected-light/';
+  assert.equal((await f.post(target + 'set', {mode: 'forced_on'}, 'old-controller-choice')).statusCode, 200);
+  await f.repository.mutate(state => {
+    state.edgeCommands = state.edgeCommands.map(({dispatchStarted: _unknown, ...legacy}) => legacy);
+  });
+  assert.equal((await f.post(target + 'set', {mode: 'forced_off'}, 'pre-config-force')).statusCode, 200);
+  assert.equal((await f.post('/lifecycle', {lifecycle: 'shadow', expected_config_revision: 1}, 'queued-shadow')).statusCode, 200);
+  assert.equal((await f.post(target + 'resume-auto', {expected_config_revision: 2}, 'after-config-auto')).statusCode, 200);
+  const queued = f.repository.edgeDispatch([writer.id]).get(writer.id)?.commands;
+  assert.deepEqual(queued?.map(command => [command.idempotencyKey, command.expectedConfigRevision]),
+    [['old-controller-choice', 1], ['pre-config-force', 1], ['queued-shadow', 1], ['after-config-auto', 2]]);
+});
+
 test('an earlier controller receipt cannot acknowledge a later lifecycle request', async (t) => {
   const f = await property(t, true);
   const edge = await connect(t, f.app, f.homeId);

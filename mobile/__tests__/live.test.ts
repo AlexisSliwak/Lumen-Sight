@@ -246,9 +246,11 @@ test.each([undefined, 403, 404, 401, 503])(
       jest.spyOn(api, 'token').mockResolvedValue('token');
       const probe = jest.spyOn(api, 'runtime');
       if (failure === undefined) probe.mockResolvedValue({...current(), eventSequence: 8});
-      else probe.mockRejectedValue(new ApiError(failure));
-      const update = jest.fn(), status = jest.fn();
-      const stop = watch(api, current(), update, status);
+      else probe.mockRejectedValue(ApiError.response(failure, JSON.stringify({error: {
+        code: failure === 401 ? 'invalid_refresh_token' : failure === 403 ? 'forbidden' : 'home_not_found',
+      }})));
+      const update = jest.fn(), status = jest.fn(), denied = jest.fn();
+      const stop = watch(api, current(), update, status, denied);
       await flush();
       Socket.instances[0]?.onclose?.({code: 4403});
       await flush();
@@ -256,12 +258,15 @@ test.each([undefined, 403, 404, 401, 503])(
       jest.advanceTimersByTime(2000);
       await flush();
       if (failure === undefined) {
+        expect(denied).not.toHaveBeenCalled();
         expect(Socket.instances).toHaveLength(2);
         expect(Socket.instances[1]?.url).toContain('after_sequence=8');
       } else if (failure === 503) {
+        expect(denied).not.toHaveBeenCalled();
         expect(probe).toHaveBeenCalledTimes(2);
         expect(Socket.instances).toHaveLength(1);
       } else {
+        expect(denied).toHaveBeenCalledWith(expect.objectContaining({status: failure}));
         expect(Socket.instances).toHaveLength(1);
         expect(status).toHaveBeenLastCalledWith(
           failure === 401 ? 'Sign in again.' : 'Access to this property was revoked.',
@@ -274,6 +279,34 @@ test.each([undefined, 403, 404, 401, 503])(
     }
   },
 );
+
+test.each([false, true])('token refresh recovers from a network loss and stops on explicit rejection (%s)', async rejected => {
+  jest.useFakeTimers();
+  const original = global.WebSocket;
+  global.WebSocket = Socket as unknown as typeof WebSocket;
+  Socket.instances = [];
+  let stop: (() => void) | undefined;
+  try {
+    const api = new Api('https://control.test', memoryCredentials(), async () => 'id');
+    const error = rejected ? ApiError.response(401, '{"error":{"code":"invalid_refresh_token"}}') : new Error('offline');
+    jest.spyOn(api, 'token').mockResolvedValueOnce('token').mockRejectedValueOnce(error).mockResolvedValue('new');
+    const status = jest.fn(), denied = jest.fn();
+    stop = watch(api, current(), jest.fn(), status, denied);
+    await flush();
+    Socket.instances[0]?.onclose?.({code: 4401});
+    await flush();
+    expect(status).toHaveBeenLastCalledWith(rejected ? 'Sign in again.' : 'Live updates paused');
+    jest.advanceTimersByTime(2000);
+    await flush();
+    expect(Socket.instances).toHaveLength(rejected ? 1 : 2);
+    if (rejected) expect(denied).toHaveBeenCalledWith(error);
+    else expect(denied).not.toHaveBeenCalled();
+  } finally {
+    stop?.();
+    global.WebSocket = original;
+    jest.useRealTimers();
+  }
+});
 
 test('expired stream token refreshes through HTTP and reconnects with new token', async () => {
   jest.useFakeTimers();

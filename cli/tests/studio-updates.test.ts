@@ -5,8 +5,8 @@ import {mkdir, mkdtemp, readFile, readdir, rm, writeFile} from 'node:fs/promises
 import {tmpdir} from 'node:os';
 import {basename, join} from 'node:path';
 import {test, type TestContext} from 'node:test';
-import {assetUrl, latestRelease, releaseFrom, requireAsset, updateInfo} from '../../shared/releases.js';
-import {checkDesktop, installDesktop, verifyContents, verifyLocalRelease} from '../services/studio-updates.js';
+import {assetUrl, dataFormats, desktopPackageName, formatMarker, latestRelease, releaseFrom, requireAsset, updateInfo} from '../../shared/releases.js';
+import {checkDesktop, installDesktop, readyInstaller, stageInstaller, verifyContents, verifyLocalRelease} from '../services/studio-updates.js';
 
 const stable = '1.0.0';
 const nightly = '1.0.0-nightly.202612110412.9';
@@ -14,6 +14,7 @@ const sha = 'a'.repeat(40);
 const digest = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
 const target = {platform: process.platform, arch: process.arch, version: '0.9.0'};
 const published = (version: string, files: Record<string, Buffer> = {}) => ({
+  body: formatMarker + '\n\n## Changes\n\n- Improved [recovery](https://example.invalid).',
   draft: false, prerelease: version.includes('-nightly.'), tag_name: 'v' + version, target_commitish: sha,
   assets: Object.entries(files).map(([name, data]) =>
     ({name, state: 'uploaded', size: data.length, digest: 'sha256:' + digest(data)})),
@@ -49,6 +50,38 @@ test('Stable uses latest even after many nightlies, Nightly filters drafts, rank
   await assert.rejects(checkDesktop(target, 'stable', async () => Response.json(published(stable))), /No matching/);
 });
 
+test('only a compatible, unambiguous format declaration allows a switch in either direction', () => {
+  const file = {name: 'release.pkg', bytes: 20, sha256: 'e'.repeat(64)};
+  const row = published(stable);
+  assert.equal(releaseFrom(row, 'stable').notes, '- Improved recovery.');
+  for (const body of ['', formatMarker + '\n' + formatMarker, formatMarker.replace('desktop=1', 'desktop=2')]) {
+    const release = releaseFrom({...row, body}, 'stable');
+    const result = updateInfo(nightly, release, file);
+    assert.equal(result.state, 'blocked');
+    assert.match(result.blockedReason, /saved data/u);
+    assert.equal(updateInfo(stable, release, file).state, 'current');
+  }
+  const preview = releaseFrom({...published(nightly), body: formatMarker.replace('mobile=3', 'mobile=4')}, 'nightly');
+  assert.equal(updateInfo(stable, preview, file, 'mobile').state, 'blocked');
+  assert.equal(updateInfo(stable, preview, file, 'desktop').state, 'available');
+});
+
+test('manual and automatic offers require an installer for the selected system, not a different CPU or just an archive', async () => {
+  for (const [platform, kind] of [['win32', 'msi'], ['darwin', 'pkg'], ['linux', 'deb'], ['linux', 'rpm']] as const) {
+    for (const arch of ['x64', 'arm64']) {
+      const system = {platform, arch, version: target.version, osRelease: kind === 'rpm' ? 'ID=fedora' : 'ID=debian'};
+      const name = desktopPackageName(stable, platform, arch, kind);
+      const bytes = Buffer.from('package');
+      const archive = desktopPackageName(stable, platform, arch, platform === 'linux' ? 'tar.gz' : 'zip');
+      const files = {'build.json': bytes, SHA256SUMS: bytes, [archive]: bytes};
+      await assert.rejects(checkDesktop(system, 'stable', async () => Response.json(published(stable, files))), /No matching/u);
+      const offer = await checkDesktop(system, 'stable', async () => Response.json(published(stable, {...files, [name]: bytes})));
+      assert.equal(offer.installer.name, name);
+      assert.equal(offer.info.bytes, bytes.length);
+    }
+  }
+});
+
 async function staged(t: TestContext, version: string) {
   const directory = await mkdtemp(join(tmpdir(), 'LumenSight channels '));
   t.after(() => rm(directory, {recursive: true, force: true}));
@@ -65,9 +98,14 @@ async function staged(t: TestContext, version: string) {
     (target.platform === 'linux' ? '.tar.gz' : '.zip');
   execFileSync('tar', ['-acf', name, folder], {cwd: directory});
   const bytes = await readFile(join(directory, name));
-  const build = Buffer.from(JSON.stringify({tag: 'v' + version, channel, sha}));
-  const sums = Buffer.from(digest(bytes) + '  ' + name + '\n' + digest(build) + '  build.json\n');
-  const files: Record<string, Buffer> = {[name]: bytes, 'build.json': build, SHA256SUMS: sums};
+  const build = Buffer.from(JSON.stringify({tag: 'v' + version, channel, sha, formats: dataFormats}));
+  const installer = Buffer.from('native package ' + version);
+  const files: Record<string, Buffer> = {[name]: bytes, 'build.json': build};
+  for (const kind of ['msi', 'pkg', 'rpm', 'deb']) {
+    files[desktopPackageName(version, target.platform, target.arch, kind)] = installer;
+  }
+  files.SHA256SUMS = Buffer.from(Object.entries(files).map(([file, data]) => digest(data) + '  ' + file + '\n').join(''));
+  const sums = files.SHA256SUMS;
   await writeFile(join(directory, 'build.json'), build);
   await writeFile(join(directory, 'SHA256SUMS'), sums);
   const output = join(directory, 'My apps');
@@ -86,6 +124,28 @@ async function staged(t: TestContext, version: string) {
 }
 
 for (const version of [stable, nightly]) {
+  test('a staged installer remains usable offline after Later and is checked again before handoff for ' + version, async t => {
+    const {directory, output, offer, channel, files, http} = await staged(t, version);
+    const other = channel === 'stable' ? 'nightly' : 'stable';
+    const setup = files[offer.installer.name];
+    assert.ok(setup);
+    assert.equal(await readyInstaller(output, target, channel), undefined);
+    const progress: number[] = [];
+    const ready = await stageInstaller(offer, output, new AbortController().signal, n => progress.push(n), http);
+    assert.deepEqual(await readFile(ready.file), setup);
+    assert.equal(progress.at(-1), 100);
+    assert.deepEqual(await readyInstaller(output, target, channel), ready);
+    assert.equal(await readyInstaller(output, target, other), undefined);
+    assert.equal(await readyInstaller(output, {...target, version}, channel), undefined);
+    await assert.rejects(readyInstaller(output, {...target, arch: 'other'}, channel), /verify/u);
+    await writeFile(join(directory, offer.installer.name), setup);
+    assert.equal((await verifyLocalRelease(directory, target, channel)).file, join(directory, offer.installer.name));
+    await writeFile(ready.file, Buffer.alloc(setup.length, 2));
+    await assert.rejects(readyInstaller(output, target, channel), /verify/u);
+    await writeFile(join(directory, offer.installer.name), 'invalid');
+    await assert.rejects(verifyLocalRelease(directory, target, channel), /verify/u);
+  });
+
   test('a verified archive installs beside the current app and verifies offline for ' + version, async t => {
     const {directory, output, offer, channel, bin, name, http} = await staged(t, version);
     assert.equal(offer.info.state, 'available');
@@ -131,6 +191,37 @@ test('mismatches, changed metadata, redirected downloads and cancellation leave 
   await assert.rejects(install(http), /cancelled/);
   assert.deepEqual(await readdir(output), []);
   assert.deepEqual(await readFile(join(directory, name)), source);
+});
+
+test('cancellation, corruption and incompatible builds leave no partial download or actionable installer', async t => {
+  const {offer, channel, files, http, output} = await staged(t, stable);
+  const controller = new AbortController();
+  const setup = files[offer.installer.name];
+  assert.ok(setup);
+  await assert.rejects(stageInstaller(offer, output, controller.signal, () => controller.abort(), http), /cancelled/u);
+  const folder = join(output, 'studio-update-' + channel);
+  assert.deepEqual(await readdir(folder), []);
+  const next = new AbortController();
+  const stage = () => stageInstaller(offer, output, next.signal, () => {}, http);
+  files[offer.installer.name] = Buffer.alloc(setup.length);
+  await assert.rejects(stage(), /verify/u);
+  assert.equal(await readyInstaller(output, target, channel), undefined);
+  files[offer.installer.name] = setup;
+  await writeFile(join(folder, 'download.part'), 'interrupted download');
+  await writeFile(join(folder, 'ready.tmp'), 'interrupted save');
+  const ready = await stage();
+  files[offer.installer.name] = Buffer.from('broken');
+  await assert.rejects(stage(), /verify/u);
+  assert.deepEqual(await readyInstaller(output, target, channel), ready);
+  files[offer.installer.name] = setup;
+  const build = Buffer.from(JSON.stringify({tag: 'v' + stable, channel, sha, formats: {...dataFormats, desktop: 99}}));
+  files['build.json'] = build;
+  files.SHA256SUMS = Buffer.from(digest(build) + '  build.json\n' + digest(setup) + '  ' + offer.installer.name + '\n');
+  const incompatible = await checkDesktop(target, channel, async () => Response.json(published(stable, files)));
+  await assert.rejects(stageInstaller(incompatible, output, next.signal, () => {}, http), /saved data/u);
+  assert.deepEqual(await readyInstaller(output, target, channel), ready);
+  await writeFile(join(folder, 'ready.json'), '{"tag_name":"../../other"}');
+  await assert.rejects(readyInstaller(output, target, channel), /verify/u);
 });
 
 test('an extraction cannot substitute a different top-level folder, absolute name or parent path', () => {

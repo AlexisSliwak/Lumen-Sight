@@ -4,6 +4,10 @@ jest.mock('../specs/NativeLumenPlatform', () => ({
 }));
 jest.mock('../src/live', () => ({watch: jest.fn(() => jest.fn())}));
 import {Controller} from '../src/controller';
+import {Api, ApiError, type Requester} from '../src/api';
+import {Spool} from '../src/spool';
+import {edgeKeys} from '../src/pairing';
+import {flush, memoryCredentials, nativeFixture, response} from './helpers';
 import {watch} from '../src/live';
 import type {Home, Runtime} from '../src/models';
 import type {Platform} from '../src/platform';
@@ -91,10 +95,185 @@ test('configuration uses config revision and refreshes after accepted command', 
   await c.command('cloud', 'camera/x', {enabled: true});
   expect(mutation).toHaveBeenCalledWith(
     'home-a',
-    'POST',
-    'cameras/camera%2Fx/cloud-inference',
+    'cloud',
+    'camera/x',
     {enabled: true, expected_config_revision: 7},
   );
+});
+test('fixture mode binds the reviewed revision and separates acceptance from failed verification', async () => {
+  const c = setup();
+  const submit = jest.spyOn(c.api, 'mutation').mockResolvedValue({});
+  await c.select(home);
+  jest.spyOn(c.api, 'runtime').mockRejectedValueOnce(new Error('private network error'));
+  await c.command('mode', 'fixture', {mode: 'forced_on'});
+  expect(submit).toHaveBeenCalledWith(home.id, 'mode', 'fixture', {mode: 'forced_on', expected_config_revision: 7});
+  expect(c.getSnapshot().commandStatus).toMatch(/accepted/);
+  expect(c.getSnapshot().error).toMatch(/Refresh/);
+  expect(c.getSnapshot().error).not.toContain('private');
+  expect(c.getSnapshot().runtime).toEqual(runtime);
+  await c.select(null);
+  expect(c.getSnapshot().commandStatus).toBeNull();
+});
+
+test('a queued correction leaves reported occupancy alone and never includes a configuration revision', async () => {
+  const c = setup();
+  const submit = jest.spyOn(c.api, 'mutation').mockResolvedValue({});
+  const section = {id: 'room', name: 'Room', count: 3, uncertain: false, outdoor: false};
+  jest.spyOn(c.api, 'runtime').mockResolvedValue({...runtime, sections: [section]});
+  await c.select(home);
+  for (const count of [10001, -1, 0.5, '2', Number.NaN]) await c.command('occupancy', section.id, {count});
+  await c.command('occupancy', 'missing', {count: 1});
+  expect(submit).not.toHaveBeenCalled();
+  for (const count of [0, 10000]) {
+    await c.command('occupancy', section.id, {count});
+    expect(submit).toHaveBeenLastCalledWith(home.id, 'occupancy', section.id, {count});
+    expect(c.getSnapshot().commandStatus).toContain('Queued');
+    expect(c.getSnapshot().commandStatus).toContain('Room');
+    expect(c.getSnapshot().commandStatus).toContain(String(count));
+    expect(c.getSnapshot().runtime?.sections[0]?.count).toBe(3);
+  }
+  submit.mockRejectedValueOnce(new Error('Could not confirm this change.'));
+  await c.command('occupancy', section.id, {count: 1});
+  expect(c.getSnapshot().commandStatus).toBeNull();
+  expect(c.getSnapshot().error).toMatch(/confirm/);
+});
+
+test('a late reply never places an accepted command on another property', async () => {
+  const c = setup();
+  await c.select(home);
+  const reply = deferred<Record<string, unknown>>();
+  jest.spyOn(c.api, 'mutation').mockReturnValueOnce(reply.promise);
+  const request = c.command('lifecycle', '', {lifecycle: 'shadow'});
+  await c.select({...home, id: 'other'});
+  reply.resolve({});
+  await request;
+  expect(c.getSnapshot()).toMatchObject({home: {id: 'other'}, commandStatus: null, error: null});
+});
+
+test.each(['refresh', 'live'] as const)('confirmed property loss via %s removes the private view and mapping access', async via => {
+  const c = setup();
+  const another = {...home, id: 'other'};
+  jest.spyOn(c.api, 'login').mockResolvedValue(null);
+  jest.spyOn(c.api, 'homes').mockResolvedValue([home, another]);
+  await c.login('user', 'test');
+  await c.select(home);
+  const error = ApiError.response(403, '{"error":{"code":"forbidden"}}');
+  if (via === 'refresh') {
+    jest.spyOn(c.api, 'runtime').mockRejectedValueOnce(error);
+    await c.refresh();
+  } else {
+    jest.mocked(watch).mock.lastCall?.[4]?.(error);
+    await flush();
+  }
+  expect(c.getSnapshot()).toMatchObject({session: 'ready', home: null, runtime: null, homes: [another]});
+  expect(c.getSnapshot().error).toMatch(/access|available/i);
+  expect(c.mapping.select).toHaveBeenLastCalledWith(null);
+  expect(await c.api.credentials.read('lumen_selected_home_id')).toBeNull();
+});
+
+test('the last validated view survives a temporary outage and generic proxy denial', async () => {
+  const c = setup();
+  await c.select(home);
+  for (const error of [new Error('offline'), new ApiError(503), new ApiError(403), new ApiError(401)]) {
+    jest.spyOn(c.api, 'runtime').mockRejectedValueOnce(error);
+    await c.refresh();
+    expect(c.getSnapshot()).toMatchObject({home, runtime});
+    expect(c.mapping.select).toHaveBeenLastCalledWith(home.id);
+  }
+});
+
+test.each(['homes', 'account', 'runtime', 'mutation', 'live'] as const)('a revoked session during %s clears private views and stops capture', async via => {
+  const c = setup();
+  const logout = jest.spyOn(c.api, 'logout').mockResolvedValue(true);
+  const error = ApiError.response(401, '{"error":{"code":"invalid_refresh_token"}}');
+  jest.spyOn(c.api, 'login').mockResolvedValue(null);
+  jest.spyOn(c.api, 'homes').mockResolvedValue([home]);
+  if (via === 'homes') jest.spyOn(c.api, 'homes').mockRejectedValueOnce(error);
+  await c.login('user', 'test');
+  if (via !== 'homes') await c.select(home);
+  if (via === 'runtime') {
+    jest.spyOn(c.api, 'runtime').mockRejectedValueOnce(error);
+    await c.refresh();
+  } else if (via === 'account') {
+    await c.accountAction(async () => { throw error; }, jest.fn());
+  } else if (via === 'mutation') {
+    jest.spyOn(c.api, 'mutation').mockRejectedValueOnce(error);
+    await c.command('mode', 'light', {mode: 'auto'});
+  } else if (via === 'live') {
+    jest.mocked(watch).mock.lastCall?.[4]?.(error);
+    await flush();
+  }
+  expect(c.getSnapshot()).toMatchObject({session: 'signedOut', home: null, runtime: null, homes: []});
+  expect(c.getSnapshot().error).toMatch(/sign in again/i);
+  expect(c.mapping.select).toHaveBeenLastCalledWith(null);
+  expect(logout).toHaveBeenCalledWith(true);
+});
+
+test('a delayed access failure from a previous property cannot evict a new property', async () => {
+  const c = setup();
+  await c.select(home);
+  const subscription = jest.mocked(watch).mock.lastCall;
+  await c.select({...home, id: 'another'});
+  subscription?.[4]?.(ApiError.response(403, '{"error":{"code":"forbidden"}}'));
+  await flush();
+  expect(c.getSnapshot().home?.id).toBe('another');
+});
+
+test('a viewer downgrade from a fresh runtime stops mapping and denies writes', async () => {
+  const c = setup();
+  const submit = jest.spyOn(c.api, 'mutation').mockResolvedValue({});
+  await c.select(home);
+  jest.spyOn(c.api, 'runtime').mockResolvedValueOnce({...runtime, home: {...home, role: 'viewer'}});
+  await c.refresh();
+  expect(c.getSnapshot().home?.role).toBe('viewer');
+  expect(c.mapping.select).toHaveBeenLastCalledWith(null);
+  await c.command('mode', 'fixture', {mode: 'auto'});
+  expect(submit).not.toHaveBeenCalled();
+});
+
+test('a newer telemetry frame cannot mask a downgrade or grant stale privileges', async () => {
+  const c = setup();
+  await c.select(home);
+  const response = deferred<Runtime>();
+  jest.spyOn(c.api, 'runtime').mockReturnValueOnce(response.promise);
+  const refresh = c.refresh();
+  const latest = {...runtime, eventSequence: 12, configRevision: 8};
+  jest.mocked(watch).mock.lastCall?.[2](latest);
+  response.resolve({...runtime, home: {...home, role: 'viewer'}});
+  await refresh;
+  expect(c.getSnapshot()).toMatchObject({home: {role: 'viewer'}, runtime: {eventSequence: 12, configRevision: 8}});
+  expect(c.mapping.select).toHaveBeenLastCalledWith(null);
+  jest.spyOn(c.api, 'runtime').mockResolvedValueOnce({...runtime, home});
+  await c.refresh();
+  expect(c.getSnapshot().home?.role).toBe('viewer');
+});
+
+test('a retired pairing can be forgotten despite failed mapping recovery and only by a permitted role', async () => {
+  const {native} = nativeFixture();
+  const store = memoryCredentials({lumen_mobile_ed25519_public_v1: 'identity'});
+  const keys = await edgeKeys(native, home.id);
+  for (const key of Object.values(keys)) await store.write(key, 'remove');
+  const c = new Controller({
+    ...native,
+    async invoke(name, args) {
+      if (name === 'credentials.read') return store.read(String(args?.key));
+      if (name === 'credentials.write') return store.write(String(args?.key), String(args?.value));
+      if (name === 'credentials.delete') return store.delete(String(args?.key));
+      if (name === 'capture.capabilities') throw new Error('Mapping unavailable');
+      return native.invoke(name, args);
+    },
+  }, 'https://example.test');
+  jest.spyOn(c.api, 'runtime').mockResolvedValue(runtime);
+  await c.select({...home, role: 'viewer'});
+  await c.forgetPairing();
+  expect(await store.read(keys.token)).toBe('remove');
+  await c.select({...home, role: 'manager'});
+  expect(c.mapping.available).toBe(false);
+  await c.forgetPairing();
+  for (const key of Object.values(keys)) expect(await store.read(key)).toBeNull();
+  expect(await store.read('lumen_mobile_ed25519_public_v1')).toBe('identity');
+  expect(c.mapping.detail).toContain('Local pairing removed');
+  await c.dispose();
 });
 test('logout clears credentials even when mapping shutdown fails', async () => {
   const c = setup();
@@ -569,5 +748,149 @@ test('deletion cannot interrupt capture and only clears the phone after coordina
   await submit();
   expect(cleanup).toHaveBeenCalledWith(true);
   expect(c.getSnapshot().session).toBe('signedOut');
+  await c.dispose();
+});
+
+test.each(['native stop', 'journal'] as const)('background %s failure reports the actual camera state and preserves its pass', async stage => {
+  const f = nativeFixture();
+  let fault = false;
+  const c = new Controller({
+    subscribe: f.native.subscribe,
+    async invoke(op, args) {
+      if (op.startsWith('credentials.')) return null;
+      if (fault && (stage === 'native stop' ? op === 'capture.stopPass' : op === 'filesystem.write'))
+        throw new Error('private error');
+      return f.native.invoke(op, args);
+    },
+  }, 'https://example.test');
+  jest.spyOn(c.api,'runtime').mockResolvedValue(runtime);
+  jest.spyOn(c.mapping,'access').mockResolvedValue({origin:'https://edge.test',token:'test'});
+  jest.spyOn(c.mapping,'sync').mockResolvedValue();
+  await c.select(home);
+  await c.capture('start');
+  const id = c.mapping.active;
+  if (!id) throw new Error('Missing camera');
+  f.emit({type:'frame', capture_id:id, frame_id:'first', sequence:0, rgb_bytes:'YQ==', timestamp_ns:20, metadata:{}});
+  await flush();
+  await flush();
+  expect(c.mapping.spool.pending).toBe(1);
+  fault = true;
+  await c.setForeground(false);
+  fault = false;
+  expect(c.getSnapshot().live).toBe('Paused in background');
+  await c.setForeground(true);
+  expect(c.mapping.capturing(home.id)).toBe(stage === 'native stop');
+  expect(c.mapping.detail).toMatch(stage === 'native stop' ? /close the app/i : /camera stopped/i);
+  expect(c.mapping.detail).not.toContain('private error');
+  expect(c.mapping.passes(home.id)).toMatchObject([{state: stage === 'native stop' ? 'active' : 'interrupted', pending_frames:1}]);
+  await c.dispose();
+  const recovered = new Spool(f.native);
+  await recovered.open();
+  expect(recovered.summaries).toMatchObject([{state: stage === 'native stop' ? 'finished' : 'interrupted',pending_frames:1}]);
+});
+
+async function accountController(fetcher: Requester) {
+  const native = nativeFixture().native;
+  const origin = 'https://example.test';
+  const c = new Controller(native, origin);
+  const credentials = memoryCredentials({lumen_session_endpoint:origin,lumen_access_token:'test'});
+  let issued = 0;
+  c.api = new Api(origin,credentials,async () => 'request-' + ++issued,fetcher,native);
+  jest.spyOn(c.api,'homes').mockResolvedValue([]);
+  await c.initialize();
+  expect(c.getSnapshot().session).toBe('ready');
+  return c;
+}
+
+test.each(['issue', 'accept'] as const)('an undisplayed invitation %s receipt is recovered on deliberate retry only', async action => {
+  const pending = deferred<Response>();
+  const accepted = jest.fn();
+  const keys: string[] = [];
+  const reply = action === 'issue'
+    ? response({invitation_code:'synthetic',email:'a@example.test',role:'owner'},201)
+    : response({household_id:'household',role:'owner'});
+  const c = await accountController(async (_url,init) => {
+    keys.push(String(init.headers?.['idempotency-key']));
+    return keys.length === 1 ? pending.promise : reply;
+  });
+  const invite = () => c.accountAction(async (api, context) => {
+    if (action === 'issue') return api.inviteOwner('household','a@example.test',context);
+    await api.acceptInvitation('exact-code',context);
+    return 'joined';
+  }, accepted);
+  const first = invite();
+  await flush();
+  await flush();
+  expect(keys).toEqual(['request-1']);
+  await c.setForeground(false);
+  pending.resolve(reply);
+  await first;
+  expect(accepted).not.toHaveBeenCalled();
+  await c.setForeground(true);
+  expect(keys).toEqual(['request-1']);
+  await invite();
+  expect(keys).toEqual(['request-1','request-1']);
+  expect(accepted).toHaveBeenCalledWith(action === 'issue' ? 'synthetic' : 'joined');
+  await invite();
+  expect(keys).toEqual(['request-1','request-1','request-2']);
+  await c.dispose();
+});
+
+test('backgrounded private exports stop paging when their result can no longer be shared', async () => {
+  const pending = deferred<Response>();
+  const accepted = jest.fn();
+  const calls: string[] = [];
+  const t = '2026-01-01T00:00:00.000Z';
+  const account = {id:'u',email:'a@example.test',created_at:t,review:'sample',households:[],
+    sessions:[{id:'me',current:true,client:'mobile',created_at:t,expires_at:t}]};
+  const c = await accountController(async url => {
+    calls.push(url);
+    if (url.endsWith('/account')) return response(account);
+    return url.includes('before=') ? response({id:'u',review:'sample',before:null,activity:[]}) : pending.promise;
+  });
+  const reviewed = await c.api.account();
+  const first = c.accountAction((api, context) => api.exportAccount(reviewed,context),accepted);
+  await flush();
+  await flush();
+  expect(calls.at(-1)).toMatch(/export$/);
+  await c.setForeground(false);
+  await c.setForeground(true);
+  pending.resolve(response({id:'u',review:'sample',before:'next',
+    activity:Array.from({length:500},() => ({action:'read',occurred_at:t,home_id:null}))}));
+  await first;
+  await flush();
+  expect(calls.some(url => url.includes('before='))).toBe(false);
+  expect(accepted).not.toHaveBeenCalled();
+  expect(c.getSnapshot()).toMatchObject({busy:false,error:null});
+  await c.dispose();
+});
+
+test('a private invitation cannot outlive a role downgrade, and a restored Owner can recover the receipt', async () => {
+  const pending = deferred<Response>();
+  const accepted = jest.fn();
+  const keys: string[] = [];
+  const reply = response({invitation_code:'synthetic',email:'guest@example.test',role:'owner'},201);
+  const c = await accountController(async (_url,init) => {
+    keys.push(String(init.headers?.['idempotency-key']));
+    return keys.length === 1 ? pending.promise : reply;
+  });
+  jest.spyOn(c.mapping,'select').mockResolvedValue();
+  jest.spyOn(c.api,'runtime').mockResolvedValue(runtime);
+  await c.select(home);
+  const stream = jest.mocked(watch).mock.lastCall?.[2];
+  if (!stream) throw new Error('Missing live callback');
+  const send = () => c.accountAction((api, context) => api.inviteOwner('home','guest@example.test',context), accepted);
+  const first = send();
+  await flush();
+  await flush();
+  expect(keys).toEqual(['request-1']);
+  stream({...runtime,eventSequence:12,home:{...home,role:'viewer'}});
+  pending.resolve(reply);
+  await first;
+  expect(accepted).not.toHaveBeenCalled();
+  stream({...runtime,eventSequence:13,home});
+  await send();
+  expect(accepted).toHaveBeenCalledWith('synthetic');
+  expect(keys).toEqual(['request-1','request-1']);
   await c.dispose();
 });

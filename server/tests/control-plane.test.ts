@@ -1453,11 +1453,32 @@ test('edge lease, discovery, runtime occupancy, and actual light telemetry recon
   assert.equal(mobileSnapshot.lights[0]!.light_id, lightId);
   assert.equal(mobileSnapshot.lights[0]!.reported, 'on');
 
+  for (const [action, method] of [['set', 'POST'], ['resume-auto', 'POST'], ['mode', 'PATCH']] as const) {
+    for (const [revision, statusCode] of [[mobileSnapshot.config_revision - 1, 409], ['bad', 428]] as const) {
+      const rejected = await app.inject({
+        method,
+        url: `/api/v2/homes/${snapshot.home.id}/lights/${lightId}/${action}`,
+        headers: authenticated(owner.accessToken, `guarded-${action}-${statusCode}`),
+        payload: {
+          ...(action === 'resume-auto' ? {} : {mode: 'forced_off'}),
+          expected_config_revision: revision,
+        },
+      });
+      assert.equal(rejected.statusCode, statusCode, rejected.body);
+    }
+  }
+  const unchanged = await app.inject({
+    url: `/api/v2/homes/${snapshot.home.id}/runtime`,
+    headers: authenticated(owner.accessToken),
+  });
+  assert.equal(unchanged.json<typeof mobileSnapshot>().event_sequence, mobileSnapshot.event_sequence);
+  assert.deepEqual(unchanged.json<typeof mobileSnapshot>().lights, mobileSnapshot.lights);
+
   const mode = await app.inject({
     method: 'PATCH',
     url: `/api/v2/homes/${snapshot.home.id}/lights/${lightId}/mode`,
     headers: authenticated(owner.accessToken, 'mobile-light-mode'),
-    payload: {mode: 'forced_off'},
+    payload: {mode: 'forced_off', expected_config_revision: mobileSnapshot.config_revision},
   });
   assert.equal(mode.statusCode, 200, mode.body);
   assert.equal(mode.json<{override_mode: string}>().override_mode, 'forced_off');

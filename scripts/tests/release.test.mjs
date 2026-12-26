@@ -5,7 +5,8 @@ import {mkdtemp, readFile, readdir, writeFile, mkdir, rm, symlink} from 'node:fs
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {collectAssets, desktopArchive, releaseVersion} from '../release.mjs';
+import {dataFormats} from '../../shared/releases.ts';
+import {androidRelease, collectAssets, desktopArchive, releaseVersion} from '../release.mjs';
 
 const base = '1.2.3';
 const sha = 'a'.repeat(40);
@@ -29,6 +30,10 @@ async function artifacts(t,tag) {
     for (const arch of cpus) {
       const name = desktopArchive(version,platform,arch);
       await writeFile(join(desktop,name),name);
+      for (const kind of {win32:['msi'],darwin:['pkg'],linux:['deb','rpm']}[platform]) {
+        const installer = `LumenSight-Desktop-${version}-${platform}-${arch}.${kind}`;
+        await writeFile(join(desktop,installer),installer);
+      }
     }
   }
   if (!nightly) {
@@ -44,8 +49,10 @@ async function artifacts(t,tag) {
     const publish = new URL('../publish-local-feed.mjs',import.meta.url);
     const source = await readFile(publish);
     await mkdir(join(dir,'scripts'));
+    await mkdir(join(dir,'shared'));
+    await writeFile(join(dir,'shared','releases.ts'),await readFile(new URL('../../shared/releases.ts',import.meta.url)));
     await writeFile(join(dir,'scripts','publish.mjs'),source);
-    await writeFile(join(dir,'package.json'),JSON.stringify({version:base}));
+    await writeFile(join(dir,'package.json'),JSON.stringify({version:base,type:'module'}));
     await writeFile(join(dir,'CHANGELOG.md'),'## ' + base + '\n\n- Fixture\n');
     execFileSync(process.execPath,[join(dir,'scripts','publish.mjs'),'--input',files,'--feed',feed,'--require-complete']);
   }
@@ -63,11 +70,41 @@ test('channel derives only from the exact package version and a valid immutable 
 });
 
 for (const tag of ['v'+base,preview]) {
+  test('signed Android delivery is conditional, versioned and covered by checksums for '+tag, async t => {
+    const {input,output} = await artifacts(t,tag);
+    const signer = 'b'.repeat(64);
+    const android = androidRelease('42',signer);
+    assert.deepEqual(android,{signer,versionCode:52});
+    assert.equal(androidRelease('42',''),undefined);
+    for (const bad of ['wrong',0,2_100_000_001]) assert.throws(() => androidRelease(bad,signer));
+    assert.throws(() => androidRelease('42','unknown'));
+    const apk = 'LumenSight-Mobile-' + tag.slice(1) + '-android.apk';
+    const publish = () => collectAssets({base,tag,sha,input,output,mobile:input,android});
+    await assert.rejects(publish(), /ENOENT/u);
+    await rm(output,{recursive:true,force:true});
+    await mkdir(join(input,'android'));
+    const bytes = Buffer.from('test signed input');
+    await writeFile(join(input,'android',apk),bytes);
+    await publish();
+    const info = JSON.parse(await readFile(join(output,'build.json'),'utf8'));
+    assert.deepEqual(info.android,android);
+    assert.ok((await readFile(join(output,'SHA256SUMS'),'utf8')).includes(digest(bytes) + '  ' + apk));
+  });
+
+  test('publication requires a full studio installer for every platform on '+tag, async t => {
+    const {run,desktop} = await artifacts(t,tag);
+    for (const file of await readdir(desktop)) {
+      if (!/\.(msi|pkg|deb|rpm)$/u.test(file)) continue;
+      await rm(join(desktop,file));
+      await assert.rejects(run(),/Missing studio installer/u);
+      await writeFile(join(desktop,file),file);
+    }
+  });
   test('checksums cover every published asset for '+tag, async t => {
     const {run,output} = await artifacts(t,tag);
     await run();
     const list = (await readFile(join(output,'SHA256SUMS'),'utf8')).trim().split('\n');
-    assert.equal(list.length,tag === preview ? 8 : 17);
+    assert.equal(list.length,tag === preview ? 16 : 25);
     for (const line of list) {
       const [expected,name] = line.split('  ');
       assert.equal(digest(await readFile(join(output,name))), expected);
@@ -76,9 +113,9 @@ for (const tag of ['v'+base,preview]) {
     assert.equal(files.length,list.length+1);
     assert.ok(files.includes('LumenSight-Mobile-' + tag.slice(1) + '-source.tar.gz'));
     assert.equal(files.includes('manifest.json'),tag !== preview);
-    assert.equal(files.filter(file => file.startsWith('LumenSight-Desktop-')).length,6);
+    assert.equal(files.filter(file => file.startsWith('LumenSight-Desktop-')).length,14);
     const info = JSON.parse(await readFile(join(output,'build.json'),'utf8'));
-    assert.deepEqual(info,{tag,sha,channel:tag === preview ? 'nightly' : 'stable'});
+    assert.deepEqual(info,{tag,sha,channel:tag === preview ? 'nightly' : 'stable',formats:dataFormats});
     await assert.rejects(run(), /EEXIST/u);
   });
 }

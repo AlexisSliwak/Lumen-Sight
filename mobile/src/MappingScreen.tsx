@@ -8,6 +8,19 @@ import { Button, confirm, Field, styles } from "./ui";
 function PairingForm({ controller, disabled }: { controller: Controller; disabled: boolean }) {
   const [address, setAddress] = useState(""),
     [pairCode, setPairCode] = useState("");
+  const [device, setDevice] = useState<string | null>(null);
+  const available = controller.mapping.canForgetPairing;
+  useEffect(() => {
+    let current = true;
+    if (available) {
+      void controller.phoneFingerprint().then(value => {
+        if (current) setDevice(value);
+      }).catch(() => {
+        if (current) setDevice(null);
+      });
+    }
+    return () => { current = false; };
+  }, [controller, available]);
   return (
     <>
       <Field
@@ -35,6 +48,16 @@ function PairingForm({ controller, disabled }: { controller: Controller; disable
           });
         }}
       />
+      {device && (
+        <>
+          <Text style={styles.label}>This phone · {device.slice(0, 12)}</Text>
+          <Text style={styles.note} selectable>Device fingerprint · {device}</Text>
+          <Text style={styles.note}>
+            To retire this phone, ask an Owner to open Paired phones in Studio for each property and revoke every active session with this fingerprint.
+            End coordinator sign-ins separately in Active sessions.
+          </Text>
+        </>
+      )}
     </>
   );
 }
@@ -163,7 +186,7 @@ export function MappingScreen({controller, home, runtime, disabled}: {
         )}
         {!!mapping.statusDetail && <Text style={styles.note}>{mapping.statusDetail}</Text>}
         {allowed && (
-          <Button title="Check controller" tone="quiet" disabled={locked}
+          <Button title="Check controller" tone="quiet" disabled={locked || mapping.pairingRejected}
             onPress={() => { void mapping.checkCapabilities(home.id); }} />
         )}
       </View>
@@ -181,7 +204,7 @@ export function MappingScreen({controller, home, runtime, disabled}: {
         <Survey key={mapping.active} controller={controller} revision={revision} disabled={locked} />
       )}
       {!capturing && (
-        <Button title="Start mapping pass" disabled={locked || !!mapping.active}
+        <Button title="Start mapping pass" disabled={locked || !!mapping.active || mapping.pairingRejected}
           onPress={() => { void controller.capture("start"); }} />
       )}
       <View style={styles.row}>
@@ -203,7 +226,7 @@ export function MappingScreen({controller, home, runtime, disabled}: {
             );
           }} />
       </View>
-      <Button title="Retry upload" disabled={locked} tone="quiet"
+      <Button title="Retry upload" disabled={locked || mapping.pairingRejected} tone="quiet"
         onPress={() => { void controller.capture("sync"); }} />
       {allowed && passes.filter(pass => pass.state !== "active").map(pass => {
         const id = pass.capture_id;
@@ -239,6 +262,14 @@ export function MappingScreen({controller, home, runtime, disabled}: {
               "An Owner can generate a Pair a phone code in the desktop app."}
           </Text>
           <PairingForm controller={controller} disabled={locked || capturing} />
+          <Button title="Forget local pairing" tone="danger" disabled={disabled || !mapping.canForgetPairing}
+            onPress={() => {
+              void controller.confirm(
+                () => confirm("Forget the local pairing for " + home.name + "?",
+                  "This phone will keep its saved passes. Pair again to upload them. To retire the phone, an Owner must also revoke every matching local session in Paired phones."),
+                () => controller.forgetPairing(),
+              );
+            }} />
         </View>
       )}
     </ScrollView>

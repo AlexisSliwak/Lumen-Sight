@@ -1300,6 +1300,7 @@ void EditorApplication::newDefaultHome() {
     editor_.worldReloaded();
     resetLighting();
     projectPath_.clear();
+    projectVersion_ = {};
     legacyImportSource_.reset();
     savedWorld_ = store_.snapshot().world;
     lastError_.clear();
@@ -1332,12 +1333,14 @@ bool EditorApplication::openProject(const std::filesystem::path& path) {
             WorldProjectStore::importAsV3(path, openedPath);
             importedFrom = path;
         }
-        SpatialWorld world = WorldProjectStore::load(openedPath);
+        WorldProjectVersion version;
+        SpatialWorld world = WorldProjectStore::load(openedPath, &version);
         store_.reset(std::move(world));
         saveBuffer_.reset();
         editor_.worldReloaded();
         resetLighting();
         projectPath_ = std::move(openedPath);
+        projectVersion_ = std::move(version);
         legacyImportSource_ = std::move(importedFrom);
         savedWorld_ = store_.snapshot().world;
         lastError_.clear();
@@ -1357,6 +1360,7 @@ bool EditorApplication::recoverDraft(const std::filesystem::path& path) {
     }
     if (!openProject(path)) return false;
     projectPath_.clear();
+    projectVersion_ = {};
     savedWorld_.reset();
     legacyImportSource_.reset();
     return true;
@@ -1368,32 +1372,49 @@ std::shared_ptr<WorldSaveBuffer> EditorApplication::saveBuffer() {
 }
 
 bool EditorApplication::saveProject() {
+    if (managed()) {
+        lastError_ = "Use Publish Home or export a separate local draft.";
+        return false;
+    }
     if (projectPath_.empty()) {
         lastError_ = "Choose a project folder before saving";
         return false;
     }
-    return saveProjectAs(projectPath_);
+    return writeProject(projectPath_, &projectVersion_);
 }
 
 bool EditorApplication::saveProjectAs(
     const std::filesystem::path& path) {
-    if (!saveDraft(path)) return false;
+    if (managed()) return saveDraft(path);
+    WorldProjectVersion version;
+    if (!writeProject(path, &version)) return false;
     projectPath_ = path;
+    projectVersion_ = std::move(version);
     legacyImportSource_.reset();
-    savedWorld_ = store_.snapshot().world;
     return true;
 }
 
 bool EditorApplication::saveDraft(
     const std::filesystem::path& path) {
+    return writeProject(path, nullptr);
+}
+
+bool EditorApplication::writeProject(
+    const std::filesystem::path& path, WorldProjectVersion* version) {
     try {
-        if (managed() && !projectPath_.empty()
-            && std::filesystem::exists(path)
-            && std::filesystem::equivalent(projectPath_, path)) {
-            throw std::runtime_error(
-                "Choose a separate draft outside the installed home.");
+        if (!version && !projectPath_.empty()) {
+            // An unavailable original must not prevent recovery to another drive.
+            std::error_code error;
+            const auto original = std::filesystem::weakly_canonical(projectPath_, error);
+            if (projectPath_ == path
+                || (!error && original == std::filesystem::weakly_canonical(path))
+                || std::filesystem::equivalent(projectPath_, path, error)) {
+                throw std::runtime_error("Choose a separate draft outside the open layout.");
+            }
         }
-        WorldProjectStore::save(path, store_.snapshot(), saveBuffer().get());
+        const auto current = store_.snapshot();
+        WorldProjectStore::save(path, current, saveBuffer().get(), version);
+        if (version) savedWorld_ = current.world;
         lastError_.clear();
         return true;
     } catch (const std::exception& error) {
@@ -1560,10 +1581,8 @@ void EditorApplication::redo() {
 }
 
 void EditorApplication::hideSelection() {
-    const std::optional<std::string>& selection =
-        editor_.status().selection;
-    if (selection) {
-        editor_.setObjectHidden(*selection, true);
+    if (editor_.hasObjectSelection()) {
+        editor_.setObjectHidden(*editor_.status().selection, true);
         invalidateRenderFrame();
     }
 }

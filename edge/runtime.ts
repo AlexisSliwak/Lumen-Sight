@@ -13,6 +13,7 @@ import type {
   RuntimeSnapshot,
 } from './types.js';
 import type {CloudLink} from './services/cloud.js';
+import {InactiveEdgeLeaseError} from './services/authored-world.js';
 import {cameraTelemetry} from './protocol-v2.js';
 import type {HaLightState} from './services/home-assistant.js';
 import {
@@ -521,6 +522,8 @@ export class EdgeRuntime {
       const reportedState =
         actual?.reportedState ??
         (candidates ? 'unavailable' : previousTelemetry?.reportedState ?? 'unknown');
+      const mode = previous?.overrideMode ?? wireString(source, 'override_mode', 'auto');
+      const overrideMode = mode === 'external_override' ? mode : parseManualLightMode(mode);
       this.#store.upsertLight({
         homeId,
         id,
@@ -530,18 +533,16 @@ export class EdgeRuntime {
         outside: wireString(source, 'classification', 'indoor') === 'outdoor_property',
         allowInferredOccupancy: source.inferred_occupancy_eligible === true,
         managed: source.managed === true,
-        desiredOn:
-          previous?.desiredOn ??
-          (reportedState === 'on' || source.desired_on === true),
+        desiredOn: overrideMode === 'forced_on' || overrideMode === 'forced_off'
+          ? overrideMode === 'forced_on'
+          : previous?.desiredOn ?? (reportedState === 'on' || source.desired_on === true),
         reportedState,
-        overrideMode:
-          previous?.overrideMode ??
-          wireString(source, 'override_mode', 'auto') as EdgeLight['overrideMode'],
+        overrideMode,
         connected: actual?.connected ?? (candidates ? false : previousTelemetry?.connected ?? false),
         lastReason:
           previous?.lastReason ??
           wireString(source, 'last_reason', 'catalog_sync'),
-        observedAt: actual?.observedAt ?? (candidates ? Date.now() : previousTelemetry?.observedAt ?? Date.now()),
+        observedAt: actual?.observedAt ?? (candidates ? Date.now() : previousTelemetry?.observedAt ?? 0),
       });
     }
     for (const lightId of priorLights.keys()) {
@@ -720,8 +721,17 @@ export class EdgeRuntime {
   }
 
   async pauseLocally(homeId: string, expectedRevision: number, idempotencyKey: string): Promise<EdgeHome> {
-    return await this.#store.runCommand<EdgeHome>(idempotencyKey, homeId, ['local.pause', expectedRevision],
+    if (!this.homeStatus(homeId).activeLease) throw new InactiveEdgeLeaseError();
+    const receipt = await this.#store.runCommand<EdgeHome>(idempotencyKey, homeId, ['local.pause', expectedRevision],
       async record => this.setLifecycle(homeId, 'shadow', expectedRevision, undefined, {origin: 'local', record}));
+    // An exact retry can replay a durable receipt after a later Owner resumed automation.
+    const current = this.homeStatus(homeId);
+    if (!current.activeLease) throw new InactiveEdgeLeaseError();
+    if (current.home.lifecycle !== 'shadow' || current.home.configRevision !== receipt.configRevision ||
+        current.appliedConfigRevision !== receipt.configRevision) {
+      throw new RevisionConflictError(expectedRevision, current.home.configRevision);
+    }
+    return receipt;
   }
 
   setLifecycle(
@@ -1131,7 +1141,6 @@ export class EdgeRuntime {
           ? {allowInferredOccupancy: update.allowInferredOccupancy}
           : {}),
         ...(update.managed !== undefined ? {managed: update.managed} : {}),
-        observedAt: Date.now(),
       };
       if (update.zoneIds !== undefined || update.managed === true) {
         const blockers = this.#lightTopologyBlockers(light, lightTopology(this.#bindings.get(homeId)));
@@ -1184,7 +1193,6 @@ export class EdgeRuntime {
             desiredOn: mode === 'auto' ? current.desiredOn : mode === 'forced_on',
             overrideMode: mode,
             lastReason: mode === 'auto' ? 'resume_auto' : 'manual_override',
-            observedAt: Date.now(),
           };
           this.#store.transaction(() => {
             this.#store.upsertLight(light);
@@ -1347,7 +1355,6 @@ export class EdgeRuntime {
         ...previous,
         desiredOn,
         lastReason: reason,
-        observedAt: Date.now(),
       };
       this.#store.upsertLight(light);
       this.#event(homeId, 'light_runtime', light);
@@ -1736,7 +1743,6 @@ export class EdgeRuntime {
         ...current,
         connected: false,
         reportedState: 'unavailable',
-        observedAt: Date.now(),
       };
       this.#store.upsertLight(unavailable);
       this.#event(light.homeId, 'light_runtime', unavailable);

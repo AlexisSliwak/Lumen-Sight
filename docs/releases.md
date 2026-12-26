@@ -2,86 +2,116 @@
 
 ## Install and verify
 
-Choose a [GitHub release](https://github.com/AlexisSliwak/Lumen-Sight/releases).
-Use the stable version for a property. Nightlies are prereleases for testing.
-Download the `LumenSight-Desktop` archive for your OS and CPU, `build.json`
-and `SHA256SUMS` from the same release. Linux uses `tar.gz`. Windows and
-macOS use ZIP. The platform names are `linux`, `win32` and `darwin`.
-Architectures are `x64` and `arm64`.
+Choose **Stable** for everyday use or **Nightly** for testing on
+[GitHub Releases](https://github.com/AlexisSliwak/Lumen-Sight/releases).
+The **Install LumenSight** table links to the full Studio installer.
+Use the column for your CPU, `x64` for Intel or AMD and `arm64` for
+Apple silicon or other ARM64 systems. Use files with **Desktop** in the
+name. Download the package, `build.json` and `SHA256SUMS` from the same tag.
 
-For example, in a fresh Linux x64 download directory run
+| Platform | Package | How to install after verification |
+| --- | --- | --- |
+| Windows | `win32` MSI | Open the MSI and follow Windows Installer. |
+| macOS | `darwin` PKG | Open the PKG and launch the app in Applications. |
+| Ubuntu and Debian | `linux` DEB | Open with the package manager or run `sudo apt install ./LumenSight-Desktop-*.deb`. |
+| Fedora | `linux` RPM | Open with the package manager or run `sudo dnf install ./LumenSight-Desktop-*.rpm`. |
+
+Use a fresh directory with one installer. For example, to check the
+Stable Linux x64 DEB from a Bash shell in that directory, run
 
 ```bash
-archive=LumenSight-Desktop-0.9.0-linux-x64.tar.gz
-test -s "$archive" && test -s build.json &&
-  grep -F "  $archive" SHA256SUMS &&
+package=LumenSight-Desktop-0.9.0-linux-x64.deb
+test -s "$package" && test -s build.json &&
+  grep -F "  $package" SHA256SUMS &&
+  grep -F '  build.json' SHA256SUMS &&
   sha256sum --check --strict --ignore-missing SHA256SUMS
 ```
 
-Look for `OK` for **both** files. Compare the full commit in `build.json`
-with the release tag in GitHub. Stop on missing files or a mismatch.
-Hashes detect corruption. They cannot authenticate the publisher if an
-attacker can replace the files and hashes together. The release workflow
-produces unsigned or ad hoc signed builds. It does not provide Developer ID,
-notarization or Windows publisher certification. Keep OS security controls
-enabled. Use a trusted source build where local policy requires it.
+Look for `OK` for both files. Compare the full commit in `build.json`
+with the release tag on GitHub. Stop on missing files or a mismatch.
+Checksums detect corruption. Confirm the source independently as anyone
+who can replace both the files and hashes can make them agree. The default
+workflow produces unsigned or ad hoc signed desktop builds. Keep operating
+system protections enabled. If your policy requires a trusted publisher,
+use a build approved by your administrator.
 
-Extract the entire archive to a fresh directory. Launch `LumenSight`,
-`LumenSight.exe` or the app bundle. On Linux use a desktop session supporting
-the Chromium sandbox, GTK 3, NSS and an unlocked Secret Service keyring
-with `secret-tool`. If startup fails, check those prerequisites in
-[Running locally](running-locally.md). Keep a verified prior archive for
-rollback. Close the current instance before replacing it.
+Launch **LumenSight** or **LumenSight Nightly**. Linux needs a graphical
+desktop with the Chromium sandbox and an unlocked Secret Service keyring
+with `secret-tool` for sign-in. See [Running locally](running-locally.md).
+Older releases may offer only the optional portable ZIP or tar.gz. Extract
+those copies into separate, empty directories and keep each tree together.
+The Studio installer already includes the model editor and the offline guide.
 
-Stable releases also include separate native editor installers for Windows
-(MSI), macOS (PKG) and Linux (DEB and RPM). The stable `manifest.json`
-describes the local editor installer feed. Its relative paths require the
-`artifacts/<version>/` layout. It is unsigned.
+Stable also carries **standalone editor** installers and a local
+`manifest.json` feed. These packages omit `Desktop` from their names.
+The unsigned feed expects `artifacts/<version>/` relative to the manifest.
+Publish it only through a trusted administrator. The standalone editor uses
+**Workspace → Application → Check local updates**. An editor started from Studio
+uses Studio's running version and refers you back to **Application**.
 
 ## Update from the app
 
-On first launch, Studio and the phone ask **Check for updates automatically?**
-Choose **Enable checks** to check public GitHub releases now, on later
-launches and once a day while open. The phone pauses in the background and
-catches up when you return. **No thanks** keeps checks manual. Both choices
-are saved. Profiles with existing preferences keep their current choice.
+Studio and the phone ask **Check for updates automatically?** on first
+launch. **Enable checks** contacts the public GitHub API at launch and once
+a day while open. **No thanks** keeps checks manual. Each answer is saved.
+Changing the layout or notification settings before answering leaves the
+question open. The phone pauses checks in the background and catches up on
+return. A notice appears outside settings even when signed out. Choose
+**View update** or dismiss that version until the next launch. Muting
+**Software updates** or **New versions** leaves manual checks available.
 
-An available release appears above the workspace or phone screen, even when
-signed out. **View update** opens the release details. Dismiss the notice to
-hide that version until the next launch. A different version can still appear
-during this session. Nothing downloads or installs automatically.
+1. In Studio **Application** or phone **Settings**, check the running version
+   and read **What’s new** offline. Choose **Stable** or **Nightly**.
+   **Switch pending** means the original build is still running.
+2. Choose **Check for updates**. Review the version and changes. The app
+   blocks offers that lack a matching saved-data format. Keep your current
+   version and drafts if verification fails. Back up projects and finish
+   active work before switching, especially when returning to an older Stable.
+3. In Studio choose **Download installer**. **Automatic downloads** requires
+   separate permission on this computer and automatic checks. Turn it off or
+   use **Cancel update** to stop a download. Importing or resetting preferences
+   disables automatic downloads. A portable copy is available under
+   **Offline and portable options** after a successful compatible check.
+4. Choose **Later** to leave the verified package under **Application** across
+   restarts. Use **Open installer** or **Show file** when ready. Studio checks
+   the selected tag, commit, OS, CPU, sizes, file hashes and format metadata.
+   It rechecks the stored package before opening it. Follow the system prompts,
+   close the app when asked and reopen the installed channel to verify the
+   running version. Installation and restart remain under your control.
+5. If the operating system refuses the package, keep your current copy.
+   Check platform, disk space and publisher requirements. If the package has
+   changed, check again and download a fresh verified copy. Repair an interrupted
+   installation with your system installer and a known compatible package.
 
-1. To change channels or check manually, open **Application** in Studio or
-   **Settings** on the phone. Check the running version and channel.
-   Choose **Stable** for normal use or **Nightly** for testing. The selection
-   is saved. **Switch pending** means you still have the original build open.
-2. Choose **Check for updates**. Stable reads GitHub’s latest release.
-   Nightly looks for a published prerelease with the Nightly version format.
-   A channel switch can take you back to an older Stable version. Keep a
-   compatible backup before switching.
-3. In Studio, confirm **Install** and choose a folder with sufficient free
-   space. The app checks the release tag, commit, OS, CPU, file sizes and
-   GitHub digests against `build.json` and `SHA256SUMS`. It unpacks a separate
-   copy and reveals it. Close the old build and start the new one. You can
-   cancel a download without replacing your current copy.
-4. For a private repository, sign in to GitHub in a browser and download
-   the three files above. **Verify a local release** checks a folder offline.
-   Compare the displayed commit independently and extract the archive yourself.
-   A folder chosen from disk is never run or extracted by this check.
+Checks omit your account credentials. Private releases require signing in
+through the browser under **Releases** or **GitHub Releases**. In Studio,
+**Offline and portable options → Verify a local release** checks the three
+files together without network access. Compare the displayed commit
+independently. Verification only reveals the file. It never opens the package.
 
-On phones, **Download phone source** opens the matching
-`LumenSight-Mobile-<version>-source.tar.gz` archive. Verify the SHA-256
-before following [the mobile build instructions](mobile.md). The repository
-does not distribute app-store builds or a production-signed APK. The Android
-test signer is temporary. Its key and test APK stay out of releases.
+On phones, use the configured store or **Download Android installer** for a
+directly distributed, publisher-signed build. Verify the displayed SHA-256.
+Android requires the same signer and a newer version code for a direct
+update. When blocked on a return to Stable, wait for the next compatible
+release. Removing the app can erase saved passes. Source builds provide
+**Download phone source** for the selected tag. See [mobile delivery](mobile.md#settings-and-updates).
+No client update deploys a service or restarts a property controller.
 
-Change automatic checks and update alerts independently in **Application**
-or phone **Settings**. Muting **Software updates** or **New versions** leaves
-checks and their results available. Checks use the public GitHub API without
-your account credentials. They cannot discover private releases. For a
-private repository, open **Releases** in Studio or **GitHub Releases** on the
-phone and sign in through your browser. Retry later after rate limits or
-network problems. No update restarts a service or deploys a controller image.
+## Remove a desktop installation
+
+Close Studio and its editor. In Windows **Installed apps**, remove the
+selected Studio channel and architecture. On macOS move that channel’s app
+from Applications to the Trash. On Ubuntu or Debian use `sudo apt remove
+lumensight-studio`. On Fedora use `sudo dnf remove lumensight-studio`.
+Substitute `lumensight-studio-nightly` for the preview channel. To remove
+a portable copy, remove only its extracted app directory after checking
+that you saved no projects inside it.
+
+System removal leaves preferences, local profiles, credentials, projects and
+recovery files in place. Other channels, the standalone editor, Docker stacks,
+Railway services and cloud data have their own lifecycle. Before transferring
+a computer, sign out and review **Account details → Active sessions**.
+Keep an independent backup of projects and unsaved copies.
 
 ## Channels
 
@@ -90,14 +120,15 @@ network problems. No update restarts a service or deploys a controller image.
 - Nightly uses `v<version>-nightly.<UTC YYYYMMDDHHmm>.<run number>`. It
   has a separate desktop profile, a purple icon and a **LumenSight Nightly** window
   title. It leaves the stable feed and GitHub’s latest release alone.
-  The container alias is `nightly`. Nightlies build and validate the complete
-  eight-installer feed and retain the individual installers for seven days.
-  Stable releases and standalone installer builds also upload the assembled feed.
+  The container alias is `nightly`. Each channel publishes eight full Studio
+  installers and six optional archives. CI also tests the eight standalone
+  editor packages. Stable and standalone builds upload the local editor feed.
 - The daily workflow runs at 08:17 UTC and skips a commit already published
   as the last nightly. Set the repository variable `PAUSE_NIGHTLY` to `true`
   to pause scheduled builds. Manual nightlies can rebuild the same commit.
 
-Desktop builds share the release choice and nonsecret preferences. Sessions,
+Desktop channels on the same computer share the release choice, local
+download permission and nonsecret preferences. Sessions,
 service credentials, editor recovery copies and window positions are separate.
 Use a test account and property in Shadow for prereleases. Separate profiles
 do not isolate a shared server or physical hardware. The default local ports
@@ -106,9 +137,10 @@ on their verified version.
 
 ## Publish from the default branch
 
-The studio ships with rendered channel icons. After changing the vector mark,
-run `bash scripts/render-icons.sh` with `rsvg-convert` installed and commit
-both generated PNGs. Regular builds use the checked-in files.
+Studio and both phone apps use the same mark. After changing the vector
+source, run `bash scripts/render-icons.sh` with `rsvg-convert` installed and
+check the generated desktop PNGs, Android foreground and opaque iOS icon.
+Regular builds use the checked-in files.
 
 Local activation and CI read the toolchain revision from `vcpkg.json`.
 When updating it, verify the Windows bootstrap checksums against the new
@@ -134,7 +166,8 @@ and the platform service step fails after eight minutes if a process hangs.
    Do not create a tag in advance. A running publication holds the channel
    lock. Keep the default branch at that commit through publication.
 4. Verify the published tag, `build.json`, checksums and release channel.
-   Smoke-test extracted archives before deployment. The containers
+   Exercise the installed app, upgrade and removal in disposable environments.
+   Check the portable copies separately. The containers
    `ghcr.io/alexissliwak/lumensight-{server,edge,worker}` use the same tag.
    Private packages require GHCR access. Pin deployments to the release tag.
 
@@ -152,6 +185,25 @@ The publisher runs [the mobile packaging script](../scripts/ci/package-mobile-so
 against the reviewed commit, includes the shared TypeScript contracts and
 stamps the phone manifest with the exact tag version. The source archive
 participates in the same digest validation as the desktop packages.
+For a direct Android release, configure the repository variable
+`LUMEN_ANDROID_CERT_SHA256` with the lowercase SHA-256 digest of the public
+signing certificate, without separators. Set the four Actions secrets
+`LUMEN_ANDROID_KEYSTORE_BASE64`, `LUMEN_ANDROID_KEYSTORE_PASSWORD`,
+`LUMEN_ANDROID_KEY_ALIAS` and `LUMEN_ANDROID_KEY_PASSWORD` through your
+secret manager. With the variable unset, publication omits the APK. A
+configured signer must match the built package or the release fails.
+The workflow stamps the channel version and a version code of 10 plus the
+publication run number. Keep that number increasing across both channels.
+The temporary CI test key and its APK never ship.
+
+Update the bundled highlights and saved-data family identifiers in
+[`shared/releases.ts`](../shared/releases.ts) when preparing a release.
+Increment the relevant family before an incompatible change to layouts,
+recovery, settings or the phone journal. Published notes and `build.json`
+must agree on the formats. Local editor feeds include `desktopFormat` and
+`notes` on each release. Older feeds need regeneration before a newer
+installer can be offered.
+
 The workflow checks the current default branch before publishing versioned
 containers. It reserves a new Git tag, uploads a draft and checks every asset
 against the returned SHA-256 digest before publishing. Container aliases

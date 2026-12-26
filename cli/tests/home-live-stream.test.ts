@@ -699,3 +699,29 @@ test('an idle viewer expires health and lease independently, without inventing a
   t.mock.timers.tick(180_000);
   assert.equal(snapshots.length, 3);
 });
+
+test('a forbidden socket confirms access over HTTP and retains the last snapshot through a network outage', async t => {
+  const harness = socketHarness();
+  const errors: Error[] = [];
+  const snapshots: RuntimeSnapshot[] = [];
+  let attempts = 0;
+  const stream = new HomeLiveStream({
+    endpoint: 'https://control.example.test', homeId: 'home-1', initialSnapshot: runtimeSnapshot(),
+    accessToken: async () => 'token',
+    fullResync: async () => {
+      attempts++;
+      if (attempts === 1) throw new TypeError('fetch failed');
+      return runtimeSnapshot(2);
+    },
+    handlers: {onSnapshot: snapshot => snapshots.push(snapshot), onError: error => errors.push(error)},
+    socketFactory: harness.factory, reconnectDelayMilliseconds: 1,
+  });
+  t.after(() => stream.stop());
+  await tick();
+  harness.sockets[0]?.serverClose(4403);
+  await t.waitFor(() => assert.equal(harness.sockets.length, 2), connectionWait);
+  assert.equal(attempts, 2);
+  assert.equal(errors.length, 1);
+  assert.deepEqual(snapshots.map(snapshot => snapshot.eventSequence), [2]);
+  assert.match(harness.connections[1]?.url ?? '', /after_sequence=2/);
+});

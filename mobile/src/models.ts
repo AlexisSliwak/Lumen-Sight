@@ -45,9 +45,13 @@ export function parseHome(value: unknown) {
 export function parseRuntime(value: unknown) {
   const v = object(value),
     homeId = string(v.home_id),
+    home = v.home === undefined ? undefined : parseHome(v.home),
     edge = scoped(v.edge, homeId);
+  if (home && home.id !== homeId)
+    throw new Error("Runtime summary belongs to another property.");
   return {
     homeId,
+    ...(home ? {home} : {}),
     lifecycle: choice(v.lifecycle, modes),
     ...receipt(v),
     worldRevision: integer(v.world_revision),

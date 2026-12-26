@@ -38,7 +38,7 @@ Use the [reporting contract](reporting.md) for actual ignore/link verification.
 | Worker, `cloud-worker/` | `pnpm run typecheck`; `pnpm test` | cloud-worker/package.json; admission, crypto and inference tests. |
 | Guide, `guide-site/` | `pnpm test` | guide-site/package.json; builds and checks static artifacts. Follow with relevant interaction/visual checks when UI behavior changed. |
 | React Native, `mobile/` | `pnpm run typecheck`; `pnpm run lint`; `pnpm test` | AGENTS.md, `mobile/package.json`, `.github/workflows/mobile.yml`; restore only when required. Focus by actual test file first. |
-| Android, `mobile/` | `pnpm run build:android` | Mobile CI/full gate; Android SDK and compatible Java/Gradle required. Debug build does not verify release signing. |
+| Android, `mobile/` | `pnpm run build:android` | Mobile CI and the full gate require the Android SDK and JDK 17. Use `bash scripts/ci/test-android-release.sh` from a disposable Linux checkout root for ephemeral signing, bundled assets and ABI checks. Test the publisher identity separately when authorized. |
 | Android JVM, `mobile/` | `pnpm run test:android` | Bash and the Gradle wrapper, JDK 17 and the Linux Android SDK for Linux checks. |
 | iOS, `mobile/` on macOS | `pnpm run build:ios` | Mobile CI/full gate; Xcode/macOS required. Static Swift inspection is not compilation or hardware validation. |
 | Runtime restart/offline parity, repository root | `pnpm run test:e2e:rollout` | Root package.json and `e2e/rollout/orchestrate.mjs`; Docker engine and image dependencies required. See isolation rules below. |

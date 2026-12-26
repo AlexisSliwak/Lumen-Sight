@@ -1,13 +1,13 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {Box, Text, useApp, useInput} from 'ink';
 import type {HomeSummary, RuntimeSnapshot} from '../shared/contracts.js';
-import type {ManagedHomeClient} from './services/control-plane.js';
+import {isAccessLoss, type ManagedHomeClient} from './services/control-plane.js';
 import type {DoctorReport} from './services/diagnostics.js';
 import type {HomeLiveConnectionState} from './services/home-live-stream.js';
 import {updateStatusText} from './services/diagnostics.js';
 import type {ApplicationProcesses} from './services/processes.js';
 import {UpdatePoller} from './services/update-poller.js';
-import type {UpdateService, UpdateState} from './services/update-service.js';
+import {updateIdentity, type UpdateService, type UpdateState} from './services/update-service.js';
 
 interface DashboardItem {
   readonly id:
@@ -217,6 +217,16 @@ export function Dashboard({
     };
   }, [control]);
 
+  function closeIfRevoked(error: unknown) {
+    if (!isAccessLoss(error)) return false;
+    setSnapshot(undefined);
+    setHomes([]);
+    setConfirmActivation(false);
+    setManagedScreen('tools');
+    setNotice(error.message);
+    return true;
+  }
+
   const streamedHomeId =
     managedScreen === 'home' ? snapshot?.home.id : undefined;
   useEffect(() => {
@@ -246,7 +256,8 @@ export function Dashboard({
       },
       onError: (error) => {
         if (active && mounted.current) {
-          setNotice(`Live update warning · ${error.message}`);
+          if (closeIfRevoked(error)) active = false;
+          else setNotice(`Live update warning · ${error.message}`);
         }
       },
     });
@@ -306,9 +317,11 @@ export function Dashboard({
   };
 
   const installUpdate = async (version: string) => {
+    if (updateState.status !== 'available') return;
     setPendingVersion(version);
     setBusy(true);
     const result = await updates.install({
+      reviewed: updateIdentity(updateState.candidate),
       confirm: () =>
         new Promise<boolean>((resolve) => {
           confirmation.current = resolve;
@@ -358,7 +371,7 @@ export function Dashboard({
             setNotice('Live runtime snapshot loaded.');
           })
           .catch((error: unknown) => {
-            if (mounted.current) {
+            if (mounted.current && !closeIfRevoked(error)) {
               setNotice(
                 `Unable to load home · ${
                   error instanceof Error ? error.message : String(error)
@@ -392,7 +405,7 @@ export function Dashboard({
               }
             })
             .catch((error: unknown) => {
-              if (mounted.current) {
+              if (mounted.current && !closeIfRevoked(error)) {
                 setNotice(
                   `Unable to activate automation · ${
                     error instanceof Error ? error.message : String(error)
@@ -427,7 +440,7 @@ export function Dashboard({
             }
           })
           .catch((error: unknown) => {
-            if (mounted.current) {
+            if (mounted.current && !closeIfRevoked(error)) {
               setNotice(
                 `Unable to refresh · ${
                   error instanceof Error ? error.message : String(error)
@@ -452,7 +465,7 @@ export function Dashboard({
             }
           })
           .catch((error: unknown) => {
-            if (mounted.current) {
+            if (mounted.current && !closeIfRevoked(error)) {
               setNotice(
                 `Unable to discover cameras · ${
                   error instanceof Error ? error.message : String(error)
@@ -475,7 +488,7 @@ export function Dashboard({
             }
           })
           .catch((error: unknown) => {
-            if (mounted.current) {
+            if (mounted.current && !closeIfRevoked(error)) {
               setNotice(
                 `Unable to load light candidates · ${
                   error instanceof Error ? error.message : String(error)
@@ -498,7 +511,7 @@ export function Dashboard({
             }
           })
           .catch((error: unknown) => {
-            if (mounted.current) {
+            if (mounted.current && !closeIfRevoked(error)) {
               setNotice(
                 `Unable to start mobile mapping · ${
                   error instanceof Error ? error.message : String(error)
@@ -528,7 +541,7 @@ export function Dashboard({
               }
             })
             .catch((error: unknown) => {
-              if (mounted.current) {
+              if (mounted.current && !closeIfRevoked(error)) {
                 setNotice(
                   `Unable to reconcile occupancy · ${
                     error instanceof Error ? error.message : String(error)
@@ -560,7 +573,7 @@ export function Dashboard({
               }
             })
             .catch((error: unknown) => {
-              if (mounted.current) {
+              if (mounted.current && !closeIfRevoked(error)) {
                 setNotice(
                   `Unable to enter shadow mode · ${
                     error instanceof Error ? error.message : String(error)
@@ -585,7 +598,7 @@ export function Dashboard({
             if (mounted.current) setNotice('Managed home opened in the editor.');
           })
           .catch((error: unknown) => {
-            if (mounted.current) {
+            if (mounted.current && !closeIfRevoked(error)) {
               setNotice(
                 `Unable to open editor · ${
                   error instanceof Error ? error.message : String(error)

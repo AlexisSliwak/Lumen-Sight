@@ -90,3 +90,17 @@ test('provider failures never expose upstream secrets or silently acknowledge a 
   await assert.rejects(connection('',()=>new Response('x'.repeat(1048577))).railway.inspect(), /too large/);
   await assert.rejects(connection('',()=>Response.json({data:{deploymentStop:false}})).railway.operate('edge','stop'), /acknowledge/);
 });
+
+test('disconnecting Railway retires pending reads and prevents further use of a forgotten token', async () => {
+  const wait = Promise.withResolvers();
+  const {requests, railway} = connection('', () => wait.promise);
+  const pending = assert.rejects(railway.inspect(), /session has ended/);
+  railway.disconnect();
+  wait.resolve(Response.json({data: {projectToken: {projectId: 'a', environmentId: 'b'}}}));
+  await pending;
+  await assert.rejects(railway.inspect(), /session has ended/);
+  assert.equal(requests.length, 1, 'no second inspection query after disconnect');
+  const malformed = connection('', () => new Response('private provider details')).railway;
+  await assert.rejects(malformed.inspect(), error =>
+    /invalid response/.test(error.message) && !error.message.includes('private provider details'));
+});

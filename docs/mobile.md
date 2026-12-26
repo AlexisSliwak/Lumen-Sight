@@ -7,7 +7,13 @@ cameras provide ongoing occupancy observations.
 
 ## Build and launch
 
-Use a checkout or extract the entire **LumenSight-Mobile** release archive.
+When the release page offers a publisher-signed Android package, use
+**Install on Android** for ARM64 or x86-64. Compare its SHA-256 with the
+same release’s `SHA256SUMS` before opening it. Use the system installer and
+reopen the app to check its version. If your organization supplies an
+approved store build, install and update through that store.
+
+For a source build, use a checkout or extract the **LumenSight-Mobile** source archive.
 Keep `mobile/`, `shared/` and `docs/` together. The shared account, preferences
 and release contracts are part of the app. On Linux, compare
 `sha256sum LumenSight-Mobile-*-source.tar.gz` with the digest in Settings
@@ -76,14 +82,24 @@ the current screen, even before sign-in. Tap **View update** for the
 download details or **Dismiss** to hide that version until the next launch.
 Notices wait until an active mapping pass ends.
 
-Open **Settings** even while signed out. The version shown is the installed
-JavaScript build. Choose **Stable** or **Nightly**, then **Check for updates**.
-A pending switch finishes when you launch the matching build. A private
-repository requires the browser's GitHub sign-in. Select the matching
-release there. The source archive uses the channel version in
-`mobile/package.json`. Native project version numbers remain at the base
-version. Build and install with the same trusted signing identity to
-preserve access to device storage.
+Open **Settings** even while signed out. **What’s new** shows highlights
+for the running build offline. Choose **Stable** or **Nightly**, then
+**Check for updates** to read the offered changes. A pending switch finishes
+when you launch the matching build. A private repository requires signing
+in to GitHub through the browser. Keep the app installed if compatibility
+with saved passes cannot be verified.
+
+**Download Android installer** appears in a direct build only for a newer
+package signed by the same publisher. Android checks its signature. If the
+Stable package has a lower version code than the installed Nightly, wait
+for a newer Stable build. Removing the app or clearing its data may erase
+encrypted passes and pairing keys. Store availability and installation are
+controlled by the selected store.
+
+**Download phone source** opens the tagged source archive. Its
+`mobile/package.json` sets the running version and Android version name.
+The iOS native project keeps the base marketing version. Preserve the
+trusted signing identity when rebuilding to keep access to local data.
 
 Source releases do not include a distribution key or a signed store build.
 A distributor with approved App Store, TestFlight or Google Play tracks can
@@ -105,9 +121,13 @@ Leave out camera images, property details and access codes.
 ## Sign in and select a property
 
 1. While signed out, choose **Change coordinator** if the address needs
-   updating. Check **HTTPS address** and choose **Use this coordinator**.
-   Each coordinator keeps its own local pairings and saved passes.
-2. Enter your email and password. Supply an authenticator code when requested.
+   updating. Check **HTTPS address** and choose **Use this coordinator**
+   or **Keep current address**. Password entry stays locked until you
+   confirm the destination. Each coordinator has separate local pairings
+   and saved passes.
+2. Enter your email and password. Supply an authenticator code or a saved
+   single-use recovery code with its hyphens. If the challenge expires,
+   enter your password again to start a fresh challenge.
 3. Select the property. Choose **Refresh properties** to find a new home.
 
 Owners, Managers, and Viewers see only homes available through their household
@@ -124,23 +144,41 @@ Confirm your email, password and current authenticator or recovery code.
 Finish or cancel a live pass before opening settings. Account deletion
 does not erase device-local passes or pairings.
 
+To move to a new authenticator, choose **Replace authenticator** under
+**Load account details** and select **Prepare new authenticator**. Save
+the new key in your authenticator and the new recovery codes offline.
+Keep the old credentials until the replacement is confirmed. You'll need
+your password, a code from the current authenticator or an unused recovery
+code, and a six-digit code from the new authenticator. If you used a
+recovery code to sign in, you need another unused one for this step.
+
+A successful replacement signs out your other coordinator sessions.
+It leaves local controller pairings alone. If the connection drops, check
+the replacement status before trying again.
+
 The selected home shows lifecycle, edge state and observation time above four tabs.
 Returning to the foreground refreshes live state once any busy operation finishes.
 When the stream rejects an expired token, an HTTPS authorization check refreshes
-the session; actual property revocation remains an explicit stopped state.
+the session. Confirmed loss of property access closes that view and stops
+mapping. A role change to Viewer also ends capture. Incoming frames are
+ignored as soon as access changes. If the phone cannot confirm shutdown,
+choose **Retry camera stop** even from the property list, or **Retry sign out**
+if sign-out is pending. Close the app if the camera remains active.
+Expired or rejected account access returns to sign-in. A network
+failure leaves the last known state visible. A quiet or disconnected phone
+can learn of a remote change only on a later request, event or reconnect.
 Owners can request **Shadow** or confirm **Enable automation** when ready.
 Compare the requested mode with the applied one. A queued or rejected change
 does not confirm that the controller switched modes. If the coordinator is
 offline, use **Pause locally** from the bound desktop.
 
-- **lights**: fixture list with Reported, Desired, connectivity, zones,
-  observation time, last reason and override mode.
-- **cameras**: connection, calibration, last frame and cloud-inference state.
+- **Lights** shows Reported, Desired, connectivity, zones, observation time,
+  last reason and override mode.
+- **Cameras** shows connection, calibration, last frame and cloud inference.
   Owners enable encrypted cloud inference through explicit confirmation.
-- **occupancy**: section counts, indoor/outdoor classification, uncertainty
+- **People** shows section counts, indoor/outdoor classification, uncertainty
   and manual reconciliation.
-- **mapping**: local edge pairing, capture capability, encrypted pending frames
-  and pass controls.
+- **Map** handles local pairing, capture, encrypted pending frames and pass controls.
 
 The app negotiates the binary `lumen.v2.protobuf` runtime stream and reconnects
 at 11 minutes 45 seconds, before the control plane's 12-minute rotation. It
@@ -153,10 +191,13 @@ that snapshot. If the connection keeps failing, the phone doubles the retry
 interval from two seconds to a maximum of 30 seconds. A stable connection or
 newer data restores the short interval. You can refresh manually while waiting.
 
-Lifecycle, outside-light classification, and camera cloud-consent actions send
-the snapshot's `expected_config_revision`. A stale view receives a conflict
-rather than overwriting newer configuration; use **Refresh** before
-retrying the action.
+Mode overrides, lifecycle, outside-light classification and camera cloud
+consent send the reviewed `expected_config_revision`. On a conflict, use
+**Refresh** and review the current property before confirming again.
+A successful request and a failed follow-up refresh appear separately.
+Refresh before repeating an uncertain action. Retrying the same count or
+invitation with the same details reuses its original request ID across a
+restart. Signing out ends that session’s retry history.
 
 ## Light controls
 
@@ -189,7 +230,7 @@ remain read-only. The server enforces these rules even if a client is modified.
 
 ## Occupancy reconciliation
 
-The **occupancy** view lists each confirmed section and its count. An indoor token
+The **People** tab lists each confirmed section and its count. An indoor token
 that loses evidence becomes uncertain after two seconds but stays counted and
 continues to demand eligible zones.
 
@@ -248,9 +289,23 @@ The mobile token can access capture routes for exactly its paired home. It
 cannot read runtime state, configure devices, control lights, or act as an edge
 administrator.
 
-The capture token expires 30 days after a successful claim. It is not a
-renewable account session; pair the device again after expiry. A local edge
-administrator can inspect or revoke issued phone sessions:
+The capture token expires 30 days after a successful claim. Pair the device
+again after expiry. To retire a phone, complete both local and account steps.
+
+1. On the phone open **Map → Local pairing** to find the device fingerprint.
+   This identifies the phone. The fingerprint shown when pairing identifies
+   the controller.
+2. As an Owner in Studio, open **Controller → Paired phones** on the bound
+   property. Match the complete device fingerprint. Choose **Revoke access**
+   and confirm for every active matching row, in each affected property.
+3. On the phone, stop capture and confirm **Forget local pairing** for that
+   property. This clears its local credential and preserves other properties,
+   the device identity and encrypted passes. Pair again to upload saved work.
+4. Review **Active sessions** to sign the device out of the coordinator.
+   This is separate from the controller grants. If the phone is missing,
+   complete the controller and coordinator steps remotely where available.
+
+A local edge administrator can also inspect and revoke grants through HTTPS.
 
 ```text
 GET    /api/v2/homes/{home_id}/mobile-sessions
@@ -261,8 +316,11 @@ Both are local-edge HTTPS routes authenticated with the administrator bearer
 token, not the phone token or cloud account token. The list contains session
 ID, SHA-256 device-key fingerprint, created/expiry times, optional revocation
 time, and `active`. It never exposes the capture token or device public key.
-Revocation immediately blocks the next capture request; remove the paired edge
-from the phone as well if the device is being retired.
+The next capture request after revocation is rejected. A confirmed
+controller denial stops capture and blocks uploads until the phone is paired
+again. This applies even when a later check times out or you have switched
+properties. A delayed denial for an old pairing cannot disable its replacement.
+A transport failure alone preserves the ability to capture offline.
 
 If pairing is missing, expired, has a different fingerprint, uses plain HTTP,
 or returns a different endpoint, no credential is saved and mapping remains
@@ -402,6 +460,12 @@ so a stalled app cannot accumulate raw frames in the native event queue. This
 receipt does not delete encrypted data: deletion still requires edge acceptance.
 A terminal camera failure finishes the interrupted pass, preserves committed
 frames, and allows a new pass to start; late failures and encoding diagnostics from an older pass/session are ignored.
+
+During native startup or capture, **Return to Map** takes you back to the
+pass. If camera startup stops before any frame arrives, the phone drops
+the empty pass. If storage fills after capture stops, keep the app installed,
+free space and retry the upload. Reopen the app if a confirmed cancellation
+reports that encrypted files still need cleanup.
 
 Raw frames exist in app memory only long enough to enter the encrypted spool.
 They are not uploaded to the cloud control plane. Preview interruption does not

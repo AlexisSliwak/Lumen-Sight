@@ -21,15 +21,27 @@
 - Studio and the phone ask once at launch about automatic GitHub checks.
   Opt in to see available Stable or Nightly releases from the main screen
   at launch and during use. Manual checks and alerts remain independent.
-  Studio verifies the archive before unpacking a separate copy. Each
-  channel also carries a matching mobile source archive.
+  Read release notes in the app. Studio can download a verified installer
+  with separate permission. Choose Later to keep it for the next session.
+  Both channels include full desktop installers and phone source. Signed
+  Android packages require a configured publisher.
 - Export, import and reset preferences without removing personal data.
   Studio, Light study and the model editor restore window placement.
 - Review sessions, sign out another device, export personal data and review
   account deletion on desktop and phone. Owners can invite a successor
   without leaving a shared property or paired controller unattended.
-- Find editor objects by name, type or collection. Reopen recent layouts or
-  recover an interrupted edit as a new local draft.
+- Restart an interrupted authenticator enrollment. After verification, replace
+  an authenticator using the current password, an existing factor or spare
+  recovery code and proof from the new authenticator. Review the result
+  after a connection drop.
+- Find surfaces, fixtures, cameras, zones and sections in the model editor.
+  Use Save As to keep a separate local copy. A stale window can no longer
+  overwrite a changed project. Undo restores object visibility and collections.
+- Review a light override before sending it. A successful request stays
+  visible even if refreshing the property fails. Retrying an uncertain count
+  correction or invitation reuses its original request.
+- Match a phone by its device fingerprint and revoke local controller access
+  separately from signing it out. Keep encrypted passes when forgetting a pairing.
 - Concurrent Studio and model editor session writes now retry temporary
   Windows file sharing conflicts without repeating an account change.
 - Large layouts share unchanged geometry across undo and redo. Saving,

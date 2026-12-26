@@ -4,9 +4,9 @@ import {
   channelName, defaults, deviceNotice, exportPreferences, importPreferences, maximumPreferenceBytes, updatePrompt,
   type DeviceObservation, type Preferences,
 } from '../../shared/preferences';
-import {feedbackDraft, feedbackUrl, releasesUrl, runningChannel} from '../../shared/releases';
+import {feedbackDraft, feedbackUrl, releasesUrl, runningChannel, runningNotes} from '../../shared/releases';
 import type {State} from './controller';
-import {mobileVersion, PhoneSettings, storeUrl} from './preferences';
+import {directAndroid, mobileVersion, PhoneSettings, storeUrl} from './preferences';
 import {Button, confirm, styles} from './ui';
 
 const running = runningChannel(mobileVersion);
@@ -62,9 +62,11 @@ export function SettingsPanel({settings, updateOnly}: {settings: PhoneSettings; 
   const [paste, setPaste] = useState<string | null>(null);
   const [message, setMessage] = useState('');
   const [help, showHelp] = useState(false);
+  const [notes, showNotes] = useState(false);
   const [linkError, setLinkError] = useState('');
   const channel = channelName(value.channel);
   const store = storeUrl(delivery, value.channel);
+  const download = update?.url;
   const storeTitle = delivery === 'android' ? 'Google Play' : value.channel === 'stable' ? 'App Store' : 'TestFlight';
   const open = (url: string) => {
     setLinkError('');
@@ -74,7 +76,7 @@ export function SettingsPanel({settings, updateOnly}: {settings: PhoneSettings; 
     <Text style={[styles.label, styles.fill]}>{label}</Text>
     <Switch accessibilityLabel={label} value={value[key]} disabled={busy}
       trackColor={{true: '#73c8aa', false: '#506966'}}
-      onValueChange={enabled => { void settings.save({...value, [key]: enabled}); }}/>
+      onValueChange={enabled => { void settings.save({...value, [key]: enabled}, key === 'automaticChecks'); }}/>
   </View>;
   const replace = async (source: string | null) => {
     setMessage('');
@@ -97,12 +99,15 @@ export function SettingsPanel({settings, updateOnly}: {settings: PhoneSettings; 
       <Text style={styles.kicker}>UPDATES</Text>
       <Text style={styles.title} selectable>LumenSight · v{mobileVersion}</Text>
       <Text style={styles.label}>Running {channelName(running)}</Text>
+      <Button title={notes ? 'Hide release notes' : 'What’s new in v' + mobileVersion}
+        tone="quiet" onPress={() => showNotes(!notes)}/>
+      {notes && <Text style={styles.label} selectable>{runningNotes}</Text>}
       <View style={styles.row}>
         {(['stable', 'nightly'] as const).map(c => <Button key={c} title={channelName(c)}
           tone={value.channel === c ? 'primary' : 'quiet'} selected={value.channel === c}
-          disabled={busy} onPress={() => { if (value.channel !== c) void settings.save({...value, channel: c}); }}/>)}
+          disabled={busy} onPress={() => { if (value.channel !== c) void settings.save({...value, channel: c}, false); }}/>)}
       </View>
-      {running !== value.channel && <Text style={styles.highlight}>Switch pending · Install {channel} to finish.</Text>}
+      {running !== value.channel && <Text style={styles.highlight}>Switch pending · Check for a compatible {channel} build.</Text>}
       <Text style={styles.note}>{value.channel === 'nightly' ? 'Nightly contains early changes and may be less reliable.' :
         'Stable is recommended for everyday use.'} Checks contact GitHub without your account credentials.</Text>
       {toggle('Check at launch and daily while open', 'automaticChecks')}
@@ -111,15 +116,19 @@ export function SettingsPanel({settings, updateOnly}: {settings: PhoneSettings; 
       {!!error && <Text style={styles.highlight} accessibilityRole="alert">{error}</Text>}
       {update && <View>
         <Text style={styles.label} accessibilityLiveRegion="polite">{update.state === 'current' ? 'Up to date' :
-          update.state === 'ahead' ? 'This build is newer' : 'Available'} · {update.version}</Text>
-        {!store && <>
-          <Text style={styles.note}>Build this source on a computer with the mobile instructions in docs/mobile.md. Verify the archive first.</Text>
+          update.state === 'ahead' ? 'This build is newer' : update.state === 'blocked' ? 'Update blocked' : 'Available'} · {update.version}</Text>
+        {!!update.blockedReason && <Text style={styles.highlight} accessibilityRole="alert">{update.blockedReason}</Text>}
+        <Text style={styles.label} selectable>{update.notes}</Text>
+        {update.state === 'available' && store && <Button title={'Open ' + storeTitle} onPress={() => open(store)}/>}
+        {!store && download && <>
+          <Text style={styles.note}>{update.apk
+            ? 'Verify this file before opening it. Android checks the signature and asks before updating. Keep this app installed to preserve saved passes.'
+            : 'Build this source on a computer with the mobile instructions in docs/mobile.md. Verify the archive first.'}</Text>
           <Text style={styles.note} selectable>SHA-256 · {update.sha256}</Text>
-          <Button title="Download phone source" onPress={() => open(update.url)}/>
+          <Button title={update.apk ? 'Download Android installer' : 'Download phone source'} onPress={() => open(download)}/>
         </>}
       </View>}
-      {store ? <Button title={'Open ' + storeTitle} onPress={() => open(store)}/> :
-        <Text style={styles.note}>This build uses source releases. A signed store update is unavailable.</Text>}
+      {!store && !directAndroid && <Text style={styles.note}>This build uses source releases. A signed store update is unavailable.</Text>}
       <Button title="GitHub Releases" tone="quiet" onPress={() => open(releasesUrl)}/>
     </View>
   );
@@ -159,7 +168,7 @@ export function SettingsPanel({settings, updateOnly}: {settings: PhoneSettings; 
       <Button title={help ? 'Close quick guide' : 'Open quick guide'} tone="quiet" onPress={() => showHelp(!help)}/>
       {help && <>
         <Text style={styles.label}>Connect to your property</Text>
-        <Text style={styles.note}>Sign out before changing the HTTPS coordinator. Verify the address with your Owner and use your authenticator to sign in.</Text>
+        <Text style={styles.note}>Sign out before changing the HTTPS coordinator. Verify the address with your Owner and sign in with an authenticator or recovery code.</Text>
         <Text style={styles.label}>A light stays off</Text>
         <Text style={styles.note}>Check reported state and manual overrides first. Ask an Owner to confirm the fixture, zone, unobstructed eye path and camera calibration. Shadow mode never switches a light.</Text>
         <Text style={styles.label}>Connection lost</Text>

@@ -39,6 +39,7 @@ export interface StudioState {
   connection: HomeLiveConnectionState;
 }
 export type Feed =
+  | {type: 'access-lost'; home: string; page: WorkspacePage}
   | ({type: 'snapshot'; home: string} & StudioSnapshot)
   | {type: 'state'; home: string; state: HomeLiveConnectionState};
 
@@ -46,7 +47,9 @@ export interface SettingsState {
   value: Preferences;
   warning: string;
   askForUpdates: boolean;
-  phase: 'idle' | 'checking' | 'verifying' | 'installing';
+  automaticDownloads: boolean;
+  ready: boolean;
+  phase: 'idle' | 'checking' | 'verifying' | 'installing' | 'downloading';
   progress: number;
   checkedAt: number | null;
   info: UpdateInfo | null;
@@ -54,7 +57,8 @@ export interface SettingsState {
   failure: boolean;
   notification: string;
 }
-export type SettingsAction = 'read' | 'change' | 'reset' | 'export' | 'import' | 'check' | 'install' | 'verify' | 'cancel' | 'dismiss';
+export type SettingsAction = 'read' | 'change' | 'reset' | 'export' | 'import' | 'check' | 'install' | 'verify' | 'cancel' | 'dismiss'
+  | 'allowDownloads' | 'stopDownloads' | 'download' | 'openInstaller' | 'reveal' | 'later';
 export type SupportLink = 'releases' | 'bug' | 'idea';
 
 export interface Dashboard {
@@ -67,7 +71,7 @@ export interface Dashboard {
   sight(home: string): Promise<SightReport>;
   readiness(home: string, local: boolean): Promise<ActivationReadiness | null>;
   frame(home: string, camera: string): Promise<Uint8Array>;
-  pause(home: string, revision: number): Promise<StudioSnapshot>;
+  pause(home: string, revision: number, edgeId: string): Promise<StudioSnapshot | {retryRevision: number}>;
   restore(home: string, revision: number, digest: string): Promise<'queued' | 'complete'>;
   inspect(provider: Provider): Promise<ServiceList>;
   operate(provider: Provider, identity: string, component: string, revision: string, operation: Operation): Promise<ServiceList>;

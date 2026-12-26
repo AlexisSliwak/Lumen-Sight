@@ -16,6 +16,7 @@ const icon = join(__dirname, nightly ? 'icon-nightly.png' : 'icon-stable.png');
 app.setName(productName);
 if (process.platform === 'win32') app.setAppUserModelId(nightly ? 'io.lumensight.studio.nightly' : 'io.lumensight.studio');
 // The editor and its private services inherit the same release channel.
+process.env.LUMEN_STUDIO_VERSION = version;
 if (nightly) {
   process.env.LUMEN_RELEASE_CHANNEL = 'nightly';
   app.setPath('userData', join(app.getPath('appData'), productName));
@@ -164,7 +165,7 @@ async function start() {
   const {workspace} = runtime;
   const win = windowFor(false);
   const settings = new SettingsDesk(win, nightly ? dirname(runtime.paths.config) : runtime.paths.config,
-    version, (name, contents) => saveJson(win, name, contents), () => {
+    runtime.paths.cache, version, (name, contents) => saveJson(win, name, contents), () => {
       clearPlacements(app.getPath('userData'));
       resetWindow(win);
       resetWindow(study);
@@ -193,6 +194,14 @@ async function start() {
     clearTimeout(latest);
     latest = undefined;
   }
+  function checkAccess(home: string, error: unknown) {
+    if (!home || home !== activeHome || workspace.selected?.id !== home) return;
+    const page = workspace.accessLost(error);
+    if (!page) return;
+    if (!page.signedIn) desk.forgetRailway();
+    send({type: 'access-lost', home, page});
+    stop();
+  }
   function watch(snapshot: RuntimeSnapshot) {
     stop();
     const home = snapshot.homeId;
@@ -207,6 +216,7 @@ async function start() {
           if (last) send({type: 'snapshot', home, ...roomState(last)});
         }, 75);
       },
+      onError(error) { checkAccess(home, error); },
       onState(state) {
         if (home !== activeHome) return;
         connection = state;
@@ -221,10 +231,13 @@ async function start() {
           event.senderFrame.url !== base) return {ok:false, message:'Open the desktop studio to continue.'};
       if (pending) return {ok:false, message:'Wait for the current request to finish.'};
       pending = true;
+      const home = activeHome;
+      const watched = subscription;
       // Electron logs rejected IPC handlers, including the native stack. Send
       // operator-facing failures as values and reject only inside the preload.
       try { return {ok:true, value:await handler(...values)}; }
       catch (error) {
+        if (subscription === watched) checkAccess(home, error);
         return {ok:false, message:error instanceof Error ? error.message : 'Could not complete the request.'};
       }
       finally { pending = false; }
@@ -241,10 +254,12 @@ async function start() {
     const {key, home, target, fields} = decodeDesktopRequest(JSON.stringify(input));
     if (key === 'install' || key === 'check') throw new Error('Select Application to manage desktop updates.');
     const prior = workspace.lastSnapshot;
+    const wasSignedIn = workspace.signedIn;
     if (key === 'logout' || key === 'server' || key === 'deleteAccount') desk.forgetRailway();
     try {
       const page = await workspace.request(key, home, target, fields);
       const snapshot = workspace.lastSnapshot;
+      if (!page.signedIn && wasSignedIn) desk.forgetRailway();
       if (!page.home || page.home !== activeHome) stop();
       if (snapshot && (snapshot !== prior || !subscription)) {
         // A live event may arrive while the overview HTTP response is in flight.
@@ -254,7 +269,8 @@ async function start() {
       }
       return {version, page, connection, ...(last && page.home === last.homeId ? roomState(last) : {})};
     } catch (error) {
-      const page = workspace.failure(error instanceof Error ? error.message : 'Request failed.');
+      const page = workspace.failure(error, {key, home, target});
+      if (!page.signedIn && wasSignedIn) desk.forgetRailway();
       if (activeHome !== page.home) stop();
       return {page, version, connection, ...(last ? roomState(last) : {})};
     }
@@ -265,10 +281,21 @@ async function start() {
     const client = runtime.property(home, true);
     if (!testing && !win.isVisible()) throw new Error('Return to the room to resume live sight.');
     if (!monitor || monitor.home !== home || performance.now() >= monitor.expires) {
-      monitor = {home, expires: performance.now() + 55_000, read: await client.openSightMonitor(home)};
+      const watched = subscription;
+      const read = await client.openSightMonitor(home);
+      // An Owner may have signed out or switched rooms during the capability check.
+      if (!watched || watched !== subscription || activeHome !== home) throw new Error('Reopen the sight monitor.');
+      monitor = {home, expires: performance.now() + 55_000, read};
     }
-    try { return await monitor.read(); }
-    catch (err) { monitor = undefined; throw err; }
+    const current = monitor;
+    try {
+      const report = await current.read();
+      if (current !== monitor) throw new Error('Reopen the sight monitor.');
+      return report;
+    } catch (err) {
+      if (current === monitor) monitor = undefined;
+      throw err;
+    }
   });
   // Read the coordinator and local controller in parallel. Each transport
   // retains its own one-request limit.
@@ -286,19 +313,23 @@ async function start() {
     if (!testing && !win.isVisible()) throw new Error('Reopen the camera to get a new frame.');
     return runtime.property(string(id), true).calibrationFrame(string(id), string(camera));
   });
-  handle('pause', async (id, revision) => {
+  handle('pause', async (id, revision, reviewedEdge) => {
     if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
       throw new Error('Review the latest local revision first.');
     }
     const home = string(id);
     const client = runtime.property(home, true);
     const edge = last?.edge.id;
-    if (!edge || last?.homeId !== home) throw new Error('Open the bound controller’s property before pausing.');
-    const applied = await client.localPause(home, revision);
-    if (runtime.property(home, true) !== client || last?.homeId !== home || last.edge.id !== edge) {
+    if (!edge || edge !== reviewedEdge || last?.homeId !== home || last.home.role !== 'owner') {
+      throw new Error('Open the bound controller’s property before pausing.');
+    }
+    const applied = await client.localPause(home, revision, edge);
+    if (runtime.property(home, true) !== client || last?.homeId !== home ||
+        last.edge.id !== edge || last.home.role !== 'owner') {
       throw new Error('The selected controller changed. Check its current mode.');
     }
-    workspace.recordLocalPause(home, edge, applied);
+    if (typeof applied !== 'number') return applied;
+    workspace.recordLocalPause(home, edge, applied, last.eventSequence);
     return roomState(last);
   });
   handle('restore', async (id, revision, digest) => {

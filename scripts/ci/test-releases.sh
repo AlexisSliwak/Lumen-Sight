@@ -12,12 +12,13 @@ cp "$root/scripts/release.mjs" scripts/
 cp "$root"/scripts/ci/{plan-release,check-release-target,publish-release,package-mobile-source}.sh scripts/ci/
 for dir in . desktop edge mobile guide-site cloud-worker; do
   mkdir -p "$dir"
-  echo '{"version":"1.0.0","packageManager":"pnpm@11.5.1"}' > "$dir/package.json"
+  echo '{"type":"module","version":"1.0.0","packageManager":"pnpm@11.5.1"}' > "$dir/package.json"
 done
 mkdir -p mobile/src shared docs
 for file in mobile/src/App.tsx mobile/pnpm-lock.yaml shared/{account,preferences,releases,wire}.ts docs/mobile.md; do
   echo 'fixture' > "$file"
 done
+cp "$root/shared/releases.ts" shared/releases.ts
 printf '## 1.0.0\n\n- Test release\n' > CHANGELOG.md
 cat > bin/git <<'GIT'
 #!/usr/bin/env bash
@@ -59,7 +60,7 @@ export PATH="$temp/bin:$PATH" GITHUB_REPOSITORY=fixture/lumensight DEFAULT_BRANC
 export GITHUB_SHA=0000000000000000000000000000000000000001 GITHUB_REF=refs/heads/main
 export GITHUB_OUTPUT="$temp/output" GITHUB_STEP_SUMMARY="$temp/summary" GITHUB_RUN_NUMBER=37
 export GITHUB_EVENT_NAME=workflow_dispatch CHANNEL=stable
-unset GH_TOKEN GITHUB_TOKEN TIP EXISTING_TAG EXISTING_RELEASE BAD_UPLOAD AFTER_UPLOAD
+unset GH_TOKEN GITHUB_TOKEN TIP EXISTING_TAG EXISTING_RELEASE BAD_UPLOAD AFTER_UPLOAD LUMEN_ANDROID_CERT_SHA256
 plan() { bash scripts/ci/plan-release.sh > plan.log 2>&1; }
 plan
 grep -Fxq tag=v1.0.0 output
@@ -78,9 +79,14 @@ export RELEASE_CHANNEL=$CHANNEL RELEASE_TAG
 RELEASE_TAG=$(sed -n 's/^tag=//p' output)
 for arch in arm64 x64; do
   for system in linux darwin win32; do
-    suffix=zip
-    if [[ $system == linux ]]; then suffix=tar.gz; fi
-    printf '%s\n' "$system-$arch" > "downloads/desktop/LumenSight-Desktop-${RELEASE_TAG#v}-$system-$arch.$suffix"
+    case "$system" in
+      linux) extensions=(tar.gz deb rpm) ;;
+      win32) extensions=(zip msi) ;;
+      darwin) extensions=(zip pkg) ;;
+    esac
+    for suffix in "${extensions[@]}"; do
+      printf '%s\n' "$system-$arch" > "downloads/desktop/LumenSight-Desktop-${RELEASE_TAG#v}-$system-$arch.$suffix"
+    done
   done
 done
 if BAD_UPLOAD=1 bash scripts/ci/publish-release.sh > rejected.log 2>&1 || [[ -f published ]]; then
@@ -102,6 +108,55 @@ grep -Fq -- '--draft=false --prerelease --latest=false' published
 grep -Fxq verified summary
 phone="publish/LumenSight-Mobile-${RELEASE_TAG#v}-source.tar.gz"
 tar -xOf "$phone" mobile/package.json | grep -Fq "${RELEASE_TAG#v}"
-tar -xOf "$phone" shared/releases.ts | grep -Fq fixture
+tar -xOf "$phone" shared/releases.ts | cmp - shared/releases.ts
+node --input-type=module <<'JS'
+import assert from 'node:assert/strict';
+import {readFile, readdir} from 'node:fs/promises';
+import {releaseFrom, dataFormats} from './shared/releases.ts';
+const body = await readFile('release-notes.md','utf8');
+const release = releaseFrom({body,assets:[],draft:false,prerelease:true,
+  tag_name:process.env.RELEASE_TAG,target_commitish:process.env.GITHUB_SHA},'nightly');
+assert.deepEqual(release.formats,dataFormats);
+assert.equal(release.notes,'- Test release');
+const links = [...body.matchAll(/\]\(https:\/\/github\.com\/fixture\/lumensight\/releases\/download\/([^/)]+)\/([^/)]+)\)/gu)];
+assert.equal(links.length,8);
+assert.ok(links.every(([,tag])=>tag === release.tag));
+assert.deepEqual(links.map(([, ,file]) => file).sort(),
+  (await readdir('publish')).filter(name=>/\.(msi|pkg|deb|rpm)$/u.test(name)).sort());
+JS
 grep -Fq "  ${phone#publish/}" publish/SHA256SUMS
-echo 'Release guard, unchanged nightly, draft verification and channel checks passed.'
+# The APK path is available only with an explicit publisher certificate.
+mv publish without-apk
+mv uploaded.json without-apk.json
+mkdir downloads/android
+export LUMEN_ANDROID_CERT_SHA256
+LUMEN_ANDROID_CERT_SHA256=$(printf '%064d' 1)
+apk="LumenSight-Mobile-${RELEASE_TAG#v}-android.apk"
+echo test > "downloads/android/$apk"
+bash scripts/ci/publish-release.sh
+grep -Fq "/$RELEASE_TAG/$apk)" release-notes.md
+grep -Fxq "<!-- lumensight-android code=47 signer=$LUMEN_ANDROID_CERT_SHA256 -->" release-notes.md
+grep -Fq "  $apk" publish/SHA256SUMS
+
+# Refuse to label the tested Electron payload as another architecture or OS.
+mkdir -p packaging 'outputs/desktop/LumenSight Nightly/resources/app'
+cp -r "$root/packaging/studio" packaging/
+export LUMEN_RELEASE_TAG=$RELEASE_TAG
+stage() {
+  printf '{"productName":"LumenSight Nightly","version":"%s","arch":"x64","platform":"%s"}\n' \
+    "${RELEASE_TAG#v}" "$1" > 'outputs/desktop/LumenSight Nightly/resources/app/package.json'
+}
+stage linux
+cmake -S packaging/studio -B match -DLUMEN_ARCH=x64 > configure.log
+if cmake -S packaging/studio -B wrong-arch -DLUMEN_ARCH=arm64 > rejected-arch.log 2>&1; then
+  echo 'Studio accepted an installer for the wrong CPU.' >&2
+  exit 1
+fi
+stage win32
+if cmake -S packaging/studio -B wrong-os -DLUMEN_ARCH=x64 > rejected-os.log 2>&1; then
+  echo 'Studio accepted an installer for the wrong OS.' >&2
+  exit 1
+fi
+grep -q 'Staged studio' rejected-arch.log
+grep -q 'Staged studio' rejected-os.log
+echo 'Release guard, draft verification, channels, Android delivery and installer targets passed.'

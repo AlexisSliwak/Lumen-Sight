@@ -47,6 +47,30 @@ function parameterRefs(...names: (keyof typeof parameters)[]) {
   return names.map((name) => ({$ref: `#/components/parameters/${name}`}));
 }
 
+function lightCommand(modes: string[], accepted: string) {
+  return {
+    parameters: parameterRefs('HomeId', 'LightId', 'IdempotencyKey'),
+    requestBody: {required: true, content: {'application/json': {schema: {
+      type: 'object',
+      ...(modes.length ? {required: ['mode']} : {}),
+      properties: {
+        ...(modes.length ? {mode: {type: 'string', enum: modes}} : {}),
+        expected_config_revision: {type: 'integer', description: 'Revision reviewed before confirming the command.'},
+      },
+    }}}},
+    responses: {
+      200: {description: accepted},
+      409: {description: 'Configuration changed since review. Refresh and confirm again.'},
+      428: {description: 'Supplied configuration revision is invalid.'},
+    },
+  };
+}
+
+const replacementId = {type: 'string', format: 'uuid'} as const;
+const replacementRequest = {required: true, content: {'application/json': {schema: {
+  type: 'object', required: ['replacement_id'], properties: {replacement_id: replacementId},
+}}}} as const;
+
 const occupancyQueuedResponse = {
   description: 'Reconciliation queued; reported occupancy changes only after edge telemetry',
   content: {'application/json': {schema: {
@@ -102,11 +126,88 @@ export const OPENAPI_DOCUMENT = {
         responses: {200: {description: 'Rotating session tokens'}},
       },
     },
+    '/api/v2/auth/totp/restart': {
+      post: {
+        security: [],
+        summary: 'Replace setup details for an unfinished Owner enrollment after checking the original password',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['email', 'password'],
+          properties: {email: {type: 'string'}, password: {type: 'string', writeOnly: true}},
+        }}}},
+        responses: {
+          200: {description: 'New setup key and single-use recovery codes. The previous details have expired.',
+            content: {'application/json': {schema: {
+              type: 'object', required: ['totp_secret', 'otpauth_uri', 'recovery_codes'],
+              properties: {totp_secret: {type: 'string'}, otpauth_uri: {type: 'string'},
+                recovery_codes: {type: 'array', items: {type: 'string'}}},
+            }}}},
+          401: {description: 'Credentials refused, setup changed or enrollment already completed'},
+        },
+      },
+    },
+    '/api/v2/auth/totp/replacement': {
+      post: {
+        summary: 'Show one new setup key and eight recovery codes for ten minutes. Supersedes this session’s earlier setup.',
+        responses: {
+          200: {description: 'Keep the current authenticator until confirmation succeeds.',
+            content: {'application/json': {schema: {
+              type: 'object', required: ['replacement_id', 'totp_secret', 'recovery_codes', 'expires_at'],
+              properties: {replacement_id: replacementId, totp_secret: {type: 'string'},
+                recovery_codes: {type: 'array', minItems: 8, maxItems: 8, uniqueItems: true, items: {type: 'string'}},
+                expires_at: {type: 'string', format: 'date-time'}},
+            }}}},
+          401: {description: 'Sign in to replace a verified authenticator'},
+        },
+      },
+      delete: {
+        summary: 'Cancel a pending replacement in this session',
+        requestBody: replacementRequest,
+        responses: {
+          200: {description: 'Setup discarded. Current authenticator and recovery codes remain active.',
+            content: {'application/json': {schema: {type: 'object', required: ['cancelled'],
+              properties: {cancelled: {const: true}}}}}},
+          409: {description: 'Setup expired, changed or already completed'},
+        },
+      },
+    },
+    '/api/v2/auth/totp/replace': {
+      post: {
+        summary: 'Replace the authenticator and all recovery codes and end other coordinator sessions',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['replacement_id', 'password', 'code', 'new_code'],
+          properties: {replacement_id: replacementId, password: {type: 'string', writeOnly: true},
+            code: {type: 'string', writeOnly: true, description: 'Current authenticator or unused current recovery code'},
+            new_code: {type: 'string', writeOnly: true, description: 'Code from the new authenticator'}},
+        }}}},
+        responses: {
+          200: {description: 'Replaced. This session and independent local controller grants remain active.',
+            content: {'application/json': {schema: {type: 'object', required: ['replaced'],
+              properties: {replaced: {const: true}}}}}},
+          403: {description: 'Password, current proof or code from the new authenticator was refused'},
+          409: {description: 'Setup expired, changed or already completed'},
+        },
+      },
+    },
+    '/api/v2/auth/totp/replacement/status': {
+      post: {
+        summary: 'Check a lost reply for this session without resending credentials or making another change',
+        requestBody: replacementRequest,
+        responses: {200: {description: 'Only replaced confirms success. A pending request may still finish.',
+          content: {'application/json': {schema: {type: 'object', required: ['status'],
+            properties: {status: {enum: ['replaced', 'pending', 'unavailable']}}}}}}},
+      },
+    },
     '/api/v2/auth/totp/verify': {
       post: {
         security: [],
-        summary: 'Verify mandatory Owner TOTP enrollment and issue a session',
-        responses: {200: {description: 'Rotating session tokens'}},
+        summary: 'Verify mandatory Owner TOTP enrollment',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['email', 'password', 'code'],
+          properties: {email: {type: 'string'}, password: {type: 'string', writeOnly: true},
+            code: {type: 'string', writeOnly: true}, client: {type: 'string'},
+            issue_session: {type: 'boolean', default: true, description: 'Set false for setup without sign-in.'}},
+        }}}},
+        responses: {200: {description: 'Rotating session tokens, or verified=true when issue_session is false'}},
       },
     },
     '/api/v2/auth/totp': {
@@ -195,6 +296,20 @@ export const OPENAPI_DOCUMENT = {
         security: [],
         summary: 'Begin CLI device authorization',
         responses: {201: {description: 'Device and user codes'}},
+      },
+    },
+    '/api/v2/auth/device/authorize': {
+      post: {
+        security: [],
+        summary: 'Approve the displayed device with both factors without issuing a browser session',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['email', 'password', 'totp_code', 'user_code'],
+          properties: {email: {type: 'string'}, password: {type: 'string', writeOnly: true},
+            totp_code: {type: 'string', writeOnly: true, description: 'Authenticator or recovery code'},
+            user_code: {type: 'string', writeOnly: true}},
+        }}}},
+        responses: {200: {description: 'Device authorization approved'}, 401: {description: 'Invalid proof'},
+          404: {description: 'Device code invalid, consumed or expired'}, 409: {description: 'Approved by a different account'}},
       },
     },
     '/api/v2/auth/device/approve': {
@@ -512,15 +627,19 @@ export const OPENAPI_DOCUMENT = {
     '/api/v2/homes/{home_id}/lights/{light_id}/set': {
       post: {
         summary: 'Persist a forced_on or forced_off manual override',
-        parameters: parameterRefs('HomeId', 'LightId', 'IdempotencyKey'),
-        responses: {200: {description: 'Manual override accepted'}},
+        ...lightCommand(['forced_on', 'forced_off'], 'Manual override accepted'),
       },
     },
     '/api/v2/homes/{home_id}/lights/{light_id}/resume-auto': {
       post: {
         summary: 'Clear a manual or external override and resume Auto',
-        parameters: parameterRefs('HomeId', 'LightId', 'IdempotencyKey'),
-        responses: {200: {description: 'Automatic control resumed'}},
+        ...lightCommand([], 'Automatic control resumed'),
+      },
+    },
+    '/api/v2/homes/{home_id}/lights/{light_id}/mode': {
+      patch: {
+        summary: 'Change a fixture override or resume Auto',
+        ...lightCommand(['auto', 'forced_on', 'forced_off'], 'Fixture mode accepted'),
       },
     },
     '/api/v2/homes/{home_id}/occupancy': {

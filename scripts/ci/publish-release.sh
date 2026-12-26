@@ -7,23 +7,29 @@ trap 'rm -rf -- "$mobile"' EXIT
 bash scripts/ci/package-mobile-source.sh "$mobile"
 MOBILE_SOURCE_DIR="$mobile" node --input-type=module <<'JS'
 import {readFile, writeFile} from 'node:fs/promises';
-import {collectAssets,releaseVersion} from './scripts/release.mjs';
+import {androidRelease,collectAssets,releaseVersion,studioDownloads} from './scripts/release.mjs';
+import {androidMarker,androidPackageName,formatMarker} from './shared/releases.ts';
 const {version:base} = JSON.parse(await readFile('package.json','utf8'));
 const {tag,nightly} = releaseVersion(base,process.env.RELEASE_TAG);
 if ((nightly ? 'nightly' : 'stable') !== process.env.RELEASE_CHANNEL) throw new Error('Channel mismatch.');
-await collectAssets({base,tag,input:'downloads',output:'publish',sha:process.env.GITHUB_SHA,mobile:process.env.MOBILE_SOURCE_DIR});
-const changes = (await readFile('CHANGELOG.md','utf8')).split('## ' + base + '\n')[1]?.split('\n## ')[0]?.trim();
+const android = androidRelease(process.env.GITHUB_RUN_NUMBER,process.env.LUMEN_ANDROID_CERT_SHA256);
+await collectAssets({base,tag,android,input:'downloads',output:'publish',sha:process.env.GITHUB_SHA,mobile:process.env.MOBILE_SOURCE_DIR});
+const changes = (await readFile('CHANGELOG.md','utf8')).replace(/\r\n/gu,'\n').split('## ' + base + '\n')[1]?.split('\n## ')[0]?.trim();
 if (!changes) throw new Error('Release notes are missing.');
 const source = 'https://github.com/' + process.env.GITHUB_REPOSITORY + '/blob/' + process.env.GITHUB_SHA;
 const notes = [
-  nightly ? 'Nightly preview for testing. It has a separate desktop profile. Use a test property and leave automation in Shadow.'
-          : 'Download a LumenSight-Desktop archive for the full studio. The MSI, PKG, DEB and RPM packages install the native editor separately.',
-  'Choose your operating system and CPU. Verify the archive against SHA256SUMS, extract the entire folder, then open LumenSight. The desktop archives are unsigned or ad hoc signed. Linux needs a desktop keyring with secret-tool.',
-  'The LumenSight-Mobile source archive includes the channel-specific phone client. Extract it and follow docs/mobile.md to build for Android or iOS. Test signing keys and APKs are excluded.',
+  nightly ? 'Nightly preview uses a separate desktop profile. Use a test property and leave automation in Shadow.'
+          : 'Install the full LumenSight studio, including the editor and offline guide.',
+  studioDownloads(process.env.GITHUB_REPOSITORY,tag),
+  'Verify the installer against SHA256SUMS before opening it. Use DEB on Ubuntu or Debian and RPM on Fedora. Linux needs a desktop keyring with secret-tool. Builds may be unsigned or ad hoc signed. Keep OS protections enabled.',
+  'The desktop ZIP and tar.gz files are optional portable copies.' + (nightly ? '' : ' Packages without Desktop in the filename install only the standalone editor.'),
+  ...(android ? ['[Install on Android (ARM64 and x86-64)](https://github.com/' + process.env.GITHUB_REPOSITORY +
+    '/releases/download/' + tag + '/' + androidPackageName(tag.slice(1)) + '). Verify the APK checksum. Android verifies the signing key on updates.'] : []),
+  'The LumenSight-Mobile source archive includes the channel-specific phone client. Follow docs/mobile.md to build for Android or iOS. Test keys and test APKs are excluded.',
   'Follow the [installation and checksum instructions](' + source + '/docs/releases.md#install-and-verify). Existing deployments must complete the [coordinator upgrade](' + source + '/docs/deployment.md#coordinator-upgrades) before starting the new services.',
   'Container images use ' + tag + ' on ghcr.io/' + process.env.GITHUB_REPOSITORY.split('/')[0].toLowerCase() + ' for lumensight-server, lumensight-edge and lumensight-worker. Private packages require registry access.',
   'Built from ' + process.env.GITHUB_SHA + '.',
-  '## Changes', changes,
+  formatMarker, ...(android ? [androidMarker(android)] : []), '## Changes', changes,
 ];
 await writeFile('release-notes.md',notes.join('\n\n')+'\n');
 JS

@@ -250,3 +250,14 @@ at 271ms expect editor_revision=30 editor_voxels=0 editor_action=rejected
 # Invalid persisted entity scalars reject before a revision can be published.
 at 272ms editor_entity id=invalid_numeric kind=furniture min=0,0,0 max=1,1,1 parameter=nan expect_rejected=true
 at 272ms expect editor_revision=30 editor_entity=invalid_numeric:absent editor_action=rejected
+
+# A bounds-only box uses the same implicit topology for selection and extrusion.
+# One undo must restore the original implicit representation.
+at 280ms editor_entity id=bounds_box kind=furniture type=box \
+    min=0,0,0 max=1,1,1 dynamic=false topology=false
+at 281ms editor_select_element id=bounds_box mode=face index=1
+at 282ms editor_extrude id=bounds_box face=1 distance=0.5
+at 282ms expect editor_revision=32 editor_extent=bounds_box:1.5,1,1 \
+    editor_vertices=bounds_box:12 editor_faces=bounds_box:10 editor_edges=bounds_box:20
+at 283ms editor_undo
+at 283ms expect editor_revision=31 editor_vertices=bounds_box:0 editor_extent=bounds_box:1,1,1

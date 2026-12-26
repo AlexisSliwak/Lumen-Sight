@@ -5,10 +5,43 @@ const api = 'https://api.github.com/repos/AlexisSliwak/Lumen-Sight/releases';
 export const releaseHeaders = {Accept: 'application/vnd.github+json', 'User-Agent': 'LumenSight-Updates'};
 export const releasesUrl = projectUrl + '/releases';
 
+// Ship the highlights with the clients so reading them never needs network consent.
+export const notesVersion = '0.9.0';
+export const runningNotes = [
+  'Explore a room without hardware, then connect your own cameras and Home Assistant lights.',
+  'Recover interrupted layouts and phone mapping passes. Review light overrides and see when the controller last heard from each device.',
+  'Replace a lost authenticator using a spare recovery code, review sessions and retire paired phones.',
+  'Review Stable or Nightly releases in the app. Studio can save a verified installer for later.',
+].join('\n\n');
+
+// Each number identifies a mutually readable family of persisted data. Change it before
+// shipping incompatible layout/recovery or encrypted mapping journal formats.
+export const dataFormats = Object.freeze({desktop: 1, mobile: 3});
+export const formatMarker = `<!-- lumensight-data desktop=${dataFormats.desktop} mobile=${dataFormats.mobile} -->`;
+type Client = keyof typeof dataFormats;
+export const incompatibleBuild = 'This build cannot be verified with your saved data and drafts. Keep the current version and check another release or channel.';
+
+export function desktopPackageName(version: string, platform: string, arch: string, extension: string) {
+  return `LumenSight-Desktop-${version}-${platform}-${arch}.${extension}`;
+}
+
 export interface ReleaseAsset {
   readonly name: string;
   readonly bytes: number;
   readonly sha256: string;
+}
+
+export interface AndroidRelease {
+  readonly versionCode: number;
+  readonly signer: string;
+}
+
+export function androidPackageName(version: string) {
+  return 'LumenSight-Mobile-' + version + '-android.apk';
+}
+
+export function androidMarker({versionCode, signer}: AndroidRelease) {
+  return `<!-- lumensight-android code=${versionCode} signer=${signer} -->`;
 }
 
 export interface Release {
@@ -17,14 +50,19 @@ export interface Release {
   readonly channel: Channel;
   readonly version: string;
   readonly assets: readonly ReleaseAsset[];
+  readonly notes: string;
+  readonly formats: Record<Client, number> | undefined;
+  readonly android: AndroidRelease | undefined;
 }
 
-export type VersionState = 'available' | 'current' | 'ahead';
+export type VersionState = 'available' | 'current' | 'ahead' | 'blocked';
 export interface UpdateInfo {
   readonly version: string;
   readonly channel: Channel;
   readonly state: VersionState;
   readonly bytes: number;
+  readonly notes: string;
+  readonly blockedReason: string;
 }
 
 function parseVersion(version: string) {
@@ -53,11 +91,13 @@ function compare(a: string, b: string) {
   return 0;
 }
 
-export function updateInfo(installed: string, release: Release, asset: ReleaseAsset): UpdateInfo {
-  const {version, channel} = release;
+export function updateInfo(installed: string, release: Release, asset: ReleaseAsset, client: Client = 'desktop'): UpdateInfo {
+  const {version, channel, notes} = release;
   // A switch back to Stable must still work when its numeric version is lower.
   const delta = runningChannel(installed) === channel ? compare(installed, version) : -1;
-  return {version, channel, state: delta < 0 ? 'available' : delta > 0 ? 'ahead' : 'current', bytes: asset.bytes};
+  const blockedReason = delta < 0 && release.formats?.[client] !== dataFormats[client] ? incompatibleBuild : '';
+  const state = blockedReason ? 'blocked' : delta < 0 ? 'available' : delta > 0 ? 'ahead' : 'current';
+  return {version, channel, state, bytes: asset.bytes, notes, blockedReason};
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -88,7 +128,22 @@ export function releaseFrom(value: unknown, channel: Channel): Release {
   if (new Set(assets.map(a => a.name)).size !== assets.length) {
     throw new Error('The release has conflicting files. Wait for a corrected release.');
   }
-  return {version, channel, tag: 'v' + version, sha: value.target_commitish, assets};
+  const body = typeof value.body === 'string' ? value.body.replace(/\r\n?/gu, '\n') : '';
+  const markers = body.split('\n').filter(line => line.startsWith('<!-- lumensight-data'));
+  const marker = markers.length === 1 &&
+    /^<!-- lumensight-data desktop=([1-9]\d{0,8}) mobile=([1-9]\d{0,8}) -->$/u.exec(markers[0] ?? '');
+  const formats = marker ? {desktop: Number(marker[1]), mobile: Number(marker[2])} : undefined;
+  const androidRows = body.split('\n').filter(line => line.startsWith('<!-- lumensight-android'));
+  const signed = androidRows.length === 1 &&
+    /^<!-- lumensight-android code=([1-9]\d{0,9}) signer=([0-9a-f]{64}) -->$/u.exec(androidRows[0] ?? '');
+  const android = signed && signed[2] && Number(signed[1]) <= 2_100_000_000
+    ? {versionCode: Number(signed[1]), signer: signed[2]} : undefined;
+  // Display plain text only. Never open links or render markup supplied by the feed.
+  const changes = body.split(/^## Changes\s*$/mu)[1] ?? body;
+  const notes = changes.replace(/^<!-- lumensight-(?:data|android).*$/gmu, '').replace(/^#{1,6} +/gmu, '')
+    .replace(/\[([^\]\n]+)\]\([^\n)]*\)/gu, '$1').replace(/\n +/gu, ' ').trim().slice(0, 16_384);
+  return {version, channel, tag: 'v' + version, sha: value.target_commitish, assets, formats, android,
+    notes: notes || 'The publisher did not include release notes. Check GitHub Releases before updating.'};
 }
 
 export function requireAsset(release: Release, name: string): ReleaseAsset {

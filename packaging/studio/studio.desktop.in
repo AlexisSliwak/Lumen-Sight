@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=@title@
+Comment=Control cameras and lights and edit room layouts
+Exec=/opt/@package@/LumenSight
+Icon=@package@
+Terminal=false
+Categories=Utility;

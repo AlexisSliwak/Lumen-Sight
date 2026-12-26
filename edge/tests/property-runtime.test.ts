@@ -619,6 +619,107 @@ test('a local pause survives restart, stale activation and full-sync replay unti
   assert.equal(store.localPauseRevision('home'), undefined);
   assert.equal(runtime.snapshot('home').lifecycleStatus, undefined);
   assert.equal(store.home('home')?.lifecycle, 'active');
+  const resumed = runtime.snapshot('home');
+  await assert.rejects(runtime.pauseLocally('home', 4, 'operator-local-pause'), /revision conflict/u);
+  assert.deepEqual(runtime.snapshot('home'), resumed);
+  assert.equal((await runtime.pauseLocally('home', 6, 'reviewed-local-pause')).configRevision, 7);
+});
+
+test('a local pause requires the current lease for both new writes and retries', async t => {
+  const {runtime, prepare, store, commands} = fixture(t);
+  await prepare();
+  runtime.setLifecycle('home', 'active', 3);
+  runtime.setActiveLease(false);
+  await assert.rejects(runtime.pauseLocally('home', 4, 'pending-pause'), /lease/u);
+  assert.equal(store.commandResult('pending-pause'), undefined);
+  runtime.setActiveLease(true);
+  const receipt = await runtime.pauseLocally('home', 4, 'pending-pause');
+  assert.equal(receipt.lifecycle, 'shadow');
+  runtime.releaseAuthority('home');
+  await assert.rejects(runtime.pauseLocally('home', 4, 'pending-pause'), /lease/u);
+  await assert.rejects(runtime.pauseLocally('home', 5, 'released-pause'), /lease/u);
+  assert.deepEqual(store.home('home'), receipt);
+  assert.deepEqual(commands, []);
+});
+
+test('transferred forced modes keep their targets independent of HA readings and wait for activation', async t => {
+  const {runtime, ha, store, bind, commands} = fixture(t);
+  await bind();
+  await runtime.calibrateCamera('home', 'cam', markers, 0, [1, 0, 0], 'survey-camera', 0);
+  const input = {id: 'fixture', entity_id: off.entityId, managed: true, zone_ids: ['desk'],
+    override_mode: 'forced_off', desired_on: false};
+  const cameras = [{id: 'cam', source_kind: 'rtsp', calibrated: true}];
+  t.mock.method(ha, 'lightCandidates', async () => [{...off, reportedState: 'on'}]);
+  await runtime.syncCatalog('home', cameras, [input]);
+  const light = store.light('home', 'fixture');
+  assert.equal(light?.overrideMode, 'forced_off');
+  assert.equal(light?.reportedState, 'on');
+  assert.equal(light?.desiredOn, false);
+  await runtime.applyZoneDemand('home', demand);
+  assert.deepEqual(commands, []);
+  runtime.setLifecycle('home', 'active', 1);
+  await runtime.applyZoneDemand('home', demand);
+  assert.deepEqual(commands, [false]);
+  await runtime.observeLightState({...off, observedAt: 2});
+  await runtime.setManualMode('home', 'fixture', 'auto', 'release-choice');
+  await runtime.applyZoneDemand('home', demand);
+  assert.deepEqual(commands, [false, true]);
+});
+
+test('an unsuccessful HA send marks the fixture unavailable without making the last report newer', async t => {
+  const {runtime, prepare, store, ha} = fixture(t);
+  await prepare();
+  runtime.setLifecycle('home', 'active', 3);
+  t.mock.method(ha, 'setLight', async () => {throw new Error('HA unreachable');});
+  await runtime.setManualMode('home', 'fixture', 'forced_on', 'force-on-transport-failure');
+  const failed = store.light('home', 'fixture');
+  assert.equal(failed?.reportedState, 'unavailable');
+  assert.equal(failed?.connected, false);
+  assert.equal(failed?.desiredOn, true);
+  assert.equal(failed?.observedAt, off.observedAt);
+});
+
+test('initial catalog with no HA observation leaves age unknown and still preserves forced targets', async t => {
+  const {runtime, ha, store, commands} = fixture(t);
+  t.mock.method(ha, 'lightCandidates', async () => {throw new Error('offline');});
+  const input = {id: 'fixture', entity_id: off.entityId, managed: true, zone_ids: ['desk'],
+    override_mode: 'forced_on', desired_on: false};
+  await runtime.syncCatalog('home', [], [input]);
+  const light = store.light('home', 'fixture');
+  assert.equal(light?.overrideMode, 'forced_on');
+  assert.equal(light?.desiredOn, true);
+  assert.equal(light?.reportedState, 'unknown');
+  assert.equal(light?.observedAt, 0);
+  await runtime.observeLightState({...off, observedAt: 10});
+  await runtime.syncCatalog('home', [], [{...input, override_mode: 'auto'}]);
+  assert.equal(store.light('home', 'fixture')?.observedAt, 10);
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'forced_on');
+  assert.deepEqual(commands, []);
+});
+
+test('assignment, demand, force and Resume Auto publish changes without refreshing old HA observations', async t => {
+  const {runtime, store, prepare, commands} = fixture(t);
+  await prepare();
+  assert.equal(store.light('home', 'fixture')?.observedAt, off.observedAt);
+  const sequence = runtime.homeStatus('home').home.eventSequence;
+  await runtime.applyZoneDemand('home', demand);
+  const demandLight = store.light('home', 'fixture');
+  assert.equal(demandLight?.desiredOn, true);
+  assert.equal(demandLight?.reportedState, 'off');
+  assert.equal(demandLight?.observedAt, off.observedAt);
+  await runtime.setManualMode('home', 'fixture', 'forced_off', 'stay-off');
+  await runtime.setManualMode('home', 'fixture', 'auto', 'use-auto');
+  const updates = store.pendingEvents().filter(event => event.kind === 'light_runtime' && event.sequence > sequence)
+    .map(event => {
+      const item: unknown = JSON.parse(event.payload);
+      assert.ok(item && typeof item === 'object' && 'overrideMode' in item && 'desiredOn' in item && 'observedAt' in item);
+      return [item.overrideMode, item.desiredOn, item.observedAt];
+    });
+  assert.deepEqual(updates,
+    [['auto', true, 1], ['forced_off', false, 1], ['auto', false, 1]]);
+  await runtime.observeLightState({...off, observedAt: 20});
+  assert.equal(store.light('home', 'fixture')?.observedAt, 20);
+  assert.deepEqual(commands, []);
 });
 
 test('cache pruning protects active, rollback and queued data across homes without leaking rejected candidates', async t => {

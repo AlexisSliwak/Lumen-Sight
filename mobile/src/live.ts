@@ -167,6 +167,7 @@ export function watch(
   initial: Runtime,
   update: (value: Runtime) => void,
   status: (value: string) => void,
+  denied?: (error: ApiError) => void,
 ): () => void {
   let stopped = false,
     current = initial,
@@ -197,13 +198,21 @@ export function watch(
       old.close();
     }
   };
-  const reconnect = () => {
+  const reconnect = (expired?: string) => {
     clearTimeout(retry);
     if (stopped) return;
     retry = setTimeout(() => {
-      void connect();
+      void connect(expired);
     }, retryDelay);
     retryDelay = Math.min(MAX_RETRY_MS, retryDelay * 2);
+  };
+  const rejected = (error: unknown, property = false) => {
+    if (!(error instanceof ApiError) ||
+        !(error.sessionRejected || (property && error.propertyRejected))) return false;
+    stopped = true;
+    status(error.sessionRejected ? 'Sign in again.' : 'Access to this property was revoked.');
+    denied?.(error);
+    return true;
   };
   async function resync() {
     if (recovering || stopped) return;
@@ -228,27 +237,20 @@ export function watch(
         update(value);
       }
     } catch (error) {
-      if (!stopped) {
-        if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-          stopped = true;
-          status(error.status === 401
-            ? 'Sign in again.'
-            : 'Access to this property was revoked.');
-        } else status('Live updates paused. Retry refresh.');
-      }
+      if (!stopped && !rejected(error, true)) status('Live updates paused. Retry refresh.');
     } finally {
       recovering = false;
       reconnect();
     }
   }
-  async function connect() {
+  async function connect(expired?: string) {
     if (stopped || recovering) return;
     if (needsSnapshot) {
       await resync();
       return;
     }
     try {
-      const token = await api.token();
+      const token = expired ? await api.token(true, expired) : await api.token();
       if (stopped) return;
       close();
       status('Connecting');
@@ -301,16 +303,16 @@ export function watch(
         if (event.code === 4401) {
           void api
             .token(true, token)
-            .then(reconnect)
-            .catch(() => {
-              if (!stopped) status('Sign in again.');
+            .then(() => reconnect())
+            .catch((error: unknown) => {
+              if (!stopped && !rejected(error)) reconnect(token);
             });
         } else reconnect();
       };
-    } catch {
-      if (!stopped) {
+    } catch (error) {
+      if (!stopped && !rejected(error)) {
         status('Live updates paused');
-        reconnect();
+        reconnect(expired);
       }
     }
   }

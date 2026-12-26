@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import test from 'node:test';
+import {notesVersion} from '../../shared/releases.js';
 import {packageMetadata, packageRoot} from '../runtime.js';
 
 async function readJson(path: string): Promise<Record<string, unknown>> {
@@ -20,6 +21,7 @@ test('root package version governs guide, native, package, and changelog metadat
       readFile(join(packageRoot, 'src', 'editor_sdl.cpp'), 'utf8'),
     ]);
 
+  assert.equal(notesVersion, packageMetadata.version, 'Update the bundled release highlights');
   assert.equal(guidePackage.version, packageMetadata.version);
   assert.equal(desktop.version, packageMetadata.version);
   assert.equal(vcpkg['version-string'], packageMetadata.version);

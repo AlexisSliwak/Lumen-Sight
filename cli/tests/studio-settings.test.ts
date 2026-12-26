@@ -13,13 +13,13 @@ test('preferences round-trip across builds, reject malformed files and reset wit
   await writeFile(session, 'protected');
   const copy = join(directory, 'saved.lumenworld');
   await writeFile(copy, 'preserve');
-  assert.deepEqual(loadPreferences(directory), {value: defaults, warning: '', askForUpdates: true});
+  assert.deepEqual(loadPreferences(directory), {value: defaults, warning: '', askForUpdates: true, automaticDownloads: false});
   assert.equal(defaults.channel, 'stable');
   assert.equal(defaults.automaticChecks, false);
   const selected = {...defaults, channel: 'nightly', automaticChecks: true, updateNotifications: false,
     connectionNotifications: false, elevation: true} satisfies typeof defaults;
   savePreferences(directory, selected);
-  assert.deepEqual(loadPreferences(directory), {value: selected, warning: '', askForUpdates: false});
+  assert.deepEqual(loadPreferences(directory), {value: selected, warning: '', askForUpdates: false, automaticDownloads: false});
   const portable = exportPreferences(selected);
   assert.deepEqual(importPreferences(portable), selected);
   assert.doesNotMatch(portable, /protected|preserve|token|homeId/iu);
@@ -33,11 +33,31 @@ test('preferences round-trip across builds, reject malformed files and reset wit
   assert.equal(loadPreferences(directory).askForUpdates, false);
   assert.deepEqual(loadPreferences(directory).value, defaults);
   savePreferences(directory, defaults);
-  assert.deepEqual(loadPreferences(directory), {value: defaults, warning: '', askForUpdates: false});
+  assert.deepEqual(loadPreferences(directory), {value: defaults, warning: '', askForUpdates: false, automaticDownloads: false});
   assert.equal(await readFile(session, 'utf8'), 'protected');
   assert.equal(await readFile(copy, 'utf8'), 'preserve');
   await mkdir(join(directory, 'empty'));
   assert.throws(() => savePreferences(session, selected), /save preferences/u);
+});
+
+test('unanswered checks and local download permission survive restart without being granted by a portable file', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'LumenSight consent '));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const value = {...defaults, elevation: true};
+  savePreferences(directory, value, {askForUpdates: true, automaticDownloads: false});
+  assert.deepEqual(loadPreferences(directory), {value, warning: '', askForUpdates: true, automaticDownloads: false});
+  const optedIn = {...value, automaticChecks: true};
+  savePreferences(directory, optedIn, {askForUpdates: false, automaticDownloads: true});
+  assert.equal(loadPreferences(directory).automaticDownloads, true);
+  const file = await readFile(join(directory, 'preferences.json'), 'utf8');
+  assert.throws(() => importPreferences(file));
+  assert.doesNotMatch(exportPreferences(optedIn), /automaticDownloads/u);
+  await writeFile(join(directory, 'preferences.json'), file.replace('"automaticDownloads":true', '"automaticDownloads":"yes"'));
+  assert.equal(loadPreferences(directory).automaticDownloads, false);
+  assert.equal(loadPreferences(directory).value.automaticChecks, false);
+  assert.ok(loadPreferences(directory).warning);
+  savePreferences(directory, optedIn);
+  assert.equal(loadPreferences(directory).automaticDownloads, false);
 });
 
 test('window state survives restart and clamps to primary or the best remaining work area', async t => {

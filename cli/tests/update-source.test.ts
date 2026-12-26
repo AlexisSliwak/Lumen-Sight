@@ -7,6 +7,7 @@ import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, test} from 'node:test';
+import {dataFormats} from '../../shared/releases.js';
 import {
   compareVersions,
   DirectoryUpdateSource,
@@ -60,13 +61,28 @@ async function writeFeed(
         sha256: 'sha256' in artifact ? artifact.sha256 : digest(content),
       });
     }
-    hydrated.push({version: release.version, artifacts});
+    hydrated.push({version: release.version, artifacts, desktopFormat: dataFormats.desktop, notes: 'App improvements.'});
   }
   await writeFile(
     join(root, 'manifest.json'),
     JSON.stringify({schemaVersion: 1, releases: hydrated}),
   );
 }
+
+test('an editor offer needs a compatible release format and carries its offline notes', async () => {
+  const root = await temporaryDirectory();
+  const artifact = {platform: 'win32', arch: 'x64', kind: 'msi', path: 'editor.msi'} as const;
+  await writeFeed(root, [{version: '0.9.1', artifacts: [artifact]}]);
+  const source = new DirectoryUpdateSource(root);
+  const candidate = await source.check('0.9.0', 'win32', 'x64');
+  assert.equal(candidate?.notes, 'App improvements.');
+  const file = join(root, 'manifest.json');
+  const manifest = await readFile(file, 'utf8');
+  for (const replacement of ['', '"desktopFormat":2,', '"desktopFormat":"1",']) {
+    await writeFile(file, manifest.replace('"desktopFormat":1,', replacement));
+    await assert.rejects(source.check('0.9.0', 'win32', 'x64'), /saved data/u);
+  }
+});
 
 test('stable SemVer comparison is numeric and rejects prereleases', () => {
   assert.equal(compareVersions('0.10.0', '0.9.9'), 1);
@@ -211,6 +227,7 @@ test('rejects traversal, absolute paths, corruption, and missing artifacts', asy
     releases: [
       {
         version: '0.8.1',
+        desktopFormat: dataFormats.desktop,
         artifacts: [
           {
             platform: 'win32',
@@ -356,7 +373,7 @@ test('availability rereads manifest identity and rejects changed digests and uns
   const source = new DirectoryUpdateSource(root);
   assert.ok(await source.check('0.9.0', 'win32', 'x64'));
   const manifest = (changed: ReleaseArtifact) => JSON.stringify({schemaVersion: 1,
-    releases: [{version: '0.9.1', artifacts: [changed]}]});
+    releases: [{version: '0.9.1', desktopFormat: dataFormats.desktop, artifacts: [changed]}]});
   await writeFile(join(root, 'manifest.json'), manifest({...artifact, sha256: '0'.repeat(64)}));
   await assert.rejects(source.check('0.9.0', 'win32', 'x64'), /SHA-256/);
   await writeFile(join(root, 'manifest.json'), manifest({...artifact, path: '../installer.msi'}));

@@ -80,7 +80,7 @@ export function uploadProblem(error: unknown): string {
   if (error instanceof PairingRequired) return error.message;
   if (error instanceof ApiError) {
     if (error.status === 401 || error.status === 403)
-      return 'Phone authorization expired or was revoked. Pair this phone again.';
+      return 'The controller could not verify access. Pair this phone again if the problem continues.';
     if (error.code || error.status >= 500) return error.message;
   }
   return 'Retry when the local edge is reachable.';

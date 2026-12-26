@@ -147,9 +147,13 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /Finish this pass/);
   for (const step of [
     "Light study", "Set up this computer", "Reconnect this computer", "Request Shadow",
-    "Pause locally", "Use this coordinator", "Apply reviewed map", "Retry upload",
+    "Pause locally", "Use this coordinator", "Keep current address", "Apply reviewed map", "Retry upload",
     "SHA256SUMS", "Nightly", "Railway", "three raised points",
     "Verify a local release", "Download phone source", "Active sessions", "Export personal data",
+    "What’s new", "Download installer", "Automatic downloads", "Open installer", "Later",
+    "Cancel update", "Download Android installer", "Check local updates", "Restart authenticator enrollment",
+    "Replace authenticator", "Prepare new authenticator",
+    "Paired phones", "Revoke access", "Forget local pairing", "Return to Map", "Ctrl Shift S", "Ctrl Shift Z",
     "Review account deletion", "Accept invitation", "Find Object", "Recent layouts", "Recover draft",
   ]) {
     assert.ok(html.includes(step), step);
@@ -205,7 +209,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /paths\.lvp/);
   assert.match(html, /Schema v2/);
   assert.match(html, /schema-v1 projects/i);
-  assert.match(html, /8<\/strong><span>release packages/);
+  assert.match(html, /8<\/strong><span>Studio installers per channel/);
   assert.match(html, /Knife line/);
   assert.match(html, /SHOW ALL HIDDEN/);
   assert.match(html, /original hierarchy/);

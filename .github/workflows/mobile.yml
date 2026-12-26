@@ -3,18 +3,31 @@ name: Mobile Capture CI
 on:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        default: ""
+    secrets:
+      LUMEN_ANDROID_KEYSTORE_BASE64:
+        required: false
+      LUMEN_ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      LUMEN_ANDROID_KEY_ALIAS:
+        required: false
+      LUMEN_ANDROID_KEY_PASSWORD:
+        required: false
   push:
     paths:
       - "mobile/**"
       - "shared/**"
-      - "scripts/ci/test-android-release.sh"
+      - "scripts/ci/*android*.sh"
       - "protocol/**"
       - ".github/workflows/mobile.yml"
   pull_request:
     paths:
       - "mobile/**"
       - "shared/**"
-      - "scripts/ci/test-android-release.sh"
+      - "scripts/ci/*android*.sh"
       - "protocol/**"
       - ".github/workflows/mobile.yml"
 
@@ -83,6 +96,24 @@ jobs:
       - name: Verify Android release packaging with a temporary test key
         if: matrix.platform == 'android'
         run: bash ../scripts/ci/test-android-release.sh
+      - name: Build the publisher-signed Android package
+        if: matrix.platform == 'android' && inputs.release_tag != '' && vars.LUMEN_ANDROID_CERT_SHA256 != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          LUMEN_ANDROID_CERT_SHA256: ${{ vars.LUMEN_ANDROID_CERT_SHA256 }}
+          LUMEN_ANDROID_KEYSTORE_BASE64: ${{ secrets.LUMEN_ANDROID_KEYSTORE_BASE64 }}
+          LUMEN_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.LUMEN_ANDROID_KEYSTORE_PASSWORD }}
+          LUMEN_ANDROID_KEY_ALIAS: ${{ secrets.LUMEN_ANDROID_KEY_ALIAS }}
+          LUMEN_ANDROID_KEY_PASSWORD: ${{ secrets.LUMEN_ANDROID_KEY_PASSWORD }}
+        run: bash ../scripts/ci/package-android.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.platform == 'android' && inputs.release_tag != '' && vars.LUMEN_ANDROID_CERT_SHA256 != ''
+        with:
+          name: android-release
+          path: outputs/android/LumenSight-Mobile-*-android.apk
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
       - name: Install iOS pods
         if: matrix.platform == 'ios'
         run: bundle exec pod install --project-directory=ios

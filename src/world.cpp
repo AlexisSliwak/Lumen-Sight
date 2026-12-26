@@ -1558,15 +1558,30 @@ std::uint32_t WorldProjectStore::schemaVersion(
 
 void WorldProjectStore::save(
     const std::filesystem::path& projectDirectory, const WorldSnapshot& snapshot,
-    WorldSaveBuffer* buffer) {
+    WorldSaveBuffer* buffer, WorldProjectVersion* version) {
     if (!snapshot.world) {
         throw std::invalid_argument("Cannot save an empty snapshot");
     }
     validatePersistedValues(*snapshot.world);
     const std::scoped_lock storageLock(projectStorageMutex);
-    std::filesystem::create_directories(projectDirectory);
+    constexpr auto conflict =
+        "The saved layout changed or was moved. Use Save As to keep your edits, "
+        "or reopen the latest layout.";
+    const bool updating = version && !version->manifest_.empty();
+    if (updating) {
+        if (!std::filesystem::is_directory(projectDirectory)) throw std::runtime_error(conflict);
+    } else {
+        std::filesystem::create_directories(projectDirectory);
+    }
     const detail::ProjectFileLock projectLock(projectDirectory);
     recoverInterruptedSave(projectDirectory);
+    if (updating) {
+        const auto path = projectDirectory / "manifest.json";
+        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path))
+            || !matchesRecord(path, version->manifest_)) {
+            throw std::runtime_error(conflict);
+        }
+    }
     std::filesystem::create_directories(projectDirectory / "chunks");
     std::filesystem::create_directories(projectDirectory / "history");
     std::filesystem::create_directories(projectDirectory / "captures");
@@ -1832,18 +1847,22 @@ void WorldProjectStore::save(
                  << (index == records.size() - 2 ? "\"\n" : "\",\n");
     }
     manifest << "  }\n}\n";
-    records.back() = {manifest.view(), fnv1a(manifest.view())};
+    auto commit = std::move(manifest).str();
+    records.back() = {commit, fnv1a(commit)};
     atomicWrite(projectDirectory / "history"
         / ("revision_" + std::to_string(snapshot.revision) + ".txn"),
         "revision " + std::to_string(snapshot.revision) + "\n");
     publishWorldFiles(projectDirectory, records);
+    if (version) version->manifest_ = std::move(commit);
 }
 
-SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirectory) {
+SpatialWorld WorldProjectStore::load(
+    const std::filesystem::path& projectDirectory, WorldProjectVersion* loadedVersion) {
     const std::scoped_lock storageLock(projectStorageMutex);
     const detail::ProjectFileLock projectLock(projectDirectory);
     recoverInterruptedSave(projectDirectory);
-    const auto manifest = detail::JsonParser(readText(projectDirectory / "manifest.json")).parse();
+    auto commit = readText(projectDirectory / "manifest.json");
+    const auto manifest = detail::JsonParser(commit).parse();
     const auto version = manifestSchemaVersion(manifest);
     const bool schemaV2 = version == 2;
     const bool schemaV3 = version == 3;
@@ -2350,6 +2369,7 @@ SpatialWorld WorldProjectStore::load(const std::filesystem::path& projectDirecto
             throw std::runtime_error("Duplicate label record");
         }
     }
+    if (loadedVersion) loadedVersion->manifest_ = std::move(commit);
     return world;
 }
 

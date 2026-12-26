@@ -15,6 +15,7 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dataFormats, runningNotes } from "../shared/releases.ts";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const packageMetadata = JSON.parse(
@@ -287,6 +288,8 @@ async function publish(options) {
 
     const release = {
       version,
+      desktopFormat: dataFormats.desktop,
+      notes: runningNotes,
       artifacts: artifacts.map(
         ({ platform, arch, kind, filename, size, sha256: hash }) => ({
           platform,

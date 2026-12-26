@@ -137,6 +137,7 @@ public:
         double degreesPerPixel = 0.25);
     void setCamera(EditorCamera camera);
     void setSelection(std::optional<std::string> id);
+    [[nodiscard]] bool hasObjectSelection() const;
     void setSelectedElement(std::optional<std::size_t> index);
     void setSelectionMode(EditorSelectionMode mode);
     void selectEntityElement(

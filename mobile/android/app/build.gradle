@@ -5,6 +5,15 @@ plugins {
 
 react { autolinkLibrariesWithApp() }
 
+def appManifest = file("../../package.json")
+def appMetadata = new groovy.json.JsonSlurper().parse(appManifest)
+
+// Metro reads version and signing metadata and imports contracts outside mobile/.
+tasks.withType(com.facebook.react.tasks.BundleHermesCTask).configureEach {
+    inputs.file(appManifest)
+    inputs.dir(file("../../../shared"))
+}
+
 def releaseSigning = [
     storeFile: System.getenv("LUMEN_ANDROID_KEYSTORE_PATH"),
     storePassword: System.getenv("LUMEN_ANDROID_KEYSTORE_PASSWORD"),
@@ -38,8 +47,8 @@ android {
         applicationId = "dev.lumensight.mobile"
         minSdk = 26
         targetSdk = rootProject.ext.targetSdkVersion
-        versionCode = 10
-        versionName = "0.9.0"
+        versionCode = appMetadata.androidRelease.versionCode
+        versionName = appMetadata.version
         ndk {
             abiFilters "arm64-v8a", "x86_64"
         }

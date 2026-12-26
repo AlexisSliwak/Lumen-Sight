@@ -1,13 +1,29 @@
-import {parseAccount, personalExport, type AccountOverview} from '../../shared/account';
+import {
+  parseAccount, parseAuthenticatorReplaced, parseAuthenticatorReplacement, parseAuthenticatorReplacementStatus,
+  personalExport, type AccountOverview, type AuthenticatorReplacement,
+} from '../../shared/account';
+import {parseOccupancyReceipt} from '../../shared/occupancy';
 import {fromWire} from '../../shared/wire';
 import {coordinatorEndpoint, object, string, Serial, list, type Json} from './validation';
 import {parseHome, parseRuntime} from './models';
-import {platform, encode, decode, utf8, type Credentials} from './platform';
+import {platform, encode, decode, hash, utf8, type Credentials, type Platform} from './platform';
 import {Buffer} from 'buffer';
 const remedies: Readonly<Record<string, string>> = {
+  invalid_credentials: 'Check your email and password, then try again.',
+  invalid_totp_challenge: 'This sign-in request expired. Enter your password again.',
+  rate_limited: 'Too many attempts. Wait a moment before trying again.',
+  session_revoked: 'This session has ended. Sign in again.',
+  invalid_refresh_token: 'Your sign-in has expired. Sign in again.',
+  account_disabled: 'This account is unavailable. Contact your coordinator administrator.',
+  unauthorized: 'Authorization failed. Check your sign-in or local pairing.',
+  mobile_scope_denied: 'Pair this phone with the selected property before mapping.',
+  forbidden: 'Check your access to this property with its Owner.',
+  home_not_found: 'This property is no longer available. Refresh your properties.',
   account_changed: 'Your properties changed. Refresh account details and review them again.',
   owner_required: 'Release paired controllers or arrange another Owner before deleting your account.',
   confirmation_failed: 'Check your email, password and authenticator or recovery code.',
+  invalid_new_totp: 'Enter a fresh six-digit code from the new authenticator.',
+  replacement_changed: 'This setup expired or changed. Prepare a new authenticator and save its new codes.',
   export_changed: 'Activity changed. Refresh the account and start a new export.',
   session_missing: 'This session is unavailable. Refresh your active sessions.',
   invalid_invitation: 'Request a new invitation for this account email.',
@@ -63,6 +79,14 @@ export class ApiError extends Error {
   constructor(readonly status: number, message = fallback(status), readonly code?: string) {
     super(message);
   }
+  get sessionRejected(): boolean {
+    return this.status === 401 && (this.code === 'session_revoked' ||
+      this.code === 'account_disabled' || this.code === 'invalid_refresh_token');
+  }
+  get propertyRejected(): boolean {
+    return (this.status === 403 && this.code === 'forbidden') ||
+      (this.status === 404 && this.code === 'home_not_found');
+  }
   static response(status: number, body: string): ApiError {
     try {
       const envelope = object(JSON.parse(body) as unknown);
@@ -82,6 +106,13 @@ export class ApiError extends Error {
     }
     return new ApiError(status);
   }
+}
+function replacementError(error: ApiError): ApiError {
+  if (error.status === 401 && !error.sessionRejected)
+    return new ApiError(401, 'Use Refresh account to renew your sign-in. Then prepare a new authenticator.', error.code);
+  if (error.code === 'confirmation_failed')
+    return new ApiError(error.status, 'Check your password and current authenticator or unused old recovery code.', error.code);
+  return error;
 }
 export interface RequestOptions {
   method?: string;
@@ -158,6 +189,13 @@ export async function request(
     clearTimeout(timer);
   }
 }
+export type CommandKind = 'mode' | 'lifecycle' | 'cloud' | 'classification' | 'occupancy';
+const pendingKey = 'lumen_pending_requests_v1';
+const requestId = /^[a-zA-Z0-9_-]{8,128}$/;
+export interface AccountAction {
+  current: () => boolean;
+  delivered?: () => Promise<void>;
+}
 export class Api {
   readonly origin: string;
   private generation = 0;
@@ -168,6 +206,7 @@ export class Api {
     readonly credentials: Credentials,
     private id: () => Promise<string>,
     private fetcher: Requester = nativeRequest,
+    private native: Platform = platform,
   ) {
     this.origin = coordinatorEndpoint(origin);
   }
@@ -180,13 +219,14 @@ export class Api {
       )
     );
   }
-  private async store(value: Json, generation: number): Promise<void> {
+  private async store(value: Json, generation: number, rotating = false): Promise<void> {
     const access = string(value.access_token),
       refresh = string(value.refresh_token);
     await this.changes.run(async () => {
       if (generation !== this.generation)
         throw new Error('Sign-in was cancelled.');
       await this.credentials.delete('lumen_session_endpoint');
+      if (!rotating) await this.credentials.delete(pendingKey);
       await this.credentials.write('lumen_access_token', access);
       await this.credentials.write('lumen_refresh_token', refresh);
       await this.credentials.write('lumen_session_endpoint', this.origin);
@@ -210,7 +250,7 @@ export class Api {
       await this.publicRequest('/api/v2/auth/totp', {
         client: 'mobile',
         challenge_id: challenge,
-        code: code.trim(),
+        code: code.trim().toUpperCase(),
       }),
       generation,
     );
@@ -250,19 +290,23 @@ export class Api {
         refresh_token: refresh,
       }),
       generation,
+      true,
     );
   }
-  async call(
+  private async call(
     method: string,
     path: string,
-    home?: string,
-    body?: Json,
+    {home, body, requestKey, account, retryAuth = true}: {
+      home?: string; body?: Json; requestKey?: string; account?: AccountAction; retryAuth?: boolean;
+    } = {},
   ): Promise<Json> {
     const generation = this.generation,
-      key = method === 'GET' ? undefined : await this.id();
+      key = method === 'GET' ? undefined : requestKey ?? await this.id();
+    if (account && !account.current()) throw new Error('Account request cancelled.');
     let token = await this.token();
     for (let attempt = 0; ; attempt++) {
       if (generation !== this.generation) throw new ApiError(401);
+      if (account && !account.current()) throw new Error('Account request cancelled.');
       try {
         return await request(
           this.origin + path,
@@ -270,7 +314,7 @@ export class Api {
             method,
             headers: {
               authorization: `Bearer ${token}`,
-              'content-type': 'application/json',
+              ...(body ? {'content-type': 'application/json'} : {}),
               'x-lumen-api-version': '2',
               ...(home ? {'x-lumen-home-id': home} : {}),
               ...(key ? {'idempotency-key': key} : {}),
@@ -280,45 +324,203 @@ export class Api {
           this.fetcher,
         );
       } catch (error) {
-        if (!(error instanceof ApiError) || error.status !== 401 || error.code === 'invalid_invitation' || attempt > 0)
+        if (!retryAuth || !(error instanceof ApiError) || error.status !== 401 || error.sessionRejected ||
+            error.code === 'invalid_invitation' || attempt > 0 || (account && !account.current()))
           throw error;
         token = await this.token(true, token);
       }
     }
   }
-  async account(): Promise<AccountOverview> {
-    return parseAccount(fromWire(await this.call('GET', '/api/v2/auth/account')));
+  private async pending(): Promise<Map<string, string>> {
+    try {
+      const stored = await this.credentials.read(pendingKey);
+      const requests = new Map<string, string>();
+      if (stored === null) return requests;
+      if (stored.length > 12 * 1024) throw new Error();
+      const entries = object(JSON.parse(stored) as unknown);
+      for (const [intent, key] of Object.entries(entries)) {
+        if (requests.size >= 32 || !/^(?:[a-f0-9]{64}){1,2}$/.test(intent) ||
+            typeof key !== 'string' || !requestId.test(key)) throw new Error();
+        requests.set(intent, key);
+      }
+      return requests;
+    } catch {
+      throw new Error('Could not read pending requests. Unlock this phone or sign out and verify recent changes.');
+    }
   }
-  async exportAccount(reviewed: AccountOverview): Promise<string> {
+  // Reserve before sending. A same-session restart can recover the key without
+  // storing the invitation, property, or form data or resending automatically.
+  private async change<T>(
+    method: string, path: string, home: string | undefined, body: Json,
+    confirm: (reply: Json, key: string) => T,
+    account?: AccountAction,
+  ): Promise<T> {
     const generation = this.generation;
-    const account = await this.account();
+    const route = [this.origin, method, path, home];
+    const scope = home ? await hash(this.native, utf8(JSON.stringify(route))) : '';
+    const intent = scope + await hash(this.native, utf8(JSON.stringify([...route, body])));
+    const key = await this.changes.run(async () => {
+      if (generation !== this.generation || !await this.restore()) throw new ApiError(401);
+      const pending = await this.pending();
+      const saved = pending.get(intent);
+      if (saved) {
+        // A → B → A is a new decision even when both replies were lost.
+        // Invitations have independent recipients and do not supersede one another.
+        const latest = scope && [...pending.keys()].reverse().find(candidate => candidate.startsWith(scope));
+        if (!scope || latest === intent) return saved;
+        pending.delete(intent); // Reinsert the new reservation last, in the same storage write.
+      }
+      if (account && !account.current()) throw new Error('Account request cancelled.');
+      if (pending.size >= 32)
+        throw new Error('Too many unconfirmed requests. Check recent changes and retry an earlier request first.');
+      try {
+        const next = await this.id();
+        if (!requestId.test(next)) throw new Error();
+        pending.set(intent, next);
+        await this.credentials.write(pendingKey, JSON.stringify(Object.fromEntries(pending)));
+        return next;
+      } catch {
+        throw new Error('Request not sent. Its retry key could not be saved. Unlock this phone and check storage.');
+      }
+    });
+    if (generation !== this.generation) throw new ApiError(401);
+    const finish = (confirmed: boolean) => this.changes.run(async () => {
+      if (generation !== this.generation) return;
+      const pending = await this.pending();
+      if (pending.get(intent) !== key) return;
+      // After a confirmed reversal, another Force On must be a new action.
+      // Leave newer unresolved intents and invitations to other people alone.
+      if (confirmed && scope) for (const previous of pending.keys()) {
+        if (previous === intent) break;
+        if (previous.startsWith(scope)) pending.delete(previous);
+      }
+      pending.delete(intent);
+      if (pending.size) await this.credentials.write(pendingKey, JSON.stringify(Object.fromEntries(pending)));
+      else await this.credentials.delete(pendingKey);
+    });
+    let receipt: T;
+    try {
+      const reply = await this.call(method, path, {home, body, requestKey: key, account});
+      if (generation !== this.generation) throw new ApiError(401);
+      receipt = confirm(reply, key);
+    } catch (error) {
+      if (error instanceof ApiError && error.status < 500 && error.status !== 408) {
+        if ([400, 403, 404, 409, 422].includes(error.status) || error.code === 'invalid_invitation' ||
+            (error.status === 410 && error.code === 'invitation_removed'))
+          await finish(false).catch(() => undefined);
+        throw error;
+      }
+      throw new Error(home
+        ? 'Could not confirm this change. Refresh the property before retrying the same request.'
+        : 'Could not confirm this invitation. Check your connection and retry with the same details.');
+    }
+    const delivered = async () => {
+      try {
+        await finish(true);
+      } catch {
+        throw new Error('The coordinator accepted the request. Unlock this phone and retry the same details to recover its confirmation.');
+      }
+    };
+    // A response received offscreen is not proof that the operator saw the invitation.
+    if (account) account.delivered = delivered;
+    else await delivered();
+    return receipt;
+  }
+  async account(action?: AccountAction): Promise<AccountOverview> {
+    return parseAccount(fromWire(await this.call('GET', '/api/v2/auth/account', {account: action})));
+  }
+  async exportAccount(reviewed: AccountOverview, action?: AccountAction): Promise<string> {
+    const generation = this.generation;
+    const account = await this.account(action);
     if (generation !== this.generation) throw new ApiError(401);
     if (account.id !== reviewed.id || account.review !== reviewed.review)
       throw new Error('Your account changed. Refresh it before exporting again.');
     return personalExport(account, async path => {
       if (generation !== this.generation) throw new ApiError(401);
-      const page = await this.call('GET', '/api/v2' + path);
+      const page = await this.call('GET', '/api/v2' + path, {account: action});
       if (generation !== this.generation) throw new ApiError(401);
+      if (action && !action.current()) throw new Error('Account export cancelled.');
       return fromWire(page);
     });
   }
+  // Setup and proof are single attempts. Never queue their contents for replay.
+  async prepareAuthenticatorReplacement(action: AccountAction): Promise<AuthenticatorReplacement> {
+    try {
+      const setup = await this.call('POST', '/api/v2/auth/totp/replacement', {
+        body: {}, account: action, retryAuth: false,
+      });
+      return parseAuthenticatorReplacement(fromWire(setup));
+    } catch (error) {
+      if (error instanceof ApiError) throw replacementError(error);
+      throw new Error('Could not prepare an authenticator. Check your connection and request a new setup.');
+    }
+  }
+  async cancelAuthenticatorReplacement(replacementId: string, action: AccountAction): Promise<boolean> {
+    try {
+      const result = await this.call('DELETE', '/api/v2/auth/totp/replacement', {
+        body: {replacement_id: replacementId}, account: action, retryAuth: false,
+      });
+      return result.cancelled === true;
+    } catch (error) {
+      if (error instanceof ApiError && error.sessionRejected) throw error;
+      return false;
+    }
+  }
+  async authenticatorReplacementStatus(replacementId: string, action: AccountAction) {
+    try {
+      const result = await this.call('POST', '/api/v2/auth/totp/replacement/status', {
+        body: {replacement_id: replacementId}, account: action, retryAuth: false,
+      });
+      return parseAuthenticatorReplacementStatus(fromWire(result));
+    } catch (error) {
+      if (error instanceof ApiError && error.sessionRejected) throw error;
+      return 'unavailable' as const;
+    }
+  }
+  async replaceAuthenticator(
+    {replacementId, password, code, newCode}: {replacementId: string; password: string; code: string; newCode: string},
+    action: AccountAction,
+  ) {
+    const generation = this.generation;
+    try {
+      const result = await this.call('POST', '/api/v2/auth/totp/replace', {
+        body: {replacement_id: replacementId, password, code: code.trim().toUpperCase(), new_code: newCode.trim()},
+        account: action, retryAuth: false,
+      });
+      parseAuthenticatorReplaced(fromWire(result));
+      return 'replaced' as const;
+    } catch (error) {
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408)
+        throw replacementError(error);
+      // A timeout or incomplete reply may hide a successful change. Only read its status.
+      if (generation !== this.generation || !action.current()) return 'unavailable' as const;
+      return this.authenticatorReplacementStatus(replacementId, action);
+    }
+  }
   async revokeSession(id: string): Promise<void> {
-    const result = await this.call('POST', '/api/v2/auth/sessions/revoke', undefined, {session_id: id});
+    const result = await this.call('POST', '/api/v2/auth/sessions/revoke', {body: {session_id: id}});
     if (result.revoked !== true) throw new Error('Sign-out was not confirmed. Refresh active sessions.');
   }
-  async inviteOwner(householdId: string, email: string): Promise<string> {
-    const reply = await this.call('POST', '/api/v2/households/' + encodeURIComponent(householdId) + '/invitations',
-      undefined, {email: email.trim(), role: 'owner'});
-    return string(reply.invitation_code);
+  async inviteOwner(householdId: string, email: string, action?: AccountAction): Promise<string> {
+    const target = email.trim().toLowerCase();
+    return this.change('POST', '/api/v2/households/' + encodeURIComponent(householdId) + '/invitations',
+      undefined, {email: target, role: 'owner'}, reply => {
+        const code = string(reply.invitation_code).trim();
+        if (!code || reply.email !== target || reply.role !== 'owner') throw new Error('Invitation mismatch.');
+        return code;
+      }, action);
   }
-  async acceptInvitation(code: string): Promise<void> {
-    const result = await this.call('POST', '/api/v2/invitations/accept', undefined,
-      {invitation_code: code.trim(), accept_ownership: true});
-    string(result.household_id);
+  async acceptInvitation(code: string, action?: AccountAction): Promise<void> {
+    await this.change('POST', '/api/v2/invitations/accept', undefined,
+      {invitation_code: code.trim(), accept_ownership: true}, reply => {
+        if (!string(reply.household_id).trim() ||
+            (reply.role !== 'owner' && reply.role !== 'manager' && reply.role !== 'viewer'))
+          throw new Error('Invitation mismatch.');
+      }, action);
   }
   async deleteAccount(review: string, email: string, password: string, code: string): Promise<void> {
-    const result = await this.call('POST', '/api/v2/auth/account/delete', undefined,
-      {review, email: email.trim(), password, code: code.trim()});
+    const result = await this.call('POST', '/api/v2/auth/account/delete',
+      {body: {review, email: email.trim(), password, code: code.trim()}});
     if (result.deleted !== true) throw new Error('Deletion was not confirmed. Refresh your account before retrying.');
   }
   // False means remote revocation is unconfirmed; rejection means local cleanup failed.
@@ -327,7 +529,7 @@ export class Api {
     let remoteConfirmed = true;
     try {
       if (!alreadyRevoked && await this.restore())
-        await this.call('POST', '/api/v2/auth/logout');
+        remoteConfirmed = (await this.call('POST', '/api/v2/auth/logout')).logged_out === true;
     } catch {
       remoteConfirmed = false;
     } finally {
@@ -339,6 +541,7 @@ export class Api {
           'lumen_access_token',
           'lumen_refresh_token',
           'lumen_selected_home_id',
+          pendingKey,
         ]) {
           try {
             await this.credentials.delete(key);
@@ -361,24 +564,38 @@ export class Api {
       await this.call(
         'GET',
         `/api/v2/homes/${encodeURIComponent(home)}/runtime`,
-        home,
+        {home},
       ),
     );
     if (v.homeId !== home)
       throw new Error('Runtime belongs to another property.');
     return v;
   }
-  mutation(
-    home: string,
-    method: string,
-    suffix: string,
-    body: Json,
-  ): Promise<Json> {
-    return this.call(
-      method,
-      `/api/v2/homes/${encodeURIComponent(home)}/${suffix}`,
-      home,
-      body,
-    );
+  mutation(home: string, kind: CommandKind, id: string, body: Json): Promise<Json> {
+    const target = encodeURIComponent(id);
+    const paths = {
+      mode: `lights/${target}/mode`,
+      lifecycle: 'lifecycle',
+      cloud: `cameras/${target}/cloud-inference`,
+      classification: `lights/${target}/classification`,
+      occupancy: `occupancy/${target}/reconcile`,
+    };
+    const method = kind === 'mode' || kind === 'classification' ? 'PATCH' : 'POST';
+    const path = `/api/v2/homes/${encodeURIComponent(home)}/${paths[kind]}`;
+    return this.change(method, path, home, body, (reply, key) => {
+      if (kind === 'occupancy') {
+        if (typeof body.count !== 'number') throw new Error('Invalid count.');
+        parseOccupancyReceipt(fromWire(reply), home, id, key, body.count);
+      } else if (kind === 'lifecycle') {
+        if (reply.id !== home || reply.lifecycle !== body.lifecycle) throw new Error('Lifecycle mismatch.');
+      } else if (reply.home_id !== home || reply.id !== id ||
+          (kind === 'mode' && reply.override_mode !== body.mode) ||
+          (kind === 'cloud' && reply.cloud_inference_enabled !== body.enabled) ||
+          (kind === 'classification' && (reply.classification !== body.classification ||
+            reply.inferred_occupancy_eligible !== body.inferred_occupancy_eligible))) {
+        throw new Error('Device mismatch.');
+      }
+      return reply;
+    });
   }
 }
