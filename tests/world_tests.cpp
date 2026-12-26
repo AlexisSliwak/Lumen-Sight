@@ -2207,6 +2207,11 @@ void testSpatialEntityRangeParity() {
         }
         const auto snapshot = lumen::InMemoryWorldStore(std::move(world)).snapshot();
         const lumen::SpatialQuery query(snapshot);
+        const auto& outlier = snapshot.world->entities.at("part-" + std::to_string(count - 1));
+        const auto center = outlier.currentBounds().center();
+        const auto isolated = query.firstHit(center, center);
+        require(isolated && isolated->objectId == outlier.id,
+                "a distant entity must remain selectable after partitioning");
         for (int ray = 0; ray < 60; ++ray) {
             const double x = (ray % 15 - 7) * 0.125;
             lumen::Vec3 start{x, 0, -2}, end{x, 0, 6};
@@ -2274,7 +2279,8 @@ void testRetainedEntityIds() {
 void testFilteredLayerPicking() {
     lumen::SpatialWorld world;
     std::vector<std::string> hidden;
-    for (int layer = 0; layer < 512; ++layer) {
+    constexpr int layerCount = 512;
+    for (int layer = 0; layer < layerCount; ++layer) {
         const auto key = lumen::addressFor({0.025, 0.025, layer * 0.05 + 0.025}).key;
         lumen::VoxelCell cell;
         cell.occupancy = 1.0F;
@@ -2292,12 +2298,14 @@ void testFilteredLayerPicking() {
     const lumen::SpatialQuery query(snapshot);
     const lumen::Vec3 start{0.025, 0.025, 26};
     const lumen::Vec3 end{0.025, 0.025, -2};
-    for (std::size_t count : {0U, 1U, 16U, 17U, 30U, 31U, 239U, 511U}) {
-        std::vector<std::string> ignored(hidden.begin() + 512 - count, hidden.begin() + 512);
+    const auto layersEnd = hidden.cbegin() + layerCount;
+    for (const int count : {0, 1, 16, 17, 30, 31, 239, layerCount - 1}) {
+        const auto visible = layersEnd - count - 1;
+        std::vector<std::string> ignored(visible + 1, layersEnd);
         ignored.push_back("absent");
         ignored.push_back("absent");
         const auto hit = query.firstHit(start, end, ignored);
-        require(hit && hit->objectId == hidden[511 - count],
+        require(hit && hit->objectId == *visible,
                 "reverse traversal must find the nearest non-ignored layer");
     }
     for (const std::string expected : {"fixture-12", "fixture-2"}) {
