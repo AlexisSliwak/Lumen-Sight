@@ -39,6 +39,7 @@ import {
 } from './session-store.js';
 
 const API_PREFIX = '/api/v2';
+const unconfirmedLogout = ' Server sign-out was not confirmed. Check Active sessions in Account details.';
 
 type SignedInSession = CliSession & {readonly tokens: AuthTokens};
 
@@ -49,6 +50,7 @@ function loginIdentity({endpoint, authGeneration, tokens}: CliSession) {
 }
 
 type LoginIdentity = ReturnType<typeof loginIdentity>;
+type LoginGrant = AuthTokens & {readonly confirmationRequired?: boolean};
 
 function sameLogin(current: LoginIdentity, expected: LoginIdentity) {
   return current.endpoint === expected.endpoint && current.authGeneration === expected.authGeneration &&
@@ -900,12 +902,45 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     const tokens = await this.#request<AuthTokens>(enroll ? '/auth/totp/verify' : '/auth/login', {
       method: 'POST', authenticated: false, body: {email, password, client: 'desktop', ...(enroll ? {code} : {totpCode: code})},
     });
-    await this.#saveLogin(tokens, starting, generation, 'password');
+    await this.#saveLogin(tokens, starting, generation);
   }
 
-  async #saveLogin(tokens: AuthTokens, starting: LoginIdentity, generation: number, method: 'device' | 'password') {
-    if (!tokens?.accessToken || !tokens.refreshToken) {
+  async #confirmDeviceLogin(deviceCode: string, tokens: AuthTokens) {
+    // Retry the receipt, never the token exchange, if the acknowledgement is lost.
+    for (let attempt = 0; attempt < 2; ++attempt) {
+      try {
+        const reply = await this.#request<unknown>('/auth/device/confirm', {
+          method: 'POST', authenticated: false, body: {deviceCode, refreshToken: tokens.refreshToken},
+        });
+        if (reply && typeof reply === 'object' && 'confirmed' in reply && reply.confirmed === true) return;
+      } catch (error) {
+        if (attempt === 0 && error instanceof ControlPlaneError && error.statusCode >= 400 &&
+            error.statusCode < 500 && error.statusCode !== 408) {
+          if (error.statusCode === 429) throw new ControlPlaneError(429, error.code, 'Too many attempts. Wait a minute.');
+          throw new ControlPlaneError(error.statusCode, 'device_confirmation_refused',
+            'Sign-in confirmation was refused. Request a fresh sign-in code.');
+        }
+      }
+    }
+    const cleanup = await this.#revokeToken(tokens.accessToken, true).catch(() => undefined);
+    if (cleanup?.confirmed && !cleanup.deliveryCancelled) {
+      throw new ControlPlaneError(0, 'device_code_used', 'The interrupted sign-in was revoked. Request a fresh sign-in code.');
+    }
+    const warning = cleanup?.confirmed ? '' : unconfirmedLogout;
+    throw new ControlPlaneError(503, 'device_confirmation_pending', 'The connection was interrupted.' + warning);
+  }
+
+  async #saveLogin(grant: LoginGrant, starting: LoginIdentity, generation: number, deviceCode?: string) {
+    if (!grant?.accessToken || typeof grant.accessToken !== 'string' ||
+        !grant.refreshToken || typeof grant.refreshToken !== 'string') {
       throw new ControlPlaneError(0, 'invalid_response', 'Sign-in did not return a session.');
+    }
+    const {confirmationRequired, ...tokens} = grant;
+    if (confirmationRequired !== undefined) {
+      if (confirmationRequired !== true || !deviceCode) {
+        throw new ControlPlaneError(0, 'invalid_response', 'Invalid sign-in confirmation request.');
+      }
+      await this.#confirmDeviceLogin(deviceCode, tokens);
     }
     try {
       await this.#updateStoredSession(current => {
@@ -916,13 +951,13 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         return {endpoint: this.endpoint, authGeneration: randomUUID(), tokens};
       });
     } catch (error) {
-      // The server has already consumed the browser code or second factor.
+      // The server has consumed the browser code or second factor.
       const revoked = await this.#revokeToken(tokens.accessToken).then(result => result.confirmed, () => false);
-      const warning = revoked ? '' : ' Server sign-out was not confirmed. Check Active sessions in Account details.';
+      const warning = revoked ? '' : unconfirmedLogout;
       if (isAccessLoss(error)) throw new ControlPlaneError(error.statusCode, error.code, error.message + warning);
       if (error instanceof UnreadableSessionError) throw new UnreadableSessionError(error.message + warning, {cause: error});
       const detail = error instanceof Error ? error.message : 'Could not save the protected session.';
-      const retry = method === 'device' ? 'Request a fresh sign-in code.' : 'Sign in again.';
+      const retry = deviceCode ? 'Request a fresh sign-in code.' : 'Sign in again.';
       throw new ControlPlaneError(0, 'session_save_failed', `${detail} ${retry}${warning}`);
     }
   }
@@ -960,11 +995,11 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     }
     const deadline = Date.now() + timeoutSeconds * 1000;
     while (Date.now() < deadline) {
-      let tokens: AuthTokens;
+      let tokens: LoginGrant;
       try {
-        tokens = await this.#request<AuthTokens>('/auth/device/token', {
+        tokens = await this.#request<LoginGrant>('/auth/device/token', {
           method: 'POST',
-          body: {deviceCode: authorization.deviceCode, ...(request ? {client: 'desktop'} : {})},
+          body: {deviceCode: authorization.deviceCode, ...(request ? {client: 'desktop', confirmDelivery: true} : {})},
           authenticated: false,
         });
       } catch (error) {
@@ -974,7 +1009,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         );
         continue;
       }
-      return this.#saveLogin(tokens, startingSession, generation, 'device');
+      return this.#saveLogin(tokens, startingSession, generation, authorization.deviceCode);
     }
     throw new ControlPlaneError(
       408,
@@ -992,10 +1027,12 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
 
   // This token may belong to a login that failed before it reached local storage.
   // Never refresh or modify the current user's session to revoke it.
-  async #revokeToken(accessToken: string) {
+  async #revokeToken(accessToken: string, cancelDelivery = false) {
     const {response, text} = await fetchBoundedText(this.#fetch, `${this.endpoint}${API_PREFIX}/auth/logout`, {
       method: 'POST',
-      headers: {Authorization: `Bearer ${accessToken}`, 'Idempotency-Key': randomUUID()},
+      headers: {Authorization: `Bearer ${accessToken}`, 'Idempotency-Key': randomUUID(),
+        ...(cancelDelivery ? {'Content-Type': 'application/json'} : {})},
+      ...(cancelDelivery ? {body: JSON.stringify({cancel_delivery: true})} : {}),
     }, this.#requestTimeoutMilliseconds);
     const result: unknown = JSON.parse(text);
     const confirmed = response.ok && !!result && typeof result === 'object' &&
@@ -1003,7 +1040,8 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     const expired = response.status === 401 && !!result && typeof result === 'object' &&
       'error' in result && !!result.error && typeof result.error === 'object' &&
       'code' in result.error && result.error.code === 'unauthorized';
-    return {confirmed, expired, status: response.status};
+    const deliveryCancelled = confirmed && 'delivery_cancelled' in result && result.delivery_cancelled === true;
+    return {confirmed, deliveryCancelled, expired, status: response.status};
   }
 
   async logout(): Promise<void> {

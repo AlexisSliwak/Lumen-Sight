@@ -39,6 +39,7 @@ select_package() {
       node="$engine/runtime/node.exe"
       ;;
     pkg)
+      bash "$(dirname -- "$0")/check-macos-package.sh" "$installer" "$identifier.Runtime"
       root="/Applications/$title.app"
       app="$root/Contents/MacOS/Electron"
       engine="$root/Contents/Resources/engine"
@@ -71,7 +72,10 @@ install_package() {
 
 verify_package() {
   printf 'Checking installed %s %s (%s)\n' "$title" "$version" "$kind"
-  test -x "$app"
+  if [[ ! -x $app ]]; then
+    echo "Missing installed application at $app" >&2
+    exit 1
+  fi
   case "$kind" in
     msi) test -e "$menu" ;;
     pkg)

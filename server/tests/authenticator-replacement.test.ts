@@ -159,6 +159,10 @@ test('commit preserves a refreshed sign-in and cancels earlier signed-in devices
   const challenge = (await f.post('login', {email, password})).json<{totp_challenge_id: string}>();
   const device = (await f.post('device/start', {})).json<{user_code: string; device_code: string}>();
   assert.equal((await f.post('device/approve', {user_code: device.user_code})).statusCode, 200);
+  const pending = (await f.post('device/start', {})).json<{user_code: string; device_code: string}>();
+  assert.equal((await f.post('device/approve', {user_code: pending.user_code})).statusCode, 200);
+  const staged = await f.post('device/token', {device_code: pending.device_code, client: 'desktop', confirm_delivery: true});
+  assert.equal(staged.statusCode, 200);
   const setup = await f.prepare(other.access_token);
   const fresh = (await f.post('refresh', {refresh_token: other.refresh_token})).json<{
     access_token: string; refresh_token: string}>();
@@ -170,6 +174,8 @@ test('commit preserves a refreshed sign-in and cancels earlier signed-in devices
   assert.equal((await f.post('totp', {challenge_id: challenge.totp_challenge_id,
     code: generateTotp(setup.totpSecret)})).statusCode, 401);
   assert.equal((await f.post('device/token', {device_code: device.device_code})).statusCode, 400);
+  assert.equal((await f.post('device/confirm', {device_code: pending.device_code,
+    refresh_token: staged.json<{refresh_token: string}>().refresh_token})).statusCode, 400);
   assert.equal(f.repository.read(s => s.refreshSessions.filter(row => row.revokedAt === null).length), 1);
 });
 

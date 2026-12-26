@@ -235,6 +235,9 @@ choose **Sign in** instead. For the interactive bootstrap equivalent, use
 Choose **Sign in** for an existing account. Alternatively, choose **Account →
 Use browser**, enter the displayed code on your server, then return and choose
 **Finish sign-in**. Never authorize a code supplied by someone else.
+If **Try again** is available, use the original approval. If the app asks for
+a fresh code, start again in **Account**. If sign-out could not be confirmed,
+open **Account details → Active sessions** and revoke any unused login.
 **Account details** shows your household memberships. In **Properties**, open an authorized property or choose **Create property**. Supply a household ID if you own several households. A new property starts as an empty draft. Choose **Generate edge code** for Step 7.
 
 To replace a verified authenticator, sign in and use **Account details →

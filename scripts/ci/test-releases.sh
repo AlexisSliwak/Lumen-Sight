@@ -156,7 +156,7 @@ grep -Fq "  $apk" publish/SHA256SUMS
 
 # Refuse to label the tested Electron payload as another architecture or OS.
 mkdir -p packaging 'outputs/desktop/LumenSight Nightly/resources/app'
-cp -r "$root/packaging/studio" packaging/
+cp -r "$root/packaging/studio" "$root/packaging/macos" packaging/
 export LUMEN_RELEASE_TAG=$RELEASE_TAG
 stage() {
   printf '{"productName":"LumenSight Nightly","version":"%s","arch":"%s","platform":"%s"}\n' \
@@ -192,6 +192,9 @@ cmake -S packaging/studio -B mac -DLUMEN_ARCH=x64 -DCMAKE_SYSTEM_NAME=Darwin \
 cmake --install mac --component Runtime --prefix "$temp/staged" > install-mac.log
 cmp "outputs/desktop/$bundle/package.json" "staged/Applications/$bundle/package.json"
 grep -Fxq 'set(CPACK_COMPONENTS_ALL "Runtime")' mac/CPackConfig.cmake
+grep -Fxq "set(CPACK_COMPONENT_RUNTIME_PLIST \"$temp/mac/Runtime.plist\")" mac/CPackConfig.cmake
+grep -Fq '<string>Applications/LumenSight Nightly.app</string>' mac/Runtime.plist
+grep -Fq '<key>BundleIsRelocatable</key><false/>' mac/Runtime.plist
 # Upgrades retire only known launchers. Keep other tools and user files intact.
 volume="$temp/legacy"
 bash "$root/scripts/ci/stage-legacy-macos.sh" "$volume"

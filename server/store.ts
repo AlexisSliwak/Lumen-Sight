@@ -81,6 +81,9 @@ export interface RefreshSessionRecord {
 }
 
 export interface DeviceAuthorizationRecord {
+  // Staged desktop credentials have no authority until delivery is confirmed.
+  readonly pendingSession?: RefreshSessionRecord;
+  readonly confirmedSessionId?: string;
   readonly deviceCodeHash: string;
   readonly userCode: string;
   readonly userId: string | null;

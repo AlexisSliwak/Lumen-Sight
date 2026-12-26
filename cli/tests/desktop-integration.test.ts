@@ -226,7 +226,9 @@ async function deviceFixture(t: TestContext) {
   t.after(() => app.close());
   const owner = await registerOwner(app);
   const endpoint = await app.listen({host: '127.0.0.1', port: 0});
-  const local = {offline: false, storageUnavailable: false, revokeOffline: false, afterIssue: () => Promise.resolve()};
+  const local = {offline: false, storageUnavailable: false, revokeOffline: false, afterIssue: () => Promise.resolve(),
+    loseTokenReply: false, loseConfirmations: 0, blockConfirmation: false, refusal: 0};
+  let lateReceipt: (() => Promise<Response>) | undefined;
   const sessionPath = join(dir, 'session.json');
   const sessionStore = new SessionStore(sessionPath, {
     protection: 'windows-dpapi-current-user', protect: async (_, data) => {
@@ -245,8 +247,28 @@ async function deviceFixture(t: TestContext) {
           local.offline = false;
           throw new TypeError('Offline');
         }
-        const response = await fetch(String(url).replace(publicUrl, endpoint), options);
-        if (response.ok && String(url).endsWith('/auth/device/token')) await local.afterIssue();
+        const send = () => fetch(String(url).replace(publicUrl, endpoint), options);
+        if (String(url).endsWith('/auth/device/confirm')) {
+          if (local.refusal) return Response.json({error: {code: 'refused'}}, {status: local.refusal});
+          if (local.blockConfirmation) {
+            lateReceipt = send;
+            throw new TypeError('Delivery delayed');
+          }
+        }
+        const response = await send();
+        if (response.ok && String(url).endsWith('/auth/device/token') && local.loseTokenReply) {
+          local.loseTokenReply = false;
+          await response.body?.cancel();
+          throw new TypeError('Reply lost after exchange');
+        }
+        if (response.ok && String(url).endsWith('/auth/device/confirm')) {
+          if (local.loseConfirmations > 0) {
+            local.loseConfirmations--;
+            await response.body?.cancel();
+            throw new TypeError('Reply lost after confirmation');
+          }
+          await local.afterIssue();
+        }
         return response;
       }}),
     browse: url => links.push(url), guide: async () => '', stopGuide: async () => {},
@@ -263,7 +285,88 @@ async function deviceFixture(t: TestContext) {
     assert.equal(response.statusCode, 200);
   };
   const active = () => repository.read(s => s.refreshSessions.filter(session => !session.revokedAt).length);
-  return {workspace, app, sessionStore, sessionPath, publicUrl, owner, links, local, approve, active};
+  return {workspace, app, sessionStore, sessionPath, publicUrl, owner, links, local, approve, active,
+    deliverLate: () => lateReceipt?.()};
+}
+
+test('loss after approval leaves no active grant and the original code still works', async t => {
+  const {workspace, sessionStore, publicUrl, local, approve, active, links} = await deviceFixture(t);
+  const starting = active();
+  await approve();
+  local.loseTokenReply = true;
+  const error = await workspace.request('deviceComplete', '', '', {}).catch((cause: unknown) => cause);
+  const first = workspace.failure(error, {key: 'deviceComplete', home: '', target: ''});
+  assert.equal(first.retry?.key, 'deviceComplete');
+  assert.equal(active(), starting);
+  assert.equal((await sessionStore.load(publicUrl)).tokens, undefined);
+  assert.equal((await workspace.request(first.retry.key, '', '', {})).signedIn, true);
+  assert.equal(active(), starting + 1);
+  assert.equal(links.length, 1);
+  assert.ok((await workspace.request('sessions', '', '', {})).rows?.some(row => row.title === 'This device · desktop'));
+});
+
+for (const revokeOffline of [false, true]) {
+  test(`a delayed receipt cannot outlive cancellation or a new delivery (offline cleanup: ${revokeOffline})`, async t => {
+    const {workspace, local, approve, active, links, deliverLate} = await deviceFixture(t);
+    const starting = active();
+    await approve();
+    local.blockConfirmation = true;
+    local.revokeOffline = revokeOffline;
+    const error = await workspace.request('deviceComplete', '', '', {}).catch((cause: unknown) => cause);
+    const page = workspace.failure(error, {key: 'deviceComplete', home: '', target: ''});
+    assert.equal(page.retry?.key, 'deviceComplete');
+    assert.equal(page.description?.includes('Active sessions'), revokeOffline);
+    if (!revokeOffline) assert.equal((await deliverLate())?.status, 400);
+    assert.equal(active(), starting);
+    local.blockConfirmation = false;
+    local.revokeOffline = false;
+    assert.equal((await workspace.request(page.retry.key, '', '', {})).signedIn, true);
+    assert.equal((await deliverLate())?.status, 400);
+    assert.equal(active(), starting + 1);
+    assert.equal(links.length, 1);
+  });
+}
+
+for (const refusal of [400, 404, 429]) {
+  test(`a first confirmation refusal (${refusal}) distinguishes a temporary block from a spent code`, async t => {
+    const {workspace, local, approve, active} = await deviceFixture(t);
+    const starting = active();
+    await approve();
+    local.refusal = refusal;
+    const error = await workspace.request('deviceComplete', '', '', {}).catch((cause: unknown) => cause);
+    const page = workspace.failure(error, {key: 'deviceComplete', home: '', target: ''});
+    assert.equal(active(), starting);
+    assert.doesNotMatch(page.description ?? '', /Active sessions/);
+    if (refusal === 429) {
+      assert.equal(page.retry?.key, 'deviceComplete');
+      local.refusal = 0;
+      assert.equal((await workspace.request(page.retry.key, '', '', {})).signedIn, true);
+    } else {
+      assert.equal(page.retry, undefined);
+      assert.match(page.description ?? '', /fresh sign-in code/);
+    }
+  });
+}
+
+for (const lostReplies of [1, 2]) {
+  test(`a lost desktop confirmation is idempotent or cleaned up (${lostReplies} lost)`, async t => {
+    const {workspace, sessionStore, publicUrl, local, approve, active} = await deviceFixture(t);
+    const starting = active();
+    await approve();
+    local.loseConfirmations = lostReplies;
+    if (lostReplies === 1) {
+      assert.equal((await workspace.request('deviceComplete', '', '', {})).signedIn, true);
+      assert.equal(active(), starting + 1);
+    } else {
+      const error = await workspace.request('deviceComplete', '', '', {}).catch((cause: unknown) => cause);
+      const page = workspace.failure(error, {key: 'deviceComplete', home: '', target: ''});
+      assert.match(page.description ?? '', /fresh sign-in code/);
+      assert.equal(page.retry, undefined);
+      assert.equal(active(), starting);
+      assert.equal((await sessionStore.load(publicUrl)).tokens, undefined);
+    }
+    assert.equal(local.loseConfirmations, 0);
+  });
 }
 
 for (const change of ['account', 'server', 'corrupt'] as const) {

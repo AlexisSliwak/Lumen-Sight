@@ -17,6 +17,7 @@ case "$kind" in
     "$editor" --smoke-test --renderer=portable
     ;;
   pkg)
+    bash "$(dirname -- "$0")/check-macos-package.sh" "$installer" io.lumensight.lumen.Runtime
     bundle='/Applications/LumenSight Editor.app'
     legacy='/Library/Application Support/LumenSight/Lumen'
     if [[ ${VERIFY_UPGRADES:-} == true ]]; then
@@ -30,9 +31,10 @@ case "$kind" in
       bash "$(dirname -- "$0")/stage-legacy-macos.sh" "$work/previous"
       pkgbuild --root "$work/previous" --identifier io.lumensight.lumen --version 0.8.0 \
         --install-location / "$work/previous.pkg"
-      # Keep Installer from discovering the staging copy as another app to upgrade.
+      # Hide the staging copy only from the legacy fixture's relocatable installer.
       mv "$work/previous$bundle/Contents/Info.plist" "$work/previous-info.plist"
       sudo installer -pkg "$work/previous.pkg" -target /
+      mv "$work/previous-info.plist" "$work/previous$bundle/Contents/Info.plist"
       [[ -x /usr/local/bin/lumen && -x "$bundle/Contents/MacOS/LumenSight Editor" ]]
     fi
     if ! sudo installer -pkg "$installer" -target /; then
@@ -47,6 +49,7 @@ case "$kind" in
       # A separate receipt owns the old payload. Never recursively remove it.
       pkgutil --pkg-info io.lumensight.lumen
       cmp "$work/previous$legacy/fixture" "$legacy/fixture"
+      [[ -x "$work/previous$bundle/Contents/MacOS/LumenSight Editor" ]]
     fi
     export SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software
     root="$bundle/Contents/Resources"

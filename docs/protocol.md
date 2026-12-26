@@ -273,15 +273,27 @@ The desktop app signs in with email, password and a second factor at
    (authenticator or recovery code) to `POST /auth/device/authorize`.
    The approval creates no browser session. Existing authenticated clients
    may use `POST /auth/device/approve`.
-3. The desktop app sends `device_code` and `client: "desktop"` to `POST /auth/device/token` when you choose **Finish sign-in**. The source client polls the same endpoint with the default `cli` label. Only the short user code appears in the interface.
-   If approval is still pending or the connection drops, choose **Try again**
-   with the same code. Leaving the approval screen, rejection, expiry or a
-   session change requires a fresh code. An older sign-in cannot replace a
-   newer session, even on another server. If secure storage fails after approval,
-   the app attempts to revoke only the newly issued session. Fix the reported
-   storage problem and start again. Check **Active sessions** if sign-out
-   could not be confirmed.
-4. Tokens are stored in the per-user protected session file, never argv.
+3. **Finish sign-in** sends `device_code`, `client: "desktop"` and
+   `confirm_delivery: true` to `POST /auth/device/token`. Only the short user
+   code is displayed. If approval is pending or the reply is lost, **Try again**
+   uses the same code. A new delivery replaces the previous inactive credentials.
+4. When the reply includes `confirmation_required: true`, the desktop sends
+   `device_code` and the delivered `refresh_token` to `POST /auth/device/confirm`.
+   A matching receipt activates one session and consumes the approval. The
+   desktop retries a lost receipt once. Repeating it can only acknowledge
+   that same active, unrotated session before the approval expires.
+   If the outcome stays uncertain, `POST /auth/logout` with the new access
+   token and `cancel_delivery: true` revokes the session or cancels that
+   delivery before a delayed receipt can activate it. A response with
+   `delivery_cancelled: true` leaves the approval available for **Try again**.
+   The source client uses the default `cli` exchange. Clients without delivery
+   confirmation and older coordinators consume the approval at token issuance.
+5. The desktop saves tokens in the per-user protected session file, never
+   argv. Leaving approval, rejection, expiry or a session change requires a
+   fresh code. An older sign-in cannot replace a newer session, even on another
+   server. If secure storage fails, the app tries to revoke only the new session.
+   Fix the reported problem and start again. Check **Active sessions** if
+   sign-out could not be confirmed.
 
 Owner setup requires TOTP verification. Recovery codes are single-use. Owner,
 Manager, and Viewer authorization uses one matrix across HTTPS and WebSocket

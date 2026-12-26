@@ -1001,8 +1001,14 @@ stored records, so retained sessions do not multiply input hashing work.
 Owner registration requires verified TOTP. Recovery
 codes are single-use and stored only as hashes. Access tokens are short-lived;
 refresh tokens rotate and are stored hashed server-side. Desktop browser
-approval binds the challenge to the login that requested it. The source
-command harness also uses browser approval. After a successful sign-out,
+approval binds the challenge to the saved account and server at the start of
+sign-in. Desktop delivery confirmation keeps one inactive session record on
+the expiring approval until the client proves receipt of its refresh token.
+A lost delivery can be replaced without leaving an active session. Confirming
+twice never creates a second session. A provisional access token can cancel
+only its own delivery. Confirmation and cancellation serialize so a late
+receipt cannot restore access. The source command harness also uses browser
+approval with its single exchange. After a successful sign-out,
 revocation, authenticator replacement or deletion transaction, the coordinator
 closes local sockets for retired sessions. Other replicas recheck the session
 and property membership before delivering events. Android tokens are protected by Keystore-backed encryption and

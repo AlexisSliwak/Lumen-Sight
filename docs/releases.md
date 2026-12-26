@@ -166,7 +166,10 @@ both Studio channels, reject a damaged upgrade, verify the working version
 and preferences, upgrade, then remove each channel separately. Ubuntu runs
 the graphical Studio checks. The Fedora container checks the installed
 runtime, linked libraries and native editor. On macOS, both installers use one
-required Runtime component. The unsigned check installs a legacy editor fixture,
+required Runtime component and target their named bundle in `/Applications`.
+A portable or moved copy stays in place. Launch the installed copy to use an
+upgrade. The check expands each package and rejects bundle relocation rules.
+The unsigned check installs a legacy editor fixture,
 then verifies the new receipt, removal of the original launchers and retention
 of files owned by the previous package. It also compares the installed Keychain
 helper with the tested binary and exercises the login keychain with disposable

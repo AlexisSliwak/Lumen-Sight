@@ -229,8 +229,17 @@ export const OPENAPI_DOCUMENT = {
     },
     '/api/v2/auth/logout': {
       post: {
-        summary: 'Revoke the current refresh session',
-        responses: {200: {description: 'Session revoked'}},
+        summary: 'Revoke the current session or cancel a provisional desktop delivery',
+        requestBody: {content: {'application/json': {schema: {
+          type: 'object', properties: {
+            cancel_delivery: {type: 'boolean', default: false,
+              description: 'Also accept the provisional access token to cancel only its own delivery.'},
+          },
+        }}}},
+        responses: {
+          200: {description: 'Session revoked. delivery_cancelled is true if the approval remains unused.'},
+          401: {description: 'Invalid or inactive access token'},
+        },
       },
     },
     '/api/v2/auth/account': {
@@ -321,15 +330,34 @@ export const OPENAPI_DOCUMENT = {
     '/api/v2/auth/device/token': {
       post: {
         security: [],
-        summary: 'Poll and consume a desktop or CLI device authorization',
+        summary: 'Poll a device authorization for CLI or desktop sign-in',
         requestBody: {required: true, content: {'application/json': {schema: {
           type: 'object', required: ['device_code'], properties: {
             device_code: {type: 'string', writeOnly: true}, client: {type: 'string', enum: ['desktop', 'cli'], default: 'cli'},
+            confirm_delivery: {type: 'boolean', default: false, description: 'Stage inactive desktop credentials until receipt.'},
           },
         }}}},
         responses: {
-          200: {description: 'Rotating session tokens'},
+          200: {description: 'Session tokens. With confirmation_required true, confirm delivery before using them.'},
+          400: {description: 'Expired, consumed or incompatible authorization'},
           428: {description: 'Authorization is still pending'},
+        },
+      },
+    },
+    '/api/v2/auth/device/confirm': {
+      post: {
+        security: [],
+        summary: 'Activate the latest desktop delivery or acknowledge the same unrotated session',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['device_code', 'refresh_token'], properties: {
+            device_code: {type: 'string', writeOnly: true}, refresh_token: {type: 'string', writeOnly: true},
+          },
+        }}}},
+        responses: {
+          200: {description: 'Receipt confirmed', content: {'application/json': {schema: {
+            type: 'object', required: ['confirmed'], properties: {confirmed: {type: 'boolean', const: true}},
+          }}}},
+          400: {description: 'Unknown, expired, replaced or revoked delivery'},
         },
       },
     },

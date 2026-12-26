@@ -258,6 +258,29 @@ test('refresh publication respects a new generation even when replacement token 
   assert.equal((await sessions.load(endpoint)).tokens?.refreshToken, 'same-token');
 });
 
+test('a desktop can still use an older coordinator without a confirmation step', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-older-auth-'));
+  roots.push(root);
+  const sessions = new SessionStore(join(root, 'session.json'), new TestSessionProtector());
+  let requests = 0;
+  const client = new HttpControlPlaneClient({endpoint: 'https://control.test', sessionStore: sessions,
+    fetchImplementation: async (input, init) => {
+      ++requests;
+      assert.equal(new Headers(init?.headers).get('authorization'), null);
+      if (String(input).endsWith('/auth/device/start')) {
+        return jsonResponse({device_code: 'device', user_code: 'short-code',
+          verification_uri: 'https://control.test/device', interval: 1, expires_in: 60});
+      }
+      assert.ok(String(input).endsWith('/auth/device/token'));
+      assert.deepEqual(JSON.parse(String(init?.body)), {device_code: 'device', client: 'desktop', confirm_delivery: true});
+      return jsonResponse({access_token: 'issued', refresh_token: 'issued-refresh',
+        access_token_expires_at: '2099-01-01T00:00:00Z', refresh_token_expires_at: '2099-01-02T00:00:00Z'});
+    }});
+  await client.pollDeviceLogin(await client.beginDesktopLogin());
+  assert.equal(requests, 2);
+  assert.equal((await sessions.load(client.endpoint)).tokens?.accessToken, 'issued');
+});
+
 test('public device authorization avoids reopening secure storage for every request', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lumen-public-auth-'));
   roots.push(root);

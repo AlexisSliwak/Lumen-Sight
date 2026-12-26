@@ -144,6 +144,18 @@ test('deletion requires fresh proof, matching impact and released controllers, a
   assert.ok(repository.read(state => Object.values(state).every(rows => rows.length === 0)));
 });
 
+test('account deletion retires an undelivered desktop session', async t => {
+  const {post, remove, overview, repository} = await fixture(t);
+  const {device_code, user_code} = (await post('/auth/device/start', {})).json<{device_code: string; user_code: string}>();
+  assert.equal((await post('/auth/device/approve', {user_code})).statusCode, 200);
+  const staged = await post('/auth/device/token', {device_code, client: 'desktop', confirm_delivery: true});
+  assert.equal(staged.statusCode, 200);
+  assert.equal((await remove((await overview()).review)).statusCode, 200);
+  assert.equal((await post('/auth/device/confirm', {device_code,
+    refresh_token: staged.json<{refresh_token: string}>().refresh_token})).statusCode, 400);
+  assert.ok(repository.read(state => Object.values(state).every(rows => rows.length === 0)));
+});
+
 async function ownerHandoff(t: TestContext, storage?: StatePersistence) {
   const {app, owner, post, overview, remove, repository} = await fixture(t, storage);
   const successor = 'new.owner@example.test';

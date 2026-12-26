@@ -1223,6 +1223,12 @@ function issueSession(
   signingSecret: string,
   client: SessionClient,
 ): AuthTokens {
+  const {session, tokens} = prepareSession(state, userId, signingSecret, client);
+  state.refreshSessions.push(session);
+  return tokens;
+}
+
+function prepareSession(state: ControlState, userId: string, signingSecret: string, client: SessionClient) {
   const user = state.users.find((candidate) => candidate.id === userId);
   if (!user || user.disabled || !user.totpVerified) {
     throw new HttpError(401, 'account_disabled', 'The account is unavailable.');
@@ -1238,8 +1244,7 @@ function issueSession(
     revokedAt: null,
     createdAt: new Date().toISOString(),
   };
-  state.refreshSessions.push(session);
-  return issued.tokens;
+  return {session, tokens: issued.tokens};
 }
 
 function approveDevice(state: ControlState, userId: string, userCode: string) {
@@ -2552,7 +2557,25 @@ export async function createControlPlane(
   });
 
   app.post(`${API_PREFIX}/auth/logout`, async (request, reply) => {
+    const cancelDelivery = request.body != null && booleanField(objectBody(request), 'cancelDelivery', false);
     const sessionId = await repository.mutateCommand(undefined, (state) => {
+      // A delayed confirmation and its cleanup must compete in the same transaction.
+      // A provisional token can only cancel its own delivery, never authorize a read.
+      if (cancelDelivery) {
+        const token = bearerToken(request);
+        const claims = token && verifyAccessToken(token, config.signingSecret);
+        if (claims) {
+          const index = state.deviceAuthorizations.findIndex(d => d.consumedAt === null &&
+            d.userId === claims.subject && d.pendingSession?.id === claims.sessionId);
+          const approval = state.deviceAuthorizations[index];
+          if (approval?.pendingSession) {
+            state.deviceAuthorizations[index] = {...approval, pendingSession: {
+              ...approval.pendingSession, revokedAt: new Date().toISOString(),
+            }};
+            return undefined;
+          }
+        }
+      }
       const actor = actorFor(request, state, config.signingSecret);
       const index = state.refreshSessions.findIndex(
         (session) => session.id === actor.sessionId,
@@ -2566,6 +2589,7 @@ export async function createControlPlane(
       }
       return actor.sessionId;
     });
+    if (sessionId === undefined) return {loggedOut: true, deliveryCancelled: true};
     disconnectSession(sessionId);
     reply.code(200);
     return {loggedOut: true};
@@ -2611,6 +2635,10 @@ export async function createControlPlane(
     const deviceCodeHash = sha256(deviceCode);
     const client = body.client ?? 'cli';
     if (client !== 'cli' && client !== 'desktop') throw new HttpError(400, 'invalid_client', 'Choose desktop or cli.');
+    const confirmDelivery = booleanField(body, 'confirmDelivery', false);
+    if (confirmDelivery && client !== 'desktop') {
+      throw new HttpError(400, 'invalid_client', 'Only desktop sign-in supports delivery confirmation.');
+    }
     return repository.mutateCommand(undefined, (state) => {
       const index = state.deviceAuthorizations.findIndex(
         (authorization) =>
@@ -2624,11 +2652,50 @@ export async function createControlPlane(
       if (!record.userId) {
         throw new HttpError(428, 'authorization_pending', 'Authorization is pending.');
       }
+      if (confirmDelivery) {
+        // A lost reply can be replaced. Only the latest delivery can be activated.
+        const {session, tokens} = prepareSession(state, record.userId, config.signingSecret, client);
+        state.deviceAuthorizations[index] = {...record, pendingSession: session};
+        return {...tokens, confirmationRequired: true};
+      }
+      if (record.pendingSession) {
+        throw new HttpError(400, 'expired_token', 'This approval requires desktop confirmation.');
+      }
       state.deviceAuthorizations[index] = {
         ...record,
         consumedAt: new Date().toISOString(),
       };
       return issueSession(state, record.userId, config.signingSecret, client);
+    });
+  });
+
+  app.post(`${API_PREFIX}/auth/device/confirm`, async request => {
+    const body = objectBody(request);
+    const {deviceCode, refreshToken} = body;
+    if (typeof deviceCode !== 'string' || !deviceCode || typeof refreshToken !== 'string' || !refreshToken) {
+      throw new HttpError(400, 'invalid_field', 'A device code and refresh token are required.');
+    }
+    const deviceCodeHash = sha256(deviceCode);
+    const refreshHash = sha256(refreshToken);
+    return repository.mutateCommand(undefined, state => {
+      const index = state.deviceAuthorizations.findIndex(d => d.deviceCodeHash === deviceCodeHash);
+      const record = state.deviceAuthorizations[index];
+      const now = Date.now();
+      const expired = () => new HttpError(400, 'expired_token', 'Device authorization expired or changed.');
+      if (!record?.userId || !(Date.parse(record.expiresAt) > now)) throw expired();
+      // A repeated receipt can only acknowledge the same still-active, unrotated session.
+      const session = record.consumedAt === null ? record.pendingSession :
+        state.refreshSessions.find(s => s.id === record.confirmedSessionId);
+      if (!session || session.client !== 'desktop' || session.refreshHash !== refreshHash ||
+          session.userId !== record.userId || session.revokedAt !== null || !(Date.parse(session.expiresAt) > now) ||
+          !state.users.some(user => user.id === record.userId && !user.disabled && user.totpVerified)) throw expired();
+      if (record.consumedAt === null) {
+        const {pendingSession: _pending, ...authorization} = record;
+        state.deviceAuthorizations[index] = {...authorization, consumedAt: new Date(now).toISOString(),
+          confirmedSessionId: session.id};
+        state.refreshSessions.push(session);
+      }
+      return {confirmed: true};
     });
   });
 
