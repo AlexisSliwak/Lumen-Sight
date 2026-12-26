@@ -10,16 +10,39 @@ test -f "$installer"
 case "$kind" in
   msi)
     MSYS2_ARG_CONV_EXCL='*' msiexec.exe /i "$(cygpath -aw "$installer")" /qn /norestart
-    root="$(cygpath -u "${ProgramFiles:?Windows installation root missing}")/LumenSight/Lumen"
+    root="$(cygpath -u "${PROGRAMFILES:-${ProgramFiles:?Windows installation root missing}}")/LumenSight/Lumen"
     "$root/runtime/node.exe" "$checker" "$root" "$version"
     editor="$root/native/lumen_editor_native.exe"
     "$editor" --workspace-smoke-test --renderer=portable
     "$editor" --smoke-test --renderer=portable
     ;;
   pkg)
+    bundle='/Applications/LumenSight Editor.app'
+    legacy='/Library/Application Support/LumenSight/Lumen'
+    if [[ ${VERIFY_UPGRADES:-} == true ]]; then
+      [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && -z ${LUMEN_RELEASE_TAG:-} ]]
+      for path in "$bundle" "$legacy" /usr/local/bin/lumen; do
+        [[ ! -e $path && ! -L $path ]]
+      done
+      if pkgutil --pkg-info io.lumensight.lumen >/dev/null 2>&1; then exit 1; fi
+      work=$(mktemp -d)
+      trap 'rm -rf -- "$work"' EXIT
+      bash "$(dirname -- "$0")/stage-legacy-macos.sh" "$work/previous"
+      pkgbuild --root "$work/previous" --identifier io.lumensight.lumen --version 0.8.0 \
+        --install-location / "$work/previous.pkg"
+      sudo installer -pkg "$work/previous.pkg" -target /
+      [[ -x /usr/local/bin/lumen && -x "$bundle/Contents/MacOS/LumenSight Editor" ]]
+    fi
     sudo installer -pkg "$installer" -target /
+    pkgutil --pkg-info io.lumensight.lumen.Runtime
+    if [[ ${VERIFY_UPGRADES:-} == true ]]; then
+      [[ ! -e /usr/local/bin/lumen && ! -e "$bundle/Contents/MacOS/LumenSight Editor" ]]
+      # A separate receipt owns the old payload. Never recursively remove it.
+      pkgutil --pkg-info io.lumensight.lumen
+      cmp "$work/previous$legacy/fixture" "$legacy/fixture"
+    fi
     export SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software
-    root='/Applications/LumenSight Editor.app/Contents/Resources'
+    root="$bundle/Contents/Resources"
     "$root/runtime/bin/node" "$checker" "$root" "$version"
     editor="$root/../MacOS/lumen_editor_native"
     "$editor" --workspace-smoke-test --renderer=portable

@@ -50,6 +50,14 @@ installed=$(xcrun simctl get_app_container "$device" dev.lumensight.mobile app)
 check_launcher "$installed"
 cmp "$bundle/AppIcon60x60@2x.png" "$installed/AppIcon60x60@2x.png"
 sips -s format png "$installed/AppIcon60x60@2x.png" --out ios/build/installed-icon.png
+# Probe the actual Swift bridge on this simulator, outside the production bundle.
+probe="$PWD/$derived/CheckSealedDigest"
+minimum=$(plutil -extract MinimumOSVersion raw "$bundle/Info.plist")
+xcrun --sdk iphonesimulator swiftc -target "$(uname -m)-apple-ios$minimum-simulator" \
+  -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+  ios/Runner/{BoundedHTTPRequest,CaptureBridge,LumenPlatform}.swift ios/Tests/main.swift -o "$probe"
+data=$(xcrun simctl get_app_container "$device" dev.lumensight.mobile data)
+SIMCTL_CHILD_CFFIXED_USER_HOME="$data" SIMCTL_CHILD_HOME="$data" xcrun simctl spawn "$device" "$probe"
 xcrun simctl uninstall "$device" dev.lumensight.mobile
 if xcrun simctl get_app_container "$device" dev.lumensight.mobile app 2>/dev/null; then
   echo "The simulator still reports an installed LumenSight app." >&2

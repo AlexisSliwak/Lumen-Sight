@@ -175,4 +175,32 @@ if cmake -S packaging/studio -B wrong-os -DLUMEN_ARCH=x64 > rejected-os.log 2>&1
 fi
 grep -q 'Staged studio' rejected-arch.log
 grep -q 'Staged studio' rejected-os.log
+# Productbuild needs a named component to reference in the distribution.
+stage darwin
+bundle='LumenSight Nightly.app/Contents/Resources/app'
+mkdir -p "outputs/desktop/$bundle"
+cp 'outputs/desktop/LumenSight Nightly/resources/app/package.json' "outputs/desktop/$bundle/"
+cmake -S packaging/studio -B mac -DLUMEN_ARCH=x64 -DCMAKE_SYSTEM_NAME=Darwin \
+  -DCMAKE_SYSTEM_PROCESSOR=x86_64 -DCMAKE_OSX_SYSROOT=/ > configure-mac.log
+cmake --install mac --component Runtime --prefix "$temp/staged" > install-mac.log
+cmp "outputs/desktop/$bundle/package.json" "staged/Applications/$bundle/package.json"
+grep -Fxq 'set(CPACK_COMPONENTS_ALL "Runtime")' mac/CPackConfig.cmake
+# Upgrades retire only known launchers. Keep other tools and user files intact.
+volume="$temp/legacy"
+bash "$root/scripts/ci/stage-legacy-macos.sh" "$volume"
+app="$volume/Applications/LumenSight Editor.app/Contents"
+cli="$volume/usr/local/bin/lumen"
+launcher="$app/MacOS/LumenSight Editor"
+mkdir -p "$app/Resources/app/dist/cli"
+touch "$app/Resources/app/dist/cli/desktop-service.js" "$app/MacOS/lumen_editor_native"
+chmod +x "$app/MacOS/lumen_editor_native"
+cp "$cli" "$volume/original"
+upgrade="$root/packaging/macos/finish-upgrade.sh"
+sh "$upgrade" package / "$volume"
+[[ ! -e $cli && ! -e $launcher ]]
+ln -s "$volume/original" "$cli"
+printf 'custom launcher\n' > "$launcher"
+sh "$upgrade" package / "$volume"
+[[ -L $cli && $(cat "$launcher") == 'custom launcher' ]]
+[[ $(cat "$volume/Library/Application Support/LumenSight/Lumen/fixture") == 'previous package' ]]
 echo 'Release guard, draft verification, channels, Android delivery and installer targets passed.'

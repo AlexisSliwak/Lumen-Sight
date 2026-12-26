@@ -55,7 +55,9 @@ The native projects are checked in; do not initialize a replacement app over the
 
 `pnpm run build:android` builds the debug APK and `pnpm run test:android` runs the
 Android JVM adapters. On macOS, `pnpm run build:ios` performs an unsigned debug
-build. CI requires both platform builds as well as typecheck, lint and tests.
+build. Run `bash ../scripts/ci/test-ios-launcher.sh` next to check the installed
+icon and the Swift capture recovery bridge on a disposable iPhone simulator.
+CI requires both platform builds as well as typecheck, lint and tests.
 The Android job also assembles a release APK with a temporary test key. It
 checks the bundled JavaScript, signature and 16 KiB alignment of the APK and
 native libraries on both supported architectures. It removes the key and APK
@@ -209,7 +211,10 @@ offline, use **Pause locally** from the bound desktop.
 - **Cameras** shows connection, calibration, last frame and cloud inference.
   Owners enable encrypted cloud inference through explicit confirmation.
 - **People** shows section counts, indoor/outdoor classification, uncertainty
-  and manual reconciliation.
+  and manual reconciliation. Once a correction is queued, the field follows
+  the next changed count even if the phone missed an intermediate reading.
+  A newer edit stays in place. A matching reading alone does not confirm a
+  request whose receipt was lost.
 - **Map** handles local pairing, capture, encrypted pending frames and pass controls.
 
 Lights, cameras and sections put flagged items first. Choose **Show flagged
@@ -471,7 +476,10 @@ with a concrete reason: `rgb_pose_quality_insufficient`,
 The schema-3 journal references hashed segments of at most 64 frames. Each
 append or acknowledgement replaces only its affected segment and the journal
 root; the root commits before obsolete files are removed. Recovery validates
-all referenced segments and ciphertext before cleanup. Existing schema-2 journals
+all referenced segments and ciphertext before cleanup. The native bridge reads
+sealed chunks in 64 KiB blocks and returns only the digest. It rejects empty or
+oversized chunks. A clean recovery leaves the journal unchanged.
+Existing schema-2 journals
 migrate automatically without re-encrypting captures. This local migration is
 forward-only: older apps cannot open schema-3 journals, including drained ones.
 

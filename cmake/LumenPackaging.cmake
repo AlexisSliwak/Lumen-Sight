@@ -273,7 +273,13 @@ set(CPACK_PACKAGE_DIRECTORY
     "${CMAKE_CURRENT_SOURCE_DIR}/outputs/releases/${LUMEN_RELEASE_VERSION}")
 set(CPACK_PACKAGE_FILE_NAME
     "LumenSight-${LUMEN_RELEASE_VERSION}-${LUMEN_PACKAGE_PLATFORM}-${LUMEN_PACKAGE_ARCH}")
-set(CPACK_MONOLITHIC_INSTALL ON)
+if(APPLE)
+    # Productbuild emits the installer's package reference from this component.
+    set(CPACK_COMPONENTS_ALL Runtime)
+    set(CPACK_COMPONENT_RUNTIME_REQUIRED ON)
+else()
+    set(CPACK_MONOLITHIC_INSTALL ON)
+endif()
 set(CPACK_STRIP_FILES ON)
 
 if(WIN32)
@@ -307,7 +313,7 @@ elseif(APPLE)
     set(CPACK_GENERATOR "productbuild")
     set(CPACK_PACKAGING_INSTALL_PREFIX "/")
     set(CPACK_PRODUCTBUILD_IDENTIFIER "io.lumensight.lumen")
-    set(CPACK_POSTFLIGHT_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/finish-upgrade.sh")
+    set(CPACK_POSTFLIGHT_RUNTIME_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/finish-upgrade.sh")
     set(CPACK_PRODUCTBUILD_DOMAINS ON)
     set(CPACK_PRODUCTBUILD_DOMAINS_ANYWHERE OFF)
     set(CPACK_PRODUCTBUILD_DOMAINS_USER OFF)

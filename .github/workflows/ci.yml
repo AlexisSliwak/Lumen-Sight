@@ -222,10 +222,12 @@ jobs:
         if: runner.os == 'Windows'
         with:
           node-version: 24.18.0
+      - name: Install WiX
+        if: runner.os == 'Windows'
+        run: bash scripts/ci/install-wix.sh
       - name: Install, switch channels and remove the Windows editor
         if: runner.os == 'Windows'
         run: |
-          choco install wixtoolset --no-progress --yes
           pnpm --dir guide-site install --frozen-lockfile
           pnpm --dir guide-site run build
           pnpm run stage:desktop

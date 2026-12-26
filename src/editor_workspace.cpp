@@ -269,7 +269,13 @@ struct DesktopWorkspace::State {
             const auto* number = field ? std::get_if<double>(&field->value) : nullptr;
             return number ? std::optional{*number} : std::nullopt;
         };
-        if (flag(response, "failed") && !str(page, "title").empty()
+        // A terminal approval error retires the displayed code and Finish action.
+        const auto& actions = list(page, "actions");
+        const bool approvalEnded = !member(response, "retry")
+            && std::any_of(actions.begin(), actions.end(), [](const JsonValue& item) {
+                return str(item, "key") == "deviceComplete";
+            });
+        if (flag(response, "failed") && !approvalEnded && !str(page, "title").empty()
             && str(response, "home") == home && flag(response, "signedIn") == flag(page, "signedIn")
             && str(response, "endpoint") == str(page, "endpoint")
             && str(response, "role") == str(page, "role") && revision(response) == revision(page)) {
@@ -814,6 +820,13 @@ bool DesktopWorkspace::checkFormRecovery() {
     const auto failure = parse(R"({"failed":true,"description":"Check point 3","endpoint":"local","signedIn":true,"home":"a","role":"owner","revision":2})");
     const auto action = parse(R"({"key":"calibrate","target":"iris","fields":[{"key":"points","kind":"multiline"},{"key":"token","kind":"secret"}]})");
     State state;
+    state.receive(parse(R"({"title":"Approve this computer","description":"CODE","actions":[{"key":"deviceComplete"}],"endpoint":"local"})"));
+    state.receive(parse(R"({"failed":true,"description":"Pending","retry":{"key":"deviceComplete"},"endpoint":"local"})"));
+    if (str(state.page, "description") != "CODE" || !state.retry || state.error != "Pending") return false;
+    state.retry.reset();
+    state.error.clear();
+    state.receive(parse(R"({"failed":true,"title":"Action needs attention","description":"Request a fresh code","endpoint":"local"})"));
+    if (str(state.page, "description") != "Request a fresh code" || !list(state.page, "actions").empty()) return false;
     const auto submit = [&] {
         state.receive(page);
         state.choose(action);

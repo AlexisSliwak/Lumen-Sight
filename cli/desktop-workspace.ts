@@ -331,7 +331,7 @@ export class DesktopWorkspace {
         const retry = action('deviceComplete', 'Try again');
         const hint = error instanceof ControlPlaneError && error.code === 'device_login_timeout'
           ? 'Still waiting for approval. Finish in your browser, then try again.'
-          : 'Could not confirm approval. Check your connection and try again with the same code.';
+          : `${message} Try again with the same code.`;
         return {...this.#response({...view('Approval pending', hint, [retry, accountNav]), retry}), failed: true};
       }
       this.#device = undefined;

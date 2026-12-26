@@ -615,39 +615,46 @@ function PeopleList({sections, focus, controller, readOnly, disabled}: {
   sections: Runtime["sections"]; focus?: string; controller: Controller; readOnly: boolean; disabled: boolean;
 }) {
   // FlatList may unmount a filtered or offscreen row. Keep drafts with the property.
-  const [drafts, updateDrafts] = useState(() => new Map<string, string>());
+  type Draft = {text: string; queuedFrom?: number};
+  const [drafts, updateDrafts] = useState(() => new Map<string, Draft>());
   useEffect(() => {
-    // Once a reading matches an edit, follow later readings even if that row is hidden.
-    updateDrafts(previous => {
-      if (!previous.size) return previous;
-      let next: Map<string, string> | undefined;
-      for (const {id, count} of sections) {
-        const draft = previous.get(id);
-        if (!draft || !/^\d+$/.test(draft) || Number(draft) !== count) continue;
-        next ??= new Map(previous);
-        next.delete(id);
-      }
-      return next ?? previous;
-    });
-  }, [sections]);
+    if (!drafts.size) return;
+    // A reconnect can skip the matching report. Retire only the edit that was queued.
+    let next: Map<string, Draft> | undefined;
+    for (const {id, count} of sections) {
+      const draft = drafts.get(id);
+      if (!draft) continue;
+      const matched = /^\d+$/.test(draft.text) && Number(draft.text) === count;
+      if (!matched && (draft.queuedFrom === undefined || draft.queuedFrom === count)) continue;
+      next ??= new Map(drafts);
+      next.delete(id);
+    }
+    if (next) updateDrafts(next);
+  }, [sections, drafts]);
   return <DeviceList entries={sections} focus={focus} flag={sectionFlag} search="Search sections"
     empty="No occupancy sections in this snapshot."
     renderItem={({item}) => <Occupancy
       section={item} readOnly={readOnly} disabled={disabled}
-      value={drafts.get(item.id) ?? String(item.count)}
+      value={drafts.get(item.id)?.text ?? String(item.count)}
       setValue={text => updateDrafts(previous => {
         const next = new Map(previous);
         if (text === String(item.count)) next.delete(item.id);
-        else next.set(item.id, text);
+        else next.set(item.id, {text});
         return next;
       })}
       save={(count, unchanged) => {
+        const reviewed = drafts.get(item.id);
         void controller.confirm(
           () => confirm(
             "Correct " + item.name + " to " + count + "?",
             "The last reported count is " + item.count + ". This queues a correction and can affect automatic lighting.",
           ),
-          () => controller.command("occupancy", item.id, {count}),
+          () => controller.command("occupancy", item.id, {count}, () => {
+            updateDrafts(current => {
+              if (!reviewed || current.get(item.id) !== reviewed) return current;
+              return new Map(current).set(item.id, {...reviewed, queuedFrom: item.count});
+            });
+          }),
           false,
           current => unchanged() && current?.sections.some(section =>
             section.id === item.id && section.name === item.name && section.count === item.count) === true,

@@ -13,7 +13,7 @@ import { ActivityIndicator, Alert, AppState, Dimensions, Linking, Share, Switch,
 import { checkInterval, defaults, exportPreferences } from "../../shared/preferences";
 import { formatMarker, incompatibleBuild, runningNotes } from "../../shared/releases";
 import type { AccountOverview } from "../../shared/account";
-import { ApiError } from "../src/api";
+import { ApiError, UnconfirmedChange } from "../src/api";
 import { watch } from "../src/live";
 import { mobileVersion } from "../src/preferences";
 import { DISTRIBUTION } from "../src/config";
@@ -748,6 +748,29 @@ test('manual light control requires a matching fixture and a deliberate confirma
     await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
     expect(write).toHaveBeenCalledWith('a', 'mode', 'lamp', {mode: 'forced_on', expected_config_revision: 7});
     expect(text()).toMatch(/accepted/);
+  } finally {
+    dialog.mockRestore();
+    await act(async () => { renderer.unmount(); });
+  }
+});
+
+test.each(['accepted', 'edited', 'unconfirmed'])('live counts after a missed occupancy reading (%s)', async outcome => {
+  const {tab, renderer, press, write, runtime, room} = await propertyFixture();
+  const dialog = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  try {
+    if (outcome === 'unconfirmed') write.mockRejectedValueOnce(new UnconfirmedChange());
+    await tab('People');
+    const field = () => renderer.root.findByProps({accessibilityLabel: 'Correct count for Study'});
+    await act(async () => { field().props.onChangeText('8'); });
+    await press('Reconcile Study');
+    await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(field().props.value).toBe('8');
+    if (outcome === 'edited') await act(async () => { field().props.onChangeText('10'); });
+    await act(async () => {
+      jest.mocked(watch).mock.lastCall?.[2]({...runtime, eventSequence: 9, sections: [{...room, count: 9}]});
+    });
+    expect(field().props.value).toBe(outcome === 'accepted' ? '9' : outcome === 'edited' ? '10' : '8');
+    expect(write).toHaveBeenCalledTimes(1);
   } finally {
     dialog.mockRestore();
     await act(async () => { renderer.unmount(); });

@@ -276,7 +276,10 @@ The desktop app signs in with email, password and a second factor at
 3. The desktop app sends `device_code` and `client: "desktop"` to `POST /auth/device/token` when you choose **Finish sign-in**. The source client polls the same endpoint with the default `cli` label. Only the short user code appears in the interface.
    If approval is still pending or the connection drops, choose **Try again**
    with the same code. Leaving the approval screen, rejection, expiry or a
-   session change requires a fresh code.
+   session change requires a fresh code. If secure storage fails after approval,
+   the app attempts to revoke only the newly issued session. Fix the reported
+   storage problem and start again. Check **Active sessions** if sign-out
+   could not be confirmed.
 4. Tokens are stored in the per-user protected session file, never argv.
 
 Owner setup requires TOTP verification. Recovery codes are single-use. Owner,

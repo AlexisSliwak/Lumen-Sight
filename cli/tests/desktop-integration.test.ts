@@ -216,27 +216,32 @@ test('browser approval keeps one live request through early polls and outages, b
   assert.equal(polls, 3);
 });
 
-test('browser authorization passes only the user code to the display and restores a desktop session', async t => {
+async function deviceFixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'lumen-device-'));
   t.after(() => rm(dir, {force: true, recursive: true}));
   const publicUrl = 'http://127.0.0.1';
-  const app = await createControlPlane({config: {host: '127.0.0.1', port: 0, publicUrl,
+  const repository = new ControlRepository(new MemoryStatePersistence());
+  const app = await createControlPlane({repository, config: {host: '127.0.0.1', port: 0, publicUrl,
     signingSecret: 'local-test-signing-key-for-device-authorization', environment: 'test', allowInMemoryDependencies: true, inferenceWorkerSecret: 'test-worker'}});
   t.after(() => app.close());
   const owner = await registerOwner(app);
   const endpoint = await app.listen({host: '127.0.0.1', port: 0});
+  const local = {offline: false, storageUnavailable: false, revokeOffline: false};
   const sessionStore = new SessionStore(join(dir, 'session.json'), {
-    protection: 'windows-dpapi-current-user', protect: async (_, data) => Buffer.from(data).toString('base64'),
+    protection: 'windows-dpapi-current-user', protect: async (_, data) => {
+      if (local.storageUnavailable) throw new Error('Unlock the login keychain and retry.');
+      return Buffer.from(data).toString('base64');
+    },
     unprotect: async (_, data) => Buffer.from(data ?? '', 'base64').toString(),
   });
   const links: string[] = [];
-  let disconnected = true;
   const workspace = new DesktopWorkspace(publicUrl, {
     saveDiagnostics: async () => 'diagnostics.json',
     connect: address => new HttpControlPlaneClient({endpoint: address, sessionStore,
       fetchImplementation: async (url, options) => {
-        if (disconnected && String(url).endsWith('/auth/device/token')) {
-          disconnected = false;
+        if (local.revokeOffline && String(url).endsWith('/auth/logout')) throw new TypeError('Offline');
+        if (local.offline && String(url).endsWith('/auth/device/token')) {
+          local.offline = false;
           throw new TypeError('Offline');
         }
         return fetch(String(url).replace(publicUrl, endpoint), options);
@@ -245,6 +250,46 @@ test('browser authorization passes only the user code to the display and restore
     diagnostics: async () => ({description: '', healthy: true}), settings: async () => ({title: 'Settings'}),
     openModel: async () => {}, saveSnapshot: async () => '', alerts: () => ({connectionNotifications: true, automationNotifications: true}),
   });
+  t.after(() => workspace.close());
+  return {workspace, app, sessionStore, publicUrl, owner, links, local, repository};
+}
+
+for (const revokeOffline of [false, true]) {
+  test(`approved login stops offering a consumed code after a failed local save (offline cleanup: ${revokeOffline})`, async t => {
+    const {workspace, app, sessionStore, publicUrl, owner, local, repository} = await deviceFixture(t);
+    const approve = async () => {
+      const device = await workspace.request('device', '', '', {});
+      const code = device.description?.split(' ')[1];
+      assert.ok(code);
+      const response = await app.inject({url: '/api/v2/auth/device/approve', method: 'POST',
+        headers: {authorization: 'Bearer ' + owner.accessToken}, payload: {user_code: code}});
+      assert.equal(response.statusCode, 200);
+    };
+    const active = () => repository.read(s => s.refreshSessions.filter(session => !session.revokedAt).length);
+    const starting = active();
+    await approve();
+    local.storageUnavailable = true;
+    local.revokeOffline = revokeOffline;
+    const error = await workspace.request('deviceComplete', '', '', {}).catch((cause: unknown) => cause);
+    const page = workspace.failure(error, {key: 'deviceComplete', home: '', target: ''});
+    assert.match(page.description ?? '', /Unlock the login keychain/);
+    assert.match(page.description ?? '', /fresh sign-in code/);
+    assert.equal(page.description?.includes('Active sessions'), revokeOffline);
+    assert.equal(page.retry, undefined);
+    assert.equal(page.signedIn, false);
+    assert.equal((await sessionStore.load(publicUrl)).tokens, undefined);
+    assert.equal(active(), starting + Number(revokeOffline));
+    await assert.rejects(workspace.request('deviceComplete', '', '', {}), /fresh sign-in/);
+    local.storageUnavailable = false;
+    local.revokeOffline = false;
+    await approve();
+    assert.equal((await workspace.request('deviceComplete', '', '', {})).signedIn, true);
+  });
+}
+
+test('browser authorization passes only the user code to the display and restores a desktop session', async t => {
+  const {workspace, app, sessionStore, publicUrl, owner, links, local} = await deviceFixture(t);
+  local.offline = true;
   const prior = await workspace.request('device', '', '', {});
   assert.equal(prior.title, 'Approve this computer');
   await sessionStore.update(publicUrl, current => ({...current, authGeneration: 'different-login'}));

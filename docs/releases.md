@@ -121,6 +121,12 @@ To remove the standalone editor, uninstall **LumenSight** on Windows, move
 **LumenSight Editor** from Applications to the Trash on macOS or remove the
 `lumensight` package with your Linux package manager.
 
+Older macOS editor packages also installed files in
+`/Library/Application Support/LumenSight/Lumen`. Upgrading removes the original
+launchers and leaves that directory in place. If you installed an older build,
+inspect the previous receipt with `pkgutil --files io.lumensight.lumen`.
+Back up any personal files before removing confirmed leftovers.
+
 System removal leaves preferences, local profiles, credentials, projects and
 recovery files in place. Other channels, the standalone editor, Docker stacks,
 Railway services and cloud data have their own lifecycle. Before transferring
@@ -159,9 +165,13 @@ signing off. This builds Stable and two test Nightlies. The checks install
 both Studio channels, reject a damaged upgrade, verify the working version
 and preferences, upgrade, then remove each channel separately. Ubuntu runs
 the graphical Studio checks. The Fedora container checks the installed
-runtime, linked libraries and native editor. The Windows job in **Light Engine CI**
-also exercises changes of the standalone editor’s bundled Node runtime. Keep installation tests
-off operator machines.
+runtime, linked libraries and native editor. On macOS, both installers use one
+required Runtime component. The unsigned check installs a legacy editor fixture,
+then verifies the new receipt, removal of the original launchers and retention
+of files owned by the previous package.
+Windows jobs expose the WiX 3 compiler and linker to CPack after installation.
+The Windows job in **Light Engine CI** also exercises changes of the standalone
+editor’s bundled Node runtime. Keep installation tests off operator machines.
 
 The **Mobile Capture CI** workflow builds the unsigned iOS app, installs a simulator
 build on a temporary iPhone, compares the installed launcher icon with the

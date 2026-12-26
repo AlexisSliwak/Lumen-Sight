@@ -439,6 +439,7 @@ export class Controller {
     kind: CommandKind,
     id: string,
     body: Json,
+    onAccepted?: () => void,
   ): Promise<void> {
     return this.run(async () => {
       const {home, runtime} = this.state,
@@ -489,9 +490,12 @@ export class Controller {
         }
       }
       if (generation !== this.generation || this.disposed) return;
-      if (!uncertain) this.publish({commandStatus: section
-        ? `Queued correction for ${section.name} to ${body.count}. Check the next controller report.`
-        : 'Request accepted. Check reported state for confirmation.', error: cleanup || null});
+      if (!uncertain) {
+        onAccepted?.();
+        this.publish({commandStatus: section
+          ? `Queued correction for ${section.name} to ${body.count}. Check the next controller report.`
+          : 'Request accepted. Check reported state for confirmation.', error: cleanup || null});
+      }
       try {
         await this.loadRuntime(home.id, generation);
       } catch {

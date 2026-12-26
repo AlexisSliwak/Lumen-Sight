@@ -32,8 +32,8 @@ select_package() {
     msi)
       local arch
       arch=$(node -p 'process.arch')
-      root="$(cygpath -u "${ProgramFiles:?}")/LumenSight/$title Studio $arch"
-      menu="$(cygpath -u "${ProgramData:?}")/Microsoft/Windows/Start Menu/Programs/LumenSight/$title ($arch).lnk"
+      root="$(cygpath -u "${PROGRAMFILES:-${ProgramFiles:?Windows installation root missing}}")/LumenSight/$title Studio $arch"
+      menu="$(cygpath -u "${PROGRAMDATA:-${ProgramData:?Windows common data root missing}}")/Microsoft/Windows/Start Menu/Programs/LumenSight/$title ($arch).lnk"
       app="$root/LumenSight.exe"
       engine="$root/resources/engine"
       node="$engine/runtime/node.exe"
@@ -76,6 +76,7 @@ verify_package() {
     msi) test -e "$menu" ;;
     pkg)
       codesign --verify --deep --strict "$root"
+      pkgutil --pkg-info "$identifier.Runtime"
       [[ $(plutil -extract CFBundleIdentifier raw "$root/Contents/Info.plist") == "$identifier" ]]
       ;;
     deb|rpm)
