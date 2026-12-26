@@ -2,7 +2,6 @@
 
 import { constants as fsConstants, createReadStream } from "node:fs";
 import {
-  access,
   copyFile,
   lstat,
   mkdir,
@@ -16,6 +15,7 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dataFormats, runningNotes } from "../shared/releases.ts";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const packageMetadata = JSON.parse(
@@ -40,11 +40,12 @@ function usage() {
 function parseArguments(argv) {
   const options = {
     input: join(repositoryRoot, "outputs", "releases", process.env.LUMEN_RELEASE_VERSION || packageMetadata.version),
-    feed: process.env.LUMEN_UPDATE_SOURCE || defaultFeedDirectory(),
+    feed: process.env.LUMEN_UPDATE_SOURCE || undefined,
     requireComplete: false,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
+    if (index === 0 && argument === "--") continue;
     if (argument === "--help") {
       console.log(usage());
       process.exit(0);
@@ -64,6 +65,7 @@ function parseArguments(argv) {
     }
     throw new Error(`Unknown option '${argument}'.\n\n${usage()}`);
   }
+  options.feed ??= defaultFeedDirectory();
   return options;
 }
 
@@ -82,17 +84,7 @@ function defaultFeedDirectory() {
 }
 
 function compareVersions(left, right) {
-  if (left.includes("-nightly.") || right.includes("-nightly.")) {
-    return left.localeCompare(right, "en", {numeric: true});
-  }
-  const leftParts = left.split(".").map(Number);
-  const rightParts = right.split(".").map(Number);
-  for (let index = 0; index < 3; index += 1) {
-    if (leftParts[index] !== rightParts[index]) {
-      return leftParts[index] - rightParts[index];
-    }
-  }
-  return 0;
+  return left.localeCompare(right, "en", {numeric: true});
 }
 
 async function sha256(path) {
@@ -239,13 +231,16 @@ async function publish(options) {
     }
 
     try {
-      await access(finalArtifacts);
+      const installed = await lstat(finalArtifacts);
+      if (!installed.isDirectory() || installed.isSymbolicLink()) {
+        throw new Error(`Feed version must be a regular directory: ${version}`);
+      }
       const existingRelease = existingManifest.releases.find(
         (release) => release.version === version,
       );
       const sameRelease =
-        existingRelease
-        && JSON.stringify(existingRelease.artifacts)
+        !existingRelease
+        || JSON.stringify(existingRelease.artifacts)
           === JSON.stringify(
             artifacts.map(({ platform, arch, kind, filename, size, sha256: hash }) => ({
               platform,
@@ -261,6 +256,20 @@ async function publish(options) {
           `Feed already contains version ${version} with different artifacts.`,
         );
       }
+      // Promotion precedes manifest publication. Reuse an interrupted promotion
+      // only after verifying its actual bytes, never just its manifest metadata.
+      const entries = await readdir(finalArtifacts);
+      if (entries.length !== artifacts.length) {
+        throw new Error(`Feed version ${version} has unexpected artifacts.`);
+      }
+      for (const artifact of artifacts) {
+        const installedPath = join(finalArtifacts, artifact.filename);
+        const info = await lstat(installedPath);
+        if (!info.isFile() || info.isSymbolicLink() || info.size !== artifact.size ||
+            await sha256(installedPath) !== artifact.sha256) {
+          throw new Error(`Feed artifact verification failed: ${artifact.filename}`);
+        }
+      }
       await rm(stagedArtifacts, { recursive: true, force: true });
     } catch (error) {
       if (error?.code === "ENOENT") {
@@ -271,11 +280,10 @@ async function publish(options) {
       }
     }
 
-    const changes = (await readFile(join(repositoryRoot, "CHANGELOG.md"), "utf8"))
-      .replaceAll("\r", "").split("## " + packageMetadata.version + "\n")[1]?.split("\n## ")[0]?.trim();
-    if (!changes) throw new Error("Add the current changelog before publishing.");
     const release = {
-      version, desktopData: 1, changes,
+      version,
+      desktopFormat: dataFormats.desktop,
+      notes: runningNotes,
       artifacts: artifacts.map(
         ({ platform, arch, kind, filename, size, sha256: hash }) => ({
           platform,

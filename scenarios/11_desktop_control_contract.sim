@@ -1,6 +1,8 @@
 # Home controls run outside the simulation. Selecting a property, inspecting a
 # live reading, signing out, and changing update permissions cannot advance
 # the off deadline. Only a frame or observation moves the lighting clock.
+# Oracle startup, interrupted project saves and the source-only command
+# harness also stay outside the lighting clock.
 world min=0,0,0 max=10,3,10
 camera id=desk_camera pos=1,2,5
 camera id=second_camera pos=2,2,4
@@ -25,3 +27,13 @@ at 1002 frame
 at 1002 expect light=desk:pending_off visible=-
 at 2002 frame
 at 2002 expect light=desk:off visible=- command=desk:off
+
+# The same camera can also restore demand exactly at the deadline.
+at 2003 observe camera=desk_camera actor=alex pos=3,1.6,5 \
+    gaze=1,0,0 confidence=0.95 posture=standing
+at 2003 expect light=desk:on visible=desk command=desk:on
+at 2004 frame
+at 2004 expect light=desk:pending_off visible=-
+at 3004 observe camera=desk_camera actor=alex pos=3,1.6,5 \
+    gaze=1,0,0 confidence=0.95 posture=standing
+at 3004 expect light=desk:on visible=desk

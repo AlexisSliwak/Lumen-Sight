@@ -12,9 +12,12 @@ public:
     DesktopWorkspace& operator=(const DesktopWorkspace&) = delete;
 
     // Returns true when the operator chooses the local layout editor.
-    bool draw(float scale);
-    // Runs on the editing canvas too, so consent and updates never depend on opening Settings.
+    bool draw(float scale, bool resumeLayout, bool connect = true);
     bool drawNotices(float scale);
+    [[nodiscard]] static bool checkFormRecovery();
+    void checkInstallation();
+    [[nodiscard]] bool checkingInstallation() const;
+    [[nodiscard]] bool installationHealthy() const;
 
 private:
     struct State;

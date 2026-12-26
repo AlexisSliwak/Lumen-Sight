@@ -1,0 +1,547 @@
+import {useEffect, useMemo, useState} from 'react';
+import {Activity, ArrowRight, Box, Camera, Check, ChevronRight, CircleAlert, Eye, Layers3, Lightbulb,
+  Map, Pause, RefreshCw, ScanLine, Settings2, ShieldCheck, SlidersHorizontal, Users} from 'lucide-react';
+import type {Action, ActivationReadiness, HomeLiveConnectionState, RoomPlan, RuntimeSnapshot, SightReport} from './contracts';
+import {message} from './forms';
+
+type Point = readonly [number, number, number];
+type Fixture = RuntimeSnapshot['lights'][number];
+type Zone = RoomPlan['zones'][number];
+type Ray = SightReport['zones'][number];
+type Act = (action: Action) => void;
+const title = (value: string) => value.replaceAll('_', ' ');
+const short = (value: string) => value.length > 24 ? value.slice(0,21) + '…' : value;
+const states = {clear: 'Clear sightline', blocked: 'Path blocked', uncertain: 'Uncertain path',
+  empty: 'No current sightline', out_of_view: 'Outside field of view'};
+const activationSteps = new globalThis.Map<string, string>([
+  ['edge_lease_inactive', 'Connect the property controller'],
+  ['schema_v3_world_required', 'Publish the property model'],
+  ['property_boundary_unconfirmed', 'Confirm the property boundary'],
+  ['section_confirmation_incomplete', 'Confirm every section'],
+  ['zone_section_unconfirmed', 'Confirm the section containing each zone'],
+  ['camera_binding_ambiguous', 'Resolve duplicate camera bindings'],
+  ['camera_calibration_incomplete', 'Bind and calibrate each camera'],
+  ['camera_credentials_unavailable', 'Reconnect the camera locally, then recalibrate it'],
+  ['camera_calibration_pending', 'Wait for the camera calibration result'],
+  ['eye_calibration_required', 'Calibrate eye height with raised points'],
+  ['inferred_section_portal_coverage_incomplete', 'Confirm portal coverage for blind sections'],
+  ['fixture_binding_ambiguous', 'Resolve duplicate light bindings'],
+  ['fixture_binding_mismatch', 'Match the modeled light to its Home Assistant entity'],
+  ['fixture_zone_mapping_mismatch', 'Match the zone assignments in Lights and the model'],
+  ['managed_fixture_not_selected', 'Select every managed light in Home Assistant'],
+  ['managed_fixture_unavailable', 'Restore device feedback for the managed lights'],
+  ['managed_light_unassigned', 'Assign a zone to each managed light'],
+  ['authored_fixture_missing', 'Add the missing fixture to the model'],
+  ['authored_fixture_unmanaged', 'Confirm fixture management in the model'],
+  ['authored_zone_missing', 'Add the missing zone to the model'],
+  ['authored_zone_unconfirmed', 'Confirm the assigned zones'],
+  ['shadow_review_required', 'Request Shadow and wait for confirmation'],
+  ['revision_changed_refresh_before_activating', 'Refresh the room to review changed settings'],
+]);
+
+function useMonitor(home: string, revision: number, owner: boolean, attempt: number) {
+  const [model, setModel] = useState<RoomPlan>();
+  const [evidence, setEvidence] = useState<SightReport>();
+  const [notice, fail] = useState('');
+  const [conflict, setConflict] = useState(false);
+  useEffect(() => {
+    setModel(undefined);
+    setEvidence(undefined);
+    setConflict(false);
+    fail('');
+    if (!owner) return;
+    let stopped = false, pending = false;
+    let next: ReturnType<typeof setTimeout> | undefined;
+    let expiry: ReturnType<typeof setTimeout> | undefined;
+    async function read() {
+      if (pending || stopped || document.hidden) return;
+      pending = true;
+      const start = performance.now();
+      try {
+        const report = await window.lumen.sight(home);
+        if (stopped || document.hidden) return;
+        if (report.worldRevision !== revision) {
+          setEvidence(undefined);
+          setConflict(true);
+          fail('Local geometry has changed. Refresh the room.');
+          return;
+        }
+        clearTimeout(expiry);
+        const remaining = report.ageMs === null ? 0 : 5000 - report.ageMs - (performance.now() - start);
+        setEvidence(remaining > 0 ? report : undefined);
+        if (remaining > 0) expiry = setTimeout(() => setEvidence(undefined), remaining);
+        fail('');
+        next = setTimeout(read, 1000);
+      } catch (error) {
+        if (!stopped) { setEvidence(undefined); fail(message(error)); }
+      } finally { pending = false; }
+    }
+    function resume() {
+      clearTimeout(next);
+      setEvidence(undefined);
+      if (!document.hidden) void read();
+    }
+    void window.lumen.plan(home).then(plan => {
+      if (stopped) return;
+      if (plan.worldRevision !== revision) {
+        setConflict(true);
+        fail('The coordinator and controller have different world revisions.');
+        return;
+      }
+      setModel(plan);
+      if (!plan.installed || !plan.zones.length) return;
+      document.addEventListener('visibilitychange', resume);
+      void read();
+    }).catch(err => { if (!stopped) fail(message(err)); });
+    return () => {
+      stopped = true;
+      clearTimeout(next);
+      clearTimeout(expiry);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [home, revision, owner, attempt]);
+  const plan = model?.homeId === home && model.worldRevision === revision ? model : undefined;
+  return {plan, report: plan && evidence?.worldRevision === revision ? evidence : undefined, notice, conflict};
+}
+
+function pathPoints(ray?: Ray): Point[] {
+  return ray?.origin && ray.target
+    ? [ray.origin, ...(ray.reflection ? [ray.reflection] : []), ray.target] : [];
+}
+
+function Plan({plan, snapshot, zone, ray, choose, current}: {
+  current: boolean;
+  plan: RoomPlan; snapshot: RuntimeSnapshot; zone: Zone | undefined; ray: Ray | undefined; choose: (z: Zone) => void;
+}) {
+  const sectionsById = useMemo(() => new globalThis.Map(plan.sections.map(s => [s.id,s])), [plan]);
+  const floor = sectionsById.get(zone?.sectionId ?? '')?.floorId ?? plan.sections[0]?.floorId;
+  const {sections, zones, point, scale} = useMemo(() => {
+    const sections = plan.sections.filter(s => s.floorId === floor);
+    const zones = plan.zones.filter(z => (sectionsById.get(z.sectionId)?.floorId ?? floor) === floor);
+    let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+    function include([x,,z]: Point) {
+      left = Math.min(left,x); right = Math.max(right,x); top = Math.min(top,z); bottom = Math.max(bottom,z);
+    }
+    for (const s of sections) s.polygon.forEach(include);
+    for (const z of zones) { include(z.min); include(z.max); }
+    if (left === Infinity) { left = top = 0; right = bottom = 1; }
+    const scale = Math.min(680 / Math.max(1, right-left), 336 / Math.max(1, bottom-top));
+    const point = ([x,,z]: Point) => ({x: 395 + (x-(left+right)/2)*scale, y: 213 + (z-(top+bottom)/2)*scale});
+    return {sections, zones, point, scale};
+  }, [floor, plan, sectionsById]);
+  const active = useMemo(() => new Set(snapshot.zones.filter(z => z.active).map(z => z.id)), [snapshot.zones]);
+  const line = (points: Point[]) => points.map(p => {
+    const {x,y} = point(p);
+    return `${x},${y}`;
+  }).join(' ');
+  const sight = pathPoints(ray);
+  const source = ray?.origin ? point(ray.origin) : undefined;
+  const target = ray?.target ? point(ray.target) : undefined;
+  const visible = ray?.state === 'clear';
+  return <svg className="plan" viewBox="0 0 790 435" aria-label="Plan view of the installed property">
+    <defs>
+      <pattern id="floor" width="28" height="14" patternUnits="userSpaceOnUse">
+        <rect width="28" height="14" fill="#263432"/>
+        <path d="M0 0h28M0 7h28M0 0v7m14 0v7" fill="none" stroke="#334340" strokeWidth=".65"/>
+      </pattern>
+      <radialGradient id="halo"><stop stopColor="#ffcf7d" stopOpacity=".53"/><stop offset="1" stopColor="#ffcf7d" stopOpacity="0"/></radialGradient>
+    </defs>
+    {sections.map(s => <g key={s.id}>
+      <polygon points={line(s.polygon)} fill="url(#floor)" stroke={s.confirmed ? '#7a918b' : '#576565'}
+        strokeWidth="4" strokeLinejoin="round" strokeDasharray={s.confirmed ? '' : '6 4'}/>
+      {s.polygon[0] && <text {...point(s.polygon[0])} dy="-10" fill="#aabbb7" fontSize="12">{short(s.name)}</text>}
+    </g>)}
+    {zones.map(z => {
+      const {x, y} = point(z.min), end = point(z.max);
+      const w = Math.max(5,end.x-x), h = Math.max(5,end.y-y);
+      const focus = zone?.id === z.id;
+      return <g key={z.id} role="button" tabIndex={0} aria-label={z.id} aria-pressed={focus}
+        className="plan-zone" onClick={() => choose(z)} onKeyDown={e => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(z); }
+        }}>
+        {current && active.has(z.id) && <circle cx={x+w/2} cy={y+h/2} r={Math.max(w,h,60)} fill="url(#halo)" pointerEvents="none"/>}
+        <rect x={x} y={y} width={w} height={h} rx="3" stroke={focus ? '#ffe1aa' : '#799f98'}
+          strokeWidth={focus ? 2 : 1} fill={focus ? '#f5c675' : '#84ccbe'} fillOpacity=".16" strokeDasharray={z.confirmed ? '' : '4 4'}/>
+        <text x={x+w/2} y={y-9} textAnchor="middle" fontSize="13" fill={focus ? '#ffdf9e' : '#a8c4bc'}>{short(z.id)}</text>
+      </g>;
+    })}
+    {plan.cameras.map(c => <g key={c.id} transform={`translate(${point(c.position).x} ${point(c.position).y})`}>
+      <rect x="-7" y="-7" width="14" height="14" rx="3" transform="rotate(45)" stroke="#b4d0f6" fill="#273f54"/>
+      <title>{c.id}</title>
+    </g>)}
+    {!!sight.length && <g pointerEvents="none" stroke={visible ? '#aff8d9' : '#e7b992'} strokeWidth="2">
+      <polyline points={line(sight)} fill="none" strokeDasharray={visible ? '' : '5 7'}/>
+      {source && <><circle cx={source.x} cy={source.y} r="13" fill="#1a3532"/>
+        <circle cx={source.x} cy={source.y} r="4" fill="#aff8d9"/></>}
+      {target && <circle cx={target.x} cy={target.y} r="5" fill="#22413b"/>}
+    </g>}
+    <path d={`M26 404v7m0-3h${Math.min(scale, 170)}v-4v7`} stroke="#98aaa5" fill="none"/>
+    <text x="26" y="426" fontSize="11" fill="#a5b9b4">{(Math.min(scale,170)/scale).toFixed(1)} m</text>
+  </svg>;
+}
+
+function Profile({ray, zone}: {ray: Ray | undefined; zone: Zone}) {
+  const points = pathPoints(ray);
+  if (!points.length) return <div className="empty-state"><ScanLine/>No recent ray with a measured origin and target.</div>;
+  let length = 0;
+  const path = points.map((p,i) => {
+    const prior = points[i-1];
+    if (prior) length += Math.hypot(p[0]-prior[0],p[2]-prior[2]);
+    return {distance:length, y:p[1]};
+  });
+  const base = Math.min(zone.min[1],...points.map(p => p[1]));
+  const height = Math.max(2, zone.max[1]-base,...points.map(p => p[1]-base));
+  const py = (v: number) => 344 - 237*(v-base)/height;
+  const px = (d: number) => 105 + 560*d/Math.max(.001,length);
+  return <svg className="plan" viewBox="0 0 790 435" aria-label="Elevation along the measured path">
+    {[0,1,2,3,4].map(i => {
+      const altitude = base + i * height / 4;
+      return <g key={i}>
+        <path d={`M79 ${py(altitude)}H724`} stroke="#3a494a" strokeDasharray="3 7"/>
+        <text x="67" y={py(altitude)+4} textAnchor="end" fill="#a5b9b4" fontSize="12">{altitude.toFixed(2)} m</text>
+      </g>;
+    })}
+    <path d="M67 362H723" stroke="#506764"/>
+    <rect x={px(length)-45} y={py(zone.max[1])} width="90" height={Math.max(2,py(zone.min[1])-py(zone.max[1]))}
+      stroke="#e5bf7d" strokeDasharray="5 4" fill="#ddb87c" fillOpacity=".13"/>
+    <polyline points={path.map(p=>`${px(p.distance)},${py(p.y)}`).join(' ')} stroke={ray?.state === 'clear' ? '#9aeacb' : '#efb88d'}
+      strokeWidth="2.5" fill="none" strokeDasharray={ray?.state === 'clear' ? '' : '6 6'}/>
+    {path.map((p,i) => <g key={i}>
+      <circle cx={px(p.distance)} cy={py(p.y)} r="6" fill="#9aeacb"/>
+      <text x={px(p.distance)}
+        y={i === path.length-1 ? Math.min(py(zone.max[1]), py(p.y))-19 : py(p.y)-21}
+        textAnchor={i === 0 || length < .001 ? 'start' : 'middle'} fill="#dceae4" fontSize="14">
+        {i === 0 ? ray?.policy === 'legacy' ? 'Origin' : 'Eye' : i === path.length-1 ? 'Target' : 'Reflection'} · {p.y.toFixed(2)} m
+      </text>
+    </g>)}
+    <text x="395" y="389" fill="#a5b9b4" fontSize="14" textAnchor="middle">{length.toFixed(2)} m horizontal · World elevations</text>
+  </svg>;
+}
+
+function sightDetail(ray?: Ray): string {
+  if (!ray) return 'Only recent observations from the local controller appear here.';
+  if (ray.state === 'empty') return 'No observer in this frame.';
+  if (!ray.origin) return 'Eye position unavailable for this frame.';
+
+  const parts = [`Origin Y ${ray.origin[1].toFixed(2)} m.`];
+  if (ray.reflection) parts.push('Reflected path.');
+  if (ray.blockerId) parts.push(`Blocked by ${ray.blockerId}.`);
+  if (ray.policy === 'reachable' || ray.policy === 'in_view') {
+    parts.push(ray.calibrated ? 'Measured calibration' : 'Calibration unconfirmed');
+    if (ray.errorM !== null) parts.push(`· ±${(100*ray.errorM).toFixed(0)} cm`);
+  }
+  return parts.join(' ');
+}
+
+function Inspector({fixture, ray, demand, act, control, zone, selectedZone, current}: {
+  current: boolean;
+  fixture: Fixture | undefined; ray: Ray | undefined; demand: boolean | undefined; act: Act; control: boolean;
+  zone: Zone | undefined;
+  selectedZone: RuntimeSnapshot['zones'][number] | undefined;
+}) {
+  const modes = [['auto','Auto','auto'], ['on','Force on','forced_on'], ['off','Force off','forced_off']] as const;
+  const now = ray?.state === 'clear';
+  const source = ray && [ray.policy === 'unknown' ? null : title(ray.policy), ray.cameraId].filter(Boolean).join(' · ');
+  return <aside className="inspector card">
+    <div className="row spread"><div><span className="eyebrow">Selected fixture</span>
+      <h2>{fixture?.displayName ?? 'No fixture selected'}</h2></div>
+      <div className={current && fixture?.reportedState === 'on' ? 'symbol lit' : 'symbol'}><Lightbulb size={23}/></div>
+    </div>
+    <div className={now ? 'evidence lit-ray' : 'evidence'}>
+      <div className="row"><Eye size={18}/><strong>{ray ? states[ray.state] : 'No fresh sight data'}</strong></div>
+      <p>{sightDetail(ray)}</p>
+      {source && <small>{source}</small>}
+    </div>
+    {fixture ? <>
+      <dl>
+        {(zone || selectedZone) && <><dt>Selected zone</dt><dd>{current && selectedZone ? title(selectedZone.transition) : 'Unknown'}</dd></>}
+        <dt>Auto demand</dt><dd>{!current || demand == null ? 'Unknown' : demand ? 'On' : 'Off'}</dd>
+        <dt>{current ? 'Desired' : 'Last desired'}</dt><dd>{fixture.desiredOn ? 'On' : 'Off'}</dd>
+        <dt>{current ? 'Reported' : 'Last report'}</dt><dd className={current && fixture.reportedState === 'on' ? 'amber' : ''}>{fixture.reportedState}</dd>
+        <dt>Connection</dt><dd>{!current ? 'Unknown' : fixture.connected ? 'Connected' : 'Disconnected'}</dd>
+        <dt>Control</dt><dd>{title(fixture.overrideMode)}</dd>
+      </dl>
+      {!current && <small className="amber">Last known state. Waiting for a live controller.</small>}
+      {current && demand && selectedZone && !selectedZone.active &&
+        <small className="mint">Another assigned zone is calling for light.</small>}
+      {zone && <small>On delay {zone.onDelayMs/1000}s · Off delay {zone.offDelayMs/1000}s</small>}
+      {fixture.lastReason && <small>Last reason · {title(fixture.lastReason)}</small>}
+      <small>Observed {fixture.observedAt ? new Date(fixture.observedAt).toLocaleString() : 'never'}</small>
+      {control && <div className="controls">
+        <div className="segmented">
+          {modes.map(([key,label,state]) => <button key={key} aria-pressed={fixture.overrideMode === state}
+            onClick={() => act({key, label, target: fixture.id, confirm:
+              `${label} for ${fixture.displayName}? The reported state changes only after device feedback.`})}>{label}</button>)}
+        </div>
+        <button className="plain" onClick={() => act({key: 'fixture', label: 'Manage fixture', target: fixture.id})}>
+          <Settings2 size={15}/> Manage assignments <ArrowRight size={15}/>
+        </button>
+      </div>}
+    </> : <div className="empty-state">
+      <p>{zone ? 'A zone is a volume. Assign an existing Home Assistant light to make it respond.' :
+        'Only explicitly selected lights appear in this property.'}</p>
+      <button onClick={() => act({key:'lights', label:'Lights'})}>View lights <ChevronRight size={14}/></button>
+    </div>}
+  </aside>;
+}
+
+function Preflight({snapshot, act, attempt, previous, current, conflict}: {
+  current: boolean;
+  conflict: boolean;
+  snapshot: RuntimeSnapshot; act: Act; attempt: number; previous: string | null | undefined;
+}) {
+  const {homeId, configRevision, worldRevision, home} = snapshot;
+  const [cloud, showCloud] = useState<ActivationReadiness>();
+  const [local, showLocal] = useState<ActivationReadiness | null>();
+  const [failures, setErrors] = useState<string[]>([]);
+  const owner = home.role === 'owner';
+  const viewer = home.role === 'viewer';
+  // Readiness can change without a new configuration revision. Ignore frame
+  // clocks and ordinary on/off reports so they never trigger a new check.
+  const missingFeedback = snapshot.lights.some(light => light.managed &&
+    (!light.connected || !['on', 'off'].includes(light.reportedState)));
+  const calibration = snapshot.cameras.map(camera =>
+    `${camera.calibrationStatus ?? ''}:${camera.calibrated}:${camera.eyeCalibrated ?? ''}`).join('|');
+  useEffect(() => {
+    if (viewer) return;
+    let closed = false;
+    showCloud(undefined); showLocal(undefined); setErrors([]);
+    function request(onDevice: boolean) {
+      void window.lumen.readiness(homeId, onDevice).then(result => {
+        if (closed) return;
+        if (onDevice && result === null) { showLocal(null); return; }
+        if (!result || result.homeId !== homeId) throw new Error('Unexpected property. Refresh the view.');
+        if (onDevice) showLocal(result); else showCloud(result);
+      }).catch(error => {
+        if (!closed) setErrors(items => items.concat((onDevice ? 'Controller · ' : 'Coordinator · ') + message(error)));
+      });
+    }
+    const timer = setTimeout(() => {
+      request(false);
+      if (owner && snapshot.edge.id) request(true);
+      else showLocal(null);
+    }, 150);
+    return () => { closed = true; clearTimeout(timer); };
+  }, [homeId, configRevision, worldRevision, viewer, owner, attempt, home.lifecycleStatus, home.appliedLifecycle,
+    snapshot.edge.state, snapshot.edge.id, missingFeedback, calibration]);
+  if (viewer) return null;
+  const blockers = new Set([...(cloud?.blockers ?? []), ...(local?.blockers ?? [])]);
+  const changed = [cloud, local].some(r => r && (r.worldRevision !== worldRevision || r.configRevision !== configRevision));
+  if (changed || conflict) blockers.add('revision_changed_refresh_before_activating');
+  const isActive = home.appliedLifecycle === 'active';
+  const ready = current && cloud?.canActivate && !blockers.size &&
+    !failures.length && (local === null || local?.canActivate === true);
+  return <div className="card preflight">
+    <div className="row spread wrap">
+      <div className="row"><ShieldCheck className="mint" size={19}/><h3>Automation</h3>
+        <small>Requested {home.lifecycle} · {home.lifecycleStatus ?? 'unconfirmed'}</small></div>
+      {owner && <div className="row wrap">
+        {previous && !isActive && <button className="ghost" onClick={() => act({
+          key:'restore', target: previous, label:'Restore previous world',
+          confirm:`Republish the retained world (${previous.slice(0,12)}…) as revision ${worldRevision+1}? Check camera alignment and assignments again after restoring.`,
+        })}>Restore previous world</button>}
+        <button className="ghost" disabled={!snapshot.edge.id || local === null} onClick={() => act({key:'pause', label:'Pause locally', target:String(local?.configRevision ?? configRevision),
+          confirm:'Tell the local controller to enter Shadow now? Physical automation stays paused until explicitly reactivated.'})}>
+          <Pause size={14}/> Pause locally
+        </button>
+        <button disabled={!snapshot.edge.id} onClick={() => act({key:'shadow', label:'Request Shadow', confirm:'Request Shadow through the coordinator? Wait for the controller to confirm.'})}>
+          Request Shadow
+        </button>
+        {!isActive && <button className="primary" disabled={!ready} onClick={() => act({key:'active', label:'Enable automation',
+          confirm:'Enable physical lighting at this property with the reviewed model and fixture assignments?'})}>Activate</button>}
+      </div>}
+    </div>
+    {isActive ? <small>Last controller receipt · Active at configuration {home.appliedConfigRevision ?? 'unknown'}</small>
+      : blockers.size ? <div className="blockers" aria-label="Before activation">{Array.from(blockers).map(code =>
+        <span key={code} title={code}><CircleAlert size={14}/>{activationSteps.get(code) ?? title(code)}</span>)}</div>
+      : ready ? <div className="row mint"><Check size={16}/> Ready for Owner review</div>
+      : !current ? <small>Waiting for a live connection to the controller.</small>
+      : !failures.length && <small>Checking activation requirements…</small>}
+    {failures.map(error => <small key={error}>{error}</small>)}
+    {home.lifecycleError && <small className="amber">{title(home.lifecycleError)}</small>}
+  </div>;
+}
+
+function SessionLog({snapshot, connection, localPause}: {
+  snapshot: RuntimeSnapshot; connection: HomeLiveConnectionState; localPause: number | null;
+}) {
+  const [history, record] = useState<string[]>([]);
+  const signature = snapshot.lights.map(l => l.id+' '+l.reportedState+' '+l.overrideMode).join('\n');
+  const status = localPause !== null ? `${connection} · Local Shadow at configuration ${localPause}`
+    : `${connection} · ${snapshot.edge.state} · ${snapshot.home.appliedLifecycle ?? 'unconfirmed'}`;
+  useEffect(() => {
+    const stamp = new Date().toLocaleTimeString();
+    record(previous => [`${stamp} · ${status} · ${snapshot.lights.filter(l=>l.reportedState==='on').length} reported on`,
+      ...previous].slice(0, 12));
+  }, [signature, status]);
+  return <details className="card history">
+    <summary><Activity size={17}/> Session history <small>{history[0]}</small><ChevronRight size={16}/></summary>
+    {history.map((item,i) => <p key={i}>{item}</p>)}
+  </details>;
+}
+
+function FirstRoom({snapshot,act}: {snapshot:RuntimeSnapshot;act:Act}) {
+  const paired = !!snapshot.edge.id && snapshot.edge.state !== 'unpaired';
+  const connected = paired && snapshot.edge.state === 'online';
+  const steps = [
+    {key:'edge',icon:SlidersHorizontal,label:connected ? 'Controller online' : paired ? 'Reconnect your controller' : 'Pair a controller',
+      detail:paired ? 'Review its connection and local services.' : 'Use this computer or an existing Linux host.'},
+    {key:'model',icon:Box,label:'Map the room',detail:'Open the editor or pair a phone for a guided scan.'},
+    {key:'cameras',icon:Camera,label:'Calibrate a camera',detail:'Mark surveyed floor and raised points to estimate eye height.'},
+    {key:'lights',icon:Lightbulb,label:'Choose lights and zones',detail:'Select Home Assistant fixtures and confirm where each responds.'},
+  ];
+  return <div className="card first-room">
+    <div className="roadmap">
+      <div className="eyebrow">Property setup</div>
+      <h2>Bring your first room online</h2>
+      {steps.map(({key,icon:Icon,label,detail},i) => <button key={key}
+        className={i === Number(connected) ? 'next-step' : ''}
+        onClick={() => act({key,label})}>
+        <div className="symbol">{i === 0 && connected ? <Check size={19}/> : <Icon size={19}/>}</div>
+        <div className="grow"><strong>{label}</strong><small>{detail}</small></div>
+        <ChevronRight size={17}/>
+      </button>)}
+    </div>
+    <div className="diagram">
+      <div className="row spread">
+        <span className="eyebrow">Sightline example</span><small>Illustration</small>
+      </div>
+      <svg viewBox="0 0 480 304" aria-hidden="true">
+        <defs>
+          <linearGradient id="walls" x2="0" y2="1">
+            <stop stopColor="#799992" stopOpacity=".24"/><stop offset="1" stopColor="#1a2424" stopOpacity=".07"/>
+          </linearGradient>
+          <radialGradient id="lamp">
+            <stop stopColor="#ffcf76" stopOpacity=".44"/><stop offset="1" stopColor="#ffcf76" stopOpacity="0"/>
+          </radialGradient>
+          <linearGradient id="sight"><stop stopColor="#93efce"/><stop offset="1" stopColor="#ffd995"/></linearGradient>
+        </defs>
+        <g fill="none" stroke="#79968f" strokeLinejoin="round" strokeWidth="1.2">
+          <path fill="#182625" d="m43 190 192-89 204 90-196 95Z"/>
+          <path fill="url(#walls)" d="M43 190V104L235 17l204 87v87l-204-90Z"/>
+          <path strokeDasharray="5 5" d="M43 104l200 87 196-87m-196 87v95M235 17v84"/>
+          <g opacity=".24">
+            {Array.from({length:7},(_,i) => <g key={i}>
+              <path d={`M${67+i*24} ${179-i*11}l201 94`}/><path d={`M${68+i*25} ${202+i*12}l194-91`}/>
+            </g>)}
+          </g>
+        </g>
+        <ellipse cx="340" cy="177" rx="98" ry="79" fill="url(#lamp)"/>
+        <g stroke="#f3c075" fill="#f3c075" strokeLinejoin="round">
+          <path opacity=".66" fillOpacity=".16" d="m288 163 50-23 50 23v41l-50 23-50-23Z"/>
+          <path fillOpacity=".23" d="m288 163 50 23 50-23-50-23Z"/>
+          <path fill="none" strokeDasharray="3 4" d="M338 186v41m-50-23 50-24 50 24"/>
+        </g>
+        <path fill="none" stroke="#82c3ae" strokeDasharray="3 3" d="M143 137v74"/>
+        <ellipse cx="143" cy="211" rx="11" ry="5" stroke="#71aa9b" fill="none"/>
+        <path d="m143 137 195 26" stroke="url(#sight)" strokeWidth="15" opacity=".07"/>
+        <path d="m143 137 195 26" stroke="url(#sight)" strokeWidth="2.3"/>
+        <circle cx="143" cy="137" r="15" fill="#89f6ce" fillOpacity=".09" stroke="#89f6ce"/>
+        <circle cx="143" cy="137" r="5" fill="#aeffde"/>
+        <circle cx="338" cy="163" r="4" fill="#fff0c6"/>
+        <g fontSize="13" fontWeight="550" textAnchor="middle">
+          <text x="143" y="105" fill="#acf4d9">Eye level</text>
+          <text x="338" y="121" fill="#ffda9f">Activation zone</text>
+        </g>
+      </svg>
+      <p>Test how a wall or opening changes the path from an eye to a zone before you connect any devices.</p>
+      <button className="plain" onClick={() => act({key:'study',label:'Light study'})}>
+        Open light study <ArrowRight size={16}/></button>
+    </div>
+  </div>;
+}
+
+export function Room({snapshot, connection, localPause = null, act, selection, initialElevation = false, saveElevation}: {
+  selection?: {fixture: string | null; zone: string} | undefined;
+  initialElevation?: boolean; saveElevation?: (elevation: boolean) => void;
+  snapshot: RuntimeSnapshot; connection: HomeLiveConnectionState; localPause?: number | null; act: Act;
+}) {
+  const [id, focus] = useState<string | null>(selection ? selection.fixture : '');
+  const [zoneId, highlight] = useState(selection?.zone ?? '');
+  useEffect(() => {
+    if (selection) { focus(selection.fixture); highlight(selection.zone); }
+  }, [selection]);
+  const [side, setSide] = useState(initialElevation);
+  const profile = (next: boolean) => { setSide(next); saveElevation?.(next); };
+  const [attempt, retry] = useState(0);
+  const {homeId, worldRevision, configRevision, home, lights} = snapshot;
+  const owner = home.role === 'owner';
+  const current = localPause === null && connection === 'live' && snapshot.edge.state === 'online';
+  const firstRoom = owner && !worldRevision && !lights.length && !snapshot.cameras.length;
+  const {plan, report, notice, conflict} = useMonitor(homeId, worldRevision, owner && !firstRoom && !!snapshot.edge.id, attempt);
+  const fixture = id === '' ? lights[0] : lights.find(l => l.id === id);
+  const assigned = new Set(fixture?.zoneIds ?? []);
+  const zone = zoneId ? plan?.zones.find(z => z.id === zoneId) :
+    plan?.zones.find(z => assigned.has(z.id)) ?? (!fixture ? plan?.zones[0] : undefined);
+  const selectedZone = snapshot.zones.find(z => z.id === (zoneId || zone?.id));
+  const ray = report?.zones.find(r => r.zoneId === zone?.id);
+  const known = snapshot.zones.filter(z => assigned.has(z.id));
+  const demand = known.some(z => z.active) ? true : assigned.size && known.length === assigned.size ? false : undefined;
+  function select(z: Zone) {
+    highlight(z.id);
+    if (!assigned.has(z.id)) focus(lights.find(l => l.zoneIds.includes(z.id))?.id ?? null);
+  }
+  return <section className="content room">
+    <div className="row spread wrap">
+      <div><h1>{home.name}</h1>
+        <small>{localPause !== null && 'Last sync · '}World {worldRevision} · Configuration {configRevision} · Event {snapshot.eventSequence}</small></div>
+      <div className="row">
+        <button className="icon" aria-label="Refresh room" onClick={() => {
+          retry(v=>v+1); act({key:'overview',label:'Refresh room'});
+        }}><RefreshCw size={16}/></button>
+        <button onClick={() => act({key:'model', label:'Property model'})}><Box size={16}/> Open model</button>
+      </div>
+    </div>
+    {firstRoom ? <FirstRoom snapshot={snapshot} act={act}/> : <div className="room-grid">
+      <div className="card room-map">
+        <div className="row spread wrap">
+          <div className="row"><span className="eyebrow">Sightline</span>
+            <small className={ray?.state === 'clear' ? 'mint' : ''}>{ray ? states[ray.state] : 'No live ray'}</small>
+          </div>
+          <div className="segmented">
+            <button aria-pressed={!side} onClick={() => profile(false)}><Map size={14}/> Plan</button>
+            <button aria-pressed={side} disabled={!zone} onClick={() => profile(true)}><Layers3 size={14}/> Elevation</button>
+          </div>
+        </div>
+        {plan?.installed && (plan.sections.length > 0 || plan.zones.length > 0)
+          ? side && zone ? <Profile zone={zone} ray={ray}/> :
+            <Plan current={current} plan={plan} snapshot={snapshot} zone={zone} ray={ray} choose={select}/>
+          : <div className="empty-state">
+            <div className="symbol"><ScanLine size={30}/></div>
+            <h2>{worldRevision ? 'Local plan unavailable' : 'Map your first space'}</h2>
+            <p>{!owner ? 'An Owner can bind the controller to inspect local geometry. Select a fixture to review its reported state.'
+              : worldRevision ? 'Connect to the local controller to inspect its installed geometry.'
+              : 'Pair a controller and map the room with your phone or the model editor. Add zones and select fixtures when you’re ready.'}</p>
+            {owner && <button onClick={() => act({key:'edge',label:'Controller'})}>Controller setup <ArrowRight size={15}/></button>}
+          </div>}
+        {notice && <small className="amber">{notice}</small>}
+        <div className="selectors">
+          <label>Fixture<select value={fixture?.id ?? ''} onChange={e => {focus(e.target.value);highlight('');}}>
+            {!fixture && <option value="">No fixture</option>}
+            {lights.map(light => <option key={light.id} value={light.id}>{light.displayName}</option>)}
+          </select></label>
+          <label>Activation zone<select value={zone?.id ?? ''} disabled={!plan?.zones.length}
+            onChange={e => {const z = plan?.zones.find(z => z.id === e.target.value); if (z) select(z);}}>
+            {!zone && <option value="">{selectedZone?.name ?? (zoneId ? 'Zone unavailable' : 'Unassigned')}</option>}
+            {plan?.zones.map(z => <option value={z.id} key={z.id}>{z.id}</option>)}
+          </select></label>
+        </div>
+      </div>
+      <Inspector current={current} fixture={fixture} zone={zone} demand={demand} ray={ray}
+        selectedZone={selectedZone}
+        control={home.role !== 'viewer' && localPause === null} act={act}/>
+    </div>}
+    {localPause !== null ? <div className="card preflight">
+      <div className="row"><ShieldCheck className="mint" size={19}/><h3>Automation paused locally</h3></div>
+      <small>Shadow · Configuration {localPause}. Review activation after the coordinator syncs.</small>
+    </div> : <Preflight current={current} snapshot={snapshot} act={act} attempt={attempt}
+      previous={conflict ? null : plan?.previousDigest} conflict={conflict}/>}
+    <div className="room-links">
+      <button onClick={() => act({key:'lights',label:'Lights'})}><Lightbulb size={17}/>{lights.length} {lights.length === 1 ? 'fixture' : 'fixtures'}</button>
+      <button onClick={() => act({key:'cameras',label:'Cameras'})}><Camera size={17}/>{snapshot.cameras.length} {snapshot.cameras.length === 1 ? 'camera' : 'cameras'}</button>
+      <button onClick={() => act({key:'occupancy',label:'Occupancy'})}><Users size={17}/>{snapshot.occupancy.length} {snapshot.occupancy.length === 1 ? 'section' : 'sections'}</button>
+      <button onClick={() => act({key:'edge',label:'Controller'})}><SlidersHorizontal size={17}/> Controller</button>
+    </div>
+    <SessionLog snapshot={snapshot} connection={connection} localPause={localPause}/>
+  </section>;
+}

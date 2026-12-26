@@ -62,7 +62,7 @@ void testHashAndBase64() {
 void testDeterministicRoundTrip() {
     const std::filesystem::path root =
         std::filesystem::temp_directory_path()
-        / "lumen-managed-world-bundle-test";
+        / u8"lumen-managed-world-bundle-test-\u706f";
     const std::filesystem::path project = root / "source.lumenworld";
     const std::filesystem::path extracted =
         root / "extracted.lumenworld";
@@ -70,6 +70,7 @@ void testDeterministicRoundTrip() {
     writeText(project / "manifest.json", "{\"schema_version\":3}\n");
     writeText(project / "chunks" / "entities.lve", "entity-data");
     writeText(project / "chunks" / "voxels.lvx", "");
+    writeText(project / "chunks" / u8"\u706f.lve", "named");
 
     const std::vector<std::byte> first =
         lumen::ManagedWorldBundle::packTar(project);
@@ -85,7 +86,8 @@ void testDeterministicRoundTrip() {
                 == "{\"schema_version\":3}\n"
             && readText(extracted / "chunks" / "entities.lve")
                 == "entity-data"
-            && readText(extracted / "chunks" / "voxels.lvx").empty(),
+            && readText(extracted / "chunks" / "voxels.lvx").empty()
+            && readText(extracted / "chunks" / u8"\u706f.lve") == "named",
         "managed world tar extraction must preserve regular files");
     std::filesystem::remove_all(root);
 }
@@ -143,6 +145,22 @@ void testUnsafeTarEntryIsRejected() {
     std::filesystem::remove_all(root);
 }
 
+void testUnfinishedSaveCannotBePackaged() {
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / "lumen-managed-unfinished-save";
+    std::filesystem::remove_all(root);
+    writeText(root / "manifest.json", "{\"schema_version\":3}\n");
+    writeText(root / ".save-journal" / "ready", "unfinished save");
+    bool rejected = false;
+    try {
+        static_cast<void>(lumen::ManagedWorldBundle::packTar(root));
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected, "packaging must refuse a world with an unfinished save");
+    std::filesystem::remove_all(root);
+}
+
 } // namespace
 
 int main() {
@@ -150,6 +168,7 @@ int main() {
         testHashAndBase64();
         testDeterministicRoundTrip();
         testUnsafeTarEntryIsRejected();
+        testUnfinishedSaveCannotBePackaged();
         std::cout << "managed world tests passed\n";
         return 0;
     } catch (const std::exception& error) {

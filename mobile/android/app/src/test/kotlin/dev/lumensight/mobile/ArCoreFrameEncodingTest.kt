@@ -1,5 +1,7 @@
 package dev.lumensight.mobile
 
+import com.google.ar.core.Pose
+import org.junit.Assert.assertArrayEquals
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.junit.Assert.assertEquals
@@ -7,6 +9,32 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class ArCoreFrameEncodingTest {
+    @Test
+    fun tiltedAndRolledPassStartsPreserveCameraOrientationAndWorldUp() {
+        for (rotation in listOf(
+            floatArrayOf(0.5f, 0f, 0f, 0.8660254f),
+            floatArrayOf(0f, 0f, 0.70710677f, 0.70710677f),
+            floatArrayOf(0f, 0.5f, 0f, 0.8660254f),
+            floatArrayOf(0f, 0f, 0f, 1f)
+        )) {
+            val initial = Pose(floatArrayOf(3f, 2f, -4f), rotation)
+            val origin = ArCoreFrameEncoding.passOrigin(initial)
+            val first = origin.inverse().compose(initial)
+            assertArrayEquals(floatArrayOf(0f, 0f, 0f), first.translation, 0.00001f)
+            assertArrayEquals(initial.xAxis, first.xAxis, 0.00001f)
+            assertArrayEquals(initial.yAxis, first.yAxis, 0.00001f)
+            assertArrayEquals(initial.zAxis, first.zAxis, 0.00001f)
+
+            val moved = Pose(floatArrayOf(4f, 3f, -2f), rotation)
+            val relative = origin.inverse().compose(moved)
+            assertArrayEquals(floatArrayOf(1f, 1f, 2f), relative.translation, 0.00001f)
+            val matrix = FloatArray(16)
+            relative.toMatrix(matrix, 0)
+            assertArrayEquals(initial.yAxis, matrix.sliceArray(4..6), 0.00001f)
+            assertArrayEquals(floatArrayOf(1f, 1f, 2f), matrix.sliceArray(12..14), 0.00001f)
+        }
+    }
+
     @Test
     fun convertsUnsignedMillimetersWithPlanePaddingToLittleEndianMeters() {
         val source = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)

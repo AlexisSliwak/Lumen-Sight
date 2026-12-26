@@ -1,51 +1,30 @@
+import {
+  MAX_MANAGED_RECORDS,
+  fnv1a64,
+  parseBoolean,
+  requiredToken,
+  requireLength,
+  tokenize,
+  unique,
+  variableValues,
+  type ActiveWorldSection as AuthoredSection,
+  type ActiveWorldPortal as AuthoredPortal,
+  type ActiveWorldCamera as AuthoredCamera,
+  type ActiveWorldZone as AuthoredLightZone,
+  type ActiveWorldFixture as AuthoredLightFixture,
+  type ActiveWorldConfiguration as AuthoredWorldConfiguration,
+} from '../edge/managed-records.js';
+
+export type {
+  AuthoredSection,
+  AuthoredPortal,
+  AuthoredCamera,
+  AuthoredLightZone,
+  AuthoredLightFixture,
+  AuthoredWorldConfiguration,
+};
+
 const TAR_BLOCK_BYTES = 512;
-const MAX_MANAGED_RECORDS = 100_000;
-
-export interface AuthoredSection {
-  readonly id: string;
-  readonly coverage: string;
-  readonly occupancyPolicy: string;
-  readonly confirmed: boolean;
-}
-
-export interface AuthoredPortal {
-  readonly id: string;
-  readonly fromSectionId: string;
-  readonly toSectionId: string;
-  readonly confirmed: boolean;
-  readonly expectedCameraIds: readonly string[];
-}
-
-export interface AuthoredCamera {
-  readonly id: string;
-  readonly sourceBindingId: string;
-  readonly calibration: string;
-}
-
-export interface AuthoredLightZone {
-  readonly id: string;
-  readonly sectionId: string;
-  readonly confirmed: boolean;
-  readonly fixtureIds: readonly string[];
-}
-
-export interface AuthoredLightFixture {
-  readonly id: string;
-  readonly entityBindingId: string;
-  readonly location: string;
-  readonly managed: boolean;
-  readonly zoneIds: readonly string[];
-}
-
-export interface AuthoredWorldConfiguration {
-  readonly schemaVersion: 3;
-  readonly propertyBoundaryConfirmed: boolean;
-  readonly sections: readonly AuthoredSection[];
-  readonly portals: readonly AuthoredPortal[];
-  readonly cameras: readonly AuthoredCamera[];
-  readonly zones: readonly AuthoredLightZone[];
-  readonly fixtures: readonly AuthoredLightFixture[];
-}
 
 export class InvalidWorldConfigurationError extends Error {
   constructor(message: string) {
@@ -136,12 +115,12 @@ function parseManagedRecords(text: string): AuthoredWorldConfiguration {
           throw new Error('Duplicate property boundary.');
         }
         propertyBoundaryConfirmed = parseBoolean(tokens[1]);
-        validateVariableRecord(tokens, 5, 3);
+        variableValues(tokens, 5, 3);
         break;
       case 'section': {
         requireLength(tokens, 12);
         unique(ids.section, requiredToken(tokens, 1), 'section');
-        validateVariableRecord(tokens, 11, 3);
+        variableValues(tokens, 11, 3);
         sections.push({
           id: requiredToken(tokens, 1),
           coverage: requiredToken(tokens, 6),
@@ -227,7 +206,11 @@ function tarFiles(
   input: Uint8Array,
   requested: ReadonlySet<string>,
 ): ReadonlyMap<string, Buffer> {
-  const bundle = Buffer.from(input);
+  // Parsing is synchronous and returns only strings and records. Ordinary
+  // uploads can be read in place, including slices of pooled Node buffers.
+  const bundle = input.buffer instanceof ArrayBuffer
+    ? Buffer.from(input.buffer, input.byteOffset, input.byteLength)
+    : Buffer.from(input);
   const result = new Map<string, Buffer>();
   let offset = 0;
   let entries = 0;
@@ -258,6 +241,11 @@ function tarFiles(
     const name = nulText(header.subarray(0, 100));
     const prefix = nulText(header.subarray(345, 500));
     const path = prefix ? `${prefix}/${name}` : name;
+    if (path.replaceAll('\\', '/').split('/').includes('.save-journal')) {
+      throw new InvalidWorldConfigurationError(
+        'The world archive contains an interrupted save; recover it before uploading.',
+      );
+    }
     const sizeText = nulText(header.subarray(124, 136)).trim();
     if (!/^[0-7]+$/u.test(sizeText)) {
       throw new InvalidWorldConfigurationError(
@@ -279,7 +267,7 @@ function tarFiles(
           `The world archive contains duplicate ${path} records.`,
         );
       }
-      result.set(path, Buffer.from(bundle.subarray(start, end)));
+      result.set(path, bundle.subarray(start, end));
     }
     offset =
       start + Math.ceil(size / TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES;
@@ -287,106 +275,7 @@ function tarFiles(
   return result;
 }
 
-function tokenize(line: string): string[] {
-  const tokens: string[] = [];
-  let current = '';
-  let quoted = false;
-  let escaped = false;
-  let active = false;
-  for (const character of line) {
-    if (quoted) {
-      active = true;
-      if (escaped) {
-        current += character;
-        escaped = false;
-      } else if (character === '\\') {
-        escaped = true;
-      } else if (character === '"') {
-        quoted = false;
-      } else {
-        current += character;
-      }
-      continue;
-    }
-    if (character === '"') {
-      quoted = true;
-      active = true;
-    } else if (/\s/u.test(character)) {
-      if (active) {
-        tokens.push(current);
-        current = '';
-        active = false;
-      }
-    } else {
-      current += character;
-      active = true;
-    }
-  }
-  if (quoted || escaped) throw new Error('Unterminated quoted field.');
-  if (active) tokens.push(current);
-  return tokens;
-}
-
-function parseBoolean(value: string | undefined): boolean {
-  if (value === '1' || value === 'true') return true;
-  if (value === '0' || value === 'false') return false;
-  throw new Error('Invalid boolean field.');
-}
-
-function variableValues(
-  tokens: readonly string[],
-  countIndex: number,
-  width: number,
-): string[] {
-  const countText = tokens[countIndex];
-  if (!countText || !/^\d+$/u.test(countText)) {
-    throw new Error('Invalid record count.');
-  }
-  const count = Number(countText);
-  if (
-    !Number.isSafeInteger(count) ||
-    count < 0 ||
-    count > MAX_MANAGED_RECORDS ||
-    tokens.length !== countIndex + 1 + count * width
-  ) {
-    throw new Error('Managed record count does not match its values.');
-  }
-  return tokens.slice(countIndex + 1);
-}
-
-function validateVariableRecord(
-  tokens: readonly string[],
-  countIndex: number,
-  width: number,
-): void {
-  variableValues(tokens, countIndex, width);
-}
-
-function requireLength(tokens: readonly string[], minimum: number): void {
-  if (tokens.length < minimum) throw new Error('Truncated managed record.');
-}
-
-function requiredToken(tokens: readonly string[], index: number): string {
-  const value = tokens[index];
-  if (value === undefined) throw new Error('Truncated managed record.');
-  return value;
-}
-
-function unique(values: Set<string>, id: string, kind: string): void {
-  if (values.has(id)) throw new Error(`Duplicate ${kind} record.`);
-  values.add(id);
-}
-
 function nulText(value: Uint8Array): string {
   const end = value.indexOf(0);
   return Buffer.from(end < 0 ? value : value.subarray(0, end)).toString('utf8');
-}
-
-function fnv1a64(value: Uint8Array): string {
-  let hash = 0xcbf29ce484222325n;
-  for (const byte of value) {
-    hash ^= BigInt(byte);
-    hash = BigInt.asUintN(64, hash * 0x100000001b3n);
-  }
-  return hash.toString(16).padStart(16, '0');
 }

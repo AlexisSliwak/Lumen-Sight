@@ -1,4 +1,5 @@
 #include "lumen/editor_renderer.hpp"
+#include "detail/box_topology.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -115,9 +116,96 @@ private:
         && unitFloat(vertex.alpha);
 }
 
+[[nodiscard]] bool validFrameLayout(const EditorRenderFrame& frame) {
+    return !frame.viewport.empty()
+        && std::isfinite(frame.horizontalTangent) && frame.horizontalTangent > 0.0F
+        && std::isfinite(frame.verticalTangent) && frame.verticalTangent > 0.0F
+        && std::isfinite(frame.nearM) && frame.nearM > 0.0F
+        && std::isfinite(frame.farM) && frame.farM > frame.nearM
+        && unitFloat(frame.clearRed) && unitFloat(frame.clearGreen)
+        && unitFloat(frame.clearBlue) && unitFloat(frame.clearAlpha)
+        && frame.triangles.size() % 3 == 0
+        && frame.translucentTriangles.size() % 3 == 0
+        && frame.lines.size() % 2 == 0
+        && frame.gridVertices <= frame.lines.size() && frame.gridVertices % 2 == 0
+        // vertexCount saturates on overflow. All Vulkan draw offsets must fit.
+        && frame.vertexCount() <= std::numeric_limits<std::uint32_t>::max();
+}
+
+[[nodiscard]] bool validBatch(const EditorRenderFrame& frame, bool retainedVoxels) {
+    if (!validFrameLayout(frame)
+        || !std::all_of(frame.triangles.begin(), frame.triangles.end(), validRenderVertex)
+        || !std::all_of(frame.translucentTriangles.begin(), frame.translucentTriangles.end(), validRenderVertex)
+        || !std::all_of(frame.lines.begin(), frame.lines.end(), validRenderVertex)) return false;
+    if (retainedVoxels || !frame.voxelInstances) return true;
+    for (const auto& instance : *frame.voxelInstances) {
+        for (const auto& p : instance.corners) {
+            if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::array<float, 8> worldParameters(const EditorRenderFrame& frame) {
+    return {frame.horizontalTangent, frame.verticalTangent, frame.nearM, frame.farM,
+            frame.clearRed, frame.clearGreen, frame.clearBlue, frame.clearAlpha};
+}
+
+[[nodiscard]] auto vertexRanges(const EditorRenderFrame& frame) {
+    // Compare storage identities without retaining pointers into a caller's vectors.
+    const auto range = [](const auto& vertices) {
+        return std::pair{reinterpret_cast<std::uintptr_t>(vertices.data()), vertices.size()};
+    };
+    const auto instances = frame.voxelInstances ? range(*frame.voxelInstances)
+        : std::pair<std::uintptr_t, std::size_t>{};
+    return std::array{
+        range(frame.triangles), range(frame.translucentTriangles), range(frame.lines), instances,
+    };
+}
+
 } // namespace
 
 namespace editor_renderer_detail {
+
+bool UploadedBatch::matches(const EditorRenderFrame& frame) const {
+    return version_ != 0 && version_ == frame.batchVersion
+        && gridVertices_ == frame.gridVertices && ranges_ == vertexRanges(frame)
+        && voxelVersion_ == frame.voxelBatchVersion && voxelOwner_.lock() == frame.voxelInstances;
+}
+
+bool UploadedBatch::valid(const EditorRenderFrame& frame) const {
+    return matches(frame) ? validFrameLayout(frame) : validBatch(frame, retainedVoxelBytes(frame) != 0);
+}
+
+std::uint64_t UploadedBatch::retainedVoxelBytes(const EditorRenderFrame& frame) const {
+    if (!version_ || !frame.batchVersion || !voxelVersion_ || voxelVersion_ != frame.voxelBatchVersion
+        || !frame.voxelCount() || voxelOwner_.lock() != frame.voxelInstances
+        || ranges_.back() != vertexRanges(frame).back()) return 0;
+    return frame.voxelBytes();
+}
+
+void UploadedBatch::submitted(const EditorRenderFrame& frame) {
+    version_ = frame.batchVersion;
+    voxelOwner_ = frame.voxelInstances;
+    voxelVersion_ = frame.voxelBatchVersion;
+    ranges_ = vertexRanges(frame);
+    gridVertices_ = frame.gridVertices;
+}
+
+bool RenderedWorld::matches(const EditorRenderFrame& frame,
+                            std::uint32_t width, std::uint32_t height) const {
+    return width == width_ && height == height_ && batch_.matches(frame)
+        && parameters_ == worldParameters(frame);
+}
+
+void RenderedWorld::submitted(const EditorRenderFrame& frame,
+                              std::uint32_t width, std::uint32_t height) {
+    batch_.submitted(frame);
+    parameters_ = worldParameters(frame);
+    width_ = width;
+    height_ = height;
+}
+
 namespace {
 
 constexpr std::uint64_t mebibyte = 1024ULL * 1024ULL;
@@ -298,51 +386,7 @@ void EditorRenderFrame::appendClippedLine(
 }
 
 bool EditorRenderFrame::valid() const {
-    if (viewport.empty()
-        || !std::isfinite(horizontalTangent)
-        || !std::isfinite(verticalTangent)
-        || !std::isfinite(nearM)
-        || !std::isfinite(farM)
-        || horizontalTangent <= 0.0F
-        || verticalTangent <= 0.0F
-        || nearM <= 0.0F
-        || farM <= nearM
-        || !unitFloat(clearRed)
-        || !unitFloat(clearGreen)
-        || !unitFloat(clearBlue)
-        || !unitFloat(clearAlpha)
-        || triangles.size() % 3 != 0
-        || translucentTriangles.size() % 3 != 0
-        || lines.size() % 2 != 0) {
-        return false;
-    }
-    const std::uint64_t trianglesCount =
-        static_cast<std::uint64_t>(triangles.size());
-    const std::uint64_t translucentTrianglesCount =
-        static_cast<std::uint64_t>(translucentTriangles.size());
-    const std::uint64_t linesCount =
-        static_cast<std::uint64_t>(lines.size());
-    if (trianglesCount
-        > std::numeric_limits<std::uint64_t>::max()
-            - translucentTrianglesCount
-        || trianglesCount + translucentTrianglesCount
-            > std::numeric_limits<std::uint64_t>::max()
-                - linesCount) {
-        return false;
-    }
-    // Vulkan draw counts are uint32_t. Reject here instead of silently
-    // truncating a pathological batch in a backend.
-    if (trianglesCount + translucentTrianglesCount + linesCount
-        > std::numeric_limits<std::uint32_t>::max()) {
-        return false;
-    }
-    return std::all_of(
-               triangles.begin(), triangles.end(), validRenderVertex)
-        && std::all_of(
-            translucentTriangles.begin(),
-            translucentTriangles.end(),
-            validRenderVertex)
-        && std::all_of(lines.begin(), lines.end(), validRenderVertex);
+    return validBatch(*this, false);
 }
 
 std::uint64_t EditorRenderFrame::vertexCount() const {
@@ -360,7 +404,23 @@ std::uint64_t EditorRenderFrame::vertexCount() const {
                 - linesCount) {
         return std::numeric_limits<std::uint64_t>::max();
     }
-    return trianglesCount + translucentTrianglesCount + linesCount;
+    const auto vertices = trianglesCount + translucentTrianglesCount + linesCount;
+    if (voxelCount() > (std::numeric_limits<std::uint64_t>::max() - vertices) / 8U) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    return vertices + 8ULL * voxelCount();
+}
+
+std::uint64_t EditorRenderFrame::voxelBytes() const {
+    return voxelCount() ? sizeof(detail::voxelIndices)
+        + static_cast<std::uint64_t>(voxelCount()) * sizeof(EditorVoxelInstance) : 0;
+}
+
+std::uint64_t EditorRenderFrame::uploadBytes() const {
+    // A validated frame has at most UINT32_MAX uploaded positions.
+    const auto count = vertexCount();
+    if (count > std::numeric_limits<std::uint32_t>::max()) return std::numeric_limits<std::uint64_t>::max();
+    return (count - 8ULL * voxelCount()) * sizeof(EditorRenderVertex) + voxelBytes();
 }
 
 std::unique_ptr<IEditorRenderer> createEditorRenderer(
@@ -368,15 +428,15 @@ std::unique_ptr<IEditorRenderer> createEditorRenderer(
     const GraphicsPreferences& preferences,
     std::string* error) {
     std::string failure;
-    if (!forceSoftwareRendererFromEnvironment()
-        && preferences.backend != GraphicsBackend::Portable) {
+    const bool forceSoftware = forceSoftwareRendererFromEnvironment();
+    if (!forceSoftware && preferences.backend != GraphicsBackend::Portable) {
         if (auto renderer =
                 editor_renderer_detail::createVulkanEditorRenderer(
                     createInfo, preferences, failure)) {
             if (error) error->clear();
             return renderer;
         }
-    } else if (forceSoftwareRendererFromEnvironment()) {
+    } else if (forceSoftware) {
         failure =
             "LUMEN_FORCE_SOFTWARE_RENDERER requests the portable backend";
     } else {

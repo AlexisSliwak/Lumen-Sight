@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-rrnFL1I40+tVAfllUL1Amu6TNdrcFrbpOa/1+zbfwSw='; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LumenSight · Light study</title>
+<style>
+:root{color-scheme:dark;--base:#101517;--panel:#161d20;--high:#1d2629;--border:#2b3638;--ink:#f3f3ed;--sub:#a4b4b7;--dim:#7e9397;--accent:#abe4cf;--light:#ffd69c;--warning:#ffb493;--radius:15px;--mono:'Cascadia Mono','SFMono-Regular',Consolas,'DejaVu Sans Mono',monospace;font:14px/1.45 'Segoe UI Variable','Segoe UI',-apple-system,BlinkMacSystemFont,Ubuntu,system-ui,sans-serif}
+*{box-sizing:border-box}
+html{scrollbar-color:#445455 #161d20;scrollbar-width:thin}body{background:var(--base);margin:0;color:var(--ink)}
+button,input,select{font:inherit;color:inherit;accent-color:var(--accent)}
+button,select{border:1px solid var(--border);background:var(--high);padding:9px 14px;border-radius:9px;font-size:13px;font-weight:500;line-height:1.4;display:inline-flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;transition:background .16s,border-color .16s}
+button:hover:not(:disabled),select:hover{border-color:#577073;background:#283639}
+button:active:not(:disabled){transform:translateY(1px)}
+button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+button:disabled,input:disabled{opacity:.45;cursor:default}
+button svg,.ico{width:17px;height:17px;flex-shrink:0}
+h1,h2,h3,h4,p{margin:0}
+h1{font-size:28px;letter-spacing:-.8px;font-weight:560;line-height:1.2}
+h2{font-size:19px;font-weight:550;letter-spacing:-.35px}
+h3{font-size:15px;font-weight:550}
+b,strong{font-weight:560}
+small{font-size:12px}
+.sub,p,small{color:var(--sub)}
+.mono,time,output{font:12px/1.4 var(--mono);font-variant-numeric:tabular-nums}
+.kicker{color:var(--sub);font-size:10.5px;letter-spacing:1.55px;font-weight:650;text-transform:uppercase}
+.accent{color:var(--accent)}
+.amber{color:var(--light)}
+.warn{color:var(--warning)}
+.row,.split,.pair,.actions,.tools{display:flex;align-items:center;gap:10px}
+.split{justify-content:space-between}
+.actions,.tools{flex-wrap:wrap}
+.stack{display:grid;gap:16px;align-content:start}
+.sq{display:grid;place-items:center;width:38px;height:38px;border-radius:12px;color:var(--accent);border:1px solid #324845;background:#213430;flex-shrink:0}
+.sq .ico{width:21px;height:21px}
+.sq.amber{background:linear-gradient(130deg,#5b4935,#322e28);border-color:#705637;color:var(--light)}
+.sq.sub{background:var(--high);color:var(--sub);border-color:var(--border)}
+.tag,.pill{display:inline-flex;align-items:center;gap:7px;white-space:nowrap;font-size:12px;font-weight:500}
+.tag:before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor;box-shadow:0 0 8px color-mix(in srgb,currentColor 30%,transparent)}
+.pill{padding:5px 9px;border:1px solid var(--border);border-radius:7px;font-size:11px;color:var(--sub)}
+.cta{background:var(--accent);color:#132621;border-color:transparent;font-weight:600}
+button.cta:hover:not(:disabled){background:#c8f0e0}
+.bare{border-color:transparent;background:transparent;color:var(--sub);padding:7px 8px}
+.link{display:inline-flex;align-items:center;border:0;background:none;color:var(--accent);padding:4px 0}
+.link:hover:not(:disabled){background:none;text-decoration:underline}
+.seg{display:flex;align-items:stretch;gap:2px;padding:3px;border-radius:10px;border:1px solid var(--border);background:#111819}
+.seg button{border-color:transparent;background:transparent;color:var(--sub);flex:auto;font-size:12px;padding:6px 11px;border-radius:7px;white-space:nowrap}
+.seg button[aria-pressed=true]{background:#2b393a;color:var(--ink);box-shadow:0 1px 5px #0002}
+.seg button[aria-pressed=true].auto{color:var(--accent);background:#27413b}
+.seg button .ico{width:14px;height:14px}
+.bar{display:flex;align-items:center;justify-content:space-between;padding:0 24px;height:64px;border-bottom:1px solid var(--border);gap:14px;background:#141a1c}
+.brand{display:flex;align-items:center;gap:8px;letter-spacing:-.55px;font-size:18px;font-weight:600}
+.brand svg{width:29px;height:29px}
+.sep{height:18px;border-right:1px solid var(--border);margin:0 10px}
+.place{font-size:13px;color:#cdd7d6}
+.sim{border:1px solid #594838;background:#332c26;color:#ffdab0;font-size:11px;text-transform:uppercase;letter-spacing:1.3px;font-weight:550;padding:5px 9px;border-radius:7px}
+.layout{display:grid;grid-template-columns:93px minmax(0,1fr);min-height:calc(100vh - 64px)}
+nav{display:flex;align-items:stretch;gap:10px;flex-direction:column;border-right:1px solid var(--border);background:#13191b;padding:22px 10px 20px}
+nav button{background:none;flex-direction:column;gap:6px;border-color:transparent;color:#a3b0b4;font-size:11px;padding:11px 0;border-radius:12px}
+nav button .ico{width:21px;height:21px}
+nav [aria-current=page]{background:#223732;color:var(--accent);border-color:#29423c}
+nav .reset{margin-top:auto}
+main{padding:25px clamp(18px,2.25vw,38px) 24px;margin:0 auto;min-width:0;width:100%;max-width:1660px}
+.intro{margin-bottom:20px;flex-wrap:wrap}
+.intro p{font-size:13px;margin-top:5px}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(304px,27%);gap:18px;align-items:stretch}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);min-width:0;padding:20px}
+.map{display:flex;flex-direction:column;overflow:hidden;padding:0;background:#141d1f;isolation:isolate}
+.maphead{padding:16px 19px 0;flex-wrap:wrap}
+.maphead button{font-size:12px}
+.maphead .row{gap:16px}
+.art{width:100%;display:grid;align-items:center;flex:1;position:relative;background:radial-gradient(ellipse at 60% 54%,#1f2a2c66,transparent 74%)}
+.art svg{display:block;width:100%;height:auto;max-height:clamp(336px,calc(100vh - 512px),660px)}
+.art text{user-select:none;font-family:'Segoe UI',Ubuntu,system-ui,sans-serif}
+.figcap{padding:0 20px 14px;font-size:12px;color:var(--sub);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.key{display:inline-flex;align-items:center;gap:7px}
+.key i{width:14px;border-top:2px solid var(--accent)}
+.key i.zone{height:10px;border-radius:3px;border:1px dashed #f2cc8e;background:#ffda9520}
+.key i.cam{border-top:1.5px dashed #95b5d0}
+.laboratory{display:grid;grid-template-columns:minmax(135px,1fr) minmax(135px,1fr) auto;align-items:center;gap:clamp(14px,2.2vw,35px);padding:16px 20px 17px;background:#192123;border-top:1px solid var(--border)}
+.slider{display:grid;gap:7px;min-width:0}
+.slider label{color:#d7dfdc;font-size:12px}
+.slider output{color:var(--accent)}
+input[type=range]{width:100%;margin:3px 0;height:12px;cursor:pointer}
+.laboratory .seg{align-self:center}
+.info{padding:21px;display:flex;flex-direction:column;gap:17px;justify-content:space-between}
+.info h2{margin-top:2px;font-size:20px}
+.info p,.pane p,.note p{font-size:13px;line-height:1.55}
+.fade{height:1px;background:var(--border)}
+.kv{font-size:13px;display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+.kv span:first-child{color:var(--sub)}
+.kv strong{text-align:right}
+.data{display:grid;gap:10px}
+.note{padding:14px 15px 13px;border-radius:11px;background:linear-gradient(125deg,#223631,#1a2a28);border:1px solid #304941}
+.note.warn{background:#322b26;border-color:#564336}
+.note h3{font-size:14px;margin-bottom:5px}
+.note p{color:#c0cdca;font-size:12.5px}
+.note button{margin-top:7px;font-size:12px}
+.actions>button,.actions>.seg{flex:1}.intro .actions button{flex:0 0 auto}.intro .actions{gap:8px}.intro .actions button:last-child{padding-inline:13px}
+.time{margin-top:18px;padding:15px 19px}
+.time>div:first-child{flex-wrap:wrap}.time .tools{justify-content:flex-end}
+.time .tools{gap:6px}
+.time button{padding:6px 10px;font-size:12px}
+.ticks{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:14px;gap:16px}
+.tick{font-size:12px;display:flex;gap:10px;align-items:baseline}
+.tick time{white-space:nowrap;font-size:11px;color:var(--dim)}
+.tick .ico{width:14px;height:14px;align-self:flex-start;margin-top:2px;color:var(--accent)}
+.tick span{color:#c8d3d4;line-height:1.5}
+.quiet{font-size:12px;margin-top:14px}
+.pane{padding:22px}.pane.stack{gap:14px}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+.flow{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-bottom:18px}
+.flow>div{position:relative;display:grid;gap:6px;background:var(--panel);padding:18px;border:1px solid var(--border);border-radius:var(--radius)}
+.flow>div:not(:last-child):after{content:'';position:absolute;width:17px;height:1px;background:#627372;right:-17px;top:50%}
+.flow .row{margin-bottom:6px}.flow>div.failed:after{background:repeating-linear-gradient(to right,#fcab7e 0 3px,transparent 3px 6px)}
+.flow h3{font-weight:550}
+.flow small{display:block}
+.flow .ico{width:20px;height:20px}
+.pane .actions{margin-top:2px}
+.pane h2{margin-bottom:4px}
+.pane .split{flex-wrap:wrap}
+.pane .row{align-items:flex-start}
+.pane ol{margin:0;padding:0;list-style:none}
+.step{display:flex;align-items:center;gap:12px;border-bottom:1px solid var(--border);padding:18px 0}
+.step:last-child{border-bottom:0;padding-bottom:0}
+.step>div:nth-child(2){flex:1}
+.step h3{margin-bottom:4px}
+.step button{min-width:112px}
+.event{border-block-start:1px solid var(--border);padding:11px 0;display:grid;align-items:start;grid-template-columns:64px 1fr;gap:10px;font-size:13px}
+.event time{color:var(--dim);line-height:1.6}
+.preview{margin:4px 0;display:block;border-radius:12px;border:1px solid var(--border);width:100%;max-height:310px;background:#11181a}
+button .ico.right{width:14px;height:14px}
+.hint{font-size:12px;max-width:560px;color:var(--sub)}
+.check{display:flex;gap:9px;align-items:center;color:#dce6e3;font-size:13px;cursor:pointer}
+.check input{width:16px;height:16px;margin:0;cursor:pointer}
+.ledge{display:flex;flex-wrap:wrap;gap:7px}
+.ledge button{padding:7px 12px}
+.ledger{max-height:370px;overflow:auto}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+@media(min-width:1550px){:root{font-size:15px}.grid{grid-template-columns:minmax(0,1fr) 355px}.info{padding:25px;gap:20px}.info p,.info .note p,.kv,.info button{font-size:14px}.info h2{font-size:23px}.art svg{max-height:clamp(400px,54vh,670px)}}
+@media(max-height:916px) and (min-width:1001px){.bar{height:53px}.layout{min-height:calc(100vh - 53px)}main{padding:16px 23px}.intro{margin-bottom:14px}.intro p{margin-top:2px}h1{font-size:24px}.art svg{max-height:clamp(280px,calc(100vh - 445px),455px)}.maphead{padding-top:12px}.info{gap:12px;padding:16px}.note{padding:12px}.data{gap:7px}.time{margin-top:13px;padding:12px 16px}.laboratory{padding-block:12px}.ticks{margin-top:10px}.figcap{padding-bottom:10px}}
+@media(max-width:1110px){.layout{grid-template-columns:83px minmax(0,1fr)}nav{padding-inline:7px}.bar{padding-inline:16px}.grid{grid-template-columns:minmax(0,1fr) 290px;gap:14px}.info{padding:16px}.maphead{gap:8px}.laboratory{grid-template-columns:1fr 1fr;gap:14px}.laboratory .seg{grid-column:1/-1}.flow{grid-template-columns:1fr 1fr}.flow>div:after{display:none}.figcap .distance{display:none}.seg button{padding-inline:9px}.pair .sep{margin:0 3px}.step{flex-wrap:wrap}.step button{min-width:fit-content}}
+@media(max-width:920px){
+.layout{display:block;min-height:auto}.bar{height:56px}.bar .place,.bar .sep,.bar .tag,.bar .bare,.form-divider{display:none}nav{flex-direction:row;justify-content:space-evenly;align-items:center;gap:4px;padding:7px 9px;position:sticky;top:0;z-index:10;border-bottom:1px solid var(--border)}nav button{flex:auto;flex-direction:row;font-size:12px;padding:8px;gap:7px}nav button .ico{width:17px;height:17px}nav .reset{margin:0}.grid,.two{grid-template-columns:1fr}.info,.pane{padding:20px}.info{display:grid;grid-template-columns:1fr 1fr;gap:18px;align-items:start}.info .fade{display:none}.info .note{grid-row:1/3;grid-column:2}.info .data{grid-column:1}.info .control{grid-column:2}.info .label{grid-column:1}.ticks{grid-template-columns:1fr;gap:6px}.art svg{max-height:none}.intro .actions button{padding-inline:10px}.time{margin-top:14px}main{padding:19px 16px}.intro{margin-bottom:14px}.laboratory{grid-template-columns:1fr 1fr auto}.laboratory .seg{grid-column:auto}}
+@media(max-width:620px){.brand{font-size:16px}.sim{font-size:10px}.bar{padding-inline:12px}.bar .badge{display:none}nav button{font-size:10px;flex-direction:column;gap:4px;padding:5px 3px}nav button .ico{width:18px;height:18px}main{padding:16px 11px}.intro p{font-size:12px}h1{font-size:24px}.maphead{padding:12px 11px 0}.maphead .row{gap:9px}.maphead .seg button{padding-inline:7px}.maphead .seg button .ico{display:none}.maphead .kicker{font-size:9px}.art{min-height:185px}.laboratory{padding:12px;grid-template-columns:1fr 1fr}.laboratory .seg{grid-column:1/-1}.figcap{padding:0 12px 12px;font-size:10.5px}.info,.pane,.flow>div{padding:15px}.info{display:flex;align-items:stretch;gap:16px}.info .data{gap:8px}.check{align-items:flex-start}.flow{gap:10px}.flow>div .row{flex-wrap:wrap}.time{padding:13px}.time .tools{gap:4px}.time button{padding-inline:7px}.time .row{flex-wrap:wrap}.time .sep{display:none}.step>div:nth-child(2){min-width:145px}.note button{text-align:left}.step button{margin-left:auto}.seg button{white-space:normal}.kicker{letter-spacing:1px}.art text{font-weight:500}.bar .pair{min-width:0}.bar .pill{display:none}.intro .actions{gap:6px}.intro .actions button{font-size:12px}.maphead .row{gap:6px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div id="studio"></div>
+<div class="sr" role="status" aria-live="polite" id="announce"></div>
+<script>
+'use strict'
+{
+const shape={
+  map:'M3 5l6-2 6 2 6-2v16l-6 2-6-2-6 2z M9 3v16m6-14v16',
+  bulb:'M8 16c0-3-3-3-3-8a7 7 0 0 1 14 0c0 5-3 5-3 8z M9 19h6m-5 3h4',
+  lens:'M3 7h4l2-3h6l2 3h4v12H3z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0',
+  services:'M3 3h18v7H3z M3 14h18v7H3z M7 6.5h1m-1 11h1',
+  setup:'M4 5h16M4 12h16M4 19h16 M9 2v6m7 1v6m-8 1v6',
+  reset:'M3 4v6h6M3 10a9 9 0 1 1 1.8 7',
+  home:'M3 10l9-7 9 7v11h-6v-7H9v7H3z',
+  plan:'M3 3h18v18H3z M3 12h6m5 0h7M12 3v6m0 8v4',
+  section:'M2 20h20 M4 17V9h16v8 M4 9l8-6 8 6 M9 17v-4h3',
+  person:'M16 6a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M3 21v-2a7 7 0 0 1 7-6h4a7 7 0 0 1 7 6v2',
+  eye:'M2 12Q12-4 22 12Q12 28 2 12z M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+  arrow:'M4 12h15m-6-6 6 6-6 6',
+  clock:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M12 7v5l4 2',
+  check:'M4 13l5 5L20 6',
+  trace:'M2 13h5l3-8 4 14 3-6h5',
+  cloud:'M7 18a5 5 0 0 1-.5-10A6 6 0 0 1 18 10a4 4 0 0 1 0 8z',
+  alert:'M12 3L2 21h20z M12 9v5m0 3v.1',
+  link:'M9 14l6-5M10 6l1-1a5 5 0 1 1 7 7l-2 2M8 10l-2 2a5 5 0 1 0 7 7l1-1',
+  power:'M7 4a9 9 0 1 0 10 0M12 2v10',
+  box:'M2 7l10-5 10 5v10l-10 5-10-5z M2 7l10 5 10-5M12 12v10'
+}
+const icon=(name,cls='')=>`<svg viewBox="0 0 24 24" class="ico ${cls}" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${shape[name]}"/></svg>`
+const button=(id,label,ic='',cls='',extra='')=>`<button type="button" class="${cls}" data-act="${id}" ${extra}>${ic?icon(ic):''}${label}</button>`
+const seg=(id,choices,current,locked=false)=>`<div class="seg">${choices.map(([value,label,ic])=>button(id+'-'+value,label,ic,value,'aria-pressed="'+(current===value)+'" '+(locked?'disabled':''))).join('')}</div>`
+const tag=(t,c='accent')=>`<span class="tag ${c}">${t}</span>`
+const kv=(k,v,c='')=>`<div class="kv"><span>${k}</span><strong class="${c}">${v}</strong></div>`
+const sq=(name,cls='')=>`<span class="sq ${cls}">${icon(name)}</span>`
+const check=(id,on,text,disabled=false)=>`<label class="check"><input type="checkbox" data-check="${id}" ${on?'checked':''} ${disabled?'disabled':''}>${text}</label>`
+const slider=(id,label,value,low,high,disabled)=>`<div class="slider"><div class="split"><label for="${id}">${label}</label><output for="${id}" id="out-${id}">${(value/100).toFixed(2)} m</output></div><input type="range" id="${id}" min="${low}" max="${high}" value="${value}" step="5" aria-valuetext="${(value/100).toFixed(2)} meters" ${disabled?'disabled':''}></div>`
+const BRAND=`<svg viewBox="0 0 34 34" fill="none" aria-hidden="true"><g stroke-width="2.6" stroke-linecap="round"><path d="M4 25 15 6M11 27 21.5 8" stroke="#abe4cf"/><path d="M18 27 27 12M25 27l5-8" stroke="#f8d398"/></g></svg>`
+const shell=document.getElementById('studio')
+const pages=[['room','Room','map'],['lights','Lights','bulb'],['sensors','Sensors','lens'],['services','Services','services'],['setup','Setup','setup']]
+const keyLabel={eye:'Eye height',floor:'Floor contact',active:'Active',shadow:'Shadow',auto:'Auto',on:'Force on',off:'Force off'}
+const onOff=v=>v==null?'Unknown':v?'On':'Off'
+const tf=n=>(n/1000).toFixed(1)+'s'
+const metric=n=>n.toFixed(2)+' m'
+function initial() {
+  return {page:'room',view:'plan',origin:'eye',eye:160,divider:95,at:0,auto:true,other:false,offAt:null,override:'auto',
+   intended:true,reported:true,waiting:false,edge:true,paused:false,bridge:true,feedback:true,link:true,host:'hosted',camera:true,landmarks:true,
+   applied:'active',requested:'active',desired:true,writes:0,step:0,log:[[0,'bulb','Bridge reported the desk lamp on'],[0,'eye','The desk is visible over the counter'],[0,'check','Loaded the studio example']]}
+}
+let s=initial()
+const originY=()=>s.origin==='floor'?0:s.eye/100
+function ray(){
+  const y=originY()
+  const known=s.edge&&s.camera&&(s.origin==='floor'||s.landmarks)
+  // Exact 2D cross-section of the synthetic full-width counter. For a lower origin,
+  // the highest crossing uses the closest top corner. For a higher origin use the far one.
+  const x=y<=1.7?5:6
+  const cut=y<=1.7?3:3.2
+  const boundary=y+(1.7-y)*(cut-2)/(x-2)
+  const clearance=boundary-s.divider/100
+  const clear=clearance>1e-8
+  const center=Math.min(y+(1.45-y)/3.5,y+(1.45-y)*1.2/3.5)
+  const useCenter=center>s.divider/100+1e-8
+  const tx=useCenter?5.5:x,ty=useCenter?1.45:1.7
+  const atX=X=>y+(ty-y)*(X-2)/(tx-2)
+  const hit=atX(3)<=s.divider/100?3:Math.min(3.2,2+(s.divider/100-y)*(tx-2)/(ty-y||1))
+  return {known,clear,tx,ty,y,atX,hit,clearance,visible:known&&clear}
+}
+function log(type,msg){
+  s.log.unshift([s.at,type,msg])
+  s.log.length=Math.min(32,s.log.length)
+  document.getElementById('announce').textContent=msg
+}
+function decide(){
+  if(!s.edge)return
+  const r=ray()
+  if(r.visible){
+    if(s.offAt!==null)log('clock','Visibility returned · off cancelled')
+    if(!s.auto)log('eye','Desk sightline restored')
+    s.auto=true
+    s.offAt=null
+  }else if(s.auto){
+    if(s.offAt===null){
+      s.offAt=s.at+(r.known?1000:6000)
+      log('clock',r.known?'Counter blocks desk · hold for 1s':'Missing evidence · hold for 6s')
+    }
+    if(s.at>=s.offAt){
+      s.auto=false
+      s.offAt=null
+      log('clock','Desk zone released')
+    }
+  }
+  const need=s.override==='auto'?s.auto||s.other:s.override==='on'
+  if(need!==s.desired){
+    s.desired=need
+    s.waiting=false
+    log('trace','Desired state changed to '+onOff(need).toLowerCase())
+  }
+  if(s.applied!=='active'||!s.bridge||s.reported===need||s.waiting)return
+  s.intended=need
+  s.writes++
+  log('link','Sent a simulated '+onOff(need).toLowerCase()+' request')
+  if(s.feedback){
+    s.reported=need
+    log('bulb','Bridge reported the desk lamp '+onOff(need).toLowerCase())
+  }else s.waiting=true
+}
+function sync(){
+  if(!s.edge||!s.link||s.applied===s.requested)return
+  s.applied=s.requested
+  if(s.applied==='shadow')s.waiting=false
+  log('check','Controller applied '+keyLabel[s.applied])
+}
+function change(id){
+  if(id.startsWith('go-'))s.page=id.slice(3)
+  if(id.startsWith('view-')){s.page='room';s.view=id.slice(5)}
+  if(id.startsWith('origin-')){s.origin=id.slice(7);s.view='section';log('eye',keyLabel[s.origin]+' selected')}
+  if(id.startsWith('manual-')&&s.edge&&s.applied==='active'){
+    s.override=id.slice(7)
+    log('person','Owner selected '+keyLabel[s.override])
+  }
+  if(id.startsWith('tick-'))s.at+=Number(id.slice(5))
+  if(id==='cancel-deadline'&&s.offAt!==null){
+    s.at=s.offAt
+    s.origin='eye';s.eye=160;s.divider=95;s.landmarks=true;s.camera=true
+    log('eye','Reference view restored at the deadline')
+  }
+  if(id==='divider-test'){s.divider=ray().visible?195:95;s.eye=160;s.origin='eye';s.view='section';s.page='room'}
+  if(id.startsWith('host-')){s.host=id.slice(5);log('cloud',s.host==='hosted'?'Modeling managed coordination':'Modeling self-hosted coordination')}
+  if(id.startsWith('mode-')){s.requested=id.slice(5);log('trace','Owner requested '+keyLabel[s.requested])}
+  if(['edge','bridge','landmarks','camera','link','feedback','other'].includes(id)){
+    s[id]=!s[id]
+    const changeText={edge:['Local controller stopped','Local controller restored'],bridge:['Light bridge disconnected','Bridge snapshot refreshed'],landmarks:['Eye estimate lost','Eye estimate recovered'],camera:['Camera frames stopped','Camera frames resumed'],link:['Coordinator link interrupted','Coordinator link restored'],feedback:['New reports withheld','Bridge state refreshed'],other:['Reading zone released','Reading zone also requests the lamp']}
+    log(id==='edge'||id==='bridge'||id==='link'?'services':'trace',changeText[id][Number(s[id])])
+    if(id==='edge'||id==='bridge'){s.waiting=false}
+    if(id==='feedback'&&s.feedback&&s.waiting&&s.edge&&s.bridge){
+      s.waiting=false
+      s.reported=s.intended
+      log('bulb','Bridge reported '+onOff(s.reported).toLowerCase())
+    }
+  }
+  if(id==='next'&&s.step<5)s.step++
+  if(id==='rewind'&&s.step>0)s.step--
+  if(id==='reset-setup')s.step=0
+  if(id==='reset'){s=initial();log('reset','Studio reset to the reference scene')}
+  if(id==='shadow-study'&&s.step===5){
+    s={...initial(),step:5,applied:'shadow',requested:'shadow',reported:false,intended:false,log:[]}
+    log('check','Loaded the confirmed example in Shadow')
+  }
+  sync()
+  decide()
+  render()
+}
+function plant(x,y,k=1){
+  return `<g transform="translate(${x},${y}) scale(${k})" stroke="#17292a" stroke-width="1.1"><circle r="21" fill="#3e4e48"/><circle r="17" fill="#222b29"/>${Array.from({length:10},(_,i)=>`<path transform="rotate(${i*137}) scale(${i<6?1:.66})" d="M0 1Q-15-15 0 -33Q15 -17 0 1" fill="${['#476358','#597666','#3a554b','#658272'][i%4]}"/><path transform="rotate(${i*137})" d="M0 0V-21" stroke="#93b598" opacity=".25"/>`).join('')}<circle r="5" fill="#78957b"/></g>`
+}
+function definitions(on){
+  return `<defs>
+   <pattern id="draft" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r=".85" fill="#526367" opacity=".36"/></pattern>
+   <pattern id="boards" width="186" height="48" patternUnits="userSpaceOnUse"><rect width="186" height="48" fill="#293231"/><path d="M0 0h186M0 24h186M110 0v24M27 24v24" stroke="#111b1e" stroke-opacity=".43" stroke-width="1"/><path d="M0 1h186M0 25h186M12 14h85m26 1h30m-94 17h110" stroke="#5f6b5c" stroke-opacity=".14"/></pattern>
+   <pattern id="hatch" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(40)"><rect width="9" height="9" fill="#303e40"/><path d="M0 0v9" stroke="#7a8985" stroke-width="1.7" opacity=".4"/></pattern>
+   <pattern id="rug" width="8" height="8" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="#384344"/><path d="M2 0v8M6 0v8" stroke="#283638" opacity=".5"/></pattern>
+   <linearGradient id="walnut" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#6f5a46"/><stop offset="1" stop-color="#544836"/></linearGradient>
+   <linearGradient id="wall" x1="0" y1="0" x2=".1" y2="1"><stop stop-color="#81918f"/><stop offset="1" stop-color="#4a5c5d"/></linearGradient>
+   <linearGradient id="cone" x1="0" x2=".85" y1="0" y2="1"><stop stop-color="#8dc3ed" stop-opacity=".19"/><stop offset="1" stop-color="#8dc3ed" stop-opacity="0"/></linearGradient>
+   <radialGradient id="halo"><stop stop-color="#ffe09f" stop-opacity="${on?.85:.04}"/><stop offset=".4" stop-color="#ffc168" stop-opacity="${on?.26:.02}"/><stop offset="1" stop-color="#f0a34b" stop-opacity="0"/></radialGradient>
+   <linearGradient id="beam" x1="0" x2="1" y1="0" y2="0"><stop stop-color="#8de0c2" stop-opacity=".35"/><stop offset="1" stop-color="#8de0c2" stop-opacity=".02"/></linearGradient>
+   <filter id="soft" x="-30%" y="-30%" width="160%" height="180%"><feDropShadow dx="2" dy="6" stdDeviation="5" flood-color="#060c0c" flood-opacity=".44"/></filter>
+   <filter id="bloom" x="-75%" y="-75%" width="250%" height="250%"><feGaussianBlur stdDeviation="3.5"/></filter>
+   <clipPath id="roomclip"><rect x="60" y="24" width="720" height="450"/></clipPath>
+  </defs>`
+}
+const svgText=(x,y,txt,color='#bac8c8',size=12,anchor='middle')=>`<text x="${x}" y="${y}" font-size="${size}" fill="${color}" text-anchor="${anchor}">${txt}</text>`
+function callout(x,y,label,cls='mint',w=118){
+ const color=cls==='mint'?'#b4f3d7':cls==='warn'?'#ffc2a9':cls==='warm'?'#ffdc9b':'#bccbce'
+ return `<g transform="translate(${x},${y})"><rect x="${-w/2}" y="-16" width="${w}" height="32" fill="#152021" stroke="${color}" stroke-opacity=".37" rx="8"/>${svgText(0,5,label,color,14)}</g>`
+}
+function plan(){
+ const r=ray(),on=s.reported&&s.edge&&s.bridge
+ const cx=60+90*r.tx,block=60+r.hit*90,xx=r.clear?cx:block
+ const activeColor=r.known?(r.clear?'#acffe0':'#ffb399'):'#89999c'
+ return `<svg viewBox="0 0 840 505" role="img" aria-label="Top view of an eight by five meter studio. A single person stands to the left of a counter. The desk zone is on the right. ${description()}">
+  ${definitions(on)}
+  <rect width="840" height="505" fill="url(#draft)"/>
+  <rect x="56" y="20" width="728" height="458" rx="3" fill="url(#boards)" stroke="url(#wall)" stroke-width="10" filter="url(#soft)"/>
+  <g clip-path="url(#roomclip)">
+    <path d="M60 34h710v440" fill="none" stroke="#090f11" opacity=".35" stroke-width="18"/>
+    <g filter="url(#soft)"><rect x="86" y="285" width="209" height="159" rx="8" fill="url(#rug)" stroke="#566161"/>
+    <rect x="93" y="292" width="195" height="145" rx="4" fill="none" stroke="#77807b" opacity=".58"/>
+    <g transform="translate(93,420) rotate(-90)">
+    <rect width="119" height="64" fill="#485858" rx="14" stroke="#6a7673"/>
+    <rect x="10" y="13" width="48" height="45" fill="#596a69" rx="7" stroke="#354747"/>
+    <rect x="60" y="13" width="48" height="45" fill="#596a69" rx="7" stroke="#354747"/>
+    <rect x="5" y="5" width="109" height="12" rx="5" fill="#6a7975" stroke="#80908c" stroke-width=".7"/>
+    <rect x="13" y="15" width="25" height="23" transform="rotate(-8 25 26)" rx="5" fill="#90785b" stroke="#a38766"/>
+    </g>
+    <circle cx="222" cy="361" r="34" fill="url(#walnut)" stroke="#8b7c63" stroke-width="2"/><rect x="210" y="344" width="17" height="26" transform="rotate(-18 222 361)" rx="1" fill="#c6bda3"/><circle cx="240" cy="370" r="7" fill="#313e3f" stroke="#9fa792"/>
+    <rect x="80" y="48" width="31" height="181" rx="3" fill="#465152" stroke="#61716c"/>
+    ${Array.from({length:19},(_,i)=>`<rect x="${84+i%3}" y="${54+i*9}" width="${17+i%7}" height="${4+i%4}" fill="${['#817761','#636e68','#a2977f','#797a6e'][i%4]}"/>`).join('')}
+    <rect x="330" y="24" width="18" height="450" fill="url(#hatch)" stroke="#8d9690" stroke-width="1.5" opacity="${s.divider?.97:.14}"/>
+    <rect x="442" y="92" width="210" height="224" rx="9" fill="url(#rug)" stroke="#526363"/>
+    <rect x="451" y="101" width="192" height="206" rx="6" fill="none" stroke="#7b8280" opacity=".38"/>
+    <rect x="525" y="116" width="85" height="179" rx="6" fill="url(#walnut)" stroke="#a48f70" stroke-width="2"/>
+    <path d="M533 124v161m13-120v53m26 9v63m29-163v100" stroke="#cfaa71" opacity=".18" fill="none"/>
+    <rect x="554" y="165" width="35" height="70" rx="4" fill="#343c3b" stroke="#938774"/>
+    <rect x="576" y="157" width="7" height="85" rx="3" fill="#1c2828" stroke="#c5b396"/>
+    <rect x="537" y="175" width="13" height="48" rx="3" stroke="#bfb392" fill="#8a8574"/><rect x="540" y="242" width="28" height="23" rx="2" fill="#d2c6a7" transform="rotate(-10 554 254)"/>
+    <rect x="463" y="177" width="51" height="54" rx="14" fill="#5b6a67" stroke="#83887c"/>
+    <path d="M468 180q-12 23 0 46m7-48h27m-27 53h27" stroke="#374444" stroke-width="6" stroke-linecap="round" fill="none"/>
+    <rect x="710" y="280" width="60" height="172" fill="#495757" rx="4" stroke="#65736d"/><path d="M710 337h60m-60 57h60m-57-114v172" stroke="#293736"/>
+    <g transform="translate(406 405)"><rect width="204" height="47" rx="2" stroke="#686e64" fill="#434b46"/>
+    ${[0,1,2,3].map(i=>`<rect x="${i*50+5}" y="4" width="44" height="39" rx="1" fill="#546056" stroke="#697268"/><path d="M${i*50+21} 9h13" stroke="#b8b497" stroke-width="2"/>`).join('')}</g>
+    ${plant(710,92,1.24)}${plant(737,414,.75)}${plant(160,71,.9)}${plant(431,425,.64)}
+    </g>
+    ${s.camera&&s.edge?`<path d="M84 57L436 107Q401 340 158 420Z" fill="url(#cone)"/><path d="M369 97 84 57 145 355" fill="none" stroke="#97c5e6" stroke-width="1.4" opacity=".64" stroke-dasharray="6 6"/>`:''}
+    <ellipse cx="578" cy="165" rx="223" ry="207" fill="url(#halo)"/>
+    <rect x="510" y="159" width="90" height="90" rx="7" stroke="#ffda92" stroke-dasharray="6 4" stroke-width="1.8" fill="#ffca6b" fill-opacity=".17"/>
+    <path d="M510 174v-15h15m60 0h15v15m0 60v15h-15m-60 0h-15v-15" fill="none" stroke="#ffe2a6" stroke-width="2.4"/>
+    <circle cx="586" cy="142" r="14" fill="#372f27" stroke="#94866f" stroke-width="2"/>
+    ${on?'<circle cx="586" cy="142" r="14" fill="#ffd68c" filter="url(#bloom)"/>':''}
+    <circle cx="586" cy="142" r="8.5" fill="${on?'#fff2ca':'#756958'}"/>
+    <path d="M586 142l12-9 3-11" fill="none" stroke="${on?'#fff2ca':'#9a917b'}" stroke-width="3.2" stroke-linecap="round"/>
+    ${s.other?'<path d="M186 321h66v85h-66z" fill="#ffda8822" stroke="#ffda88" stroke-dasharray="5 4"/>':''}
+    ${r.known?`<path d="M240 204 ${xx} ${204-(xx-240)*.12}V${204+(xx-240)*.12}Z" fill="url(#beam)"/>
+     <path d="M240 204H${xx}" stroke="${activeColor}" stroke-width="6" opacity=".5" filter="url(#bloom)"/>
+     <path d="M240 204H${xx}" stroke="${activeColor}" stroke-width="2.6"/>
+     ${r.clear?`<circle cx="${cx}" cy="204" r="6" fill="${activeColor}" stroke="#335346" stroke-width="2"/>`:`<path d="M${block} 204H${cx}" stroke="#ffb399" stroke-dasharray="5 6" stroke-width="1.5"/><path d="M${block-6} 198l12 12m0-12-12 12" stroke="#ffb399" stroke-width="3.5" stroke-linecap="round"/>`}`:''}
+    <circle cx="240" cy="204" r="34" stroke="${activeColor}" fill="#89dab81c" stroke-width="1.3" stroke-dasharray="2 5"/>
+    <circle cx="240" cy="204" r="19" fill="#1c3633" stroke="${activeColor}" stroke-width="2"/>
+    <circle cx="240" cy="204" r="7" fill="${activeColor}"/>
+    <g transform="translate(72 44) rotate(43 12 10)" stroke="#b9dffa" stroke-width="1.5" fill="#223741"><rect width="27" height="21" rx="4"/><path d="M27 8l8-4v14l-8-4Z"/></g>
+    ${callout(239,148,r.known?(s.origin==='floor'?'Floor contact':'Eye · '+metric(r.y)):'Unavailable',r.known?'mint':'warn',126)}
+    ${callout(573,77,'Desk zone','warm',115)}
+    ${callout(342,364,'Counter · '+metric(s.divider/100),'neutral',154)}
+    ${svgText(192,274,s.other?'READING  ·  ACTIVE':'READING',s.other?'#ffdc9b':'#afbeb9',11)}
+    ${svgText(545,353,'WORKSPACE','#c1c9bd',11)}
+    ${svgText(126,40,'S1',s.edge&&s.camera?'#bddcf0':'#ffb492',13)}
+  </g>
+  <path d="M426 19h228m-228 6h228M775 118v145m6-145v145" stroke="#93b2bf" stroke-width="2" opacity=".77"/>
+  <path d="M648 479h58" stroke="#182123" stroke-width="12"/>
+  <path d="M648 479v-58a58 58 0 0 1 58 58" fill="none" stroke="#8a9b98" stroke-width="1.6"/>
+  <path d="M63 491h90m-90-4v8m90-8v8" stroke="#8c9b9b" stroke-width="1.5"/>${svgText(162,495,'1 m','#9cafb0',12,'start')}
+ </svg>`
+}
+function section(){
+ const r=ray(),on=s.reported&&s.edge&&s.bridge
+ const X=x=>60+90*x,Y=y=>375-90*y
+ const end=r.clear?r.tx:r.hit,tx=X(end),ty=Y(r.atX(end)),cy=Y(r.y)
+ const color=r.known?(r.clear?'#aff6d8':'#ffb599'):'#adbdc0'
+ const y0=Y(s.divider/100)
+ const head=Y(s.eye/100),hips=375-(375-head)*.51
+ return `<svg viewBox="0 0 840 500" role="img" aria-label="Side view of the light path. ${description()}">
+  ${definitions(on)}
+  <rect width="840" height="500" fill="url(#draft)"/>
+  <rect x="60" y="86" width="720" height="289" fill="#1b2628" stroke="#455655" stroke-width="1.25"/>
+  ${[0,1,2,3].map(i=>`<path d="M55 ${Y(i)}h725" fill="none" stroke="#566563" stroke-dasharray="3 5" opacity=".6"/>${svgText(46,Y(i)+4,i+' m','#a5b6b6',12,'end')}`).join('')}
+  ${Array.from({length:7},(_,i)=>`<path d="M${X(i+1)} 86v289" stroke="#526665" stroke-dasharray="3 5" opacity=".39"/>`).join('')}
+  <path d="M53 86h734v289H53z" stroke="url(#wall)" stroke-width="8" fill="none"/>
+  <rect x="54" y="375" width="732" height="18" fill="url(#hatch)" stroke="#869692"/>
+  <path d="M666 101h82v142h-82zM707 101v142" stroke="#50676a" fill="#243539" stroke-width="3"/>
+  <g stroke="#496060" stroke-width="3" fill="none"><path d="M724 336q5-62-24-95m24 95q21-93 30-104M728 329q30-55 41-61"/></g>
+  <path d="M707 326h46l-7 48h-31z" fill="#536057" stroke="#78857b"/>
+  <g stroke="#5c6c67" fill="#364740" stroke-width="2"><path d="M690 221q-12 39 27 53q0-39-27-53M754 218q-40 23-19 65q24-20 19-65M763 255q-31-5-29 37q33-10 29-37"/></g>
+  <ellipse cx="571" cy="238" rx="184" ry="148" fill="url(#halo)"/>
+  <path d="M500 306h141v11H500zM507 317v58h9v-58m109 0v58h9v-58" stroke="#ab9878" stroke-width="1.5" fill="url(#walnut)"/>
+  <path d="M612 305h17m-9-1v-80l-44-54-18 18" stroke="#c1b392" stroke-width="6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M548 181l15 8-2 18-29-15z" fill="#726450" stroke="#c4ac82" stroke-width="2"/>
+  ${on?'<path d="M533 193l28 14 30 97H467z" fill="#ffce7d" fill-opacity=".12"/><path d="M535 195l23 12" stroke="#ffdda0" stroke-width="4" stroke-linecap="round"/>':''}
+  <rect x="510" y="222" width="90" height="45" rx="3" fill="#ffbe642d" stroke="#ffdd9a" stroke-width="2" stroke-dasharray="6 4"/>
+  ${callout(536,126,'Desk zone · 1.2–1.7 m','warm',196)}
+  <path d="M515 144v73" stroke="#edd293" stroke-dasharray="5 5" opacity=".7"/>
+  <rect x="330" y="${y0}" width="18" height="${375-y0}" fill="url(#hatch)" stroke="#96a4a1" stroke-width="1.5"/>
+  <path d="M326 ${y0}h26" stroke="#b0b6a6" stroke-width="5" stroke-linecap="round"/>
+  <path d="M360 ${y0}v${375-y0}m-4 0h8m-8 ${y0-375}h8" stroke="#95a29b" fill="none"/>
+  ${svgText(367,Math.min(371,(375+y0)*.5+5),metric(s.divider/100),'#c8d3cb',14,'start')}
+  <g fill="none" stroke="${r.known?'#91b6af':'#596865'}" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M223 ${head+15}L219 ${hips}L197 368M219 ${hips}L240 368" stroke-width="12"/>
+    <path d="M220 ${head+26}L246 ${head+(375-head)*.36}L264 ${head+(375-head)*.39}" stroke-width="8"/>
+    <circle cx="226" cy="${head}" r="13" fill="#334948" stroke-width="3"/>
+  </g>
+  ${r.known?`<path d="M240 ${cy}L${tx} ${ty}" stroke="${color}" stroke-width="3"/>
+   <circle cx="240" cy="${cy}" r="7" fill="${color}" stroke="#284a43" stroke-width="2"/>
+   ${r.clear?`<circle cx="${tx}" cy="${ty}" r="6" fill="${color}" stroke="#385950" stroke-width="2"/>`:`<path d="M${tx} ${ty}L${X(r.tx)} ${Y(r.ty)}" stroke="${color}" stroke-width="2" stroke-dasharray="5 6" fill="none"/><path d="M${tx-6} ${ty-6}l12 12m0-12-12 12" stroke="${color}" stroke-width="4" stroke-linecap="round"/>`}`:''}
+  <path d="M215 139L240 ${cy-14}" stroke="${color}" stroke-dasharray="3 4" opacity=".6"/>
+  ${callout(199,123,r.known?(s.origin==='eye'?'Eye · '+metric(r.y):'Floor · 0 m'):'Unknown',r.known?'mint':'warn',126)}
+  ${svgText(240,418,'2 m','#adbfbd',13)}${svgText(340,418,'Counter','#adbfbd',13)}${svgText(555,418,'5–6 m','#adbfbd',13)}
+  ${callout(420,45,r.known?(r.clear?'Clear ray':'Blocked ray'):'No ray · evidence missing',r.known&&r.clear?'mint':'warn',r.known?141:218)}
+  ${svgText(420,460,r.known?'Best possible clearance   '+(r.clear?'+':'')+Math.round(r.clearance*1000)/10+' cm':'Waiting for trustworthy sensor data',color,15)}
+ </svg>`
+}
+function description(){
+ const r=ray()
+ if(!s.edge)return 'The controller is stopped. Current demand and hardware state are unknown.'
+ if(!s.camera)return 'The camera stopped sending frames. No new desk demand is inferred.'
+ if(!r.known)return 'The sensor lost the eye estimate. No substitute direction is invented.'
+ if(s.origin==='floor')return 'The current floor projection starts at 0 m. '+(r.clear?'A ray clears this barrier.':'This counter can hide the entire desk zone from that low point.')
+ return r.clear?`A ray from ${metric(r.y)} clears the ${metric(s.divider/100)} counter and reaches the desk zone.`:'The counter blocks every direct ray into the desk zone from this height.'
+}
+function report(){
+ if(!s.edge||!s.bridge)return 'Unavailable'
+ return onOff(s.reported)+(s.waiting?' · last known':'')
+}
+function reasoning(){
+ const r=ray()
+ const hold=s.offAt===null?'':' The desk releases in '+tf(s.offAt-s.at)+'.'
+ const why=s.override!=='auto'?'Manual control takes priority.':s.other?'The reading zone also requests this light.':''
+ const head=!s.edge?'Controller stopped':!r.known?'Evidence missing':r.visible?'Clear sightline':'Counter in the way'
+ const next=s.page!=='room'||s.view==='plan'?button('view-section','Inspect sightline →','','link'):!s.edge||!s.camera||!r.known?button('go-sensors','Check sensors →','','link'):button('divider-test',r.visible?'Raise the counter →':'Restore the clear view →','','link')
+ return `<section class="note ${r.visible?'':'warn'}" aria-label="Reason"><h3 class="row ${r.visible?'accent':'warn'}">${icon(r.visible?'eye':'alert')}${head}</h3><p>${description()}${s.edge?hold:''} ${s.edge?why:''}</p>${next}</section>`
+}
+function controller(){
+ return `<div class="stack control" style="gap:9px"><div class="split"><h3>Control</h3>${s.override==='auto'?tag('Automatic'):tag('Manual','amber')}</div>
+ ${seg('manual',[['auto','Auto'],['on','Force on'],['off','Force off']],s.override,!s.edge||s.applied!=='active')}
+ ${!s.edge||s.applied!=='active'?'<small>Controls require an active local controller.</small>':s.override!=='auto'?'<small>This override stays in effect until you select Auto.</small>':''}</div>`
+}
+function facts(){
+ const yes=s.reported&&s.edge&&s.bridge
+ const dispatch=!s.edge?'Unavailable':s.applied==='shadow'?'Shadow · no writes':!s.bridge?'Disconnected':s.waiting?'Waiting for report':s.desired===s.reported?'In sync':'Unconfirmed'
+ return `<div class="data">
+ ${kv('Zone demand',s.edge?onOff(s.auto||s.other):'Unknown')}
+ ${kv('Desired',s.edge?onOff(s.desired):'Unknown',s.edge&&s.desired?'amber':'')}
+ ${kv('Reported',report(),yes?'amber':!s.edge||!s.bridge?'warn':'')}
+ ${kv('Delivery',dispatch,dispatch==='In sync'?'accent':'warn')}
+ </div>`
+}
+function titleblock(){
+ return `<div class="split label"><div><div class="kicker">Selected fixture</div><h2>Drawing lamp</h2></div>${sq('bulb',s.reported&&s.bridge&&s.edge?'amber':'sub')}</div>`
+}
+function inspector(){
+ return `<aside class="card info">${titleblock()}${reasoning()}${facts()}<div class="fade"></div>${controller()}<div class="split label"><small>1 lamp · 2 zones</small>${button('go-lights','View details →','','link')}</div></aside>`
+}
+function intro(title,desc,extra=''){
+ return `<div class="split intro"><div><h1 tabindex="-1">${title}</h1><p>${desc}</p></div>${extra}</div>`
+}
+function room(){
+ const r=ray()
+ return `${intro('The studio','Main floor  /  40 m²  /  Sample home',`<div class="actions">${button('go-sensors',s.edge&&s.camera?'Sensor S1':'Check sensor','lens','bare')}${button('go-services',s.edge?'Controller · '+keyLabel[s.applied]:'Controller stopped','services')}</div>`)}
+ <div class="grid"><section aria-label="Sightline study" class="card map">
+  <div class="split maphead"><div class="row"><span class="kicker">Sightline</span>${tag(r.known?(r.visible?'Clear':'Blocked'):'Unknown',r.visible?'accent':'warn')}</div>
+  ${seg('view',[['plan','Plan','plan'],['section','Section','section']],s.view)}</div>
+  <div class="art">${s.view==='plan'?plan():section()}</div>
+  <div class="figcap"><div class="tools"><span class="key"><i style="border-color:${r.visible?'var(--accent)':'var(--warning)'}"></i>Ray</span><span class="key"><i class="zone"></i>Desk zone</span>${s.view==='plan'?'<span class="key"><i class="cam"></i>Sensor field</span>':''}</div><span class="distance">${s.view==='plan'?'8.0 × 5.0 m':'Section at z = 2 m'}</span></div>
+  <div class="laboratory">${slider('eye','Eye height',s.eye,70,210,s.origin==='floor')}${slider('divider','Counter',s.divider,0,240,false)}
+  ${seg('origin',[['eye','Eye origin'],['floor','Floor'] ],s.origin)}</div>
+ </section>${inspector()}</div>`
+}
+function timebar(){
+ return `<section class="card time" aria-label="Event history">
+ <div class="split"><div class="row">${icon('trace','accent')}<h3>Decision history</h3><span class="mono sub">+${tf(s.at)}</span></div>
+ <div class="tools">${s.offAt!==null&&s.edge?button('cancel-deadline','Clear at deadline','clock','cta'):''}${button('tick-500','+0.5s')}${button('tick-1000','+1s')}${button('tick-6000','+6s')}${button('go-history','All events','arrow','bare')}</div></div>
+ <div class="ticks">${s.log.slice(0,3).map(([at,ic,txt])=>`<div class="tick">${icon(ic)}<time>+${tf(at)}</time><span>${txt}</span></div>`).join('')}</div></section>`
+}
+function lights(){
+ return `${intro('Drawing lamp','Home Assistant  /  light.desk  /  Simulated',button('view-plan','Locate in room','map'))}
+ <div class="two">
+ <section class="card pane stack">
+ ${titleblock()}${facts()}${controller()}
+ <div class="fade"></div>
+ <h3>Bridge feedback</h3>${check('feedback',s.feedback,'Return a report after each new command',!s.edge||!s.bridge)}
+ <p>Withhold reports, then choose a different state. The last known report stays visible until feedback resumes.</p>
+ ${kv('Simulated requests sent',s.writes)}
+ </section>
+ <section class="card pane stack"><div><h2>What asks for this light?</h2><p>The first active zone can turn it on. Both zones must release it before Auto turns it off.</p></div>
+ <div class="split"><div class="row">${sq('eye')}<div><h3>Desk zone</h3><small>Immediate on · 1 second off delay</small></div></div>${tag(s.edge?(s.auto?(s.offAt!==null?'Holding':'Active'):'Released'):'Unknown',s.auto&&s.edge?'accent':'sub')}</div>
+ ${reasoning()}
+ <div class="fade"></div>
+ <div class="split"><div class="row">${sq('bulb',s.other?'amber':'sub')}<div><h3>Reading zone</h3><small>Second simulated occupant</small></div></div>${tag(s.edge?(s.other?'Active':'Released'):'Unknown',s.other&&s.edge?'accent':'sub')}</div>
+ ${check('other',s.other,'Someone is reading on the sofa',!s.edge)}
+ ${button('view-section','Test both zones in the room','section')}</section>
+ </div>`
+}
+function sensors(){
+ const ok=s.edge&&s.camera
+ return `${intro('Studio sensor','S1  /  Local processing  /  Synthetic landmarks',button('view-section','Inspect the ray','section'))}
+ <div class="two">
+ <section class="card pane stack">
+  <div class="split"><h2>Calibration space</h2>${tag(ok?'Decoded sample':'No frame',ok?'accent':'warn')}</div>
+  <svg class="preview" viewBox="0 0 500 310" role="img" aria-label="Illustration of a 16 by 9 camera image centered in a square model input">
+   <defs><pattern id="padding" width="6" height="6" patternTransform="rotate(45)" patternUnits="userSpaceOnUse"><path d="M0 0v6" stroke="#3b4d50" stroke-width="2"/></pattern></defs>
+   <rect x="115" y="20" width="270" height="270" stroke="#587275" fill="url(#padding)"/>
+   <rect x="115" y="79" width="270" height="152" fill="#233237" stroke="#526b6e"/>
+   ${ok?`<path d="M115 231l73-79h128l69 79M188 152v-72m128 72v-72m-163 111h195M115 231h270" fill="none" stroke="#516363"/>
+    <path d="M188 152h128l47 61H131Z" fill="#8bd9b51a" stroke="#82bea9" stroke-dasharray="5 5"/>
+    ${[[188,152],[316,152],[363,213],[131,213]].map(([x,y],i)=>`<circle cx="${x}" cy="${y}" r="5" fill="#bcf7dd"/>${svgText(x,y-10,String(i+1),'#b4f0d9',11)}`).join('')}
+    <g stroke="#bfd3d0" stroke-width="3.5" stroke-linecap="round" fill="none"><path d="M249 123v39l-16 33m16-33 19 33m-19-67-26 29m26-29 26 29"/><circle cx="249" cy="111" r="10"/></g>
+    ${s.landmarks?'<path d="M244 110h3m4 0h3" fill="none" stroke="#ffd697" stroke-width="4" stroke-linecap="round"/>':'<rect x="232" y="94" width="34" height="34" rx="5" fill="#33434b"/>'}
+    <circle cx="250" cy="195" r="6" fill="#febf75" stroke="#172324" stroke-width="2"/>`:svgText(250,159,'No recent frame','#ffb393',15)}
+   ${svgText(250,54,'140 px padding','#a4bab8')+svgText(250,265,'140 px padding','#a4bab8')+svgText(443,160,'360 px','#b7d4ce')}
+  </svg>
+  <p>For a 1920 × 1080 source, the 640 × 640 model sees a 640 × 360 image with 140 px above and below. Store this transform with the calibration.</p>
+  <div class="data">${kv('Same center, raw fit','1.00, 0, 1.19 m','warn')}${kv('Same center, padded fit','3.00, 0, 2.00 m','accent')}</div>
+  <small>Audit example · Both fits had zero training error. Verify with a separate point. This drawing is illustrative.</small>
+ </section>
+ <section class="card pane stack">
+   <div class="split"><h2>Evidence quality</h2>${sq('lens',ok?'':'sub')}</div>
+   ${check('camera',s.camera,'Supply synthetic camera frames',!s.edge)}
+   ${check('landmarks',s.landmarks,'Provide a calibrated eye estimate',!ok)}
+   <div class="data">
+   ${kv('Camera frames',ok?'Present':'Unavailable',ok?'accent':'warn')}
+   ${kv('Eye origin',ok&&s.landmarks?metric(s.eye/100):'Unknown')}
+   ${kv('Directional gaze','Not measured')}
+   ${kv('Cloud inference','Off')}
+   </div>
+   <div class="fade"></div>
+   <h3>Compare two origins</h3>
+   <p>Floor mode illustrates the current projection. Eye mode assumes a measured 3D position. A floor map alone cannot provide eye height.</p>
+   ${seg('origin',[['eye','Eye origin'],['floor','Floor contact']],s.origin)}
+   ${reasoning()}
+   <small>In this study, a lost eye estimate starts a six-second hold if the desk was active. This is a proposed policy.</small>
+ </section></div>`
+}
+function services(){
+ const hosted=s.host==='hosted'
+ const node=(ic,title,name,yes,good,bad)=>`<div class="${yes?'':'failed'}"><div class="row ${yes?'accent':'warn'}">${icon(ic)}${tag(yes?good:bad,yes?'accent':'warn')}</div><h3>${title}</h3><small>${name}</small></div>`
+ return `${intro('Services','Simulated controls  /  Local owner  /  One property',button('go-room','Back to room','map'))}
+ <div class="flow">
+  ${node('cloud',hosted?'Railway':'Self-hosted','Coordination only',s.link,'Connected','Link down')}
+  ${node('services','Local controller','Decisions and overrides',s.edge,'Running','Stopped')}
+  ${node('link','Home Assistant','Lighting bridge',s.edge&&s.bridge,'Reachable','Unavailable')}
+  ${node('bulb','Drawing lamp','Fixture report',s.edge&&s.bridge,report(),'Unknown')}
+ </div>
+ <div class="two">
+  <section class="card pane stack">
+   <div><h2>Coordination</h2><p>Model either hosting option. This choice changes the topology label. No account or service is created.</p></div>
+   ${seg('host',[['hosted','Managed · Railway'],['self','Self-hosted']],s.host)}
+   <p>${hosted?'The provider operates shared infrastructure. Owners manage their property and can disconnect it.':'The owner runs the coordinator on a server they control. The local controller remains the only writer to the lights.'}</p>
+   <div class="actions">${button('link',s.link?'Disconnect coordinator':'Reconnect coordinator','cloud')}</div>
+   <div class="fade"></div><h3>Requested automation</h3>
+   ${seg('mode',[['active','Active'],['shadow','Shadow']],s.requested)}
+   <div class="data">${kv('Requested',keyLabel[s.requested])}${kv(s.edge?'Applied on device':'Last applied on device',keyLabel[s.applied],s.edge?'accent':'sub')}
+   ${kv('Request',s.requested!==s.applied?'Queued':s.edge?'No changes pending':'Controller stopped',s.requested!==s.applied?'warn':'sub')}</div>
+   <section class="note ${s.link&&s.edge?'':'warn'}"><p>${!s.edge?'The local controller is stopped. New mode requests wait for it to return.':!s.link?'Lighting continues locally. This study holds the latest remote request until reconnection.':s.applied==='shadow'?'The controller computes demand without sending light commands.':'Active mode follows valid evidence and manual overrides.'}</p></section>
+  </section>
+  <section class="card pane stack">
+   <div><h2>On this property</h2><p>Simulate a service interruption. No real processes are started or stopped.</p></div>
+   <div class="split"><div class="row">${sq('services',s.edge?'':'sub')}<div><h3>Local controller</h3><small>${s.edge?'Sensing and deciding':'No decisions available'}</small></div></div>${button('edge',s.edge?'Stop':'Start','power')}</div>
+   <div class="split"><div class="row">${sq('link',s.bridge&&s.edge?'':'sub')}<div><h3>Light bridge</h3><small>${s.bridge&&s.edge?'Last reported '+onOff(s.reported).toLowerCase():'State unavailable'}</small></div></div>${button('bridge',s.bridge?'Disconnect':'Restore','','',s.edge?'':'disabled')}</div>
+   <div class="split"><div class="row">${sq('lens',s.camera&&s.edge?'':'sub')}<div><h3>Camera S1</h3><small>${s.camera&&s.edge?'Frames present':'No frames'}</small></div></div>${button('go-sensors','Inspect','arrow')}</div>
+   <div class="fade"></div>
+   ${facts()}
+   ${button('go-lights','Open light controls','bulb')}
+  </section>
+ </div>`
+}
+function setup(){
+ const steps=[
+  ['services','Pair a controller','Confirm the simulated local device. The new planning space starts empty.','Pair example'],
+  ['lens','Register the room','Accept a sample map and verify sensor alignment. Fixture count stays at zero.','Accept map'],
+  ['bulb','Choose a light','Select Drawing lamp from the simulated Home Assistant inventory.','Select lamp'],
+  ['box','Draw activation volumes','Use the example desk and reading volumes in the mapped room.','Use both zones'],
+  ['link','Confirm the assignments','Both volumes request the same lamp. One active zone is enough.','Confirm links']]
+ return `${intro('Set up a home','Walkthrough  /  Separate draft  /  No device access',button('reset-setup','Clear draft','reset'))}
+ <div class="two">
+  <section class="card pane">
+   <div class="split"><h2>Commissioning</h2><span class="mono accent">${s.step} / 5</span></div>
+   <ol>${steps.map(([ic,t,copy,action],i)=>`<li class="step">${sq(i<s.step?'check':ic,i<=s.step?'':'sub')}<div><h3>${t}</h3><p>${copy}</p></div>${i===s.step?button('next',action,'','cta'):i<s.step?tag('Done'):''}</li>`).join('')}</ol>
+   <div class="quiet">${button('rewind','Undo last step','reset','bare',s.step?'':'disabled')}</div>
+  </section>
+  <section class="card pane stack">
+   <div><h2>Draft review</h2><p>The walkthrough uses the studio example. A scan supplies room geometry only.</p></div>
+   <div class="data">${kv('Controller',s.step>=1?'Paired':'Unpaired')}${kv('Map',s.step>=2?'Reviewed':'Empty')}${kv('Managed fixtures',s.step>=3?'1':'0')}${kv('Activation volumes',s.step>=4?'2':'0')}${kv('Confirmed assignments',s.step>=5?'2':'0')}${kv('Hardware commands','Disabled')}</div>
+   <div class="fade"></div>
+   <div class="note"><h3 class="accent">${s.step===5?'Ready for Shadow':'Next · '+steps[s.step][1]}</h3>
+    <p>${s.step===5?'Replace this simulation with the confirmed example. Desired and reported states can now differ. Activation is a separate step in Services.':'Finish all five steps to open this draft in Shadow. The existing room simulation is unaffected.'}</p></div>
+   ${button('shadow-study','Load example in Shadow','eye','cta',s.step===5?'':'disabled')}
+  </section>
+ </div>`
+}
+function history(){
+ return `${intro('Decision history','Latest 32 changes  /  Synthetic time  /  Current study',button('go-room','Back to room','map'))}
+  <div class="two"><section class="card pane stack">
+  <div class="split"><h2>Most recent first</h2><span class="mono">+${tf(s.at)}</span></div>
+  <div class="ledger">${s.log.map(([at,ic,txt])=>`<div class="event"><time>+${tf(at)}</time><div class="row">${icon(ic,'accent')}${txt}</div></div>`).join('')}</div></section>
+  <section class="card pane stack">${titleblock()}${reasoning()}${facts()}${kv('Light requests',s.writes)}<p>The clock advances only when stepped. If a clear observation arrives exactly at the off deadline, it cancels the transition.</p>
+   <div class="tools">${button('tick-500','+0.5s')}${button('tick-1000','+1s')}${button('tick-6000','+6s')}</div>
+  </section></div>`
+}
+function render(){
+ const active=document.activeElement
+ const id=active?.dataset?.act,ck=active?.dataset?.check
+ const previous=shell.dataset.page
+ const view={room,lights,sensors,services,setup,history}[s.page]
+ shell.innerHTML=`<header class="bar"><div class="pair"><div class="brand">${BRAND}LumenSight</div>
+  <div class="sep"></div><span class="place row">${icon('home')} Alder House</span></div>
+  <div class="pair"><span class="sim">Simulation</span><span class="sep"></span>
+   ${tag(s.edge?'Local controller':'Controller stopped',s.edge?'accent':'warn')}
+   ${!s.link?tag('Remote offline','warn'):''}
+   ${s.applied!==s.requested?'<span class="pill">Mode queued</span>':''}
+   <span class="badge pill">${s.applied==='active'?'Active':'Shadow'}${s.edge?'':' · last known'}</span>
+  </div></header>
+ <div class="layout"><nav aria-label="Workspace">${pages.map(([value,title,ic])=>button('go-'+value,title,ic,'',s.page===value?'aria-current="page"':'')).join('')}${button('reset','Reset','reset','reset','title="Reset the whole simulation"')}</nav>
+ <main>${view()}${s.page==='history'||s.page==='setup'?'':timebar()}
+ <p class="quiet">Simulated property · No cameras, accounts or lights are connected. ${s.page==='room'?'Adjust the heights or switch to Section to follow the ray.':''}</p>
+ </main></div>`
+ shell.dataset.page=s.page
+ if(previous&&previous!==s.page){window.scrollTo(0,0);shell.querySelector('h1').focus({preventScroll:true})}
+ else if(id||ck)shell.querySelector(id?'[data-act="'+id+'"]':'[data-check="'+ck+'"]')?.focus({preventScroll:true})
+}
+shell.addEventListener('click',e=>{
+ const btn=e.target.closest('button[data-act]')
+ if(btn&&!btn.disabled)change(btn.dataset.act)
+})
+shell.addEventListener('change',e=>{
+ const check=e.target.dataset.check
+ if(check)change(check)
+})
+shell.addEventListener('input',e=>{
+ const id=e.target.id
+ if(!['eye','divider'].includes(id))return
+ s[id]=Number(e.target.value)
+ e.target.setAttribute('aria-valuetext',metric(s[id]/100))
+ shell.querySelector('#out-'+id).value=metric(s[id]/100)
+ decide()
+ // Keep the range node alive through pointer capture.
+ shell.querySelector('.art').innerHTML=s.view==='plan'?plan():section()
+ const r=ray()
+ shell.querySelector('.maphead .tag').outerHTML=tag(r.known?(r.visible?'Clear':'Blocked'):'Unknown',r.visible?'accent':'warn')
+ shell.querySelector('.figcap .key i').style.borderColor=r.visible?'var(--accent)':'var(--warning)'
+ shell.querySelector('.info').outerHTML=inspector()
+ shell.querySelector('.time').outerHTML=timebar()
+})
+render()
+}
+</script>
+</body>
+</html>

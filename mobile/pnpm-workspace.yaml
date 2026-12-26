@@ -1,0 +1,19 @@
+packages:
+  - '.'
+# The Android Gradle plugin reads this exact path under node_modules when
+# bundling release JavaScript. Keep the compiler version owned by React Native.
+publicHoistPattern:
+  - 'hermes-compiler'
+overrides:
+  # Keep Metro/Jest's Babel 7 ranges above the sourceMappingURL file-read fix.
+  '@babel/core': 7.29.7
+  # The native preset must run its transform and environment with the app's Jest.
+  '@react-native/jest-preset>babel-jest': 30.5.2
+  '@react-native/jest-preset>jest-environment-node': 30.5.2
+  # Jest 30 and Istanbul use the named synchronous/Promise glob API.
+  'glob@^13': 14.0.9
+  'test-exclude@7>glob': 14.0.9
+  'test-exclude@7>minimatch': 11.0.12
+allowBuilds:
+  # Uses the packaged native watcher unless an explicit source build was requested.
+  '@parcel/watcher@2.6.0': true

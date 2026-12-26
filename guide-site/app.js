@@ -1,3 +1,4 @@
+import {searchGuide, searchText} from "./guide-state.js";
 import {mountSettings} from "./guide-settings.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -70,19 +71,39 @@ function updateProgress() {
 }
 
 const prerequisites = [
-  ["node --version", "24 or newer"],
+  ["node --version", "24"],
   ["pnpm --version", "11.5.1"],
   ["docker compose version", "Docker Compose", ["proof", "desktop", "property"]],
   ["git --version", "native build", ["editor", "desktop", "property"]],
   ["cmake --version", "3.22 or newer", ["editor", "desktop", "property"]],
-  ["flutter --version", "mobile mapping", ["property"]],
 ];
 const routeIntro = {
   proof: "Run the protocol checks in Docker without connecting cameras, lights, or a phone.",
-  desktop: "Use Docker Compose and the desktop editor to create an account and a draft home. Keep the local server on loopback.",
-  editor: "Build the native tools and open the furnished demo. You can work without an account or a property edge.",
+  desktop: "Use Docker Compose and Studio to create an account and a draft home. Keep the local server on loopback.",
+  editor: "Build Studio, then choose Model editor to open the furnished demo. You can work without an account or a property edge.",
   property: "Prepare a Linux edge, trusted TLS, a phone, fixed cameras, and Home Assistant. Start with the workstation tools below.",
 };
+
+const appliesTo = (node, route) => node.dataset.only.split(" ").includes(route.id);
+
+// Search and navigation must present the same checks and endpoint for a setup.
+function configurePanel(panel, route) {
+  const desktop = route.id === "desktop";
+  if (panel.dataset.runPanel === "1") {
+    const checks = prerequisites.filter(([, , forRoutes]) => !forRoutes || forRoutes.includes(route.id));
+    panel.querySelector("[data-route-intro]").textContent = routeIntro[route.id] + " Run these checks from the repository root.";
+    panel.querySelector("code").textContent = checks.map(([cmd, note]) => cmd.padEnd(24) + "# " + note).join("\n");
+    panel.querySelector(".copy").dataset.copy = checks.map(([cmd]) => cmd).join("\n");
+  } else if (panel.dataset.runPanel === "5") {
+    panel.querySelector("[data-control-origin]").textContent = desktop
+      ? "http://127.0.0.1:8787" : "https://CHANGE_ME_CONTROL_PLANE_HOST";
+  } else if (panel.dataset.runPanel === "10") {
+    panel.querySelector("h3").textContent = desktop ? "Review the local property" : "Review the property in shadow mode";
+    panel.querySelector(".panel-heading p").textContent = desktop
+      ? "Open the property from Step 06. Stop services without deleting volumes when you finish."
+      : "Shadow mode computes decisions without sending physical commands. Only the Owner can enable automation.";
+  }
+}
 
 function activateRunStage(route, stage) {
   currentRoute = route;
@@ -107,22 +128,12 @@ function activateRunStage(route, stage) {
   for (const panel of panels) {
     panel.classList.toggle("outside-route", !steps.includes(panel.dataset.runPanel));
     panel.hidden = panel.dataset.runPanel !== stage;
+    configurePanel(panel, route);
   }
   all("[data-only]").forEach((node) => {
-    node.hidden = !node.dataset.only.split(" ").includes(route.id);
+    node.hidden = !appliesTo(node, route);
   });
 
-  const checks = prerequisites.filter(([, , forRoutes]) => !forRoutes || forRoutes.includes(route.id));
-  $("[data-route-intro]").textContent = routeIntro[route.id] + " Run these checks from the repository root.";
-  $("#run-panel-1 code").textContent = checks.map(([cmd, note]) => cmd.padEnd(24) + "# " + note).join("\n");
-  $("#run-panel-1 .copy").dataset.copy = checks.map(([cmd]) => cmd).join("\n");
-  const desktop = route.id === "desktop";
-  const origin = desktop ? "http://127.0.0.1:8787" : "https://CHANGE_ME_CONTROL_PLANE_HOST";
-  $("[data-control-origin]").textContent = origin;
-  $("#run-panel-10 h3").textContent = desktop ? "Review the local property" : "Review the property in shadow mode";
-  $("#run-panel-10 .panel-heading p").textContent = desktop
-    ? "Open the property from Step 06. Stop services without deleting volumes when you finish."
-    : "Shadow mode computes decisions without sending physical commands. Only the Owner can enable automation.";
   const prev = $("[data-prev]");
   prev.href = index ? stageHref(route, steps[index - 1]) : "#run-local";
   prev.textContent = index ? "← Previous" : "← All setups";
@@ -221,40 +232,38 @@ const index = [
     title: $('#library a[href="#' + section.id + '"] strong').textContent,
     href: "#" + section.id,
     kind: "Reference",
-    text: section.textContent,
+    text: searchText(section.textContent),
   })),
   ...routes.map((route) => ({
     title: route.name,
     get href() { return route.link.hash; },
     kind: "Setup",
-    text: route.link.textContent,
+    text: searchText(route.link.textContent),
   })),
-  ...panels.map((panel) => ({
-    title: stageLinks.find((tab) => tab.dataset.runStage === panel.dataset.runPanel).querySelector("span").textContent,
-    href: stageHref(routes.find((route) => route.id === "property"), panel.dataset.runPanel),
-    kind: "Step " + panel.dataset.runPanel.padStart(2, "0"),
-    text: panel.textContent,
-    step: panel.dataset.runPanel,
-  })),
+  ...panels.map((panel) => {
+    const step = panel.dataset.runPanel;
+    const tab = stageLinks.find(item => item.dataset.runStage === step);
+    const variants = routes.filter(route => route.steps.includes(step)).map(route => {
+      const copy = panel.cloneNode(true);
+      configurePanel(copy, route);
+      copy.querySelectorAll("[data-only]").forEach(node => {
+        if (!appliesTo(node, route)) node.remove();
+      });
+      return {route: route.id, name: route.name, href: stageHref(route, step), text: searchText(copy.textContent)};
+    });
+    return {title: tab.querySelector("span").textContent, kind: "Step " + step.padStart(2, "0"), variants};
+  }),
 ];
 function renderSearch() {
-  const terms = query.value.trim().toLowerCase().split(/\s+/);
-  const matches = index.filter((entry) => {
-    if (!terms[0]) return !entry.step;
-    const body = (entry.title + " " + entry.text).toLowerCase();
-    return terms.every((term) => body.includes(term));
-  });
-  const score = ({title}) => terms.filter((term) => title.toLowerCase().includes(term)).length;
-  matches.sort((a, b) => score(b) - score(a));
-  $(".finder-label").textContent = !terms[0] ? "Browse the guide"
+  const matches = searchGuide(index, query.value, currentRoute?.id);
+  $(".finder-label").textContent = !query.value.trim() ? "Browse the guide"
     : matches.length ? matches.length + (matches.length === 1 ? " result" : " results")
     : "No matches. Try a tool, key, or command.";
   results.replaceChildren(...matches.map((entry) => {
     const link = document.createElement("a");
     const kind = document.createElement("small");
     kind.textContent = entry.kind;
-    link.href = entry.step && currentRoute?.steps.includes(entry.step)
-      ? stageHref(currentRoute, entry.step) : entry.href;
+    link.href = entry.href;
     link.append(entry.title, kind);
     return link;
   }));
@@ -296,20 +305,20 @@ document.addEventListener("keydown", (event) => {
 });
 
 $(".shortcut-filter input").addEventListener("input", (event) => {
-  const term = event.target.value.trim().toLowerCase();
+  const term = searchText(event.target.value);
   let count = 0;
   for (const group of all(".key-groups article")) {
     const keys = [...group.querySelectorAll("kbd")];
     for (const key of keys) {
       const action = key.nextElementSibling;
       const text = [group.querySelector("p"), key, action].map((node) => node.textContent).join(" ");
-      key.hidden = action.hidden = !text.toLowerCase().includes(term);
+      key.hidden = action.hidden = !searchText(text).includes(term);
       if (!key.hidden) count++;
     }
     group.hidden = keys.every((key) => key.hidden);
   }
   const movement = $(".movement-keys");
-  movement.hidden = !movement.getAttribute("aria-label").toLowerCase().includes(term);
+  movement.hidden = !searchText(movement.getAttribute("aria-label")).includes(term);
   $(".shortcut-status").textContent = count || !movement.hidden ? "" : "No shortcuts match this filter.";
 });
 
@@ -318,43 +327,31 @@ const scenarios = {
     title: "No level numbers. Just a sheet at Y=1.5m.",
     description:
       "The observation is valid below the sheet, but gaze cannot reach the zone until the surface becomes inactive.",
-    time: "175 ms",
-    assertions: "6 / 6",
   },
   patch: {
     title: "Weak evidence waits. Strong evidence becomes one revision.",
     description:
       "The same patch gate used by live reconstruction is driven with virtual evidence, committed, and then undone.",
-    time: "2.0 s",
-    assertions: "4 / 4",
   },
   mirror: {
     title: "A reflection never wins camera election.",
     description:
       "The camera-to-person ray crosses a mirror, so the ghost is rejected before fusion even with very high confidence.",
-    time: "0 ms",
-    assertions: "3 / 3",
   },
   door: {
     title: "Sensor proof carves only a dynamic component.",
     description:
       "The visibility corridor is frame-local, restricted to the marked door, and disappears on the next empty frame.",
-    time: "50 ms",
-    assertions: "3 / 3",
   },
   editor: {
     title: "Mesh editing is executable without the editor window.",
     description:
       "Sized primitives, zone extrusion, exact voxel edits, delete, undo, and redo run at the same deterministic transaction boundary as the native UI.",
-    time: "110 ms",
-    assertions: "49 / 49",
   },
   path: {
     title: "A person's route is authored once and replayed exactly.",
     description:
       "Position and gaze keyframes share a deterministic transport; rates change how many fixed virtual steps run, never which visibility frames exist.",
-    time: "2.0 s",
-    assertions: "transport + pose",
   },
 };
 
@@ -371,10 +368,12 @@ const activateScenario = (tab, moveFocus = false) => {
   document.querySelector("#scenario-title").textContent = scenario.title;
   document.querySelector("#scenario-description").textContent =
     scenario.description;
-  document.querySelector("#scenario-time").textContent = scenario.time;
-  document.querySelector("#scenario-assertions").textContent =
-    scenario.assertions;
   const template = document.querySelector(`#scenario-${id}`);
+  const {time, assertions, source} = template.dataset;
+  document.querySelector("#scenario-time").textContent = time;
+  document.querySelector("#scenario-assertions").textContent = assertions + " / " + assertions;
+  document.querySelector("#scenario-command").textContent =
+    "mkdir -p work\n./build/managed/debug/lumen_sim scenarios/" + source + " --trace work/" + id + ".jsonl";
   document.querySelector("#scenario-code").replaceChildren(
     template.content.cloneNode(true),
   );
@@ -400,6 +399,7 @@ const mobileOffline = document.querySelector("[data-mobile-offline]");
 const renderMobileDemo = () => {
   if (!mobileNetwork || !mobileCapture) return;
   mobileNetwork.setAttribute("aria-pressed", String(mobileDemo.offline));
+  mobileNetwork.title = mobileDemo.offline ? "Reconnect the sample controller" : "Simulate a network outage";
   mobileNetwork.querySelector("b").textContent =
     mobileDemo.offline ? "OFFLINE" : "PAIRED";
   mobileCapture.setAttribute("aria-pressed", String(mobileDemo.capturing));
@@ -412,7 +412,7 @@ const renderMobileDemo = () => {
     ? "Keep previous surfaces in view. Depth and pose are stable."
     : mobileDemo.offline
       ? "Frames are safe on this device and will resume uploading later."
-      : "The local edge is paired. Capture can continue offline.";
+      : "Check the controller before starting. A connection drop during capture queues frames locally.";
   mobileOverlap.textContent = mobileDemo.frames ? "72%" : "—";
   mobileFrames.textContent = String(mobileDemo.frames);
   mobileSpoolLabel.textContent = mobileDemo.offline ? "SPOOLED" : "UPLOADED";
@@ -420,19 +420,22 @@ const renderMobileDemo = () => {
   mobileOffline.hidden = !mobileDemo.offline;
 };
 
+function sampleFrames() {
+  const batch = 24;
+  mobileDemo.frames += batch;
+  if (mobileDemo.offline) mobileDemo.pending += batch;
+}
+
 mobileNetwork?.addEventListener("click", () => {
   mobileDemo.offline = !mobileDemo.offline;
   if (!mobileDemo.offline) mobileDemo.pending = 0;
+  else if (mobileDemo.capturing) sampleFrames();
   renderMobileDemo();
 });
 
 mobileCapture?.addEventListener("click", () => {
   mobileDemo.capturing = !mobileDemo.capturing;
-  if (mobileDemo.capturing) {
-    const batch = 24;
-    mobileDemo.frames += batch;
-    if (mobileDemo.offline) mobileDemo.pending += batch;
-  }
+  if (mobileDemo.capturing) sampleFrames();
   renderMobileDemo();
 });
 
@@ -503,7 +506,7 @@ for (const button of all("[data-copy]")) {
   button.addEventListener("click", async () => {
     clearTimeout(reset);
     try {
-      await navigator.clipboard.writeText(button.dataset.copy);
+      await navigator.clipboard.writeText(button.dataset.copy || button.nextElementSibling.textContent);
       button.textContent = "Copied";
       button.classList.add("copied");
     } catch {

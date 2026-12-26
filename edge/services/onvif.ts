@@ -159,6 +159,7 @@ async function soap(
   action: string,
   body: string,
   credentials: OnvifCredentials,
+  timeoutMilliseconds: number,
   signal?: AbortSignal,
 ): Promise<string> {
   const envelope = `<?xml version="1.0" encoding="UTF-8"?>
@@ -166,20 +167,49 @@ async function soap(
  <s:Header>${securityHeader(credentials)}</s:Header>
  <s:Body>${body}</s:Body>
 </s:Envelope>`;
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'content-type': `application/soap+xml; charset=utf-8; action="${action}"`,
-    },
-    body: envelope,
-    ...(signal ? {signal} : {}),
-  });
-  const responseBody = await response.text();
-  const failure = onvifResponseFailure(response.status, responseBody);
-  if (!response.ok || failure) {
-    throw failure ?? new Error(`ONVIF request failed with HTTP ${response.status}.`);
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, {once: true});
+  const deadline = setTimeout(() => controller.abort(new Error('ONVIF request timed out.')), timeoutMilliseconds);
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'content-type': `application/soap+xml; charset=utf-8; action="${action}"`,
+      },
+      body: envelope,
+      signal: controller.signal,
+    });
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    if (response.body) {
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          const {done, value} = await reader.read();
+          if (done) break;
+          bytes += value.byteLength;
+          if (bytes > 4 * 1024 * 1024) {
+            controller.abort();
+            throw new Error('ONVIF response exceeds the accepted size.');
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    const responseBody = Buffer.concat(chunks).toString('utf8');
+    const failure = onvifResponseFailure(response.status, responseBody);
+    if (!response.ok || failure) {
+      throw failure ?? new Error(`ONVIF request failed with HTTP ${response.status}.`);
+    }
+    return responseBody;
+  } finally {
+    clearTimeout(deadline);
+    signal?.removeEventListener('abort', abort);
   }
-  return responseBody;
 }
 
 export function onvifResponseFailure(
@@ -202,14 +232,19 @@ export function onvifResponseFailure(
 export class OnvifClient {
   readonly #deviceEndpoint: string;
   readonly #credentials: OnvifCredentials;
+  readonly #requestTimeoutMilliseconds: number;
 
-  constructor(deviceEndpoint: string, credentials: OnvifCredentials) {
+  constructor(deviceEndpoint: string, credentials: OnvifCredentials, options: {requestTimeoutMilliseconds?: number} = {}) {
     const url = new URL(deviceEndpoint);
     if (!['http:', 'https:'].includes(url.protocol)) {
       throw new Error('ONVIF endpoint must use HTTP or HTTPS.');
     }
     this.#deviceEndpoint = url.toString();
     this.#credentials = credentials;
+    this.#requestTimeoutMilliseconds = options.requestTimeoutMilliseconds ?? 10_000;
+    if (!Number.isSafeInteger(this.#requestTimeoutMilliseconds) || this.#requestTimeoutMilliseconds < 1 || this.#requestTimeoutMilliseconds > 2_147_483_647) {
+      throw new Error('ONVIF request timeout is invalid.');
+    }
   }
 
   async mediaEndpoints(signal?: AbortSignal): Promise<readonly string[]> {
@@ -218,6 +253,7 @@ export class OnvifClient {
       'http://www.onvif.org/ver10/device/wsdl/GetCapabilities',
       '<tds:GetCapabilities xmlns:tds="http://www.onvif.org/ver10/device/wsdl"><tds:Category>Media</tds:Category></tds:GetCapabilities>',
       this.#credentials,
+      this.#requestTimeoutMilliseconds,
       signal,
     );
     const addresses = xmlValues(response, 'XAddr')
@@ -225,7 +261,7 @@ export class OnvifClient {
     return [...new Set(addresses)];
   }
 
-  async profiles(signal?: AbortSignal): Promise<readonly OnvifProfile[]> {
+  async profiles(signal?: AbortSignal): Promise<readonly (OnvifProfile & {readonly mediaEndpoint: string})[]> {
     const endpoints = await this.mediaEndpoints(signal);
     let lastError: unknown;
     for (const endpoint of endpoints) {
@@ -235,10 +271,11 @@ export class OnvifClient {
           'http://www.onvif.org/ver20/media/wsdl/GetProfiles',
           '<tr2:GetProfiles xmlns:tr2="http://www.onvif.org/ver20/media/wsdl"/>',
           this.#credentials,
+          this.#requestTimeoutMilliseconds,
           signal,
         );
         const parsed = parseProfiles(response, 'T');
-        if (parsed.length > 0) return parsed;
+        if (parsed.length > 0) return parsed.map((profile) => ({...profile, mediaEndpoint: endpoint}));
       } catch (error) {
         lastError = error;
       }
@@ -250,10 +287,11 @@ export class OnvifClient {
           'http://www.onvif.org/ver10/media/wsdl/GetProfiles',
           '<trt:GetProfiles xmlns:trt="http://www.onvif.org/ver10/media/wsdl"/>',
           this.#credentials,
+          this.#requestTimeoutMilliseconds,
           signal,
         );
         const parsed = parseProfiles(response, 'S');
-        if (parsed.length > 0) return parsed;
+        if (parsed.length > 0) return parsed.map((profile) => ({...profile, mediaEndpoint: endpoint}));
       } catch (error) {
         lastError = error;
       }
@@ -273,11 +311,15 @@ export class OnvifClient {
       ? 'http://www.onvif.org/ver20/media/wsdl'
       : 'http://www.onvif.org/ver10/media/wsdl';
     const prefix = profile === 'T' ? 'tr2' : 'trt';
+    const setup = profile === 'T'
+      ? '<tr2:Protocol>RTSP</tr2:Protocol>'
+      : '<trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup>';
     const response = await soap(
       mediaEndpoint,
       `${namespace}/GetStreamUri`,
-      `<${prefix}:GetStreamUri xmlns:${prefix}="${namespace}"><${prefix}:Protocol>RTSP</${prefix}:Protocol><${prefix}:ProfileToken>${escapeXml(profileToken)}</${prefix}:ProfileToken></${prefix}:GetStreamUri>`,
+      `<${prefix}:GetStreamUri xmlns:${prefix}="${namespace}" xmlns:tt="http://www.onvif.org/ver10/schema">${setup}<${prefix}:ProfileToken>${escapeXml(profileToken)}</${prefix}:ProfileToken></${prefix}:GetStreamUri>`,
       this.#credentials,
+      this.#requestTimeoutMilliseconds,
       signal,
     );
     const uri = xmlValues(response, 'Uri')[0];

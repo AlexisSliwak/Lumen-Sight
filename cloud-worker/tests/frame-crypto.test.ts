@@ -36,6 +36,11 @@ test('application-encrypted RGB is decryptable only by the worker key', () => {
     ciphertext: ciphertext.toString('base64'),
   };
   assert.deepEqual(decryptFrame(envelope, worker.privateKey), plaintext);
+  const truncatedTag = Buffer.from(envelope.tag, 'base64').subarray(0, 4).toString('base64');
+  assert.throws(() => decryptFrame({...envelope, tag: truncatedTag}, worker.privateKey), /invalid size/u);
+  assert.throws(() => decryptFrame({...envelope, nonce: 'AA=='}, worker.privateKey), /invalid size/u);
+  assert.throws(() => decryptFrame({...envelope, camera_id: 'camera-2'}, worker.privateKey));
+  assert.throws(() => decryptFrame({...envelope, frame_sequence: -1}, worker.privateKey), /identity is invalid/u);
   const wrongWorker = generateKeyPairSync('x25519');
   assert.throws(() => decryptFrame(envelope, wrongWorker.privateKey));
 });

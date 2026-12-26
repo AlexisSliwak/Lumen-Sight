@@ -29,7 +29,15 @@ export type ZoneTransition = 'off' | 'turning_on' | 'on' | 'pending_off';
 export type SectionKind = 'indoor' | 'outdoor_property';
 export type OccupancyConfidence = 'confirmed' | 'uncertain';
 
-export interface HomeSummary {
+/** Requested mode and controller proof are independent, including while offline. */
+export interface LifecycleReceipt {
+  readonly lifecycleStatus?: 'unconfirmed' | 'queued' | 'applied' | 'rejected';
+  readonly appliedLifecycle?: HomeLifecycle | null;
+  readonly appliedConfigRevision?: number | null;
+  readonly lifecycleError?: string | null;
+}
+
+export interface HomeSummary extends LifecycleReceipt {
   readonly id: string;
   readonly householdId: string;
   readonly name: string;
@@ -41,6 +49,16 @@ export interface HomeSummary {
   readonly eventSequence: number;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+/** Eligibility for an Owner to request activation. The edge revalidates before applying it. */
+export interface ActivationReadiness {
+  readonly homeId: string;
+  readonly configRevision: number;
+  readonly worldRevision: number;
+  readonly activeLease: boolean;
+  readonly canActivate: boolean;
+  readonly blockers: readonly string[];
 }
 
 export interface EdgeStatus {
@@ -65,8 +83,14 @@ export interface CameraStatus {
   readonly discoveryId?: string;
   readonly profile: 'T' | 'S' | 'manual';
   readonly calibrated: boolean;
+  readonly eyeCalibrated?: boolean | null;
   readonly reprojectionError: number | null;
   readonly cloudInferenceEnabled: boolean;
+  /** Omitted or null means there is no current observation of the backend. */
+  readonly cloudInferenceActive?: boolean | null;
+  readonly lastHealthAt?: string | null;
+  readonly calibrationStatus?: 'queued' | 'applied' | 'rejected';
+  readonly calibrationError?: string | null;
   readonly inferenceFps: number;
   readonly lastFrameAt: string | null;
 }
@@ -79,8 +103,19 @@ export interface SectionOccupancy {
   readonly classification: SectionKind;
   readonly count: number;
   readonly confidence: OccupancyConfidence;
+  readonly uncertainCount?: number;
+  readonly coverageUncertain?: boolean;
+  readonly coverage?: 'covered' | 'partial' | 'blind';
   readonly inferredOccupancyEnabled: boolean;
   readonly updatedAt: string;
+}
+
+export interface OccupancyReconciliationReceipt {
+  readonly homeId: string;
+  readonly sectionId: string;
+  readonly requestId: string;
+  readonly requestedCount: number;
+  readonly status: 'queued';
 }
 
 export interface ZoneRuntimeState {
@@ -110,7 +145,7 @@ export interface LightRuntimeState {
   readonly observedAt: string | null;
 }
 
-export interface RuntimeSnapshot {
+export interface RuntimeSnapshot extends LifecycleReceipt {
   readonly homeId: string;
   readonly worldRevision: number;
   readonly configRevision: number;

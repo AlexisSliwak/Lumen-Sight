@@ -1,7 +1,7 @@
 packages: []
 
 overrides:
-  'onnxruntime-node>tar': 8.1.10
+  'onnxruntime-node>tar': 8.1.5
 
 patchedDependencies:
   onnxruntime-node@1.21.1: ../packaging/patches/onnxruntime-node-1.21.1.patch

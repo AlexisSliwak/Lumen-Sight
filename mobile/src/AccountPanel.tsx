@@ -1,0 +1,251 @@
+import React, {useEffect, useState} from 'react';
+import {AppState, Share, Text, View} from 'react-native';
+import {deletionBlocked, householdImpact, type AccountOverview, type AuthenticatorReplacement} from '../../shared/account';
+import {ApiError, type AccountAction, type Api} from './api';
+import type {Controller} from './controller';
+import {Button, confirm, Field, styles} from './ui';
+import {useSavedPasses} from './SavedPasses';
+
+type Panel = 'summary' | 'sessions' | 'accept' | 'delete' | 'invite' | 'authenticator';
+type Replacement =
+  | {step: 'save'; setup: AuthenticatorReplacement}
+  | {step: 'verify' | 'check'; replacementId: string};
+
+export function AccountPanel({controller, busy, reviewSaved}: {
+  controller: Controller; busy: boolean; reviewSaved: () => void;
+}) {
+  const [account, setAccount] = useState<AccountOverview>();
+  const [panel, show] = useState<Panel>('summary');
+  const local = useSavedPasses(controller.mapping, panel === 'delete');
+  const [household, choose] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [code, setCode] = useState('');
+  const [newCode, setNewCode] = useState('');
+  const [replacement, setReplacement] = useState<Replacement>();
+  const [invitation, setInvitation] = useState('');
+  const [message, setMessage] = useState('');
+  function clearPrivate() {
+    setNewCode('');
+    setEmail('');
+    setPassword('');
+    setCode('');
+    setInvitation('');
+    setMessage('');
+  }
+  function reset(next: Panel = 'summary') {
+    clearPrivate();
+    setReplacement(undefined);
+    show(next);
+  }
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', state => {
+      if (state === 'active') return;
+      clearPrivate();
+      // A same-phone authenticator needs an app switch. Keep only the opaque ID after saving.
+      show(current => current === 'authenticator' ? current : 'summary');
+      setReplacement(current => current?.step === 'save' ? undefined : current);
+    });
+    return () => subscription.remove();
+  }, []);
+  useEffect(() => {
+    if (replacement?.step !== 'save') return;
+    const timer = setTimeout(() => {
+      setReplacement(undefined);
+      setMessage('Setup expired. Prepare a new authenticator and save the new codes.');
+    }, 10 * 60_000);
+    return () => clearTimeout(timer);
+  }, [replacement]);
+  const refresh = () => {
+    reset();
+    setAccount(undefined);
+    void controller.accountAction((api, action) => api.account(action), setAccount);
+  };
+  const change = (write: (api: Api, action: AccountAction) => Promise<void>, success: string, next: Panel) =>
+    controller.accountAction(async (api, action) => {
+      await write(api, action);
+      if (!action.current()) return;
+      try { return await api.account(action); }
+      catch (error) {
+        if (error instanceof ApiError && error.sessionRejected) throw error;
+        return undefined;
+      }
+    }, updated => {
+      reset(next);
+      setAccount(updated);
+      setMessage(updated ? success : success + ' Reload account details to see the latest changes.');
+    });
+  function replacementResult(result: 'replaced' | 'pending' | 'unavailable' | undefined) {
+    if (result !== 'replaced') return;
+    reset();
+    setAccount(undefined);
+    setMessage('Authenticator replaced. Use your new codes. Other coordinator sessions ended. Local pairings stay active.');
+  }
+  function replace(replacementId: string) {
+    void controller.accountAction(async (api, action) => {
+      const approved = await confirm('Replace authenticator?',
+        'On success, the old key and recovery codes stop working and all other coordinator sessions end. This sign-in and local pairings stay active.');
+      if (!approved || !action.current()) return;
+      clearPrivate();
+      // If the response arrives in the background, offer a status check on return.
+      setReplacement({step:'check', replacementId});
+      try {
+        return await api.replaceAuthenticator({replacementId, password, code, newCode}, action);
+      } catch (error) {
+        if (action.current()) {
+          const stale = error instanceof ApiError && (error.status === 401 || error.code === 'replacement_changed');
+          setReplacement(stale ? undefined : {step:'verify', replacementId});
+        }
+        throw error;
+      }
+    }, replacementResult);
+  }
+  function cancelSetup(replacementId: string) {
+    reset();
+    void controller.accountAction((api, action) => api.cancelAuthenticatorReplacement(replacementId, action),
+      cancelled => setMessage(cancelled ? 'Setup cancelled.' :
+        'Setup cleared on this phone. Could not confirm cancellation. An unfinished setup expires after 10 minutes.'));
+  }
+  const target = account?.households.find(h => h.id === household);
+  return <View style={styles.card}>
+    <Text style={styles.kicker}>ACCOUNT & PRIVACY</Text>
+    <Text style={styles.label} selectable>{account?.email ?? controller.api.origin}</Text>
+    {!account ? <Button title="Load account details" disabled={busy} onPress={refresh}/> : <>
+      {panel === 'summary' && <>
+        <Text style={styles.note}>{controller.api.origin}</Text>
+        <Button title={`Active sessions (${account.sessions.length})`} disabled={busy} onPress={() => reset('sessions')}/>
+        <Button title="Replace authenticator" tone="quiet" disabled={busy} onPress={() => reset('authenticator')}/>
+        <Button title="Export personal data" disabled={busy} tone="quiet" onPress={() => {
+          void controller.confirm(
+            () => confirm('Share a private JSON copy?', 'Choose a trusted destination for your email, memberships, sign-in dates and retained activity.'),
+            () => controller.accountAction((api, action) => api.exportAccount(account, action), data => {
+              void Share.share({title: 'LumenSight account', message: data}).catch(() =>
+                setMessage('Sharing failed. Retry or save the full JSON file in Desktop → Account details.'));
+            }),
+          );
+        }}/>
+        {account.households.map(h => <View key={h.id}>
+          <Text style={styles.label}>{h.name} · {h.role}</Text>
+          {h.role === 'owner' && <Button title={`Invite Owner to ${h.name}`} tone="quiet" disabled={busy}
+            onPress={() => { choose(h.id); reset('invite'); }}/>}
+        </View>)}
+        <Button title="Accept invitation" tone="quiet" disabled={busy} onPress={() => reset('accept')}/>
+        <Button title="Review account deletion" tone="danger" disabled={busy} onPress={() => reset('delete')}/>
+      </>}
+      {panel === 'authenticator' && <>
+        <Text style={styles.title}>Replace authenticator</Text>
+        {!replacement && <>
+          <Text style={styles.note}>You’ll need your password and a code from your current authenticator or an unused old recovery code.</Text>
+          <Text style={styles.note}>A new setup lasts 10 minutes and replaces any unfinished setup in this sign-in. Preparing a key won’t change how you sign in.</Text>
+          <Button title="Prepare new authenticator" disabled={busy} onPress={() => {
+            clearPrivate();
+            void controller.accountAction((api, action) => api.prepareAuthenticatorReplacement(action),
+              setup => setReplacement({step:'save', setup}));
+          }}/>
+        </>}
+        {replacement?.step === 'save' && <>
+          <Text style={styles.note}>Save this setup key and all eight recovery codes privately offline. They appear only here. Continue before switching apps or you’ll need a new setup.</Text>
+          <Text style={styles.label}>Setup key · time-based code</Text>
+          <Text style={styles.highlight} selectable>{replacement.setup.totpSecret}</Text>
+          <Text style={styles.label}>New recovery codes</Text>
+          <Text style={styles.highlight} selectable>{replacement.setup.recoveryCodes.join('\n')}</Text>
+          <Text style={styles.note}>Finish by {new Date(replacement.setup.expiresAt).toLocaleTimeString()}. Keep your old codes until replacement is confirmed.</Text>
+          <Button title="I saved my new recovery codes" disabled={busy}
+            onPress={() => setReplacement({step:'verify', replacementId:replacement.setup.replacementId})}/>
+        </>}
+        {replacement?.step === 'verify' && <>
+          <Text style={styles.note}>Add the saved key as a new time-based LumenSight entry. You can switch apps now. Get both codes before typing. Leaving clears the fields. Use six-digit codes or a full old recovery code with hyphens.</Text>
+          <Field label="Current password" value={password} onChange={setPassword} secret/>
+          <Field label="Current authenticator or old recovery code" value={code} onChange={setCode} secret/>
+          <Field label="New authenticator code" value={newCode} onChange={setNewCode} numeric secret/>
+          <Button title="Replace authenticator" onPress={() => replace(replacement.replacementId)}
+            disabled={busy || !password || !/^(?:\d{6}|(?:[A-F0-9]{5}-){3}[A-F0-9]{5})$/i.test(code.trim()) ||
+              !/^\d{6}$/.test(newCode.trim())}/>
+        </>}
+        {replacement?.step === 'check' && <>
+          <Text style={styles.note} accessibilityLiveRegion="polite">{busy ? 'Checking replacement…' :
+            'Replacement is unconfirmed. Keep this sign-in open and both sets of codes safe. Check the status before making more changes. If it stays unconfirmed, try signing in on another device with your new authenticator.'}</Text>
+          <Button title="Check replacement status" disabled={busy} onPress={() => {
+            void controller.accountAction((api, action) =>
+              api.authenticatorReplacementStatus(replacement.replacementId, action), replacementResult);
+          }}/>
+          <Button title="Back to account" tone="quiet" disabled={busy} onPress={() => {reset(); setAccount(undefined);}}/>
+        </>}
+        {replacement && replacement.step !== 'check' && <Button title="Cancel setup" tone="quiet" disabled={busy}
+          onPress={() => cancelSetup(replacement.step === 'save' ? replacement.setup.replacementId : replacement.replacementId)}/>}
+      </>}
+      {panel === 'sessions' && <>
+        <Text style={styles.title}>Active sessions</Text>
+        <Text style={styles.note}>Each client reports its own type. Sign out any coordinator session you don’t recognize.</Text>
+        <Text style={styles.note}>Local mapping access is separate. For a lost phone, an Owner must also revoke every matching session in Paired phones in Studio for each property.</Text>
+        {account.sessions.map(s => <View key={s.id}>
+          <Text style={styles.label}>{s.current ? 'This phone · ' : ''}{s.client}</Text>
+          <Text style={styles.note}>Signed in {new Date(s.createdAt).toLocaleString()} · Expires {new Date(s.expiresAt).toLocaleString()}</Text>
+          {!s.current && <Button title={`Sign out ${s.client} session`} tone="danger" disabled={busy} onPress={() => {
+            void controller.confirm(
+              () => confirm('End this coordinator session?', s.client + ' · ' + new Date(s.createdAt).toLocaleString() +
+                '. Local controller pairings stay active.'),
+              () => change(api => api.revokeSession(s.id), 'Coordinator session ended. Local pairings stay active.', 'sessions'),
+            );
+          }}/>}
+        </View>)}
+      </>}
+      {panel === 'invite' && target?.role === 'owner' && <>
+        <Text style={styles.title}>{target.name}</Text>
+        {invitation ? <>
+          <Text style={styles.note}>Share privately. This code can be used once in the next seven days.</Text>
+          <Text style={styles.highlight} selectable>{invitation}</Text>
+        </> : <>
+          <Field label="New Owner email" value={email} onChange={setEmail}/>
+          <Button title="Create Owner invitation" disabled={busy || !email.trim()} onPress={() => {
+            void controller.confirm(
+              () => confirm('Give full Owner access?', email + ' will control every property in ' + target.name + ' after acceptance.'),
+              () => controller.accountAction((api, action) => api.inviteOwner(target.id, email, action), setInvitation),
+            );
+          }}/>
+        </>}
+      </>}
+      {panel === 'accept' && <>
+        <Field label="One-time invitation" value={code} onChange={setCode} secret/>
+        <Button title="Join household" disabled={busy || !code.trim()} onPress={() => {
+          void controller.confirm(
+            () => confirm('Accept this invitation?', 'This includes Owner responsibilities if offered.'),
+            () => change((api, action) => api.acceptInvitation(code, action), 'Invitation accepted. Refresh properties to see your access.', 'summary'),
+          );
+        }}/>
+      </>}
+      {panel === 'delete' && <>
+        <Text style={styles.title}>Review account deletion</Text>
+        <Text style={styles.note}>All sessions and invitations end. Export your data first. Local files, pairings and saved passes stay on their devices.</Text>
+        <Text style={styles.highlight} accessibilityLiveRegion="polite">{local.warning}</Text>
+        <Button title="Review saved passes" tone="quiet" disabled={busy} onPress={reviewSaved}/>
+        {account.households.map(h => <View key={h.id}>
+          <Text style={styles.label}>{h.name}</Text>
+          <Text style={styles.highlight}>{householdImpact(h)}</Text>
+          {h.properties.map(p => <Text key={p.id} style={styles.note}>{p.name}{p.paired ? ' · controller paired' : ''}</Text>)}
+        </View>)}
+        {!deletionBlocked(account) && <>
+          <Field label="Type your account email" value={email} onChange={setEmail}/>
+          <Field label="Current password" value={password} onChange={setPassword} secret/>
+          <Field label="Authenticator or recovery code" value={code} onChange={setCode} secret/>
+          <Button title="Delete account permanently" tone="danger"
+            disabled={busy || local.status === 'loading' || email.trim().toLowerCase() !== account.email || !password || !code.trim()}
+            onPress={() => {
+              void controller.confirm(
+                () => confirm('Permanently delete ' + account.email + '?',
+                  'This removes your account and the listed private households. This cannot be undone. ' + local.warning),
+                () => {
+                  setPassword('');
+                  setCode('');
+                  return controller.deleteAccount(account.review, email, password, code);
+                },
+              );
+            }}/>
+        </>}
+      </>}
+      {!replacement && panel !== 'summary' && <Button title="Back to account" tone="quiet" disabled={busy} onPress={() => reset()}/>}
+      {!replacement && <Button title="Refresh account" tone="quiet" disabled={busy} onPress={refresh}/>}
+    </>}
+    {message && <Text style={styles.highlight} accessibilityLiveRegion="polite">{message}</Text>}
+  </View>;
+}

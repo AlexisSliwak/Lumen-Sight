@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -12,10 +13,9 @@
 #include <iostream>
 #include <limits>
 #include <memory>
-#include <map>
-#include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -26,6 +26,8 @@ struct Options {
     std::string captureId;
     std::uint64_t worldRevision{};
 };
+
+constexpr std::uint32_t maxDepthStride = 64U * 1024U;
 
 struct MappingFrame {
     std::int64_t timestampNs{};
@@ -59,7 +61,14 @@ struct MappingFrame {
         else if (argument == "--frames") result.frames = value();
         else if (argument == "--capture") result.captureId = value();
         else if (argument == "--world-revision") {
-            result.worldRevision = std::stoull(value());
+            const std::string revision = value();
+            const char* end = revision.data() + revision.size();
+            const auto parsed = std::from_chars(
+                revision.data(), end, result.worldRevision);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                throw std::invalid_argument(
+                    "--world-revision must be an unsigned decimal integer");
+            }
         } else {
             throw std::invalid_argument(
                 "Unknown reconstruction argument: " + argument);
@@ -86,7 +95,7 @@ struct MappingFrame {
 [[nodiscard]] std::vector<MappingFrame> loadFrames(
     const std::filesystem::path& path) {
     std::ifstream input(path);
-    if (!input) {
+    if (!input || std::filesystem::is_directory(path)) {
         throw std::runtime_error("Unable to open capture frame manifest");
     }
     std::vector<MappingFrame> result;
@@ -128,10 +137,17 @@ struct MappingFrame {
         frame.depthPath = depthPath;
         const std::uint64_t minimumStride =
             static_cast<std::uint64_t>(frame.depthWidth) * sizeof(float);
+        if (frame.timestampNs < 0) {
+            throw std::runtime_error("Capture timestamp must be non-negative");
+        }
         if (!frame.metricDepth
             || frame.depthWidth == 0U || frame.depthHeight == 0U
             || frame.depthStrideBytes < minimumStride
-            || frame.depthStrideBytes > 64U * 1024U
+            || frame.depthStrideBytes > maxDepthStride
+            || !std::isfinite(frame.focalX) || frame.focalX <= 0.0
+            || !std::isfinite(frame.focalY) || frame.focalY <= 0.0
+            || !std::isfinite(frame.principalX)
+            || !std::isfinite(frame.principalY)
             || !std::isfinite(frame.poseConfidence)
             || frame.poseConfidence < 0.0
             || frame.poseConfidence > 1.0) {
@@ -144,48 +160,62 @@ struct MappingFrame {
                 "Capture frame manifest exceeds the bounded frame count");
         }
     }
+    if (input.bad() || !input.eof()) {
+        throw std::runtime_error("Unable to read capture frame manifest");
+    }
     return result;
 }
 
-[[nodiscard]] lumen::SyntheticFrame readDepth(
-    const MappingFrame& source) {
+[[nodiscard]] std::vector<float> readDepthSamples(
+    const MappingFrame& source,
+    const lumen::CameraIntrinsics& calibration) {
     const std::uint64_t byteCount =
-        static_cast<std::uint64_t>(source.depthStrideBytes)
-        * source.depthHeight;
+        static_cast<std::uint64_t>(source.depthStrideBytes) * source.depthHeight;
     if (byteCount > 512ULL * 1024ULL * 1024ULL) {
         throw std::runtime_error("Capture depth frame exceeds the size limit");
     }
     std::ifstream input(source.depthPath, std::ios::binary);
     if (!input) throw std::runtime_error("Capture depth frame is unavailable");
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(byteCount));
-    input.read(
-        reinterpret_cast<char*>(bytes.data()),
-        static_cast<std::streamsize>(bytes.size()));
-    if (input.gcount() != static_cast<std::streamsize>(bytes.size())
-        || input.peek() != std::ifstream::traits_type::eof()) {
-        throw std::runtime_error(
-            "Capture depth frame size does not match metadata");
+
+    // Read and validate every row, including padding and unsampled rows.
+    // Only convert the original calibrated rays that fusion will consume.
+    const auto grid = lumen::depthSampleGrid(source.depthWidth, source.depthHeight);
+    std::vector<float> samples;
+    samples.reserve(grid.size());
+    std::array<std::uint8_t, maxDepthStride> block;
+    const auto rowsPerBlock = maxDepthStride / source.depthStrideBytes;
+    std::uint32_t nextRow{};
+    for (std::uint32_t start = 0; start < source.depthHeight;) {
+        const auto rows = std::min(rowsPerBlock, source.depthHeight - start);
+        const auto length = static_cast<std::streamsize>(rows * source.depthStrideBytes);
+        if (!input.read(reinterpret_cast<char*>(block.data()), length)) {
+            throw std::runtime_error("Capture depth frame size does not match metadata");
+        }
+        while (nextRow < start + rows) {
+            const auto* row = block.data() + (nextRow - start) * source.depthStrideBytes;
+            const double y =
+                (calibration.principalY - static_cast<double>(nextRow) - 0.5)
+                / calibration.focalY;
+            // X is mirrored for the camera's +Z-forward convention. Sample
+            // from the final pixel so an odd width never shifts the lattice.
+            for (std::uint32_t sample = 0; sample < grid.columns; ++sample) {
+                const auto column = source.depthWidth - 1U - sample * grid.stepX;
+                float axialDepth{};
+                std::memcpy(&axialDepth, row + column * sizeof(float), sizeof(float));
+                const double x =
+                    (static_cast<double>(column) + 0.5 - calibration.principalX)
+                    / calibration.focalX;
+                samples.push_back(static_cast<float>(
+                    static_cast<double>(axialDepth) * std::sqrt(1.0 + x * x + y * y)));
+            }
+            nextRow += grid.stepY;
+        }
+        start += rows;
     }
-    lumen::SyntheticFrame frame;
-    frame.width = source.depthWidth;
-    frame.height = source.depthHeight;
-    frame.depthM.resize(
-        static_cast<std::size_t>(source.depthWidth)
-        * source.depthHeight);
-    for (std::uint32_t row = 0; row < source.depthHeight; ++row) {
-        const std::uint8_t* sourceRow =
-            bytes.data()
-            + static_cast<std::size_t>(row)
-                * source.depthStrideBytes;
-        std::memcpy(
-            frame.depthM.data()
-                + static_cast<std::size_t>(row)
-                    * source.depthWidth,
-            sourceRow,
-            static_cast<std::size_t>(source.depthWidth)
-                * sizeof(float));
+    if (input.peek() != std::ifstream::traits_type::eof() || input.bad()) {
+        throw std::runtime_error("Capture depth frame size does not match metadata");
     }
-    return frame;
+    return samples;
 }
 
 [[nodiscard]] lumen::Pose cameraPose(
@@ -195,6 +225,29 @@ struct MappingFrame {
             throw std::runtime_error(
                 "Capture pose contains a non-finite value");
         }
+    }
+    // Phone transforms are rigid camera poses. Euler extraction must not turn
+    // a missing basis, scale, reflection or projective matrix into valid pose
+    // evidence. Allow the rounding present in float sensor matrices.
+    constexpr double tolerance = 1e-4;
+    const lumen::Vec3 x{matrix[0], matrix[1], matrix[2]};
+    const lumen::Vec3 y{matrix[4], matrix[5], matrix[6]};
+    const lumen::Vec3 z{matrix[8], matrix[9], matrix[10]};
+    const double determinant = x.x * (y.y * z.z - y.z * z.y)
+        - y.x * (x.y * z.z - x.z * z.y)
+        + z.x * (x.y * y.z - x.z * y.y);
+    if (std::abs(matrix[3]) > tolerance
+        || std::abs(matrix[7]) > tolerance
+        || std::abs(matrix[11]) > tolerance
+        || std::abs(matrix[15] - 1.0) > tolerance
+        || std::abs(lumen::lengthSquared(x) - 1.0) > tolerance
+        || std::abs(lumen::lengthSquared(y) - 1.0) > tolerance
+        || std::abs(lumen::lengthSquared(z) - 1.0) > tolerance
+        || std::abs(lumen::dot(x, y)) > tolerance
+        || std::abs(lumen::dot(x, z)) > tolerance
+        || std::abs(lumen::dot(y, z)) > tolerance
+        || std::abs(determinant - 1.0) > tolerance) {
+        throw std::runtime_error("Capture pose must be a rigid transform");
     }
     // ARKit supplies a column-major camera transform. SparseTsdfFusion uses
     // X/Y/Z Euler rotations with +Z forward, so compose the ARKit rotation
@@ -248,54 +301,6 @@ struct MappingFrame {
     };
 }
 
-[[nodiscard]] std::size_t distinctViewpoints(
-    const std::vector<lumen::Vec3>& positions) {
-    std::vector<lumen::Vec3> selected;
-    for (const lumen::Vec3& position : positions) {
-        if (std::none_of(
-                selected.begin(), selected.end(),
-                [&](const lumen::Vec3& prior) {
-                    return lumen::distance(position, prior) < 0.25;
-                })) {
-            selected.push_back(position);
-        }
-    }
-    return selected.size();
-}
-
-void atomicSave(
-    const std::filesystem::path& worldPath,
-    const lumen::WorldSnapshot& snapshot,
-    const std::string& captureId) {
-    const std::filesystem::path staging =
-        worldPath.parent_path()
-        / ("." + worldPath.filename().string()
-           + ".reconstruct-" + captureId);
-    const std::filesystem::path backup =
-        worldPath.parent_path()
-        / ("." + worldPath.filename().string()
-           + ".backup-" + captureId);
-    std::filesystem::remove_all(staging);
-    std::filesystem::remove_all(backup);
-    std::filesystem::copy(
-        worldPath, staging,
-        std::filesystem::copy_options::recursive);
-    lumen::WorldProjectStore::save(staging, snapshot);
-    try {
-        std::filesystem::rename(worldPath, backup);
-        try {
-            std::filesystem::rename(staging, worldPath);
-        } catch (...) {
-            std::filesystem::rename(backup, worldPath);
-            throw;
-        }
-        std::filesystem::remove_all(backup);
-    } catch (...) {
-        std::filesystem::remove_all(staging);
-        throw;
-    }
-}
-
 [[nodiscard]] const char* decisionName(
     const lumen::PatchDecision decision) {
     switch (decision) {
@@ -306,11 +311,16 @@ void atomicSave(
     return "reject";
 }
 
-int reconstruct(const Options& options) {
+struct FusedCapture {
+    lumen::WorldPatchPacket evidence;
+    lumen::VoxelGrid voxels;
+};
+
+FusedCapture integrateCapture(const Options& options) {
     const std::vector<MappingFrame> frames =
         loadFrames(options.frames);
     lumen::SparseTsdfFusion fusion;
-    std::vector<lumen::Vec3> positions;
+    std::size_t poseQualifiedFrames{};
     std::uint32_t qualifiedFrames{};
     double confidenceSum{};
     std::int64_t firstTimestamp =
@@ -320,10 +330,14 @@ int reconstruct(const Options& options) {
     for (const MappingFrame& source : frames) {
         if (!source.metricDepth || source.poseConfidence < 0.80) continue;
         const lumen::Pose pose = cameraPose(source.transform);
-        fusion.integrate(
-            readDepth(source), pose, intrinsics(source),
-            options.worldRevision);
-        positions.push_back(pose.position);
+        ++poseQualifiedFrames;
+        lumen::CameraIntrinsics calibration = intrinsics(source);
+        const auto depth = readDepthSamples(source, calibration);
+        calibration.principalX =
+            static_cast<double>(source.depthWidth) - calibration.principalX;
+        const std::size_t integratedRays = fusion.integrateSamples(
+            depth, pose, calibration, options.worldRevision);
+        if (integratedRays == 0U) continue;
         ++qualifiedFrames;
         confidenceSum += source.poseConfidence;
         firstTimestamp = std::min(firstTimestamp, source.timestampNs);
@@ -343,79 +357,38 @@ int reconstruct(const Options& options) {
             ? std::max<std::int64_t>(
                 0, lastTimestamp - firstTimestamp)
             : 0;
-    patch.distinctViewpoints = static_cast<std::uint32_t>(
-        distinctViewpoints(positions));
+    // This adapter accepts metric depth only. Viewpoint counting is required
+    // by the generic policy for monocular evidence, not for these frames.
     patch.metricDepth = qualifiedFrames > 0U;
-    patch.poseStable = qualifiedFrames == frames.size()
-        && qualifiedFrames > 0U;
-    patch.edits = fusion.edits();
-    if (!patch.edits.empty()) {
-        const auto voxels = fusion.voxels();
-        bool first = true;
-        for (const auto& [key, cell] : voxels) {
-            static_cast<void>(cell);
-            const lumen::Aabb bounds = lumen::voxelBounds(key);
-            if (first) {
-                patch.affectedBounds = bounds;
-                first = false;
-            } else {
-                patch.affectedBounds.min.x = std::min(
-                    patch.affectedBounds.min.x, bounds.min.x);
-                patch.affectedBounds.min.y = std::min(
-                    patch.affectedBounds.min.y, bounds.min.y);
-                patch.affectedBounds.min.z = std::min(
-                    patch.affectedBounds.min.z, bounds.min.z);
-                patch.affectedBounds.max.x = std::max(
-                    patch.affectedBounds.max.x, bounds.max.x);
-                patch.affectedBounds.max.y = std::max(
-                    patch.affectedBounds.max.y, bounds.max.y);
-                patch.affectedBounds.max.z = std::max(
-                    patch.affectedBounds.max.z, bounds.max.z);
-            }
-        }
-    }
+    patch.poseStable = poseQualifiedFrames == frames.size()
+        && poseQualifiedFrames > 0U;
+    return {std::move(patch), fusion.voxels()};
+}
 
-    lumen::PatchAssessment assessment = lumen::assessPatch(patch);
-    lumen::SpatialWorld world =
-        lumen::WorldProjectStore::load(options.world);
-    if (assessment.decision == lumen::PatchDecision::Commit) {
-        for (const lumen::WorldEdit& edit : patch.edits) {
-            std::string reason;
-            if (!lumen::reconstructionEditAllowed(
-                    edit, world, reason)) {
-                assessment = {
-                    lumen::PatchDecision::Reject,
-                    {"protected_world_edit", std::move(reason)},
-                };
-                break;
-            }
-        }
-    }
+int reconstruct(const Options& options) {
+    // Drop depth frames and the accumulator before loading the private
+    // candidate. Never publish a partial merge or change protected geometry.
+    const auto [patch, voxels] = integrateCapture(options);
+    auto world = std::make_shared<lumen::SpatialWorld>(
+        lumen::WorldProjectStore::load(options.world));
+    const auto assessment = lumen::assessVoxelPatch(patch, voxels, *world);
     std::uint64_t resultingRevision = options.worldRevision;
     if (assessment.decision == lumen::PatchDecision::Commit) {
-        lumen::InMemoryWorldStore store(std::move(world));
-        const lumen::WorldSnapshot applied = store.apply({
-            patch.transactionId,
-            "reconstruction",
-            lastTimestamp,
-            patch.edits,
-        });
-        resultingRevision = options.worldRevision + 1U;
-        atomicSave(
-            options.world,
-            {
-                resultingRevision,
-                applied.world,
-            },
-            options.captureId);
+        if (world->voxels.empty()) {
+            world->voxels = voxels;
+        } else {
+            for (const auto& [key, cell] : voxels) world->voxels.set(key, cell);
+        }
+        ++resultingRevision;
+        // The project writer validates every voxel, the scale and managed
+        // configuration before taking the publication lock.
+        lumen::WorldProjectStore::save(options.world, {resultingRevision, world});
     }
 
-    const std::map<lumen::VoxelKey, lumen::VoxelCell> voxels =
-        fusion.voxels();
     std::cout << "{\"decision\":\""
               << decisionName(assessment.decision)
               << "\",\"world_revision\":" << resultingRevision
-              << ",\"qualified_frames\":" << qualifiedFrames
+              << ",\"qualified_frames\":" << patch.qualifiedFrames
               << ",\"voxel_count\":" << voxels.size()
               << ",\"preview_revision\":1"
               << ",\"reasons\":[";
@@ -429,7 +402,8 @@ int reconstruct(const Options& options) {
     first = true;
     std::size_t previewCount{};
     for (const auto& [key, cell] : voxels) {
-        if (cell.occupancy < 0.5F || previewCount >= 512U) continue;
+        if (previewCount >= 512U) break;
+        if (cell.occupancy < 0.5F) continue;
         const lumen::Aabb bounds = lumen::voxelBounds(key);
         const lumen::Vec3 center{
             (bounds.min.x + bounds.max.x) * 0.5,

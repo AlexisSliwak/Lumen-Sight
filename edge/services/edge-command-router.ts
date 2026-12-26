@@ -1,8 +1,11 @@
-import type {EdgeRuntime} from '../runtime.js';
-import type {DiscoveredCamera} from '../types.js';
+import {createHash} from 'node:crypto';
+import {ActivationReadinessError, LightTopologyError, type EdgeRuntime} from '../runtime.js';
+import {parseCalibrationOptions} from '../calibration-options.js';
+import type {DiscoveredCamera, EdgeHome} from '../types.js';
+import type {PreparedWorldActivation} from './active-world.js';
 import {sanitizeCameraDiscoveries} from './camera-discovery.js';
 import type {CloudLink} from './cloud.js';
-import type {EdgeStore} from './store.js';
+import {IdempotencyConflictError, type EdgeStore} from './store.js';
 import type {WorldCache} from './world-cache.js';
 
 interface EdgeReady {
@@ -28,11 +31,13 @@ interface CommandEnvelope {
 
 export class EdgeCommandRouter {
   readonly #cloud: CloudLink;
+  readonly #snapshotPending = new Map<string, NodeJS.Timeout>();
+  readonly #snapshotDirty = new Set<string>();
   readonly #runtime: EdgeRuntime;
   readonly #store: EdgeStore;
   readonly #worldCache: WorldCache | undefined;
   readonly #onWorldInstalled:
-    | ((homeId: string, path: string) => Promise<void>)
+    | ((homeId: string, path: string) => Promise<PreparedWorldActivation | void>)
     | undefined;
   readonly #discoverCameras: () => Promise<readonly DiscoveredCamera[]>;
 
@@ -42,7 +47,7 @@ export class EdgeCommandRouter {
     store: EdgeStore,
     options: {
       readonly worldCache?: WorldCache;
-      readonly onWorldInstalled?: (homeId: string, path: string) => Promise<void>;
+      readonly onWorldInstalled?: (homeId: string, path: string) => Promise<PreparedWorldActivation | void>;
       readonly discoverCameras?: () => Promise<readonly DiscoveredCamera[]>;
     } = {},
   ) {
@@ -54,61 +59,107 @@ export class EdgeCommandRouter {
     this.#discoverCameras =
       options.discoverCameras ?? (() => this.#runtime.discoverCameras());
     cloud.on('edge-ready', (message: EdgeReady) => {
+      if (this.#runtime.authorityReleased || !message.homes?.length ||
+          message.homes.some(home => !this.#runtime.acceptsHome(home.home_id))) return;
       this.#runtime.setActiveLease(true);
       for (const home of message.homes ?? []) {
         const local = this.#store.home(home.home_id);
-        if (local && local.eventSequence !== home.expected_sequence) {
+        if (local && local.eventSequence + 1 > home.expected_sequence) {
           void this.#sendSnapshot(home.home_id);
         }
       }
     });
     // An internet outage must not disable deterministic property-local
     // lighting. The cached lease remains valid until an explicit revocation.
-    cloud.on('lease-revoked', () => this.#runtime.setActiveLease(false));
+    cloud.on('lease-revoked', (homeId?: string) => {
+      if (!homeId || this.#runtime.acceptsHome(homeId)) this.#runtime.releaseAuthority();
+    });
     cloud.on('resync-required', (homeId: string) => {
       void this.#sendSnapshot(homeId);
     });
+    cloud.on('runtime-snapshot-ack', (homeId: string) => {
+      clearTimeout(this.#snapshotPending.get(homeId));
+      this.#snapshotPending.delete(homeId);
+      if (this.#snapshotDirty.delete(homeId)) void this.#sendSnapshot(homeId);
+    });
+    cloud.on('disconnected', () => {
+      for (const timer of this.#snapshotPending.values()) clearTimeout(timer);
+      this.#snapshotPending.clear();
+      this.#snapshotDirty.clear();
+    });
     cloud.on('command', (message: CommandEnvelope) => {
-      void this.#command(message);
+      void this.#command(message).catch(() =>
+        this.#cloud.emit('diagnostic', 'Unable to persist the command receipt.'));
     });
   }
 
   async #sendSnapshot(homeId: string): Promise<void> {
-    const snapshot = this.#runtime.snapshot(homeId);
-    await this.#cloud.sendRuntimeSnapshot(snapshot);
+    if (this.#runtime.authorityReleased || !this.#runtime.acceptsHome(homeId)) return;
+    if (this.#snapshotPending.has(homeId)) {
+      this.#snapshotDirty.add(homeId);
+      return;
+    }
+    // Leave room for the receiver's 30 s reassembly window. Coalesce any
+    // newer state while one snapshot is in flight, including until its ACK.
+    const timer = setTimeout(() => {
+      this.#snapshotPending.delete(homeId);
+      if (this.#snapshotDirty.delete(homeId)) void this.#sendSnapshot(homeId);
+    }, 31_000);
+    timer.unref();
+    this.#snapshotPending.set(homeId, timer);
+    try {
+      await this.#cloud.sendRuntimeSnapshot(this.#runtime.snapshot(homeId));
+    } catch {
+      if (this.#snapshotPending.get(homeId) !== timer) return;
+      clearTimeout(timer);
+      this.#snapshotPending.delete(homeId);
+      this.#snapshotDirty.delete(homeId);
+      this.#cloud.emit('diagnostic', 'Runtime snapshot resync failed; it will retry on reconnect.');
+    }
   }
 
   async #command(envelope: CommandEnvelope): Promise<void> {
     const payload = envelope.command.payload ?? {};
+    let response: Record<string, unknown>;
+    const action = envelope.command.action;
     try {
-      const cached = this.#store.commandResult(envelope.idempotency_key);
-      const result = cached !== undefined
-        ? JSON.parse(cached) as unknown
-        : await this.#dispatch(envelope, payload);
+      if (this.#runtime.authorityReleased || !this.#runtime.acceptsHome(envelope.home_id)) {
+        throw new Error('This edge no longer serves the property.');
+      }
+      if (!Number.isSafeInteger(envelope.expected_config_revision) || envelope.expected_config_revision < 0) {
+        throw new Error('Invalid configuration revision.');
+      }
+      const value = await this.#dispatch(envelope, payload);
       const home = this.#store.home(envelope.home_id);
-      await this.#cloud.sendControl({
-        type: 'command_result',
-        home_id: envelope.home_id,
-        idempotency_key: envelope.idempotency_key,
-        ok: true,
-        result: toWire(result),
-        config_revision: home?.configRevision ?? 0,
-        event_sequence: home?.eventSequence ?? 0,
-      });
+      const result = commandReceipt(action, value);
+      const revision = 'configRevision' in result && typeof result.configRevision === 'number'
+        ? result.configRevision
+        : configActions.has(action) ? envelope.expected_config_revision + 1 : home?.configRevision ?? 0;
+      response = {ok: true, result: toWire(result), config_revision: revision, event_sequence: home?.eventSequence ?? 0};
     } catch (error) {
       const home = this.#store.home(envelope.home_id);
+      if (action === 'camera.calibrate' && home?.configRevision === envelope.expected_config_revision &&
+          !this.#runtime.authorityReleased && this.#runtime.acceptsHome(envelope.home_id)) {
+        this.#store.markRejectedCalibration(home.id, home.configRevision, envelope.idempotency_key);
+      }
+      response = {
+        ok: false,
+        error: {code: errorCode(error), message: publicError(error)},
+        config_revision: home?.configRevision ?? 0,
+        event_sequence: home?.eventSequence ?? 0,
+      };
+    }
+    // A failed transport cannot turn a committed device operation into a rejection.
+    try {
       await this.#cloud.sendControl({
         type: 'command_result',
         home_id: envelope.home_id,
         idempotency_key: envelope.idempotency_key,
-        ok: false,
-        error: {
-          code: errorCode(error),
-          message: error instanceof Error ? error.message : 'Edge command failed.',
-        },
-        config_revision: home?.configRevision ?? 0,
-        event_sequence: home?.eventSequence ?? 0,
-      }).catch(() => undefined);
+        ...response,
+      });
+      if (response.ok && action === 'home.sync') void this.#sendSnapshot(envelope.home_id);
+    } catch {
+      this.#cloud.emit('diagnostic', 'Command receipt delivery failed. The command can be replayed.');
     }
   }
 
@@ -120,68 +171,135 @@ export class EdgeCommandRouter {
     const key = envelope.idempotency_key;
     const revision = envelope.expected_config_revision;
     switch (envelope.command.action) {
+    case 'config.reconcile': {
+      const target = numberValue(payload, 'config_revision');
+      const rejected = stringValue(payload, 'rejected_command_key');
+      const digest = createHash('sha256').update(rejected).digest('hex');
+      if (payload.reason !== 'calibration_rejected' || key !== `config-reconcile:${digest}` ||
+          !Number.isSafeInteger(target) || target !== revision + 1) {
+        throw new Error('Invalid reconciliation request.');
+      }
+      return await this.#store.runCommand(key, homeId, ['config.reconcile', revision, payload],
+        async record => this.#store.transaction(() => {
+          this.#store.reconcileRejectedCalibration(homeId, revision, rejected);
+          const receipt = {configRevision: target};
+          record(receipt);
+          return receipt;
+        }));
+    }
     case 'home.sync': {
-      const summary = payload.home ? objectValue(payload.home) : undefined;
-      const synchronizedLifecycle = summary
-        ? enumValue(summary, 'lifecycle', [
-            'draft', 'shadow', 'active', 'degraded',
-          ])
-        : undefined;
-      let home = summary
-        ? this.#runtime.syncHome({
-            id: homeId,
-            name: stringValue(summary, 'name'),
-            // Active is re-applied only after the catalog and checksummed
-            // world below have passed the edge's own readiness gate.
-            lifecycle:
-              synchronizedLifecycle === 'active'
-                ? 'shadow'
-                : synchronizedLifecycle!,
-            worldRevision: numberValue(summary, 'world_revision'),
-            configRevision: numberValue(summary, 'config_revision'),
-            eventSequence: numberValue(summary, 'event_sequence'),
-          })
-        : this.#runtime.syncWorldRevision(
-            homeId,
-            numberValue(payload, 'world_revision'),
-          );
-      if (Array.isArray(payload.cameras) && Array.isArray(payload.lights)) {
-        await this.#runtime.syncCatalog(
-          homeId,
-          payload.cameras.map(objectValue),
-          payload.lights.map(objectValue),
-        );
-      }
-      const digest =
-        optionalStringValue(payload, 'snapshot_digest') ??
-        optionalStringValue(payload, 'snapshotDigest');
-      if (digest) {
-        if (!this.#worldCache || !this.#onWorldInstalled) {
-          throw new Error('Edge world snapshot cache is not configured.');
+      const authorityGeneration = this.#runtime.authorityGeneration;
+      return await this.#store.runCommand<EdgeHome>(key, homeId, ['home.sync', revision, payload], async record =>
+        this.#store.serializeWorldMutation(homeId, async () => {
+        if (authorityGeneration !== this.#runtime.authorityGeneration) {
+          throw new Error('Edge authority changed before home synchronization could start.');
         }
-        const path = await this.#worldCache.install(homeId, digest);
-        await this.#onWorldInstalled(homeId, path);
-        this.#store.setWorldDigest(homeId, digest);
-      }
-      if (synchronizedLifecycle === 'active') {
-        home = this.#runtime.setLifecycle(homeId, 'active');
-      }
-      return home;
+        const incomingHome = payload.home ? objectValue(payload.home) : undefined;
+        if (incomingHome?.id !== undefined && incomingHome.id !== homeId) {
+          throw new Error('The synchronization payload names a different property.');
+        }
+        const localHome = this.#store.home(homeId);
+        const incomingWorldRevision = numberValue(incomingHome ?? payload, 'world_revision');
+        const configRevision = incomingHome ? numberValue(incomingHome, 'config_revision') : revision;
+        if (![configRevision, incomingWorldRevision].every(value => Number.isSafeInteger(value) && value >= 0)) {
+          throw new Error('Invalid synchronization revisions.');
+        }
+        const preserveLocalConfig = localHome !== undefined && configRevision < localHome.configRevision;
+        const summary = preserveLocalConfig ? undefined : incomingHome;
+        const preserveLocalWorld = localHome !== undefined &&
+          incomingWorldRevision < localHome.worldRevision;
+        const digest = optionalStringValue(payload, 'snapshot_digest') ??
+          optionalStringValue(payload, 'snapshotDigest');
+        if (preserveLocalConfig && incomingWorldRevision <= localHome.worldRevision) {
+          // The same world revision can still supply its first verified bundle.
+          if (preserveLocalWorld || !digest || this.#store.worldDigest(homeId)) return localHome;
+        }
+        const synchronizedLifecycle = summary
+          ? enumValue(summary, 'lifecycle', [
+              'draft', 'shadow', 'active', 'degraded',
+            ])
+          : undefined;
+        let activation: PreparedWorldActivation | void = undefined;
+        let home: EdgeHome | undefined;
+        try {
+          if (digest && !preserveLocalWorld) {
+            if (!this.#worldCache || !this.#onWorldInstalled) {
+              throw new Error('Edge world snapshot cache is not configured.');
+            }
+            const path = await this.#worldCache.install(homeId, digest);
+            activation = await this.#onWorldInstalled(homeId, path);
+          }
+          const publishCatalog = !preserveLocalConfig && Array.isArray(payload.cameras) && Array.isArray(payload.lights)
+            ? await this.#runtime.prepareCatalogSync(homeId,
+              payload.cameras.map(objectValue), payload.lights.map(objectValue))
+            : undefined;
+          this.#store.transaction(() => {
+            const current = this.#store.home(homeId);
+            if (authorityGeneration !== this.#runtime.authorityGeneration) {
+              throw new Error('Edge authority changed while home synchronization was prepared.');
+            }
+            if (current?.configRevision !== localHome?.configRevision ||
+                current?.worldRevision !== localHome?.worldRevision ||
+                current?.lifecycle !== localHome?.lifecycle) {
+              throw new Error('Configuration revision conflict during home synchronization.');
+            }
+            home = summary
+            ? this.#runtime.syncHome({
+                id: homeId,
+                name: stringValue(summary, 'name'),
+                // Active is re-applied only after the catalog and checksummed
+                // world below have passed the edge's own readiness gate.
+                lifecycle:
+                  synchronizedLifecycle === 'active'
+                    ? 'shadow'
+                    : synchronizedLifecycle!,
+                worldRevision: preserveLocalWorld ? localHome.worldRevision : incomingWorldRevision,
+                configRevision,
+                eventSequence: current?.eventSequence ?? 0,
+              })
+            : this.#runtime.syncWorldRevision(
+                homeId,
+                preserveLocalWorld ? localHome.worldRevision : incomingWorldRevision,
+              );
+            publishCatalog?.();
+            if (activation?.configuration) this.#store.pruneWorldRuntime(homeId,
+              activation.configuration.zones.map((zone) => zone.id),
+              activation.configuration.sections.map((section) => section.id));
+            if (digest && !preserveLocalWorld) {
+              this.#store.setWorldDigest(homeId, digest);
+            }
+            if (synchronizedLifecycle === 'active') {
+              if (!localHome || (localHome.lifecycle !== 'shadow' && localHome.lifecycle !== 'active')) {
+                throw new Error('Shadow review is required.');
+              }
+              home = this.#runtime.setLifecycle(homeId, 'active', undefined, activation?.configuration);
+            } else if (!summary && activation) {
+              this.#runtime.assertWorldPublication(homeId, activation.configuration);
+            }
+            record(home);
+          });
+        } catch (error) {
+          await activation?.rollback();
+          throw error;
+        }
+        if (!home) throw new Error('Home synchronization did not commit.');
+        this.#runtime.homeSynchronized(homeId);
+        await activation?.commit();
+        return home;
+      }));
     }
     case 'camera.connect':
       throw new LocalPairingRequiredError(
         'Camera credentials must be entered against the local edge; cloud camera connection cannot carry them.',
       );
-    case 'camera.discover': {
-      if (this.#runtime.snapshot(homeId).home.configRevision !== revision) {
-        throw new Error('Configuration revision conflict.');
-      }
-      const result = {
-        cameras: sanitizeCameraDiscoveries(await this.#discoverCameras()),
-      };
-      this.#store.recordCommand(key, homeId, result);
-      return result;
-    }
+    case 'camera.discover':
+      return await this.#store.runCommand(key, homeId,
+        ['camera.discover', revision, payload], async () => {
+          if (this.#runtime.homeStatus(homeId).home.configRevision !== revision) {
+            throw new Error('Configuration revision conflict.');
+          }
+          return {cameras: sanitizeCameraDiscoveries(await this.#discoverCameras())};
+        });
     case 'camera.remove':
       return await this.#runtime.removeCamera(
         homeId,
@@ -196,11 +314,14 @@ export class EdgeCommandRouter {
           imageX: numberValue(point, 'image_x'),
           imageY: numberValue(point, 'image_y'),
           worldX: numberValue(point, 'world_x'),
+          ...(point.world_y === undefined ? {} : {worldY: numberValue(point, 'world_y')}),
           worldZ: numberValue(point, 'world_z'),
         };
       });
-      const forward = arrayValue(payload, 'forward_world').map(Number);
-      if (forward.length !== 3 || forward.some((value) => !Number.isFinite(value))) {
+      const forward = arrayValue(payload, 'forward_world');
+      const [x, y, z] = forward;
+      if (forward.length !== 3 || typeof x !== 'number' || typeof y !== 'number' || typeof z !== 'number' ||
+          ![x, y, z].every(Number.isFinite)) {
         throw new Error('forward_world must contain three finite numbers.');
       }
       return await this.#runtime.calibrateCamera(
@@ -208,9 +329,10 @@ export class EdgeCommandRouter {
         stringValue(payload, 'camera_id'),
         correspondences,
         numberValue(payload, 'floor_y'),
-        [forward[0]!, forward[1]!, forward[2]!],
+        [x, y, z],
         key,
         revision,
+        parseCalibrationOptions(payload),
       );
     }
     case 'camera.cloud_inference':
@@ -272,28 +394,32 @@ export class EdgeCommandRouter {
         enumValue(payload, 'mode', ['auto', 'forced_on', 'forced_off']),
         key,
       );
-    case 'occupancy.reconcile': {
-      const sectionId = stringValue(payload, 'section_id');
-      const count = numberValue(payload, 'count');
-      if (!Number.isSafeInteger(count) || count < 0) {
-        throw new Error('count must be a non-negative integer.');
-      }
-      await this.#runtime.reconcileOccupancy(homeId, sectionId, count);
-      const result = {reconciled: true, sectionId, count};
-      this.#store.recordCommand(key, homeId, result);
-      return result;
-    }
+    case 'occupancy.reconcile':
+      return await this.#store.runCommand(key, homeId,
+        ['occupancy.reconcile', revision, payload], async () => {
+          const sectionId = stringValue(payload, 'section_id');
+          const count = numberValue(payload, 'count');
+          if (!Number.isSafeInteger(count) || count < 0) {
+            throw new Error('count must be a non-negative integer.');
+          }
+          await this.#runtime.reconcileOccupancy(homeId, sectionId, count);
+          return {reconciled: true, sectionId, count};
+        });
     case 'lifecycle.set': {
-      if (this.#runtime.snapshot(homeId).home.configRevision !== revision) {
-        throw new Error('Configuration revision conflict.');
+      const acknowledged = payload.acknowledged_local_pause_revision;
+      if (acknowledged !== undefined && (typeof acknowledged !== 'number' ||
+          !Number.isSafeInteger(acknowledged) || acknowledged <= 0)) {
+        throw new Error('Invalid local pause acknowledgement.');
       }
-      const result = this.#runtime.setLifecycle(
-        homeId,
-        enumValue(payload, 'lifecycle', ['draft', 'shadow', 'active', 'degraded']),
-        revision,
-      );
-      this.#store.recordCommand(key, homeId, result);
-      return result;
+      return await this.#store.runCommand<EdgeHome>(key, homeId, ['lifecycle.set', revision, payload],
+        async record => this.#runtime.setLifecycle(
+          homeId,
+          enumValue(payload, 'lifecycle', ['draft', 'shadow', 'active', 'degraded']),
+          revision,
+          undefined,
+          {origin: 'coordinator', record,
+            ...(acknowledged === undefined ? {} : {acknowledgedLocalPauseRevision: acknowledged})},
+        ));
     }
     default:
       throw new Error(`Unsupported edge command: ${envelope.command.action}`);
@@ -301,9 +427,46 @@ export class EdgeCommandRouter {
   }
 }
 
+const configActions = new Set([
+  'camera.calibrate', 'camera.cloud_inference', 'camera.remove', 'light.add', 'light.classify', 'light.assign',
+]);
+
+/** Project both newly completed and replayed local records at the trust boundary. */
+function commandReceipt(action: string, value: unknown): Record<string, unknown> {
+  if (action === 'light.add' || action === 'light.assign' || action === 'light.classify' ||
+      action === 'light.mode' || action === 'occupancy.reconcile') return {completed: true};
+  const result = objectValue(value);
+  switch (action) {
+  case 'camera.discover': return {cameras: result.cameras};
+  case 'camera.remove': return {removed: booleanValue(result, 'removed')};
+  case 'camera.calibrate': return {
+    calibrated: booleanValue(result, 'calibrated'),
+    ...(typeof result.eyeCalibrated === 'boolean' ? {eyeCalibrated: result.eyeCalibrated} : {}),
+    ...(typeof result.reprojectionErrorPixels === 'number'
+      ? {reprojectionError: result.reprojectionErrorPixels} : {}),
+  };
+  case 'camera.cloud_inference': return {enabled: booleanValue(result, 'cloudFallbackAllowed')};
+  case 'config.reconcile': return {configRevision: numberValue(result, 'configRevision')};
+  case 'home.sync':
+  case 'lifecycle.set': return {
+    lifecycle: enumValue(result, 'lifecycle', ['draft', 'shadow', 'active', 'degraded']),
+    configRevision: numberValue(result, 'configRevision'),
+  };
+  default: throw new Error('No public receipt is defined for this command.');
+  }
+}
+
+function publicError(error: unknown): string {
+  if (error instanceof ActivationReadinessError || error instanceof LightTopologyError ||
+      error instanceof IdempotencyConflictError || error instanceof LocalPairingRequiredError) return error.message;
+  if (errorCode(error) === 'revision_conflict') return 'Configuration revision conflict.';
+  return 'The property edge could not apply the command.';
+}
+
 class LocalPairingRequiredError extends Error {}
 
 function errorCode(error: unknown): string {
+  if (error instanceof IdempotencyConflictError) return 'idempotency_conflict';
   if (error instanceof LocalPairingRequiredError) return 'local_pairing_required';
   if (error instanceof Error && /revision conflict/iu.test(error.message)) {
     return 'revision_conflict';

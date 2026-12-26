@@ -1,22 +1,16 @@
 name: Build production installers
 
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      channel:
-        description: Release channel
-        type: choice
-        options: [stable, nightly]
-        default: stable
-        required: true
-      publish:
-        description: Publish verified installers to GitHub Releases from the default branch
+      release_tag:
+        type: string
+        default: ""
+      sign_packages:
         type: boolean
         default: false
-      mobile_stores:
-        description: Optional JSON for a live store build with version and android or ios links
-        type: string
-        default: ''
+  workflow_dispatch:
+    inputs:
       sign_packages:
         description: Use configured signing and notarization secrets
         required: false
@@ -27,11 +21,16 @@ permissions:
   contents: read
 
 env:
+  # Build extra Nightly fixtures only for unsigned, non-publishing verification.
+  VERIFY_UPGRADES: ${{ github.event_name == 'workflow_dispatch' && !inputs.release_tag && !inputs.sign_packages }}
   NODE_VERSION: 24.18.0
   PNPM_VERSION: 11.5.1
-  VCPKG_COMMIT: 0878b5224d4a4968940ee296a2e7fae2d3b62983
   VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
   VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   metadata:
@@ -40,35 +39,27 @@ jobs:
     outputs:
       version: ${{ steps.package.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
       - id: package
-        shell: bash
         env:
-          CHANNEL: ${{ inputs.channel }}
-          MOBILE_STORES: ${{ inputs.mobile_stores }}
+          LUMEN_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          version=$(node -p "require('./package.json').version")
-          store_build=$(node --input-type=module -e "
-            import {mobileStores} from './scripts/mobile-stores.mjs';
-            import app from './package.json' with {type: 'json'};
-            const {MOBILE_STORES, CHANNEL} = process.env;
-            console.log(mobileStores(MOBILE_STORES, app.version, CHANNEL)?.version ?? '');
-          ")
-          if [[ -n "$store_build" ]]; then
-            version=$store_build
-          elif [[ "$CHANNEL" == nightly ]]; then
-            version="$version-nightly.$(date -u +%Y%m%d%H%M).$GITHUB_RUN_ID"
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          node --input-type=module -e "
+            import {releaseVersion} from './scripts/release.mjs';
+            import app from './package.json' with {type:'json'};
+            console.log('version=' + releaseVersion(app.version, process.env.LUMEN_RELEASE_TAG || undefined).version);
+          " >> "$GITHUB_OUTPUT"
 
   native-installers:
+    name: ${{ matrix.platform }} ${{ matrix.arch }} ${{ matrix.kind }}
     needs: metadata
     env:
       LUMEN_RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
-    name: ${{ matrix.platform }} ${{ matrix.arch }} ${{ matrix.kind }}
+      LUMEN_RELEASE_TAG: ${{ inputs.release_tag }}
+      INSTALLER: outputs/releases/${{ needs.metadata.outputs.version }}/LumenSight-${{ needs.metadata.outputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.kind }}
     strategy:
       fail-fast: false
       matrix:
@@ -107,28 +98,25 @@ jobs:
             kind: deb
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
           cache-dependency-path: |
             pnpm-lock.yaml
             guide-site/pnpm-lock.yaml
+            desktop/pnpm-lock.yaml
       - name: Install Linux build and package dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --yes \
-            autoconf \
-            autoconf-archive \
-            automake \
-            libtool \
-            libltdl-dev \
             build-essential \
+            autoconf autoconf-archive automake libtool libltdl-dev \
             libasound2-dev \
             libdbus-1-dev \
             libdecor-0-dev \
@@ -151,101 +139,65 @@ jobs:
             libxss-dev \
             libxtst-dev \
             ninja-build \
-            xvfb
+            dbus-x11 gnome-keyring libsecret-tools libgtk-3-0t64 libnss3 xvfb
       - name: Install WiX
         if: runner.os == 'Windows'
-        shell: pwsh
         run: choco install wixtoolset --no-progress --yes
+      - name: Select Xcode with C++20 thread cancellation
+        if: runner.os == 'macOS'
+        run: |
+          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          xcodebuild -version
+          printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
       - name: Install and verify desktop services
         run: pnpm install --frozen-lockfile
-      - run: pnpm test
-      - run: pnpm run typecheck
       - run: pnpm run build
+        if: runner.os != 'Linux'
+      - run: pnpm test
+        if: runner.os == 'Linux'
+      - name: Build Electron studio
+        run: |
+          pnpm --dir desktop install --frozen-lockfile
+          pnpm --dir desktop run typecheck
+          pnpm --dir desktop run build
+      - name: Typecheck rollout runner
+        run: pnpm exec tsc -p e2e/rollout/tsconfig.json --noEmit
       - name: Build and verify guide
         working-directory: guide-site
         run: pnpm install --frozen-lockfile
       - working-directory: guide-site
         run: pnpm test
-      - name: Retain the tested, single-file browser guide
+      - name: Keep the tested offline guide
         if: matrix.platform == 'linux' && matrix.arch == 'x64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: browser-guide-${{ env.LUMEN_RELEASE_VERSION }}
+          name: browser-guide-${{ needs.metadata.outputs.version }}
           path: guide-site/dist/standalone.html
           if-no-files-found: error
-      - name: Retain production Node dependencies only
-        run: pnpm prune --prod
+          retention-days: 7
+      - name: Stage desktop runtime dependencies
+        run: pnpm run stage:desktop
       - name: Stage private Node runtime
-        shell: pwsh
-        run: |
-          $nodePath = (Get-Command node).Source
-          if ($IsWindows) {
-            New-Item -ItemType Directory -Force .runtime/node
-            Copy-Item $nodePath .runtime/node/node.exe
-          } else {
-            New-Item -ItemType Directory -Force .runtime/node/bin
-            Copy-Item $nodePath .runtime/node/bin/node
-          }
-          $licenseCandidates = @(
-            (Join-Path (Split-Path $nodePath) "LICENSE")
-            (Join-Path (Split-Path (Split-Path $nodePath)) "LICENSE")
-          )
-          $license = $licenseCandidates |
-            Where-Object { Test-Path -LiteralPath $_ } |
-            Select-Object -First 1
-          if (-not $license) {
-            throw "The pinned Node distribution LICENSE was not found."
-          }
-          Copy-Item $license .runtime/node/LICENSE
-      - name: Check out the pinned vcpkg toolchain
-        uses: actions/checkout@v4
-        with:
-          repository: microsoft/vcpkg
-          ref: ${{ env.VCPKG_COMMIT }}
-          path: .vcpkg
-      - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
-        with:
-          path: .vcpkg-cache
-          key: release-vcpkg-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('vcpkg.json') }}
-      - name: Bootstrap vcpkg
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force .vcpkg-cache
-          if ($IsWindows) {
-            & "$env:VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics
-          } else {
-            & "$env:VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
-          }
+        run: bash scripts/ci/stage-node.sh
       - name: Configure production package
-        shell: pwsh
+        uses: ./.github/actions/configure-native
+        with:
+          mode: package
+          cache-prefix: release-vcpkg-${{ matrix.platform }}-${{ matrix.arch }}
         env:
           APPLE_INSTALLER_IDENTITY: ${{ secrets.APPLE_INSTALLER_IDENTITY }}
-        run: |
-          $arguments = @(
-            "-S", ".",
-            "-B", "build-package",
-            "-DCMAKE_BUILD_TYPE=Release",
-            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake",
-            "-DBUILD_TESTING=ON",
-            "-DLUMEN_BUILD_GRAPHICAL_EDITOR=ON",
-            "-DLUMEN_REQUIRE_GRAPHICAL_EDITOR=ON",
-            "-DLUMEN_ENABLE_PACKAGING=ON",
-            "-DLUMEN_RELEASE_VERSION=$env:LUMEN_RELEASE_VERSION",
-            "-DLUMEN_NODE_RUNTIME_DIR=$PWD/.runtime/node"
-          )
-          if ($IsMacOS -and '${{ inputs.sign_packages }}' -eq 'true') {
-            $arguments += "-DLUMEN_APPLE_INSTALLER_IDENTITY=$env:APPLE_INSTALLER_IDENTITY"
-          }
-          if ($IsWindows) {
-            cmake @arguments -A "${{ matrix.cmake_arch }}"
-          } else {
-            cmake @arguments -G Ninja
-          }
+          SIGN_PACKAGES: ${{ inputs.sign_packages }}
+          CMAKE_ARCH: ${{ matrix.cmake_arch }}
       - name: Build native payload
         run: >-
           cmake --build build-package --config Release
           --target lumen_checks --parallel 4
+      - name: Verify desktop services with the native session helper
+        if: runner.os != 'Linux'
+        timeout-minutes: 8
+        env:
+          LUMEN_NATIVE_ROOT: ${{ github.workspace }}/build-package
+        run: pnpm test
       - name: Verify native behavior before packaging
         run: ctest --test-dir build-package -C Release --output-on-failure
       - name: Create installer
@@ -256,24 +208,11 @@ jobs:
           -G ${{ matrix.generator }}
       - name: Sign Windows installer
         if: runner.os == 'Windows' && inputs.sign_packages
-        shell: pwsh
         env:
           SIGNING_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_BASE64 }}
           SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PASSWORD }}
         run: |
-          if (-not $env:SIGNING_CERTIFICATE_BASE64) {
-            throw "WINDOWS_SIGNING_CERTIFICATE_BASE64 is required."
-          }
-          $certificate = Join-Path $env:RUNNER_TEMP "lumensight-signing.pfx"
-          [IO.File]::WriteAllBytes(
-            $certificate,
-            [Convert]::FromBase64String($env:SIGNING_CERTIFICATE_BASE64))
-          $installer = Get-ChildItem "outputs/releases/*/*.msi" -File -Recurse |
-            Select-Object -First 1
-          & signtool sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com `
-            /f $certificate /p $env:SIGNING_CERTIFICATE_PASSWORD `
-            $installer.FullName
-          Remove-Item -LiteralPath $certificate -Force
+          bash scripts/ci/sign-msi.sh
       - name: Notarize macOS installer
         if: runner.os == 'macOS' && inputs.sign_packages
         env:
@@ -281,66 +220,67 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
-          installer="$(find outputs/releases -name '*.pkg' -type f -print -quit)"
-          xcrun notarytool submit "$installer" \
-            --apple-id "$APPLE_ID" \
-            --team-id "$APPLE_TEAM_ID" \
-            --password "$APPLE_APP_PASSWORD" \
-            --wait
+          installer=$INSTALLER
+          test -f "$installer"
+          printf '%s\n' "$APPLE_APP_PASSWORD" | xcrun notarytool store-credentials lumen-ci \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID"
+          xcrun notarytool submit "$installer" --keychain-profile lumen-ci --wait
           xcrun stapler staple "$installer"
-      - name: Install and smoke-test Windows package
-        if: runner.os == 'Windows'
-        shell: pwsh
+      - name: Install and test the desktop and renderer
+        run: bash scripts/ci/smoke-installer.sh "${{ matrix.kind }}"
+      - name: Package and exercise the extracted Electron studio
+        timeout-minutes: 12
         run: |
-          $installer = Get-ChildItem "outputs/releases/*/*.msi" -File -Recurse |
-            Select-Object -First 1
-          $result = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
-            "/i", "`"$($installer.FullName)`"", "/qn", "/norestart")
-          if ($result.ExitCode -ne 0) {
-            throw "MSI installation failed with $($result.ExitCode)."
-          }
-          $installRoot = Join-Path $env:ProgramFiles "LumenSight/Lumen"
-          if (-not (Test-Path (Join-Path $installRoot "guide/index.html"))) {
-            throw "Packaged guide is missing."
-          }
-          & (Join-Path $installRoot "native/lumen_editor_native.exe") `
-            --smoke-test --renderer=portable
-      - name: Check installed Windows services
-        if: runner.os == 'Windows'
-        shell: bash
+          pnpm run package:desktop
+          bash scripts/ci/smoke-desktop.sh
+          if [[ $RUNNER_OS == Windows ]]; then
+            MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 bash "$PWD/scripts/ci/smoke-desktop.sh"
+          fi
+      - name: Build the full studio installer
+        env:
+          SIGN_PACKAGES: ${{ inputs.sign_packages }}
+          APPLE_INSTALLER_IDENTITY: ${{ secrets.APPLE_INSTALLER_IDENTITY }}
         run: |
-          root="$PROGRAMFILES/LumenSight/Lumen"
-          "$root/runtime/node.exe" scripts/check-installation.mjs "$root" "$LUMEN_RELEASE_VERSION"
-      - name: Install and smoke-test macOS package
-        if: runner.os == 'macOS'
+          cmake -S packaging/studio -B build-studio -DLUMEN_ARCH="${{ matrix.arch }}"
+          cpack --config build-studio/CPackConfig.cmake -C Release -G "${{ matrix.generator }}"
+      - name: Sign the studio MSI
+        if: runner.os == 'Windows' && inputs.sign_packages
+        env:
+          SIGNING_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_BASE64 }}
+          SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PASSWORD }}
         run: |
-          installer="$(find outputs/releases -name '*.pkg' -type f -print -quit)"
-          sudo installer -pkg "$installer" -target /
-          bundle="/Applications/LumenSight Editor.app/Contents"
-          root="$bundle/Resources"
-          "$root/runtime/bin/node" scripts/check-installation.mjs "$root" "$LUMEN_RELEASE_VERSION"
-          SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software \
-            "$bundle/MacOS/lumen_editor_native" \
-            --smoke-test --renderer=portable
-      - name: Install and smoke-test Debian package
-        if: runner.os == 'Linux'
-        run: |
-          installer="$(find outputs/releases -name '*.deb' -type f -print -quit)"
-          sudo apt-get install --yes "$installer"
-          /opt/lumensight/runtime/bin/node scripts/check-installation.mjs /opt/lumensight "$LUMEN_RELEASE_VERSION"
-          xvfb-run -a /opt/lumensight/native/lumen_editor_native \
-            --smoke-test --renderer=portable
-      - uses: actions/upload-artifact@v4
+          installers=(outputs/desktop/LumenSight-Desktop-*.msi)
+          INSTALLER=${installers[0]} bash scripts/ci/sign-msi.sh
+      - name: Build disposable Nightly upgrade fixtures
+        if: env.VERIFY_UPGRADES == 'true'
+        run: bash scripts/ci/build-studio-upgrades.sh "${{ matrix.kind }}" "${{ matrix.arch }}"
+      - name: Install, launch and remove the full studio
+        run: bash scripts/ci/smoke-studio-installer.sh "${{ matrix.kind }}" "${{ env.VERIFY_UPGRADES == 'true' && '--upgrade' || '' }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.VERIFY_UPGRADES == 'true' && matrix.kind == 'deb'
+        with:
+          name: verification-linux-${{ matrix.arch }}
+          path: outputs/fixtures/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
+          path: outputs/desktop/LumenSight-Desktop-*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installer-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.kind }}
-          path: outputs/releases/${{ env.LUMEN_RELEASE_VERSION }}/*.${{ matrix.kind }}
+          path: ${{ env.INSTALLER }}
           if-no-files-found: error
+          retention-days: 7
 
-  rpm-installers:
-    needs: metadata
-    env:
-      LUMEN_RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
-    name: linux ${{ matrix.arch }} rpm
+  studio-rpm:
+    name: Full studio RPM / ${{ matrix.arch }}
+    needs: native-installers
     strategy:
       fail-fast: false
       matrix:
@@ -350,12 +290,60 @@ jobs:
           - runner: ubuntu-24.04-arm
             arch: arm64
     runs-on: ${{ matrix.runner }}
-    container: fedora:42
+    container: fedora:44
+    env:
+      LUMEN_RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - run: dnf install --assumeyes cmake make rpm-build tar gzip findutils util-linux
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-linux-${{ matrix.arch }}
+          path: outputs/desktop
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.VERIFY_UPGRADES == 'true'
+        with:
+          name: verification-linux-${{ matrix.arch }}
+          path: outputs/fixtures
+      - name: Package the tested Linux payload and verify Fedora installation and removal
+        run: |
+          tar -xzf outputs/desktop/LumenSight-Desktop-*.tar.gz -C outputs/desktop
+          cmake -S packaging/studio -B build-studio -DLUMEN_ARCH="${{ matrix.arch }}"
+          cpack --config build-studio/CPackConfig.cmake -C Release -G RPM
+          if [[ $VERIFY_UPGRADES == true ]]; then
+            bash scripts/ci/build-studio-upgrades.sh rpm "${{ matrix.arch }}"
+          fi
+          bash scripts/ci/smoke-studio-installer.sh rpm "${{ env.VERIFY_UPGRADES == 'true' && '--upgrade' || '' }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-linux-${{ matrix.arch }}-rpm
+          path: outputs/desktop/LumenSight-Desktop-*.rpm
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  rpm-installers:
+    name: linux ${{ matrix.arch }} rpm
+    needs: metadata
+    env:
+      LUMEN_RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+      LUMEN_RELEASE_TAG: ${{ inputs.release_tag }}
+      INSTALLER: outputs/releases/${{ needs.metadata.outputs.version }}/LumenSight-${{ needs.metadata.outputs.version }}-linux-${{ matrix.arch }}.rpm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    container: fedora:44
     steps:
       - name: Install Fedora build dependencies
         run: |
           dnf install --assumeyes \
-            autoconf automake libtool libtool-ltdl-devel autoconf-archive \
+            autoconf autoconf-archive automake libtool libtool-ltdl-devel \
             alsa-lib-devel \
             cmake \
             curl \
@@ -388,95 +376,72 @@ jobs:
             unzip \
             wayland-devel \
             which \
-            xorg-x11-server-Xvfb \
+            dbus-daemon gnome-keyring xorg-x11-server-Xvfb \
             zip
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The Fedora image does not provide npm for the pnpm installer.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-          cache-dependency-path: |
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+          cache: true
+          cache_dependency_path: |
             pnpm-lock.yaml
             guide-site/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
-      - run: pnpm run typecheck
-      - run: pnpm run build
+      - name: Typecheck rollout runner
+        run: pnpm exec tsc -p e2e/rollout/tsconfig.json --noEmit
       - working-directory: guide-site
         run: pnpm install --frozen-lockfile
       - working-directory: guide-site
         run: pnpm test
-      - run: pnpm prune --prod
+      - run: pnpm run stage:desktop
       - name: Stage private Node runtime
         run: |
-          mkdir -p .runtime/node/bin .vcpkg-cache
-          node_path="$(command -v node)"
-          cp "$node_path" .runtime/node/bin/node
-          node_license="$(dirname "$(dirname "$node_path")")/LICENSE"
-          test -f "$node_license"
-          cp "$node_license" .runtime/node/LICENSE
-      - name: Check out the pinned vcpkg toolchain
-        uses: actions/checkout@v4
+          bash scripts/ci/stage-node.sh
+      - name: Configure RPM
+        uses: ./.github/actions/configure-native
         with:
-          repository: microsoft/vcpkg
-          ref: ${{ env.VCPKG_COMMIT }}
-          path: .vcpkg
-      - uses: actions/cache@v4
-        with:
-          path: .vcpkg-cache
-          key: release-vcpkg-linux-rpm-${{ matrix.arch }}-${{ hashFiles('vcpkg.json') }}
+          mode: package
+          cache-prefix: release-vcpkg-linux-rpm-${{ matrix.arch }}
       - name: Build native package payload
         run: |
-          .vcpkg/bootstrap-vcpkg.sh -disableMetrics
-          cmake -S . -B build-package -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
-            -DBUILD_TESTING=ON \
-            -DLUMEN_BUILD_GRAPHICAL_EDITOR=ON \
-            -DLUMEN_REQUIRE_GRAPHICAL_EDITOR=ON \
-            -DLUMEN_ENABLE_PACKAGING=ON \
-            -DLUMEN_RELEASE_VERSION="$LUMEN_RELEASE_VERSION" \
-            -DLUMEN_NODE_RUNTIME_DIR="$PWD/.runtime/node"
           cmake --build build-package --target lumen_checks --parallel 4
           ctest --test-dir build-package -C Release --output-on-failure
           cpack --config build-package/CPackConfig.cmake -C Release -G RPM
       - name: Install and smoke-test RPM
-        run: |
-          installer="$(find outputs/releases -name '*.rpm' -type f -print -quit)"
-          dnf install --assumeyes "$installer"
-          /opt/lumensight/runtime/bin/node scripts/check-installation.mjs /opt/lumensight "$LUMEN_RELEASE_VERSION"
-          xvfb-run -a /opt/lumensight/native/lumen_editor_native \
-            --smoke-test --renderer=portable
-      - uses: actions/upload-artifact@v4
+        run: bash scripts/ci/smoke-installer.sh rpm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installer-linux-${{ matrix.arch }}-rpm
-          path: outputs/releases/${{ env.LUMEN_RELEASE_VERSION }}/*.rpm
+          path: ${{ env.INSTALLER }}
           if-no-files-found: error
+          retention-days: 7
 
   update-feed:
     name: Assemble local update feed
     needs: [metadata, native-installers, rpm-installers]
     runs-on: ubuntu-latest
     env:
-      RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
       LUMEN_RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: installer-*
-          path: outputs/releases/${{ env.RELEASE_VERSION }}
+          path: outputs/releases/${{ env.LUMEN_RELEASE_VERSION }}
           merge-multiple: true
       - name: Validate and publish all installers
         run: >-
           node scripts/publish-local-feed.mjs
-          --input outputs/releases/${{ env.RELEASE_VERSION }}
+          --input outputs/releases/${{ env.LUMEN_RELEASE_VERSION }}
           --feed outputs/update-feed
           --require-complete
       - name: Verify manifest is written last and complete
@@ -486,48 +451,15 @@ jobs:
             const manifest = JSON.parse(await readFile(
               'outputs/update-feed/manifest.json', 'utf8'));
             const release = manifest.releases.find(
-              ({version}) => version === process.env.RELEASE_VERSION);
+              ({version}) => version === process.env.LUMEN_RELEASE_VERSION);
             if (manifest.schemaVersion !== 1 || release?.artifacts.length !== 8) {
               throw new Error('Expected a schema-v1 feed with eight artifacts.');
             }
           "
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LumenSight-${{ env.RELEASE_VERSION }}-update-feed
-          path: outputs/update-feed
-          if-no-files-found: error
-
-  publish:
-    if: inputs.publish && github.ref_name == github.event.repository.default_branch
-    name: Publish verified native installers
-    needs: [metadata, update-feed]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      LUMEN_RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
-      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-      RELEASE_CHANNEL: ${{ inputs.channel }}
-      SIGNED_PACKAGES: ${{ inputs.sign_packages }}
-      MOBILE_STORES: ${{ inputs.mobile_stores }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: LumenSight-${{ env.LUMEN_RELEASE_VERSION }}-update-feed
-          path: feed
-      - uses: actions/download-artifact@v4
-        with:
-          name: browser-guide-${{ env.LUMEN_RELEASE_VERSION }}
-          path: guide-site/dist
-      - name: Verify release files and prepare platform links
-        run: node scripts/release-notes.mjs
-      - name: Publish from the reviewed commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/publish-release.sh
+          path: outputs/update-feed
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error

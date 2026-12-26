@@ -18,3 +18,32 @@ at 1s expect patch=committed revision=1
 
 at 2s undo_patch
 at 2s expect revision=0
+
+# A collapsed structural outline must not become an infinite spatial blocker.
+at 3s patch id=collapsed confidence=0.99 frames=30 span=3s viewpoints=2 \
+    edit_kind=surface polygon=0,0,0;0,0,0;0,0,0 normal=0,0,1
+at 3s expect patch=rejected revision=0
+
+# Concave outlines retain their occupied arms and their clear notch.
+at 4s patch id=concave confidence=0.99 frames=30 span=3s viewpoints=2 \
+    edit_kind=surface polygon=0,0,0;3,0,0;3,1,0;1,1,0;1,3,0;0,3,0 normal=0,0,1
+at 4s expect patch=committed revision=1
+at 4s editor_occlusion_probe start=0.5,2,-1 end=0.5,2,1
+at 4s expect editor_frontmost=concave
+at 4100ms editor_occlusion_probe start=2,2,-1 end=2,2,1
+at 4100ms expect editor_frontmost=-
+
+# Ordinary editor undo/redo and reconstruction undo share the same history.
+at 5s patch id=another confidence=0.97 frames=30 span=3s viewpoints=2 metric_depth=false pose_stable=true edits=1
+at 5s expect patch=committed revision=2
+at 6s editor_undo
+at 6s expect revision=1
+at 7s undo_patch
+at 7s expect patch=undone revision=0
+at 8s editor_redo
+at 9s editor_redo
+at 9s expect revision=2
+at 10s undo_patch
+at 10s expect patch=undone revision=1
+at 11s undo_patch
+at 11s expect patch=undone revision=0

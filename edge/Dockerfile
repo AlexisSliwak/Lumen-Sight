@@ -2,11 +2,12 @@
 FROM node:24-bookworm-slim AS node-build
 WORKDIR /src/edge
 RUN corepack enable && corepack prepare pnpm@11.5.1 --activate
-COPY packaging/patches/ /src/packaging/patches/
+COPY packaging/patches/onnxruntime-node-1.21.1.patch /src/packaging/patches/onnxruntime-node-1.21.1.patch
 COPY edge/package.json edge/pnpm-lock.yaml edge/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY edge/ ./
-RUN pnpm run build && pnpm prune --prod
+COPY scripts/stage-inference-runtime.sh /src/
+RUN pnpm run build && pnpm prune --prod && bash /src/stage-inference-runtime.sh
 
 FROM debian:bookworm-slim AS native-build
 RUN apt-get update \
@@ -15,18 +16,25 @@ RUN apt-get update \
 WORKDIR /src
 COPY CMakeLists.txt package.json ./
 COPY guide-site/package.json ./guide-site/package.json
-COPY include ./include
-COPY src ./src
+# Keep Studio, graphics and simulator edits out of the controller's build cache.
+COPY include/lumen/engine.hpp include/lumen/math.hpp include/lumen/model.hpp \
+     include/lumen/protocol.hpp include/lumen/reconstruction.hpp include/lumen/world.hpp ./include/lumen/
+COPY src/detail/filesystem_path.hpp src/detail/json.hpp src/detail/project_file_lock.hpp \
+     src/detail/read_file.hpp src/detail/sight_geometry.hpp src/detail/sight_json.hpp \
+     src/detail/surface_intersection.hpp ./src/detail/
+COPY src/engine.cpp src/protocol.cpp src/reconstruction.cpp src/voxel_grid.cpp \
+     src/world.cpp src/edge_oracle_main.cpp src/reconstruct_main.cpp ./src/
 RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DLUMEN_EDGE_TOOLS_ONLY=ON \
       -DLUMEN_BUILD_GRAPHICAL_EDITOR=OFF \
       -DBUILD_TESTING=OFF \
-    && cmake --build build --target lumen_edge_oracle lumen_reconstruct
+    && cmake --build build --target lumen_edge_oracle lumen_reconstruct --parallel 2
 
-# Keep npm and its build-only dependencies out of the deployed image.
 FROM debian:bookworm-slim AS runtime
 COPY --from=node-build /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-build /usr/local/LICENSE /usr/share/doc/node/LICENSE
 RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends libstdc++6 libatomic1 ffmpeg ca-certificates unzip \
     && rm -rf /var/lib/apt/lists/* \
     && node --version \
@@ -50,5 +58,5 @@ ENV NODE_ENV=production \
 EXPOSE 7341
 USER lumen
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-  CMD NODE_TLS_REJECT_UNAUTHORIZED=0 node -e "fetch((process.env.LUMEN_EDGE_TLS_CERT_PATH?'https':'http')+'://127.0.0.1:'+(process.env.LUMEN_EDGE_PORT||'7341')+'/health/live').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
+  CMD ["node", "edge/dist/health.js"]
 CMD ["node", "edge/dist/main.js"]

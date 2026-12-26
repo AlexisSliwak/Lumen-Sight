@@ -66,6 +66,9 @@ export class HomeAssistantSupervisor
   #configuration: StoredHomeAssistantConfiguration | undefined;
   #client: HomeAssistantConnection | undefined;
   #generation = 0;
+  #lifecycle = 0;
+  #configurationTail: Promise<void> = Promise.resolve();
+  readonly #candidates = new Map<HomeAssistantConnection, AbortController>();
   #attempt = 0;
   #state: HomeAssistantConnectionState = 'unconfigured';
   #connecting = false;
@@ -95,7 +98,8 @@ export class HomeAssistantSupervisor
   }
 
   get connected(): boolean {
-    return this.#client?.connected ?? false;
+    // The WebSocket opens before authentication and state subscription finish.
+    return this.#state === 'online' && this.#client?.connected === true;
   }
 
   status(): HomeAssistantStatus {
@@ -114,6 +118,12 @@ export class HomeAssistantSupervisor
   }
 
   stop(): void {
+    this.#lifecycle += 1;
+    for (const [candidate, controller] of this.#candidates) {
+      controller.abort();
+      candidate.disconnect();
+    }
+    this.#candidates.clear();
     this.#stopped = true;
     this.#connecting = false;
     clearTimeout(this.#timer);
@@ -137,14 +147,41 @@ export class HomeAssistantSupervisor
     configuration: StoredHomeAssistantConfiguration,
   ): Promise<HomeAssistantStatus> {
     const validated = validateHomeAssistantConfiguration(configuration);
+    const lifecycle = this.#lifecycle;
+    // A secret publication and its transport installation form one ordered
+    // operation, including asynchronous cleanup after the file rename.
+    const operation = this.#configurationTail.then(() => this.#configure(validated, lifecycle));
+    this.#configurationTail = operation.then(() => {}, () => {});
+    return await operation;
+  }
+
+  async #configure(
+    validated: StoredHomeAssistantConfiguration,
+    lifecycle: number,
+  ): Promise<HomeAssistantStatus> {
+    if (lifecycle !== this.#lifecycle) {
+      throw new Error('Home Assistant configuration was interrupted by shutdown.');
+    }
     const candidate = this.#clientFactory(validated);
+    const controller = new AbortController();
+    this.#candidates.set(candidate, controller);
+    const requireCurrentLifecycle = (): void => {
+      if (lifecycle !== this.#lifecycle) {
+        throw new Error('Home Assistant configuration was interrupted by shutdown.');
+      }
+    };
     try {
-      await candidate.connect();
+      await candidate.connect(controller.signal);
+      requireCurrentLifecycle();
       await candidate.lightCandidates();
+      requireCurrentLifecycle();
       await saveHomeAssistantConfiguration(this.#secrets, validated);
+      requireCurrentLifecycle();
     } catch (error) {
       candidate.disconnect();
       throw error;
+    } finally {
+      this.#candidates.delete(candidate);
     }
 
     clearTimeout(this.#timer);
@@ -153,8 +190,15 @@ export class HomeAssistantSupervisor
     this.#attempt = 0;
     this.#connecting = false;
     this.#install(candidate);
-    this.#state = 'online';
-    this.emit('connected');
+    if (candidate.connected) {
+      this.#state = 'online';
+      this.emit('connected');
+    } else {
+      // Validation succeeded, but the transport may close during secret publication.
+      this.#state = 'degraded';
+      this.emit('disconnected');
+      this.#scheduleReconnect();
+    }
     return this.status();
   }
 
@@ -169,6 +213,7 @@ export class HomeAssistantSupervisor
     if (!this.#client || !this.#configuration) {
       throw new Error('Home Assistant is not configured on this edge.');
     }
+    if (!this.connected) throw new Error('Home Assistant is not ready for commands.');
     return await this.#client.setLight(entityId, on);
   }
 
@@ -188,6 +233,7 @@ export class HomeAssistantSupervisor
     void client.connect()
       .then(() => {
         if (client !== this.#client || this.#stopped) return;
+        if (!client.connected) throw new Error('Home Assistant disconnected during setup.');
         this.#attempt = 0;
         this.#state = 'online';
         this.emit('connected');
@@ -204,6 +250,7 @@ export class HomeAssistantSupervisor
           );
           return;
         }
+        client.disconnect();
         this.#state = 'degraded';
         this.emit(
           'diagnostic',
@@ -231,6 +278,7 @@ export class HomeAssistantSupervisor
     });
     client.on('disconnected', () => {
       if (generation !== this.#generation || this.#stopped) return;
+      if (this.#state === 'auth_error') return;
       this.#state = 'degraded';
       this.emit('disconnected');
       this.#scheduleReconnect();

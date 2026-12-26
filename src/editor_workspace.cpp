@@ -105,11 +105,11 @@ private:
         constexpr auto bundledNode = "runtime/bin/node";
 #endif
         std::string node = detail::pathToUtf8(root / bundledNode);
-        auto script = root / "app/dist/desktop/desktop-service.js";
+        auto script = root / "app/dist/cli/desktop-service.js";
 #ifdef LUMEN_DESKTOP_SOURCE_ROOT
         if (!std::filesystem::is_regular_file(script)) {
             node = LUMEN_DESKTOP_DEV_NODE;
-            script = std::filesystem::path(reinterpret_cast<const char8_t*>(LUMEN_DESKTOP_SOURCE_ROOT)) / "dist/desktop/desktop-service.js";
+            script = std::filesystem::path(reinterpret_cast<const char8_t*>(LUMEN_DESKTOP_SOURCE_ROOT)) / "dist/cli/desktop-service.js";
         }
 #endif
         if (!std::filesystem::is_regular_file(script))
@@ -146,7 +146,6 @@ struct DesktopWorkspace::State {
     bool launched{};
     bool refreshing{};
     std::optional<std::string> queued;
-    std::optional<JsonValue> submitted;
     Clock::time_point refreshAt{};
     std::string backgroundError;
     bool visible{};
@@ -157,16 +156,42 @@ struct DesktopWorkspace::State {
     std::string currentSection;
     std::string error;
     std::optional<JsonValue> form;
+    std::optional<JsonValue> retry;
     using Inputs = std::map<std::string, std::vector<char>>;
     Inputs values;
     Inputs signIn;
     bool started{};
     bool openForm{};
-    // Join before destroying any state the pipe worker can touch.
+    bool dismissModal{};
+    bool leftWhileBusy{};
+    std::optional<Clock::time_point> setupDeadline;
+
+    // Join before destroying any state the service worker can touch.
     std::jthread worker;
 
-    void send(const std::string& key, const std::string& target = "", bool inlineLogin = false,
-              bool background = false) {
+    // Keep editable text only for the action currently awaiting a response.
+    // Secret buffers are cleared before the background worker starts.
+    void prepareRetry(const JsonValue* inlineLogin) {
+        if (inlineLogin) {
+            clearForm();
+        } else {
+            wipe(signIn);
+            if (!form || list(*form, "fields").empty()) {
+                clearForm();
+                return;
+            }
+        }
+        const auto& action = inlineLogin ? *inlineLogin : *form;
+        auto& inputs = inlineLogin ? signIn : values;
+        for (const auto& field : list(action, "fields")) {
+            if (str(field, "kind") != "secret") continue;
+            const auto input = inputs.find(str(field, "key"));
+            if (input != inputs.end()) std::fill(input->second.begin(), input->second.end(), '\0');
+        }
+    }
+
+    void send(const std::string& key, const std::string& target = "",
+              const JsonValue* inlineLogin = nullptr, bool background = false) {
         if (result.valid() && (background || !refreshing || queued)) return;
         std::string request = "{\"key\":" + quoteJsonString(key) + ",\"target\":" + quoteJsonString(target)
             + ",\"home\":" + quoteJsonString(home) + ",\"fields\":{";
@@ -178,20 +203,12 @@ struct DesktopWorkspace::State {
         }
         request += "}}\n";
         if (!background) {
-            submitted = std::exchange(form, std::nullopt);
-            // Keep editable fields after a rejected request, never credentials.
-            if (submitted) {
-                for (const auto& f : list(*submitted, "fields")) {
-                    if (str(f, "kind") == "secret") eraseInput(values, str(f, "key"));
-                }
-            }
-            if (inlineLogin) {
-                eraseInput(signIn, "password");
-                eraseInput(signIn, "code");
-            } else if (!submitted) wipe(signIn);
+            leftWhileBusy = false;
+            prepareRetry(inlineLogin);
+            retry.reset();
             error.clear();
         }
-        // A click during an automatic refresh must not disappear or disturb a text field.
+        // One explicit action may follow a background read. Never replay it on failure.
         if (result.valid()) {
             queued = std::move(request);
             return;
@@ -210,72 +227,124 @@ struct DesktopWorkspace::State {
         });
     }
 
-    void poll() {
-        if (!result.valid() || result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-        try {
-            auto response = result.get();
-            if (const auto* preferences = member(response, "settings")) {
-                settings = *preferences;
-                refreshAt = Clock::now() + (flag(settings, "checking")
-                    ? std::chrono::seconds(1) : std::chrono::seconds(30));
-            }
-            if (flag(response, "background")) {
-                if (const auto* live = member(response, "live"); str(page, "title") == "Live status"
-                    && live && live->object() && page.object()) {
-                    for (const auto& [name, value] : *live->object()) page.object()->insert_or_assign(name, value);
-                }
-                if (const auto* rows = member(response, "settingsRows"); str(page, "title") == "Settings"
-                    && rows && rows->array() && page.object()) {
-                    page.object()->insert_or_assign("rows", *rows);
-                }
-                if (queued) {
-                    auto next = std::move(*queued);
-                    queued.reset();
-                    dispatch(std::move(next), false);
-                }
-                return;
-            }
-            if (flag(response, "failed") && !str(page, "title").empty()
-                && str(response, "home") == home && flag(response, "signedIn") == flag(page, "signedIn")) {
-                error = str(response, "description");
-                if (submitted && !list(*submitted, "fields").empty()) {
-                    form = std::exchange(submitted, std::nullopt);
-                    openForm = true;
-                } else {
-                    submitted.reset();
-                    wipe(values);
-                }
-            } else {
-                submitted.reset();
-                wipe(signIn);
-                wipe(values);
-                const auto previous = str(page, "title");
-                page = std::move(response);
-                if (str(page, "title") != previous) filter.fill(0);
-                home = str(page, "home");
-                for (const auto& nav : list(page, "navigation")) {
-                    if (str(page, "title") == str(nav, "label")) currentSection = str(nav, "key");
-                }
-                if (!home.empty() && currentSection == "homes") currentSection = "overview";
-            }
-        } catch (const std::exception& failure) {
-            queued.reset();
-            submitted.reset();
-            clearForm();
-            error = failure.what();
-            backgroundError = error;
-            page = {};
-            home.clear();
-            currentSection.clear();
-        }
-    }
-    static void eraseInput(Inputs& inputs, const std::string& name) {
-        auto it = inputs.find(name);
-        if (it == inputs.end()) return;
-        std::fill(it->second.begin(), it->second.end(), '\0');
-        inputs.erase(it);
+    void dropQueued() {
+        if (queued) std::fill(queued->begin(), queued->end(), '\0');
+        queued.reset();
     }
 
+    void receive(JsonValue response) {
+        if (const auto* preferences = member(response, "settings")) {
+            settings = *preferences;
+            refreshAt = Clock::now() + (flag(settings, "checking")
+                ? std::chrono::seconds(1) : std::chrono::seconds(30));
+        }
+        if (flag(response, "background")) {
+            if (const auto* live = member(response, "live"); str(page, "title") == "Live status"
+                && live && live->object() && page.object()
+                && (str(*live, "home").empty() || str(*live, "home") == home)) {
+                for (const auto& [name, value] : *live->object()) page.object()->insert_or_assign(name, value);
+            }
+            if (const auto* rows = member(response, "settingsRows"); str(page, "title") == "Settings"
+                && rows && rows->array() && page.object()) {
+                page.object()->insert_or_assign("rows", *rows);
+            }
+            if (queued) {
+                auto next = std::move(*queued);
+                queued.reset();
+                dispatch(std::move(next), false);
+            }
+            return;
+        }
+        dropQueued();
+        if (refreshing) {
+            // A confirmed access loss replaces Live status with a foreground page.
+            // A form opened while the read was in flight belongs to the old home.
+            dismissModal = form.has_value() && !openForm;
+            retry.reset();
+            error.clear();
+            currentSection.clear();
+        }
+        const auto revision = [](const JsonValue& value) -> std::optional<double> {
+            const auto* field = member(value, "revision");
+            const auto* number = field ? std::get_if<double>(&field->value) : nullptr;
+            return number ? std::optional{*number} : std::nullopt;
+        };
+        if (flag(response, "failed") && !str(page, "title").empty()
+            && str(response, "home") == home && flag(response, "signedIn") == flag(page, "signedIn")
+            && str(response, "endpoint") == str(page, "endpoint")
+            && str(response, "role") == str(page, "role") && revision(response) == revision(page)) {
+            error = str(response, "description");
+            if (const auto* action = member(response, "retry")) retry = *action;
+            openForm = form.has_value();
+            return;
+        }
+        clearForm();
+        wipe(signIn);
+        if (str(page, "title") != str(response, "title")) filter.fill(0);
+        page = std::move(response);
+        setupDeadline.reset();
+        if (const auto* field = member(page, "expiresAtMs")) {
+            // Translate the server deadline once, then limit private display time monotonically.
+            const auto* until = std::get_if<double>(&field->value);
+            const std::chrono::duration<double, std::milli> now = std::chrono::system_clock::now().time_since_epoch();
+            const auto remaining = std::clamp(until ? *until - now.count() : 0.0, 0.0, 600'000.0);
+            setupDeadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(remaining));
+            if (leftWhileBusy) closeSetup();
+        }
+        home = str(page, "home");
+        for (const auto& nav : list(page, "navigation")) {
+            if (str(page, "title") == str(nav, "label")) currentSection = str(nav, "key");
+        }
+        if (str(page, "title") == "Account") currentSection = "account";
+        if (str(page, "title") == "Properties") currentSection = "homes";
+        if (!home.empty() && currentSection == "homes") currentSection = "overview";
+    }
+
+    void closeSetup() {
+        if (!setupDeadline) return;
+        setupDeadline.reset();
+        dismissModal = form.has_value() && !openForm;
+        clearForm();
+        auto& content = *page.object();
+        content.erase("actions");
+        content.erase("expiresAtMs");
+        content["title"].value = std::string("Replacement setup closed");
+        content["description"].value = std::string(
+            "Wait for any pending confirmation. To start again, open Account and choose Account details.");
+    }
+
+    void leaveWorkspace() {
+        visible = false;
+        leftWhileBusy = result.valid();
+        closeSetup();
+        clearForm();
+        wipe(signIn);
+    }
+
+    void poll() {
+        if (result.valid() && result.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            try {
+                receive(result.get());
+            } catch (const std::exception& failure) {
+                if (queued && form) openForm = true;
+                dropQueued();
+                if (refreshing) {
+                    backgroundError = failure.what();
+                    nextLiveRefresh = Clock::now() + std::chrono::seconds(10);
+                    if (setupDeadline && Clock::now() >= *setupDeadline) closeSetup();
+                    return;
+                }
+                clearForm();
+                wipe(signIn);
+                error = failure.what();
+                setupDeadline.reset();
+                page = {};
+                home.clear();
+                currentSection.clear();
+            }
+        }
+        if (setupDeadline && Clock::now() >= *setupDeadline) closeSetup();
+    }
     static void wipe(Inputs& inputs) {
         for (auto& item : inputs) std::fill(item.second.begin(), item.second.end(), '\0');
         inputs.clear();
@@ -283,6 +352,7 @@ struct DesktopWorkspace::State {
     void clearForm() {
         wipe(values);
         form.reset();
+        openForm = false;
     }
 
     void choose(const JsonValue& a) {
@@ -291,6 +361,7 @@ struct DesktopWorkspace::State {
             return;
         }
         clearForm();
+        wipe(signIn);
         error.clear();
         form = a;
         openForm = true;
@@ -326,7 +397,7 @@ struct DesktopWorkspace::State {
             }
             const auto kind = str(f, "kind");
             ImGui::PushID(key.c_str());
-            if (kind != "toggle") paragraph(str(f, "label"));
+            if (kind != "toggle") ImGui::TextUnformatted(str(f, "label").c_str());
             ImGui::SetNextItemWidth(width);
             if (kind == "toggle") {
                 bool checked = std::string_view(buffer.data()) == "Yes";
@@ -356,7 +427,14 @@ struct DesktopWorkspace::State {
     }
 
     void dialog(float scale) {
-        if (!form) return;
+        if (dismissModal) {
+            dismissModal = false;
+            if (ImGui::BeginPopupModal("###workspace-form")) {
+                ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+            }
+        }
+        if (!form || (result.valid() && (!refreshing || queued))) return;
         const auto title = str(*form, "label");
         const auto popup = title + "###workspace-form";
         const char* id = popup.c_str();
@@ -364,13 +442,12 @@ struct DesktopWorkspace::State {
         ImGui::SetNextWindowSize({460 * scale, 0}, ImGuiCond_Appearing);
         ImGui::SetNextWindowSizeConstraints({0, 0}, {ImGui::GetMainViewport()->WorkSize.x, ImGui::GetMainViewport()->WorkSize.y * 0.90F});
         if (!ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
-        paragraph(error);
         paragraph(str(*form, "confirm"));
+        paragraph(error);
         const bool valid = drawFields(*form, values, scale, -1);
         ImGui::Spacing();
         ImGui::BeginDisabled(!valid);
-        const auto submitLabel = str(*form, "submit");
-        const bool submit = ImGui::Button(submitLabel.empty() ? title.c_str() : submitLabel.c_str());
+        const bool submit = ImGui::Button(title.c_str());
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button("Cancel")) { clearForm(); ImGui::CloseCurrentPopup(); }
@@ -383,20 +460,24 @@ struct DesktopWorkspace::State {
         ImGui::EndPopup();
     }
 
+    [[nodiscard]] bool liveRefreshDue() const {
+        return visible && !result.valid() && !form && str(page, "title") == "Live status"
+            && Clock::now() >= nextLiveRefresh;
+    }
+
     bool notices(float scale) {
         poll();
         if (!launched && !result.valid()) {
             launched = true;
-            send("launch", "", false, true);
+            send("launch", "", nullptr, true);
         }
         if (!result.valid() && backgroundError.empty() &&
             (flag(settings, "checking") || flag(settings, "automatic")) && Clock::now() >= refreshAt) {
-            send("notice", "", false, true);
+            send("notice", "", nullptr, true);
         }
-        if (visible && !result.valid() && !form && str(page, "title") == "Live status" &&
-            Clock::now() >= nextLiveRefresh) {
+        if (liveRefreshDue()) {
             nextLiveRefresh = Clock::now() + std::chrono::seconds(2);
-            send("notice", "", false, true);
+            send("notice", "", nullptr, true);
         }
         const bool ask = flag(settings, "ask");
         if (visible && !ask && str(page, "title") == "Settings") return false;
@@ -420,9 +501,9 @@ struct DesktopWorkspace::State {
             paragraph("Check " + str(settings, "source") +
                 " at launch and daily while open. You choose when to install. Change this in Settings.");
             ImGui::Spacing();
-            if (editor_ui::primaryButton("Allow checks")) send("allow", "", false, true);
+            if (editor_ui::primaryButton("Allow checks")) send("allow", "", nullptr, true);
             ImGui::SameLine();
-            if (ImGui::Button("Only check manually")) send("decline", "", false, true);
+            if (ImGui::Button("Only check manually")) send("decline", "", nullptr, true);
         } else {
             if (editor_ui::primaryButton("Review update")) {
                 started = true;
@@ -431,7 +512,7 @@ struct DesktopWorkspace::State {
             }
             if (!notice.empty()) {
                 ImGui::SameLine();
-                if (ImGui::Button("Dismiss")) send("dismiss", "", false, true);
+                if (ImGui::Button("Dismiss")) send("dismiss", "", nullptr, true);
             }
         }
         ImGui::EndDisabled();
@@ -569,9 +650,9 @@ struct DesktopWorkspace::State {
         ImGui::PopStyleVar();
     }
 
-    bool draw(float scale) {
+    bool draw(float scale, bool resumeLayout, bool connect) {
         poll();
-        if (!started && !result.valid()) { started = true; send("start"); }
+        if (!started && !result.valid() && connect) { started = true; send("start"); }
         visible = true;
         const bool busy = result.valid() && (!refreshing || queued);
         const auto* viewport = ImGui::GetMainViewport();
@@ -607,10 +688,9 @@ struct DesktopWorkspace::State {
         ImGui::Separator();
         ImGui::Spacing();
         ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), ImGui::GetWindowHeight() - 70 * scale));
-        const bool local = ImGui::Button("Back to editor", {-1, 38 * scale});
+        const bool local = ImGui::Button(resumeLayout ? "Resume local layout" : "Open local editor", {-1, 38 * scale});
         if (local) {
-            visible = false;
-            wipe(signIn);
+            leaveWorkspace();
             if (str(page, "title") == "Live status") send("overview");
         }
         ImGui::EndChild();
@@ -625,7 +705,7 @@ struct DesktopWorkspace::State {
         const auto login = std::find_if(buttons.begin(), buttons.end(), [](const JsonValue& a) { return str(a, "key") == "login"; });
         if (!str(page, "homeName").empty()) ImGui::TextDisabled("%s", str(page, "homeName").c_str());
         auto title = str(page, "title");
-        if (title.empty()) title = "Home controls";
+        if (title.empty()) title = "Workspace";
         if (login != buttons.end()) title = "Sign in";
         ImGui::PushFont(nullptr, 30.0F);
         ImGui::TextUnformatted(title.c_str());
@@ -645,7 +725,9 @@ struct DesktopWorkspace::State {
         if (!error.empty()) {
             paragraph(error);
             if (str(page, "title").empty() && ImGui::Button("Retry connection")) send("start");
+            if (retry && ImGui::Button(str(*retry, "label").c_str())) choose(*retry);
         }
+        if (!backgroundError.empty()) paragraph(backgroundError);
         const auto* telemetry = member(page, "telemetry");
         if (!telemetry) {
             paragraph(str(page, "description"));
@@ -657,7 +739,7 @@ struct DesktopWorkspace::State {
             const bool valid = drawFields(*login, signIn, scale, width);
             ImGui::BeginDisabled(!valid);
             ImGui::Spacing();
-            if (editor_ui::primaryButton("Sign in")) send("login", "", true);
+            if (editor_ui::primaryButton("Sign in")) send("login", "", &*login);
             ImGui::EndDisabled();
             ImGui::Spacing();
         }
@@ -726,10 +808,118 @@ struct DesktopWorkspace::State {
     }
 };
 
+bool DesktopWorkspace::checkFormRecovery() {
+    const auto parse = [](const char* json) { return detail::JsonParser(json).parse(); };
+    const auto page = parse(R"({"title":"Cameras","endpoint":"local","signedIn":true,"home":"a","role":"owner","revision":2})");
+    const auto failure = parse(R"({"failed":true,"description":"Check point 3","endpoint":"local","signedIn":true,"home":"a","role":"owner","revision":2})");
+    const auto action = parse(R"({"key":"calibrate","target":"iris","fields":[{"key":"points","kind":"multiline"},{"key":"token","kind":"secret"}]})");
+    State state;
+    const auto submit = [&] {
+        state.receive(page);
+        state.choose(action);
+        state.openForm = false;
+        state.values["points"] = {'1', '\n', '2', '\0'};
+        state.values["token"] = {'x', '\0'};
+        state.prepareRetry(nullptr);
+    };
+    submit();
+    if (state.values.at("token").front()) return false;
+    state.receive(failure);
+    if (!state.openForm || !state.form || str(*state.form, "target") != "iris"
+        || state.error != "Check point 3" || std::string_view(state.values.at("points").data()) != "1\n2") return false;
+    state.clearForm();
+    if (state.form || state.openForm || !state.values.empty()) return false;
+    submit();
+    state.receive(page);
+    if (state.form || state.openForm || !state.values.empty()) return false;
+    for (const auto* key : {"endpoint", "home", "role", "revision", "signedIn"}) {
+        submit();
+        auto changed = failure;
+        changed.object()->erase(key);
+        state.receive(std::move(changed));
+        if (state.form || state.openForm || !state.values.empty()) return false;
+    }
+    state.receive(page);
+    state.choose(parse(R"({"key":"on","target":"fixture","confirm":"Change the light?"})"));
+    state.prepareRetry(nullptr);
+    state.receive(failure);
+    if (state.form || state.openForm || state.retry || state.result.valid()) return false;
+    auto retryable = failure;
+    retryable.object()->emplace("retry", parse(R"({"key":"cameras","label":"Try again"})"));
+    state.receive(std::move(retryable));
+    if (!state.retry || str(*state.retry, "key") != "cameras" || state.result.valid()) return false;
+    const auto login = parse(R"({"key":"login","fields":[{"key":"email"},{"key":"password","kind":"secret"},{"key":"code","kind":"secret"}]})");
+    state.receive(parse(R"({"title":"Account","endpoint":"local"})"));
+    state.signIn["email"] = {'a', '\0'};
+    state.signIn["password"] = {'b', '\0'};
+    state.signIn["code"] = {'c', '\0'};
+    state.prepareRetry(&login);
+    state.receive(parse(R"({"failed":true,"endpoint":"local"})"));
+    if (state.signIn.at("email").front() != 'a' || state.signIn.at("password").front()
+        || state.signIn.at("code").front() || state.openForm) return false;
+    state.receive(page);
+    if (!state.signIn.empty()) return false;
+
+    state.receive(parse(R"({"title":"Live status","home":"a","signedIn":true,"description":"Opening"})"));
+    state.visible = true;
+    state.refreshing = true;
+    state.receive(parse(R"({"background":true,"settings":{"automatic":false,"ask":false},"live":{"home":"b","description":"Other home"}})"));
+    if (str(state.page, "description") != "Opening" || !state.liveRefreshDue()) return false;
+    state.receive(parse(R"({"background":true,"live":{"home":"a","description":"Live","telemetry":{"edgeOnline":true}}})"));
+    if (str(state.page, "description") != "Live" || state.home != "a") return false;
+    state.choose(action);
+    state.openForm = false;
+    state.values["points"] = {'1', '\0'};
+    state.receive(parse(R"({"background":true,"settings":{"checking":true}})"));
+    if (!state.form || state.liveRefreshDue() || state.values.at("points").front() != '1'
+        || !flag(state.settings, "checking")) return false;
+    std::promise<JsonValue> failedRefresh;
+    state.result = failedRefresh.get_future();
+    state.queued = "unsent form";
+    failedRefresh.set_exception(std::make_exception_ptr(std::runtime_error("offline")));
+    state.poll();
+    if (state.queued || !state.openForm || state.backgroundError != "offline"
+        || state.values.at("points").front() != '1') return false;
+    state.openForm = false;
+    state.queued = "pending user action";
+    state.receive(parse(R"({"title":"Account","signedIn":false})"));
+    if (state.queued || state.result.valid() || state.form || !state.values.empty()
+        || !state.home.empty() || member(state.page, "telemetry") || !state.dismissModal) return false;
+    state.dismissModal = false;
+    state.receive(parse(R"({"title":"Settings"})"));
+    state.receive(parse(R"({"background":true,"settingsRows":[{"label":"Check now"}]})"));
+    if (list(state.page, "rows").size() != 1) return false;
+    state.refreshing = false;
+
+    const auto setup = parse(R"({"title":"Authenticator","description":"private setup","expiresAtMs":1,"actions":[{"key":"confirmReplacement"}]})");
+    state.receive(setup);
+    state.choose(action);
+    state.openForm = false;
+    state.values["token"] = {'x', '\0'};
+    state.poll();
+    const auto hidden = [&] {
+        return str(state.page, "description").find("private setup") == std::string::npos
+            && list(state.page, "actions").empty() && !state.form && state.values.empty();
+    };
+    if (!hidden() || !state.dismissModal) return false;
+    const auto fresh = parse(R"({"title":"Authenticator","description":"private setup","expiresAtMs":4102444800000})");
+    state.receive(fresh);
+    state.poll();
+    if (hidden()) return false;
+    state.leaveWorkspace();
+    if (!hidden()) return false;
+    state.leftWhileBusy = true;
+    state.receive(fresh);
+    return hidden();
+}
+
 DesktopWorkspace::DesktopWorkspace() : state_(std::make_unique<State>()) {}
 DesktopWorkspace::~DesktopWorkspace() = default;
+void DesktopWorkspace::checkInstallation() { state_->started = true; state_->send("doctor"); }
+bool DesktopWorkspace::checkingInstallation() const { return state_->result.valid(); }
+bool DesktopWorkspace::installationHealthy() const { return flag(state_->page, "healthy"); }
 bool DesktopWorkspace::drawNotices(float scale) { return state_->notices(scale); }
-bool DesktopWorkspace::draw(float scale) {
-    return state_->draw(scale);
+bool DesktopWorkspace::draw(float scale, bool resumeLayout, bool connect) {
+    return state_->draw(scale, resumeLayout, connect);
 }
 } // namespace lumen

@@ -1,0 +1,10 @@
+{
+  "extends": "@react-native/typescript-config",
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "types": ["jest", "react", "node"]
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx", "specs/**/*.ts", "__tests__/**/*.ts", "__tests__/**/*.tsx"]
+}

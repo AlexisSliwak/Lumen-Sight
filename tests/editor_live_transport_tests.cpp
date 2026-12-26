@@ -1,10 +1,12 @@
 #include "lumen/editor_live_transport.hpp"
+#include "../src/detail/session_file_lock.hpp"
 
 #include "lumen_v2.pb.h"
 
 #include <cstdint>
 #include <chrono>
 #include <iostream>
+#include <thread>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -15,6 +17,27 @@ namespace wire = lumen::protocol::v2;
 
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+void testCredentialEndpointCanonicalization() {
+    require(lumen::canonicalEditorEndpoint("HTTPS://EXAMPLE.COM:443/Root///")
+                == "https://example.com/Root",
+            "credential endpoint comparison must normalize authority and trailing slashes");
+    require(lumen::canonicalEditorEndpoint("ws://LOCALHOST:80/")
+                == "http://localhost",
+            "WebSocket endpoints must share the corresponding HTTP credential scope");
+    require(lumen::canonicalEditorEndpoint("https://[::1]:443/") == "https://[::1]",
+            "IPv6 endpoints must normalize default ports");
+    require(lumen::canonicalEditorEndpoint("https://example.com/Root")
+                != lumen::canonicalEditorEndpoint("https://example.com/root"),
+            "base-path case must remain part of credential scope");
+    for (const std::string endpoint : {"https://user@example.com", "https://example.com/?",
+                                     "https://example.com/#x", "https://example.com\\bad"}) {
+        bool rejected = false;
+        try { static_cast<void>(lumen::canonicalEditorEndpoint(endpoint)); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected, "credential-bearing or ambiguous endpoint must be rejected");
+    }
 }
 
 std::vector<std::uint8_t> bytes(
@@ -60,6 +83,9 @@ wire::RuntimeSnapshot snapshot(
     section->set_classification(
         wire::SECTION_CLASSIFICATION_INDOOR);
     section->set_inferred_occupancy_enabled(true);
+    section->set_uncertain_count(2);
+    section->set_coverage_uncertain(false);
+    section->set_coverage("partial");
 
     wire::ZoneRuntimeState* zone = value.add_zones();
     zone->set_home_id("home-1");
@@ -102,6 +128,22 @@ void testTypedFramesAndSequenceResumption() {
     initial.configRevision = 11;
     initial.eventSequence = 20;
     lumen::EditorLiveProtocolState state("home-1");
+    state.replaceWith(initial);
+
+    auto local = initial;
+    local.source = lumen::EditorRuntimeSource::LocalEdge;
+    local.eventSequence = 200;
+    auto older = initial;
+    older.eventSequence = 19;
+    auto olderConfig = initial;
+    --olderConfig.configRevision;
+    for (const auto& replacement : {local, older, olderConfig}) {
+        bool refused = false;
+        try { state.replaceWith(replacement); }
+        catch (const std::runtime_error&) { refused = true; }
+        require(refused && state.sequence() == 20,
+                "foreign-source and regressing replacements must preserve the cloud cursor");
+    }
     state.replaceWith(initial);
 
     wire::LiveEnvelope ready;
@@ -147,6 +189,96 @@ void testTypedFramesAndSequenceResumption() {
     require(
         state.sequence() == 21,
         "a rejected gap must not advance the resume cursor");
+}
+
+void testRuntimeProofAndUncertainty() {
+    lumen::EditorLiveProtocolState state("home-1");
+    lumen::EditorLiveRuntimeSnapshot initial;
+    initial.homeId = "home-1";
+    state.replaceWith(initial);
+    auto frame = eventEnvelope(1);
+    auto& reported = *frame.mutable_runtime_event()->mutable_snapshot();
+    reported.set_applied_lifecycle(wire::HOME_LIFECYCLE_ACTIVE);
+    reported.set_applied_config_revision(11);
+    reported.set_lifecycle_status("queued");
+    reported.mutable_edge()->set_lease_expires_at_unix_ms(1'784'483'260'123);
+    auto& camera = *reported.mutable_cameras(0);
+    camera.set_cloud_inference_enabled(true);
+    camera.set_cloud_inference_active(false);
+    camera.set_eye_calibrated(true);
+    camera.set_last_frame_at_unix_ms(1'784'483'200'123);
+    camera.set_observed_at_unix_ms(1'784'483'201'223);
+    camera.set_calibration_status("rejected");
+    camera.set_calibration_error("fit_failed");
+    reported.mutable_occupancy(0)->set_uncertain_count(1);
+    const auto mixed = state.accept(bytes(frame)).snapshot;
+    require(mixed && mixed->lifecycle == "shadow"
+                && mixed->appliedLifecycle == "active"
+                && mixed->appliedConfigRevision == 11 && mixed->lifecycleStatus == "queued"
+                && mixed->leaseExpiresAtUnixMs == 1'784'483'260'123,
+            "a queued pause must preserve the previous active proof and lease deadline");
+    const auto& decoded = mixed->cameras.front();
+    require(decoded.cloudInferenceEnabled == true && decoded.cloudInferenceActive == false
+                && decoded.eyeCalibrated == true && decoded.calibrationStatus == "rejected"
+                && decoded.healthObservedAtUnixMs == 1'784'483'201'223
+                && decoded.calibrationError == "fit_failed" && !decoded.lastFrameAt.empty()
+                && decoded.lastFrameAt == mixed->lights.front().observedAt,
+            "permission, active processing, decoded frame and rejected refit remain distinct");
+    require(mixed->sections.front().coverage == lumen::SectionCoverage::Partial
+                && mixed->sections.front().inferredOccupancyEnabled == true
+                && mixed->sections.front().uncertainCount == 1
+                && mixed->sections.front().coverageUncertain == false,
+            "portal inference must not relabel partial coverage or turn mixed tokens into all uncertain");
+    wire::LiveEnvelope renewal;
+    renewal.set_home_id("home-1");
+    renewal.set_sequence(1);
+    *renewal.mutable_runtime_snapshot() = reported;
+    renewal.mutable_runtime_snapshot()->mutable_edge()->set_lease_expires_at_unix_ms(1'784'483'300'000);
+    require(state.accept(bytes(renewal)).disposition == lumen::EditorLiveFrameDisposition::Snapshot
+                && state.sequence() == 1
+                && state.accept(bytes(renewal)).disposition == lumen::EditorLiveFrameDisposition::Ignored,
+            "only a newer full lease receipt may replace an otherwise identical cursor");
+    auto empty = eventEnvelope(2);
+    auto& vacant = *empty.mutable_runtime_event()->mutable_snapshot()->mutable_occupancy(0);
+    vacant.set_count(0);
+    vacant.set_uncertain_count(0);
+    vacant.set_coverage_uncertain(true);
+    const auto zero = state.accept(bytes(empty)).snapshot;
+    require(zero && zero->sections.front().uncertainCount == 0
+                && zero->sections.front().coverageUncertain == true,
+            "uncertain coverage must survive a zero count");
+    auto legacy = eventEnvelope(3);
+    auto& old = *legacy.mutable_runtime_event()->mutable_snapshot()->mutable_occupancy(0);
+    old.clear_coverage();
+    old.clear_uncertain_count();
+    old.clear_coverage_uncertain();
+    const auto before = state.accept(bytes(legacy)).snapshot;
+    require(before && !before->sections.front().coverage && !before->sections.front().uncertainCount
+                && before->sections.front().uncertain == true && !before->sections.front().coverageUncertain
+                && !before->cameras.front().cloudInferenceActive && before->appliedLifecycle.empty(),
+            "missing telemetry must stay unknown on older controllers");
+    auto invalid = eventEnvelope(4);
+    invalid.mutable_runtime_event()->mutable_snapshot()->mutable_occupancy(0)->set_uncertain_count(3);
+    bool rejected = false;
+    try { static_cast<void>(state.accept(bytes(invalid))); }
+    catch (const std::runtime_error&) { rejected = true; }
+    require(rejected && state.sequence() == 3, "invalid uncertainty must not advance the cursor");
+}
+
+void testZoneOutputFollowsTransition() {
+    lumen::EditorLiveProtocolState state("home-1");
+    auto pending = eventEnvelope(1);
+    auto* snapshotValue = pending.mutable_runtime_event()->mutable_snapshot();
+    snapshotValue->mutable_zones(0)->set_transition(wire::ZONE_TRANSITION_STATE_PENDING_ON);
+    lumen::EditorLiveRuntimeSnapshot initial;
+    initial.homeId = "home-1";
+    state.replaceWith(initial);
+    require(!state.accept(bytes(pending)).snapshot->zones.front().active,
+            "a reason for pending-on must not mark a zone output active");
+    auto on = eventEnvelope(2);
+    on.mutable_runtime_event()->mutable_snapshot()->mutable_zones(0)->clear_activation_reasons();
+    require(state.accept(bytes(on)).snapshot->zones.front().active,
+            "an on transition remains active even if its reason is unavailable");
 }
 
 void testSnapshotAndScopeValidation() {
@@ -289,7 +421,35 @@ void testAuthenticatedSocketProbe(
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--session-lock-probe") {
+            const lumen::detail::SessionFileLock lock(
+                std::filesystem::path(argv[2]), "12345678-1234-1234-1234-123456789abc");
+            std::cout << "session lock acquired" << std::endl;
+            std::cin.get();
+            return 0;
+        }
         if (argc == 4) {
+            if (std::string(argv[3]) == "--cancel-connect") {
+                std::stop_source stop;
+                std::jthread cancel([&] {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                    stop.request_stop();
+                });
+                const auto started = std::chrono::steady_clock::now();
+                bool rejected = false;
+                try {
+                    lumen::EditorLiveWebSocket socket(argv[1], argv[2],
+                        lumen::kEditorLiveMaximumMessageBytes, stop.get_token());
+                } catch (const std::runtime_error&) {
+                    rejected = true;
+                }
+                require(rejected && stop.stop_requested(),
+                    "pending upgrade must observe requested cancellation");
+                require(std::chrono::steady_clock::now() - started < std::chrono::seconds(4),
+                    "pending upgrade waited for its network timeout after cancellation");
+                std::cout << "cancelled WebSocket upgrade probe passed\n";
+                return 0;
+            }
             testAuthenticatedSocketProbe(argv[1], argv[2], argv[3]);
             std::cout << "editor live WebSocket probe passed\n";
             return 0;
@@ -299,6 +459,9 @@ int main(int argc, char** argv) {
                 "Expected either no arguments or URL, token, and home");
         }
         testTypedFramesAndSequenceResumption();
+        testZoneOutputFollowsTransition();
+        testRuntimeProofAndUncertainty();
+        testCredentialEndpointCanonicalization();
         testSnapshotAndScopeValidation();
         testStrictWebSocketAssembly();
         std::cout << "editor live transport tests passed\n";

@@ -8,10 +8,11 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "dev": "pnpm run build && node scripts/serve.mjs dist",
+    "dev": "pnpm run build && node scripts/serve.mjs",
     "build": "node scripts/build.mjs",
     "start": "node scripts/serve.mjs dist",
-    "test": "pnpm run build && node --test tests/static-site.test.mjs"
+    "test": "pnpm run build && node --test tests/static-site.test.mjs",
+    "test:scenarios": "node --test tests/operators.test.mjs"
   },
   "dependencies": {
     "three": "0.185.1"

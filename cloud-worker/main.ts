@@ -3,10 +3,14 @@ import {
   createPrivateKey,
 } from 'node:crypto';
 import {createReadStream} from 'node:fs';
-import {createServer, type IncomingMessage, type ServerResponse} from 'node:http';
+import {once} from 'node:events';
+import type {IncomingMessage, ServerResponse} from 'node:http';
+import {availableParallelism} from 'node:os';
 import {InferenceSession, Tensor} from 'onnxruntime-node';
 import {decryptFrame} from './frame-crypto.js';
 import {AdmissionError, WorkerAdmission} from './admission.js';
+import {workerListener} from './listener.js';
+import {createWorkerServer} from './server.js';
 import {
   decodeRtmoOutputs,
   prepareRtmoInput,
@@ -26,15 +30,27 @@ interface EncryptedFrame {
   readonly ciphertext: string;
 }
 
+interface WorkerContext {
+  readonly session: InferenceSession;
+  readonly inputName: string;
+  readonly privateKey: ReturnType<typeof createPrivateKey>;
+  readonly authorizationUrl: URL;
+  readonly internalSecret: string;
+  readonly maximumBody: number;
+  readonly authorizationTimeout: number;
+  readonly admission: WorkerAdmission;
+}
+
 const modelHash =
   'd0703d40d19f3921da51ae725402d5fdae4d2478c7442072d3101bd396f370d8';
 
-async function main(): Promise<void> {
+async function main(stop: AbortSignal): Promise<void> {
   const modelPath = required('LUMEN_RTMO_MODEL_PATH');
   const actualHash = await sha256File(modelPath);
   if (actualHash !== modelHash) {
     throw new Error(`RTMO model SHA-256 mismatch (expected ${modelHash}, got ${actualHash}).`);
   }
+  if (stop.aborted) return;
   const privateKey = createPrivateKey(required('LUMEN_WORKER_X25519_PRIVATE_KEY'));
   if (privateKey.asymmetricKeyType !== 'x25519') {
     throw new Error('LUMEN_WORKER_X25519_PRIVATE_KEY must be an X25519 private key.');
@@ -42,7 +58,21 @@ async function main(): Promise<void> {
   const session = await InferenceSession.create(modelPath, {
     executionProviders: ['cpu'],
     graphOptimizationLevel: 'all',
+    // Match the edge's bounded CPU pool for the same single-frame RTMO graph.
+    intraOpNumThreads: Math.min(4, availableParallelism()),
   });
+  try {
+    if (!stop.aborted) await serve(session, privateKey, stop);
+  } finally {
+    await session.release();
+  }
+}
+
+async function serve(
+  session: InferenceSession,
+  privateKey: ReturnType<typeof createPrivateKey>,
+  stop: AbortSignal,
+): Promise<void> {
   const inputName = session.inputNames[0];
   if (!inputName) throw new Error('RTMO model exposes no input tensor.');
   const authorizationUrl = new URL(required('LUMEN_CONTROL_PLANE_AUTHORIZE_URL'));
@@ -62,45 +92,33 @@ async function main(): Promise<void> {
     positiveInteger('LUMEN_WORKER_MAX_CONCURRENT', 2),
     positiveInteger('LUMEN_WORKER_MAX_REQUESTS_PER_EDGE_MINUTE', 600),
   );
-  const server = createServer((request, response) => {
-    void handle(
-      request,
-      response,
-      session,
-      inputName,
-      privateKey,
-      authorizationUrl,
-      internalSecret,
-      maximumBody,
-      authorizationTimeout,
-      admission,
-    );
-  });
+  const context: WorkerContext = {
+    session, inputName, privateKey, authorizationUrl, internalSecret, maximumBody, authorizationTimeout, admission,
+  };
+  const {server, close} = createWorkerServer((request, response, deadline) =>
+    handle(request, response, context, deadline),
+  );
   server.requestTimeout = positiveInteger('LUMEN_WORKER_REQUEST_TIMEOUT_MS', 20_000);
   server.headersTimeout = positiveInteger('LUMEN_WORKER_HEADERS_TIMEOUT_MS', 10_000);
   server.keepAliveTimeout = 5_000;
   server.maxRequestsPerSocket = 100;
-  const host = process.env.LUMEN_WORKER_HOST ?? '0.0.0.0';
-  const port = Number(process.env.PORT ?? process.env.LUMEN_WORKER_PORT ?? 8080);
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, host, () => resolve());
-  });
+  const {host, port} = workerListener();
+  server.listen(port, host);
+  await once(server, 'listening');
   process.stdout.write(`LumenSight memory-only inference worker listening on ${host}:${port}.\n`);
+  if (!stop.aborted) await once(stop, 'abort');
+  await close();
 }
 
 async function handle(
   request: IncomingMessage,
   response: ServerResponse,
-  session: InferenceSession,
-  inputName: string,
-  privateKey: ReturnType<typeof createPrivateKey>,
-  authorizationUrl: URL,
-  internalSecret: string,
-  maximumBody: number,
-  authorizationTimeout: number,
-  admission: WorkerAdmission,
+  context: WorkerContext,
+  deadline: AbortSignal,
 ): Promise<void> {
+  const {
+    session, inputName, privateKey, authorizationUrl, internalSecret, maximumBody, authorizationTimeout, admission,
+  } = context;
   response.setHeader('content-type', 'application/json; charset=utf-8');
   response.setHeader('cache-control', 'no-store');
   response.setHeader('pragma', 'no-cache');
@@ -128,8 +146,9 @@ async function handle(
       edgeId,
       encrypted.home_id,
       encrypted.camera_id,
-      authorizationTimeout,
+      AbortSignal.any([deadline, AbortSignal.timeout(authorizationTimeout)]),
     );
+    deadline.throwIfAborted();
     admission.chargeAuthorizedEdge(edgeId);
     const rgb = decryptFrame(encrypted, privateKey);
     try {
@@ -151,10 +170,11 @@ async function handle(
         });
         const detections = decodeRtmoOutputs(
           outputs,
-          encrypted.width,
-          encrypted.height,
         );
-        return send(response, 200, {detections});
+        return send(response, 200, {
+          home_id: encrypted.home_id, camera_id: encrypted.camera_id,
+          frame_sequence: encrypted.frame_sequence, detections,
+        });
       } finally {
         input.fill(0);
       }
@@ -191,7 +211,7 @@ async function authorize(
   edgeId: string,
   homeId: string,
   cameraId: string,
-  timeoutMs: number,
+  signal: AbortSignal,
 ): Promise<void> {
   const response = await fetch(url, {
     method: 'POST',
@@ -203,7 +223,7 @@ async function authorize(
       'cache-control': 'no-store',
     },
     body: JSON.stringify({homeId, cameraId, edgeId}),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal,
   });
   if (!response.ok) throw new Error('not_authorized');
   const result = await response.json() as {readonly allowed?: boolean};
@@ -286,7 +306,11 @@ function positiveInteger(name: string, fallback: number): number {
   return value;
 }
 
-main().catch((error: unknown) => {
+const stop = new AbortController();
+process.on('SIGINT', () => stop.abort());
+process.on('SIGTERM', () => stop.abort());
+
+main(stop.signal).catch((error: unknown) => {
   process.stderr.write(
     `LumenSight inference worker failed: ${error instanceof Error ? error.message : String(error)}\n`,
   );

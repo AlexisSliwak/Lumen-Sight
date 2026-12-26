@@ -33,7 +33,9 @@ internal data class ArCoreCapturedFrame(
 internal class ArCoreCaptureEngine(
     private val activity: Activity,
     private val onReady: (metricDepthAvailable: Boolean) -> Unit,
-    private val onFrame: (ArCoreCapturedFrame) -> Unit,
+    private val acquireFrame: () -> String?,
+    private val releaseFrame: (String) -> Unit,
+    private val onFrame: (String, ArCoreCapturedFrame) -> Unit,
     private val onStatus: (state: String, detail: String?) -> Unit,
     private val onFailure: (detail: String) -> Unit,
     private val onClosed: () -> Unit
@@ -248,7 +250,7 @@ internal class ArCoreCaptureEngine(
                         if (metricDepthAvailable) {
                             "ARCore tracking is stable; metric depth is captured when available."
                         } else {
-                            "ARCore tracking is stable; monocular depth will run at the edge."
+                            "ARCore tracking is stable. Depth estimation requires a configured controller."
                         }
                     )
                 }
@@ -261,7 +263,7 @@ internal class ArCoreCaptureEngine(
                 }
 
                 if (anchor == null) {
-                    anchor = session.createAnchor(camera.pose)
+                    anchor = session.createAnchor(ArCoreFrameEncoding.passOrigin(camera.pose))
                 }
                 if (anchor.trackingState != TrackingState.TRACKING) {
                     if (!originLostReported) {
@@ -276,14 +278,25 @@ internal class ArCoreCaptureEngine(
                 }
                 originLostReported = false
 
-                val captured = captureFrame(
-                    frame = frame,
-                    anchor = anchor,
-                    metricDepthAvailable = metricDepthAvailable
-                )
-                if (captured != null) {
-                    lastEmittedTimestamp = timestamp
-                    onFrame(captured)
+                val frameId = acquireFrame()
+                if (frameId == null) {
+                    Thread.sleep(IDLE_DELAY_MS)
+                    continue
+                }
+                var delivered = false
+                try {
+                    val captured = captureFrame(
+                        frame = frame,
+                        anchor = anchor,
+                        metricDepthAvailable = metricDepthAvailable
+                    )
+                    if (captured != null) {
+                        lastEmittedTimestamp = timestamp
+                        onFrame(frameId, captured)
+                        delivered = true
+                    }
+                } finally {
+                    if (!delivered) releaseFrame(frameId)
                 }
                 Thread.sleep(IDLE_DELAY_MS)
             }

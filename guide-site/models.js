@@ -226,16 +226,20 @@ export const createEditorThreeScene = (host) => {
     });
   };
 
+  // The initial ResizeObserver delivery paints the selected mode at the measured size.
+  let sized = false;
   const render = () => {
+    if (!sized) return;
     positionCamera();
     renderer.render(scene, camera);
     updateLabels();
   };
 
   const resize = () => {
-    if (!host.clientWidth) return;
     const width = host.clientWidth;
-    const height = Math.max(host.clientHeight, 1);
+    const height = host.clientHeight;
+    sized = width > 0 && height > 0;
+    if (!sized) return;
     renderer.setSize(width, height, false);
     camera.aspect = width / height;
     camera.zoom = Math.min(1, camera.aspect / 1.55);
@@ -300,7 +304,6 @@ export const createEditorThreeScene = (host) => {
   }, { passive: false });
 
   new ResizeObserver(resize).observe(host);
-  resize();
 
   return {
     setMode(mode) {
@@ -343,7 +346,6 @@ const createStaticThreeScene = (canvas, configure) => {
       render();
     };
     new ResizeObserver(resize).observe(canvas);
-    resize();
     return true;
   } catch (error) {
     console.warn("3D preview unavailable", error);

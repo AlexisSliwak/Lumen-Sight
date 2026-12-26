@@ -3,11 +3,12 @@ import {once} from 'node:events';
 import WebSocket from 'ws';
 import {randomUUID} from 'node:crypto';
 import {test, type TestContext} from 'node:test';
+import {Pool} from 'pg';
 import {parseAccount, personalExport} from '../../shared/account.js';
 import {fromWire} from '../../shared/wire.js';
 import {createControlPlane} from '../app.js';
 import {generateTotp} from '../security.js';
-import {ControlRepository, MemoryStatePersistence, type StatePersistence} from '../store.js';
+import {ControlRepository, MemoryStatePersistence, PostgresStatePersistence, type StatePersistence} from '../store.js';
 import {authenticated, registerOwner} from './control-fixtures.js';
 
 const password = 'correct horse battery staple';
@@ -72,6 +73,7 @@ test('revocation stops open snapshot and runtime subscriptions without a reconne
   const base = (await app.listen({host: '127.0.0.1', port: 0})).replace('http:', 'ws:') + '/api/v2';
   const snapshot = new WebSocket(base + '/homes/' + home.id + '/events', {headers: authenticated(token)});
   const events = new WebSocket(base + '/events');
+  t.after(() => { snapshot.terminate(); events.terminate(); });
   const ready = once(events, 'message');
   await Promise.all([once(snapshot, 'open'), once(events, 'open')]);
   events.send(JSON.stringify({type: 'authenticate', access_token: token, home_id: home.id}));
@@ -85,7 +87,7 @@ test('personal export is scoped, paginated and reconstructs only allowed fields'
   const {owner, app, repository, get, overview} = await fixture(t);
   await registerOwner(app, 'elsewhere@example.test');
   const account = await overview();
-  await repository.mutate(state => {
+  await repository.mutateCommand(undefined, state => {
     for (let i = 0; i < 505; ++i) state.audit.push({
       id: randomUUID(), actorId: account.id, action: 'tested.' + i, occurredAt: new Date().toISOString(),
       homeId: null, householdId: null, metadata: {private: 'do not share'},
@@ -125,14 +127,14 @@ test('deletion requires fresh proof, matching impact and released controllers, a
   assert.equal((await remove(first.review)).statusCode, 409);
   const updated = await overview();
   assert.equal(updated.households[0]?.outcome, 'remove');
-  await repository.mutate(state => {
+  await repository.mutateCommand(undefined, state => {
     state.homes = state.homes.map(h => ({...h, edge: {...h.edge, id: 'paired'}}));
   });
   const paired = await overview();
   assert.equal(paired.households[0]?.outcome, 'release');
   assert.equal((await remove(paired.review)).statusCode, 409);
   assert.equal((await remove(updated.review)).statusCode, 409);
-  await repository.mutate(state => {
+  await repository.mutateCommand(undefined, state => {
     state.homes = state.homes.map(h => ({...h, edge: {...h.edge, id: null}}));
   });
   assert.equal((await post('/auth/login', {email, password})).statusCode, 200);
@@ -198,4 +200,18 @@ test('account removal and handoff survive a new repository session', async t => 
   await reopened.initialize();
   assert.equal(reopened.read(s => s.users.length), 1);
   assert.equal(reopened.read(s => s.homes[0]?.summary.name), 'Shared');
+});
+
+const databaseUrl = process.env.LUMEN_AUDIT_TEST_DATABASE_URL;
+test('account removal and handoff survive a PostgreSQL reload', {skip: !databaseUrl}, async t => {
+  const schema = 'lumen_account_' + randomUUID().replaceAll('-', '');
+  const admin = new Pool({connectionString: databaseUrl});
+  const pool = new Pool({connectionString: databaseUrl, options: '-c search_path=' + schema});
+  try {
+    await admin.query('CREATE SCHEMA ' + schema);
+    await ownerHandoff(t, new PostgresStatePersistence('postgresql://unused', {pool}));
+  } finally {
+    await admin.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
+    await admin.end();
+  }
 });

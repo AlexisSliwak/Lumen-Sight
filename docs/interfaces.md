@@ -1,13 +1,16 @@
 # LumenSight interface tour
 
-These pairs compare the previous interface (`4a80d65`) with the initial
-0.9.0 redesign. The guide and editor use their default views. The phone
-uses a simulated snapshot of Cedar House. Setup and account controls have
-since moved into the apps. Each comparison keeps the window size fixed.
+These images compare the interface at `4a80d65` with the initial 0.9.0
+redesign at the same window size. They show the history of the guide,
+editor and phone layouts, including the former Flutter phone prototype
+and the earlier Home controls menu. The steps below use the current
+[Studio workspace](../README.md#try-a-room-without-hardware), native editor
+and [React Native app](mobile.md). Cedar House is a simulated property.
 
 ## Choose a setup path
 
-Choose **Home controls → Settings → Operator guide**. Pick a hardware-free
+In Studio choose **Application → Operator guide**. In the native editor,
+open **Workspace** and choose **Open operator guide**. Pick a hardware-free
 test, local desktop, standalone editor or full property.
 Check off a step, reload, and use the saved progress to continue. Press
 `/` to find a chapter or step. Use **Guide settings → Export progress** to
@@ -26,7 +29,9 @@ At 390 × 844, the old headline ran off the screen. The new guide keeps
 
 ## Test how movement changes the lights
 
-Launch **LumenSight Editor**. The demo opens with the near walls and
+Choose **Model editor** in Studio or open **LumenSight Editor** directly.
+Use **File → New Default Home** for the furnished demo or **New Empty
+Layout** for a blank project. The demo opens with the near walls and
 ceiling out of the way. Pick a label in the viewport or search for an object
 in **Object Explorer**. Turn **Cutaway** off to see the full shell. The
 1440 × 900 comparison uses the portable renderer and a fresh workspace.
@@ -46,25 +51,28 @@ demo unless you save it.
 
 ## Investigate a warning on the phone
 
-The old totals left the operator to find the problem. On **Home**, open
-**Kitchen pendants** under **Needs attention** to compare the reported and
-requested light states. **Back patio** opens the camera and **Backyard**
-opens the uncertain count. During a mapping pass, **View pass** returns
-to the recording controls from any other tab.
+On **Home → Needs attention**, select a warning to inspect the affected
+item in **Lights**, **Cameras** or **People**. In the sample below,
+**Kitchen pendants** has conflicting reported and requested states,
+**Back patio** has a degraded camera and **Backyard** has an uncertain
+count. Choose **Show flagged only** to review other warnings. During
+capture, choose **Return to Map** to reach the recording controls.
 
 | Before | After |
 | --- | --- |
 | ![The home screen lists totals](interfaces/mobile-before.png) | ![Three warnings link to the affected devices and section](interfaces/mobile-after.png) |
 
-These are Flutter widget renders at 390 × 844 logical pixels with a pixel
-ratio of two. See [Mobile](mobile.md) for pairing and capture instructions.
+The historical phone images show 390 × 844 logical pixels at twice the
+display scale. See [Mobile](mobile.md) for current pairing and capture
+instructions. Use **Settings → Saved mapping passes** to review interrupted
+or finished passes on this phone.
 
 ## Review a property in the editor
 
-Open **Home controls** and sign in. Select a property and open **Live
-status**. Read the mode and connection together. In this Cedar House
-example the edge is online and the readings are live. **Shadow** means
-the system is calculating decisions with physical automation off.
+In the native editor, open **Workspace** and sign in. Select a property
+and open **Live status**. Read the applied mode and connection together.
+The historical screenshot below shows Cedar House with an online controller.
+In **Shadow**, the system calculates decisions with physical automation off.
 
 ![Cedar House in Shadow with a degraded camera, uncertain occupancy and a light mismatch](interfaces/home-live-status.png)
 
@@ -77,11 +85,9 @@ row to inspect its latest readings and the actions your role allows.
 | Backyard | One person is estimated with uncertain confidence. Check the area before clearing a count. |
 | Kitchen pendants | The fixture reports **off** while the decision is **on**. Check the mode and last observation before changing an override. |
 
-**Back to live status** restores the filter. Choose **Show all** to see
-every row. If the header says **Last known**, use **Refresh** and check
-the received time before acting. **Save status JSON** stores a snapshot
-that includes private property and occupancy data.
+Choose **Show all** to see every row. If the readings are stale, use
+**Refresh** and check the received time before acting. **Save status JSON**
+stores a snapshot that includes private property and occupancy data.
 
-Use **Property edge** to bind an edge, connect Home Assistant or pair a
-phone. **Back to editor** returns to the layout.
-The [setup guide](running-locally.md) walks through a first installation.
+Use **Controller** to bind an edge, connect Home Assistant or pair a
+phone. The [setup guide](running-locally.md) walks through a first installation.

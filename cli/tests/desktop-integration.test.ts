@@ -1,0 +1,218 @@
+import assert from 'node:assert/strict';
+import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import test, {type TestContext} from 'node:test';
+import {authenticated, registerOwner} from '../../server/tests/control-fixtures.js';
+import {createControlPlane} from '../../server/app.js';
+import {generateTotp} from '../../server/security.js';
+import {ControlRepository, MemoryEventBus, MemoryStatePersistence} from '../../server/store.js';
+import {DesktopWorkspace} from '../desktop-workspace.js';
+import type {HomeLiveStreamHandlers} from '../services/home-live-stream.js';
+import {ControlPlaneError, HttpControlPlaneClient} from '../services/control-plane.js';
+import {SessionStore, UnreadableSessionError} from '../services/session-store.js';
+
+async function workspaceFixture(context: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), 'lumen-desktop-'));
+  context.after(() => rm(dir, {force: true, recursive: true}));
+  const repository = new ControlRepository(new MemoryStatePersistence());
+  const app = await createControlPlane({
+    repository, eventBus: new MemoryEventBus(),
+    config: {host: '127.0.0.1', port: 0, publicUrl: 'http://127.0.0.1', environment: 'test',
+      signingSecret: 'local-test-signing-key-for-desktop-workspace', allowInMemoryDependencies: true, inferenceWorkerSecret: 'test-worker'},
+  });
+  context.after(() => app.close());
+  const endpoint = await app.listen({host: '127.0.0.1', port: 0});
+  const local = {storageUnavailable: false, archive: ''};
+  const session = new SessionStore(join(dir, 'session.json'), {
+    protection: 'windows-dpapi-current-user',
+    protect: async (_ref, data) => {
+      if (local.storageUnavailable) throw new Error('Key store is unavailable');
+      return Buffer.from(data).toString('base64');
+    },
+    unprotect: async (_ref, data) => Buffer.from(data ?? '', 'base64').toString(),
+  });
+  const opened: string[][] = [];
+  const links: string[] = [];
+  const client = new HttpControlPlaneClient({endpoint, sessionStore: session});
+  const workspace = new DesktopWorkspace(endpoint, {
+    saveAccount: async value => { local.archive = value; return 'private.json'; },
+    saveDiagnostics: async () => 'diagnostics.json',
+    connect: address => address === endpoint ? client : new HttpControlPlaneClient({endpoint: address, sessionStore: session}),
+    browse: url => links.push(url), saveSnapshot: async () => 'status.json',
+    alerts: () => ({connectionNotifications: true, automationNotifications: true}),
+    guide: async () => '', stopGuide: async () => {}, diagnostics: async () => ({description: '', healthy: true}),
+    settings: async () => ({title: 'Settings'}), openModel: async (id, address) => { opened.push([id, address]); },
+  });
+  context.after(() => workspace.close());
+  return {app, dir, endpoint, repository, session, workspace, local, opened, links, client};
+}
+
+test('refresh preserves a newer live event and cannot reopen a revoked subscription', async t => {
+  const {app, workspace, client} = await workspaceFixture(t);
+  const owner = await registerOwner(app);
+  await workspace.request('login', '', '', {email: 'owner@example.test', password: 'correct horse battery staple',
+    code: generateTotp(owner.totpSecret)});
+  const {home} = await workspace.request('create', '', '', {name: 'North'});
+  const snapshot = await client.homeStatus(home);
+  const eventSequence = snapshot.eventSequence + 1;
+  const configRevision = snapshot.configRevision + 1;
+  const changed = {...snapshot, eventSequence, configRevision,
+    home: {...snapshot.home, eventSequence, configRevision}};
+  let subscription: HomeLiveStreamHandlers | undefined;
+  let subscriptions = 0;
+  client.streamHome = (_id, _initial, handlers) => {
+    ++subscriptions;
+    subscription = handlers;
+    return {stop() {}};
+  };
+  await workspace.request('live', home, '', {});
+  client.homeStatus = async () => {
+    assert.ok(subscription);
+    subscription.onSnapshot(changed);
+    return snapshot;
+  };
+  const page = await workspace.request('live', home, '', {});
+  assert.equal(page.revision, configRevision);
+  assert.equal(workspace.lastSnapshot?.eventSequence, eventSequence);
+  assert.ok(page.telemetry?.revisions.endsWith('Event ' + eventSequence));
+
+  const active = subscriptions;
+  const denied = new ControlPlaneError(403, 'home_access_lost', 'Access revoked.');
+  client.homeStatus = async () => {
+    assert.ok(subscription?.onError);
+    subscription.onError(denied);
+    return changed;
+  };
+  await assert.rejects(workspace.request('live', home, '', {}), error => error === denied);
+  assert.equal(subscriptions, active);
+  assert.equal(workspace.lastSnapshot, undefined);
+  assert.equal(workspace.livePage(), undefined);
+  assert.equal(workspace.selected, undefined);
+  assert.equal(workspace.signedIn, true);
+});
+
+test('camera and edge pages review the current configuration and reject changes made after review', async t => {
+  const {app, workspace, repository} = await workspaceFixture(t);
+  const owner = await registerOwner(app);
+  await workspace.request('login', '', '', {email: 'owner@example.test', password: 'correct horse battery staple',
+    code: generateTotp(owner.totpSecret)});
+  const {home, revision} = await workspace.request('create', '', '', {name: 'North'});
+  assert.ok(home && revision !== undefined);
+  const cameras = ['entry', 'stairs'];
+  const addCamera = async (id: string, expected: number) => {
+    const response = await app.inject({method: 'POST', url: '/api/v2/homes/' + home + '/cameras',
+      headers: authenticated(owner.accessToken, 'register-camera-' + id),
+      payload: {camera_id: id, name: id, source_kind: 'rtsp', profile: 'manual', expected_config_revision: expected}});
+    assert.equal(response.statusCode, 201, response.body);
+  };
+  for (const [i, id] of cameras.entries()) await addCamera(id, revision + i);
+  const catalog = await workspace.request('cameras', home, '', {});
+  assert.deepEqual(catalog.rows?.map(c => c.id), cameras);
+  await workspace.request('cloud-on', home, 'entry', {});
+  const edge = await workspace.request('edge', home, '', {});
+  assert.equal(edge.revision, revision + 3);
+  await workspace.request('pair', home, '', {});
+  // An attached edge is required to queue calibration commands.
+  await repository.mutate(state => {
+    const property = state.homes[0];
+    assert.ok(property);
+    state.homes[0] = {...property, edge: {...property.edge, id: 'test-edge'}};
+  });
+  for (const id of cameras) {
+    await workspace.request('cameras', home, '', {});
+    await workspace.request('calibrate', home, id,
+      {points: '1 1 0 0\n2 1 1 0\n2 2 1 1\n1 2 0 1', floor: '0', forward: '0 0 1'});
+  }
+  const reviewed = await workspace.request('cameras', home, '', {});
+  assert.equal(reviewed.revision, revision + 6);
+  const changed = await app.inject({method: 'POST', url: '/api/v2/homes/' + home + '/cameras/entry/cloud-inference',
+    headers: authenticated(owner.accessToken, 'external-change'),
+    payload: {enabled: false, expected_config_revision: reviewed.revision}});
+  assert.equal(changed.statusCode, 200, changed.body);
+  await assert.rejects(workspace.request('connect', home, '', {
+    camera: 'stairs', profile: 'manual', source: 'rtsp://camera.test/preview',
+  }), error => error instanceof ControlPlaneError && error.code === 'revision_conflict');
+  await assert.rejects(workspace.request('remove', home, 'stairs', {}),
+    error => error instanceof ControlPlaneError && error.code === 'revision_conflict');
+  await workspace.request('cameras', home, '', {});
+  await workspace.request('remove', home, 'stairs', {});
+  assert.deepEqual((await workspace.request('cameras', home, '', {})).rows?.map(c => c.id), ['entry']);
+});
+
+test('signing out after idle expiry or a rejected bearer revokes the original remote session', async t => {
+  const {app, endpoint, session, repository, workspace} = await workspaceFixture(t);
+  const owner = await registerOwner(app);
+  for (const expired of [true, false]) {
+    await workspace.request('login', '', '', {email: 'owner@example.test', password: 'correct horse battery staple',
+      code: generateTotp(owner.totpSecret)});
+    await session.update(endpoint, current => {
+      assert.ok(current.tokens);
+      return {...current, tokens: {...current.tokens, accessToken: 'expired-token',
+        accessTokenExpiresAt: expired ? new Date(0).toISOString() : current.tokens.accessTokenExpiresAt}};
+    });
+    await workspace.request('logout', '', '', {});
+    assert.equal((await session.load(endpoint)).tokens, undefined);
+    // Only the original enrollment session should remain active.
+    assert.equal(await repository.read(state => state.refreshSessions.filter(s => !s.revokedAt).length), 1);
+  }
+});
+
+test('unreadable protected data offers confirmed local recovery and a server session warning', async t => {
+  const {workspace, dir} = await workspaceFixture(t);
+  assert.ok(!workspace.failure('Offline').actions?.some(a => a.key === 'resetSession'));
+  for (const contents of ['{', JSON.stringify({version: 2, protection: 'windows-dpapi-current-user',
+    reference: '00000000-0000-0000-0000-000000000000', protected_payload: 'YWJj'})]) {
+    await writeFile(join(dir, 'session.json'), contents);
+    const error = await workspace.request('start', '', '', {}).catch((cause: unknown) => cause);
+    assert.ok(error instanceof UnreadableSessionError);
+    const page = workspace.failure(error);
+    assert.ok(!('failed' in page), 'native inline errors hide recovery controls');
+    const recovery = page.actions?.find(a => a.key === 'resetSession');
+    assert.ok(recovery && recovery.confirm?.includes('cannot sign out'));
+    const result = await workspace.request(recovery.key, '', '', {});
+    assert.match(result.description ?? '', /Active sessions/);
+    assert.equal((await workspace.request('account', '', '', {})).signedIn, false);
+  }
+});
+
+test('browser authorization passes only the user code to the display and restores a desktop session', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'lumen-device-'));
+  t.after(() => rm(dir, {force: true, recursive: true}));
+  const publicUrl = 'http://127.0.0.1';
+  const app = await createControlPlane({config: {host: '127.0.0.1', port: 0, publicUrl,
+    signingSecret: 'local-test-signing-key-for-device-authorization', environment: 'test', allowInMemoryDependencies: true, inferenceWorkerSecret: 'test-worker'}});
+  t.after(() => app.close());
+  const owner = await registerOwner(app);
+  const endpoint = await app.listen({host: '127.0.0.1', port: 0});
+  const sessionStore = new SessionStore(join(dir, 'session.json'), {
+    protection: 'windows-dpapi-current-user', protect: async (_, data) => Buffer.from(data).toString('base64'),
+    unprotect: async (_, data) => Buffer.from(data ?? '', 'base64').toString(),
+  });
+  const links: string[] = [];
+  const workspace = new DesktopWorkspace(publicUrl, {
+    saveDiagnostics: async () => 'diagnostics.json',
+    connect: address => new HttpControlPlaneClient({endpoint: address, sessionStore,
+      fetchImplementation: (url, options) => fetch(String(url).replace(publicUrl, endpoint), options)}),
+    browse: url => links.push(url), guide: async () => '', stopGuide: async () => {},
+    diagnostics: async () => ({description: '', healthy: true}), settings: async () => ({title: 'Settings'}),
+    openModel: async () => {}, saveSnapshot: async () => '', alerts: () => ({connectionNotifications: true, automationNotifications: true}),
+  });
+  const prior = await workspace.request('device', '', '', {});
+  assert.equal(prior.title, 'Approve this computer');
+  await sessionStore.update(publicUrl, current => ({...current, authGeneration: 'different-login'}));
+  await assert.rejects(workspace.request('deviceComplete', '', '', {}), /session changed/);
+  links.length = 0;
+  const device = await workspace.request('device', '', '', {});
+  assert.deepEqual(links, [publicUrl + '/device']);
+  const code = device.description?.split(' ')[1];
+  assert.ok(code);
+  assert.doesNotMatch(JSON.stringify(device), /deviceCode|device_code|accessToken/);
+  const approved = await app.inject({url: '/api/v2/auth/device/approve', method: 'POST',
+    headers: {authorization: 'Bearer ' + owner.accessToken}, payload: {user_code: code}});
+  assert.equal(approved.statusCode, 200);
+  assert.equal((await workspace.request('deviceComplete', '', '', {})).signedIn, true);
+  assert.ok((await workspace.request('sessions', '', '', {})).rows?.some(row => row.title === 'This device · desktop'));
+  await workspace.request('logout', '', '', {});
+  await assert.rejects(workspace.request('deviceComplete', '', '', {}), /fresh sign-in/);
+});

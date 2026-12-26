@@ -1,41 +1,15 @@
-platform :ios, '14.0'
+# Resolve through Node so pnpm's dependency layout is supported.
+require Pod::Executable.execute_command('node', ['-p',
+  'require.resolve("react-native/scripts/react_native_pods.rb", {paths: [process.argv[1]]})', __dir__]).strip
 
-ENV['COCOAPODS_DISABLE_STATS'] = 'true'
-
-project 'Runner', {
-  'Debug' => :debug,
-  'Profile' => :release,
-  'Release' => :release,
-}
-
-def flutter_root
-  generated_xcode_build_settings_path = File.expand_path(
-    File.join('..', 'Flutter', 'Generated.xcconfig'),
-    __FILE__,
-  )
-  unless File.exist?(generated_xcode_build_settings_path)
-    raise "#{generated_xcode_build_settings_path} must exist. Run flutter pub get first."
-  end
-  File.foreach(generated_xcode_build_settings_path) do |line|
-    matches = line.match(/FLUTTER_ROOT\=(.*)/)
-    return matches[1].strip if matches
-  end
-  raise "FLUTTER_ROOT is missing from Generated.xcconfig"
-end
-
-require File.expand_path(
-  File.join('packages', 'flutter_tools', 'bin', 'podhelper'),
-  flutter_root,
-)
-
-flutter_ios_podfile_setup
+platform :ios, min_ios_version_supported
+prepare_react_native_project!
+project 'Runner', 'Debug' => :debug, 'Profile' => :release, 'Release' => :release
 
 target 'Runner' do
-  flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
-end
-
-post_install do |installer|
-  installer.pods_project.targets.each do |target|
-    flutter_additional_ios_build_settings(target)
+  config = use_native_modules!
+  use_react_native!(path: config[:reactNativePath], app_path: "#{Pod::Config.instance.installation_root}/..")
+  post_install do |installer|
+    react_native_post_install(installer, config[:reactNativePath], mac_catalyst_enabled: false)
   end
 end

@@ -87,6 +87,14 @@ void testAdapterRankingAndSelection() {
     require(
         lumen::selectGraphicsAdapter(capabilities, "missing") == 2U,
         "a missing UUID should fall back to the best device");
+
+    const auto sameDevice = capabilities.adapters[2];
+    capabilities.adapters.assign(64, sameDevice);
+    const auto tied = lumen::rankGraphicsAdapters(capabilities);
+    require(tied.size() == 64, "ranking should retain every eligible adapter");
+    for (std::size_t index = 0; index < tied.size(); ++index) {
+        require(tied[index] == index, "identical adapters should retain enumeration order");
+    }
 }
 
 void testNormalizationAndFallbacks() {
@@ -206,17 +214,23 @@ void testPersistenceRoundTrip() {
         "the versioned INI form should round-trip exactly");
 
     const auto directory = std::filesystem::temp_directory_path()
-        / "lumen-editor-graphics-tests";
+        / u8"lumen-editor-graphics-tests-\u706f";
     const auto path = lumen::graphicsPreferencesPath(directory);
     std::error_code ignored;
     std::filesystem::remove_all(directory, ignored);
     lumen::saveGraphicsPreferences(path, expected);
     const auto loaded = lumen::loadGraphicsPreferences(path);
     require(
-        loaded.fileFound && loaded.preferences == expected,
+        loaded.fileFound && !loaded.readFailed && loaded.preferences == expected,
         "atomic persistence should load the last complete preferences");
+    const auto unreadable = lumen::loadGraphicsPreferences(directory, expected);
+    require(unreadable.fileFound && unreadable.readFailed && !unreadable.migrated
+                && unreadable.preferences == expected && !unreadable.warnings.empty(),
+            "an unreadable file must preserve defaults and prevent automatic overwrite");
+    auto temporary = path;
+    temporary += ".tmp";
     require(
-        !std::filesystem::exists(path.string() + ".tmp"),
+        !std::filesystem::exists(temporary),
         "atomic persistence should not leave a staging file");
     std::filesystem::remove_all(directory, ignored);
 }
@@ -297,7 +311,7 @@ void testInvalidFieldsRecoverIndividually() {
             / "lumen-preferences-definitely-missing.ini",
         defaults);
     require(
-        !missing.fileFound && missing.preferences == defaults,
+        !missing.fileFound && !missing.readFailed && missing.preferences == defaults,
         "a missing preference file should quietly return defaults");
 }
 
@@ -318,6 +332,18 @@ void testSoftwareEnvironmentOverride() {
     require(
         !lumen::forceSoftwareRendererFromEnvironment(),
         "false software override should leave hardware available");
+#ifdef _WIN32
+    _putenv_s("LUMEN_FORCE_SOFTWARE_RENDERER", "");
+#else
+    setenv("LUMEN_FORCE_SOFTWARE_RENDERER", "", 1);
+    require(
+        !lumen::forceSoftwareRendererFromEnvironment(),
+        "empty software override should leave hardware available");
+    unsetenv("LUMEN_FORCE_SOFTWARE_RENDERER");
+#endif
+    require(
+        !lumen::forceSoftwareRendererFromEnvironment(),
+        "absent software override should leave hardware available");
 }
 
 } // namespace

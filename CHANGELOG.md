@@ -2,161 +2,127 @@
 
 ## 0.9.0
 
-- Cleared temporary visibility through dynamic obstacles when the world
-  changes without new camera observations.
-- Kept late socket events and heartbeat replies from interrupting a new
-  edge connection. Concurrent desktop requests share one token renewal.
-- Required a protected signing key for Android releases. Added the camera
-  adapter tests and signing checks to mobile CI.
+### LumenSight Studio
 
-- Reorganized the operator guide into four setup paths with per-step links,
-  local progress, chapter search and a filterable shortcut reference. The
-  illustrated overview links to the editor tour. Locally bundled Three.js
-  scenes load on demand and include a keyboard-accessible fallback.
-- Rebuilt the native workspace around a cutaway demo home, a viewport toolbar,
-  searchable objects, selectable labels and an inspector that follows the
-  selection. Added a 16-second sample walk, keyframe snapping and frame steps.
-  Restored cooldowns on backward seeks and clipped Vulkan grid lines before
-  upload. Fixed a crash when hiding the selected object. Existing dock
-  layouts remain available.
-- Retired the standalone `lumen` command, package launchers and terminal
-  dashboard. Use **Home controls** in LumenSight Editor for enrollment,
-  property management, device setup, live status, issue filtering, occupancy,
-  diagnostics and JSON exports. Integrations can use the home-scoped API.
-- Fixed the Windows installer template and made channel changes replace
-  the private runtime even when the selected build bundles an older version.
-- Added recent layouts, global object search, window and panel restoration,
-  separate crash recovery copies and a dirty-state fix for edits after undo.
-  Recovery keeps the last saved world intact.
-- Redesigned mobile sign-in, home switching, live status and device controls.
-  Paired actual and desired light states, added responsive tablet layouts and
-  kept the recording indicator visible across tabs. Activation and occupancy
-  actions require a fresh review if the underlying data changes.
-- Added in-app preferences, running release notes, independent update alerts,
-  optional automatic checks, manual checks and feedback links. The desktop
-  can stage verified installers with separate permission. Mobile uses
-  confirmed store links. The browser offers a self-contained offline guide.
-  Stable and Nightly selections remain pending until the new build opens.
-- Added personal data export, active session review and remote sign-out on
-  desktop and phone. Account deletion checks identity, ownership and the
-  exact property impact. Owners can invite another Owner from the editor.
-- Added a ten-step property guide with portable progress and safe, separate
-  preparation and launch steps. Guide users can undo a progress replacement.
-  Phone users can pause uploads and review an interrupted mapping pass
-  before finishing it or discarding the local frames.
-- Replaced npm with pinned pnpm 11 workflows, frozen pnpm lockfiles, pnpm-aware
-  Docker builds, installer packaging, development scripts, CI caches, and an
-  explicit native-build-script dependency allowlist.
-- Added a Node 24/Fastify multi-home control plane with Argon2id password
-  storage, mandatory Owner TOTP, rotating refresh tokens, single-use recovery
-  codes and invitations, Owner/Manager/Viewer authorization, idempotency,
-  optimistic revisions, audit events, edge leases, and sequence-resumable live
-  state.
-- Added PostgreSQL persistence, Redis rate limiting/event fan-out, private
-  S3-compatible content-addressed snapshots, SQL migrations, health/readiness
-  endpoints, a production Dockerfile, Railway configuration, and local Compose
-  with PostgreSQL, Redis, and MinIO.
-- Added the Linux x64/ARM64 property edge with ONVIF Profile T discovery and
-  Profile S fallback, manual RTSP, FFmpeg decoding, pinned RTMO-s ONNX Runtime
-  inference, Home Assistant WebSocket/REST integration, encrypted local
-  secrets, SQLite recovery/outbox, atomic world caching, and a deterministic
-  native core oracle.
-- Added explicit camera binding and phone-assisted fiducial calibration with
-  reprojection diagnostics, calibrated world projection, 5 fps sampling,
-  200 ms fusion epochs, late-frame rejection, anonymous temporal association,
-  and no face recognition.
-- Added deterministic blind-section occupancy after input rejection and camera
-  fusion: independent multi-person tokens, duplicate-camera collapse, directed
-  portal crossing, indoor uncertainty persistence, adjacent-portal
-  transfer/removal, underflow protection, immediate property exits, bounded
-  outdoor expiry, restart checkpoints, and exact-off-deadline cancellation.
-- Added a property-local Home Assistant candidate list and edge-signed,
-  short-lived explicit fixture selection. Home creation rejects initial
-  fixtures, fabricated candidates, camera-created lights, and import-all
-  flows. Fixtures expose separate desired/reported state,
-  connectivity, observation time, activation reason, zone OR demand, and
-  Auto/Forced On/Forced Off/external override behavior.
-- Added Owner configuration of Home Assistant through the bound local edge.
-  The edge validates credentials before encrypted replacement, reconnects
-  with bounded backoff after transport loss and stops retrying a rejected
-  credential until replaced. The control plane never receives it.
-- Made bounded outdoor-property behavior opt-in per fixture so backyard
-  occupancy can drive only explicitly eligible outside lights.
-- Added explicit Owner review before activation, a return to Shadow and
-  per-camera consent for encrypted cloud inference. Creating a property and
-  generating its one-time edge code are separate actions. Owners can pair
-  phones and revoke capture access independently of account sessions.
-- Added two-sided edge replacement fencing: the old edge persists an inactive
-  lease and signs a release attestation before the control plane revokes its
-  credential, closes its socket, and permits a new pairing.
-- Added a 20-second idle-edge heartbeat for the 60-second cloud lease and
-  rejected expired leases on every edge-scoped world, runtime, discovery,
-  command-result, and inference path while preserving explicit renewal.
-- Replaced lifecycle readiness flags and arbitrary zone strings with
-  checksummed schema-v3 activation and bidirectional fixture/LightZone
-  validation. Edge activation rejection now advances a safety revision and
-  forces a complete shadow sync.
-- Made managed-world ownership explicit end to end. Every new home receives a
-  deterministic empty schema-v3 revision-zero bundle with no sample cameras,
-  people, zones, or fixtures; direct user cloud writes return
-  `active_edge_required`; and the native editor reads and saves through its
-  protected per-home edge binding. The edge validates and activates each
-  optimistic revision, persists an offline-outbox archive, and alone commits
-  it through the edge-scoped cloud endpoint.
-- Removed the implicit edge-Compose world seed. Managed edges synchronize and
-  cache the control-plane snapshot; `LUMEN_WORLD_PATH` is now only an explicit
-  standalone/development seed paired with `LUMEN_EDGE_HOME_ID`.
-- Added Android/iOS Flutter clients for account/TOTP login, household home
-  selection, camera/light/occupancy state, overrides, outside classification,
-  reconciliation, Ed25519 local-edge pairing, and real guided mapping through
-  CameraX, ARKit scene depth, and AVFoundation fallbacks.
-- Added an encrypted durable mobile frame journal with unique capture/frame
-  identity, strict sequence, chunk hashes, exact acknowledgements, bounded
-  backpressure, restart recovery, explicit finish/cancel, and direct local-edge
-  upload.
-- Added the optional, exact-size/SHA-pinned Depth Anything V2 Small ONNX
-  adapter for RGB-only AR mapping. Raw relative inverse depth becomes metric
-  only after real pose/intrinsics, translated multi-view, photometric
-  consistency, and deterministic scale-quality gates; failed gates remain
-  explicitly pending.
-- Added managed editor arguments, platform-secure credential loading,
-  reconnecting home event state, immutable track/frustum/section/light
-  overlays, optimistic edits, and offline read-only behavior.
-- Added the managed-schema inspector for authoring and editing property
-  boundaries, sections, portals, camera definitions, light fixtures, and light
-  zones from an empty home. Two-sided light mappings and relationship-aware
-  deletes are atomic and undoable, and editor open now imports v1/v2 layouts
-  into a collision-safe v3 sibling while preserving the original.
-- Upgraded managed projects to checksummed schema v3 with property boundaries,
-  indoor/outdoor sections, directed portals, authored cameras, light zones,
-  explicit fixtures, and copy-preserving schema-v1/v2 import.
-- Added protocol-v2 generated Protobuf home/revision/event/capture records,
-  authenticated binary WebSockets, strict message/home/sequence validation,
-  and 12-minute sequence-resumable rotation. Protected reconstruction patches
-  now reject camera, topology, zone, fixture, binding, and policy edits
-  atomically.
-- Added secure live-client token refresh plus full runtime resynchronization on
-  sequence/revision gaps, and 30-day capture-only mobile edge sessions with
-  local-administrator inventory and immediate revocation routes.
-- Added per-camera Owner-opt-in cloud inference using ephemeral X25519 and
-  AES-GCM, active-edge authorization, bandwidth limits, memory-only decryption,
-  model-hash verification, normalized input enforcement, concurrency/rate
-  limits, transient buffer zeroization, and degraded rather than fabricated
-  observations.
-- Corrected both local and cloud RTMO preprocessing to the reviewed SDK's
-  planar BGR 0–255 contract, enforced its 0.05 detection threshold, and added
-  a project-owned fictional-person golden that runs against the exact
-  hash-pinned model in release CI.
-- Added blind-indoor, outdoor-property, and protected-reconstruction scenarios;
-  native/service/edge/worker/mobile tests; multi-architecture edge image smoke
-  builds; SBOM generation; vulnerability scanning; and current architecture,
-  protocol, deployment, mobile, README, changelog, and operator-guide
-  documentation.
-- Added a one-command Docker rollout test with real PostgreSQL, Redis, Silo,
-  and control-plane containers. It verifies two-home isolation, signed fixture
-  selection, camera calibration, portal and occupancy lighting state, desktop and
-  protobuf client parity, control-plane interruption, encrypted edge outbox
-  recovery, exact sequence resumption, and opt-in cloud-inference degradation.
+- Use the new Electron workspace to set up a property, study an example
+  sightline without an account and open the model editor. Search for views,
+  properties, fixtures, zones, cameras and occupancy sections with Ctrl+K or ⌘K.
+- Choose Live status to filter problem readings and save a private snapshot.
+  Sign in through your own browser or recover a damaged local login. Ending
+  a session also closes its open views on the coordinator.
+- Try a sample walk in the editor’s local demo. Use Cutaway to select objects
+  behind walls without changing how lighting responds. Follow the offline
+  guide’s examples and return to your saved setup steps.
+- Inspect the eye position, ray, obstruction and activation volume in plan
+  or elevation. Select a fixture to compare automatic demand, operator override
+  and the last state reported by Home Assistant.
+- Manage the private Docker Compose stack or connect an existing Railway
+  environment. The Linux controller stays at the property and keeps lighting
+  working during coordinator outages.
+- The private stack now uses Silo for object storage. Before upgrading an
+  existing MinIO volume, follow the [backup steps](docs/deployment.md).
+- Pair controllers with a specific property. Review readiness and requested
+  versus applied modes before activating. Use the protected local pause if
+  the coordinator is unreachable.
+- Studio and the phone ask once at launch about automatic GitHub checks.
+  Opt in to see available Stable or Nightly releases from the main screen
+  at launch and during use. Manual checks and alerts remain independent.
+  Read release notes in the app. Studio can download a verified installer
+  with separate permission. Choose Later to keep it for the next session.
+  Both channels include Studio, standalone editor installers, the offline
+  guide and phone source. Signed
+  Android packages require a configured publisher.
+- Export, import and reset preferences without removing personal data.
+  Studio, Light study and the model editor restore window placement.
+- Review sessions, sign out another device, export personal data and review
+  account deletion on desktop and phone. Owners can invite a successor
+  without leaving a shared property or paired controller unattended.
+- Restart an interrupted authenticator enrollment. After verification, replace
+  an authenticator using the current password, an existing factor or spare
+  recovery code and proof from the new authenticator. Review the result
+  after a connection drop.
+- Find surfaces, fixtures, cameras, zones and sections in the model editor.
+  Use Save As to keep a separate local copy. A stale window can no longer
+  overwrite a changed project. Undo restores object visibility and collections.
+- Review a light override before sending it. A successful request stays
+  visible even if refreshing the property fails. Retrying an uncertain count
+  correction or invitation reuses its original request.
+- Match a phone by its device fingerprint and revoke local controller access
+  separately from signing it out. Keep encrypted passes when forgetting a pairing.
+- Concurrent Studio and model editor session writes now retry temporary
+  Windows file sharing conflicts without repeating an account change.
+- Large layouts share unchanged geometry across undo and redo. Saving,
+  checkpointing and publishing reuse the last encoding of an unchanged map.
+  Recover an interrupted draft with this editor before opening it in an older version.
+- Publish a managed layout in the background. Later edits stay in your draft.
+  Review the writer's active layout after an unconfirmed save. Each window
+  uses its own verified project copy.
+- Vulkan reuses unchanged scenes and uploads compact voxel data. Live zone
+  labels and changing overlays take less work on large maps.
+- Studio and phone clients space out reconnection attempts during outages.
+  Manual upload retries remain available while map frames are queued.
+
+### Lighting and mapping
+
+- Reduce memory use during depth reconstruction, idle database writes when
+  cameras are unavailable and work per light report during reconnection.
+- Calibrate in the camera's normalized image space using surveyed floor
+  and elevated points. Reachable tests estimated eye-to-volume visibility.
+  In view also requires a measured viewing direction. Use Shadow to verify
+  sightlines in the actual room before enabling automation.
+- Wait for the controller to apply the camera catalog before binding a private
+  stream. Keep existing calibrations when adding another camera.
+  Reduce decoder buffering so a 5 fps feed can start before the
+  controller marks it offline. Sample each actual camera frame at most once.
+  Limit RTMO threads on the controller and the optional inference worker to
+  keep frame processing responsive.
+- Keep usable observations when a camera fails. A healthy peer can still
+  prove visibility. Incomplete coverage cannot confirm an empty scene or
+  extend the uncertainty hold indefinitely.
+- Use the longest applicable delay among people who can see each zone.
+  Check the bend of each leg so standing people with long torsos no longer
+  trigger the seated delay or the wider seated viewing angle.
+- Reject mirror ghosts before fusion, preserve authored apertures and limit
+  dynamic obstacle carving to the current frame. Index obstacles to reduce
+  repeated intersection work in large scenes.
+- Create managed properties with an empty world. Confirm physical fixtures
+  explicitly and link each to one or more activation zones. A fixture stays
+  requested while any of its eligible zones demands light.
+- Track portal crossings for blind sections and require opt-in for outdoor
+  occupancy. Restore occupancy across restarts and keep overrides intact
+  through reconnects, delayed reports and controller replacement.
+- Import legacy layouts into a separate checksummed project. Review mapping
+  passes before applying them and recover earlier models as new revisions.
+
+### Services and mobile
+
+- Use the React Native companion for sign-in, device pairing, guided mapping
+  and property controls. Encrypted capture journals preserve separate passes
+  across interruptions and resume from acknowledged progress.
+- Restore Android release bundling with pnpm and check the signed test APK
+  for 16 KiB page compatibility on ARM64 and x86-64 in CI.
+- Keep fixed-camera video local by default. An Owner can allow encrypted,
+  memory-only inference per camera. The workspace shows when fallback is
+  actually processing frames. Stopping the worker lets active model calls
+  finish and clear frame buffers before the process exits.
+- Scope persistence to the changed property, bound reconnect payloads and
+  recover missed events without overwriting newer configuration or models.
+  The rollout suite exercises two properties, a coordinator interruption
+  and recovery through PostgreSQL, Redis and object storage.
+- Ship only the target CPU inference binding and leave package managers in
+  the build stage. Verify the native binding as each image is assembled.
+
+### Upgrading and distribution
+
+- Stop all coordinators, back up PostgreSQL and follow the database upgrade
+  instructions. Older writers cannot use the migrated database. Property
+  controllers can continue running locally.
+- Install the Electron archive for the complete workspace or a separate
+  native editor package. Nightlies use their own profile, window title and
+  icon. Check the release checksums and commit before use.
+- Build and verify with Bash, Node 24 and pinned pnpm dependencies. CI covers
+  Linux, Windows, macOS, Android and unsigned iOS builds. The operator guide
+  ships with the app and includes a hardware-free walkthrough.
 
 ## 0.8.0
 

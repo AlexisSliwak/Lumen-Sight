@@ -1,0 +1,706 @@
+import React, {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import {
+  ActivityIndicator,
+  AppState,
+  FlatList,
+  KeyboardAvoidingView,
+  Platform as OS,
+  Pressable,
+  ScrollView,
+  StatusBar,
+  Switch,
+  Text,
+  useColorScheme,
+  useWindowDimensions,
+  View,
+} from "react-native";
+import { initialWindowMetrics, SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import { Controller, propertyNeedsRefresh } from "./controller";
+import { platform } from "./platform";
+import { API_ENDPOINT } from "./config";
+
+import { Button, confirm, Field, observation, styles } from "./ui";
+import { AccountPanel } from "./AccountPanel";
+import { SavedPasses } from "./SavedPasses";
+import { PhoneNotice, SettingsPanel } from "./SettingsPanel";
+import { PhoneSettings } from "./preferences";
+import { MappingScreen } from "./MappingScreen";
+import { cameraFlag, DeviceList, HomeOverview, lightFlag, sectionFlag, type PropertyTab } from "./PropertyViews";
+import type { Runtime } from "./models";
+
+function CoordinatorSettings({controller, disabled, reset, draft, setAddress}: {
+  controller: Controller;
+  disabled: boolean;
+  reset: () => void;
+  draft: string | null;
+  setAddress: (value: string | null) => void;
+}) {
+  const origin = controller.api.origin;
+  const required = new URL(origin).hostname.endsWith(".invalid");
+  const open = required || draft !== null;
+  const address = draft ?? "";
+  return (
+    <View style={styles.card}>
+      <Text style={styles.kicker}>COORDINATOR</Text>
+      {open ? (
+        <>
+          {!required && <Text style={styles.label} selectable>Current address · {origin}</Text>}
+          <Text style={styles.note}>
+            Use the HTTPS address supplied by your property owner. Confirm the address before entering your password.
+            Each coordinator keeps its own local pairings and saved passes.
+          </Text>
+          <Field label="HTTPS address" inputMode="url" placeholder="https://…" value={address}
+            editable={!disabled} onChange={setAddress} />
+          <Button
+            title="Use this coordinator"
+            disabled={disabled || !address.trim() || address === origin}
+            onPress={() => {
+              reset();
+              void controller.changeCoordinator(address).then(confirmed => {
+                if (confirmed) setAddress(null);
+              });
+            }}
+          />
+          {!required && <Button title="Keep current address" tone="quiet" disabled={disabled}
+            onPress={() => { reset(); setAddress(null); }} />}
+        </>
+      ) : (
+        <>
+          <Text style={styles.label}>{origin}</Text>
+          <Button title="Change coordinator" tone="quiet" disabled={disabled}
+            onPress={() => { reset(); setAddress(origin); }} />
+        </>
+      )}
+    </View>
+  );
+}
+
+function edgeLabel(edge: Runtime["edge"]): string {
+  if (edge.state === "expired") return "Controller contact expired";
+  if (!edge.online && edge.state !== "degraded")
+    return edge.state === "offline" ? "Edge offline" : "Controller unconfirmed";
+  if (edge.expiresAt == null) return "Lease unconfirmed";
+  return edge.state === "degraded" ? "Edge degraded" : "Edge online";
+}
+
+export function Application({ controller }: { controller: Controller }) {
+  const state = useSyncExternalStore(
+    controller.subscribe,
+    controller.getSnapshot,
+  );
+  const [email, setEmail] = useState(""),
+    [password, setPassword] = useState(""),
+    [code, setCode] = useState("");
+  const [selection, choose] = useState<{tab: PropertyTab; home?: string; focus?: string}>({tab: "home"});
+  const tab = selection.tab;
+  const focus = selection.home === state.home?.id ? selection.focus : undefined;
+  const setTab = (next: PropertyTab, id?: string) => choose({tab: next, home: state.home?.id, focus: id});
+  const subtitle = state.home ? state.home.name + " · " + state.home.role : "Secure property control";
+  const dark = useColorScheme() === "dark";
+  const {width, height, fontScale} = useWindowDimensions();
+  const compact = height < 680 || width < 355 || fontScale > 1.15;
+  const rail = width >= 760 && height >= 540 && fontScale < 1.5;
+  const [panel, setPanel] = useState<"settings" | "update" | "passes" | null>(null);
+  const [preferences] = useState(() => new PhoneSettings(controller.api.credentials));
+  function openPanel(next: typeof panel) {
+    setPassword("");
+    setCode("");
+    if (next === "update") preferences.dismiss();
+    setPanel(next);
+  }
+  const [showControls, setShowControls] = useState(false);
+  useEffect(() => {
+    preferences.foreground(AppState.currentState == null || AppState.currentState === "active");
+    void preferences.initialize();
+    void controller.initialize();
+    const sub = AppState.addEventListener("change", (value) => {
+      preferences.foreground(value === "active");
+      void controller.setForeground(value === "active").catch(() => undefined);
+    });
+    return () => {
+      sub.remove();
+      preferences.dispose();
+      void controller.dispose().catch(() => undefined);
+    };
+  }, [controller, preferences]);
+  const configure = state.home?.role !== "viewer" && !!state.home;
+  const needsRefresh = propertyNeedsRefresh(state);
+  const disabled = state.busy || !configure || needsRefresh;
+  const needsAddress = new URL(controller.api.origin).hostname.endsWith(".invalid");
+  const [coordinatorDraft, editCoordinator] = useState<string | null>(null);
+  const signInLocked = state.busy || state.signOutPending || needsAddress || coordinatorDraft !== null;
+  useEffect(() => { editCoordinator(null); }, [controller.api.origin, state.session]);
+  useEffect(() => {
+    if (!state.home) {
+      choose({tab: "home"});
+      setShowControls(false);
+    }
+  }, [state.home]);
+  if (state.session === "loading") {
+    return (
+      <SafeAreaView style={[styles.root, styles.dark, styles.startup]}>
+        <StatusBar barStyle="light-content" />
+        <Text style={styles.brand}>LumenSight</Text>
+        <ActivityIndicator color="#9cedcf" accessibilityLabel="Restoring session" />
+        <Text style={styles.subtitle} accessible={false}>Restoring session…</Text>
+      </SafeAreaView>
+    );
+  }
+  const coordinator = state.session === "signedOut" && (
+    <CoordinatorSettings controller={controller} draft={coordinatorDraft} setAddress={editCoordinator}
+      disabled={state.busy || state.signOutPending} reset={() => { setPassword(""); setCode(""); }}/>
+  );
+  return (
+    <SafeAreaView style={[styles.root, dark && styles.dark]}>
+      <StatusBar barStyle={dark ? "light-content" : "dark-content"} />
+      <KeyboardAvoidingView
+        style={styles.canvas}
+        behavior={OS.OS === "ios" ? "padding" : undefined}
+      >
+        <View style={styles.header}>
+          <View style={styles.emblem} accessible={false}>
+            <View style={styles.slash} />
+            <View style={styles.slash} />
+            <View style={[styles.slash, styles.slashGold]} />
+          </View>
+          <View style={styles.fill}>
+            <Text accessibilityRole="header" style={styles.brand}>LumenSight</Text>
+            <Text style={styles.subtitle} numberOfLines={2} accessibilityLabel={subtitle}>{subtitle}</Text>
+          </View>
+          <Pressable accessibilityRole="button" accessibilityLabel={panel ? "Done · Close " + panel : "Settings"}
+            style={styles.settingsButton} disabled={state.busy || !!controller.mapping.active}
+            accessibilityState={{disabled: state.busy || !!controller.mapping.active}}
+            onPress={() => openPanel(panel ? null : "settings")}>
+            <Text style={styles.selectedText}>{panel ? "Done" : "Settings"}</Text>
+          </Pressable>
+        </View>
+        {!panel && !controller.mapping.active &&
+          <PhoneNotice state={state} settings={preferences} viewUpdate={() => openPanel("update")}/>}
+        {(controller.mapping.shutdownError || state.error) && (
+          <ScrollView style={[styles.errorBox, {maxHeight: Math.min(132, height * 0.2)}]}>
+            <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>
+              {[controller.mapping.shutdownError, state.error].filter(Boolean).join(" ")}
+            </Text>
+          </ScrollView>
+        )}
+        {controller.mapping.stoppingCamera &&
+          <Text style={styles.status} accessibilityLiveRegion="polite">Stopping camera…</Text>}
+        {!!controller.mapping.shutdownError && !state.signOutPending &&
+          <Button title="Retry camera stop" onPress={() => void controller.retryCameraStop()} />}
+        {state.busy && <ActivityIndicator accessibilityLabel="Working" />}
+        {panel === "passes" ? (
+          <SavedPasses controller={controller} busy={state.busy || state.signOutPending} close={() => openPanel("settings")}/>
+        ) : panel ? (
+          <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+            <Text style={styles.title} accessibilityRole="header">{panel === "update" ? "Software update" : "Settings"}</Text>
+            {panel === "settings" && state.session === "ready" &&
+              <AccountPanel key={state.home?.id + "/" + state.home?.role} controller={controller} busy={state.busy}
+                reviewSaved={() => openPanel("passes")}/>}
+            {panel === "settings" && coordinator}
+            {panel === "settings" && <Button title="Saved mapping passes" tone="quiet" disabled={state.busy}
+              onPress={() => openPanel("passes")}/>}
+            <SettingsPanel settings={preferences} updateOnly={panel === "update"}
+              mappingBusy={!!controller.mapping.active || controller.mapping.uploadInProgress}/>
+          </ScrollView>
+        ) : state.session === "signedOut" ? (
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={styles.content}
+          >
+            {coordinator}
+            <Text style={styles.title}>Sign in</Text>
+            <Field label="Email" inputMode="email" value={email} onChange={setEmail} />
+            <Field
+              label="Password"
+              editable={!signInLocked}
+              value={password}
+              onChange={setPassword}
+              secret
+            />
+            <Button
+              title="Sign in"
+              disabled={signInLocked || !email || !password}
+              onPress={() => {
+                const submitted = password;
+                setPassword("");
+                void controller.login(email, submitted);
+              }}
+            />
+            {state.signOutPending && (
+              <Button
+                title="Retry sign out"
+                disabled={state.busy}
+                onPress={() => {
+                  void controller.logout();
+                }}
+              />
+            )}
+          </ScrollView>
+        ) : state.session === "totp" ? (
+          <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+            <Text style={styles.title}>Two-factor verification</Text>
+            <Text style={styles.note}>Use your authenticator or enter a one-time recovery code with its hyphens.</Text>
+            <Field
+              label="Authenticator or recovery code"
+              value={code}
+              onChange={setCode}
+              secret
+            />
+            <Button
+              title="Verify"
+              disabled={state.busy || !code.trim()}
+              onPress={() => {
+                void controller.totp(code);
+                setCode("");
+              }}
+            />
+            <Button
+              title="Cancel sign in"
+              onPress={() => {
+                setCode("");
+                void controller.logout();
+              }}
+            />
+          </ScrollView>
+        ) : !state.home ? (
+          <View style={styles.fill}>
+            <FlatList
+              data={state.homes}
+              keyExtractor={(home) => home.id}
+              contentContainerStyle={styles.content}
+              ListEmptyComponent={
+                <Text style={styles.label}>
+                  {state.busy ? "Loading properties…" : state.homesLoaded ? "No properties are available." :
+                    "Property list unavailable. Check the connection and refresh."}
+                </Text>
+              }
+              renderItem={({ item }) => (
+                <Button
+                  title={`${item.name} · ${item.role} · last check ${item.edgeOnline ? "online" : "offline"}`}
+                  onPress={() => {
+                    void controller.select(item);
+                  }}
+                />
+              )}
+            />
+            <Button
+              title="Refresh properties"
+              tone="quiet"
+              disabled={state.busy}
+              onPress={() => {
+                void controller.refresh();
+              }}
+            />
+            <Button
+              title="Sign out"
+              tone="quiet"
+              onPress={() => {
+                void controller.logout();
+              }}
+            />
+          </View>
+        ) : (
+          <View style={styles.fill}>
+            {compact && (
+              <View style={styles.actions}>
+                <Text style={[styles.note, styles.fill]}>
+                  Last applied {state.runtime?.applied ?? "unknown"}
+                  {state.runtime && " · " + edgeLabel(state.runtime.edge)}
+                  {" · "}{state.live}
+                </Text>
+                <Button title={showControls ? "Close controls" : "Property controls"} tone="quiet"
+                  onPress={() => setShowControls(open => !open)} />
+              </View>
+            )}
+            {(!compact || showControls) && (
+              <ScrollView style={[styles.controls, {maxHeight: height * 0.39}]}>
+                <View style={styles.actions}>
+                  <Button
+                    title="Properties"
+                    tone="quiet"
+                    onPress={() => {
+                      if (controller.mapping.active) setTab("mapping");
+                      else {
+                        setTab("home");
+                        void controller.select(null);
+                      }
+                    }}
+                  />
+                  <Button
+                    title="Refresh"
+                    tone="quiet"
+                    disabled={state.busy}
+                    onPress={() => {
+                      void controller.refresh();
+                    }}
+                  />
+                  <Button
+                    title="Sign out"
+                    tone="quiet"
+                    onPress={() => {
+                      void controller.logout();
+                    }}
+                  />
+                </View>
+                <Text style={styles.status}>
+                  {state.runtime ? edgeLabel(state.runtime.edge) : "No runtime snapshot"} · {state.live}
+                </Text>
+                {state.runtime && (
+                  <>
+                    <Text style={styles.status}>
+                      Requested {state.runtime.lifecycle} · {state.runtime.lifecycleStatus ?? "unconfirmed"}
+                      {state.runtime.lifecycleError ? ` · ${state.runtime.lifecycleError.replace(/_/g, " ")}` : ""}
+                    </Text>
+                    <Text style={styles.status}>
+                      Last applied {state.runtime.applied ?? "unknown"}
+                      {state.runtime.appliedRevision == null ? "" : ` · config ${state.runtime.appliedRevision}`}
+                      {" · "}World {state.runtime.worldRevision}
+                    </Text>
+                    <Text style={styles.status}>
+                      Edge last observed {observation(state.runtime.edge.observedAt)}
+                    </Text>
+                  </>
+                )}
+                {state.home.role === "owner" && (
+                  <View style={styles.actions}>
+                    <Button
+                      title="Shadow"
+                      tone="quiet"
+                      disabled={disabled || !state.runtime}
+                      onPress={() => {
+                        void controller.command("lifecycle", "", {
+                          lifecycle: "shadow",
+                        });
+                      }}
+                    />
+                    <Button
+                      title="Enable automation"
+                      disabled={disabled || !state.runtime}
+                      onPress={() => {
+                        void controller.confirm(
+                          () =>
+                            confirm(
+                              "Enable physical automation?",
+                              `${state.home?.name} · world ${state.runtime?.worldRevision} · config ${state.runtime?.configRevision}\nThe edge will control confirmed fixtures when activation checks pass. Manual overrides remain in force.`,
+                            ),
+                          () =>
+                            controller.command("lifecycle", "", {
+                              lifecycle: "active",
+                            }),
+                        );
+                      }}
+                    />
+                  </View>
+                )}
+              </ScrollView>
+            )}
+            <View style={[styles.fill, rail && styles.split]}>
+              <View style={rail ? styles.rail : styles.row}>
+                {([["home", "Home"], ["lights", "Lights"], ["cameras", "Cameras"], ["occupancy", "People"], ["mapping", "Map"]] as const).map(
+                  ([name, label]) => (
+                    <Pressable
+                      key={name}
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected: name === tab }}
+                      accessibilityLabel={label}
+                      onPress={() => setTab(name)}
+                      style={[styles.tab, rail && styles.railTab, tab === name && styles.selected]}
+                    >
+                      <Text style={[styles.tabText, tab === name && styles.selectedText]}>{label}</Text>
+                    </Pressable>
+                  ),
+                )}
+              </View>
+              <View style={styles.fill}>
+                {controller.mapping.capturing(state.home.id) && tab !== "mapping" && (
+                  <Button title="Mapping pass active · Return to Map" onPress={() => setTab("mapping")} />
+                )}
+                {state.commandStatus && tab !== "mapping" &&
+                  <Text style={styles.status} accessibilityLiveRegion="polite">{state.commandStatus}</Text>}
+                {needsRefresh && tab !== "mapping" &&
+                  <Button title="Refresh property state" disabled={state.busy} onPress={() => void controller.refresh()}/>}
+                {tab !== "mapping" && !state.runtime ? (
+                  <View style={styles.content}>
+                    <Text style={styles.label}>Waiting for the latest property readings.</Text>
+                    <Button title="Retry connection" disabled={state.busy} onPress={() => void controller.refresh()}/>
+                  </View>
+                ) : tab === "home" && state.runtime ? (
+                  <HomeOverview runtime={state.runtime} live={state.live === "Live" && !needsRefresh} settings={preferences} open={setTab}/>
+                ) : tab === "lights" ? (
+                  <DeviceList
+                    key={state.home.id + "/lights"}
+                    entries={state.runtime?.lights ?? []}
+                    focus={focus} flag={lightFlag} search="Search lights"
+                    empty="No managed lights in this snapshot."
+                    renderItem={({ item }) => (
+                      <View style={styles.card}>
+                        <Text style={styles.kicker}>{item.managed === false ? "UNMANAGED" : "LIGHT"} · {item.entity ?? item.id}</Text>
+                        <Text style={styles.title}>{item.name}</Text>
+                        <Text style={styles.highlight}>
+                          Reported: {item.reported} · Desired:{" "}
+                          {item.desiredOn ? "on" : "off"}
+                        </Text>
+                        <Text style={styles.label}>
+                          {item.connected ? "Connected" : "Disconnected"} ·{" "}
+                          {item.mode} · {item.reason}
+                        </Text>
+                        <Text style={styles.label}>
+                          Zones: {item.zones.join(", ") || "Unassigned"}
+                        </Text>
+                        <Text style={styles.label}>
+                          Last observed: {observation(item.observedAt)}
+                        </Text>
+                        <Text style={styles.note}>
+                          {item.classification === "indoor" ? "Indoor" : "Outside"}
+                          {item.classification === "outdoor_property" && (item.inferred ? " · Inferred occupancy enabled" : " · Inferred occupancy disabled")}
+                        </Text>
+                        {configure && <>
+                          <View style={styles.row}>
+                            {[
+                              { label: "Resume Auto", mode: "auto" },
+                              { label: "Force On", mode: "forced_on" },
+                              { label: "Force Off", mode: "forced_off" },
+                            ].map((action) => (
+                              <Button
+                                key={action.mode}
+                                title={action.label}
+                                disabled={disabled || item.managed === false}
+                                tone={item.mode === action.mode ? "primary" : "quiet"}
+                                onPress={() => {
+                                  void controller.confirm(
+                                    () => confirm(
+                                      action.label + " for " + item.name + "?",
+                                      (item.entity ?? item.id) + " · " + (action.mode === "auto"
+                                        ? "Clear the manual override and let automation control this fixture."
+                                        : "This overrides automation and can switch the fixture immediately. Choose Resume Auto to release it."),
+                                    ),
+                                    () => controller.command("mode", item.id, {mode: action.mode}),
+                                    false,
+                                    current => current?.lights.some(light => light.id === item.id &&
+                                      light.entity === item.entity && light.name === item.name &&
+                                      light.managed === item.managed && light.mode === item.mode) === true,
+                                  );
+                                }}
+                              />
+                            ))}
+                          </View>
+                          <Button
+                            title={
+                              item.classification === "indoor"
+                                ? "Classify as outside"
+                                : "Classify as indoor"
+                            }
+                            disabled={disabled || item.managed === false}
+                            tone="quiet"
+                            onPress={() => {
+                              void controller.command("classification", item.id, {
+                                classification:
+                                  item.classification === "indoor"
+                                    ? "outdoor_property"
+                                    : "indoor",
+                                inferred_occupancy_eligible: false,
+                              });
+                            }}
+                          />
+                          {item.classification === "outdoor_property" && (
+                            <View style={styles.row}>
+                              <Text style={styles.label}>
+                                Allow inferred outdoor occupancy
+                              </Text>
+                              <Switch
+                                accessibilityLabel={`Allow inferred outdoor occupancy for ${item.name}`}
+                                disabled={
+                                  disabled || item.managed === false ||
+                                  (!item.inferred && state.home?.role !== "owner")
+                                }
+                                value={item.inferred}
+                                onValueChange={(value) => {
+                                  void controller.command("classification", item.id, {
+                                    classification: "outdoor_property",
+                                    inferred_occupancy_eligible: value,
+                                  });
+                                }}
+                              />
+                            </View>
+                          )}
+                        </>}
+                      </View>
+                    )}
+                  />
+                ) : tab === "cameras" ? (
+                  <DeviceList
+                    key={state.home.id + "/cameras"}
+                    entries={state.runtime?.cameras ?? []}
+                    focus={focus} flag={cameraFlag} search="Search cameras"
+                    empty="No fixed cameras in this snapshot."
+                    renderItem={({ item }) => (
+                      <View style={styles.card}>
+                        <Text style={styles.title}>{item.name}</Text>
+                        <Text style={styles.label}>
+                          Last report {item.state} ·{" "}
+                          {item.calibrated ? "Calibrated" : "Uncalibrated"}
+                        </Text>
+                        <Text style={styles.label}>
+                          Eye calibration {item.eyeCalibrated == null ? "unknown" : item.eyeCalibrated ? "ready" : "missing"}
+                          {item.calibration ? ` · ${item.calibration}` : ""}
+                          {item.calibrationError ? ` · ${item.calibrationError.replace(/_/g, " ")}` : ""}
+                        </Text>
+                        <Text style={styles.highlight}>
+                          Cloud permission {item.cloudEnabled ? "enabled" : "disabled"}
+                          {" · "}Processing {item.cloudActive == null ? "unconfirmed" : item.cloudActive ? "active" : "inactive"}
+                        </Text>
+                        <Text style={styles.note}>
+                          Last frame {observation(item.observedAt)}{item.frameStale ? " · stale" : ""}
+                        </Text>
+                        <Text style={styles.note}>
+                          Last health report {observation(item.healthAt ?? null)}
+                        </Text>
+                        {state.home?.role === "owner" && <Button
+                          title={
+                            item.cloudEnabled
+                              ? "Disable cloud inference"
+                              : "Enable cloud inference"
+                          }
+                          disabled={disabled}
+                          onPress={() => {
+                            void controller.confirm(
+                              () =>
+                                item.cloudEnabled
+                                  ? Promise.resolve(true)
+                                  : confirm(
+                                      "Enable encrypted cloud inference?",
+                                      "This allows this camera to send frames off the property for encrypted, memory-only cloud processing.",
+                                    ),
+                              () =>
+                                controller.command("cloud", item.id, {
+                                  enabled: !item.cloudEnabled,
+                                }),
+                              false,
+                              current => current?.cameras.some(camera =>
+                                camera.id === item.id && camera.cloudEnabled === item.cloudEnabled &&
+                                camera.name === item.name) === true,
+                            );
+                          }}
+                        />}
+                      </View>
+                    )}
+                  />
+                ) : tab === "occupancy" ? (
+                  <PeopleList key={state.home.id + "/" + state.home.role}
+                    sections={state.runtime?.sections ?? []} focus={focus}
+                    controller={controller} readOnly={!configure} disabled={disabled}/>
+                ) : (
+                  <MappingScreen
+                    key={state.home.id}
+                    controller={controller}
+                    home={state.home}
+                    runtime={state.runtime}
+                    disabled={state.busy || !configure}
+                  />
+                )}
+              </View>
+            </View>
+          </View>
+        )}
+      </KeyboardAvoidingView>
+    </SafeAreaView>
+  );
+}
+function PeopleList({sections, focus, controller, readOnly, disabled}: {
+  sections: Runtime["sections"]; focus?: string; controller: Controller; readOnly: boolean; disabled: boolean;
+}) {
+  // FlatList may unmount a filtered or offscreen row. Keep drafts with the property.
+  const [drafts, updateDrafts] = useState(() => new Map<string, string>());
+  return <DeviceList entries={sections} focus={focus} flag={sectionFlag} search="Search sections"
+    empty="No occupancy sections in this snapshot."
+    renderItem={({item}) => <Occupancy
+      section={item} readOnly={readOnly} disabled={disabled}
+      value={drafts.get(item.id) ?? String(item.count)}
+      setValue={text => updateDrafts(previous => {
+        const next = new Map(previous);
+        if (text === String(item.count)) next.delete(item.id);
+        else next.set(item.id, text);
+        return next;
+      })}
+      save={(count, unchanged) => {
+        void controller.confirm(
+          () => confirm(
+            "Correct " + item.name + " to " + count + "?",
+            "The last reported count is " + item.count + ". This queues a correction and can affect automatic lighting.",
+          ),
+          () => controller.command("occupancy", item.id, {count}),
+          false,
+          current => unchanged() && current?.sections.some(section =>
+            section.id === item.id && section.name === item.name && section.count === item.count) === true,
+        );
+      }}
+    />}/>;
+}
+
+function Occupancy({
+  section,
+  value,
+  setValue,
+  readOnly,
+  disabled,
+  save,
+}: {
+  section: Runtime["sections"][number];
+  value: string;
+  setValue: (value: string) => void;
+  readOnly: boolean;
+  disabled: boolean;
+  save: (count: number, unchanged: () => boolean) => void;
+}) {
+  const {name, count, uncertainCount, outdoor, inferred} = section;
+  const edit = useRef(0);
+  const valid = /^\d+$/.test(value) && Number(value) <= 10_000;
+  return (
+    <View style={styles.card}>
+      <Text style={styles.title}>{name}</Text>
+      <Text style={styles.label}>
+        {count} {count === 1 ? "person" : "people"} ·{" "}
+        {uncertainCount == null
+          ? section.uncertain ? "Uncertainty reported" : "Uncertain count unknown"
+          : `${uncertainCount} uncertain`}
+      </Text>
+      <Text style={styles.note}>
+        {outdoor ? "Outdoor property" : "Indoor"} · Coverage {section.coverage ?? "unknown"}
+        {section.coverageUncertain ? " (uncertain)" : ""}
+      </Text>
+      <Text style={styles.note}>
+        Inferred occupancy {inferred == null ? "unknown" : inferred ? "enabled" : "disabled"}
+      </Text>
+      {!readOnly && <>
+        <Field
+          label={`Correct count for ${name}`}
+          value={value}
+          onChange={text => { ++edit.current; setValue(text); }}
+          numeric
+        />
+        {!valid && <Text style={styles.highlight}>Enter a whole number from 0 to 10,000.</Text>}
+        <Button
+          title={`Reconcile ${name}`}
+          disabled={disabled || !valid}
+          onPress={() => {
+            const reviewed = edit.current;
+            save(Number(value), () => reviewed === edit.current);
+          }}
+        />
+      </>}
+    </View>
+  );
+}
+export default function App() {
+  const [controller] = useState(() => new Controller(platform, API_ENDPOINT));
+  return (
+    <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+      <Application controller={controller} />
+    </SafeAreaProvider>
+  );
+}

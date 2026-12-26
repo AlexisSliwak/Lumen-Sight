@@ -10,9 +10,9 @@ commands.
 ```text
                        PostgreSQL
                     /  Redis
-                    |  private S3-compatible bucket
+Desktop -------\    |  private S3-compatible bucket
 mobile --------+--> control plane
-desktop -------/          |
+editor --------/          |
                            | active lease, commands, snapshots, events
                            v
                      property edge
@@ -32,7 +32,7 @@ desktop -------/          |
 - Private S3-compatible storage holds content-addressed `.lumenworld`
   snapshot bundles.
 - `/healthz` reports liveness and `/readyz` checks configured dependencies.
-- `server/docker-compose.yml` provides PostgreSQL, Redis, MinIO, migrations,
+- `server/docker-compose.yml` provides PostgreSQL, Redis, Silo object storage, migrations,
   and the control plane for local development.
 - `server/Dockerfile` and `server/railway.json` provide the Railway service
   boundary.
@@ -43,11 +43,39 @@ active edge lease and one world writer. Creating a home stores a deterministic
 empty schema-v3 snapshot at world revision zero; its authored camera, person,
 light-zone, and fixture collections are all empty.
 
+Mutation receipts retain their event alongside the result. An idempotent retry
+republishes the same event sequence after persistence, recovering from an
+earlier fan-out failure. Consumers ignore already-applied sequences. Claiming
+an occupied home requires local release even if another pairing code predates
+the first claim.
+
+A cold start reads the installation once. Migration 002 stores ordered records
+and revisioned event slots scoped to each property. Normal writes compare the
+records they read, retain exact command payload order and update only changed
+records. A shared commit counter still serializes publication. A refresh merges
+committed changes and evictions under that counter. A changed property catalog
+can still require a full catalog write. For upgrades and reversal see
+[Deployment](deployment.md#coordinator-upgrades).
+
+Account and home reads check the current session and household role against
+immutable repository records. A property selector receives only its requested
+home in the homes collection and must authorize access inside the selector.
+The repository detaches only the selected response. Home listings use a
+per-request table of the user's roles and return summaries and lease state.
+World downloads select the snapshot digest after checking household access
+or the edge's credential, home binding and lease. Detail reads omit unrelated
+accounts, discovery results, retained history and authored worlds.
+Legacy replay copies only events newer than the supplied cursor.
+Shared wire conversion reuses field-name conversions within each message,
+with a 256-key cap. Arbitrary dictionary keys cannot accumulate across requests;
+output key ordering and collision behavior remain unchanged.
+
 ### Property edge
 
 `edge/` is a Linux x64/ARM64 Node 24 adapter image. It owns all physical I/O:
 
-- ONVIF WS-Discovery with Profile T preference and Profile S fallback;
+- ONVIF WS-Discovery with Profile T preference and Profile S fallback,
+  retaining the selected profile's media endpoint for stream requests;
 - manual RTSP fallback;
 - FFmpeg RGB decoding with bounded buffering;
 - pinned RTMO-s 640x640 inference through ONNX Runtime;
@@ -68,16 +96,21 @@ The edge starts `lumen_edge_oracle`, a line-oriented native adapter around the
 deterministic core. Adapter-supplied monotonic and elapsed time makes checkpoint
 restore deterministic. Network loss does not stop the current local world,
 camera pipeline, occupancy engine, or Home Assistant reconciliation.
+Failed startup closes acquired API, retry, process and store resources before
+exiting with failure, including TLS configuration and listener-binding failures.
 
-The cloud claim and local administration session are separate. An Owner
-claims the edge with a one-time code. In **Property edge → Bind local edge**,
-the desktop editor verifies the home against the trusted local HTTPS origin
-and protects the per-home binding with the operating-system credential store.
-Camera source data and Home Assistant credentials travel from the editor
-directly to that edge. Home Assistant validation must succeed before the edge
-replaces the encrypted credential. The editor receives redacted adapter status.
-**Pair a phone** creates a single-use challenge scoped to one home. The phone
-never receives the administrator token.
+The cloud claim and local administration session are separate. An Owner claims
+the edge to a home with a one-time cloud code. The desktop app then binds to
+the edge's trusted HTTPS origin with **Bind local edge**; its
+administrator token is supplied in a masked input and saved in a protected per-home session. Camera source JSON
+travels from the desktop directly to the edge, never through the control plane.
+Home Assistant `{base_url, access_token}` fields follow the same private
+local path through **Connect Home Assistant**; validation must succeed before
+the encrypted stored credential is replaced, and only redacted adapter status
+is returned.
+**Pair a phone** turns the local administrator session into a
+single-use, home-scoped phone challenge without exposing the administrator
+token to the app.
 
 ### Deterministic portable core
 
@@ -104,24 +137,92 @@ decode/infer (adapter)
 
 Filtering precedes fusion, so a mirror ghost or static-occluded observation
 cannot win confidence election or create an occupancy token. Dynamic carving
-is frame-local and can affect only `dynamic=true` obstacles. Reevaluating
-the world without a new camera frame clears the previous sight lines.
-Demand arriving at an exact off deadline cancels the pending-off transition.
+is frame-local and can affect only `dynamic=true` obstacles. Demand arriving
+at an exact off deadline cancels the pending-off transition.
+
+The edge estimates posture from projected joints. A seated pose requires
+a bent leg with a reliable hip, knee and ankle on the same side. A second
+complete, straight leg takes precedence. This estimate affects the In view
+field of view and the zone timer. It cannot establish a clear ray by itself.
+Each zone remembers the longest posture delay among people with clear
+sightlines in the most recent frame that showed it. The first such ray stays
+on the display. The [scenario rules](scenario-reference.md) give the factors.
+
+Input time and delays use non-negative monotonic milliseconds. Deadlines that
+would overflow saturate at the signed 64-bit maximum. A restored token may carry
+a negative `entered_at_ms` offset in the new boot epoch to preserve its previous
+age. Restored `last_observed_at_ms` clamps at zero. A restart neither refreshes
+an observation nor restarts an outdoor expiry timer.
+The reconstruction CLI also rejects negative capture timestamps before computing
+the evidence span or modifying the world.
 
 ### Clients
 
 All clients use the same home-scoped authorization and runtime model:
 
-- The native editor shows the editable world and immutable runtime overlays.
-  **Home controls** uses a bundled Node service in `desktop/`. Typed requests
-  and results cross private pipes. Home, edge and session operations stay
-  outside the deterministic core. The service has no separate launcher.
-- `mobile/` provides Android and iOS account, home, camera, light, occupancy
-  and guided mapping flows.
+- `desktop/` is the Electron studio. Its sandboxed renderer loads bundled assets
+  from an allowlist, and a narrow preload API calls private services in the
+  main process. A second isolated window runs the light study without an
+  administration bridge. The selected home's live stream coalesces redraws
+  over 75 ms and is discarded when leaving that property. Live status and
+  Overview share one connection. [Issue filtering](../shared/live-status.ts)
+  runs against the last received snapshot. The editor owns its subscription
+  only while its Live status page is open.
+- `cli/` serves both the Electron workspace and the native editor. The latter
+  uses a bounded private process pipe. The command harness is source-only.
+  Stable and nightly sessions, service credentials, caches and editor recovery
+  directories are separate. Window placement and panel layout use the
+  running channel's profile. The controller remains the only live world writer.
+  Studio channels share nonsecret preferences. Standalone editor update
+  choices use their own `editor/preferences.json` across channels. Startup
+  moves an older editor preferences file there before Studio reads its
+  own settings. Both use a lock when saving. Imports keep local consent
+  for automatic checks and downloads. Notifications are independent. A staged installer belongs to the running
+  profile and selected channel. Studio revalidates its digest before an
+  explicit handoff to the system package manager. Both clients reject offers
+  without a matching [saved-data family](../shared/releases.ts).
+- The Services view uses Docker Compose with a fixed manifest or a project
+  token restricted to one Railway environment. A local confirmation names
+  the action and target. The app inspects the service again before acting.
+  Stopping the coordinator stack leaves the property controller independent.
+  Signing out or forgetting Railway retires its in-memory connection and
+  pending requests. An uncertain change requires a new inspection before a
+  subsequent operation. Last-known service status stays visible on failure.
+- `mobile/` provides React Native Android/iOS account, home, camera, light,
+  occupancy, and guided mapping flows. Strict TypeScript handles UI and client
+  coordination; Codegen TurboModules retain native capture and secure storage
+  under the New Architecture.
+- `lumen_editor_native --home <id> --endpoint <url>` shows the world plus
+  immutable runtime overlays.
 
-The operator guide stores its own progress and preferences in the browser.
-It can run locally without signing into a home. Its interactive examples
-cannot send commands to devices.
+Both clients use [the public account contract](../shared/account.ts).
+Session lists, revocation and personal export are scoped to the authenticated
+user. The coordinator computes household impact from the current directory.
+Deletion must verify fresh proof and the reviewed impact in a serialized
+operation. [Protocol v2](protocol.md#account-management) describes the checks.
+Local phone grants are independent of coordinator sessions. A bound Owner
+can identify and revoke each paired grant by comparing its device fingerprint
+with the phone. Local removal preserves encrypted passes. Rejected property
+access clears the affected view and stops capture. Transport failures retain
+last-known state until the next authorized read or event.
+
+The native model editor remembers local file paths and normal window bounds
+in the device profile. Its single background writer checkpoints immutable
+edits after three quiet seconds or thirty seconds of continuous changes.
+A clean save, undo back to the saved world or confirmed discard retires
+the current automatic copy. The user can reopen an interrupted session as an
+unsaved local layout. This never writes to the installed world, publishes a
+revision or restores a server session. A local save compares the originally
+loaded manifest under the same project lock that commits the replacement.
+A missing project or a concurrent save leaves the conflicting changes dirty.
+An explicit Save As to a different project remains available.
+
+Cutaway uses a single authored floor to identify the near facade and
+ceiling. It excludes those surfaces from rendering, picking and snapping
+while keeping selected objects visible. Lighting still uses the full world.
+Seeking backward reconstructs the recent fixed-step observations within
+the longest editor off delay. Adding a walk to the untouched local demo
+uses the same undoable transaction as an authored path.
 
 Home selection is local client state only. A request without an explicit
 server-side `home_id` is never authorized by a selected-home shortcut.
@@ -140,7 +241,15 @@ authorization. The worker:
 5. clears the decrypted and normalized buffers; and
 6. never stores or logs the raw frame.
 
-A worker failure marks the camera `degraded`; it does not fabricate a pose.
+The edge accepts only a matching home, camera and frame sequence, at most 256
+poses and a 512 KiB JSON reply. Each pose needs a finite bounding box, a score
+and 17 validated keypoints. Redirects, malformed replies, stale camera runs or
+revoked consent cannot supply observations. The controller reports degraded
+health after inference failure.
+
+On shutdown, the worker drains HTTP requests and waits for model calls even
+when a client has disconnected. Only then does it release the ONNX session.
+See [worker operations](deployment.md#optional-cloud-inference-worker).
 
 ## Home and configuration ownership
 
@@ -157,16 +266,59 @@ does not issue physical commands. An Owner can activate only after:
 - every managed fixture is assigned to confirmed zones;
 - every section using inferred occupancy has confirmed, camera-observed
   portals; and
-- every required fixed camera passes calibration validation.
+- every required fixed camera passes calibration validation. A home with light
+  zones needs an eye-height fit. The controller revalidates source credentials,
+  source generation, lease, local calibration and the installed model. The local
+  readiness check, promotion and active world replacement read the encrypted
+  source again in the same catalog check. Missing or unusable credentials
+  block the change with `camera_credentials_unavailable`. The check never
+  contacts the camera. Pausing remains available even after credential loss.
+
+The Owner can compare the coordinator and controller readiness responses at
+`GET /api/v2/homes/{home_id}/readiness`. Only a current applied receipt proves
+the controller changed mode. Keep `lifecycle` (requested), `applied_lifecycle`,
+`applied_config_revision`, `lifecycle_status` and `lifecycle_error` distinct.
+A locally acknowledged emergency pause fences stale activations and requires
+a new authorized revision. Studio checks the bound controller’s property ID,
+Shadow mode and next configuration revision before showing **Local Shadow**.
+This session receipt stays separate from the coordinator snapshot. A queued
+edit or a live connection cannot clear it. The same applied Shadow revision
+or a later applied mode supersedes it. Replacement, sign-out and account
+changes discard the old binding’s receipt.
+Releasing a writer persists its loss of authority.
+A replacement starts in Shadow with no inherited camera consent or sensor fits.
 
 These checks are derived from the checksummed active schema-v3 records and
 current edge catalog; caller-supplied readiness flags have no authority.
 Fixture assignment requires the authored fixture and confirmed zone to
 reference each other, so an arbitrary zone ID cannot satisfy activation.
-Returning to `shadow` immediately cancels pending physical-command retries.
+Applying `shadow` on the edge immediately cancels pending physical-command
+retries. Cloud lifecycle receipts acknowledge queued requests; disconnected
+edges keep their last applied lifecycle until delivery resumes.
 If edge-side validation rejects activation, the control plane automatically
 advances a safety revision, returns to `shadow`, and queues a full shadow
 sync. Lifecycle changes and all configuration mutations are audited.
+
+Cloud world uploads and downloads have a 30-second deadline covering both
+headers and response bodies. A stalled transfer releases local world operations;
+committed uploads remain in the durable outbox for retry.
+Downloads admit at most 64 MiB and upload receipts at most 64 KiB; HTTP errors
+and oversized responses cancel the remaining response body.
+
+The desktop service and native model editor coordinate protected session reads and updates with
+the same per-session filesystem lock. Contention fails after ten seconds.
+Recovery removes a marker only after verifying its owner has exited. The desktop
+service checks for a live owner before attempting an atomic rename, which is
+still the only way to acquire the lock. It retries Windows sharing conflicts
+during acquisition and retries cleanup up to three times without replaying
+the session update.
+Authentication generations and conditional token updates prevent
+delayed sign-in, refresh, or binding replies from overwriting newer account
+choices. Both clients must be upgraded together to participate in this protocol.
+Each Keychain/Secret Service save uses a fresh credential reference and publishes
+the session envelope last, then removes the previous reference. A helper that
+outlives its parent cannot overwrite the current credential; an interrupted
+publication may leave an unreferenced credential in the provider.
 
 Configuration uses optimistic concurrency. A mutation carries an idempotency
 key and `expected_config_revision`; stale edits fail instead of silently
@@ -183,7 +335,9 @@ World authorship has a stricter path:
    archive, and activates it with the native oracle before changing durable
    revision metadata.
 4. The edge records the next optimistic revision and content digest together
-   with a durable offline-outbox item.
+   with a durable offline-outbox item. The same transaction removes runtime
+   telemetry for zones and sections absent from the replacement world; a
+   failed transaction preserves the prior world and telemetry.
 5. It commits through the edge-authenticated cloud endpoint immediately or
    returns `cloud_sync=queued` and retries after reconnect.
 
@@ -198,6 +352,16 @@ currently leased edge.
 
 A `.lumenworld` project remains an inspectable checksummed directory. Schema v3
 adds structured managed-home records alongside the sparse spatial world:
+
+Server and edge validation preserve the native FNV-1a 64-bit checksums using
+two exact 32-bit words, avoiding per-byte large-integer allocation on large records.
+
+Quoted text fields preserve embedded newlines, quotes, and backslashes when
+saved and reopened. Camera pose, intrinsics, and frustum coordinates must be
+finite even before calibration; invalid edits are rejected before publication.
+Spatial edits enforce the same finite coordinates, confidence/occupancy ranges,
+voxel address limits, and mesh index bounds as the loader. Invalid transactions
+publish no partial edits; saving an invalid snapshot preserves the committed project.
 
 | Record | Purpose |
 | --- | --- |
@@ -229,15 +393,6 @@ collections are empty, so it contains no sample camera, person, light zone, or
 fixture. The existing furnished sample is available only to local demos and
 scenarios.
 
-The native shell keeps its layout, camera, cutaway and search outside the
-project. Cutaway uses a single authored floor to identify the near facade
-and ceiling, and excludes those objects from rendering, picking and vertex
-snapping. Selected objects stay visible. The editor evaluates lighting
-against the complete world, including those walls. Backward seeks reconstruct
-the recent fixed-step observations within the longest editor off delay. A
-sample walk is available only on the original local demo snapshot and uses
-the normal undoable path transaction.
-
 The editor's **Managed Home Schema** inspector authors all six managed record
 types directly through world transactions. Zone/fixture assignments are
 two-sided atomic edits, and record deletion clears dependent references before
@@ -252,20 +407,124 @@ only the new copy.
 The edge discovers ONVIF devices on the property network. A sanitized
 discovery record may travel to the control plane, but credentials and stream
 URLs do not. Binding credentials happens through the local authenticated edge
-API. The editor clears credentials after submission and omits source fields
-from results. The authored cloud camera ID, pose, source kind and
+API. The desktop service accepts source fields only through its private input pipe and returns no
+source fields. The authored cloud camera ID, pose, source kind, and
 cloud-inference consent remain authoritative.
+Camera replacement validates the source before staging a fresh encrypted secret.
+Catalog publication and its command receipt commit together under the home's
+world-mutation queue. Failure preserves the previous binding; retired-secret
+cleanup cannot turn a committed replacement into a reported failure. Abrupt
+termination before publication may leave an unreferenced encrypted secret.
 
-Mobile-assisted calibration supplies at least four image/floor
-correspondences plus floor height and camera-forward direction. The edge solves
-the projection, stores reprojection error, and derives the camera frustum and
-coverage. Only calibrated cameras enter ongoing inference.
+In Cameras, mark at least four surveyed floor correspondences in the
+normalized 640 × 640 RTMO image. Include floor elevation and camera forward.
+For eye height, add at least three measured raised points at distinct positions.
+An adapter supplying original image dimensions must apply the same centered
+letterbox transform. A floor-only fit can locate a person for tracking. Only
+a vertical solve with credible facial and foot evidence establishes an eye
+origin. Camera replacement invalidates calibration and cloud consent.
+Calibration requests and results preserve the camera's connection state and last
+frame time. Solving supplied correspondences does not establish that an offline
+camera has connected or delivered a new frame.
 
-The default camera pipeline decodes a low-resolution stream at 5 fps. Frames
-are normalized into 200 ms fusion epochs. Late epochs are rejected. RTMO
-keypoints supply anonymous body pose; ankle/floor contact plus calibrated
-projection yields world position. Gaze and posture are conservative derived
-signals. There is no identity embedding or face recognition.
+The decoder assembles each RGB frame without repeatedly copying the received
+prefix. It wakes a waiting consumer on complete frames or stream termination.
+Under overload it reuses buffers only from dropped, unconsumed frames;
+frames already delivered to inference retain their bytes. Decoder input-pipe
+failures reject the camera stream instead of terminating the edge process.
+The default camera pipeline samples a low-resolution stream at up to 5 fps.
+Sampling starts at the first decoded timestamp. A slower camera contributes
+only its actual frames. The sampler never duplicates one to fill a gap. Both
+FFmpeg input layers use a 300 ms analysis window and a two-frame rate probe.
+Single-threaded decoding avoids buffering a host-dependent number of frames
+before the first observation. The controller retries a silent 5 fps feed after
+three seconds. These settings do not change the freshness of a decoded frame.
+Frames are normalized into 200 ms fusion epochs. The supervisor rejects late
+epochs before inference and checks again after asynchronous processing. Each
+epoch retains the latest complete frame from each camera, including empty
+frames, so buffered arrivals cannot count the same camera twice.
+
+On both the controller and the optional worker, each RTMO session uses up to
+four CPU threads for individual operations, capped by the parallelism available
+to Node. This keeps a large host from allocating a full set of model threads
+inside a small service container. Local inference owns one input array per
+in-flight call. It zeroes the array on success or failure and keeps at most
+two idle arrays per session (9.375 MiB total), with a 30-second sweep. The
+cloud worker keeps its separate admission and memory handling rules.
+RTMO keypoints supply anonymous body pose.
+Ankle contact anchors tracking and portal crossings. The live oracle uses
+`OBS2` with an independently measured
+eye point and a per-axis error bound of at most 0.25 m, or explicit unknown
+sight. Reachable checks a direct path to the zone regardless of head bearing.
+In view also checks range and the observed head-direction cone. This is an
+estimate of visibility, without pupil tracking or personal identification.
+Neither live policy activates through a mirror. The oracle and scenario
+traces include `error_m` only when an eye origin and its bound were supplied.
+The inspector checks the origin and policy before displaying precision,
+including when older controllers return a placeholder zero.
+Buffered observations are checked against the current camera run again before
+core submission. Stopping, removing, or replacing a source discards its stale
+contributions while preserving other cameras and empty clock-advancing epochs.
+Source replacement starts a new decoder even while the old inference settles.
+Local and cloud RTMO decoders retain input-image pixel coordinates, including
+fractional values near image borders; they never infer normalized units from
+individual coordinate values.
+They filter detection scores before materializing keypoints and read tensor
+elements directly, avoiding whole-output copies into boxed number arrays.
+Camera health remains connecting until a fresh local epoch succeeds in the
+native core. Later successful local processing can restore degraded health,
+but acknowledgements from stopped runs or preceding a newer failure cannot.
+Unchanged successful health does not produce per-frame durable events.
+Unprojectable detections, including floor contacts on the perspective horizon,
+are discarded individually so valid observations and later frames continue.
+
+After one second without sensor input, the supervisor advances the clock with
+explicit missing epochs. The calibrated inventory survives decoder failures.
+An empty epoch confirms absence only when every calibrated camera in that
+home contributed and every detection could be localized. An incomplete epoch
+with no usable observations sends `FRAME_UNKNOWN`. With usable observations
+it sends `FRAME_PARTIAL` to a native oracle advertising `partial_frames`.
+Clear sight from a working camera still wins. Otherwise a missing camera,
+staggered sampling or a failed projection leaves sight uncertain.
+
+Unknown sight cannot start a lamp. A zone previously lit by sight waits for
+the longer of its off delay and a six-second uncertainty hold measured from
+the first loss. Repeated losses cannot extend that hold. A confirmed empty
+epoch removes the extra hold. The supervisor flushes mature epochs first
+and keeps time generation outside the core. Native processing admits one
+active epoch and at most three pending epochs; overload drops older pending
+work and reports degraded state instead of accumulating camera observations.
+Decoded frames retain their arrival timestamp while queued. After an unexpected
+native-process failure, new demand retries startup with bounded backoff and the
+persisted occupancy checkpoint. Explicit shutdown does not restart the process.
+Unchanged occupancy checkpoints do not append duplicate durable events; new
+evidence and occupancy transitions remain observable.
+The edge evaluates each native frame inside a synchronous SQLite transaction.
+Occupancy, zone and light changes, outbox events and the restart checkpoint
+commit together before physical dispatch. A repeated missing-input frame may
+reuse an empty, token-free checkpoint already persisted in the same native
+session. The durable row, authority, lifecycle, revisions and event sequence
+must still match. Timing and sight evaluation continue on every tick.
+Fresh evidence, reconciliation and the transition to an empty checkpoint
+still persist. A failed write rolls back the frame before actuation.
+During long cloud outages, replaceable runtime telemetry retains the latest
+4,096 event-sequence window per home. Older telemetry recovers through current
+persisted snapshots; configuration events and world commits retain their journals.
+Cloud replay tracks a bounded window of outstanding event IDs per connection
+(up to 32 protobuf messages, or 128 events in a JSON batch by default).
+Routine notifications and acknowledgements send only new
+rows in that window; unacknowledged rows retry after five seconds. Reconnection
+and an accepted recovery snapshot allow retained rows to replay, and only exact
+event acknowledgements remove them from the durable outbox. The edge groups
+receipts for sent IDs arriving in the same event-loop turn into SQLite
+transactions of at most 128 IDs. Disconnect and shutdown commit any receipts
+already received; rows from a failed transaction remain available for replay.
+Native frames read prior occupancy for all included sections in one home-scoped query.
+Individual checkpoints still read their section directly. Zone demand batches
+read the existing zones once and persist only changed values, preserving
+transition order even when a batch mentions the same zone more than once.
+Camera processing reads the current home-scoped camera row and calibration
+directly; it does not construct a full runtime snapshot to inspect one device.
 
 ### Blind-section occupancy
 
@@ -281,7 +540,8 @@ section is marked uncertain. Counts never underflow.
 
 Indoor tokens become uncertain after two seconds without evidence but remain
 counted until a valid exit or explicit operator reconciliation. Edge restart
-restores them as uncertain.
+restores them as uncertain, without track associations. A new sighting cannot
+claim a recovered token solely by reusing a pre-restart track ID.
 
 An outdoor-property token:
 
@@ -292,6 +552,7 @@ An outdoor-property token:
   (ten minutes by default).
 
 The expiry releases demand and then uses the zone's normal off-delay.
+Zero-duration outdoor occupancy expires immediately, including at time zero.
 Adapter-supplied elapsed time restores only unexpired outdoor tokens after
 restart.
 
@@ -300,8 +561,13 @@ restart.
 Camera discovery and reconstruction cannot create `LightFixture` or
 `LightZone` records. Initial and later lights come only from an explicit Home
 Assistant entity selection. The local edge exposes authenticated candidate
-telemetry in **Lights → Choose Home Assistant lights**. An operator selects
-one entity at a time with **Add fixture**. Browsing has no side effects.
+telemetry through **Choose Home Assistant lights**; listing candidates does not add
+anything, and there is no import-all operation.
+
+Outdoor inferred demand retains its section provenance through the native
+oracle and edge. Sharing a zone with an eligible outdoor fixture cannot opt an
+indoor fixture into outdoor occupancy; direct visibility and manual modes
+continue to apply independently.
 
 An added fixture is initialized from Home Assistant telemetry but remains
 unmanaged until its classification and zone assignment are confirmed. A
@@ -315,19 +581,66 @@ runtime snapshot keeps separate fixture and zone values:
 - last activation reason; and
 - observation timestamp.
 
+A successful Home Assistant catalog read marks absent entities unavailable.
+Catalog application is fenced against newer connections and reconciliation
+passes; live observations received during a pass take precedence over its rows
+and missing-entity results.
+During a failed read, cached telemetry is retained only for the same entity;
+rebinding a fixture cannot transfer the previous entity's reported state.
+
 Activation reasons are `direct_visibility`, `blind_occupancy`, and
 `manual_override`. Manual modes are `auto`, `forced_on`, `forced_off`, and
 `external_override`. Forced modes persist until Resume Auto. A Home Assistant
 change not caused by LumenSight creates `external_override`, preventing a
 control fight.
 
-Commands are idempotent, recorded, and retried with bounded exponential
-backoff. Reconnection reconciles desired against reported state without
-replaying stale manual commands.
+A command request does not confirm a physical change. The adapter waits for a
+matching observation and uses a shared state read before retrying with bounded
+backoff. During a reversal a delayed report matching the older request cannot
+cancel the newer intent. Once confirmed, an unrelated state change can create
+an external override. A pending-off hold may sustain an already-on lamp. Only
+fresh eligible demand can initiate automatic output on a previously off lamp
+after promotion, lease replacement, world replacement or Resume Auto.
+Home Assistant observations look up the current light through a home/entity
+index, avoiding a full catalog parse for every light during reconnection.
+Credential replacements serialize validation, encrypted persistence, and
+transport installation so the live connection agrees with the saved credential.
+If the validated connection drops during credential persistence, installation
+reports degraded state and reconnects using the newly saved credential.
+The property-edge API and runtime validate lifecycle and manual-mode values
+before persistence, command receipts, or device work. External overrides remain
+observations, not an operator-selectable manual mode.
+
+The portable engine compiles fixture-zone relationships once for its immutable
+world, preserving deterministic zone order and OR demand. Runtime evaluation
+visits only each fixture's mapped zones. The first evaluation initializes all
+fixtures. A later individual report or mode change updates that fixture alone.
+Frames and deadlines still evaluate all fixtures, including shared-zone demand.
+The edge builds section, portal and zone lookups for each readiness check.
+Managed activation still requires confirmed reciprocal assignments at the
+server and edge boundaries.
+
+Physical acknowledgements run independently of camera-frame processing. A
+completion updates only the command it still owns, and actuation rereads the
+latest fixture configuration. Explicit light batches validate every candidate,
+recheck the revision after discovery, and commit in one transaction.
+
+Edge command replay checks the home, operation, arguments and any expected revision
+before returning either an in-flight or durable receipt. Reusing a key for a
+different request returns a conflict and cannot report another operation's success.
+Camera calibration, removal, cloud consent and light configuration commit their
+catalog changes, revision, outbox event and replay receipt in one transaction.
 
 ## Reconstruction and mobile capture
 
-Mobile cameras are guided mapping sources only. Android uses CameraX with
+Mobile cameras are guided mapping sources only. For each additional pass the
+operator registers the rear lens using three surveyed positions. The controller
+checks the alignment, final acknowledged sequence and base revision before
+offering a sampled preview. Approval names the exact review digest. A cancelled
+pass, expired upload, changed catalog or stale review cannot publish a partial
+world. [Mobile mapping](mobile.md#guided-mapping-pass) covers the field procedure.
+
+Android uses CameraX with
 ARCore capability detection; iOS uses ARKit scene depth when available and
 AVFoundation RGB fallback. RGB-only input is accepted only through explicit
 quality/pose gates. The optional edge-side Depth Anything V2 Small adapter uses
@@ -336,6 +649,10 @@ manifest. Startup verifies both its 99,373,606-byte size and SHA-256 before
 creating ONNX Runtime. FFmpeg performs bounded JPEG decoding outside the
 portable core.
 
+Depth Anything preprocessing computes cubic sampling weights once per output
+axis and shares them across RGB channels, preserving interpolation order and
+normalized tensor values.
+
 Depth Anything produces relative inverse depth, never meters. The adapter
 accepts only frames carrying real phone pose and intrinsics with confidence at
 least 0.8. At least two views must have 15 cm to 3 m of translation, textured
@@ -343,44 +660,315 @@ overlap, bidirectional photometric consistency, and a well-separated
 deterministic reprojection-scale solution. A failed pose, baseline,
 photometric, or scale gate returns an explicit pending reason. Only the
 post-gate scaled `float32_meters` map can enter sparse TSDF fusion.
+When no selected pair of camera positions meets the translation requirement,
+the edge stops decoding and running depth inference after two usable frames
+establish the baseline failure. If fewer than two frames can be prepared, it
+retains the pose or inference failure reason.
+Each prepared frame computes its texture statistic only when needed and caches
+it across pair comparisons, preserving Float32 values and accumulation order.
+Only decoded dimensions remain after preparation; unused RGB buffers are released.
 
 The phone writes each frame to an encrypted durable spool before upload.
 `capture_id` identifies the pass, while every frame has a unique `frame_id` and
 strict sequence. Frames are chunked, individually hashed, and deleted only
-after an exact acknowledgement of capture, frame, sequence, and ordered chunk
-hashes or a confirmed discard. If the final reply is lost, a property-scoped
-receipt lets the phone confirm the pass after the edge has removed its
-frames. A retry cannot rerun reconstruction for a retained receipt.
+after an explicit accepted acknowledgement of home, capture, frame, sequence,
+and ordered chunk hashes. Journal mutations and capture start/finish/cancel are
+serialized, including startup frames and in-flight upload completion.
+The edge rejects empty chunks and freezes frame metadata at its first accepted
+completion. Exact retries remain valid, including after restart; changing
+metadata or adding chunks to an acknowledged frame requires a new frame.
+Legacy spool migration freezes frames whose recorded chunk count is complete,
+preserving their existing metadata. A legacy frame still awaiting metadata
+must be captured again under a new frame ID.
+Chunk admission and frame completion read a small capture-session summary for
+ownership and state checks. Routine start and retry acknowledgements are compact. Full ordered frame and
+chunk lists are reserved for explicit resume requests. The mobile journal
+retains exact hashes until the matching acknowledgement.
+Quota accounting uses transactionally maintained per-session byte totals;
+admission sums the bounded session catalog rather than all chunk records.
+Cancelled captures expose no frame acknowledgements. Cancellation, purge, and
+retention cleanup checkpoint that state before deleting payloads, reserve the
+capture ID during cleanup, and keep its bytes charged until deletion succeeds.
+Reopening completes interrupted cleanup. Failed cleanup can be retried without
+restoring cancelled acknowledgements. Unambiguous legacy staging directories
+with indexed payloads are restored on reopening; ambiguous directories are
+preserved and stop startup for repair.
+During reconstruction, the edge verifies each chunk's recorded size and SHA-256
+as it assembles the frame in one buffer. A damaged chunk stops reconstruction.
+The edge runtime retains a capture while reconstruction is queued or consuming
+its frames. Automatic expiry skips that capture until the operation finishes or
+fails; explicit cancellation remains available. The hold reserves the capture ID
+against reuse and is released on every exit. It belongs to the single spool-owning
+edge process and does not extend across a restart or coordinate other processes.
+Before accepting uploads after restart, the edge reconciles controlled chunk
+files in live capture directories under the database write lock. It removes
+unindexed chunks left by an interrupted write, preserves acknowledged payloads
+and unrelated files, and does not follow symlinks. This adds a startup scan rather
+than work on every chunk admission.
+Capture and frame IDs retain their exact spelling but cannot differ only by
+ASCII case, preventing distinct database identities from sharing a directory on
+case-insensitive filesystems. Existing identifier syntax remains unchanged.
+Startup checks legacy identities before recovery or cleanup and stops if
+they conflict; existing payload paths are not renamed or merged automatically.
+
+Home changes and logout finish the active pass and fence late callbacks; only
+the selected home's encrypted journal uploads. Native producers reserve one
+frame before encoding and wait for its exact JavaScript receipt acknowledgement;
+up to eight received frames can wait for encryption. Upload deadlines limit
+stalled network work. Terminal camera failures finish the matching interrupted
+pass while preserving committed frames. A spool failure interrupts capture
+without advancing the durable sequence past the failed frame.
+Malformed journals stop recovery before cleanup, preserving encrypted frames for
+repair. Successful recovery removes abandoned native atomic-write staging files
+after validating all journal references and committed ciphertext.
+Mobile HTTP operations have a 30-second deadline covering headers and
+body, so stalled pairing or control requests cannot hold a lifecycle indefinitely.
+
+The edge retains a home-scoped completion receipt after removing a finished
+pass's payload. A retry returns the original decision, revision, and preview,
+including after a restart or lost response; cloud synchronization may advance
+from queued to complete. A committed receipt is stored with its world revision and
+outbox transaction, so notification failure cannot fuse the same pass twice.
+If upload completion precedes a reconstruction failure and no receipt exists,
+starting the retained pass again resumes its immutable completed upload. Mobile
+can then retry finish after recovery; this does not reopen chunk admission or
+extend the existing payload retention policy.
+
+Only frames contributing valid sampled depth count toward reconstruction's
+minimum frame count, evidence duration, and viewpoints. Empty depth does not
+invalidate an otherwise stable pose, but cannot supply missing depth evidence.
+Capture transforms must be finite rigid poses; scaled, reflected, sheared, or
+projective matrices are rejected before fusion, with tolerance for sensor rounding.
+
+Phone depth samples are axial distances. The capture adapter applies calibrated
+depth-to-RGB crop intrinsics, then converts them to ray ranges in the native
+camera basis before fusion. Unsupported crop transforms are rejected. The
+native reader consumes all rows and padding in blocks of at most 64 KiB.
+It converts only the mirrored pixel coordinates on the fusion sampling grid.
+Projection still uses the original image dimensions and intrinsics. A short
+row, trailing bytes or an incomplete manifest stops the import. The portable
+reconstruction API and synthetic renderer retain their range convention.
+
+Native readers and writers hold an OS-owned project lock through recovery and
+access. A save compares the actual file bytes under this lock. It backs up and
+atomically replaces changed records, publishing the manifest last. Unchanged
+records belong to both generations. Recovery verifies them before restoring
+any changed files. If an expected unchanged file is missing or corrupt,
+recovery preserves the journal and refuses to publish a partial world.
+The editor reads both the original recovery journal and version 2, which
+marks unchanged records. The project schema remains v3. Recover interrupted
+saves with the current editor before downgrading. Process death releases the
+lock. Read-only loading adds no project files.
+Capture files are preserved. Each project remains a single-writer workspace;
+packaging and edge/cloud readers reject unfinished
+save journals. The voxel grid uses a fixed 0.05 m base cell size; incompatible
+manifest scales are rejected instead of silently reinterpreting geometry.
+Planar surfaces require finite, nonzero-area outlines; spatial queries support
+concave polygons and either winding.
+Compiled spatial queries retain voxel keys and format object IDs only for
+competitive ray hits. Hits carry the original voxel key back to editor picking,
+avoiding a second voxel scan while preserving ignored-object and equal-hit order.
+A hierarchy of occupied voxel ranges spans chunk boundaries, allowing ray
+queries to skip whole groups of chunks. The hierarchy is compiled per immutable
+snapshot and retains map order, exact hit tests, ignored-object handling, and
+equal-hit priority. Its extra bounds use memory proportional to occupied cells
+and add snapshot construction work to reduce repeated ray-query work.
+Edge authored edits, reconstruction, and cloud world updates
+share a per-home mutation queue, and validate a staged native candidate before
+committing the active revision, digest, and offline outbox. Serving switches
+after the database transaction commits. Failed preparation, readiness, or
+database writes roll back staged files and the uncommitted catalog transaction;
+cloud-sync readiness checks evaluate the candidate's configuration. Cloud sync
+prepares downloads, native readiness and Home Assistant observations before
+publishing the catalog. It rejects changes to local configuration, world revision,
+lifecycle or edge authority during preparation, preserving acknowledged local
+commands and their receipts instead of restoring an older catalog over them.
+On restart the controller opens the cached world named by the committed SQLite
+digest. Before accepting commands it removes abandoned directory swaps and
+unqueued upload files for that property. It checks the current and rollback
+bundles first and leaves recovery copies in place if a checksum cannot be
+verified. An explicit external world path bypasses this cleanup.
+The edge compares incoming configuration and world revisions independently.
+A newer world can arrive with an older catalog, and a catalog update can arrive
+after the edge has already advanced the world. An in-flight authored save or
+reconstruction loses authority if its lease is released and granted again.
+World uploads use one sender and keep draining revisions committed during an
+earlier upload. Failure preserves the failed revision and later revisions for retry.
 
 The edge performs sparse TSDF/depth fusion and emits revisioned preview
-batches. Automatic patches are atomic and allow only reconstructed voxels and
+batches. Private voxel accumulation uses hashed keys while preserving the
+input order of additions within each cell. The metric-depth adapter sorts
+references to accumulated cells, builds a compact grid and releases the
+accumulators before loading the private candidate. It uses the same evidence
+thresholds and protected-cell checks as generic patches. It validates the
+merged candidate before publication. Published voxels, previews and edits
+retain key order. Automatic patches are atomic and allow only reconstructed voxels and
 structural surfaces. Any camera, section, portal, zone, fixture, binding,
 policy, label, or protected authored-entity edit rejects the entire patch.
 Fixed-camera tracks remain transient overlays.
+The metric-depth reconstruction CLI does not count distinct camera viewpoints;
+that policy check applies only to nonmetric patches in the generic core.
+The editor can include occupied reconstructed voxels in a preview. The live
+oracle uses the reviewed world geometry, including exact concave and oblique
+surface outlines and box obstacles. Raw reconstruction voxels alone do not
+establish a physical occluder. A static supporting face may meet ground contact
+without hiding the person. Eye tests use the full eye error envelope, with a
+clear witness or a proof of blockage. An inconclusive aperture search returns
+uncertain. A spatial index prunes unrelated obstacles while retaining stable
+tie ordering.
+
+The cache retains the installed world, one rollback generation and all unsent
+edits. A new commit stops before installation at 32 queued versions or 256 MiB
+of queued compressed data. The controller checks the bytes, hash and next
+revision before accepting an upload receipt. Restoration republishes the
+previous digest as a new checked revision while automation is paused.
 
 ## Live state and editor consistency
 
+Editor path-density plots validate the authored path once and interpolate only
+positions for their bounded samples. Pose and gaze evaluation remains the
+validated public path for simulation; plotting preserves its position and loop
+endpoint semantics without rescanning every keyframe for every marker.
+
 Runtime WebSocket clients resume after an `event_sequence`. The server closes
-connections at 12 minutes so clients reconnect before Railway's 15-minute
-limit. A gap or stale resume point forces a complete runtime snapshot.
-After an edge restarts its connection, late messages, heartbeat replies
-and close notifications from the old connection cannot affect the new one.
+connections at 12 minutes to enforce the same reconnect policy on all hosts. A gap or stale resume point forces a complete runtime snapshot.
+Reconnect timers belong to their sockets and are cancelled when a connection
+closes, including connections lost during authentication or subscription setup.
+Per-socket work admits at most 64 pending operations. A slow consumer or an
+outbound buffer exceeding 16 MiB closes with code 1013; clients reconnect and
+resume or fetch a snapshot. Durable edge-command notifications coalesce while
+repository refresh is in flight. Mobile malformed frames and regressing
+revisions also trigger a fresh snapshot before reconnecting.
+Command dispatch takes one repository-owned projection of the requested edges'
+lease data and matching pending commands. It preserves command order and checks
+the current lease before sending, without cloning unrelated property histories.
+General repository reads retain their isolated snapshot contract.
+Each notification refreshes persisted state and rechecks authorization before
+sending. An authorized duplicate Protobuf event can be dropped without
+constructing a new runtime snapshot. A lease that expired at the client's
+cursor still requires an updated snapshot.
+Concurrent refresh requests waiting on the same local write share a database
+query until it starts. Requests arriving after that point issue a new query so
+they can observe later remote commits.
+Studio and phone clients retain the last validated snapshot while recovering.
+After repeated failures the retry interval doubles from one second on desktop
+or two seconds on mobile, up to 30 seconds. Progress, a stable connection or
+planned rotation restores the initial interval. Recovery HTTP responses cannot
+overwrite newer live state.
 
 The native editor validates `--home` and `--endpoint`, rejects endpoint
 userinfo/query credentials, and refuses credential flags. The account
 credential and selected home's local-edge binding are read through the
 platform secure credential provider. Runtime fan-out remains on the
-authenticated cloud Protobuf WebSocket. The protected per-home edge binding is
-the authoritative world read/write path. A cloud GET is a read-only fallback;
+authenticated cloud Protobuf WebSocket. HTTP body reception is bounded: JSON
+responses stop at 8 MiB and binary world downloads at 64 MiB.
+An oversized response terminates the request and discards
+its partial body before parsing or publishing a staged world.
+Background runtime reads, publication requests and WebSocket connection
+attempts honor shutdown cancellation. An already-started token refresh
+finishes and persists its rotated credentials before exit. The editor verifies
+the digest against the downloaded bytes and extracts them directly into a
+private working directory. Opening or reviewing the project validates its
+records. A directory from an earlier session cannot replace a download.
+On replacement or normal close, the editor removes its own temporary copy.
+A crash or file lock may leave private files behind. Drafts and exports live
+outside these directories. Both channels protect each other's private paths.
+The protected per-home edge binding is the authoritative world read/write path.
+A cloud GET is a read-only fallback;
 there is no cloud fallback for authored saves. The edge validates and activates
 the staged bundle, advances the optimistic world revision with a durable
 outbox record, and then completes or queues its edge-scoped cloud commit.
+Cloud edge telemetry does not grant authoring access: the editor independently
+checks the authenticated local writer. The portable console starts managed
+homes empty and reports that it has no authenticated local-writer adapter.
 
-Live tracks, health, frustums, section counts, activation reasons, and fixture
-desired/reported state are immutable overlays. They do not create a world
-revision or dirty the project. Authored edits use optimistic world revisions
-and route through the active edge. If the bound active edge is unavailable,
-the managed home is read-only; a reachable cloud snapshot may still be viewed.
+The CLI and editor compare canonical control-plane endpoints before using a
+stored account session or its local bindings. Switching endpoints cannot send
+the old session's access or refresh tokens to the new service.
+CLI REST and live WebSocket routes preserve the same configured endpoint path
+prefix when a reverse proxy hosts the control plane below an origin's root.
+Public CLI authentication requests do not reopen the protected credential store.
+CLI HTTP requests reject redirects, keeping secret request bodies and headers
+on the configured control-plane or bound local-edge endpoint.
+Device-login publication and token refresh retain their session-identity checks.
+An authenticated request keeps its originating account identity through token
+refresh and retry. A concurrent sign-in or sign-out cancels that retry; ordinary
+token rotation within the same session still succeeds.
+
+The hosted runtime includes health, anonymous section counts, uncertainty,
+camera status, zone reasons and desired and reported light states. It never
+transports live person identities or trajectories. An Owner can opt in to
+**Live Home → Show local sight lines** in the native editor. The foreground
+client reads anonymous zone evidence directly from the bound controller.
+Sight expires within five seconds and must match the displayed model.
+Overlay refreshes leave the project revision and dirty flag unchanged.
+
+One publication worker serializes an immutable snapshot, checks the local
+HEAD digest and revision immediately before PUT and validates the receipt.
+The UI stays responsive. Only the acknowledged snapshot becomes clean.
+Later edits remain in the draft. A pending close waits for a confirmed save
+and leaves the editor open if further edits remain. A stale base or missing
+commit receipt requires review of the active layout before publishing again.
+Review compares the original, the draft and the latest world. Resolve
+overlapping edits or export the draft. The coordinator validates a new
+archive after rejecting wrong leases, retries and stale revisions. Retries
+with a committed receipt return the recorded result. Missing writer proof
+makes the managed model read-only. A failed renderer reconfiguration
+preserves the current draft for portable recovery. The editor checkpoints
+dirty snapshots after three quiet seconds or after 30 seconds of continuous
+editing, with at most one write in flight. Recovery opens a separate unsaved
+local copy and never publishes it. Undo and redo stay in the running editor.
+
+Dirty state and rendering/lighting caches compare immutable world snapshots,
+not revision numbers that can recur after undo and branching. A saved snapshot
+becomes clean again when restored. Zone output is active only in On or
+Pending Off; Pending On can carry a reason without an active output.
+Selection-mode changes also invalidate scene geometry, so inspector controls
+update selected-face highlighting without requiring camera movement.
+Undo history shares sorted, immutable voxel pages between snapshots. An edit
+detaches the page directory and only the pages it changes. A label-only edit
+shares the entire grid. Local saves, automatic drafts and managed publication
+reuse one serialized voxel record per open layout while the grid is identical.
+The storage lock protects the encoding and each save checks the destination
+on disk. Switching layouts releases the buffer once any in-flight save finishes.
+Voxel geometry shares the editable cube topology and a fixed palette of
+face and edge colors. An empty component selection skips mesh traversal.
+Live zone matching merges sorted ID views with the authored map while
+preserving the order of the live labels. The simulation advances in fixed
+steps independently of presentation. A hidden editor still processes events,
+checkpoints and playback while avoiding continuous rendering.
+Showing all hidden objects removes their visibility labels in one transaction,
+so one undo restores the hidden set and only one world snapshot is retained.
+Selection pivot calculation evaluates each entity mesh once per call, preserving
+preview geometry, playback poses, and the original vertex summation order.
+
+Scene picking evaluates animated entities at the current playback time while
+retaining immutable voxel and surface queries, including during paused seeks.
+Selection validation reads vertex counts directly, and transforms materialize
+editable topology once per affected entity, avoiding full-mesh copies per
+selected vertex.
+The current-space vertex solver reuses a positions buffer and scalar transform
+while correcting the bounds-derived pivot. Residual evaluations do not copy
+mesh topology or entity metadata; arithmetic, convergence checks, and final
+target verification remain unchanged.
+Both renderer backends consume camera-relative scene geometry. Edited simple
+concave mesh faces are triangulated within their authored contour, and shared
+triangle edges contribute opacity once in the portable rasterizer. Picking and
+ground placement use the same camera-space near/far planes as rendering,
+including oblique rays; clip-plane changes invalidate the scene cache.
+Vulkan draws solid voxels and outlines from eight camera-space corners and
+packed colors per cell, with one shared index table. Transparent faces stay
+in the globally sorted draw. An entirely transparent grid uses the ordinary
+vertex path. Each frame slot can retain the immutable voxel data while
+uploading changed overlays. A new allocation, a new map or a zero batch
+version forces a full upload. The renderer publishes reuse state only after
+successful submission. Upload counters include the actual transferred bytes.
+Each swap-chain image can reuse its completed world while the interface
+continues to draw. A changed projection, background, batch or target size
+invalidates the image. Vulkan composites it only after its writes are visible
+to sampling. A fatal frame error retires that renderer state and drains
+submitted queue work before fallback. Only actual device loss skips that
+drain. The portable path regenerates ordinary triangles and lines.
 
 ## Authorization and secrets
 
@@ -396,21 +984,26 @@ Roles are hierarchical:
 | Enable cloud camera inference | yes | no | no |
 | Activate automation | yes | no | no |
 
-Passwords use Argon2id. Owner registration requires verified TOTP. Recovery
+Passwords use asynchronous Argon2id derivation so password work does not block
+the server event loop. A separate per-app queue runs one password job at a time
+outside repository mutations, so derivation does not hold the shared writer.
+Final serialized mutations recheck the account identity, password hash and live
+account state before consuming a second factor or issuing a session; registration
+rechecks email uniqueness at commit. Credential lookups hash each supplied value once before scanning
+stored records, so retained sessions do not multiply input hashing work.
+Owner registration requires verified TOTP. Recovery
 codes are single-use and stored only as hashes. Access tokens are short-lived;
-refresh tokens rotate and are stored hashed server-side. The desktop editor
-supports direct login or browser authorization. Sign-out clears local
-credentials first. The editor may renew an expired token solely to revoke
-that session, without saving the renewal. Android tokens are protected
-by Keystore-backed encryption and iOS tokens by Keychain.
+refresh tokens rotate and are stored hashed server-side. Desktop browser
+approval binds the challenge to the login that requested it. The source
+command harness also uses browser approval. After a successful sign-out,
+revocation, authenticator replacement or deletion transaction, the coordinator
+closes local sockets for retired sessions. Other replicas recheck the session
+and property membership before delivering events. Android tokens are protected by Keystore-backed encryption and
+iOS tokens by Keychain.
 
 Edge claim and local device pairing use one-time challenges plus Ed25519 device
 keys. Invitations are single-use and expiring; no mail provider is required.
-Revocation disconnects the corresponding live session and prevents refresh.
-Account deletion requires a fresh proof and a review of current ownership.
-Shared households keep another Owner, and a sole member must release any
-paired edges before removing a private household. Personal exports use an
-allowlist and exclude credentials and property payloads.
+Revocation blocks new sessions.
 
 The shared redaction rule excludes camera URLs/passwords, Home Assistant
 tokens, raw frames, model secrets, device private keys, and access credentials
@@ -422,6 +1015,13 @@ reports.
 The control plane is horizontally replicable when configured with shared
 PostgreSQL, Redis, and snapshot storage. An edge is deliberately
 property-scoped and active/standby is controlled by its lease.
+Home creation and world publication prepare immutable snapshot blobs outside
+the repository writer queue. Storage stalls leave unrelated property operations
+available; the final commit rechecks authorization, lease, revision, and replay
+identity before publishing the prepared digest.
+Completed user mutation retries reauthorize against refreshed state and return
+their stored receipt without another state write. New and concurrent requests
+still recheck authority and request identity inside the writer.
 
 The edge local API binds to `127.0.0.1:7341` by default. A phone requires a
 property-LAN HTTPS reverse proxy and firewall rule; do not expose the raw edge
@@ -452,8 +1052,29 @@ Not implemented in 0.9:
 - raw-video recording; or
 - camera/reconstruction-created lights.
 
-The editor uses GitHub Releases or a configured local feed. Automatic
-checks and background downloads have separate local permissions. Settings
-writes are serialized across windows. The editor verifies package size,
-format and digest before handoff. Local feed operators must trust the
-publisher of the manifest.
+Studio, the standalone editor and the phone use [one release contract](../shared/releases.ts).
+New profiles select Stable and ask once on launch for automatic GitHub
+checks. A saved preference, including a decline, skips the prompt. Neither
+client starts automatic checks without a saved opt-in. They check on launch
+and daily while open. The phone defers interrupted checks until it returns
+to the foreground. In-app notices show the channel and available version
+outside Settings. Studio and phone dismissals last for the session. The standalone editor remembers the dismissed version.
+The selected channel, running version and notification categories are
+independent. Studio validates the release metadata, checksum
+list, archive and contained app version before revealing a separate copy.
+A manually chosen folder gets an offline integrity check only. The phone
+locates the exact mobile source archive for its selected channel. See
+[Release operations](releases.md) for distribution limits and recovery.
+
+A Studio-launched editor delegates updates to Studio. The standalone
+editor checks GitHub Releases unless `LUMEN_UPDATE_SOURCE` is set or
+a machine-wide feed manifest is present. This unsigned feed supports
+Stable and Nightly editor installers. Restrict write access to trusted
+administrators. Diagnostics display the last check without contacting
+a release service.
+Availability polling retains one successfully verified artifact while its manifest
+identity, canonical path and file metadata remain unchanged. Path checks still run
+on every poll. During staging the update service hashes the source as it copies it, then
+rereads the temporary file to verify its size and digest before replacing the
+previous installer. Staging invalidates the polling cache, including results from
+polls already in flight when verification fails.

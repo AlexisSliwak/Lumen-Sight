@@ -1,37 +1,44 @@
 name: Edge images
 
 on:
+  workflow_call:
   pull_request:
     paths:
       - "edge/**"
+      - "cloud-worker/**"
+      - "scripts/ci/smoke-worker.sh"
+      - "scripts/ci/smoke-rtsp.sh"
+      - "scripts/stage-inference-runtime.sh"
+      - "packaging/patches/onnxruntime-node*.patch"
       - "include/**"
       - "src/**"
       - "models/**"
-      - "packaging/patches/**"
       - "CMakeLists.txt"
+      - "package.json"
+      - "guide-site/package.json"
+      - ".dockerignore"
       - ".github/workflows/edge-images.yml"
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
-  id-token: write
 
 env:
   PNPM_VERSION: 11.5.1
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   model-golden:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: pnpm
@@ -52,6 +59,11 @@ jobs:
           LUMEN_RTMO_GOLDEN_MODEL_PATH="$RUNNER_TEMP/rtmo/model/end2end.onnx" \
             pnpm --dir edge test
 
+      - name: Verify inference worker startup, restart and shutdown
+        run: |
+          docker build -t lumensight-worker-smoke -f cloud-worker/Dockerfile .
+          bash scripts/ci/smoke-worker.sh lumensight-worker-smoke "$RUNNER_TEMP/rtmo/model/end2end.onnx"
+
   build-smoke-scan:
     strategy:
       fail-fast: false
@@ -63,26 +75,30 @@ jobs:
             platform: linux/arm64
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: edge/Dockerfile
           platforms: ${{ matrix.platform }}
           load: true
+          cache-from: type=gha,scope=edge-${{ matrix.architecture }}
+          cache-to: type=gha,scope=edge-${{ matrix.architecture }},mode=max
           tags: lumensight-edge-smoke:${{ matrix.architecture }}
+      - name: Check real-time camera startup on the native runner
+        if: matrix.architecture == 'amd64'
+        run: bash scripts/ci/smoke-rtsp.sh lumensight-edge-smoke:amd64
       - name: Smoke test local API
         shell: bash
         run: |
           docker run --detach --name lumen-edge-smoke \
-            --publish 7341:7341 \
             --env LUMEN_EDGE_SIMULATION=true \
             --env LUMEN_EDGE_SECRET_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
             --env LUMEN_EDGE_LOCAL_TOKEN=workflow-smoke-token \
             lumensight-edge-smoke:${{ matrix.architecture }}
-          for attempt in $(seq 1 24); do
+          for ((attempt=1; attempt<=24; ++attempt)); do
             status="$(docker inspect --format '{{.State.Health.Status}}' lumen-edge-smoke)"
             if [ "$status" = healthy ]; then exit 0; fi
             if [ "$status" = unhealthy ]; then
@@ -93,7 +109,7 @@ jobs:
           done
           docker logs lumen-edge-smoke
           exit 1
-      - uses: anchore/sbom-action@v0
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: lumensight-edge-smoke:${{ matrix.architecture }}
           artifact-name: lumensight-edge-${{ matrix.architecture }}.spdx.json
@@ -106,34 +122,3 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
-
-  publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [model-golden, build-smoke-scan]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@v5
-        id: metadata
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/lumensight-edge
-          tags: |
-            type=ref,event=tag
-            type=raw,value=latest
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: edge/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.metadata.outputs.tags }}
-          labels: ${{ steps.metadata.outputs.labels }}
-          provenance: mode=max
-          sbom: true

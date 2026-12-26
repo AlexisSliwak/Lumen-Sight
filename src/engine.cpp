@@ -1,4 +1,5 @@
 #include "lumen/engine.hpp"
+#include "detail/sight_geometry.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,42 @@ template <typename Enum>
 
 [[nodiscard]] bool deadlineReached(Millis deadline, Millis now, bool inclusive) {
     return inclusive ? deadline <= now : deadline < now;
+}
+
+[[nodiscard]] Millis deadlineAfter(Millis now, Millis delay) {
+    const Millis maximum = std::numeric_limits<Millis>::max();
+    return now > maximum - delay ? maximum : now + delay;
+}
+
+// A checkpoint can predate this boot. A signed offset preserves FIFO even
+// when several older tokens would otherwise collapse to the same zero time.
+[[nodiscard]] Millis rebaseTime(
+    Millis value, Millis captured, Millis elapsed, Millis now) {
+    constexpr Millis minimum = std::numeric_limits<Millis>::min();
+    const auto subtract = [](Millis from, Millis amount) {
+        return from < minimum + amount ? minimum : from - amount;
+    };
+    value = std::min(value, captured);
+    const Millis shifted = now >= captured
+        ? value + (now - captured)
+        : subtract(value, captured - now);
+    return subtract(shifted, elapsed);
+}
+
+[[nodiscard]] double offDelayMultiplier(ZoneCategory category, Posture posture) {
+    if (posture != Posture::Sitting && posture != Posture::Lying) return 1.0;
+    if (category == ZoneCategory::Rest) return 10.0;
+    if (category == ZoneCategory::Task) return posture == Posture::Sitting ? 1.5 : 2.0;
+    return 1.0;
+}
+
+[[nodiscard]] Millis scaledDelay(Millis delay, double multiplier) {
+    const long double rounded = std::round(
+        static_cast<long double>(delay) * static_cast<long double>(multiplier));
+    const long double upper = -static_cast<long double>(
+        std::numeric_limits<Millis>::min());
+    return rounded >= upper ? std::numeric_limits<Millis>::max()
+                            : static_cast<Millis>(rounded);
 }
 
 [[nodiscard]] Vec3 mirrorNormal(const Aabb& bounds) {
@@ -83,6 +120,76 @@ struct VisibilityTargets {
     appendUnique({center.x, center.y, bounds.min.z});
     appendUnique({center.x, center.y, bounds.max.z});
     return targets;
+}
+
+// Try the gaps between projected occluder edges on each front face. These
+// samples find openings smaller than a fixed grid cell. Exhausting either
+// budget means "uncertain" unless a separate coverage proof succeeded.
+template <typename Probe>
+void probeOpenings(
+    const Vec3& eye, const Aabb& zone,
+    std::span<const Obstacle* const> blockers, Probe probe) {
+    using Axis = double Vec3::*;
+    constexpr std::array<Axis, 3> axes{&Vec3::x, &Vec3::y, &Vec3::z};
+    const Vec3 anchor = zone.closestPoint(eye);
+    for (std::size_t i = 0; i < axes.size(); ++i) {
+        const Axis depth = axes[i];
+        const double span = anchor.*depth - eye.*depth;
+        if (std::abs(span) < 1e-12) continue;
+        const Axis u = axes[(i + 1) % 3];
+        const Axis v = axes[(i + 2) % 3];
+        const auto cuts = [&](Axis axis) {
+            std::vector<double> values{zone.min.*axis, zone.max.*axis};
+            constexpr std::size_t limit = 34;
+            values.reserve(limit);
+            const auto project = [&](const Vec3& vertex) {
+                const double fraction = (vertex.*depth - eye.*depth) / span;
+                if (fraction <= 1e-9 || fraction > 1.0) return;
+                const double value = eye.*axis + (vertex.*axis - eye.*axis) / fraction;
+                if (value <= zone.min.*axis || value >= zone.max.*axis) return;
+                if (std::find(values.begin(), values.end(), value) == values.end()) {
+                    values.push_back(value);
+                }
+            };
+            for (const Obstacle* blocker : blockers) {
+                if (blocker->outline) {
+                    const auto& vertices = blocker->outline->vertices;
+                    for (std::size_t j = 0; j < vertices.size() && j < 64 && values.size() < limit; ++j) {
+                        project(vertices[j]);
+                    }
+                } else {
+                    for (int j = 0; j < 8 && values.size() < limit; ++j) {
+                        project(detail::corner(blocker->bounds, j));
+                    }
+                }
+            }
+            std::sort(values.begin(), values.end());
+            for (std::size_t j = 1; j < values.size(); ++j) {
+                values[j - 1] = std::midpoint(values[j - 1], values[j]);
+            }
+            values.pop_back();
+            return values;
+        };
+        const auto horizontal = cuts(u);
+        const auto vertical = cuts(v);
+        std::size_t remaining = 128;
+        const auto tryPoint = [&](double x, double y) {
+            if (remaining == 0) return false;
+            --remaining;
+            Vec3 point = anchor;
+            point.*u = x;
+            point.*v = y;
+            return probe(point);
+        };
+        for (const double x : horizontal) if (tryPoint(x, anchor.*v)) return;
+        for (const double y : vertical) if (tryPoint(anchor.*u, y)) return;
+        for (const double x : horizontal) {
+            for (const double y : vertical) {
+                if (remaining == 0) break;
+                if (tryPoint(x, y)) return;
+            }
+        }
+    }
 }
 
 [[nodiscard]] double pointSegmentDistanceSquared(
@@ -185,6 +292,27 @@ std::string toString(Posture value) {
     case Posture::Lying: return "lying";
     }
     return "unknown";
+}
+
+std::string toString(SightPolicy value) {
+    switch (value) {
+    case SightPolicy::Legacy: return "legacy";
+    case SightPolicy::Reachable: return "reachable";
+    case SightPolicy::InView: return "in_view";
+    case SightPolicy::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
+std::string toString(SightState value) {
+    switch (value) {
+    case SightState::Empty: return "empty";
+    case SightState::Clear: return "clear";
+    case SightState::Blocked: return "blocked";
+    case SightState::Uncertain: return "uncertain";
+    case SightState::OutOfView: return "out_of_view";
+    }
+    return "uncertain";
 }
 
 std::string toString(LightState value) {
@@ -294,6 +422,14 @@ Posture parsePosture(const std::string& value) {
     if (normalized == "sitting") return Posture::Sitting;
     if (normalized == "lying") return Posture::Lying;
     return invalidEnum<Posture>("posture", value);
+}
+
+SightPolicy parseSightPolicy(const std::string& value) {
+    if (value == "legacy") return SightPolicy::Legacy;
+    if (value == "reachable") return SightPolicy::Reachable;
+    if (value == "in_view") return SightPolicy::InView;
+    if (value == "unknown") return SightPolicy::Unknown;
+    return invalidEnum<SightPolicy>("sight policy", value);
 }
 
 LightState parseLightState(const std::string& value) {
@@ -520,6 +656,12 @@ bool validateCameraDefinition(
         reason = "camera_source_binding_must_be_opaque_id";
         return false;
     }
+    if (!std::isfinite(camera.focalX) || !std::isfinite(camera.focalY)
+        || !std::isfinite(camera.principalX) || !std::isfinite(camera.principalY)
+        || !finite(camera.frustumBounds.min) || !finite(camera.frustumBounds.max)) {
+        reason = "non_finite_camera_intrinsics_or_frustum";
+        return false;
+    }
     if (camera.calibration == CameraCalibrationState::Calibrated
         && (camera.imageWidth == 0U || camera.imageHeight == 0U
             || !std::isfinite(camera.focalX)
@@ -584,12 +726,15 @@ bool validateLightFixture(
 StateController::StateController(const std::map<std::string, Zone>& zones)
     : zones_(zones) {
     for (const auto& [id, zone] : zones) {
-        static_cast<void>(zone);
+        if (zone.onDelayMs < 0 || zone.offDelayMs < 0) {
+            throw std::invalid_argument("Zone delays must be non-negative");
+        }
         state_.emplace(id, ZoneState{});
     }
 }
 
 std::vector<LightCommand> StateController::advance(Millis timeMs, bool inclusive) {
+    if (timeMs < 0) throw std::invalid_argument("Time must be non-negative");
     std::vector<LightCommand> commands;
     for (auto& [id, zoneState] : state_) {
         if (!deadlineReached(zoneState.deadlineMs, timeMs, inclusive)) {
@@ -635,7 +780,15 @@ std::vector<LightCommand> StateController::observe(
     Millis timeMs,
     const std::set<std::string>& demandedZones,
     const std::map<std::string, double>& offDelayMultipliers,
-    const std::map<std::string, ActivationReason>& reasons) {
+    const std::map<std::string, ActivationReason>& reasons,
+    const std::map<std::string, Millis>& uncertainHolds) {
+    if (timeMs < 0) throw std::invalid_argument("Time must be non-negative");
+    for (const auto& [id, multiplier] : offDelayMultipliers) {
+        static_cast<void>(id);
+        if (!std::isfinite(multiplier) || multiplier < 0.0) {
+            throw std::invalid_argument("Off-delay multipliers must be finite and non-negative");
+        }
+    }
     std::vector<LightCommand> commands;
     for (const auto& [id, zone] : zones_) {
         ZoneState& zoneState = state_.at(id);
@@ -648,7 +801,7 @@ std::vector<LightCommand> StateController::observe(
                 : reason->second;
             if (zoneState.state == LightState::Off) {
                 zoneState.state = LightState::PendingOn;
-                zoneState.deadlineMs = timeMs + zone.onDelayMs;
+                zoneState.deadlineMs = deadlineAfter(timeMs, zone.onDelayMs);
             } else if (zoneState.state == LightState::PendingOff) {
                 zoneState.state = LightState::On;
                 zoneState.deadlineMs = 0;
@@ -664,9 +817,22 @@ std::vector<LightCommand> StateController::observe(
             const auto multiplierIt = offDelayMultipliers.find(id);
             const double multiplier = multiplierIt == offDelayMultipliers.end()
                 ? 1.0 : multiplierIt->second;
-            const double scaled = static_cast<double>(zone.offDelayMs) * multiplier;
             zoneState.state = LightState::PendingOff;
-            zoneState.deadlineMs = timeMs + static_cast<Millis>(std::llround(scaled));
+            zoneState.ordinaryOffMs = deadlineAfter(
+                timeMs, scaledDelay(zone.offDelayMs, multiplier));
+            zoneState.deadlineMs = zoneState.ordinaryOffMs;
+            const auto hold = uncertainHolds.find(id);
+            if (zoneState.reason == ActivationReason::DirectVisibility
+                && hold != uncertainHolds.end() && hold->second > 0) {
+                zoneState.deadlineMs = std::max(
+                    zoneState.deadlineMs, deadlineAfter(timeMs, hold->second));
+            }
+        } else if (zoneState.state == LightState::PendingOff
+                   && zoneState.deadlineMs > zoneState.ordinaryOffMs
+                   && !uncertainHolds.contains(id)) {
+            // Confirmed absence ends a loss hold. Never backdate an off event
+            // to a time when the room was still unobserved.
+            zoneState.deadlineMs = std::max(timeMs, zoneState.ordinaryOffMs);
         }
     }
 
@@ -716,6 +882,7 @@ SpatialEngine::SpatialEngine(World world, EngineConfig config)
     if (config_.temporalAssociationGapMs < 0
         || config_.portalCrossingWindowMs < 0
         || config_.indoorUncertainAfterMs < 0
+        || config_.uncertainSightHoldMs < 0
         || !std::isfinite(config_.temporalAssociationRadiusM)
         || config_.temporalAssociationRadiusM < 0.0) {
         throw std::invalid_argument(
@@ -755,6 +922,7 @@ SpatialEngine::SpatialEngine(World world, EngineConfig config)
         }
     }
     for (const auto& [id, zone] : world_.zones) {
+        zoneSight_.try_emplace(id);
         std::string reason;
         if (id != zone.id || !validateZone(zone, world_, reason)) {
             throw std::invalid_argument(
@@ -780,6 +948,24 @@ SpatialEngine::SpatialEngine(World world, EngineConfig config)
             0,
         });
     }
+    indexObstacles();
+    for (const auto& [id, fixture] : world_.fixtures) {
+        fixtureZoneIds_.emplace(id, fixture.zoneIds);
+    }
+    for (const auto& [id, zone] : world_.zones) {
+        for (const std::string& fixtureId : zone.fixtureIds) {
+            fixtureZoneIds_.at(fixtureId).push_back(id);
+        }
+    }
+    for (auto& [fixtureId, zoneIds] : fixtureZoneIds_) {
+        std::sort(zoneIds.begin(), zoneIds.end());
+        zoneIds.erase(std::unique(zoneIds.begin(), zoneIds.end()), zoneIds.end());
+        const LightFixture& fixture = world_.fixtures.at(fixtureId);
+        if (fixture.location == FixtureLocation::Outdoor
+            && fixture.inferredOccupancyEligible) {
+            outdoorEligibleZoneIds_.insert(zoneIds.begin(), zoneIds.end());
+        }
+    }
     constexpr double pi = 3.14159265358979323846;
     gazeCosines_ = {
         std::cos(config_.walkingFovDeg * pi / 360.0),
@@ -792,16 +978,14 @@ SpatialEngine::SpatialEngine(World world, EngineConfig config)
 std::vector<LightCommand> SpatialEngine::advanceBefore(Millis timeMs) {
     std::vector<LightCommand> commands =
         controller_.advanceBefore(timeMs);
-    updateFixtureRuntime(
-        timeMs, controller_.activationReasons());
+    updateFixtureRuntime();
     return commands;
 }
 
 std::vector<LightCommand> SpatialEngine::settleAt(Millis timeMs) {
     std::vector<LightCommand> commands =
         controller_.settleAt(timeMs);
-    updateFixtureRuntime(
-        timeMs, controller_.activationReasons());
+    updateFixtureRuntime();
     return commands;
 }
 
@@ -836,8 +1020,7 @@ void SpatialEngine::setFixtureReportedState(
         runtime->second.lastReason =
             ActivationReason::ManualOverride;
     }
-    updateFixtureRuntime(
-        observedAtMs, controller_.activationReasons());
+    updateFixtureRuntime(&runtime->second);
 }
 
 void SpatialEngine::setFixtureAutomationMode(
@@ -851,9 +1034,7 @@ void SpatialEngine::setFixtureAutomationMode(
         runtime->second.lastReason =
             ActivationReason::ManualOverride;
     }
-    updateFixtureRuntime(
-        lastFrameTimeMs_.value_or(0),
-        controller_.activationReasons());
+    updateFixtureRuntime(&runtime->second);
 }
 
 void SpatialEngine::clearOccupancy(const std::string& sectionId) {
@@ -909,7 +1090,7 @@ void SpatialEngine::reconcileOccupancy(
         token.lastObservedAtMs = observedAtMs;
         token.expiresAtMs =
             section->second.kind == SectionKind::OutdoorProperty
-            ? observedAtMs + section->second.outdoorExpiryMs
+            ? deadlineAfter(observedAtMs, section->second.outdoorExpiryMs)
             : 0;
         token.uncertain = false;
         occupancyTokens_.emplace(token.id, std::move(token));
@@ -932,27 +1113,33 @@ void SpatialEngine::restoreOccupancy(
     const OccupancyCheckpoint& checkpoint,
     Millis elapsedMs,
     Millis nowMs) {
-    if (elapsedMs < 0) {
+    if (elapsedMs < 0 || nowMs < 0 || checkpoint.capturedAtMs < 0) {
         throw std::invalid_argument(
-            "Occupancy restore elapsed time may not be negative");
+            "Occupancy restore times may not be negative");
     }
     occupancyTokens_.clear();
     uncertainSections_.clear();
+    temporalTracks_.clear();
     for (OccupancyToken token : checkpoint.tokens) {
         const auto section = world_.sections.find(token.sectionId);
-        if (section == world_.sections.end()
+        if (section == world_.sections.end() || !section->second.confirmed
             || section->second.coverage != SectionCoverage::Blind
             || section->second.occupancyPolicy
                 != OccupancyPolicy::InferFromPortals) {
             continue;
         }
         token.uncertain = true;
-        token.lastObservedAtMs = nowMs;
+        // Checkpoints retain occupancy, not temporal association evidence.
+        token.trackId.clear();
+        token.enteredAtMs = rebaseTime(
+            token.enteredAtMs, checkpoint.capturedAtMs, elapsedMs, nowMs);
+        token.lastObservedAtMs = std::max<Millis>(0, rebaseTime(
+            token.lastObservedAtMs, checkpoint.capturedAtMs, elapsedMs, nowMs));
         if (section->second.kind == SectionKind::OutdoorProperty) {
-            const Millis remaining =
-                token.expiresAtMs - checkpoint.capturedAtMs - elapsedMs;
-            if (remaining <= 0) continue;
-            token.expiresAtMs = nowMs + remaining;
+            if (token.expiresAtMs <= checkpoint.capturedAtMs) continue;
+            const Millis lifetime = token.expiresAtMs - checkpoint.capturedAtMs;
+            if (elapsedMs >= lifetime) continue;
+            token.expiresAtMs = deadlineAfter(nowMs, lifetime - elapsedMs);
         } else {
             token.expiresAtMs = 0;
         }
@@ -965,10 +1152,129 @@ void SpatialEngine::restoreOccupancy(
     }
 }
 
+void SpatialEngine::indexObstacles() {
+    struct Entry {
+        const Obstacle* obstacle;
+        std::size_t key;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(world_.obstacles.size());
+    obstacleKeys_.reserve(world_.obstacles.size());
+    for (const auto& [id, obstacle] : world_.obstacles) {
+        const Aabb& box = obstacle.bounds;
+        if (id.empty() || id != obstacle.id || !finite(box.min) || !finite(box.max)
+            || box.min.x > box.max.x || box.min.y > box.max.y || box.min.z > box.max.z
+            || (obstacle.outline && obstacle.outline->vertices.size() < 3)) {
+            throw std::invalid_argument("Invalid obstacle: " + id);
+        }
+        if (obstacle.material == Material::Mirror) mirrorObstacleIds_.push_back(id);
+        entries.push_back({&obstacle, obstacleKeys_.size()});
+        obstacleKeys_.push_back(id);
+    }
+    if (entries.empty()) return;
+    obstacleNodes_.reserve(2 * entries.size() - 1);
+    const auto compile = [&](auto& self, std::span<Entry> range) -> void {
+        const auto index = obstacleNodes_.size();
+        if (range.size() == 1) {
+            const Obstacle& obstacle = *range.front().obstacle;
+            // Authored planar vertices permit 1e-5 m of normal displacement.
+            // Only the broad phase gets padding. Sheets remain zero-thickness.
+            const Aabb box = obstacle.outline
+                ? detail::expanded(obstacle.bounds, 2e-5) : obstacle.bounds;
+            obstacleNodes_.push_back({box, index + 1, range.front().key});
+            return;
+        }
+        const Vec3 center = range.front().obstacle->bounds.center();
+        Aabb centers{center, center};
+        for (const auto& entry : range) {
+            detail::include(centers, entry.obstacle->bounds.center());
+        }
+        const Vec3 size = centers.max - centers.min;
+        const auto axis = size.x >= size.y && size.x >= size.z ? &Vec3::x
+            : (size.y >= size.z ? &Vec3::y : &Vec3::z);
+        const std::size_t middle = range.size() / 2;
+        std::nth_element(
+            range.begin(), range.begin() + static_cast<std::ptrdiff_t>(middle),
+            range.end(), [axis](const Entry& a, const Entry& b) {
+                const double left = a.obstacle->bounds.center().*axis;
+                const double right = b.obstacle->bounds.center().*axis;
+                return left == right ? a.key < b.key : left < right;
+            });
+        obstacleNodes_.emplace_back();
+        self(self, range.first(middle));
+        self(self, range.subspan(middle));
+        const auto& left = obstacleNodes_[index + 1];
+        const auto& right = obstacleNodes_[left.end];
+        auto& node = obstacleNodes_[index];
+        node.bounds = left.bounds;
+        detail::include(node.bounds, right.bounds.min);
+        detail::include(node.bounds, right.bounds.max);
+        node.end = obstacleNodes_.size();
+        node.firstKey = std::min(left.firstKey, right.firstKey);
+    };
+    compile(compile, entries);
+}
+
+template <typename Visitor>
+void SpatialEngine::visitObstacles(
+    const Vec3& start, const Vec3& end, double margin, Visitor visit,
+    const RayResult* nearest) const {
+    if (obstacleNodes_.empty()) return;
+    const Vec3 direction = end - start;
+    const auto traverse = [&](auto& self, std::size_t index) -> void {
+        const ObstacleNode& node = obstacleNodes_[index];
+        // Once a nominal hit exists, only a nearer hit or an earlier tied
+        // object ID can change the explanation. Retain the full error
+        // envelope until then so a possible hit cannot become false clearance.
+        const bool haveHit = nearest && nearest->blocker;
+        const auto hit = segmentAabbHit(start, end,
+            haveHit ? node.bounds : detail::expanded(node.bounds, margin));
+        if (!hit) return;
+        if (haveHit && (*hit > nearest->parameter
+            || (*hit == nearest->parameter
+                && obstacleKeys_[node.firstKey] >= nearest->blocker->id))) return;
+        if (node.end == index + 1) {
+            const Obstacle& obstacle = world_.obstacles.at(obstacleKeys_[node.firstKey]);
+            if (obstacle.active) visit(obstacle);
+            return;
+        }
+        std::size_t first = index + 1;
+        std::size_t second = obstacleNodes_[first].end;
+        if (nearest && dot(direction, obstacleNodes_[second].bounds.center()
+                                      - obstacleNodes_[first].bounds.center()) < 0.0) {
+            std::swap(first, second);
+        }
+        self(self, first);
+        self(self, second);
+    };
+    traverse(traverse, 0);
+}
+
+bool SpatialEngine::partitionBehind(
+    const Obstacle& first, const Vec3& eye, double error,
+    const Aabb& zone, bool legacy) const {
+    // Furniture may be nearer than a wall which blocks the entire volume.
+    // A candidate partition must at least intersect two opposite corner rays.
+    for (std::size_t index = 0; index < obstacleNodes_.size();) {
+        const auto& node = obstacleNodes_[index];
+        if (!segmentAabbHit(eye, zone.min, node.bounds)
+            || !segmentAabbHit(eye, zone.max, node.bounds)) {
+            index = node.end;
+            continue;
+        }
+        if (++index != node.end) continue;
+        const Obstacle& candidate = world_.obstacles.at(obstacleKeys_[node.firstKey]);
+        if (&candidate != &first && candidate.active
+            && (!candidate.dynamic || corridors_.empty())
+            && detail::coversZone(candidate, eye, error, zone, legacy)) return true;
+    }
+    return false;
+}
+
 bool SpatialEngine::isObservationValid(
     const Observation& observation,
     std::string& reason,
-    VisibilityCorridor& corridor) const {
+    std::array<VisibilityCorridor, 2>& corridors) const {
     const auto cameraIt = world_.cameras.find(observation.cameraId);
     if (cameraIt == world_.cameras.end()) {
         reason = "unknown_camera";
@@ -982,15 +1288,30 @@ bool SpatialEngine::isObservationValid(
         reason = "uncalibrated_camera";
         return false;
     }
+    const SightPolicy policy = observation.eye.policy;
+    const bool knownEye = policy == SightPolicy::InView || policy == SightPolicy::Reachable;
+    const bool needsGaze = policy == SightPolicy::InView || policy == SightPolicy::Legacy;
     if (!finite(observation.position) || !finite(observation.gaze)
-        || lengthSquared(observation.gaze) <= 1e-12) {
+        || !std::isfinite(lengthSquared(observation.gaze))
+        || (needsGaze && lengthSquared(observation.gaze) <= 1e-12)) {
         reason = "non_finite_or_zero_vector";
         return false;
     }
     if (!std::isfinite(observation.confidence)
-        || observation.confidence < 0.0 || observation.confidence > 1.0) {
+        || observation.confidence < 0.0 || observation.confidence > 1.0
+        || (knownEye && observation.confidence == 0.0)) {
         reason = "invalid_confidence";
         return false;
+    }
+    if (knownEye) {
+        const Vec3 delta = observation.eye.origin - observation.position;
+        if (!finite(observation.eye.origin) || !std::isfinite(observation.eye.errorM)
+            || observation.eye.errorM < 0.0 || observation.eye.errorM > 0.25
+            || delta.y < 0.10 || delta.y > 2.5
+            || delta.x * delta.x + delta.z * delta.z > 4.0) {
+            reason = "invalid_eye_evidence";
+            return false;
+        }
     }
 
     const Vec3 cameraPosition = cameraIt->second.position;
@@ -1000,43 +1321,60 @@ bool SpatialEngine::isObservationValid(
         reason = "invalid_depth";
         return false;
     }
-    if (!world_.bounds.contains(observation.position)) {
+    const auto containsEvidence = [&](const Aabb& bounds) {
+        return bounds.contains(observation.position)
+            && (!knownEye || bounds.contains(observation.eye.origin));
+    };
+    if (!containsEvidence(world_.bounds)) {
         reason = "outside_world";
         return false;
     }
-
-    for (const auto& [id, obstacle] : world_.obstacles) {
-        static_cast<void>(id);
-        if (obstacle.active && obstacle.bounds.contains(observation.position)) {
-            reason = obstacle.material == Material::Mirror
-                ? "reflection_inside_mirror" : "inside_solid";
-            return false;
-        }
-    }
-
-    bool dynamicOcclusion = false;
-    for (const auto& [id, obstacle] : world_.obstacles) {
-        static_cast<void>(id);
-        if (!obstacle.active) {
-            continue;
-        }
-        const auto hit = segmentAabbHit(cameraPosition, observation.position, obstacle.bounds);
-        if (!hit || *hit <= 1e-6 || *hit >= 1.0 - 1e-6) {
-            continue;
-        }
-        if (obstacle.dynamic && obstacle.material == Material::Solid) {
-            dynamicOcclusion = true;
-            continue;
-        }
-        reason = obstacle.material == Material::Mirror
-            ? "camera_ray_hits_mirror" : "camera_ray_occluded";
+    if (policy != SightPolicy::Legacy && definition != world_.cameraDefinitions.end()
+        && validBounds(definition->second.frustumBounds)
+        && !containsEvidence(definition->second.frustumBounds)) {
+        reason = "outside_camera_frustum";
         return false;
     }
 
-    if (dynamicOcclusion) {
-        corridor = {cameraPosition, observation.position, config_.carveRadiusM};
-    }
-    return true;
+    // Check both landmarks before confidence election. Only an upper support
+    // contact is legal. A mirror or a wall can never be a supporting floor.
+    const auto validPath = [&](const Vec3& point, bool contact, std::size_t index) {
+        const Obstacle* containing{};
+        const Obstacle* blocker{};
+        double nearest = 1.0;
+        visitObstacles(cameraPosition, point, 1e-6, [&](const Obstacle& obstacle) {
+            if (detail::containsPoint(obstacle, point)) {
+                if (contact && detail::supportsContact(obstacle, point, cameraPosition)) {
+                    return;
+                }
+                if (!containing || obstacle.id < containing->id) containing = &obstacle;
+                return;
+            }
+            const auto hit = detail::obstacleHit(obstacle, cameraPosition, point);
+            if (!hit || *hit <= 1e-6 || *hit >= 1.0 - 1e-6) return;
+            if (obstacle.dynamic && obstacle.material == Material::Solid) {
+                corridors[index] = {cameraPosition, point, config_.carveRadiusM};
+                return;
+            }
+            if (*hit < nearest || (*hit == nearest && blocker && obstacle.id < blocker->id)) {
+                blocker = &obstacle;
+                nearest = *hit;
+            }
+        });
+        if (containing) {
+            reason = containing->material == Material::Mirror
+                ? "reflection_inside_mirror" : "inside_solid";
+            return false;
+        }
+        if (blocker) {
+            reason = blocker->material == Material::Mirror
+                ? "camera_ray_hits_mirror" : "camera_ray_occluded";
+            return false;
+        }
+        return true;
+    };
+    return validPath(observation.position, true, 0)
+        && (!knownEye || validPath(observation.eye.origin, false, 1));
 }
 
 std::vector<Track> SpatialEngine::fuse(
@@ -1044,18 +1382,18 @@ std::vector<Track> SpatialEngine::fuse(
     std::vector<RejectedObservation>& rejected) {
     struct Candidate {
         const Observation* observation{};
-        VisibilityCorridor corridor;
+        std::array<VisibilityCorridor, 2> corridors{};
     };
     std::vector<Candidate> candidates;
     candidates.reserve(observations.size());
     for (const Observation& observation : observations) {
         std::string reason;
-        VisibilityCorridor corridor;
-        if (!isObservationValid(observation, reason, corridor)) {
+        std::array<VisibilityCorridor, 2> corridors{};
+        if (!isObservationValid(observation, reason, corridors)) {
             rejected.push_back({observation.cameraId, observation.actorHint, reason});
             continue;
         }
-        candidates.push_back({&observation, corridor});
+        candidates.push_back({&observation, corridors});
     }
 
     std::vector<std::size_t> parent(candidates.size());
@@ -1084,36 +1422,76 @@ std::vector<Track> SpatialEngine::fuse(
         }
     }
 
-    const std::size_t noWinner = candidates.size();
-    std::vector<std::size_t> winners(candidates.size(), noWinner);
+    struct Election {
+        const Candidate* body{};
+        const Candidate* eye{};
+        Aabb commonEyeRegion{};
+        bool conflict{};
+    };
+    std::vector<Election> groups(candidates.size());
     for (std::size_t index = 0; index < candidates.size(); ++index) {
-        const std::size_t group = root(index);
-        if (winners[group] == noWinner
-            || candidates[index].observation->confidence
-                > candidates[winners[group]].observation->confidence) {
-            winners[group] = index;
+        auto& group = groups[root(index)];
+        const auto& candidate = candidates[index];
+        const auto& observation = *candidate.observation;
+        if (!group.body || observation.confidence > group.body->observation->confidence) {
+            group.body = &candidate;
+        }
+        const EyeEvidence& eye = observation.eye;
+        if (eye.policy == SightPolicy::Unknown || eye.policy == SightPolicy::Legacy
+            || group.conflict) continue;
+        const Aabb estimate = detail::expanded({eye.origin, eye.origin}, eye.errorM);
+        if (!group.eye) {
+            group.eye = &candidate;
+            group.commonEyeRegion = estimate;
+            continue;
+        }
+        // A new estimate must agree with the entire group. Testing only
+        // against the current winner can hide two disjoint measurements.
+        Aabb& shared = group.commonEyeRegion;
+        for (const auto axis : {&Vec3::x, &Vec3::y, &Vec3::z}) {
+            shared.min.*axis = std::max(shared.min.*axis, estimate.min.*axis);
+            shared.max.*axis = std::min(shared.max.*axis, estimate.max.*axis);
+        }
+        const Observation& previous = *group.eye->observation;
+        if (!shared.contains(shared.min) || eye.policy != previous.eye.policy
+            || (eye.policy == SightPolicy::InView
+                && dot(observation.gaze, previous.gaze) <= 0.0)) {
+            group.conflict = true;
+        } else if (eye.errorM < previous.eye.errorM
+            || (eye.errorM == previous.eye.errorM
+                && observation.confidence > previous.confidence)) {
+            group.eye = &candidate;
         }
     }
 
     std::vector<Track> tracks;
     tracks.reserve(candidates.size());
     corridors_.reserve(candidates.size());
-    for (const std::size_t winnerIndex : winners) {
-        if (winnerIndex == noWinner) continue;
-        const Candidate& winner = candidates[winnerIndex];
+    for (const auto& group : groups) {
+        if (!group.body) continue;
+        const Candidate& winner = *group.body;
         const Observation& observation = *winner.observation;
+        const bool legacy = observation.eye.policy == SightPolicy::Legacy;
+        const Candidate* eye = !legacy && !group.conflict ? group.eye : nullptr;
         tracks.push_back({
             {},
             observation.cameraId,
             observation.actorHint,
             observation.position,
-            normalized(observation.gaze),
+            normalized(eye ? eye->observation->gaze : observation.gaze),
             observation.confidence,
             observation.posture,
+            eye ? eye->observation->eye
+                : EyeEvidence{legacy ? SightPolicy::Legacy : SightPolicy::Unknown},
+            eye ? eye->observation->cameraId : observation.cameraId,
         });
-        if (lengthSquared(winner.corridor.start - winner.corridor.end) > 1e-18) {
-            corridors_.push_back(winner.corridor);
-        }
+        const auto addCorridor = [&](const VisibilityCorridor& corridor) {
+            if (lengthSquared(corridor.start - corridor.end) > 1e-18) {
+                corridors_.push_back(corridor);
+            }
+        };
+        addCorridor(winner.corridors[0]);
+        if (eye) addCorridor(eye->corridors[1]);
     }
     return tracks;
 }
@@ -1360,7 +1738,7 @@ void SpatialEngine::applyPortalTransition(
     token.uncertain = false;
     token.expiresAtMs =
         destination->second.kind == SectionKind::OutdoorProperty
-        ? timeMs + destination->second.outdoorExpiryMs
+        ? deadlineAfter(timeMs, destination->second.outdoorExpiryMs)
         : 0;
     occupancyTokens_[token.id] = std::move(token);
 }
@@ -1373,7 +1751,6 @@ void SpatialEngine::ageOccupancy(Millis timeMs) {
         const bool outdoorExpired =
             !missingSection
             && section->second.kind == SectionKind::OutdoorProperty
-            && token->second.expiresAtMs > 0
             && token->second.expiresAtMs <= timeMs;
         if (missingSection || outdoorExpired) {
             token = occupancyTokens_.erase(token);
@@ -1393,11 +1770,11 @@ SpatialEngine::sectionOccupancy() const {
     std::map<std::string, SectionOccupancy> result;
     for (const auto& [id, section] : world_.sections) {
         static_cast<void>(section);
+        const bool coverageUncertain = uncertainSections_.contains(id);
         result.emplace(id, SectionOccupancy{
-            id,
-            0,
-            0,
-            uncertainSections_.contains(id),
+            .sectionId = id,
+            .uncertain = coverageUncertain,
+            .coverageUncertain = coverageUncertain,
         });
     }
     for (const auto& [tokenId, token] : occupancyTokens_) {
@@ -1405,6 +1782,8 @@ SpatialEngine::sectionOccupancy() const {
         auto found = result.find(token.sectionId);
         if (found == result.end()) continue;
         ++found->second.count;
+        found->second.expiresAtMs =
+            std::max(found->second.expiresAtMs, token.expiresAtMs);
         if (token.uncertain) {
             ++found->second.uncertainCount;
             found->second.uncertain = true;
@@ -1429,49 +1808,61 @@ bool SpatialEngine::withinGaze(const Track& track, const Vec3& target) const {
         >= gazeCosines_[postureIndex];
 }
 
-bool SpatialEngine::segmentBlocked(
-    const Vec3& start,
-    const Vec3& end,
-    const std::string& ignoredObstacle) const {
-    const Vec3 span = end - start;
-    for (const auto& [id, obstacle] : world_.obstacles) {
-        if (!obstacle.active || id == ignoredObstacle) {
-            continue;
+SpatialEngine::RayResult SpatialEngine::traceSight(
+    const Vec3& start, const Vec3& end, double errorM, bool legacy,
+    const Obstacle* ignored) const {
+    RayResult result;
+    visitObstacles(start, end, errorM, [&](const Obstacle& obstacle) {
+        if (&obstacle == ignored) return;
+        const auto hit = detail::obstacleHit(obstacle, start, end);
+        if (!hit) {
+            if (errorM > 0.0 && !result.uncertain
+                && detail::boxHitInterval(start, end, errorM, obstacle.bounds)
+                && (!obstacle.outline
+                    || detail::possibleSurfaceHit(start, end, errorM, *obstacle.outline))) {
+                result.uncertain = true;
+            }
+            return;
         }
-        const auto hit = segmentAabbHit(start, end, obstacle.bounds);
-        if (!hit || *hit <= 1e-6 || *hit >= 1.0 - 1e-6) {
-            continue;
-        }
-
-        if (obstacle.dynamic) {
-            const Vec3 hitPoint = start + span * *hit;
-            const bool carved = std::any_of(
-                corridors_.begin(), corridors_.end(),
-                [&](const VisibilityCorridor& corridor) {
-                    return pointSegmentDistanceSquared(
-                               hitPoint, corridor.start, corridor.end)
-                        <= corridor.radius * corridor.radius
-                        && corridor.radius >= 0.0;
-                });
-            if (carved) {
-                continue;
+        if (legacy && (*hit <= 1e-6 || *hit >= 1.0 - 1e-6)) return;
+        if (*hit > result.parameter || (*hit == result.parameter && result.blocker
+                                         && obstacle.id >= result.blocker->id)) return;
+        if (obstacle.dynamic && obstacle.material == Material::Solid && !corridors_.empty()) {
+            // A ray may enter a cupboard inside the observed corridor and
+            // exit outside it. The corridor is convex, so enclosing the eye
+            // envelope at both ends certifies the entire crossing. Preserve
+            // the legacy simulator's single contact test for old recordings.
+            const auto span = legacy
+                ? std::optional{detail::RayInterval{*hit, *hit}}
+                : detail::boxHitInterval(start, end, errorM, obstacle.bounds);
+            for (const auto& corridor : corridors_) {
+                const auto inside = [&](double t) {
+                    const double radius = corridor.radius - std::sqrt(3.0) * errorM * (1 - t);
+                    return radius >= 0.0 && pointSegmentDistanceSquared(
+                        start + (end - start) * t,
+                        corridor.start, corridor.end) <= radius * radius;
+                };
+                if (span && inside(span->first) && (legacy || inside(span->last))) return;
             }
         }
-        return true;
-    }
-    return false;
+        result.blocker = &obstacle;
+        result.parameter = *hit;
+    }, &result);
+    return result;
 }
 
-bool SpatialEngine::zoneVisibleViaMirror(const Zone& zone, const Track& track) const {
-    for (const Vec3& zoneTarget :
-         zoneVisibilityTargets(zone.bounds, track.position)) {
-        for (const auto& [id, obstacle] : world_.obstacles) {
-            if (!obstacle.active
-                || obstacle.material != Material::Mirror) {
-                continue;
-            }
-            const Vec3 normal = mirrorNormal(obstacle.bounds);
-            const Vec3 planePoint = obstacle.bounds.center();
+bool SpatialEngine::zoneVisibleViaMirror(
+    const Zone& zone, const Track& track, ZoneSight& sight) const {
+    if (mirrorObstacleIds_.empty()) return false;
+    const auto targets = zoneVisibilityTargets(zone.bounds, track.position);
+    for (const std::string& id : mirrorObstacleIds_) {
+        const Obstacle& obstacle = world_.obstacles.at(id);
+        if (!obstacle.active) continue;
+        const Vec3 normal = obstacle.outline
+            ? obstacle.outline->normal : mirrorNormal(obstacle.bounds);
+        const Vec3 planePoint = obstacle.outline
+            ? obstacle.outline->vertices.front() : obstacle.bounds.center();
+        for (const Vec3& zoneTarget : targets) {
             const Vec3 virtualTarget = zoneTarget
                 - normal
                     * (2.0 * dot(zoneTarget - planePoint, normal));
@@ -1492,11 +1883,14 @@ bool SpatialEngine::zoneVisibleViaMirror(const Zone& zone, const Track& track) c
             }
             const Vec3 hitPoint =
                 track.position + span * amount;
-            if (!obstacle.bounds.contains(hitPoint, 0.02)) {
-                continue;
-            }
-            if (!segmentBlocked(track.position, hitPoint, id)
-                && !segmentBlocked(hitPoint, zoneTarget, id)) {
+            if (obstacle.outline ? !detail::containsPoint(obstacle, hitPoint)
+                                 : !obstacle.bounds.contains(hitPoint, 0.02)) continue;
+            if (!traceSight(track.position, hitPoint, 0.0, true, &obstacle).blocker
+                && !traceSight(hitPoint, zoneTarget, 0.0, true, &obstacle).blocker) {
+                sight.state = SightState::Clear;
+                sight.target = zoneTarget;
+                sight.reflection = hitPoint;
+                sight.blockerId.clear();
                 return true;
             }
         }
@@ -1508,116 +1902,180 @@ std::map<std::string, Vec3>
 SpatialEngine::directVisibleZoneTargets(const Track& track) const {
     std::map<std::string, Vec3> result;
     for (const auto& [id, zone] : world_.zones) {
-        for (const Vec3& target :
-             zoneVisibilityTargets(zone.bounds, track.position)) {
-            if (withinGaze(track, target)
-                && !segmentBlocked(track.position, target)) {
-                result.emplace(id, target);
-                break;
-            }
+        const ZoneSight sight = zoneSightFrom(zone, track, false);
+        if (sight.state == SightState::Clear && sight.target) {
+            result.emplace(id, *sight.target);
         }
     }
     return result;
 }
 
-bool SpatialEngine::zoneVisibleFrom(const Zone& zone, const Track& track) const {
-    for (const Vec3& target :
-         zoneVisibilityTargets(zone.bounds, track.position)) {
-        if (withinGaze(track, target)
-            && !segmentBlocked(track.position, target)) {
+ZoneSight SpatialEngine::zoneSightFrom(
+    const Zone& zone, const Track& track, bool allowMirror) const {
+    ZoneSight sight;
+    sight.trackId = track.id;
+    sight.cameraId = track.eyeCamera.empty() ? track.sourceCamera : track.eyeCamera;
+    sight.policy = track.eye.policy;
+    sight.state = SightState::Uncertain;
+    if (sight.policy == SightPolicy::Unknown) return sight;
+    const bool legacy = sight.policy == SightPolicy::Legacy;
+    const Vec3 eye = legacy ? track.position : track.eye.origin;
+    sight.origin = eye;
+    const double error = legacy ? 0.0 : track.eye.errorM;
+    sight.errorM = error;
+    const bool directional = sight.policy == SightPolicy::InView;
+    const auto posture = static_cast<std::size_t>(track.posture);
+    const double cosine = gazeCosines_[posture];
+    if (directional) {
+        // Reject the entire volume only when its enclosing ball cannot
+        // intersect the field, including the supplied eye-position error.
+        const Vec3 center = zone.bounds.center() - eye;
+        const double radius = distance(zone.bounds.center(), zone.bounds.max)
+            + std::sqrt(3.0) * error;
+        const double range = length(center);
+        const double sine = std::sqrt(std::max(0.0, 1.0 - cosine * cosine));
+        // cos(half field + angular radius), scaled by the center distance.
+        const double tangent = std::sqrt(std::max(0.0, range * range - radius * radius));
+        const bool outside = range > radius && cosine >= 0.0
+            && dot(track.gaze, center) < cosine * tangent - sine * radius;
+        if (range - radius > config_.maxViewDistanceM || outside) {
+            sight.state = SightState::OutOfView;
+            return sight;
+        }
+    }
+    std::array<const Obstacle*, 16> blockers{};
+    std::size_t blockerCount{};
+    bool sampled{};
+    const auto probe = [&](const Vec3& target) {
+        if (legacy && !withinGaze(track, target)) return false;
+        if (directional) {
+            const Vec3 ray = target - eye;
+            const double range = length(ray);
+            const double margin = std::sqrt(3.0) * error;
+            if (range + margin > config_.maxViewDistanceM
+                || dot(track.gaze, ray) - margin
+                    < cosine * (range + (cosine >= 0.0 ? margin : -margin))) {
+                return false;
+            }
+        }
+        sampled = true;
+        const RayResult ray = traceSight(eye, target, error, legacy);
+        if (!ray.blocker) {
+            if (ray.uncertain) return false;
+            sight.target = target;
+            sight.blockerId.clear();
+            sight.state = SightState::Clear;
             return true;
         }
+        const Obstacle& blocker = *ray.blocker;
+        if (!sight.target) {
+            sight.target = target;
+            sight.blockerId = blocker.id;
+        }
+        const auto seen = std::span(blockers).first(blockerCount);
+        if (blockerCount == blockers.size()
+            || std::find(seen.begin(), seen.end(), &blocker) != seen.end()) {
+            return false;
+        }
+        blockers[blockerCount++] = &blocker;
+        if (((!blocker.dynamic || corridors_.empty())
+             && detail::coversZone(blocker, eye, error, zone.bounds, legacy))
+            || (blockerCount == 1 && partitionBehind(blocker, eye, error, zone.bounds, legacy))) {
+            sight.state = SightState::Blocked;
+            sight.target = target;
+            sight.blockerId = blocker.id;
+            return true;
+        }
+        return false;
+    };
+
+    if (directional && config_.maxViewDistanceM > 0.0) {
+        const Vec3 ray = track.gaze * config_.maxViewDistanceM;
+        if (const auto hit = segmentAabbHit(eye, eye + ray, zone.bounds)) {
+            if (probe(zone.bounds.closestPoint(eye + ray * *hit))) return sight;
+        }
     }
-    return zoneVisibleViaMirror(zone, track);
+    for (const Vec3& target : zoneVisibilityTargets(zone.bounds, eye)) {
+        if (probe(target)) break;
+    }
+    if (sight.state == SightState::Clear) return sight;
+    if (legacy) {
+        if (allowMirror && zoneVisibleViaMirror(zone, track, sight)) return sight;
+        if (!sampled) sight.state = SightState::OutOfView;
+    } else if (sight.state == SightState::Uncertain && blockerCount > 0) {
+        probeOpenings(eye, zone.bounds, std::span(blockers).first(blockerCount), probe);
+    }
+    return sight;
 }
 
-double SpatialEngine::offDelayMultiplier(
-    const Zone& zone, const std::vector<Track>& tracks) const {
-    double multiplier = 1.0;
-    for (const Track& track : tracks) {
-        if (zone.category == ZoneCategory::Transit) {
-            continue;
-        }
-        if (zone.category == ZoneCategory::Task) {
-            if (track.posture == Posture::Sitting) multiplier = std::max(multiplier, 1.5);
-            if (track.posture == Posture::Lying) multiplier = std::max(multiplier, 2.0);
-        } else if (zone.category == ZoneCategory::Rest) {
-            if (track.posture == Posture::Sitting || track.posture == Posture::Lying) {
-                multiplier = std::max(multiplier, 10.0);
-            }
-        }
+void SpatialEngine::updateFixtureRuntime(FixtureRuntimeState* changed) {
+    // The first accepted update also initializes forced modes on siblings.
+    // Only a controller step can change demand for more than one lamp after that.
+    if (changed && fixtureRuntimeInitialized_) {
+        applyFixtureDemand(world_.fixtures.at(changed->fixtureId), *changed);
+        return;
     }
-    return multiplier;
+    for (const auto& [id, fixture] : world_.fixtures) {
+        applyFixtureDemand(fixture, fixtureStates_.at(id));
+    }
+    fixtureRuntimeInitialized_ = true;
 }
 
-void SpatialEngine::updateFixtureRuntime(
-    Millis timeMs,
-    const std::map<std::string, ActivationReason>& zoneReasons) {
-    static_cast<void>(timeMs);
-    for (const auto& [fixtureId, fixture] : world_.fixtures) {
-        FixtureRuntimeState& runtime = fixtureStates_.at(fixtureId);
-        if (!fixture.managed) {
-            runtime.desiredOn = false;
-            runtime.lastReason = ActivationReason::None;
-            continue;
-        }
-        if (runtime.automationMode == AutomationMode::ForcedOn) {
-            runtime.desiredOn = true;
-            runtime.lastReason = ActivationReason::ManualOverride;
-            continue;
-        }
-        if (runtime.automationMode == AutomationMode::ForcedOff) {
-            runtime.desiredOn = false;
-            runtime.lastReason = ActivationReason::ManualOverride;
-            continue;
-        }
-        if (runtime.automationMode
-            == AutomationMode::ExternalOverride) {
-            runtime.desiredOn =
-                runtime.reported == ReportedLightState::On;
-            runtime.lastReason = ActivationReason::ManualOverride;
-            continue;
-        }
-
-        bool desired{};
-        ActivationReason selectedReason{ActivationReason::None};
-        for (const auto& [zoneId, zone] : world_.zones) {
-            const bool mapped =
-                std::find(
-                    fixture.zoneIds.begin(), fixture.zoneIds.end(),
-                    zoneId)
-                    != fixture.zoneIds.end()
-                || std::find(
-                    zone.fixtureIds.begin(), zone.fixtureIds.end(),
-                    fixtureId)
-                    != zone.fixtureIds.end();
-            if (!mapped) continue;
-            const LightState state = controller_.state(zoneId);
-            if (state != LightState::On
-                && state != LightState::PendingOff) {
-                continue;
-            }
-            ActivationReason reason =
-                controller_.activationReason(zoneId);
-            const auto currentReason = zoneReasons.find(zoneId);
-            if (currentReason != zoneReasons.end()) {
-                reason = currentReason->second;
-            }
-            if (reason == ActivationReason::BlindOccupancy
-                && fixture.location == FixtureLocation::Outdoor
-                && !fixture.inferredOccupancyEligible) {
-                continue;
-            }
-            desired = true;
-            if (selectedReason == ActivationReason::None
-                || reason == ActivationReason::DirectVisibility) {
-                selectedReason = reason;
-            }
-        }
-        runtime.desiredOn = desired;
-        runtime.lastReason = desired
-            ? selectedReason : ActivationReason::None;
+void SpatialEngine::applyFixtureDemand(
+    const LightFixture& fixture, FixtureRuntimeState& runtime) const {
+    if (!fixture.managed) {
+        runtime.desiredOn = false;
+        runtime.lastReason = ActivationReason::None;
+        return;
     }
+    if (runtime.automationMode == AutomationMode::ForcedOn) {
+        runtime.desiredOn = true;
+        runtime.lastReason = ActivationReason::ManualOverride;
+        return;
+    }
+    if (runtime.automationMode == AutomationMode::ForcedOff) {
+        runtime.desiredOn = false;
+        runtime.lastReason = ActivationReason::ManualOverride;
+        return;
+    }
+    if (runtime.automationMode
+        == AutomationMode::ExternalOverride) {
+        runtime.desiredOn =
+            runtime.reported == ReportedLightState::On;
+        runtime.lastReason = ActivationReason::ManualOverride;
+        return;
+    }
+
+    bool desired{};
+    ActivationReason selectedReason{ActivationReason::None};
+    for (const std::string& zoneId : fixtureZoneIds_.at(fixture.id)) {
+        const LightState state = controller_.state(zoneId);
+        if (state != LightState::On
+            && state != LightState::PendingOff) {
+            continue;
+        }
+        const auto reason = controller_.activationReason(zoneId);
+        if (reason == ActivationReason::BlindOccupancy) {
+            const Zone& zone = world_.zones.at(zoneId);
+            const auto section = world_.sections.find(zone.sectionId);
+            const bool outdoorSection = section != world_.sections.end()
+                && section->second.kind == SectionKind::OutdoorProperty;
+            if ((fixture.location == FixtureLocation::Outdoor
+                 && !fixture.inferredOccupancyEligible)
+                || (outdoorSection
+                    && fixture.location != FixtureLocation::Outdoor)) {
+                continue;
+            }
+        }
+        desired = true;
+        if (selectedReason == ActivationReason::None
+            || reason == ActivationReason::DirectVisibility) {
+            selectedReason = reason;
+        }
+    }
+    runtime.desiredOn = desired;
+    runtime.lastReason = desired
+        ? selectedReason : ActivationReason::None;
 }
 
 FrameResult SpatialEngine::evaluate(Millis timeMs) {
@@ -1641,43 +2099,49 @@ FrameResult SpatialEngine::evaluate(Millis timeMs) {
         if (occupied
             && section->second.kind
                 == SectionKind::OutdoorProperty) {
-            occupied = false;
-            for (const auto& [fixtureId, fixture] : world_.fixtures) {
-                const bool mapped =
-                    std::find(
-                        zone.fixtureIds.begin(),
-                        zone.fixtureIds.end(),
-                        fixtureId)
-                        != zone.fixtureIds.end()
-                    || std::find(
-                        fixture.zoneIds.begin(),
-                        fixture.zoneIds.end(),
-                        id)
-                        != fixture.zoneIds.end();
-                if (mapped
-                    && fixture.location == FixtureLocation::Outdoor
-                    && fixture.inferredOccupancyEligible) {
-                    occupied = true;
-                    break;
-                }
-            }
+            occupied = outdoorEligibleZoneIds_.contains(id);
         }
         if (occupied) {
             occupiedZones_.insert(id);
             reasons[id] = ActivationReason::BlindOccupancy;
         }
     }
+    std::map<std::string, Millis> uncertainHolds;
     for (const auto& [id, zone] : world_.zones) {
-        const bool visible = std::any_of(
-            tracks_.begin(), tracks_.end(),
-            [&](const Track& track) {
-                return zoneVisibleFrom(zone, track);
-            });
-        if (visible) {
+        ZoneSight& sight = zoneSight_.at(id);
+        sight = {};
+        if (coverage_ == FrameCoverage::Incomplete) sight.state = SightState::Uncertain;
+        double longestMultiplier = 1.0;
+        for (const Track& track : tracks_) {
+            const double multiplier = offDelayMultiplier(zone.category, track.posture);
+            // Preserve the first clear ray for display. Only trace another
+            // person if their posture could extend this particular zone.
+            if (sight.state == SightState::Clear) {
+                if (multiplier > longestMultiplier
+                    && zoneSightFrom(zone, track, true).state == SightState::Clear) {
+                    longestMultiplier = multiplier;
+                }
+                continue;
+            }
+            ZoneSight candidate = zoneSightFrom(zone, track, true);
+            if (candidate.state == SightState::Clear) longestMultiplier = multiplier;
+            // A single clear witness wins. Otherwise loss/ambiguity outweighs
+            // a single person's blockage, which outweighs looking elsewhere.
+            if (candidate.state == SightState::Clear
+                || candidate.state == SightState::Uncertain
+                || sight.state == SightState::Empty
+                || (candidate.state == SightState::Blocked
+                    && sight.state == SightState::OutOfView)) {
+                sight = std::move(candidate);
+            }
+        }
+        if (sight.state == SightState::Uncertain && sight.policy != SightPolicy::Legacy) {
+            uncertainHolds.emplace(id, config_.uncertainSightHoldMs);
+        }
+        if (sight.state == SightState::Clear) {
             visibleZones_.insert(id);
             reasons[id] = ActivationReason::DirectVisibility;
-            lastOffMultipliers_[id] =
-                offDelayMultiplier(zone, tracks_);
+            lastOffMultipliers_[id] = longestMultiplier;
         }
         const auto remembered = lastOffMultipliers_.find(id);
         multipliers[id] = remembered == lastOffMultipliers_.end()
@@ -1694,16 +2158,18 @@ FrameResult SpatialEngine::evaluate(Millis timeMs) {
     result.occupiedZones.assign(
         occupiedZones_.begin(), occupiedZones_.end());
     result.commands = controller_.observe(
-        timeMs, demandedZones, multipliers, reasons);
+        timeMs, demandedZones, multipliers, reasons, uncertainHolds);
     result.activationReasons = controller_.activationReasons();
     result.sectionOccupancy = occupancy;
-    updateFixtureRuntime(timeMs, reasons);
+    updateFixtureRuntime();
     result.fixtureStates = fixtureStates_;
     return result;
 }
 
 FrameResult SpatialEngine::processFrame(
-    Millis timeMs, const std::vector<Observation>& observations) {
+    Millis timeMs, const std::vector<Observation>& observations,
+    FrameCoverage coverage) {
+    if (timeMs < 0) throw std::invalid_argument("Time must be non-negative");
     if (lastFrameTimeMs_ && timeMs < *lastFrameTimeMs_) {
         FrameResult result;
         result.atMs = timeMs;
@@ -1726,10 +2192,19 @@ FrameResult SpatialEngine::processFrame(
         return result;
     }
     lastFrameTimeMs_ = timeMs;
+    std::vector<LightCommand> elapsedCommands =
+        controller_.advanceBefore(timeMs);
     corridors_.clear();
     std::vector<RejectedObservation> rejected;
     rejected.reserve(observations.size());
     tracks_ = fuse(observations, rejected);
+    coverage_ = coverage;
+    if (tracks_.empty() && std::any_of(
+            observations.begin(), observations.end(), [](const Observation& observation) {
+                return observation.eye.policy != SightPolicy::Legacy;
+            })) {
+        coverage_ = FrameCoverage::Incomplete;
+    }
     const std::vector<TrackTransition> transitions =
         associateTemporally(timeMs, tracks_);
     for (const TrackTransition& transition : transitions) {
@@ -1738,18 +2213,28 @@ FrameResult SpatialEngine::processFrame(
         }
     }
     FrameResult result = evaluate(timeMs);
+    result.commands.insert(
+        result.commands.begin(),
+        elapsedCommands.begin(), elapsedCommands.end());
     result.rejected = std::move(rejected);
     return result;
 }
 
 FrameResult SpatialEngine::reevaluate(Millis timeMs) {
+    if (timeMs < 0) throw std::invalid_argument("Time must be non-negative");
     if (lastFrameTimeMs_ && timeMs < *lastFrameTimeMs_) {
         throw std::invalid_argument(
             "Cannot reevaluate occupancy before the latest frame");
     }
     lastFrameTimeMs_ = timeMs;
+    std::vector<LightCommand> elapsedCommands =
+        controller_.advanceBefore(timeMs);
     corridors_.clear();
-    return evaluate(timeMs);
+    FrameResult result = evaluate(timeMs);
+    result.commands.insert(
+        result.commands.begin(),
+        elapsedCommands.begin(), elapsedCommands.end());
+    return result;
 }
 
 std::string renderAscii(

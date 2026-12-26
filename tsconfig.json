@@ -3,6 +3,7 @@
     "target": "ES2024",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
+    "rewriteRelativeImportExtensions": true,
     "lib": ["ES2024"],
     "rootDir": ".",
     "outDir": "dist",
@@ -18,11 +19,13 @@
     "noImplicitOverride": true,
     "exactOptionalPropertyTypes": true,
     "verbatimModuleSyntax": true,
+    "jsx": "react-jsx",
     "resolveJsonModule": true,
     "types": ["node"]
   },
   "include": [
-    "desktop/**/*.ts",
+    "cli/**/*.ts",
+    "cli/**/*.tsx",
     "server/**/*.ts",
     "shared/**/*.ts"
   ],

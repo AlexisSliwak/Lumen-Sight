@@ -1,11 +1,12 @@
 import {
-  argon2Sync,
+  argon2,
   createCipheriv,
   createDecipheriv,
   createHash,
   createHmac,
   randomBytes,
   timingSafeEqual,
+  type Argon2Parameters,
 } from 'node:crypto';
 import type {AuthTokens} from '../shared/contracts.js';
 
@@ -20,6 +21,33 @@ export interface PasswordHash {
   readonly memory: number;
   readonly passes: number;
   readonly parallelism: number;
+}
+
+/** Keep password derivation serial without occupying a control-state writer. */
+export class PasswordWork {
+  #tail: Promise<void> = Promise.resolve();
+
+  constructor(private readonly implementation = {hash: hashPassword, verify: verifyPassword}) {}
+
+  hash(password: string): Promise<PasswordHash> {
+    return this.#run(() => this.implementation.hash(password));
+  }
+
+  verify(password: string, stored: PasswordHash): Promise<boolean> {
+    return this.#run(() => this.implementation.verify(password, stored));
+  }
+
+  #run<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.#tail.then(operation);
+    this.#tail = result.then(() => undefined, () => undefined);
+    return result;
+  }
+}
+
+export function samePasswordHash(left: PasswordHash, right: PasswordHash): boolean {
+  return left.algorithm === right.algorithm && left.salt === right.salt &&
+    left.digest === right.digest && left.memory === right.memory &&
+    left.passes === right.passes && left.parallelism === right.parallelism;
 }
 
 export interface AccessClaims {
@@ -73,7 +101,16 @@ export function constantTimeTextEqual(left: string, right: string): boolean {
   );
 }
 
-export function hashPassword(password: string): PasswordHash {
+function derivePassword(parameters: Argon2Parameters): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    argon2('argon2id', parameters, (error, digest) => {
+      if (error) reject(error);
+      else resolve(digest);
+    });
+  });
+}
+
+export async function hashPassword(password: string): Promise<PasswordHash> {
   if (password.length < 12) {
     throw new Error('Password must contain at least 12 characters.');
   }
@@ -81,7 +118,7 @@ export function hashPassword(password: string): PasswordHash {
   const memory = 19_456;
   const passes = 3;
   const parallelism = 2;
-  const digest = argon2Sync('argon2id', {
+  const digest = await derivePassword({
     message: password,
     nonce: salt,
     parallelism,
@@ -99,8 +136,8 @@ export function hashPassword(password: string): PasswordHash {
   };
 }
 
-export function verifyPassword(password: string, stored: PasswordHash): boolean {
-  const digest = argon2Sync('argon2id', {
+export async function verifyPassword(password: string, stored: PasswordHash): Promise<boolean> {
+  const digest = await derivePassword({
     message: password,
     nonce: Buffer.from(stored.salt, 'base64url'),
     parallelism: stored.parallelism,

@@ -1,7 +1,8 @@
 #include "lumen/scenario.hpp"
-#include "lumen/editor.hpp"
+#include "lumen/editor_app.hpp"
 #include "lumen/editor_graphics.hpp"
 #include "lumen/reconstruction.hpp"
+#include "detail/sight_json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -134,14 +135,29 @@ struct ParsedScenario {
 }
 
 [[nodiscard]] Millis parseDuration(const std::string& value) {
-    if (value.size() > 2 && value.ends_with("ms")) {
-        return static_cast<Millis>(std::llround(parseDouble(value.substr(0, value.size() - 2))));
+    const std::size_t suffix = value.ends_with("ms") ? 2U
+        : value.ends_with('s') ? 1U : 0U;
+    std::size_t consumed{};
+    if (suffix == 0) {
+        const Millis result = std::stoll(value, &consumed);
+        if (consumed != value.size() || result < 0) {
+            throw std::runtime_error("Invalid duration '" + value + "'");
+        }
+        return result;
     }
-    if (value.size() > 1 && value.ends_with('s')) {
-        return static_cast<Millis>(std::llround(
-            parseDouble(value.substr(0, value.size() - 1)) * 1000.0));
+    const std::string number = value.substr(0, value.size() - suffix);
+    const long double milliseconds = std::stold(number, &consumed)
+        * (suffix == 1 ? 1000.0L : 1.0L);
+    const long double rounded = std::round(milliseconds);
+    // The exclusive 2^63 bound is exactly representable even on platforms
+    // where long double has only double precision.
+    const long double upper = -static_cast<long double>(
+        std::numeric_limits<Millis>::min());
+    if (consumed != number.size() || !std::isfinite(milliseconds)
+        || milliseconds < 0 || rounded >= upper) {
+        throw std::runtime_error("Duration is out of range: '" + value + "'");
     }
-    return static_cast<Millis>(std::stoll(value));
+    return static_cast<Millis>(rounded);
 }
 
 [[nodiscard]] bool parseBool(const std::string& value) {
@@ -473,6 +489,8 @@ void applyConfig(EngineConfig& config, const Fields& fields) {
             config.portalCrossingWindowMs = parseDuration(value);
         } else if (key == "uncertain_after") {
             config.indoorUncertainAfterMs = parseDuration(value);
+        } else if (key == "sight_hold") {
+            config.uncertainSightHoldMs = parseDuration(value);
         } else if (key == "dedup_m") {
             config.dedupRadiusM = parseDouble(value);
         } else if (key == "carve_m") {
@@ -542,7 +560,14 @@ void applyConfig(EngineConfig& config, const Fields& fields) {
                 const bool relative = tokens[1].starts_with('+');
                 const std::string durationText = relative ? tokens[1].substr(1) : tokens[1];
                 const Millis parsedTime = parseDuration(durationText);
+                if (relative && parsedTime > std::numeric_limits<Millis>::max() - lastEventTime) {
+                    throw std::runtime_error("Relative event time is out of range");
+                }
                 const Millis timeMs = relative ? lastEventTime + parsedTime : parsedTime;
+                if (!scenario.pathWorld.entities.empty()
+                    && timeMs > std::numeric_limits<std::int64_t>::max() / 1'000'000LL) {
+                    throw std::runtime_error("Timeline event time is out of range");
+                }
                 if (timeMs < lastEventTime) {
                     throw std::runtime_error("Event times must be non-decreasing");
                 }
@@ -669,6 +694,15 @@ void applyConfig(EngineConfig& config, const Fields& fields) {
                     optional(fields, "mode", "auto"));
                 scenario.world.fixtures[fixture.id] =
                     std::move(fixture);
+            } else if (tokens[0] == "surface") {
+                SurfacePrimitive surface;
+                surface.id = required(fields, "id");
+                surface.vertices = parsePolygon(required(fields, "polygon"));
+                surface.normal = parseVec3(required(fields, "normal"));
+                surface.material = parseMaterial(optional(fields, "material", "solid"));
+                surface.dynamic = parseBool(optional(fields, "dynamic", "false"));
+                surface.active = parseBool(optional(fields, "active", "true"));
+                scenario.world.obstacles[surface.id] = obstacleForSurface(surface);
             } else if (tokens[0] == "obstacle") {
                 Obstacle obstacle;
                 obstacle.id = required(fields, "id");
@@ -785,60 +819,57 @@ void applyConfig(EngineConfig& config, const Fields& fields) {
     return scenario;
 }
 
-[[nodiscard]] std::string jsonEscape(const std::string& value) {
-    std::ostringstream output;
-    for (char character : value) {
-        switch (character) {
-        case '\\': output << "\\\\"; break;
-        case '"': output << "\\\""; break;
-        case '\n': output << "\\n"; break;
-        case '\r': output << "\\r"; break;
-        case '\t': output << "\\t"; break;
-        default: output << character; break;
-        }
-    }
-    return output.str();
-}
-
 void writeTrace(
     std::ostream& trace,
     Millis timeMs,
     const SpatialEngine& engine,
     const FrameResult& result,
     const std::vector<LightCommand>& commands) {
-    trace << "{\"time_ms\":" << timeMs << ",\"tracks\":[";
+    using detail::quoteJsonString;
+    trace << std::setprecision(std::numeric_limits<double>::max_digits10)
+          << "{\"time_ms\":" << timeMs << ",\"tracks\":[";
     for (std::size_t index = 0; index < engine.tracks().size(); ++index) {
         if (index != 0) trace << ',';
         const Track& track = engine.tracks()[index];
-        trace << "{\"id\":\"" << jsonEscape(track.id)
-              << "\",\"source\":\"" << jsonEscape(track.sourceCamera)
-              << "\",\"actor\":\"" << jsonEscape(track.actorHint)
-              << "\",\"confidence\":" << track.confidence << '}';
+        trace << "{\"id\":" << quoteJsonString(track.id)
+              << ",\"source\":" << quoteJsonString(track.sourceCamera)
+              << ",\"actor\":" << quoteJsonString(track.actorHint)
+              << ",\"position\":[" << track.position << ']'
+              << ",\"confidence\":" << track.confidence << '}';
     }
     trace << "],\"rejected\":[";
     for (std::size_t index = 0; index < result.rejected.size(); ++index) {
         if (index != 0) trace << ',';
-        trace << "{\"camera\":\"" << jsonEscape(result.rejected[index].cameraId)
-              << "\",\"reason\":\"" << jsonEscape(result.rejected[index].reason) << "\"}";
+        trace << "{\"camera\":" << quoteJsonString(result.rejected[index].cameraId)
+              << ",\"reason\":" << quoteJsonString(result.rejected[index].reason) << '}';
     }
     trace << "],\"visible\":[";
     std::size_t visibleIndex{};
     for (const std::string& zone : engine.visibleZones()) {
         if (visibleIndex++ != 0) trace << ',';
-        trace << '"' << jsonEscape(zone) << '"';
+        trace << quoteJsonString(zone);
     }
     trace << "],\"lights\":{";
     std::size_t stateIndex{};
     for (const auto& [id, state] : engine.lightStates()) {
         if (stateIndex++ != 0) trace << ',';
-        trace << '"' << jsonEscape(id) << "\":\"" << toString(state) << '"';
+        trace << quoteJsonString(id) << ':' << quoteJsonString(toString(state));
+    }
+    trace << "},\"sight\":{";
+    bool first = true;
+    for (const auto& [id, zone] : engine.world().zones) {
+        static_cast<void>(zone);
+        if (!first) trace << ',';
+        first = false;
+        trace << quoteJsonString(id) << ':';
+        detail::writeSight(trace, engine.sight(id));
     }
     trace << "},\"commands\":[";
     for (std::size_t index = 0; index < commands.size(); ++index) {
         if (index != 0) trace << ',';
         trace << "{\"at_ms\":" << commands[index].atMs
-              << ",\"zone\":\"" << jsonEscape(commands[index].zoneId)
-              << "\",\"on\":" << (commands[index].on ? "true" : "false") << '}';
+              << ",\"zone\":" << quoteJsonString(commands[index].zoneId)
+              << ",\"on\":" << (commands[index].on ? "true" : "false") << '}';
     }
     trace << "]}\n";
 }
@@ -848,7 +879,18 @@ void writeTrace(
     observation.cameraId = required(fields, "camera");
     observation.actorHint = optional(fields, "actor", "");
     observation.position = parseVec3(required(fields, "pos"));
-    observation.gaze = parseVec3(required(fields, "gaze"));
+    auto& eye = observation.eye;
+    eye.policy = parseSightPolicy(optional(fields, "sight", "legacy"));
+    const bool requiresGaze = eye.policy == SightPolicy::Legacy
+        || eye.policy == SightPolicy::InView;
+    observation.gaze = parseVec3(requiresGaze
+        ? required(fields, "gaze") : optional(fields, "gaze", "0,0,0"));
+    if (eye.policy == SightPolicy::InView || eye.policy == SightPolicy::Reachable) {
+        eye.origin = parseVec3(required(fields, "eye"));
+        eye.errorM = parseDouble(required(fields, "error_m"));
+    } else if (fields.contains("eye") || fields.contains("error_m")) {
+        throw std::runtime_error("Only reachable or in_view may specify an eye estimate");
+    }
     observation.confidence = parseDouble(optional(fields, "confidence", "1.0"));
     observation.posture = parsePosture(optional(fields, "posture", "standing"));
     return observation;
@@ -856,15 +898,20 @@ void writeTrace(
 
 [[nodiscard]] WorldPatchPacket parsePatch(
     const Fields& fields, std::uint64_t baseRevision) {
+    const auto count = [](const std::string& value) {
+        const int parsed = parseInt(value);
+        if (parsed < 0) {
+            throw std::runtime_error("Patch counts must be non-negative");
+        }
+        return static_cast<std::uint32_t>(parsed);
+    };
     WorldPatchPacket patch;
     patch.transactionId = required(fields, "id");
     patch.baseRevision = baseRevision;
     patch.confidence = parseDouble(required(fields, "confidence"));
-    patch.qualifiedFrames = static_cast<std::uint32_t>(
-        parseInt(required(fields, "frames")));
-    patch.evidenceSpanNs = parseDuration(required(fields, "span")) * 1'000'000LL;
-    patch.distinctViewpoints = static_cast<std::uint32_t>(
-        parseInt(optional(fields, "viewpoints", "1")));
+    patch.qualifiedFrames = count(required(fields, "frames"));
+    patch.evidenceSpanNs = durationNs(required(fields, "span"));
+    patch.distinctViewpoints = count(optional(fields, "viewpoints", "1"));
     patch.metricDepth = parseBool(optional(fields, "metric_depth", "false"));
     patch.poseStable = parseBool(optional(fields, "pose_stable", "true"));
     const int editCount = parseInt(optional(fields, "edits", "1"));
@@ -885,6 +932,13 @@ void writeTrace(
                 cell,
             });
         }
+    } else if (editKind == "surface") {
+        SurfacePrimitive surface;
+        surface.id = patch.transactionId;
+        surface.vertices = parsePolygon(required(fields, "polygon"));
+        surface.normal = parseVec3(required(fields, "normal"));
+        surface.provenance = Provenance::Reconstructed;
+        patch.edits.emplace_back(SetSurfaceEdit{surface.id, surface});
     } else if (editKind == "camera") {
         CameraDefinition camera;
         camera.id = "protected-camera";
@@ -948,9 +1002,10 @@ ScenarioRunResult runScenario(
     std::ostream& errors) {
     const ParsedScenario scenario = parseScenario(path);
     SpatialEngine engine(scenario.world, scenario.config);
-    InMemoryWorldStore patchStore;
+    EditorApplication application(SpatialWorld{});
+    InMemoryWorldStore& patchStore = application.store();
     ReconstructionCoordinator reconstruction(patchStore);
-    EditorSession editor(patchStore);
+    EditorSession& editor = application.session();
     GraphicsCapabilities graphicsCapabilities;
     graphicsCapabilities.portableAvailable = true;
     GraphicsPreferences graphicsRequested = defaultGraphicsPreferences();
@@ -1084,6 +1139,7 @@ ScenarioRunResult runScenario(
         std::vector<Observation> observations;
         std::vector<const Event*> expectations;
         bool hasFrame = false;
+        auto coverage = FrameCoverage::Complete;
         bool worldChanged = false;
         for (std::size_t index = eventIndex; index < groupEnd; ++index) {
             const Event& event = scenario.events[index];
@@ -1145,6 +1201,9 @@ ScenarioRunResult runScenario(
                     hasFrame = true;
                 } else if (event.action == "frame") {
                     hasFrame = true;
+                    if (parseBool(optional(event.fields, "missing", "false"))) {
+                        coverage = FrameCoverage::Incomplete;
+                    }
                 } else if (event.action == "obstacle") {
                     engine.setObstacleActive(
                         required(event.fields, "id"),
@@ -1166,6 +1225,10 @@ ScenarioRunResult runScenario(
                         required(event.fields, "id"),
                         parseAutomationMode(
                             required(event.fields, "mode")));
+                    worldChanged = true;
+                } else if (event.action == "restore_occupancy") {
+                    const Millis elapsed = parseDuration(optional(event.fields, "elapsed", "0"));
+                    engine.restoreOccupancy(engine.occupancyCheckpoint(timeMs), elapsed, timeMs);
                     worldChanged = true;
                 } else if (event.action == "clear_occupancy") {
                     engine.clearOccupancy(
@@ -1197,6 +1260,9 @@ ScenarioRunResult runScenario(
                 } else if (event.action == "undo_patch") {
                     lastPatchDecision = reconstruction.undoAutomaticPatch()
                         ? "undone" : "nothing_to_undo";
+                } else if (event.action == "editor_accept_save") {
+                    application.attachManagedHome({"scenario", "https://scenario.test"}, 0);
+                    application.acceptManagedSave("scenario.lumenworld", application.snapshot(), 1);
                 } else if (event.action == "editor_graphics_adapter") {
                     GraphicsAdapterCapabilities adapter;
                     adapter.uuid = required(event.fields, "uuid");
@@ -1289,7 +1355,31 @@ ScenarioRunResult runScenario(
                         parseBool(optional(
                             event.fields, "force_portable", "false")));
                 } else if (event.action == "editor_entity") {
-                    editor.placeComponent(parseEditorEntity(event.fields));
+                    const bool expectRejected = parseBool(optional(
+                        event.fields, "expect_rejected", "false"));
+                    try {
+                        editor.placeComponent(parseEditorEntity(event.fields));
+                        if (expectRejected) throw std::runtime_error(
+                            "Editor entity edit unexpectedly succeeded");
+                    } catch (const std::invalid_argument&) {
+                        if (!expectRejected) throw;
+                        lastEditorDecision = "rejected";
+                    }
+                } else if (event.action == "editor_camera_edit") {
+                    auto camera = patchStore.snapshot().world->cameraDefinitions.at(
+                        required(event.fields, "id"));
+                    camera.principalX = parseDouble(required(event.fields, "principal_x"));
+                    const bool expectRejected = parseBool(optional(
+                        event.fields, "expect_rejected", "false"));
+                    try {
+                        editor.setCameraDefinition(camera);
+                        if (expectRejected) throw std::runtime_error(
+                            "Editor camera edit unexpectedly succeeded");
+                        lastEditorDecision = "camera_edited";
+                    } catch (const std::invalid_argument&) {
+                        if (!expectRejected) throw;
+                        lastEditorDecision = "rejected";
+                    }
                 } else if (
                     event.action == "editor_managed_seed") {
                     PropertyBoundary boundary;
@@ -1408,20 +1498,31 @@ ScenarioRunResult runScenario(
                 } else if (event.action == "editor_voxel") {
                     const Vec3 point = parseVec3(required(event.fields, "pos"));
                     const std::string operation = required(event.fields, "op");
-                    if (operation == "add") {
-                        editor.addVoxel(
-                            point,
-                            parseSemanticClass(optional(
-                                event.fields, "semantic", "structure")));
-                    } else if (operation == "paint") {
-                        editor.paintVoxel(
-                            addressFor(point).key,
-                            parseSemanticClass(required(event.fields, "semantic")));
-                    } else if (operation == "erase") {
-                        editor.eraseVoxel(addressFor(point).key);
-                    } else {
-                        throw std::runtime_error(
-                            "Unknown editor voxel operation '" + operation + "'");
+                    const bool expectRejected = parseBool(optional(
+                        event.fields, "expect_rejected", "false"));
+                    try {
+                        if (operation == "add") {
+                            editor.addVoxel(
+                                point,
+                                parseSemanticClass(optional(
+                                    event.fields, "semantic", "structure")));
+                        } else if (operation == "paint") {
+                            editor.paintVoxel(
+                                addressFor(point).key,
+                                parseSemanticClass(required(event.fields, "semantic")));
+                        } else if (operation == "erase") {
+                            editor.eraseVoxel(addressFor(point).key);
+                        } else {
+                            throw std::runtime_error(
+                                "Unknown editor voxel operation '" + operation + "'");
+                        }
+                        if (expectRejected) {
+                            throw std::runtime_error(
+                                "Editor voxel edit unexpectedly succeeded");
+                        }
+                    } catch (const std::invalid_argument&) {
+                        if (!expectRejected) throw;
+                        lastEditorDecision = "rejected";
                     }
                 } else if (event.action == "editor_select") {
                     const std::string id = required(event.fields, "id");
@@ -1572,7 +1673,7 @@ ScenarioRunResult runScenario(
                     pathObservations.begin(),
                     pathObservations.end());
             }
-            frame = engine.processFrame(engineTimeMs, observations);
+            frame = engine.processFrame(engineTimeMs, observations, coverage);
             commands.insert(
                 commands.end(),
                 frame.commands.begin(),
@@ -1810,6 +1911,30 @@ ScenarioRunResult runScenario(
                         engine.tracks().begin(), engine.tracks().end(),
                         [&](const Track& track) { return track.sourceCamera == value; });
                     actual = engine.tracks().empty() ? "-" : engine.tracks().front().sourceCamera;
+                } else if (key == "sight" || key == "blocker" || key == "eye_source") {
+                    const auto values = split(value, ':');
+                    if (values.size() != 2) {
+                        throw std::runtime_error(key + " expectation must be zone:value");
+                    }
+                    const auto& sight = engine.sight(values[0]);
+                    const std::string found = key == "sight" ? toString(sight.state)
+                        : (key == "blocker" ? sight.blockerId : sight.cameraId);
+                    actual = values[0] + ':' + (found.empty() ? "-" : found);
+                    passed = actual == value;
+                } else if (key == "evidence_at") {
+                    const auto values = split(value, ':');
+                    if (values.size() != 2) {
+                        throw std::runtime_error("evidence_at expectation must be section:time");
+                    }
+                    Millis latest{};
+                    for (const auto& [id, token] : engine.occupancyTokens()) {
+                        static_cast<void>(id);
+                        if (token.sectionId == values[0]) {
+                            latest = std::max(latest, token.lastObservedAtMs);
+                        }
+                    }
+                    actual = values[0] + ':' + std::to_string(latest);
+                    passed = latest == parseDuration(values[1]);
                 } else if (key == "visible") {
                     const std::set<std::string> wanted = parseSet(value);
                     passed = engine.visibleZones() == wanted;
@@ -1865,6 +1990,9 @@ ScenarioRunResult runScenario(
                 } else if (key == "graphics_fallback") {
                     actual = graphicsState.fellBack ? "true" : "false";
                     passed = actual == value;
+                } else if (key == "editor_dirty") {
+                    actual = application.dirty() ? "true" : "false";
+                    passed = application.dirty() == parseBool(value);
                 } else if (key == "editor_revision") {
                     const int wanted = parseInt(value);
                     passed = static_cast<int>(patchStore.snapshot().revision) == wanted;

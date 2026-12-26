@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import {generateKeyPairSync, sign, type KeyObject} from 'node:crypto';
 import type {FastifyInstance} from 'fastify';
+import type WebSocket from 'ws';
+import {EdgeEnvelope} from '../../shared/generated/lumen_v2.js';
 import {generateTotp} from '../security.js';
 
 export async function registerOwner(
@@ -53,5 +56,122 @@ export function authenticated(
   return {
     authorization: `Bearer ${accessToken}`,
     ...(idempotencyKey ? {'idempotency-key': idempotencyKey} : {}),
+  };
+}
+
+export function collectSocketMessages(
+  socket: WebSocket,
+): () => Promise<Record<string, unknown>> {
+  const messages: Record<string, unknown>[] = [];
+  const waiters: ((message: Record<string, unknown>) => void)[] = [];
+  socket.on('message', (raw) => {
+    const message = JSON.parse(raw.toString()) as Record<string, unknown>;
+    const waiter = waiters.shift();
+    if (waiter) waiter(message);
+    else messages.push(message);
+  });
+  return async () => {
+    const available = messages.shift();
+    if (available) return available;
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const consume = (message: Record<string, unknown>) => {
+        clearTimeout(timeout);
+        resolve(message);
+      };
+      const timeout = setTimeout(() => {
+        const index = waiters.indexOf(consume);
+        if (index >= 0) waiters.splice(index, 1);
+        reject(new Error('Timed out waiting for a WebSocket message.'));
+      }, 2_000);
+      waiters.push(consume);
+    });
+  };
+}
+
+export function collectBinaryEdgeEnvelopes(
+  socket: WebSocket,
+): () => Promise<ReturnType<typeof EdgeEnvelope.decode>> {
+  const messages: ReturnType<typeof EdgeEnvelope.decode>[] = [];
+  const waiters: Array<
+    (message: ReturnType<typeof EdgeEnvelope.decode>) => void
+  > = [];
+  let protocolError: Error | undefined;
+  socket.on('message', (raw, isBinary) => {
+    if (!isBinary) {
+      protocolError = new Error(
+        'Negotiated edge protocol emitted a non-binary frame.',
+      );
+      return;
+    }
+    const message = EdgeEnvelope.decode(Buffer.from(raw as Buffer));
+    const waiter = waiters.shift();
+    if (waiter) waiter(message);
+    else messages.push(message);
+  });
+  return async () => {
+    if (protocolError) throw protocolError;
+    const available = messages.shift();
+    if (available) return available;
+    return new Promise<ReturnType<typeof EdgeEnvelope.decode>>(
+      (resolve, reject) => {
+        const consume = (
+          message: ReturnType<typeof EdgeEnvelope.decode>,
+        ) => {
+          clearTimeout(timeout);
+          if (protocolError) reject(protocolError);
+          else resolve(message);
+        };
+        const timeout = setTimeout(() => {
+          const index = waiters.indexOf(consume);
+          if (index >= 0) waiters.splice(index, 1);
+          reject(new Error('Timed out waiting for a binary edge envelope.'));
+        }, 2_000);
+        waiters.push(consume);
+      },
+    );
+  };
+}
+
+export function edgeClaimProof(
+  pairingCode: string,
+  version: string,
+  architecture: string,
+  identity = generateKeyPairSync('ed25519') as {
+    readonly publicKey: KeyObject;
+    readonly privateKey: KeyObject;
+  },
+): {readonly public_key: string; readonly signature: string} {
+  const publicKey = identity.publicKey
+    .export({format: 'pem', type: 'spki'})
+    .toString();
+  const message =
+    `lumensight-edge-claim-v2\0${pairingCode.toUpperCase()}` +
+    `\0${version}\0${architecture}`;
+  return {
+    public_key: publicKey,
+    signature: sign(null, Buffer.from(message, 'utf8'), identity.privateKey).toString(
+      'base64url',
+    ),
+  };
+}
+
+export function edgeReleaseAttestation(
+  identity: {readonly privateKey: KeyObject},
+  homeId: string,
+  edgeId: string,
+): {readonly payload: string; readonly signature: string} {
+  const payload = Buffer.from(
+    JSON.stringify({
+      version: 1,
+      action: 'release',
+      home_id: homeId,
+      edge_id: edgeId,
+      expires_at: new Date(Date.now() + 5 * 60_000).toISOString(),
+    }),
+    'utf8',
+  );
+  return {
+    payload: payload.toString('base64url'),
+    signature: sign(null, payload, identity.privateKey).toString('base64url'),
   };
 }

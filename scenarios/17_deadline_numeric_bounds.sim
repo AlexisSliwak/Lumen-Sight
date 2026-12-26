@@ -1,0 +1,12 @@
+# Admitted int64 delays saturate instead of wrapping into immediate actuation.
+world min=0,0,0 max=10,3,10
+camera id=hall pos=1,2,5
+zone id=delayed min=6,0,4 max=7,2.5,6 category=task on_ms=9223372036854775807 off_ms=3000
+zone id=retained min=6,0,4 max=7,2.5,6 category=rest on_ms=0 off_ms=9223372036854775807
+at 1 observe camera=hall actor=alex pos=3,1.6,5 gaze=1,0,0 confidence=0.95 posture=sitting
+at 1 expect light=delayed:pending_on
+at 1 expect light=retained:on
+at 2 frame
+at 2 expect light=delayed:off
+at 2 expect light=retained:pending_off
+at 1000 expect light=retained:pending_off

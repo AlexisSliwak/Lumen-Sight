@@ -1,10 +1,6 @@
 import {readFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
-import {
-  DEPTH_ANYTHING_V2_SMALL_BYTES,
-  verifyDepthAnythingArtifact,
-} from './services/depth-anything.js';
-import {verifyModel} from './services/inference.js';
+import {DEPTH_ANYTHING_V2_SMALL_BYTES} from './services/depth-anything.js';
 
 interface ModelRecord {
   readonly id: string;
@@ -26,39 +22,17 @@ async function loadManifest(manifestPath: string): Promise<ModelManifest> {
   ) as ModelManifest;
 }
 
-export async function verifyPinnedRtmo(
-  modelPath: string,
+export async function readPinnedModelSha256(
   manifestPath: string,
+  modelId: typeof PINNED_RTMO_MODEL_ID | typeof PINNED_DEPTH_ANYTHING_MODEL_ID,
 ): Promise<string> {
   const manifest = await loadManifest(manifestPath);
-  const record = manifest.models.find((model) => model.id === PINNED_RTMO_MODEL_ID);
-  if (!record?.sha256 || !/^[a-f0-9]{64}$/iu.test(record.sha256)) {
-    throw new Error(`Model manifest has no pinned SHA-256 for ${PINNED_RTMO_MODEL_ID}.`);
+  const record = manifest.models.find((model) => model.id === modelId);
+  if (typeof record?.sha256 !== 'string' || !/^[a-f0-9]{64}$/iu.test(record.sha256)) {
+    throw new Error(`Model manifest has no pinned SHA-256 for ${modelId}.`);
   }
-  return await verifyModel(resolve(modelPath), record.sha256);
-}
-
-export async function verifyPinnedDepthAnything(
-  modelPath: string,
-  manifestPath: string,
-): Promise<string> {
-  const manifest = await loadManifest(manifestPath);
-  const record = manifest.models.find(
-    (model) => model.id === PINNED_DEPTH_ANYTHING_MODEL_ID,
-  );
-  if (!record?.sha256 || !/^[a-f0-9]{64}$/iu.test(record.sha256)) {
-    throw new Error(
-      `Model manifest has no pinned SHA-256 for ${PINNED_DEPTH_ANYTHING_MODEL_ID}.`,
-    );
+  if (modelId === PINNED_DEPTH_ANYTHING_MODEL_ID && record.byte_size !== DEPTH_ANYTHING_V2_SMALL_BYTES) {
+    throw new Error(`Model manifest has no pinned byte size for ${modelId}.`);
   }
-  if (record.byte_size !== DEPTH_ANYTHING_V2_SMALL_BYTES) {
-    throw new Error(
-      `Model manifest has no pinned byte size for ${PINNED_DEPTH_ANYTHING_MODEL_ID}.`,
-    );
-  }
-  return await verifyDepthAnythingArtifact(
-    resolve(modelPath),
-    record.sha256,
-    record.byte_size,
-  );
+  return record.sha256;
 }

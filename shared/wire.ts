@@ -11,9 +11,10 @@ function camelCase(key: string): string {
 function transformKeys(
   value: unknown,
   transform: (key: string) => string,
+  convertedKeys = new Map<string, string>(),
 ): unknown {
   if (Array.isArray(value)) {
-    return value.map((entry) => transformKeys(entry, transform));
+    return value.map((entry) => transformKeys(entry, transform, convertedKeys));
   }
   if (
     typeof value !== 'object' ||
@@ -24,10 +25,16 @@ function transformKeys(
     return value;
   }
   return Object.fromEntries(
-    Object.entries(value).map(([key, entry]) => [
-      transform(key),
-      transformKeys(entry, transform),
-    ]),
+    Object.entries(value).map(([key, entry]) => {
+      let converted = convertedKeys.get(key);
+      if (converted === undefined) {
+        converted = transform(key);
+        // Repeated records share field names; arbitrary dictionary keys must
+        // not turn this message-local optimization into an unbounded cache.
+        if (convertedKeys.size < 256) convertedKeys.set(key, converted);
+      }
+      return [converted, transformKeys(entry, transform, convertedKeys)];
+    }),
   );
 }
 

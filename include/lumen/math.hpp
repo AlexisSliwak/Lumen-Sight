@@ -25,6 +25,8 @@ struct Vec3 {
     [[nodiscard]] Vec3 operator/(double scalar) const {
         return {x / scalar, y / scalar, z / scalar};
     }
+
+    [[nodiscard]] bool operator==(const Vec3&) const = default;
 };
 
 inline std::ostream& operator<<(std::ostream& out, const Vec3& value) {
@@ -84,6 +86,8 @@ struct Aabb {
             std::clamp(point.z, min.z, max.z),
         };
     }
+
+    [[nodiscard]] bool operator==(const Aabb&) const = default;
 };
 
 // Returns the normalized segment parameter t in [0, 1] at the first hit.
@@ -94,7 +98,10 @@ struct Aabb {
     double farT = 1.0;
 
     const auto clipAxis = [&](double origin, double direction, double low, double high) {
-        if (std::abs(direction) < 1e-12) {
+        // A parallel segment never crosses either plane of this slab.
+        // Use explicit bounds so constant zero axes fold before division.
+        constexpr double parallelTolerance = 1e-12;
+        if (direction > -parallelTolerance && direction < parallelTolerance) {
             return origin >= low && origin <= high;
         }
         double first = (low - origin) / direction;

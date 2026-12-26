@@ -1,6 +1,7 @@
+#include "detail/filesystem_path.hpp"
 #include "lumen/editor_graphics.hpp"
 #include "detail/environment.hpp"
-#include "detail/filesystem_path.hpp"
+#include "detail/read_file.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,7 +29,14 @@
 namespace lumen {
 namespace {
 
-[[nodiscard]] std::string trim(std::string_view value) {
+[[nodiscard]] std::string_view takeLine(std::string_view& remaining) {
+    const auto newline = remaining.find('\n');
+    const auto line = remaining.substr(0, newline);
+    remaining.remove_prefix(newline == std::string_view::npos ? remaining.size() : newline + 1);
+    return line;
+}
+
+[[nodiscard]] std::string_view trim(std::string_view value) {
     while (!value.empty()
         && std::isspace(static_cast<unsigned char>(value.front())) != 0) {
         value.remove_prefix(1);
@@ -37,7 +45,7 @@ namespace {
         && std::isspace(static_cast<unsigned char>(value.back())) != 0) {
         value.remove_suffix(1);
     }
-    return std::string(value);
+    return value;
 }
 
 [[nodiscard]] std::string lower(std::string_view value) {
@@ -52,7 +60,7 @@ namespace {
 
 template <typename Value>
 [[nodiscard]] std::optional<Value> parseUnsigned(std::string_view text) {
-    const std::string value = trim(text);
+    const auto value = trim(text);
     if (value.empty()) return std::nullopt;
     Value result{};
     const auto parsed = std::from_chars(
@@ -147,7 +155,7 @@ void invalidField(
     std::string_view key,
     std::string_view value) {
     result.warnings.push_back(
-        "Ignored invalid " + std::string(key) + " value '" + trim(value) + "'");
+        "Ignored invalid " + std::string(key) + " value '" + std::string(trim(value)) + "'");
 }
 
 void replaceFileAtomically(
@@ -159,7 +167,7 @@ void replaceFileAtomically(
             destination.c_str(),
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
         throw std::runtime_error(
-            "Could not atomically replace " + destination.string()
+            "Could not atomically replace " + detail::pathToUtf8(destination)
             + " (Windows error "
             + std::to_string(static_cast<unsigned long>(GetLastError())) + ")");
     }
@@ -168,7 +176,7 @@ void replaceFileAtomically(
     std::filesystem::rename(temporary, destination, error);
     if (error) {
         throw std::runtime_error(
-            "Could not atomically replace " + destination.string()
+            "Could not atomically replace " + detail::pathToUtf8(destination)
             + ": " + error.message());
     }
 #endif
@@ -210,7 +218,7 @@ std::vector<std::size_t> rankGraphicsAdapters(
     for (std::size_t index = 0; index < capabilities.adapters.size(); ++index) {
         if (eligible(capabilities.adapters[index])) result.push_back(index);
     }
-    std::stable_sort(
+    std::sort(
         result.begin(), result.end(),
         [&capabilities](std::size_t lhsIndex, std::size_t rhsIndex) {
             const auto& lhs = capabilities.adapters[lhsIndex];
@@ -357,7 +365,7 @@ GraphicsNormalization normalizeGraphicsPreferences(
     return result;
 }
 
-bool forceSoftwareRendererFromEnvironment() noexcept {
+bool forceSoftwareRendererFromEnvironment() {
     return parseBool(detail::environment("LUMEN_FORCE_SOFTWARE_RENDERER"))
         .value_or(false);
 }
@@ -389,6 +397,7 @@ std::filesystem::path graphicsPreferencesPath(
 std::string serializeGraphicsPreferences(
     const GraphicsPreferences& preferences) {
     std::ostringstream output;
+    output.exceptions(std::ios::badbit | std::ios::failbit);
     output
         << "; LumenSight editor preferences\n"
         << "schema_version=" << graphicsPreferencesSchemaVersion << "\n\n"
@@ -418,19 +427,16 @@ GraphicsPreferencesLoadResult parseGraphicsPreferences(
 
     std::optional<std::uint32_t> version;
     std::string section;
-    std::istringstream input{std::string(text)};
-    std::string line;
     std::size_t lineNumber{};
-    while (std::getline(input, line)) {
+    while (!text.empty()) {
         ++lineNumber;
-        const std::string stripped = trim(line);
+        const auto stripped = trim(takeLine(text));
         if (stripped.empty() || stripped.front() == ';'
             || stripped.front() == '#') {
             continue;
         }
         if (stripped.front() == '[' && stripped.back() == ']') {
-            section = lower(trim(
-                std::string_view(stripped).substr(1, stripped.size() - 2)));
+            section = lower(trim(stripped.substr(1, stripped.size() - 2)));
             continue;
         }
         const std::size_t separator = stripped.find('=');
@@ -440,10 +446,8 @@ GraphicsPreferencesLoadResult parseGraphicsPreferences(
                 + std::to_string(lineNumber));
             continue;
         }
-        const std::string key =
-            lower(trim(std::string_view(stripped).substr(0, separator)));
-        const std::string value =
-            trim(std::string_view(stripped).substr(separator + 1));
+        const auto key = lower(trim(stripped.substr(0, separator)));
+        const auto value = trim(stripped.substr(separator + 1));
 
         if (section.empty() && key == "schema_version") {
             version = parseUnsigned<std::uint32_t>(value);
@@ -563,29 +567,24 @@ GraphicsPreferencesLoadResult parseGraphicsPreferences(
 GraphicsPreferencesLoadResult loadGraphicsPreferences(
     const std::filesystem::path& path,
     GraphicsPreferences defaults) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        GraphicsPreferencesLoadResult result;
-        result.preferences = std::move(defaults);
-        std::error_code error;
-        result.fileFound = std::filesystem::exists(path, error);
-        if (result.fileFound) {
-            result.warnings.push_back(
-                "Could not read preferences from " + detail::pathToUtf8(path));
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (!error) {
+        std::ifstream input(path, std::ios::binary);
+        if (const auto bytes = detail::readFileBytes(input, size)) {
+            return parseGraphicsPreferences(*bytes, std::move(defaults));
         }
-        return result;
     }
-    std::ostringstream content;
-    content << input.rdbuf();
-    if (!input.eof() && input.fail()) {
-        GraphicsPreferencesLoadResult result;
-        result.preferences = std::move(defaults);
-        result.fileFound = true;
+    GraphicsPreferencesLoadResult result;
+    result.preferences = std::move(defaults);
+    result.fileFound = std::filesystem::exists(path, error);
+    result.readFailed = result.fileFound || static_cast<bool>(error);
+    if (result.readFailed) {
         result.warnings.push_back(
-            "Could not completely read preferences from " + detail::pathToUtf8(path));
-        return result;
+            "Could not completely read preferences from " + detail::pathToUtf8(path)
+            + ". Changes will apply only to this session.");
     }
-    return parseGraphicsPreferences(content.str(), std::move(defaults));
+    return result;
 }
 
 namespace {
@@ -691,6 +690,7 @@ std::optional<EditorLayout> loadEditorLayout(const std::filesystem::path& path) 
 
 void saveEditorLayout(const std::filesystem::path& path, const EditorLayout& layout) {
     std::ostringstream text;
+    text.exceptions(std::ios::badbit | std::ios::failbit);
     const auto& bounds = layout.normal;
     text << "LumenSight-window-v1 " << bounds.x << ' ' << bounds.y << ' '
          << bounds.width << ' ' << bounds.height << ' ' << layout.maximized << ' '
@@ -704,6 +704,7 @@ std::vector<std::filesystem::path> recentLayouts(const std::filesystem::path& li
     if (!std::filesystem::is_regular_file(list, error)
         || std::filesystem::file_size(list, error) > 64 * 1024 || error) return {};
     std::ifstream input(list, std::ios::binary);
+    input.exceptions(std::ios::badbit);
     std::vector<std::filesystem::path> result;
     for (std::string line; result.size() < 10 && std::getline(input, line);) {
         if (line.size() > 4096 || line.find_first_of("\r\0", 0, 2) != std::string::npos) continue;

@@ -19,16 +19,16 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import {dirname} from 'node:path';
-import {once} from 'node:events';
 import WebSocket from 'ws';
+import {closeSocket, waitForSocketOpen} from './socket-lifecycle.js';
 import {
   HttpControlPlaneClient,
-} from '../../desktop/services/control-plane.js';
+} from '../../cli/services/control-plane.js';
 import {
   SessionStore,
-  type DesktopSession,
+  type CliSession,
   type SessionProtector,
-} from '../../desktop/services/session-store.js';
+} from '../../cli/services/session-store.js';
 import {generateTotp} from '../../server/security.js';
 import type {
   AuthTokens,
@@ -58,7 +58,7 @@ const CONTROL_URL = requiredEnvironment('LUMEN_E2E_CONTROL_URL').replace(
 const WORKER_SECRET = requiredEnvironment('LUMEN_E2E_WORKER_SECRET');
 const STATE_KEY_FILE = requiredEnvironment('LUMEN_E2E_STATE_KEY_FILE');
 const STATE_PATH = requiredEnvironment('LUMEN_E2E_STATE_PATH');
-const DESKTOP_SESSION_PATH = requiredEnvironment('LUMEN_E2E_DESKTOP_SESSION_PATH');
+const CLI_SESSION_PATH = requiredEnvironment('LUMEN_E2E_CLI_SESSION_PATH');
 const API_PREFIX = '/api/v2';
 const PHASE = process.argv[2];
 const WORLD_CONTENT = Buffer.from(
@@ -244,7 +244,7 @@ class EncryptedSessionProtector implements SessionProtector {
     return encryptText(
       plaintext,
       this.#key,
-      `lumensight-rollout-desktop:${reference}`,
+      `lumensight-rollout-cli:${reference}`,
     );
   }
 
@@ -253,25 +253,25 @@ class EncryptedSessionProtector implements SessionProtector {
     protectedPayload?: string,
   ): Promise<string> {
     if (!protectedPayload) {
-      throw new Error('The protected rollout desktop session is missing.');
+      throw new Error('The protected rollout CLI session is missing.');
     }
     return decryptText(
       protectedPayload,
       this.#key,
-      `lumensight-rollout-desktop:${reference}`,
+      `lumensight-rollout-cli:${reference}`,
     );
   }
 }
 
-async function desktopFor(tokens?: AuthTokens): Promise<HttpControlPlaneClient> {
+async function cliFor(tokens?: AuthTokens): Promise<HttpControlPlaneClient> {
   const key = await stateKey();
   const sessions = new SessionStore(
-    DESKTOP_SESSION_PATH,
+    CLI_SESSION_PATH,
     new EncryptedSessionProtector(key),
   );
   key.fill(0);
   if (tokens) {
-    const session: DesktopSession = {endpoint: CONTROL_URL, tokens};
+    const session: CliSession = {endpoint: CONTROL_URL, tokens};
     await sessions.save(session);
   }
   return new HttpControlPlaneClient({
@@ -461,6 +461,7 @@ class SimulatedPropertyEdge {
     socket.on('error', () => {
       this.#fail(new Error('The simulated edge stream failed.'));
     });
+    socket.on('close', () => this.#fail(new Error('The simulated edge stream closed.')));
   }
 
   static async connect(state: RolloutState): Promise<SimulatedPropertyEdge> {
@@ -476,59 +477,56 @@ class SimulatedPropertyEdge {
         },
       },
     );
-    await Promise.race([
-      once(socket, 'open'),
-      new Promise<never>((_resolve, reject) =>
-        setTimeout(
-          () => reject(new Error('Timed out connecting the simulated edge.')),
-          10_000,
-        ),
-      ),
-    ]);
-    assert.equal(socket.protocol, EDGE_PROTOBUF_SUBPROTOCOL);
     const edge = new SimulatedPropertyEdge(state, socket);
-    socket.send(
-      EdgeEnvelope.encode({
-        homeId: '',
-        edgeId: state.edgeId,
-        sequence: state.edgeSequence,
-        idempotencyKey: '',
-        outboxId: 0,
-        payload: {
-          $case: 'hello',
-          value: {
-            edgeId: state.edgeId,
-            version: '0.9.0',
-            challengeSignature: new Uint8Array(),
-            cachedHomeIds: [state.homeId],
-            resumeAfterSequence: state.edgeSequence,
-            homes: [
-              {
-                homeId: state.homeId,
-                eventSequence: state.edgeSequence,
-                worldRevision: state.worldRevision,
-                configRevision: state.configRevision,
-              },
-            ],
-            protocolVersion: 2,
+    try {
+      await waitForSocketOpen(socket);
+      assert.equal(socket.protocol, EDGE_PROTOBUF_SUBPROTOCOL);
+      socket.send(
+        EdgeEnvelope.encode({
+          homeId: '',
+          edgeId: state.edgeId,
+          sequence: state.edgeSequence,
+          idempotencyKey: '',
+          outboxId: 0,
+          payload: {
+            $case: 'hello',
+            value: {
+              edgeId: state.edgeId,
+              version: '0.9.0',
+              challengeSignature: new Uint8Array(),
+              cachedHomeIds: [state.homeId],
+              resumeAfterSequence: state.edgeSequence,
+              homes: [
+                {
+                  homeId: state.homeId,
+                  eventSequence: state.edgeSequence,
+                  worldRevision: state.worldRevision,
+                  configRevision: state.configRevision,
+                },
+              ],
+              protocolVersion: 2,
+            },
           },
-        },
-      }).finish(),
-      {binary: true},
-    );
-    const ready = await edge.waitFor(
-      (envelope) => envelope.payload?.$case === 'ready',
-    );
-    assert.equal(ready.payload?.$case, 'ready');
-    if (ready.payload?.$case !== 'ready') {
-      throw new Error('The control plane did not grant an edge lease.');
+        }).finish(),
+        {binary: true},
+      );
+      const ready = await edge.waitFor(
+        (envelope) => envelope.payload?.$case === 'ready',
+      );
+      assert.equal(ready.payload?.$case, 'ready');
+      if (ready.payload?.$case !== 'ready') {
+        throw new Error('The control plane did not grant an edge lease.');
+      }
+      const expectation = ready.payload.value.homes.find(
+        (home) => home.homeId === state.homeId,
+      );
+      assert.ok(expectation);
+      assert.equal(expectation.expectedSequence, state.edgeSequence + 1);
+      return edge;
+    } catch (error) {
+      socket.terminate();
+      throw error;
     }
-    const expectation = ready.payload.value.homes.find(
-      (home) => home.homeId === state.homeId,
-    );
-    assert.ok(expectation);
-    assert.equal(expectation.expectedSequence, state.edgeSequence + 1);
-    return edge;
   }
 
   async publish(event: PendingEdgeEvent): Promise<void> {
@@ -546,20 +544,35 @@ class SimulatedPropertyEdge {
   }
 
   async close(): Promise<void> {
-    if (this.#socket.readyState === WebSocket.CLOSED) return;
-    this.#socket.close(1000, 'rollout phase complete');
-    await Promise.race([
-      once(this.#socket, 'close'),
-      new Promise((resolve) => setTimeout(resolve, 1_000)),
-    ]);
-    if ((this.#socket.readyState as number) !== WebSocket.CLOSED) {
-      this.#socket.terminate();
-    }
+    await closeSocket(this.#socket, 'rollout phase complete');
   }
 
   #acknowledgeCommand(envelope: EdgeEnvelope): void {
     if (envelope.payload?.$case !== 'command') return;
     const command = envelope.payload.value;
+    const input = fromWire(JSON.parse(Buffer.from(command.payloadJson).toString('utf8')) as unknown);
+    assert.ok(input && typeof input === 'object');
+    const configRevision = command.expectedConfigRevision + (command.action === 'home.sync' ? 0 : 1);
+    let receipt: JsonObject;
+    switch (command.action) {
+      case 'home.sync': {
+        assert.ok('home' in input && input.home && typeof input.home === 'object' && 'lifecycle' in input.home);
+        receipt = {lifecycle: input.home.lifecycle, configRevision};
+        break;
+      }
+      case 'camera.calibrate':
+        receipt = {calibrated: true, eyeCalibrated: false, reprojectionError: 0.25};
+        break;
+      case 'camera.cloud_inference':
+        assert.ok('enabled' in input && typeof input.enabled === 'boolean');
+        receipt = {enabled: input.enabled};
+        break;
+      case 'light.add':
+        receipt = {completed: true};
+        break;
+      default:
+        throw new Error(`Unsupported rollout command: ${command.action}`);
+    }
     this.#socket.send(
       EdgeEnvelope.encode({
         homeId: command.homeId,
@@ -574,12 +587,12 @@ class SimulatedPropertyEdge {
             idempotencyKey: command.idempotencyKey,
             ok: true,
             resultJson: Buffer.from(
-              JSON.stringify({accepted: true, simulated: true}),
+              JSON.stringify(toWire(receipt)),
               'utf8',
             ),
             errorCode: '',
             errorMessage: '',
-            configRevision: command.expectedConfigRevision,
+            configRevision,
             eventSequence: this.#state.edgeSequence,
           },
         },
@@ -603,6 +616,8 @@ class SimulatedPropertyEdge {
           readonly name: string;
           readonly connection: CameraConnectionState;
           readonly calibrated: boolean;
+          readonly eyeCalibrated: boolean;
+          readonly lastFrameAtUnixMs?: number;
           readonly cloudInferenceEnabled: boolean;
           readonly cloudInferenceActive: boolean;
           readonly observedAtUnixMs: number;
@@ -669,6 +684,8 @@ class SimulatedPropertyEdge {
                 ? CameraConnectionState.CAMERA_CONNECTION_STATE_DEGRADED
                 : CameraConnectionState.CAMERA_CONNECTION_STATE_ONLINE,
             calibrated: true,
+            eyeCalibrated: false,
+            ...(event.payload.acceptedFrame === true ? {lastFrameAtUnixMs: emittedAt} : {}),
             cloudInferenceEnabled: true,
             cloudInferenceActive:
               event.payload.cloudInferenceActive === true,
@@ -848,6 +865,7 @@ class LiveProtocolClient {
     socket.on('error', () => {
       this.#fail(new Error('The live protobuf stream failed.'));
     });
+    socket.on('close', () => this.#fail(new Error('The live protobuf stream closed.')));
   }
 
   static async connect(
@@ -863,23 +881,21 @@ class LiveProtocolClient {
     const socket = new WebSocket(endpoint, LIVE_PROTOBUF_SUBPROTOCOL, {
       headers: {Authorization: `Bearer ${bearer}`},
     });
-    await Promise.race([
-      once(socket, 'open'),
-      new Promise<never>((_resolve, reject) =>
-        setTimeout(
-          () => reject(new Error('Timed out connecting a live client.')),
-          10_000,
-        ),
-      ),
-    ]);
-    assert.equal(socket.protocol, LIVE_PROTOBUF_SUBPROTOCOL);
     const client = new LiveProtocolClient(socket, afterSequence);
-    const deadline = Date.now() + 10_000;
-    while (!client.#ready && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    try {
+      await waitForSocketOpen(socket);
+      assert.equal(socket.protocol, LIVE_PROTOBUF_SUBPROTOCOL);
+      const deadline = Date.now() + 10_000;
+      while (!client.#ready && Date.now() < deadline) {
+        if (client.#failure) throw client.#failure;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      if (!client.#ready) throw new Error('The live stream did not become ready.');
+      return client;
+    } catch (error) {
+      socket.terminate();
+      throw error;
     }
-    if (!client.#ready) throw new Error('The live stream did not become ready.');
-    return client;
   }
 
   get resyncRequired(): boolean {
@@ -919,15 +935,7 @@ class LiveProtocolClient {
   }
 
   async close(): Promise<void> {
-    if (this.#socket.readyState === WebSocket.CLOSED) return;
-    this.#socket.close(1000, 'rollout parity checked');
-    await Promise.race([
-      once(this.#socket, 'close'),
-      new Promise((resolve) => setTimeout(resolve, 1_000)),
-    ]);
-    if ((this.#socket.readyState as number) !== WebSocket.CLOSED) {
-      this.#socket.terminate();
-    }
+    await closeSocket(this.#socket, 'rollout parity checked');
   }
 
   #dispatch(snapshot: ProtoRuntimeSnapshot): void {
@@ -1010,6 +1018,12 @@ function assertRuntimeParity(
   assert.equal(protoCamera.calibrated, true);
   assert.equal(domainCamera.cloudInferenceEnabled, true);
   assert.equal(protoCamera.cloudInferenceEnabled, true);
+  assert.equal(domainCamera.cloudInferenceActive, false);
+  assert.equal(protoCamera.cloudInferenceActive, false);
+  assert.ok(domainCamera.lastFrameAt);
+  assert.equal(protoCamera.lastFrameAtUnixMs, Date.parse(domainCamera.lastFrameAt));
+  assert.equal(domainCamera.eyeCalibrated, false);
+  assert.equal(protoCamera.eyeCalibrated, false);
 
   const domainOccupancy = domain.occupancy.find(
     (section) => section.sectionId === 'blind-entry',
@@ -1099,10 +1113,10 @@ async function bootstrap(): Promise<void> {
       code: generateTotp(registration.totpSecret),
     },
   });
-  const desktop = await desktopFor(tokens);
-  const primary = await desktop.createHome({name: 'Primary Property'});
-  const isolated = await desktop.createHome({name: 'Isolated Property'});
-  const homes = await desktop.listHomes();
+  const cli = await cliFor(tokens);
+  const primary = await cli.createHome({name: 'Primary Property'});
+  const isolated = await cli.createHome({name: 'Isolated Property'});
+  const homes = await cli.listHomes();
   assert.deepEqual(
     new Set(homes.map((home) => home.id)),
     new Set([primary.home.id, isolated.home.id]),
@@ -1110,7 +1124,7 @@ async function bootstrap(): Promise<void> {
   assert.equal(primary.lights.length, 0);
   assert.equal(isolated.lights.length, 0);
 
-  const pairing = await desktop.pairEdge(primary.home.id);
+  const pairing = await cli.pairEdge(primary.home.id);
   const identity = generateKeyPairSync('ed25519');
   const publicKeyPem = identity.publicKey
     .export({type: 'spki', format: 'pem'})
@@ -1179,7 +1193,7 @@ async function bootstrap(): Promise<void> {
     );
     (temporaryState as {lightId: string}).lightId = addedLight.id;
 
-    const afterLight = await desktop.homeStatus(temporaryState.homeId);
+    const afterLight = await cli.homeStatus(temporaryState.homeId);
     const camera = await requestJson<{readonly id: string}>(
       `/homes/${encodeURIComponent(temporaryState.homeId)}/cameras`,
       {
@@ -1196,7 +1210,7 @@ async function bootstrap(): Promise<void> {
     );
     (temporaryState as {cameraId: string}).cameraId = camera.id;
 
-    const afterCamera = await desktop.homeStatus(temporaryState.homeId);
+    const afterCamera = await cli.homeStatus(temporaryState.homeId);
     await requestJson(
       `/homes/${encodeURIComponent(temporaryState.homeId)}/cameras/${encodeURIComponent(camera.id)}/calibrate`,
       {
@@ -1217,7 +1231,7 @@ async function bootstrap(): Promise<void> {
       },
     );
 
-    const afterCalibration = await desktop.homeStatus(temporaryState.homeId);
+    const afterCalibration = await cli.homeStatus(temporaryState.homeId);
     await requestJson(
       `/homes/${encodeURIComponent(temporaryState.homeId)}/cameras/${encodeURIComponent(camera.id)}/cloud-inference`,
       {
@@ -1231,7 +1245,7 @@ async function bootstrap(): Promise<void> {
       },
     );
 
-    const afterCloudConsent = await desktop.homeStatus(temporaryState.homeId);
+    const afterCloudConsent = await cli.homeStatus(temporaryState.homeId);
     temporaryState.configRevision = afterCloudConsent.configRevision;
     const world = await requestJson<{
       readonly digest: string;
@@ -1265,9 +1279,9 @@ async function bootstrap(): Promise<void> {
       toSectionId: 'blind-entry',
       duplicateEvidenceCollapsed: true,
     });
-    await publishNow(temporaryState, edge, 'camera_calibrated', {
-      state: 'online',
-      cloudInferenceActive: false,
+    await publishNow(temporaryState, edge, 'camera_calibrated', {});
+    await publishNow(temporaryState, edge, 'camera_state', {
+      state: 'online', acceptedFrame: true, cloudInferenceActive: false,
     });
     await publishNow(temporaryState, edge, 'section_occupancy', {
       sectionId: 'blind-entry',
@@ -1292,8 +1306,8 @@ async function bootstrap(): Promise<void> {
       false,
     );
 
-    const status = await desktop.homeStatus(temporaryState.homeId);
-    const isolatedStatus = await desktop.homeStatus(
+    const status = await cli.homeStatus(temporaryState.homeId);
+    const isolatedStatus = await cli.homeStatus(
       temporaryState.isolatedHomeId,
     );
     assert.equal(status.edge.id, temporaryState.edgeId);
@@ -1401,8 +1415,8 @@ async function recover(): Promise<void> {
     .export({type: 'spki', format: 'pem'})
     .toString();
   assert.equal(restoredPublicKey, state.edgePublicKeyPem);
-  const desktop = await desktopFor();
-  const homes = await desktop.listHomes();
+  const cli = await cliFor();
+  const homes = await cli.listHomes();
   assert.deepEqual(
     new Set(homes.map((home) => home.id)),
     new Set([state.homeId, state.isolatedHomeId]),
@@ -1429,6 +1443,15 @@ async function recover(): Promise<void> {
   );
   const edge = await SimulatedPropertyEdge.connect(state);
   try {
+    // Edge readiness acknowledges hello processing, not live-client delivery.
+    // Observe that event before replay so this tests contiguous recovery.
+    const reconnected = (snapshot: ProtoRuntimeSnapshot): boolean =>
+      snapshot.eventSequence === state.lastHomeEventSequence + 1 &&
+      snapshot.edge?.connected === true;
+    await Promise.all([
+      mobile.snapshot(reconnected),
+      editor.snapshot(reconnected),
+    ]);
     for (const event of [...state.outbox]) {
       await edge.publish(event);
       state.outbox.shift();
@@ -1453,7 +1476,7 @@ async function recover(): Promise<void> {
     assert.equal(editor.resyncRequired, false);
     assert.deepEqual(mobileSnapshot, editorSnapshot);
 
-    const status = await desktop.homeStatus(state.homeId);
+    const status = await cli.homeStatus(state.homeId);
     assertRuntimeParity(status, mobileSnapshot, state, 'degraded');
     assert.equal(status.eventSequence, mobile.lastSequence);
     state.lastHomeEventSequence = status.eventSequence;
@@ -1470,7 +1493,7 @@ async function recover(): Promise<void> {
     assert.ok(Date.parse(heartbeat.leaseExpiresAt) > Date.now());
     assert.equal(await authorizeCloudInference(state), true);
 
-    const isolated = await desktop.homeStatus(state.isolatedHomeId);
+    const isolated = await cli.homeStatus(state.isolatedHomeId);
     assert.equal(status.edge.id, state.edgeId);
     assert.equal(status.edge.state, 'online');
     assert.equal(isolated.edge.id, null);

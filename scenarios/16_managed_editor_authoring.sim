@@ -14,6 +14,12 @@ at 0 expect editor_revision=7 editor_managed_records=1,1,1,1,1,1 \
     editor_portal_cameras=front-exit:1 \
     editor_zone_fixtures=entry-zone:1
 
+# Uncalibrated cameras still reject non-finite authored intrinsics atomically.
+at 1ms editor_camera_edit id=front-camera principal_x=nan expect_rejected=true
+at 1ms expect editor_revision=7 editor_action=rejected
+at 2ms editor_camera_edit id=front-camera principal_x=inf expect_rejected=true
+at 2ms expect editor_revision=7 editor_action=rejected
+
 # Relationship-aware deletion removes the authored camera from every portal
 # without deleting the portal itself.
 at 10ms editor_managed_remove kind=camera id=front-camera

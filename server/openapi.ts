@@ -1,3 +1,96 @@
+const parameters = {
+  HomeId: {
+    name: 'home_id',
+    in: 'path',
+    required: true,
+    schema: {type: 'string', format: 'uuid'},
+  },
+  HouseholdId: {
+    name: 'household_id',
+    in: 'path',
+    required: true,
+    schema: {type: 'string', format: 'uuid'},
+  },
+  EdgeId: {
+    name: 'edge_id',
+    in: 'path',
+    required: true,
+    schema: {type: 'string', format: 'uuid'},
+  },
+  CameraId: {
+    name: 'camera_id',
+    in: 'path',
+    required: true,
+    schema: {type: 'string', format: 'uuid'},
+  },
+  LightId: {
+    name: 'light_id',
+    in: 'path',
+    required: true,
+    schema: {type: 'string', format: 'uuid'},
+  },
+  SectionId: {
+    name: 'section_id',
+    in: 'path',
+    required: true,
+    schema: {type: 'string'},
+  },
+  IdempotencyKey: {
+    name: 'Idempotency-Key',
+    in: 'header',
+    required: true,
+    schema: {type: 'string', minLength: 8, maxLength: 200},
+  },
+} as const;
+
+function parameterRefs(...names: (keyof typeof parameters)[]) {
+  return names.map((name) => ({$ref: `#/components/parameters/${name}`}));
+}
+
+function lightCommand(modes: string[], accepted: string) {
+  return {
+    parameters: parameterRefs('HomeId', 'LightId', 'IdempotencyKey'),
+    requestBody: {required: true, content: {'application/json': {schema: {
+      type: 'object',
+      ...(modes.length ? {required: ['mode']} : {}),
+      properties: {
+        ...(modes.length ? {mode: {type: 'string', enum: modes}} : {}),
+        expected_config_revision: {type: 'integer', description: 'Revision reviewed before confirming the command.'},
+      },
+    }}}},
+    responses: {
+      200: {description: accepted},
+      409: {description: 'Configuration changed since review. Refresh and confirm again.'},
+      428: {description: 'Supplied configuration revision is invalid.'},
+    },
+  };
+}
+
+const replacementId = {type: 'string', format: 'uuid'} as const;
+const replacementRequest = {required: true, content: {'application/json': {schema: {
+  type: 'object', required: ['replacement_id'], properties: {replacement_id: replacementId},
+}}}} as const;
+
+const occupancyQueuedResponse = {
+  description: 'Reconciliation queued; reported occupancy changes only after edge telemetry',
+  content: {'application/json': {schema: {
+    type: 'object', required: ['home_id', 'section_id', 'request_id', 'requested_count', 'status'],
+    properties: {
+      home_id: {type: 'string'}, section_id: {type: 'string'}, request_id: {type: 'string'},
+      requested_count: {type: 'integer', minimum: 0, maximum: 10000}, status: {const: 'queued'},
+    },
+  }}},
+} as const;
+
+const lifecycleProperties = {
+  lifecycle: {enum: ['draft', 'shadow', 'active', 'degraded'], description: 'Requested mode'},
+  lifecycle_status: {enum: ['unconfirmed', 'queued', 'applied', 'rejected']},
+  applied_lifecycle: {enum: ['draft', 'shadow', 'active', 'degraded', null],
+    description: 'Last mode confirmed by this controller, including while disconnected.'},
+  applied_config_revision: {type: ['integer', 'null'], minimum: 0},
+  lifecycle_error: {type: ['string', 'null']},
+} as const;
+
 export const OPENAPI_DOCUMENT = {
   openapi: '3.1.0',
   info: {
@@ -33,11 +126,88 @@ export const OPENAPI_DOCUMENT = {
         responses: {200: {description: 'Rotating session tokens'}},
       },
     },
+    '/api/v2/auth/totp/restart': {
+      post: {
+        security: [],
+        summary: 'Replace setup details for an unfinished Owner enrollment after checking the original password',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['email', 'password'],
+          properties: {email: {type: 'string'}, password: {type: 'string', writeOnly: true}},
+        }}}},
+        responses: {
+          200: {description: 'New setup key and single-use recovery codes. The previous details have expired.',
+            content: {'application/json': {schema: {
+              type: 'object', required: ['totp_secret', 'otpauth_uri', 'recovery_codes'],
+              properties: {totp_secret: {type: 'string'}, otpauth_uri: {type: 'string'},
+                recovery_codes: {type: 'array', items: {type: 'string'}}},
+            }}}},
+          401: {description: 'Credentials refused, setup changed or enrollment already completed'},
+        },
+      },
+    },
+    '/api/v2/auth/totp/replacement': {
+      post: {
+        summary: 'Show one new setup key and eight recovery codes for ten minutes. Supersedes this session’s earlier setup.',
+        responses: {
+          200: {description: 'Keep the current authenticator until confirmation succeeds.',
+            content: {'application/json': {schema: {
+              type: 'object', required: ['replacement_id', 'totp_secret', 'recovery_codes', 'expires_at'],
+              properties: {replacement_id: replacementId, totp_secret: {type: 'string'},
+                recovery_codes: {type: 'array', minItems: 8, maxItems: 8, uniqueItems: true, items: {type: 'string'}},
+                expires_at: {type: 'string', format: 'date-time'}},
+            }}}},
+          401: {description: 'Sign in to replace a verified authenticator'},
+        },
+      },
+      delete: {
+        summary: 'Cancel a pending replacement in this session',
+        requestBody: replacementRequest,
+        responses: {
+          200: {description: 'Setup discarded. Current authenticator and recovery codes remain active.',
+            content: {'application/json': {schema: {type: 'object', required: ['cancelled'],
+              properties: {cancelled: {const: true}}}}}},
+          409: {description: 'Setup expired, changed or already completed'},
+        },
+      },
+    },
+    '/api/v2/auth/totp/replace': {
+      post: {
+        summary: 'Replace the authenticator and all recovery codes and end other coordinator sessions',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['replacement_id', 'password', 'code', 'new_code'],
+          properties: {replacement_id: replacementId, password: {type: 'string', writeOnly: true},
+            code: {type: 'string', writeOnly: true, description: 'Current authenticator or unused current recovery code'},
+            new_code: {type: 'string', writeOnly: true, description: 'Code from the new authenticator'}},
+        }}}},
+        responses: {
+          200: {description: 'Replaced. This session and independent local controller grants remain active.',
+            content: {'application/json': {schema: {type: 'object', required: ['replaced'],
+              properties: {replaced: {const: true}}}}}},
+          403: {description: 'Password, current proof or code from the new authenticator was refused'},
+          409: {description: 'Setup expired, changed or already completed'},
+        },
+      },
+    },
+    '/api/v2/auth/totp/replacement/status': {
+      post: {
+        summary: 'Check a lost reply for this session without resending credentials or making another change',
+        requestBody: replacementRequest,
+        responses: {200: {description: 'Only replaced confirms success. A pending request may still finish.',
+          content: {'application/json': {schema: {type: 'object', required: ['status'],
+            properties: {status: {enum: ['replaced', 'pending', 'unavailable']}}}}}}},
+      },
+    },
     '/api/v2/auth/totp/verify': {
       post: {
         security: [],
-        summary: 'Verify mandatory Owner TOTP enrollment and issue a session',
-        responses: {200: {description: 'Rotating session tokens'}},
+        summary: 'Verify mandatory Owner TOTP enrollment',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['email', 'password', 'code'],
+          properties: {email: {type: 'string'}, password: {type: 'string', writeOnly: true},
+            code: {type: 'string', writeOnly: true}, client: {type: 'string'},
+            issue_session: {type: 'boolean', default: true, description: 'Set false for setup without sign-in.'}},
+        }}}},
+        responses: {200: {description: 'Rotating session tokens, or verified=true when issue_session is false'}},
       },
     },
     '/api/v2/auth/totp': {
@@ -108,41 +278,55 @@ export const OPENAPI_DOCUMENT = {
     '/api/v2/households/{household_id}/invitations': {
       post: {
         summary: 'Create a single-use expiring invitation (Owner)',
-        parameters: [
-          {$ref: '#/components/parameters/HouseholdId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
-        responses: {201: {description: 'Invitation code created'}},
+        parameters: parameterRefs('HouseholdId', 'IdempotencyKey'),
+        responses: {201: {description: 'Invitation code created'},
+          410: {description: 'A retry refers to an invitation removed during account deletion'}},
       },
     },
     '/api/v2/invitations/accept': {
       post: {
-        summary: 'Accept an invitation or explicitly take on an Owner role',
-        requestBody: {required: true, content: {'application/json': {schema: {
-          type: 'object', required: ['invitation_code'],
-          properties: {invitation_code: {type: 'string'}, accept_ownership: {type: 'boolean'}},
-        }}}},
-        parameters: [{$ref: '#/components/parameters/IdempotencyKey'}],
-        responses: {200: {description: 'Household membership created'}},
+        summary: 'Consume an invitation matching the signed-in account email',
+        description: 'An existing member must send accept_ownership=true to accept a promotion through an Owner invitation.',
+        parameters: parameterRefs('IdempotencyKey'),
+        responses: {200: {description: 'Effective household role after acceptance'}},
       },
     },
     '/api/v2/auth/device/start': {
       post: {
         security: [],
-        summary: 'Begin desktop device authorization',
+        summary: 'Begin desktop or CLI device authorization',
         responses: {201: {description: 'Device and user codes'}},
+      },
+    },
+    '/api/v2/auth/device/authorize': {
+      post: {
+        security: [],
+        summary: 'Approve the displayed device with both factors without issuing a browser session',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['email', 'password', 'totp_code', 'user_code'],
+          properties: {email: {type: 'string'}, password: {type: 'string', writeOnly: true},
+            totp_code: {type: 'string', writeOnly: true, description: 'Authenticator or recovery code'},
+            user_code: {type: 'string', writeOnly: true}},
+        }}}},
+        responses: {200: {description: 'Device authorization approved'}, 401: {description: 'Invalid proof'},
+          404: {description: 'Device code invalid, consumed or expired'}, 409: {description: 'Approved by a different account'}},
       },
     },
     '/api/v2/auth/device/approve': {
       post: {
-        summary: 'Approve a displayed desktop device code',
+        summary: 'Approve a displayed device code',
         responses: {200: {description: 'Device authorization approved'}},
       },
     },
     '/api/v2/auth/device/token': {
       post: {
         security: [],
-        summary: 'Poll and consume a desktop device authorization',
+        summary: 'Poll and consume a desktop or CLI device authorization',
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['device_code'], properties: {
+            device_code: {type: 'string', writeOnly: true}, client: {type: 'string', enum: ['desktop', 'cli'], default: 'cli'},
+          },
+        }}}},
         responses: {
           200: {description: 'Rotating session tokens'},
           428: {description: 'Authorization is still pending'},
@@ -175,21 +359,43 @@ export const OPENAPI_DOCUMENT = {
         summary: 'Create an empty draft home',
         description:
           'initial_lights must be absent or empty. Pair an edge, connect Home Assistant locally, and add each selected candidate through its signed edge attestation.',
-        parameters: [{$ref: '#/components/parameters/IdempotencyKey'}],
+        parameters: parameterRefs('IdempotencyKey'),
         responses: {201: {description: 'Draft runtime snapshot'}},
       },
     },
     '/api/v2/homes/{home_id}': {
       get: {
         summary: 'Read one role-filtered home summary',
-        parameters: [{$ref: '#/components/parameters/HomeId'}],
+        parameters: parameterRefs('HomeId'),
         responses: {200: {description: 'Home summary'}},
+      },
+    },
+    '/api/v2/homes/{home_id}/readiness': {
+      get: {
+        summary: 'Check whether an Owner can request activation (Manager or Owner)',
+        description: 'Read-only preview for this home and revision. Activation requires both requested and applied Shadow. The controller validates local bindings, geometry and observations again before actuation.',
+        parameters: parameterRefs('HomeId'),
+        responses: {
+          200: {description: 'Coordinator readiness and blocker codes', content: {'application/json': {schema: {
+            type: 'object',
+            required: ['home_id', 'world_revision', 'config_revision', 'active_lease', 'can_activate', 'blockers'],
+            properties: {
+              home_id: {type: 'string', format: 'uuid'},
+              world_revision: {type: 'integer', minimum: 0},
+              config_revision: {type: 'integer', minimum: 0},
+              active_lease: {type: 'boolean'},
+              can_activate: {type: 'boolean'},
+              blockers: {type: 'array', items: {type: 'string'}},
+            },
+          }}}},
+          403: {description: 'Manager or Owner role required'},
+        },
       },
     },
     '/api/v2/homes/{home_id}/runtime': {
       get: {
         summary: 'Read a complete live runtime snapshot',
-        parameters: [{$ref: '#/components/parameters/HomeId'}],
+        parameters: parameterRefs('HomeId'),
         responses: {
           200: {
             description: 'Runtime snapshot',
@@ -205,10 +411,7 @@ export const OPENAPI_DOCUMENT = {
     '/api/v2/homes/{home_id}/edge/pair': {
       post: {
         summary: 'Create a one-time edge pairing code (Owner)',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+        parameters: parameterRefs('HomeId', 'IdempotencyKey'),
         responses: {201: {description: 'Pairing code created'}},
       },
     },
@@ -217,12 +420,9 @@ export const OPENAPI_DOCUMENT = {
         summary: 'Release and revoke the active edge after local lease fencing (Owner)',
         description:
           'Requires expected_config_revision and a short-lived Ed25519 release attestation produced only after the edge has persisted active_lease=false.',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+        parameters: parameterRefs('HomeId', 'IdempotencyKey'),
         responses: {
-          200: {description: 'Edge credential revoked and home unpaired'},
+          200: {description: 'Edge revoked. Shadow is requested with no controller proof. Rebind and recalibrate cameras, renew consent and verify selected fixtures before activation.'},
           409: {description: 'No edge is paired or revision conflict'},
         },
       },
@@ -230,21 +430,19 @@ export const OPENAPI_DOCUMENT = {
     '/api/v2/homes/{home_id}/edge': {
       get: {
         summary: 'Read active edge health and lease state',
-        parameters: [{$ref: '#/components/parameters/HomeId'}],
+        parameters: parameterRefs('HomeId'),
         responses: {200: {description: 'Edge status'}},
       },
     },
     '/api/v2/homes/{home_id}/lifecycle': {
       post: {
-        summary: 'Move a home between draft, shadow, and active (Owner)',
+        summary: 'Request draft, shadow, or active mode (Owner)',
         description:
-          'Activation readiness is derived from the checksummed active schema-v3 world and current runtime catalog; request-supplied readiness flags are ignored. It requires an unexpired edge lease, prior shadow review, calibrated authored cameras, confirmed camera-observed portals, and bidirectionally mapped managed fixtures. An edge rejection automatically rolls the home back to shadow.',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+          'Only applied_lifecycle confirms the controller mode. A disconnected controller retains its last applied mode. Activation requires a current lease, shadow review, calibrated cameras, an eye-height fit for light zones, confirmed portal coverage where needed and reciprocal assignments to available managed fixtures. Rejection requests a safety sync in Shadow. A local emergency pause supersedes earlier requests and requires a new Owner activation against the updated revision.',
+        parameters: parameterRefs('HomeId', 'IdempotencyKey'),
         responses: {
-          200: {description: 'Lifecycle changed'},
+          200: {description: 'Request recorded. Check lifecycle_status for controller acknowledgement.',
+            content: {'application/json': {schema: {$ref: '#/components/schemas/HomeSummary'}}}},
           409: {description: 'Activation readiness checks failed'},
         },
       },
@@ -254,8 +452,8 @@ export const OPENAPI_DOCUMENT = {
         security: [],
         summary: 'Claim a paired home with Ed25519 proof of possession',
         description:
-          'signature is unpadded base64url Ed25519 over UTF-8 lumensight-edge-claim-v2\\0{PAIRING_CODE_UPPER}\\0{version}\\0{architecture}, using the submitted SPKI PEM public key.',
-        parameters: [{$ref: '#/components/parameters/IdempotencyKey'}],
+          'signature is unpadded base64url Ed25519 over UTF-8 lumensight-edge-claim-v2\\0{PAIRING_CODE_UPPER}\\0{version}\\0{architecture}, using the submitted SPKI PEM public key. With expected_home_id, append \\0{expected_home_id} to the signed bytes. A different property is rejected before the pairing code can be consumed.',
+        parameters: parameterRefs('IdempotencyKey'),
         requestBody: {
           required: true,
           content: {
@@ -272,6 +470,7 @@ export const OPENAPI_DOCUMENT = {
                 ],
                 properties: {
                   pairing_code: {type: 'string'},
+                  expected_home_id: {type: 'string', minLength: 1},
                   version: {type: 'string'},
                   architecture: {type: 'string'},
                   public_key: {
@@ -298,11 +497,8 @@ export const OPENAPI_DOCUMENT = {
         security: [{edgeAuth: []}],
         summary: 'Renew the active edge lease',
         description:
-          'The assigned edge sends this authenticated heartbeat every 20 seconds. Heartbeat renewal is allowed after an idle expiry; all other edge-scoped data APIs require a currently unexpired 60-second lease.',
-        parameters: [
-          {$ref: '#/components/parameters/EdgeId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+          'The assigned edge sends a fresh heartbeat every 20 seconds. The last 16 receipts are retained per writer. A duplicate returns the original deadline. Renewal is allowed after expiry. Other edge-scoped data APIs require an unexpired 60-second lease.',
+        parameters: parameterRefs('EdgeId', 'IdempotencyKey'),
         responses: {200: {description: 'Lease renewed'}},
       },
     },
@@ -310,10 +506,7 @@ export const OPENAPI_DOCUMENT = {
       post: {
         security: [{edgeAuth: []}],
         summary: 'Publish sanitized ONVIF discovery candidates',
-        parameters: [
-          {$ref: '#/components/parameters/EdgeId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+        parameters: parameterRefs('EdgeId', 'IdempotencyKey'),
         responses: {200: {description: 'Discovery candidates accepted'}},
       },
     },
@@ -321,27 +514,21 @@ export const OPENAPI_DOCUMENT = {
       post: {
         security: [{edgeAuth: []}],
         summary: 'Publish home-scoped camera, occupancy, and actual-light telemetry',
-        parameters: [
-          {$ref: '#/components/parameters/EdgeId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+        parameters: parameterRefs('EdgeId', 'IdempotencyKey'),
         responses: {200: {description: 'Runtime snapshot reconciled'}},
       },
     },
     '/api/v2/homes/{home_id}/cameras': {
       get: {
         summary: 'List camera health',
-        parameters: [{$ref: '#/components/parameters/HomeId'}],
+        parameters: parameterRefs('HomeId'),
         responses: {200: {description: 'Camera list'}},
       },
       post: {
         summary: 'Register sanitized metadata for an authored camera',
         description:
-          'No source URL or credential is accepted. The private ONVIF/RTSP source is bound separately through the local edge API; the resulting home.sync catalog command preserves that boundary.',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+          'Pause automation before changing camera bindings. Bind the private ONVIF or RTSP source separately on the local edge. Do not send a source URL or credentials.',
+        parameters: parameterRefs('HomeId', 'IdempotencyKey'),
         responses: {201: {description: 'Camera binding created'}},
       },
     },
@@ -350,17 +537,14 @@ export const OPENAPI_DOCUMENT = {
         summary: 'Read the latest sanitized edge discovery result',
         description:
           'Returns opaque device fingerprints and public labels only. Camera endpoints, credentials, scopes, and source URLs are never returned by the cloud.',
-        parameters: [{$ref: '#/components/parameters/HomeId'}],
+        parameters: parameterRefs('HomeId'),
         responses: {200: {description: 'Discovery status and sanitized cameras'}},
       },
       post: {
         summary: 'Queue home-scoped ONVIF discovery on the active edge',
         description:
           'Requires Manager access, Idempotency-Key, and expected_config_revision. The 202 response confirms only that discovery was requested or queued and never returns cached cameras as a new result.',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+        parameters: parameterRefs('HomeId', 'IdempotencyKey'),
         requestBody: {
           required: true,
           content: {
@@ -387,12 +571,9 @@ export const OPENAPI_DOCUMENT = {
     },
     '/api/v2/homes/{home_id}/cameras/{camera_id}/calibrate': {
       post: {
-        summary: 'Queue fiducial intrinsics/extrinsics calibration',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/CameraId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+        summary: 'Queue a surveyed camera calibration while automation is paused',
+        description: 'Supply 4 to 256 correspondences with image_x, image_y, world_x, world_z and optional world_y. Include at least four floor markers and at least three elevated markers for an eye-height fit. Supply floor_y, a nonzero forward_world vector and expected_config_revision. image_space defaults to rtmo_640. For source, provide image_width and image_height in 1..16384. sight_policy defaults to reachable and also accepts in_view. The previous fit is retained until the edge accepts the replacement. A rejected solve is identified by calibration_status and calibration_error. Correct it using the latest configuration revision and a fresh idempotency key.',
+        parameters: parameterRefs('HomeId', 'CameraId', 'IdempotencyKey'),
         responses: {
           202: {description: 'Calibration queued on the active edge'},
           409: {description: 'No paired edge or revision conflict'},
@@ -402,39 +583,28 @@ export const OPENAPI_DOCUMENT = {
     '/api/v2/homes/{home_id}/cameras/{camera_id}/cloud-inference': {
       post: {
         summary: 'Set per-camera encrypted cloud-inference consent (Owner)',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/CameraId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+        parameters: parameterRefs('HomeId', 'CameraId', 'IdempotencyKey'),
         responses: {200: {description: 'Consent state changed'}},
       },
     },
     '/api/v2/homes/{home_id}/cameras/{camera_id}': {
       delete: {
         summary: 'Remove a camera binding and its edge-owned secret',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/CameraId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+        parameters: parameterRefs('HomeId', 'CameraId', 'IdempotencyKey'),
         responses: {200: {description: 'Camera removed'}},
       },
     },
     '/api/v2/homes/{home_id}/lights': {
       get: {
         summary: 'List every light with actual and desired state',
-        parameters: [{$ref: '#/components/parameters/HomeId'}],
+        parameters: parameterRefs('HomeId'),
         responses: {200: {description: 'Light list'}},
       },
       post: {
         summary: 'Explicitly add one edge-attested Home Assistant light',
         description:
-          'Requires expected_config_revision plus the unexpired signed selection_attestation returned by the local edge picker. The light starts unassigned and unmanaged at its reported Home Assistant state.',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+          'Requires expected_config_revision and candidate_attestation. Set candidate_attestation to the unexpired signed selection_attestation returned by the local edge picker. The light starts unassigned and unmanaged at its reported Home Assistant state.',
+        parameters: parameterRefs('HomeId', 'IdempotencyKey'),
         responses: {201: {description: 'Unmanaged light added'}},
       },
     },
@@ -443,11 +613,7 @@ export const OPENAPI_DOCUMENT = {
         summary: 'Assign zones and optionally begin managing a selected light',
         description:
           'Every zone must be a confirmed authored LightZone in the active schema-v3 world, and both the fixture and zone records must reference each other. Arbitrary nonempty zone IDs are rejected.',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/LightId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+        parameters: parameterRefs('HomeId', 'LightId', 'IdempotencyKey'),
         responses: {
           200: {description: 'Light assignment changed'},
           409: {description: 'Assignment does not match authored topology'},
@@ -459,63 +625,50 @@ export const OPENAPI_DOCUMENT = {
         summary: 'Classify a light as indoor or outdoor_property',
         description:
           'Only an Owner can enable inferred occupancy for an outdoor fixture.',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/LightId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+        parameters: parameterRefs('HomeId', 'LightId', 'IdempotencyKey'),
         responses: {200: {description: 'Light classification changed'}},
       },
     },
     '/api/v2/homes/{home_id}/lights/{light_id}/set': {
       post: {
         summary: 'Persist a forced_on or forced_off manual override',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/LightId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
-        responses: {200: {description: 'Manual override accepted'}},
+        ...lightCommand(['forced_on', 'forced_off'], 'Manual override accepted'),
       },
     },
     '/api/v2/homes/{home_id}/lights/{light_id}/resume-auto': {
       post: {
         summary: 'Clear a manual or external override and resume Auto',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/LightId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
-        responses: {200: {description: 'Automatic control resumed'}},
+        ...lightCommand([], 'Automatic control resumed'),
+      },
+    },
+    '/api/v2/homes/{home_id}/lights/{light_id}/mode': {
+      patch: {
+        summary: 'Change a fixture override or resume Auto',
+        ...lightCommand(['auto', 'forced_on', 'forced_off'], 'Fixture mode accepted'),
       },
     },
     '/api/v2/homes/{home_id}/occupancy': {
       get: {
         summary: 'List section occupancy counts and uncertainty',
-        parameters: [{$ref: '#/components/parameters/HomeId'}],
+        parameters: parameterRefs('HomeId'),
         responses: {200: {description: 'Section occupancy list'}},
       },
     },
     '/api/v2/homes/{home_id}/occupancy/{section_id}/reconcile': {
       post: {
-        summary: 'Replace an uncertain section count with an operator-confirmed count',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/SectionId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
-        responses: {200: {description: 'Occupancy reconciled'}},
+        summary: 'Queue an operator-confirmed section count for the property edge',
+        parameters: parameterRefs('HomeId', 'SectionId', 'IdempotencyKey'),
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['count'], properties: {count: {type: 'integer', minimum: 0, maximum: 10000}},
+        }}}},
+        responses: {202: occupancyQueuedResponse},
       },
     },
     '/api/v2/homes/{home_id}/occupancy/{section_id}/clear': {
       post: {
-        summary: 'Clear every occupancy token in one section',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/SectionId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
-        responses: {200: {description: 'Occupancy cleared'}},
+        summary: 'Queue clearing occupancy tokens in one section',
+        parameters: parameterRefs('HomeId', 'SectionId', 'IdempotencyKey'),
+        responses: {202: occupancyQueuedResponse},
       },
     },
     '/api/v2/homes/{home_id}/world': {
@@ -524,10 +677,7 @@ export const OPENAPI_DOCUMENT = {
         summary: 'Reject a direct cloud-authored world mutation',
         description:
           'The control plane is not a world writer. Authored transactions use the protected local-edge endpoint; the active edge then commits through the edge-scoped endpoint below.',
-        parameters: [
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+        parameters: parameterRefs('HomeId', 'IdempotencyKey'),
         responses: {
           409: {description: 'active_edge_required'},
         },
@@ -536,7 +686,7 @@ export const OPENAPI_DOCUMENT = {
         summary: 'Download the current content-addressed world snapshot',
         description:
           'Accepts a household access token, or the active edge credential for exactly this leased home using Bearer authentication plus X-Lumen-Edge-Id. ETag is the quoted SHA-256 snapshot digest.',
-        parameters: [{$ref: '#/components/parameters/HomeId'}],
+        parameters: parameterRefs('HomeId'),
         responses: {
           200: {
             description: 'The .lumenworld snapshot bytes',
@@ -562,15 +712,11 @@ export const OPENAPI_DOCUMENT = {
         security: [{edgeAuth: []}],
         summary: 'Commit an authored or reconstructed world snapshot from the active edge',
         description:
-          'Uses expected_world_revision and rejects a stale edge writer before the content-addressed object is committed. The edge validates and activates authored bundles locally before calling this endpoint.',
-        parameters: [
-          {$ref: '#/components/parameters/EdgeId'},
-          {$ref: '#/components/parameters/HomeId'},
-          {$ref: '#/components/parameters/IdempotencyKey'},
-        ],
+          'Checks writer, expected_world_revision and active commissioning before storage and publication. The latest commit retains its request identity per writer across global receipt eviction. Retry with the original key and exact body.',
+        parameters: parameterRefs('EdgeId', 'HomeId', 'IdempotencyKey'),
         responses: {
           200: {description: 'Reconstructed world committed'},
-          409: {description: 'World revision conflict'},
+          409: {description: 'World or configuration conflict, commissioning incomplete, or lease expired'},
         },
       },
     },
@@ -631,8 +777,8 @@ export const OPENAPI_DOCUMENT = {
       get: {
         summary: 'Authenticated home-scoped resumable binary WebSocket stream',
         description:
-          'Negotiate lumen.v2.protobuf. LiveEnvelope carries ready, complete snapshots, runtime events, and resync_required. The server schedules reconnect after 12 minutes.',
-        parameters: [{$ref: '#/components/parameters/HomeId'}],
+          'Negotiate lumen.v2.protobuf. LiveEnvelope carries ready, complete snapshots, runtime events, and resync_required. Use lease_expires_at_unix_ms as the freshness deadline. Fresh heartbeats emit edge.changed and extend the deadline. Expiry can produce an offline snapshot at an unchanged sequence. The server schedules reconnect after 12 minutes. Over 64 queued updates or 16 MiB of buffered output closes the socket with 1013. Resume from the last applied sequence.',
+        parameters: parameterRefs('HomeId'),
         responses: {101: {description: 'WebSocket upgrade'}},
       },
     },
@@ -640,7 +786,7 @@ export const OPENAPI_DOCUMENT = {
       get: {
         summary: 'Authenticated edge synchronization and compatibility WebSocket',
         description:
-          'Edges negotiate lumen.v2.protobuf and authenticate with their active lease credential. The legacy JSON mobile handshake remains a compatibility path; new clients use the home-scoped stream.',
+          'Edges negotiate lumen.v2.protobuf.edge. Inbound messages are limited to 64 KiB. Split oversized snapshots into ordered 48 KiB EdgeSnapshotChunk messages, up to 8 MiB total and 30 seconds. The server verifies the complete envelope digest before committing and acknowledging. Controller receipts must include home_id, idempotency_key, config_revision and the minimal action result. A repair can consume one rejected calibration revision with config.reconcile. Overload closes with 1013. Replay unacknowledged records after reconnecting.',
         responses: {101: {description: 'WebSocket upgrade'}},
       },
     },
@@ -659,50 +805,7 @@ export const OPENAPI_DOCUMENT = {
         bearerFormat: 'LUMEN_INFERENCE_WORKER_SECRET',
       },
     },
-    parameters: {
-      HomeId: {
-        name: 'home_id',
-        in: 'path',
-        required: true,
-        schema: {type: 'string', format: 'uuid'},
-      },
-      HouseholdId: {
-        name: 'household_id',
-        in: 'path',
-        required: true,
-        schema: {type: 'string', format: 'uuid'},
-      },
-      EdgeId: {
-        name: 'edge_id',
-        in: 'path',
-        required: true,
-        schema: {type: 'string', format: 'uuid'},
-      },
-      CameraId: {
-        name: 'camera_id',
-        in: 'path',
-        required: true,
-        schema: {type: 'string', format: 'uuid'},
-      },
-      LightId: {
-        name: 'light_id',
-        in: 'path',
-        required: true,
-        schema: {type: 'string', format: 'uuid'},
-      },
-      SectionId: {
-        name: 'section_id',
-        in: 'path',
-        required: true,
-        schema: {type: 'string'},
-      },
-      IdempotencyKey: {
-        name: 'Idempotency-Key',
-        in: 'header',
-        required: true,
-        schema: {type: 'string', minLength: 8, maxLength: 200},
-      },
-    },
+    parameters,
     schemas: {
       HomeSummary: {
         type: 'object',
@@ -721,7 +824,7 @@ export const OPENAPI_DOCUMENT = {
           household_id: {type: 'string', format: 'uuid'},
           name: {type: 'string'},
           role: {enum: ['owner', 'manager', 'viewer']},
-          lifecycle: {enum: ['draft', 'shadow', 'active', 'degraded']},
+          ...lifecycleProperties,
           world_revision: {type: 'integer', minimum: 0},
           config_revision: {type: 'integer', minimum: 0},
           event_sequence: {type: 'integer', minimum: 0},
@@ -732,8 +835,23 @@ export const OPENAPI_DOCUMENT = {
         required: ['home', 'edge', 'cameras', 'occupancy', 'zones', 'lights'],
         properties: {
           home: {$ref: '#/components/schemas/HomeSummary'},
-          edge: {type: 'object'},
-          cameras: {type: 'array', items: {type: 'object'}},
+          ...lifecycleProperties,
+          edge: {type: 'object', properties: {
+            lease_expires_at: {type: ['string', 'null'], format: 'date-time',
+              description: 'Expire the online indication locally at this deadline even on an idle stream.'},
+          }},
+          cameras: {type: 'array', items: {type: 'object', properties: {
+            last_health_at: {type: ['string', 'null'], format: 'date-time'},
+            last_frame_at: {type: ['string', 'null'], format: 'date-time',
+              description: 'Most recent accepted image, independent of health and calibration updates.'},
+            calibrated: {type: 'boolean'},
+            eye_calibrated: {type: ['boolean', 'null']},
+            calibration_status: {enum: ['queued', 'applied', 'rejected']},
+            calibration_error: {type: ['string', 'null']},
+            cloud_inference_enabled: {type: 'boolean', description: 'Owner consent'},
+            cloud_inference_active: {type: ['boolean', 'null'],
+              description: 'Observed activity. Unknown when absent, stale, or disconnected.'},
+          }}},
           occupancy: {type: 'array', items: {type: 'object'}},
           zones: {type: 'array', items: {type: 'object'}},
           lights: {type: 'array', items: {type: 'object'}},

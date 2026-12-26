@@ -15,19 +15,21 @@ set(
     "Optional Developer ID Installer identity used to sign a macOS package")
 set(LUMEN_PRIVATE_NODE_VERSION "24.18.0")
 
-set(LUMEN_DESKTOP_ENTRYPOINT "${CMAKE_CURRENT_SOURCE_DIR}/dist/desktop/desktop-service.js")
-set(LUMEN_NODE_MODULES "${CMAKE_CURRENT_SOURCE_DIR}/node_modules")
+set(LUMEN_DESKTOP_ENTRYPOINT "${CMAKE_CURRENT_SOURCE_DIR}/dist/cli/desktop-service.js")
+set(LUMEN_DESKTOP_RUNTIME "${CMAKE_CURRENT_SOURCE_DIR}/outputs/desktop-runtime")
+set(LUMEN_NODE_MODULES "${LUMEN_DESKTOP_RUNTIME}/node_modules")
 set(LUMEN_GUIDE_DIST "${CMAKE_CURRENT_SOURCE_DIR}/guide-site/dist")
 
 foreach(required_path IN ITEMS
         "${LUMEN_DESKTOP_ENTRYPOINT}"
+        "${LUMEN_DESKTOP_RUNTIME}/package.json"
         "${LUMEN_NODE_MODULES}"
         "${LUMEN_GUIDE_DIST}"
         "${LUMEN_NODE_RUNTIME_DIR}")
     if(NOT EXISTS "${required_path}")
         message(FATAL_ERROR
-            "Production packaging requires '${required_path}'. Build the desktop service "
-            "and guide, install production dependencies, and provide "
+            "Production packaging requires '${required_path}'. Build the desktop services "
+            "and guide, run pnpm run stage:desktop, and provide "
             "LUMEN_NODE_RUNTIME_DIR before configuring with "
             "LUMEN_ENABLE_PACKAGING=ON.")
     endif()
@@ -163,28 +165,51 @@ install(
     DIRECTORIES ${LUMEN_RUNTIME_SEARCH_DIRECTORIES}
     COMPONENT Runtime)
 
-foreach(module IN ITEMS desktop shared)
-    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/${module}/"
-        DESTINATION "${LUMEN_APP_DESTINATION}/dist/${module}" COMPONENT Runtime
-        FILES_MATCHING PATTERN "*.js" PATTERN "tests" EXCLUDE)
-endforeach()
-# Stage only the two desktop imports. The old RPM owns symlinks under
-# app/node_modules, which RPM cannot replace with directories on upgrade.
-foreach(dependency IN ITEMS ws @bufbuild/protobuf)
-    file(REAL_PATH "${LUMEN_NODE_MODULES}/${dependency}" dependency_root)
-    install(DIRECTORY "${dependency_root}/"
-        DESTINATION "${LUMEN_APP_DESTINATION}/dist/node_modules/${dependency}"
-        COMPONENT Runtime)
-endforeach()
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/packaging/package.json"
-    "{\n  \"name\": \"@lumensight/lumen\",\n  \"type\": \"module\",\n  \"version\": \"${LUMEN_RELEASE_VERSION}\"\n}\n")
-install(FILES "${CMAKE_CURRENT_BINARY_DIR}/packaging/package.json" "${CMAKE_CURRENT_SOURCE_DIR}/CHANGELOG.md"
-    DESTINATION "${LUMEN_APP_DESTINATION}" COMPONENT Runtime)
+install(
+    DIRECTORY
+        "${CMAKE_CURRENT_SOURCE_DIR}/dist/cli"
+        "${CMAKE_CURRENT_SOURCE_DIR}/dist/shared"
+    DESTINATION "${LUMEN_APP_DESTINATION}/dist"
+    COMPONENT Runtime
+    PATTERN "tests" EXCLUDE
+    PATTERN "main.js" EXCLUDE
+    PATTERN "application.js" EXCLUDE
+    PATTERN "dashboard.js" EXCLUDE
+    PATTERN "*.d.ts" EXCLUDE
+    PATTERN "*.d.ts.map" EXCLUDE
+    PATTERN "*.js.map" EXCLUDE)
+install(
+    FILES "${CMAKE_CURRENT_SOURCE_DIR}/dist/edge/generated/lumen_v2.js"
+    DESTINATION "${LUMEN_APP_DESTINATION}/dist/edge/generated"
+    COMPONENT Runtime)
+# Early RPMs owned symlinks under app/node_modules. Keep the deployed
+# directories under dist so upgrades can remove those links safely.
+install(
+    DIRECTORY "${LUMEN_NODE_MODULES}/"
+    DESTINATION "${LUMEN_APP_DESTINATION}/dist/node_modules"
+    COMPONENT Runtime
+    PATTERN ".cache" EXCLUDE
+    PATTERN ".pnpm" EXCLUDE
+    PATTERN ".modules.yaml" EXCLUDE
+    PATTERN ".pnpm-workspace-state-v1.json" EXCLUDE)
+file(READ "${LUMEN_DESKTOP_RUNTIME}/package.json" metadata)
+string(JSON metadata SET "${metadata}" version "\"${LUMEN_RELEASE_VERSION}\"")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/packaging/package.json" "${metadata}\n")
+install(
+    FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/packaging/package.json"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CHANGELOG.md"
+        "${LUMEN_DESKTOP_RUNTIME}/pnpm-lock.yaml"
+        "${LUMEN_DESKTOP_RUNTIME}/pnpm-workspace.yaml"
+    DESTINATION "${LUMEN_APP_DESTINATION}"
+    COMPONENT Runtime)
 install(
     DIRECTORY "${LUMEN_GUIDE_DIST}/"
     DESTINATION "${LUMEN_GUIDE_DESTINATION}"
     COMPONENT Runtime
-    PATTERN "standalone.html" EXCLUDE)
+    # Both distribution formats embed another copy of the installed guide.
+    PATTERN "standalone.html" EXCLUDE
+    PATTERN "server" EXCLUDE)
 install(
     FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/models/manifest.json"
@@ -201,6 +226,7 @@ install(
     FILES_MATCHING PATTERN "*.sim")
 install(
     FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/BUILD-VERIFICATION.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/packaging/THIRD-PARTY-NOTICES.txt"
     DESTINATION "${LUMEN_APP_ROOT}"
     COMPONENT Runtime)
@@ -299,10 +325,12 @@ else()
     string(REPLACE "-nightly." "~nightly." CPACK_RPM_PACKAGE_VERSION "${LUMEN_RELEASE_VERSION}")
     set(CPACK_DEBIAN_PACKAGE_NAME "lumensight")
     set(CPACK_DEBIAN_PACKAGE_MAINTAINER "LumenSight Project")
+    set(CPACK_DEBIAN_PACKAGE_DEPENDS "libsecret-tools, xdg-utils")
     set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
     set(CPACK_DEBIAN_FILE_NAME
         "LumenSight-${LUMEN_RELEASE_VERSION}-linux-${LUMEN_PACKAGE_ARCH}.deb")
     set(CPACK_RPM_PACKAGE_NAME "lumensight")
+    set(CPACK_RPM_PACKAGE_REQUIRES "libsecret, xdg-utils")
     set(CPACK_RPM_PACKAGE_AUTOREQ ON)
     set(CPACK_RPM_FILE_NAME
         "LumenSight-${LUMEN_RELEASE_VERSION}-linux-${LUMEN_PACKAGE_ARCH}.rpm")

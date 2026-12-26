@@ -1,0 +1,4 @@
+interface:
+  display_name: "LumenSight Codebase Audit"
+  short_description: "Trace bugs, performance, recovery, and coverage"
+  default_prompt: "Use $audit-codebase to thoroughly audit LumenSight with subagents for bugs and measurable inefficiencies, save coverage and evidence in .audits, and group fixes while honoring existing repair authorization."

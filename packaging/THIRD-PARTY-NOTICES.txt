@@ -5,3 +5,6 @@ runtime/NODE-LICENSE.txt.
 
 Production JavaScript dependencies are installed under app/dist/node_modules.
 Their package metadata and license files are retained in the installer.
+
+The operator guide includes Three.js and Manrope. See its license files in
+guide/three-LICENSE.txt and guide/manrope-LICENSE.txt.

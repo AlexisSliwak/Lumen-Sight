@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {parseHomeLifecycle, parseManualLightMode} from './types.js';
 import type {
   CameraConnectionState,
   EdgeCamera,
@@ -12,6 +13,8 @@ import type {
   RuntimeSnapshot,
 } from './types.js';
 import type {CloudLink} from './services/cloud.js';
+import {InactiveEdgeLeaseError} from './services/authored-world.js';
+import {cameraTelemetry} from './protocol-v2.js';
 import type {HaLightState} from './services/home-assistant.js';
 import {
   discoverOnvif,
@@ -21,14 +24,17 @@ import {
 import {
   solvePlanarCalibration,
   type CalibrationCorrespondence,
+  type CalibrationOptions,
   type CameraCalibration,
 } from './services/calibration.js';
+import {cameraCredentialsAvailable, cameraSecret, cameraStreamUri, currentCalibration, paired, sourceFingerprint} from './services/camera-source.js';
+import {FfmpegDecoder} from './services/rtsp.js';
+import {WorldBindings} from './services/world-bindings.js';
 import type {SecretStore} from './services/secret-store.js';
 import type {EdgeStore} from './services/store.js';
 import type {CoreControlPort} from './services/core-oracle.js';
 import type {
   ActiveWorldConfiguration,
-  ActiveWorldFixture,
 } from './services/world-configuration.js';
 
 export interface RuntimeOptions {
@@ -37,12 +43,15 @@ export interface RuntimeOptions {
   readonly secrets: SecretStore;
   readonly homeAssistant?: HomeAssistantPort;
   readonly cloud?: CloudLink;
+  readonly ffmpegPath?: string;
+  readonly pairedHomeId?: string;
 }
 
 export interface HomeAssistantPort {
   readonly connected: boolean;
   on(event: 'light-state', listener: (state: HaLightState) => void): unknown;
   on(event: 'connected', listener: () => void): unknown;
+  on(event: 'disconnected', listener: () => void): unknown;
   disconnect(): void;
   lightCandidates(): Promise<readonly HaLightState[]>;
   setLight(entityId: string, on: boolean): Promise<void>;
@@ -72,9 +81,29 @@ export interface LightUpdate {
   readonly managed?: boolean;
 }
 
+export interface ZoneSight {
+  readonly zoneId: string;
+  readonly state: 'clear' | 'blocked' | 'uncertain' | 'empty' | 'out_of_view';
+  readonly cameraId?: string;
+  readonly origin?: readonly [number, number, number];
+  readonly target?: readonly [number, number, number];
+  readonly blockerId?: string;
+  readonly policy?: 'legacy' | 'reachable' | 'in_view' | 'unknown';
+  readonly reflection?: readonly [number, number, number];
+  readonly errorM?: number;
+}
+
+export interface SightSnapshot {
+  readonly worldRevision: number;
+  readonly ageMs: number | null;
+  readonly zones: readonly (ZoneSight & {readonly calibrated: boolean})[];
+}
+
 export interface ZoneDemand {
+  readonly sight?: ZoneSight;
   readonly zoneId: string;
   readonly active: boolean;
+  readonly outdoorOccupancy?: boolean;
   readonly reason:
     | 'none'
     | 'direct_visibility'
@@ -83,33 +112,113 @@ export interface ZoneDemand {
   readonly transition?: EdgeZone['transition'];
 }
 
+export type CoreFrameSource = 'fresh' | 'missing' | 'reconcile';
+
+interface IdleCheckpoint {
+  readonly home: EdgeHome;
+  readonly authority: number;
+  readonly session: symbol | undefined;
+  readonly capturedAtMs: number;
+  readonly savedAtUnixMs: number;
+  readonly body: string;
+}
+
+// Unknown checkpoint extensions may carry restore state even without tokens.
+function emptyCheckpointTime(value: unknown): number | undefined {
+  if (typeof value !== 'object' || value === null || Object.keys(value).length !== 2 ||
+      !('captured_at_ms' in value) || typeof value.captured_at_ms !== 'number' ||
+      !Number.isSafeInteger(value.captured_at_ms) || value.captured_at_ms < 0 ||
+      !('tokens' in value) || !Array.isArray(value.tokens) || value.tokens.length !== 0) return;
+  return value.captured_at_ms;
+}
+
+interface PendingLightCommand {
+  readonly desiredOn: boolean;
+  superseded: number;
+  retryDue: boolean;
+}
+
+function lightTopology(bindings: WorldBindings | undefined) {
+  if (!bindings) return;
+  const {sections, zones} = bindings.configuration;
+  const confirmedSections = new Set(sections.filter(section => section.confirmed).map(section => section.id));
+  return {
+    bindings,
+    zones: new Map(zones.map(zone => [zone.id, {
+      confirmed: zone.confirmed,
+      sectionConfirmed: confirmedSections.has(zone.sectionId),
+      fixtureIds: new Set(zone.fixtureIds),
+    }])),
+  };
+}
+
+function inferredSectionsCovered(configuration: ActiveWorldConfiguration, operational: ReadonlySet<string>): boolean {
+  const inferred = new Set(configuration.sections
+    .filter(section => section.occupancyPolicy === 'infer_from_portals').map(section => section.id));
+  if (!inferred.size) return true;
+  const covered = new Set<string>();
+  for (const portal of configuration.portals) {
+    const {fromSectionId, toSectionId, expectedCameraIds} = portal;
+    if (!inferred.has(fromSectionId) && !inferred.has(toSectionId)) continue;
+    if (!portal.confirmed || !expectedCameraIds.length || expectedCameraIds.some(id => !operational.has(id))) {
+      return false;
+    }
+    covered.add(fromSectionId);
+    covered.add(toSectionId);
+  }
+  for (const id of inferred) if (!covered.has(id)) return false;
+  return true;
+}
+
 export class EdgeRuntime {
   readonly #edgeId: string;
+  readonly #pairedHomeId: string | undefined;
   readonly #store: EdgeStore;
   readonly #secrets: SecretStore;
   readonly #homeAssistant: HomeAssistantPort | undefined;
   readonly #cloud: CloudLink | undefined;
-  readonly #pendingCommands = new Map<
-    string,
-    {readonly desiredOn: boolean; readonly expiresAt: number}
-  >();
+  readonly #pendingCommands = new Map<string, PendingLightCommand>();
+  #confirmation: {
+    readonly generation: number;
+    readonly touched: Set<string>;
+    readonly read: Promise<ReadonlyMap<string, HaLightState> | undefined>;
+  } | undefined;
   readonly #retryTimers = new Map<string, NodeJS.Timeout>();
+  readonly #latestMode = new Map<string, symbol>();
+  readonly #cameraFrames = new Map<string, number>();
+  readonly #cloudRequests = new Map<string, {camera: EdgeCamera; controller: AbortController}>();
+  readonly #awaitingDemand = new Set<string>();
+  readonly #idleCheckpoints = new Map<string, IdleCheckpoint>();
+  // A pending-off zone can sustain a lamp, but cannot initiate a physical ON.
+  readonly #heldOnly = new Map<string, ReadonlySet<string>>();
   readonly #commandAttempts = new Map<string, number>();
-  readonly #worldConfigurations = new Map<
-    string,
-    ActiveWorldConfiguration
-  >();
+  readonly #bindings = new Map<string, WorldBindings>();
+  readonly #latestSight = new Map<string, {
+    readonly worldRevision: number;
+    readonly at: number;
+    readonly zones: readonly ZoneSight[];
+  }>();
+  readonly #ffmpegPath: string | undefined;
+  #preview: AbortController | undefined;
+  #haGeneration = 0;
+  #haBatch: {readonly touched: Set<string>} | undefined;
+  readonly #liveObservations = new Map<string, symbol>();
   #cloudConnected = false;
   #activeLease = false;
   #core: CoreControlPort | undefined;
+  #stopped = false;
 
   constructor(options: RuntimeOptions) {
     this.#edgeId = options.edgeId;
+    this.#pairedHomeId = options.pairedHomeId;
+    this.#ffmpegPath = options.ffmpegPath;
     this.#store = options.store;
     this.#secrets = options.secrets;
     this.#homeAssistant = options.homeAssistant;
     this.#cloud = options.cloud;
-    this.#activeLease = options.store.activeLease();
+    this.#store.bindAuthority(this.#edgeId);
+    this.#activeLease = !this.authorityReleased && options.store.activeLease();
+    for (const home of this.listHomes()) this.#awaitingDemand.add(home.id);
     this.#cloud?.on('connected', () => {
       this.#cloudConnected = true;
     });
@@ -117,15 +226,24 @@ export class EdgeRuntime {
       this.#cloudConnected = false;
     });
     this.#homeAssistant?.on('light-state', (state: HaLightState) => {
-      void this.observeLightState(state);
+      void this.observeLightState(state).catch(reportRuntimeFailure);
     });
     this.#homeAssistant?.on('connected', () => {
-      void this.reconcileLights();
+      void this.reconcileLights().catch(reportRuntimeFailure);
+    });
+    this.#homeAssistant?.on('disconnected', () => {
+      this.#haGeneration += 1;
+      const batch = {touched: new Set<string>()};
+      this.#haBatch = batch;
+      void this.#markMissingLights(new Set(), batch).finally(() => {
+        if (this.#haBatch === batch) this.#haBatch = undefined;
+      }).catch(reportRuntimeFailure);
     });
   }
 
   start(): void {
-    this.#cloud?.start();
+    this.#stopped = false;
+    if (!this.authorityReleased) this.#cloud?.start();
   }
 
   attachCore(core: CoreControlPort): void {
@@ -133,19 +251,65 @@ export class EdgeRuntime {
   }
 
   stop(): void {
+    this.#store.invalidateAuthority();
+    this.#stopped = true;
+    this.#preview?.abort();
+    this.#latestSight.clear();
+    this.#idleCheckpoints.clear();
+    this.#cameraFrames.clear();
+    this.#cancelFallbacks();
+    this.#haGeneration += 1;
+    this.#haBatch = undefined;
     this.#cloud?.stop();
     this.#homeAssistant?.disconnect();
+    this.#cancelLightCommands();
+  }
+
+  #cancelLightCommands(): void {
     for (const timer of this.#retryTimers.values()) clearTimeout(timer);
     this.#retryTimers.clear();
+    this.#confirmation = undefined;
+    this.#commandAttempts.clear();
+    this.#pendingCommands.clear();
+  }
+
+  get authorityGeneration(): number {
+    return this.#store.authorityGeneration;
+  }
+
+  get authorityReleased(): boolean {
+    return !this.#store.ownsAuthority(this.#edgeId);
+  }
+
+  acceptsHome(homeId: string): boolean {
+    return !this.#pairedHomeId || this.#pairedHomeId === homeId;
+  }
+
+  releaseAuthority(homeId?: string): void {
+    if (homeId) this.#requiredHome(homeId);
+    if (this.authorityReleased) return;
+    this.#store.releaseAuthority(this.#edgeId);
+    this.#activeLease = false;
+    this.#idleCheckpoints.clear();
+    this.#cancelFallbacks();
+    this.#preview?.abort();
+    this.#cancelLightCommands();
+    this.#cloud?.stop();
+    this.#cloudConnected = false;
   }
 
   setActiveLease(active: boolean): void {
-    this.#activeLease = active;
+    if (this.authorityReleased || (active && this.#stopped)) return;
     this.#store.setActiveLease(active);
+    if (active !== this.#activeLease) {
+      for (const home of this.listHomes()) this.#awaitingDemand.add(home.id);
+    }
+    this.#activeLease = active;
+    if (!active) this.#cancelLightCommands();
   }
 
   listHomes(): EdgeHome[] {
-    return this.#store.listHomes();
+    return this.#store.listHomes().filter(home => this.acceptsHome(home.id));
   }
 
   upsertHome(input: {
@@ -155,11 +319,12 @@ export class EdgeRuntime {
     readonly worldRevision?: number;
     readonly configRevision?: number;
   }): EdgeHome {
+    if (!this.acceptsHome(input.id)) throw new Error('The property is not paired with this edge.');
     const previous = this.#store.home(input.id);
     const home: EdgeHome = {
       id: input.id,
       name: input.name,
-      lifecycle: input.lifecycle ?? previous?.lifecycle ?? 'draft',
+      lifecycle: parseHomeLifecycle(input.lifecycle === undefined ? previous?.lifecycle ?? 'draft' : input.lifecycle),
       worldRevision: input.worldRevision ?? previous?.worldRevision ?? 0,
       configRevision: input.configRevision ?? previous?.configRevision ?? 0,
       eventSequence: previous?.eventSequence ?? 0,
@@ -177,10 +342,11 @@ export class EdgeRuntime {
     readonly configRevision: number;
     readonly eventSequence: number;
   }): EdgeHome {
+    if (!this.acceptsHome(input.id)) throw new Error('The property is not paired with this edge.');
     const home: EdgeHome = {
       id: input.id,
       name: input.name,
-      lifecycle: input.lifecycle,
+      lifecycle: parseHomeLifecycle(input.lifecycle),
       worldRevision: input.worldRevision,
       configRevision: input.configRevision,
       eventSequence: input.eventSequence,
@@ -201,12 +367,31 @@ export class EdgeRuntime {
     return this.#requiredHome(homeId);
   }
 
+  worldConfiguration(homeId: string): ActiveWorldConfiguration | undefined {
+    this.#requiredHome(homeId);
+    return this.#bindings.get(homeId)?.configuration;
+  }
+
   setWorldConfiguration(
     homeId: string,
     configuration: ActiveWorldConfiguration,
   ): void {
     this.#requiredHome(homeId);
-    this.#worldConfigurations.set(homeId, configuration);
+    this.#bindings.set(homeId, new WorldBindings(configuration));
+    this.#idleCheckpoints.delete(homeId);
+    this.#awaitingDemand.add(homeId);
+    this.#cancelLightCommands();
+    this.#latestSight.clear();
+  }
+
+  homeSynchronized(homeId: string): void {
+    this.#requiredHome(homeId);
+    this.#idleCheckpoints.delete(homeId);
+    this.#awaitingDemand.add(homeId);
+    this.#latestSight.delete(homeId);
+    this.#cancelLightCommands();
+    this.#cancelFallbacks(homeId);
+    this.#cameraFrames.clear();
   }
 
   publishReconstruction(
@@ -226,8 +411,19 @@ export class EdgeRuntime {
     cameras: readonly Record<string, unknown>[],
     lights: readonly Record<string, unknown>[],
   ): Promise<void> {
-    this.#requiredHome(homeId);
-    let candidates = new Map<string, HaLightState>();
+    const publish = await this.prepareCatalogSync(homeId, cameras, lights);
+    this.#store.transaction(publish);
+    this.homeSynchronized(homeId);
+  }
+
+  /** Fetch adapter observations without exposing an uncommitted catalog. */
+  async prepareCatalogSync(
+    homeId: string,
+    cameras: readonly Record<string, unknown>[],
+    lights: readonly Record<string, unknown>[],
+  ): Promise<() => void> {
+    const preparationStartedAt = Date.now();
+    let candidates: Map<string, HaLightState> | undefined;
     if (this.#homeAssistant) {
       try {
         candidates = new Map(
@@ -240,42 +436,64 @@ export class EdgeRuntime {
         // Preserve cached telemetry while Home Assistant is temporarily offline.
       }
     }
+    return () => this.#syncCatalog(homeId, cameras, lights, candidates, preparationStartedAt);
+  }
+
+  #syncCatalog(
+    homeId: string,
+    cameras: readonly Record<string, unknown>[],
+    lights: readonly Record<string, unknown>[],
+    candidates: ReadonlyMap<string, HaLightState> | undefined,
+    preparationStartedAt: number,
+  ): void {
+    this.#requiredHome(homeId);
     const priorCameras = new Map(
       this.#store.cameras(homeId).map((camera) => [camera.id, camera]),
     );
     const synchronizedCameraIds = new Set<string>();
     for (const source of cameras) {
       const id = wireString(source, 'id');
+      if (synchronizedCameraIds.has(id)) throw new Error('Duplicate camera ID in catalog.');
       synchronizedCameraIds.add(id);
       const previous = priorCameras.get(id);
-      const locallyPaired = Boolean(
-        previous?.secretRef &&
-        !previous.secretRef.startsWith('unpaired-'),
-      );
-      const state = wireString(source, 'state', 'offline') as CameraConnectionState;
+      const sourceKind = wireString(source, 'source_kind', previous?.sourceKind ?? 'onvif');
+      if (sourceKind !== 'rtsp' && sourceKind !== 'onvif') throw new Error('Unknown camera source kind.');
+      const local = previous && paired(previous) && previous.sourceKind === sourceKind ? previous : undefined;
+      const fit = local ? this.#store.calibration(homeId, id) : undefined;
+      // A snapshot queued immediately after calibration can predate our
+      // receipt. Only a matching, locally committed fit can survive that race.
+      const pending = source.calibrated === false && source.calibration_status === 'queued';
+      const calibrated = Boolean(local && currentCalibration(local, fit) && (source.calibrated === true || pending));
+      const allowed = source.cloud_inference_enabled === true;
+      const consentChanged = allowed !== previous?.cloudFallbackAllowed;
+      const sampleFps = wireNumber(source, 'inference_fps', 5);
+      if (sampleFps <= 0 || sampleFps > 60) throw new Error('Invalid camera inference frame rate.');
+      if (previous && !calibrated) this.#store.removeCamera(homeId, id);
       this.#store.upsertCamera({
         homeId,
         id,
         name: wireString(source, 'name', id),
-        sourceKind: wireString(source, 'source_kind', 'onvif') as 'onvif' | 'rtsp',
-        sourceAddress: previous?.sourceAddress ?? '',
-        secretRef: previous?.secretRef ?? `unpaired-${id}`,
-        ...(previous?.profileToken
-          ? {profileToken: previous.profileToken}
-          : wireOptionalString(source, 'profile')
-            ? {profileToken: wireOptionalString(source, 'profile')!}
-            : {}),
-        state: locallyPaired ? previous!.state : state,
-        calibrated: Boolean(source.calibrated) && locallyPaired,
-        cloudFallbackAllowed: Boolean(source.cloud_inference_enabled),
-        cloudFallbackActive: previous?.cloudFallbackActive ?? false,
-        sampleFps: wireNumber(source, 'inference_fps', 5),
-        ...(locallyPaired
-          ? previous!.diagnostic
-            ? {diagnostic: previous!.diagnostic}
-            : {}
+        sourceKind,
+        sourceAddress: local?.sourceAddress ?? '',
+        secretRef: local?.secretRef ?? `unpaired-${id}`,
+        // Only local camera discovery supplies a device stream token. Preserve
+        // the exact local identity used to validate the calibration.
+        ...(local?.profileToken ? {profileToken: local.profileToken} : {}),
+        state: local?.state ?? 'offline',
+        calibrated,
+        ...(calibrated && local?.calibrationId ? {calibrationId: local.calibrationId} : {}),
+        eyeCalibrated: calibrated && Boolean(fit?.vertical),
+        ...(calibrated && fit?.sightPolicy ? {sightPolicy: fit.sightPolicy} : {}),
+        ...(calibrated && fit ? {reprojectionErrorPixels: fit.reprojectionErrorPixels} : {}),
+        cloudFallbackAllowed: allowed,
+        consentRevision: (previous?.consentRevision ?? 0) + Number(consentChanged),
+        cloudFallbackActive: calibrated && allowed && local?.cloudFallbackActive === true,
+        sampleFps,
+        ...(local
+          ? local.diagnostic ? {diagnostic: local.diagnostic} : {}
           : {diagnostic: 'Authored camera awaits local source credentials.'}),
-        observedAt: previous?.observedAt ?? Date.now(),
+        ...(local?.lastFrameAt ? {lastFrameAt: local.lastFrameAt} : {}),
+        observedAt: local?.observedAt ?? Date.now(),
       });
     }
     for (const cameraId of priorCameras.keys()) {
@@ -290,14 +508,22 @@ export class EdgeRuntime {
     const synchronizedLightIds = new Set<string>();
     for (const source of lights) {
       const id = wireString(source, 'id');
+      if (synchronizedLightIds.has(id)) throw new Error('Duplicate light ID in catalog.');
       synchronizedLightIds.add(id);
       const entityId = wireString(source, 'entity_id');
       const previous = priorLights.get(id);
-      const actual = candidates.get(entityId);
+      const previousTelemetry = previous?.entityId === entityId ? previous : undefined;
+      const observed = candidates?.get(entityId);
+      // A live event received during preparation outranks the older HA snapshot.
+      const actual = previousTelemetry && (observed
+        ? previousTelemetry.observedAt > observed.observedAt
+        : previousTelemetry.observedAt >= preparationStartedAt)
+        ? previousTelemetry : observed;
       const reportedState =
         actual?.reportedState ??
-        previous?.reportedState ??
-        wireString(source, 'reported_state', 'unknown') as EdgeLight['reportedState'];
+        (candidates ? 'unavailable' : previousTelemetry?.reportedState ?? 'unknown');
+      const mode = previous?.overrideMode ?? wireString(source, 'override_mode', 'auto');
+      const overrideMode = mode === 'external_override' ? mode : parseManualLightMode(mode);
       this.#store.upsertLight({
         homeId,
         id,
@@ -305,20 +531,18 @@ export class EdgeRuntime {
         entityId,
         zoneIds: wireArray(source, 'zone_ids').map(String).sort(),
         outside: wireString(source, 'classification', 'indoor') === 'outdoor_property',
-        allowInferredOccupancy: Boolean(source.inferred_occupancy_eligible),
-        managed: Boolean(source.managed),
-        desiredOn:
-          previous?.desiredOn ??
-          (reportedState === 'on' || Boolean(source.desired_on)),
+        allowInferredOccupancy: source.inferred_occupancy_eligible === true,
+        managed: source.managed === true,
+        desiredOn: overrideMode === 'forced_on' || overrideMode === 'forced_off'
+          ? overrideMode === 'forced_on'
+          : previous?.desiredOn ?? (reportedState === 'on' || source.desired_on === true),
         reportedState,
-        overrideMode:
-          previous?.overrideMode ??
-          wireString(source, 'override_mode', 'auto') as EdgeLight['overrideMode'],
-        connected: actual?.connected ?? previous?.connected ?? false,
+        overrideMode,
+        connected: actual?.connected ?? (candidates ? false : previousTelemetry?.connected ?? false),
         lastReason:
           previous?.lastReason ??
           wireString(source, 'last_reason', 'catalog_sync'),
-        observedAt: actual?.observedAt ?? previous?.observedAt ?? Date.now(),
+        observedAt: actual?.observedAt ?? (candidates ? Date.now() : previousTelemetry?.observedAt ?? 0),
       });
     }
     for (const lightId of priorLights.keys()) {
@@ -328,46 +552,217 @@ export class EdgeRuntime {
     }
   }
 
-  snapshot(homeId: string): RuntimeSnapshot {
+  homeStatus(homeId: string): Omit<RuntimeSnapshot, 'cameras' | 'lights' | 'occupancy' | 'zones'> {
+    const home = this.#requiredHome(homeId);
+    const paused = this.#store.localPauseRevision(homeId);
     return {
-      home: this.#requiredHome(homeId),
+      home,
+      ...(paused === undefined ? {} : {
+        appliedLifecycle: 'shadow',
+        lifecycleStatus: 'local_pause',
+        appliedConfigRevision: paused,
+      }),
       edgeId: this.#edgeId,
       connectedToCloud: this.#cloudConnected,
-      activeLease: this.#activeLease,
-      cameras: this.#store.cameras(homeId),
+      activeLease: this.#activeLease && !this.#stopped && !this.authorityReleased,
+    };
+  }
+
+  snapshot(homeId: string): RuntimeSnapshot {
+    return {
+      ...this.homeStatus(homeId),
+      cameras: this.#cameraRows(homeId),
       lights: this.#store.lights(homeId),
       occupancy: this.#store.occupancy(homeId),
       zones: this.#store.zones(homeId),
     };
   }
 
+  lights(homeId: string): EdgeLight[] {
+    this.#requiredHome(homeId);
+    return this.#store.lights(homeId);
+  }
+
+  occupancy(homeId: string): EdgeOccupancy[] {
+    this.#requiredHome(homeId);
+    return this.#store.occupancy(homeId);
+  }
+
+  cameras(homeId: string): EdgeCamera[] {
+    this.#requiredHome(homeId);
+    return this.#cameraRows(homeId);
+  }
+
+  #cameraRows(homeId: string): EdgeCamera[] {
+    return this.#store.cameras(homeId).map(camera => this.#frameTelemetry(camera));
+  }
+
+  camera(homeId: string, cameraId: string): EdgeCamera | undefined {
+    this.#requiredHome(homeId);
+    const camera = this.#store.camera(homeId, cameraId);
+    return camera ? this.#frameTelemetry(camera) : undefined;
+  }
+
+  #frameTelemetry(camera: EdgeCamera): EdgeCamera {
+    const lastFrameAt = this.#cameraFrames.get(camera.secretRef);
+    return lastFrameAt ? {...camera, lastFrameAt} : camera;
+  }
+
+  noteDecodedFrame(camera: EdgeCamera, atUnixMs: number): void {
+    if (!this.#stopped && Number.isSafeInteger(atUnixMs) && atUnixMs > 0) {
+      this.#cameraFrames.set(camera.secretRef, atUnixMs);
+    }
+  }
+
+  #cancelFallbacks(homeId?: string, cameraId?: string): void {
+    for (const [key, request] of this.#cloudRequests) {
+      if (homeId && request.camera.homeId !== homeId) continue;
+      if (cameraId && request.camera.id !== cameraId) continue;
+      if (homeId && !cameraId && this.fallbackCurrent(request.camera)) continue;
+      request.controller.abort();
+      this.#cloudRequests.delete(key);
+    }
+  }
+
+  fallbackCurrent(source: EdgeCamera): boolean {
+    if (this.#stopped || this.authorityReleased || !source.cloudFallbackAllowed) return false;
+    const current = this.#store.camera(source.homeId, source.id);
+    return current?.cloudFallbackAllowed === true && current.calibrated &&
+      current.calibrationId === source.calibrationId && current.secretRef === source.secretRef &&
+      current.consentRevision === source.consentRevision;
+  }
+
+  async withCloudConsent<T>(
+    camera: EdgeCamera,
+    signal: AbortSignal,
+    infer: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    if (!this.fallbackCurrent(camera)) throw new Error('Cloud inference approval changed.');
+    const controller = new AbortController();
+    const key = camera.secretRef;
+    this.#cloudRequests.get(key)?.controller.abort();
+    this.#cloudRequests.set(key, {camera, controller});
+    try {
+      const active = AbortSignal.any([signal, controller.signal]);
+      active.throwIfAborted();
+      const result = await infer(active);
+      active.throwIfAborted();
+      if (!this.fallbackCurrent(camera)) throw new Error('Cloud inference approval changed.');
+      return result;
+    } finally {
+      if (this.#cloudRequests.get(key)?.controller === controller) this.#cloudRequests.delete(key);
+    }
+  }
+
+  /** One bounded local preview, including cameras awaiting their first calibration. */
+  async calibrationFrame(
+    homeId: string,
+    cameraId: string,
+    signal?: AbortSignal,
+  ): Promise<{width: number; height: number; rgb: Uint8Array}> {
+    this.#requiredHome(homeId);
+    const camera = this.#requiredCamera(homeId, cameraId);
+    if (this.#stopped || this.#preview) throw new Error('Camera preview is unavailable or busy.');
+    const preview = new AbortController();
+    this.#preview = preview;
+    const deadline = AbortSignal.any([preview.signal, AbortSignal.timeout(12_000),
+      ...(signal ? [signal] : [])]);
+    try {
+      deadline.throwIfAborted();
+      const uri = await cameraStreamUri(camera, this.#secrets, deadline);
+      deadline.throwIfAborted();
+      const decoder = new FfmpegDecoder(cameraId, uri, {
+        ...(this.#ffmpegPath ? {ffmpegPath: this.#ffmpegPath} : {}),
+        width: 640, height: 640, fps: 2, queueCapacity: 1,
+      });
+      for await (const frame of decoder.frames(deadline)) {
+        deadline.throwIfAborted();
+        if (this.#requiredCamera(homeId, cameraId).secretRef !== camera.secretRef) break;
+        return {width: frame.width, height: frame.height, rgb: frame.rgb};
+      }
+    } catch {
+      // A decoder may include a private endpoint or profile in its diagnostic.
+    } finally {
+      preview.abort();
+      this.#preview = undefined;
+    }
+    throw new Error('No live calibration frame is available for this source.');
+  }
+
+  /** Memory-only evidence. The device UI never needs native track or actor IDs. */
+  latestSight(homeId: string): SightSnapshot {
+    const {worldRevision} = this.#requiredHome(homeId);
+    const frame = this.#latestSight.get(homeId);
+    const ageMs = frame ? Math.max(0, monotonicMs() - frame.at) : null;
+    if (this.#stopped || !frame || frame.worldRevision !== worldRevision || ageMs === null || ageMs > 5_000) {
+      return {worldRevision, ageMs: null, zones: []};
+    }
+    const bindings = this.#bindings.get(homeId);
+    const sources = new Map(this.cameras(homeId).map(camera => [
+      bindings?.camera(camera.id)?.id ?? camera.id, camera,
+    ]));
+    return {worldRevision, ageMs, zones: frame.zones.map(({cameraId, ...sight}) => {
+      const camera = cameraId ? sources.get(cameraId) : undefined;
+      return {...sight, ...(camera ? {cameraId: camera.id} : {}),
+        calibrated: camera?.calibrated === true && paired(camera)};
+    })};
+  }
+
+  authoredCameraId(homeId: string, cameraId: string): string {
+    const bindings = this.#bindings.get(homeId);
+    if (!bindings) return cameraId;
+    const definition = bindings.camera(cameraId);
+    if (!definition) throw new Error('Camera does not identify a unique authored source.');
+    return definition.id;
+  }
+
   async discoverCameras(): Promise<readonly DiscoveredCamera[]> {
     return await discoverOnvif();
+  }
+
+  async pauseLocally(homeId: string, expectedRevision: number, idempotencyKey: string): Promise<EdgeHome> {
+    if (!this.homeStatus(homeId).activeLease) throw new InactiveEdgeLeaseError();
+    const receipt = await this.#store.runCommand<EdgeHome>(idempotencyKey, homeId, ['local.pause', expectedRevision],
+      async record => this.setLifecycle(homeId, 'shadow', expectedRevision, undefined, {origin: 'local', record}));
+    // An exact retry can replay a durable receipt after a later Owner resumed automation.
+    const current = this.homeStatus(homeId);
+    if (!current.activeLease) throw new InactiveEdgeLeaseError();
+    if (current.home.lifecycle !== 'shadow' || current.home.configRevision !== receipt.configRevision ||
+        current.appliedConfigRevision !== receipt.configRevision) {
+      throw new RevisionConflictError(expectedRevision, current.home.configRevision);
+    }
+    return receipt;
   }
 
   setLifecycle(
     homeId: string,
     lifecycle: HomeLifecycle,
     expectedConfigRevision?: number,
+    candidateConfiguration?: ActiveWorldConfiguration,
+    request?: {
+      readonly origin: 'local' | 'coordinator';
+      readonly acknowledgedLocalPauseRevision?: number;
+      readonly record: (home: EdgeHome) => void;
+    },
   ): EdgeHome {
+    parseHomeLifecycle(lifecycle);
     const previous = this.#requiredHome(homeId);
     if (expectedConfigRevision !== undefined) {
       this.#expectRevision(homeId, expectedConfigRevision);
     }
+    const origin = request?.origin ?? 'coordinator';
+    if (origin === 'local' && (lifecycle !== 'shadow' || expectedConfigRevision === undefined)) {
+      throw new Error('A local lifecycle command may only pause automation.');
+    }
+    const pause = this.#store.localPauseRevision(homeId);
     if (lifecycle === 'active') {
-      const blockers = this.#activationBlockers(homeId);
+      if (pause !== undefined && request?.acknowledgedLocalPauseRevision !== pause) {
+        throw new ActivationReadinessError(['local_pause_acknowledgement_required']);
+      }
+      const blockers = this.#activationBlockers(homeId, candidateConfiguration);
       if (blockers.length > 0) {
         throw new ActivationReadinessError(blockers);
       }
-    }
-    if (
-      lifecycle === 'shadow' &&
-      (previous.lifecycle === 'active' || previous.lifecycle === 'degraded')
-    ) {
-      for (const timer of this.#retryTimers.values()) clearTimeout(timer);
-      this.#retryTimers.clear();
-      this.#commandAttempts.clear();
-      this.#pendingCommands.clear();
     }
     const home: EdgeHome = {
       ...previous,
@@ -377,9 +772,20 @@ export class EdgeRuntime {
           ? previous.configRevision
           : expectedConfigRevision + 1,
     };
-    this.#store.upsertHome(home);
-    this.#event(homeId, 'home_lifecycle', {lifecycle});
-    return this.#requiredHome(homeId);
+    const committed = this.#store.transaction(() => {
+      this.#store.upsertHome(home);
+      if (origin === 'local') this.#store.setLocalPauseRevision(homeId, home.configRevision);
+      if (lifecycle === 'active' && pause !== undefined) this.#store.setLocalPauseRevision(homeId, undefined);
+      this.#event(homeId, 'home_lifecycle', {lifecycle, origin, configRevision: home.configRevision});
+      const current = this.#requiredHome(homeId);
+      request?.record(current);
+      return current;
+    });
+    if (previous.lifecycle !== lifecycle) {
+      this.#awaitingDemand.add(homeId);
+      if (lifecycle !== 'active') this.#cancelLightCommands();
+    }
+    return committed;
   }
 
   async connectCamera(
@@ -388,10 +794,19 @@ export class EdgeRuntime {
     idempotencyKey: string,
     expectedRevision: number,
   ): Promise<EdgeCamera> {
-    return await this.#idempotent(idempotencyKey, homeId, async () => {
+    return await this.#store.runCommand(idempotencyKey, homeId,
+      ['camera.connect', expectedRevision, input], async (record) => {
       this.#expectRevision(homeId, expectedRevision);
       const cameraId = input.cameraId ?? randomUUID();
-      const secretRef = `camera-${homeId}-${cameraId}`;
+      const previous = this.#store.camera(homeId, cameraId);
+      const secretRef = `camera-${randomUUID()}`;
+      const requireCurrentBinding = (): void => {
+        this.#expectRevision(homeId, expectedRevision);
+        if (this.#store.camera(homeId, cameraId)?.secretRef !== previous?.secretRef) {
+          throw new Error('Camera source binding changed while replacement was being prepared.');
+        }
+      };
+      let secret: string;
       let profileToken = input.profileToken;
       let sourceAddress = input.address;
       let profile: OnvifProfile | undefined;
@@ -400,11 +815,11 @@ export class EdgeRuntime {
         if (!input.username || input.password === undefined) {
           throw new Error('ONVIF connection requires a username and password.');
         }
-        await this.#secrets.set(secretRef, JSON.stringify({
+        secret = JSON.stringify({
           endpoint: input.address,
           username: input.username,
           password: input.password,
-        }));
+        });
         const client = new OnvifClient(input.address, {
           username: input.username,
           password: input.password,
@@ -418,16 +833,23 @@ export class EdgeRuntime {
         sourceAddress = new URL(input.address).origin;
       } else {
         const parsed = new URL(input.address);
+        if (!['rtsp:', 'rtsps:'].includes(parsed.protocol)) {
+          throw new Error('Camera stream URL must use RTSP or RTSPS.');
+        }
         const safeAddress = new URL(input.address);
         safeAddress.username = '';
         safeAddress.password = '';
+        safeAddress.search = '';
+        safeAddress.hash = '';
         sourceAddress = safeAddress.toString();
-        await this.#secrets.set(secretRef, JSON.stringify({
+        secret = JSON.stringify({
           stream_uri: parsed.toString(),
           username: input.username,
           password: input.password,
-        }));
+        });
       }
+
+      requireCurrentBinding();
 
       const camera: EdgeCamera = {
         homeId,
@@ -447,10 +869,38 @@ export class EdgeRuntime {
           : 'Manual RTSP source',
         observedAt: Date.now(),
       };
-      this.#store.upsertCamera(camera);
-      // Binding an edge-owned secret to an already authored camera is local
-      // adapter state. The cloud catalog mutation owns config_revision.
-      this.#event(homeId, 'camera_connected', camera);
+      try {
+        // Immutable references keep the prior camera usable until the catalog
+        // and receipt commit, even if validation, persistence or a rival fails.
+        await this.#secrets.set(secretRef, secret);
+        await this.#store.serializeWorldMutation(homeId, async () => {
+          requireCurrentBinding();
+          this.#store.transaction(() => {
+            if (this.#requiredHome(homeId).lifecycle === 'active') {
+              throw new Error('Switch the property to shadow before changing camera sources.');
+            }
+            this.#store.removeCamera(homeId, cameraId);
+            this.#store.upsertCamera(camera);
+            // Local source binding does not own the cloud configuration revision.
+            this.#event(homeId, 'camera_connected', cameraTelemetry(camera));
+            record(camera);
+          });
+          this.#latestSight.delete(homeId);
+          this.#cancelFallbacks(homeId, cameraId);
+          if (previous) this.#cameraFrames.delete(previous.secretRef);
+          try {
+            if (previous?.secretRef && !this.#store.listHomes().some((home) =>
+              this.#store.cameras(home.id).some((value) => value.secretRef === previous.secretRef))) {
+              await this.#secrets.remove(previous.secretRef);
+            }
+          } catch {
+            // Cleanup cannot turn an already committed binding into a failed request.
+          }
+        });
+      } catch (error) {
+        await this.#secrets.remove(secretRef).catch(() => undefined);
+        throw error;
+      }
       return camera;
     });
   }
@@ -464,14 +914,14 @@ export class EdgeRuntime {
   ): Promise<EdgeCamera> {
     const previous = this.#requiredCamera(homeId, cameraId);
     const camera: EdgeCamera = {
-      ...previous,
+      ...this.#frameTelemetry(previous),
       state,
       ...(diagnostic ? {diagnostic} : {}),
       ...(cloudFallbackActive === undefined ? {} : {cloudFallbackActive}),
       observedAt: Date.now(),
     };
     this.#store.upsertCamera(camera);
-    this.#event(homeId, 'camera_state', camera);
+    this.#event(homeId, 'camera_state', cameraTelemetry(camera));
     return camera;
   }
 
@@ -483,15 +933,17 @@ export class EdgeRuntime {
     forwardWorld: readonly [number, number, number],
     idempotencyKey: string,
     expectedRevision: number,
-    maximumErrorPixels = 3,
+    options: CalibrationOptions = {imageSpace: 'rtmo_640'},
   ): Promise<EdgeCamera> {
-    return await this.#idempotent(idempotencyKey, homeId, async () => {
+    return await this.#store.runCommand(idempotencyKey, homeId,
+      ['camera.calibrate', expectedRevision, cameraId, correspondences, floorY, forwardWorld, options], async (record) => {
       this.#expectRevision(homeId, expectedRevision);
-      const calibration = solvePlanarCalibration(
-        correspondences,
-        floorY,
-        forwardWorld,
-      );
+      const camera = this.#requiredCamera(homeId, cameraId);
+      const authority = this.authorityGeneration;
+      await cameraSecret(camera, this.#secrets);
+      const fit = solvePlanarCalibration(correspondences, floorY, forwardWorld, options);
+      const maximumErrorPixels = 3;
+      const calibration = {...fit, calibrationId: randomUUID(), sourceFingerprint: sourceFingerprint(camera)};
       const reprojectionErrorPixels = calibration.reprojectionErrorPixels;
       if (
         !Number.isFinite(reprojectionErrorPixels) ||
@@ -502,27 +954,43 @@ export class EdgeRuntime {
           `Camera calibration reprojection error must be at most ${maximumErrorPixels} px.`,
         );
       }
-      const previous = this.#requiredCamera(homeId, cameraId);
-      const camera: EdgeCamera = {
-        ...previous,
-        calibrated: true,
-        diagnostic: `Calibration confirmed (${reprojectionErrorPixels.toFixed(2)} px reprojection error)`,
-        observedAt: Date.now(),
-      };
-      this.#store.upsertCalibration(homeId, cameraId, calibration);
-      this.#store.upsertCamera(camera);
-      this.#advanceConfig(homeId);
-      this.#event(homeId, 'camera_calibrated', {
-        cameraId,
-        reprojectionErrorPixels,
+      return this.#store.transaction(() => {
+        this.#expectRevision(homeId, expectedRevision);
+        const previous = this.#requiredCamera(homeId, cameraId);
+        if (authority !== this.authorityGeneration || sourceFingerprint(previous) !== calibration.sourceFingerprint) {
+          throw new Error('Camera source or authority changed during calibration.');
+        }
+        if (this.#requiredHome(homeId).lifecycle === 'active') {
+          throw new Error('Switch the property to shadow before recalibrating a camera.');
+        }
+        const camera: EdgeCamera = {
+          ...previous,
+          calibrated: true,
+          calibrationId: calibration.calibrationId,
+          eyeCalibrated: Boolean(calibration.vertical),
+          sightPolicy: calibration.sightPolicy ?? 'reachable',
+          reprojectionErrorPixels,
+          diagnostic: `Calibration confirmed (${reprojectionErrorPixels.toFixed(2)} px reprojection error)`,
+        };
+        this.#store.upsertCalibration(homeId, cameraId, calibration);
+        this.#store.upsertCamera(camera);
+        this.#advanceConfig(homeId);
+        this.#event(homeId, 'camera_calibrated', {
+          cameraId,
+          eyeCalibrated: camera.eyeCalibrated,
+          reprojectionErrorPixels,
+        });
+        record(camera);
+        this.#latestSight.delete(homeId);
+        return camera;
       });
-      return camera;
     });
   }
 
   calibration(homeId: string, cameraId: string): CameraCalibration | undefined {
-    this.#requiredCamera(homeId, cameraId);
-    return this.#store.calibration(homeId, cameraId);
+    const camera = this.#requiredCamera(homeId, cameraId);
+    const fit = this.#store.calibration(homeId, cameraId);
+    return currentCalibration(camera, fit) ? fit : undefined;
   }
 
   async removeCamera(
@@ -531,15 +999,23 @@ export class EdgeRuntime {
     idempotencyKey: string,
     expectedRevision: number,
   ): Promise<{readonly removed: true}> {
-    return await this.#idempotent(idempotencyKey, homeId, async () => {
+    return await this.#store.runCommand(idempotencyKey, homeId,
+      ['camera.remove', expectedRevision, cameraId], async (record) => this.#store.transaction(() => {
       this.#expectRevision(homeId, expectedRevision);
-      this.#requiredCamera(homeId, cameraId);
+      const previous = this.#requiredCamera(homeId, cameraId);
+      if (this.#requiredHome(homeId).lifecycle === 'active') {
+        throw new Error('Switch the property to shadow before removing a camera.');
+      }
       this.#store.removeCamera(homeId, cameraId);
+      this.#latestSight.delete(homeId);
+      this.#cancelFallbacks(homeId, cameraId);
+      this.#cameraFrames.delete(previous.secretRef);
       this.#advanceConfig(homeId);
       const result = {removed: true as const};
       this.#event(homeId, 'camera_removed', {cameraId});
+      record(result);
       return result;
-    });
+    }));
   }
 
   async setCameraCloudFallback(
@@ -549,12 +1025,14 @@ export class EdgeRuntime {
     idempotencyKey: string,
     expectedRevision: number,
   ): Promise<EdgeCamera> {
-    return await this.#idempotent(idempotencyKey, homeId, async () => {
+    return await this.#store.runCommand(idempotencyKey, homeId,
+      ['camera.cloud_inference', expectedRevision, cameraId, allowed], async (record) => this.#store.transaction(() => {
       this.#expectRevision(homeId, expectedRevision);
       const previous = this.#requiredCamera(homeId, cameraId);
       const camera: EdgeCamera = {
         ...previous,
         cloudFallbackAllowed: allowed,
+        consentRevision: (previous.consentRevision ?? 0) + 1,
         cloudFallbackActive: false,
         observedAt: Date.now(),
       };
@@ -564,8 +1042,11 @@ export class EdgeRuntime {
         cameraId,
         allowed,
       });
+      if (previous.cloudFallbackActive) this.#event(homeId, 'camera_state', cameraTelemetry(camera));
+      record(camera);
+      this.#cancelFallbacks(homeId, cameraId);
       return camera;
-    });
+    }));
   }
 
   async lightCandidates(): Promise<readonly HaLightState[]> {
@@ -581,7 +1062,8 @@ export class EdgeRuntime {
     idempotencyKey: string,
     expectedRevision: number,
   ): Promise<readonly EdgeLight[]> {
-    return await this.#idempotent(idempotencyKey, homeId, async () => {
+    return await this.#store.runCommand(idempotencyKey, homeId,
+      ['light.add', expectedRevision, inputs], async (record) => {
       this.#expectRevision(homeId, expectedRevision);
       if (!this.#homeAssistant) {
         throw new Error('Home Assistant is not configured on this edge.');
@@ -590,8 +1072,10 @@ export class EdgeRuntime {
       const candidates = new Map(
         (await this.#homeAssistant.lightCandidates()).map((state) => [state.entityId, state]),
       );
+      this.#expectRevision(homeId, expectedRevision);
       const existing = this.#store.lights(homeId);
       const existingEntities = new Set(existing.map((light) => light.entityId));
+      const existingIds = new Set(existing.map((light) => light.id));
       const added: EdgeLight[] = [];
       for (const input of inputs) {
         if (existingEntities.has(input.entityId)) {
@@ -599,9 +1083,11 @@ export class EdgeRuntime {
         }
         const state = candidates.get(input.entityId);
         if (!state) throw new Error(`Home Assistant light ${input.entityId} is unavailable.`);
+        const lightId = input.lightId ?? randomUUID();
+        if (existingIds.has(lightId)) throw new Error(`Light ID ${lightId} is already in use.`);
         const light: EdgeLight = {
           homeId,
-          id: input.lightId ?? randomUUID(),
+          id: lightId,
           name: input.name ?? state.name,
           entityId: input.entityId,
           zoneIds: [],
@@ -615,12 +1101,16 @@ export class EdgeRuntime {
           lastReason: 'initialized_from_home_assistant',
           observedAt: state.observedAt,
         };
-        this.#store.upsertLight(light);
         added.push(light);
         existingEntities.add(input.entityId);
+        existingIds.add(light.id);
       }
-      this.#advanceConfig(homeId);
-      this.#event(homeId, 'lights_added', added);
+      this.#store.transaction(() => {
+        for (const light of added) this.#store.upsertLight(light);
+        this.#advanceConfig(homeId);
+        this.#event(homeId, 'lights_added', added);
+        record(added);
+      });
       return added;
     });
   }
@@ -632,7 +1122,8 @@ export class EdgeRuntime {
     idempotencyKey: string,
     expectedRevision: number,
   ): Promise<EdgeLight> {
-    return await this.#idempotent(idempotencyKey, homeId, async () => {
+    return await this.#store.runCommand(idempotencyKey, homeId,
+      ['light.update', expectedRevision, lightId, update], async (record) => this.#store.transaction(() => {
       this.#expectRevision(homeId, expectedRevision);
       const previous = this.#requiredLight(homeId, lightId);
       if (
@@ -650,10 +1141,9 @@ export class EdgeRuntime {
           ? {allowInferredOccupancy: update.allowInferredOccupancy}
           : {}),
         ...(update.managed !== undefined ? {managed: update.managed} : {}),
-        observedAt: Date.now(),
       };
       if (update.zoneIds !== undefined || update.managed === true) {
-        const blockers = this.#lightTopologyBlockers(homeId, light);
+        const blockers = this.#lightTopologyBlockers(light, lightTopology(this.#bindings.get(homeId)));
         if (blockers.length > 0) {
           throw new LightTopologyError(blockers);
         }
@@ -661,11 +1151,15 @@ export class EdgeRuntime {
       if (!light.outside && light.allowInferredOccupancy) {
         throw new Error('Outside inferred occupancy requires outside classification.');
       }
+      if (previous.managed && !light.managed && this.#requiredHome(homeId).lifecycle === 'active') {
+        throw new Error('Switch the property to shadow before unmanaging a fixture.');
+      }
       this.#store.upsertLight(light);
       this.#advanceConfig(homeId);
       this.#event(homeId, 'light_configuration', light);
+      record(light);
       return light;
-    });
+    }));
   }
 
   async setManualMode(
@@ -674,27 +1168,104 @@ export class EdgeRuntime {
     mode: Exclude<LightOverrideMode, 'external_override'>,
     idempotencyKey: string,
   ): Promise<EdgeLight> {
-    return await this.#idempotent(idempotencyKey, homeId, async () => {
-      const previous = this.#requiredLight(homeId, lightId);
-      const desiredOn =
-        mode === 'forced_on'
-          ? true
-          : mode === 'forced_off'
-            ? false
-            : previous.desiredOn;
-      const light: EdgeLight = {
-        ...previous,
-        desiredOn,
-        overrideMode: mode,
-        lastReason: mode === 'auto' ? 'resume_auto' : 'manual_override',
-        observedAt: Date.now(),
-      };
-      this.#store.upsertLight(light);
-      this.#event(homeId, 'light_runtime', light);
-      await this.#core?.mode(light.id, mode);
-      await this.#sendDesiredIfActive(light);
-      return light;
+    parseManualLightMode(mode);
+    return await this.#store.runCommand(idempotencyKey, homeId,
+      ['light.mode', lightId, mode], async (record) => {
+        const previous = this.#requiredLight(homeId, lightId);
+        const core = this.#core;
+        const authority = this.authorityGeneration;
+        const nonce = Symbol();
+        const slot = JSON.stringify([homeId, lightId]);
+        this.#latestMode.set(slot, nonce);
+        try {
+          if (core && (previous.managed || !this.#bindings.has(homeId))) {
+            await core.mode(this.#authoredFixtureId(previous), mode);
+          }
+          const current = this.#requiredLight(homeId, lightId);
+          if (this.#latestMode.get(slot) !== nonce) return current;
+          if (authority !== this.authorityGeneration || this.#stopped ||
+              current.entityId !== previous.entityId || this.#core !== core) {
+            throw new Error('Light binding or authority changed during mode update.');
+          }
+          // Resume Auto waits for the next evaluated frame. Never replay a forced value as Auto.
+          const light: EdgeLight = {
+            ...current,
+            desiredOn: mode === 'auto' ? current.desiredOn : mode === 'forced_on',
+            overrideMode: mode,
+            lastReason: mode === 'auto' ? 'resume_auto' : 'manual_override',
+          };
+          this.#store.transaction(() => {
+            this.#store.upsertLight(light);
+            this.#event(homeId, 'light_runtime', light);
+            record(light);
+          });
+          // Retain attribution for any outstanding forced command. Resume Auto
+          // cannot retry that command before new evidence, but the next frame
+          // may need to compensate for it even if telemetry has not caught up.
+          if (mode !== 'auto') await this.#sendDesiredIfActive(homeId, lightId);
+          return light;
+        } finally {
+          if (this.#latestMode.get(slot) === nonce) this.#latestMode.delete(slot);
+        }
+      });
+  }
+
+  /** Native-frame entry point: owns its transaction and dispatches only after commit. */
+  applyCoreFrame(
+    homeId: string,
+    occupancy: readonly EdgeOccupancy[],
+    demands: readonly ZoneDemand[],
+    checkpoint: unknown,
+    source: CoreFrameSource = 'fresh',
+    session?: symbol,
+  ): void {
+    if (occupancy.some((section) => section.homeId !== homeId)) {
+      throw new Error('Native occupancy frame contains another home.');
+    }
+    const freshEvidence = source === 'fresh';
+    const dispatch = freshEvidence || !this.#awaitingDemand.has(homeId);
+    const prior = this.#idleCheckpoints.get(homeId);
+    // Only a successful commit can establish a new run of empty missing frames.
+    if (prior) this.#idleCheckpoints.delete(homeId);
+    const {updated, idle} = this.#store.transaction(() => {
+      this.#requiredHome(homeId);
+      if (occupancy.length > 0) {
+        const previous = this.#store.occupancyBySection(homeId, occupancy.map((section) => section.sectionId));
+        for (const section of occupancy) {
+          this.#stageOccupancy(section, previous.get(section.sectionId));
+          previous.set(section.sectionId, section);
+        }
+      }
+      const updated = this.#stageZoneDemand(homeId, demands, freshEvidence);
+      const capturedAtMs = source === 'missing' ? emptyCheckpointTime(checkpoint) : undefined;
+      if (capturedAtMs === undefined) {
+        this.#store.saveCoreCheckpoint(homeId, checkpoint);
+        return {updated};
+      }
+      // Staging publishes an event for each occupancy, zone or light change.
+      // Recheck the durable row inside this transaction in case a writer replaced it.
+      const home = this.#requiredHome(homeId);
+      const authority = this.authorityGeneration;
+      if (prior && prior.authority === authority && prior.session === session &&
+          prior.home.eventSequence === home.eventSequence && prior.home.lifecycle === home.lifecycle &&
+          prior.home.worldRevision === home.worldRevision && prior.home.configRevision === home.configRevision &&
+          capturedAtMs >= prior.capturedAtMs && (!dispatch || !updated.lights.length) &&
+          this.#store.matchesCoreCheckpoint(homeId, prior.body, prior.savedAtUnixMs)) {
+        return {updated, idle: prior};
+      }
+      const savedAtUnixMs = Date.now();
+      const body = this.#store.saveCoreCheckpoint(homeId, checkpoint, savedAtUnixMs);
+      return {updated, idle: {home, authority, session, capturedAtMs, savedAtUnixMs, body}};
     });
+    if (idle) this.#idleCheckpoints.set(homeId, idle);
+    const sights = demands.flatMap(demand => demand.sight ? [demand.sight] : []);
+    if (!this.#stopped && sights.length > 0) {
+      this.#latestSight.set(homeId, {worldRevision: this.#requiredHome(homeId).worldRevision,
+        at: monotonicMs(), zones: sights});
+    } else {
+      this.#latestSight.delete(homeId);
+    }
+    if (dispatch) this.#dispatchZoneDemand(homeId, updated);
   }
 
   async applyZoneDemand(
@@ -702,7 +1273,28 @@ export class EdgeRuntime {
     demands: readonly ZoneDemand[],
   ): Promise<readonly EdgeLight[]> {
     this.#requiredHome(homeId);
+    const frame = this.#stageZoneDemand(homeId, demands, true);
+    this.#dispatchZoneDemand(homeId, frame);
+    return frame.lights;
+  }
+
+  #dispatchZoneDemand(homeId: string, {lights, heldOnly}: {
+    lights: readonly EdgeLight[]; heldOnly: ReadonlySet<string>;
+  }): void {
+    // Install the physical gate only after the entire SQLite frame committed.
+    this.#heldOnly.set(homeId, heldOnly);
+    if (this.#stopped || !this.#activeLease || (!lights.length && !this.#awaitingDemand.has(homeId))) return;
+    if (this.#requiredHome(homeId).lifecycle !== 'active') return;
+    this.#awaitingDemand.delete(homeId);
+    for (const light of lights) {
+      // Device acknowledgements must not hold up camera fusion or occupancy time.
+      void this.#sendDesiredIfActive(homeId, light.id).catch(reportRuntimeFailure);
+    }
+  }
+
+  #stageZoneDemand(homeId: string, demands: readonly ZoneDemand[], freshEvidence: boolean) {
     const byZone = new Map(demands.map((demand) => [demand.zoneId, demand]));
+    const previousZones = new Map(this.#store.zones(homeId).map((zone) => [zone.id, zone]));
     for (const demand of demands) {
       const reasons: EdgeZone['reasons'] =
         demand.reason === 'none' ? [] : [demand.reason];
@@ -714,75 +1306,101 @@ export class EdgeRuntime {
         active: demand.active,
         reasons,
       };
-      const previous = this.#store.zones(homeId).find(
-        (candidate) => candidate.id === zone.id,
-      );
-      this.#store.upsertZone(zone);
+      const previous = previousZones.get(zone.id);
       if (
         !previous ||
         previous.transition !== zone.transition ||
         previous.active !== zone.active ||
         previous.reasons.join('\0') !== zone.reasons.join('\0')
       ) {
+        this.#store.upsertZone(zone);
+        previousZones.set(zone.id, zone);
         this.#event(homeId, 'zone_runtime', zone);
       }
     }
     const updated: EdgeLight[] = [];
+    const heldOnly = new Set<string>();
+    const priorHolds = this.#heldOnly.get(homeId);
+    const reconcile = this.#awaitingDemand.has(homeId) && this.#activeLease &&
+      !this.#stopped && this.#requiredHome(homeId).lifecycle === 'active';
     for (const previous of this.#store.lights(homeId)) {
-      if (!previous.managed || previous.overrideMode !== 'auto') continue;
-      const active = previous.zoneIds
-        .map((zoneId) => byZone.get(zoneId))
-        .filter((demand): demand is ZoneDemand => demand !== undefined && demand.active)
-        .filter((demand) =>
-          demand.reason !== 'blind_occupancy' ||
-          !previous.outside ||
-          previous.allowInferredOccupancy,
-        );
-      const desiredOn = active.length > 0;
-      const reason = active.some((demand) => demand.reason === 'direct_visibility')
-        ? 'direct_visibility'
-        : active.some((demand) => demand.reason === 'blind_occupancy')
-          ? 'blind_occupancy'
-          : 'no_active_zone';
-      if (desiredOn === previous.desiredOn && reason === previous.lastReason) continue;
+      if (!previous.managed || previous.overrideMode === 'external_override') continue;
+      if (previous.overrideMode !== 'auto') {
+        if (reconcile) updated.push(previous);
+        continue;
+      }
+      if (!freshEvidence && previous.lastReason === 'resume_auto') continue;
+      let desiredOn = false;
+      let live = false;
+      let reason = 'no_active_zone';
+      for (const zoneId of previous.zoneIds) {
+        const demand = byZone.get(zoneId);
+        if (!demand?.active) continue;
+        if (demand.reason === 'blind_occupancy') {
+          if ((demand.outdoorOccupancy && !previous.outside) ||
+              (previous.outside && !previous.allowInferredOccupancy)) continue;
+          if (reason !== 'direct_visibility') reason = 'blind_occupancy';
+        }
+        desiredOn = true;
+        if (demand.transition !== 'pending_off') live = true;
+        if (demand.reason === 'direct_visibility') reason = 'direct_visibility';
+        if (live && reason === 'direct_visibility') break;
+      }
+      if (desiredOn && !live) heldOnly.add(previous.id);
+      if (desiredOn === previous.desiredOn && reason === previous.lastReason) {
+        if (reconcile || (live && priorHolds?.has(previous.id))) updated.push(previous);
+        continue;
+      }
       const light: EdgeLight = {
         ...previous,
         desiredOn,
         lastReason: reason,
-        observedAt: Date.now(),
       };
       this.#store.upsertLight(light);
       this.#event(homeId, 'light_runtime', light);
       updated.push(light);
-      await this.#sendDesiredIfActive(light);
     }
-    return updated;
+    return {lights: updated, heldOnly};
   }
 
   checkpointOccupancy(value: EdgeOccupancy): EdgeOccupancy {
+    this.#requiredHome(value.homeId);
+    return this.#stageOccupancy(value, this.#store.sectionOccupancy(value.homeId, value.sectionId));
+  }
+
+  #stageOccupancy(value: EdgeOccupancy, previous: EdgeOccupancy | undefined): EdgeOccupancy {
     if (value.count < 0 || !Number.isInteger(value.count)) {
       throw new Error('Occupancy count must be a non-negative integer.');
     }
-    this.#requiredHome(value.homeId);
+    if ((value.uncertainCount !== undefined && (!Number.isSafeInteger(value.uncertainCount) ||
+        value.uncertainCount < 0 || value.uncertainCount > value.count)) ||
+        (value.coverageUncertain !== undefined && typeof value.coverageUncertain !== 'boolean') ||
+        (value.inferredOccupancyEnabled !== undefined && typeof value.inferredOccupancyEnabled !== 'boolean') ||
+        (value.coverage !== undefined && !['covered', 'partial', 'blind'].includes(value.coverage)) ||
+        (value.confidence === 'confirmed' && (value.uncertainCount || value.coverageUncertain))) {
+      throw new Error('Inconsistent section coverage or uncertainty.');
+    }
+    if (previous && previous.name === value.name && previous.count === value.count &&
+        previous.uncertainCount === value.uncertainCount &&
+        previous.coverageUncertain === value.coverageUncertain && previous.coverage === value.coverage &&
+        previous.inferredOccupancyEnabled === value.inferredOccupancyEnabled &&
+        previous.confidence === value.confidence && previous.outdoor === value.outdoor &&
+        previous.lastEvidenceMonotonicMs === value.lastEvidenceMonotonicMs &&
+        previous.expiresMonotonicMs === value.expiresMonotonicMs) return previous;
     this.#store.upsertOccupancy(value);
     this.#event(value.homeId, 'section_occupancy', value);
     return value;
   }
 
-  clearOccupancy(homeId: string, sectionId?: string): void {
+  async clearOccupancy(homeId: string, sectionId?: string): Promise<void> {
     this.#requiredHome(homeId);
     const reconciledSections = sectionId
       ? [sectionId]
       : this.#store.occupancy(homeId).map((value) => value.sectionId);
+    const core = this.#core;
+    if (core) await Promise.all(reconciledSections.map((id) => core.clear(id)));
     this.#store.clearOccupancy(homeId, sectionId);
     this.#event(homeId, 'occupancy_reconciled', {sectionId: sectionId ?? null});
-    if (this.#core) {
-      void Promise.all(
-        reconciledSections.map(async (reconciledSection) => {
-          await this.#core!.clear(reconciledSection);
-        }),
-      );
-    }
   }
 
   async reconcileOccupancy(
@@ -803,25 +1421,52 @@ export class EdgeRuntime {
   }
 
   async observeLightState(state: HaLightState): Promise<void> {
-    for (const home of this.#store.listHomes()) {
-      const light = this.#store.lights(home.id).find(
-        (candidate) => candidate.entityId === state.entityId,
-      );
+    if (this.#stopped) return;
+    if (this.#haBatch && this.listHomes().some(home =>
+      this.#store.lightByEntity(home.id, state.entityId) !== undefined)) {
+      this.#haBatch.touched.add(state.entityId);
+    }
+    if (this.#retryTimers.has(state.entityId)) this.#confirmation?.touched.add(state.entityId);
+    const observation = Symbol();
+    const generation = this.#haGeneration;
+    this.#liveObservations.set(state.entityId, observation);
+    try {
+      await this.#applyLightState(state, () => generation === this.#haGeneration &&
+        this.#liveObservations.get(state.entityId) === observation);
+    } finally {
+      if (this.#liveObservations.get(state.entityId) === observation) {
+        this.#liveObservations.delete(state.entityId);
+      }
+    }
+  }
+
+  async #applyLightState(state: HaLightState, current: () => boolean, readback = false): Promise<void> {
+    for (const home of this.listHomes()) {
+      if (this.#stopped || !current()) return;
+      const light = this.#store.lightByEntity(home.id, state.entityId);
       if (!light) continue;
       const pending = this.#pendingCommands.get(state.entityId);
       const actualOn = state.reportedState === 'on';
-      const commandAcknowledged =
-        pending &&
-        pending.expiresAt >= Date.now() &&
-        state.reportedState !== 'unknown' &&
-        state.reportedState !== 'unavailable' &&
-        actualOn === pending.desiredOn;
-      if (commandAcknowledged) this.#pendingCommands.delete(state.entityId);
+      const known = state.connected && (state.reportedState === 'on' || state.reportedState === 'off');
+      const commanded = pending !== undefined && known &&
+        (actualOn === pending.desiredOn || pending.superseded > 0);
+      if (commanded) {
+        // ON/OFF/ON can all precede the first ON event. Count superseded
+        // transitions without queuing reports. An authoritative readback can
+        // settle the target even when HA coalesced the intervening events.
+        if (actualOn === pending.desiredOn && (readback || pending.superseded < 2)) {
+          this.#clearRetry(state.entityId);
+        } else {
+          pending.superseded -= 1;
+        }
+      }
 
       const external =
         light.managed &&
         light.overrideMode === 'auto' &&
-        !commandAcknowledged &&
+        !commanded &&
+        (light.reportedState === 'on' || light.reportedState === 'off') &&
+        light.reportedState !== state.reportedState &&
         (state.reportedState === 'on' || state.reportedState === 'off') &&
         actualOn !== light.desiredOn;
       const updated: EdgeLight = {
@@ -837,112 +1482,148 @@ export class EdgeRuntime {
           : {}),
         observedAt: state.observedAt,
       };
+      if (external) this.#clearRetry(state.entityId);
       this.#store.upsertLight(updated);
       this.#event(home.id, 'light_runtime', updated);
       if (updated.managed) {
         await this.#core?.reported(
-          updated.id,
+          this.#authoredFixtureId(updated),
           updated.reportedState,
           updated.observedAt,
-          Boolean(commandAcknowledged),
+          commanded,
         );
       }
     }
   }
 
   async reconcileLights(): Promise<void> {
-    if (!this.#homeAssistant) return;
-    const states = await this.#homeAssistant.lightCandidates();
-    for (const state of states) await this.observeLightState(state);
-    for (const home of this.#store.listHomes()) {
-      if (home.lifecycle !== 'active' || !this.#activeLease) continue;
-      for (const light of this.#store.lights(home.id)) {
-        if (light.managed && light.overrideMode !== 'external_override') {
-          await this.#sendDesiredIfActive(light);
+    if (!this.#homeAssistant || this.#stopped) return;
+    this.#haGeneration += 1;
+    const batch = {touched: new Set<string>()};
+    this.#haBatch = batch;
+    const current = () => !this.#stopped && this.#haBatch === batch;
+    try {
+      const states = await this.#homeAssistant.lightCandidates();
+      for (const state of states) {
+        if (!current()) return;
+        await this.#applyLightState(state, () => current() && !batch.touched.has(state.entityId));
+      }
+      await this.#markMissingLights(new Set(states.map(state => state.entityId)), batch);
+      for (const home of this.listHomes()) {
+        if (!current()) return;
+        if (home.lifecycle !== 'active' || !this.#activeLease) continue;
+        for (const light of this.#store.lights(home.id)) {
+          if (!current()) return;
+          if (light.managed && light.overrideMode !== 'external_override') {
+            await this.#sendDesiredIfActive(home.id, light.id);
+          }
         }
       }
+    } finally {
+      if (this.#haBatch === batch) this.#haBatch = undefined;
     }
   }
 
   #requiredHome(homeId: string): EdgeHome {
+    if (!this.acceptsHome(homeId)) throw new Error('The property is not paired with this edge.');
     const home = this.#store.home(homeId);
     if (!home) throw new Error(`Unknown home: ${homeId}`);
     return home;
   }
 
+  async #markMissingLights(
+    present: ReadonlySet<string>,
+    batch: {readonly touched: Set<string>},
+  ): Promise<void> {
+    for (const home of this.listHomes()) {
+      for (const light of this.#store.lights(home.id)) {
+        if (this.#stopped || this.#haBatch !== batch) return;
+        if (present.has(light.entityId) || batch.touched.has(light.entityId) ||
+            (!light.connected && light.reportedState === 'unavailable')) continue;
+        await this.#applyLightState({entityId: light.entityId, name: light.name,
+          reportedState: 'unavailable', connected: false, observedAt: Date.now()},
+        () => this.#haBatch === batch && !batch.touched.has(light.entityId));
+      }
+    }
+  }
+
   #requiredCamera(homeId: string, cameraId: string): EdgeCamera {
-    const camera = this.#store.cameras(homeId).find((value) => value.id === cameraId);
+    if (!this.acceptsHome(homeId)) throw new Error('The property is not paired with this edge.');
+    const camera = this.#store.camera(homeId, cameraId);
     if (!camera) throw new Error(`Unknown camera: ${cameraId}`);
     return camera;
   }
 
   #requiredLight(homeId: string, lightId: string): EdgeLight {
-    const light = this.#store.lights(homeId).find((value) => value.id === lightId);
+    if (!this.acceptsHome(homeId)) throw new Error('The property is not paired with this edge.');
+    const light = this.#store.light(homeId, lightId);
     if (!light) throw new Error(`Unknown light: ${lightId}`);
     return light;
   }
 
-  #fixtureForLight(
-    configuration: ActiveWorldConfiguration,
-    light: EdgeLight,
-  ): ActiveWorldFixture | undefined {
-    return configuration.fixtures.find(
-      (fixture) =>
-        fixture.id === light.id ||
-        fixture.entityBindingId === light.entityId,
-    );
+  #authoredFixtureId(light: EdgeLight): string {
+    const bindings = this.#bindings.get(light.homeId);
+    if (!bindings) return light.id;
+    const fixture = bindings.fixture(light);
+    if (!fixture || fixture.entityBindingId !== light.entityId) {
+      throw new Error('Light does not identify a unique authored fixture.');
+    }
+    return fixture.id;
   }
 
-  #lightTopologyBlockers(homeId: string, light: EdgeLight): string[] {
+  #lightTopologyBlockers(light: EdgeLight, topology: ReturnType<typeof lightTopology>): string[] {
     const blockers = new Set<string>();
-    if (light.managed && light.zoneIds.length === 0) {
-      blockers.add('managed_light_unassigned');
-    }
+    if (light.managed && light.zoneIds.length === 0) blockers.add('managed_light_unassigned');
     if (light.zoneIds.length === 0 && !light.managed) return [...blockers];
-    const configuration = this.#worldConfigurations.get(homeId);
-    if (!configuration) return [...blockers, 'schema_v3_world_required'];
-    const fixture = this.#fixtureForLight(configuration, light);
+    if (!topology) return [...blockers, 'schema_v3_world_required'];
+    const fixture = topology.bindings.fixture(light);
+    if (fixture === null) return [...blockers, 'fixture_binding_ambiguous'];
     if (!fixture) return [...blockers, 'authored_fixture_missing'];
-    if (fixture.entityBindingId !== light.entityId) {
-      blockers.add('fixture_binding_mismatch');
+    if (fixture.entityBindingId !== light.entityId) blockers.add('fixture_binding_mismatch');
+    const assigned = new Set(light.zoneIds);
+    const authored = new Set(fixture.zoneIds);
+    if (light.managed && fixture.zoneIds.some(zoneId => !assigned.has(zoneId))) {
+      blockers.add('fixture_zone_mapping_mismatch');
     }
-    if (light.managed && !fixture.managed) {
-      blockers.add('authored_fixture_unmanaged');
-    }
-    const zones = new Map(
-      configuration.zones.map((zone) => [zone.id, zone]),
-    );
-    for (const zoneId of light.zoneIds) {
-      const zone = zones.get(zoneId);
+    if (light.managed && !fixture.managed) blockers.add('authored_fixture_unmanaged');
+    for (const zoneId of assigned) {
+      const zone = topology.zones.get(zoneId);
       if (!zone) {
         blockers.add('authored_zone_missing');
         continue;
       }
       if (!zone.confirmed) blockers.add('authored_zone_unconfirmed');
-      if (
-        !fixture.zoneIds.includes(zoneId) ||
-        !zone.fixtureIds.includes(fixture.id)
-      ) {
+      if (!authored.has(zoneId) || !zone.fixtureIds.has(fixture.id)) {
         blockers.add('fixture_zone_mapping_mismatch');
       }
-      if (
-        !configuration.sections.some(
-          (section) =>
-            section.id === zone.sectionId && section.confirmed,
-        )
-      ) {
-        blockers.add('zone_section_unconfirmed');
-      }
+      if (!zone.sectionConfirmed) blockers.add('zone_section_unconfirmed');
     }
     return [...blockers];
   }
 
-  #activationBlockers(homeId: string): string[] {
+  activationBlockers(homeId: string): readonly string[] {
+    return this.#activationBlockers(homeId);
+  }
+
+  /** Replacing an active world requires the same evidence and topology as promotion. */
+  assertWorldPublication(homeId: string, candidate?: ActiveWorldConfiguration): void {
+    const home = this.#requiredHome(homeId);
+    if (home.lifecycle !== 'active') return;
+    const blockers = candidate
+      ? this.#activationBlockers(homeId, candidate, false)
+      : ['schema_v3_world_required'];
+    if (blockers.length) throw new ActivationReadinessError(blockers);
+  }
+
+  #activationBlockers(
+    homeId: string,
+    configuration = this.#bindings.get(homeId)?.configuration,
+    requireReview = true,
+  ): string[] {
     const blockers = new Set<string>();
     const home = this.#requiredHome(homeId);
-    if (!this.#activeLease) blockers.add('edge_lease_inactive');
-    if (home.lifecycle !== 'shadow') blockers.add('shadow_review_required');
-    const configuration = this.#worldConfigurations.get(homeId);
+    if (!this.#activeLease || this.#stopped) blockers.add('edge_lease_inactive');
+    if (requireReview && home.lifecycle !== 'shadow') blockers.add('shadow_review_required');
     if (!configuration) {
       blockers.add('schema_v3_world_required');
       return [...blockers].sort();
@@ -954,73 +1635,42 @@ export class EdgeRuntime {
       blockers.add('section_confirmation_incomplete');
     }
     const cameras = this.#store.cameras(homeId);
-    const cameraOperational = (cameraId: string): boolean => {
-      const authored = configuration.cameras.find(
-        (camera) => camera.id === cameraId,
-      );
-      if (!authored || authored.calibration !== 'calibrated') return false;
-      return cameras.some(
-        (camera) =>
-          camera.calibrated &&
-          (camera.id === authored.id ||
-            camera.id === authored.sourceBindingId),
-      );
-    };
-    for (const section of configuration.sections.filter(
-      (candidate) => candidate.occupancyPolicy === 'infer_from_portals',
-    )) {
-      const portals = configuration.portals.filter(
-        (portal) =>
-          portal.fromSectionId === section.id ||
-          portal.toSectionId === section.id,
-      );
-      if (
-        portals.length === 0 ||
-        portals.some(
-          (portal) =>
-            !portal.confirmed ||
-            portal.expectedCameraIds.length === 0 ||
-            portal.expectedCameraIds.some(
-              (cameraId) => !cameraOperational(cameraId),
-            ),
-        )
-      ) {
-        blockers.add('inferred_section_portal_coverage_incomplete');
+    const lights = this.#store.lights(homeId);
+    const bindings = new WorldBindings(configuration);
+    for (const conflict of bindings.conflicts(cameras, lights)) blockers.add(conflict);
+    const operational = new Set<string>();
+    let hasEyeCalibration = false;
+    for (const camera of cameras) {
+      const authored = bindings.camera(camera.id);
+      const fit = this.calibration(homeId, camera.id);
+      if (!fit || authored?.calibration !== 'calibrated') {
+        blockers.add('camera_calibration_incomplete');
+        continue;
       }
+      if (!cameraCredentialsAvailable(camera, this.#secrets)) {
+        blockers.add('camera_credentials_unavailable');
+      }
+      operational.add(authored.id);
+      if (fit.vertical) hasEyeCalibration = true;
     }
-    if (
-      cameras.length === 0 ||
-      cameras.some((camera) => {
-        if (!camera.calibrated) return true;
-        const authored = configuration.cameras.find(
-          (definition) =>
-            definition.id === camera.id ||
-            definition.sourceBindingId === camera.id,
-        );
-        return !authored || authored.calibration !== 'calibrated';
-      })
-    ) {
+    if (cameras.length === 0 || configuration.cameras.some(camera => !operational.has(camera.id))) {
       blockers.add('camera_calibration_incomplete');
     }
-    const lights = this.#store.lights(homeId);
-    for (const light of lights.filter((candidate) => candidate.managed)) {
-      for (const blocker of this.#lightTopologyBlockers(homeId, light)) {
-        blockers.add(blocker);
-      }
+    if (configuration.zones.length > 0 && !hasEyeCalibration) blockers.add('eye_calibration_required');
+    if (!inferredSectionsCovered(configuration, operational)) {
+      blockers.add('inferred_section_portal_coverage_incomplete');
     }
-    if (
-      configuration.fixtures
-        .filter((fixture) => fixture.managed)
-        .some(
-          (fixture) =>
-            !lights.some(
-              (light) =>
-                light.managed &&
-                (light.id === fixture.id ||
-                  light.entityId === fixture.entityBindingId),
-            ),
-        )
-    ) {
+    const selected = new Set<string>();
+    const topology = lightTopology(bindings);
+    for (const light of lights) {
+      if (!light.managed) continue;
+      if (!light.connected || (light.reportedState !== 'on' && light.reportedState !== 'off') ||
+          !this.#homeAssistant?.connected) blockers.add('managed_fixture_unavailable');
+      for (const blocker of this.#lightTopologyBlockers(light, topology)) blockers.add(blocker);
+      const fixture = bindings.fixture(light);
+      if (fixture?.entityBindingId === light.entityId) selected.add(fixture.id);
+    }
+    if (configuration.fixtures.some(fixture => fixture.managed && !selected.has(fixture.id))) {
       blockers.add('managed_fixture_not_selected');
     }
     return [...blockers].sort();
@@ -1040,89 +1690,131 @@ export class EdgeRuntime {
 
   #event(homeId: string, kind: string, value: unknown): void {
     this.#store.appendEvent(homeId, kind, value);
-    this.#cloud?.notifyOutbox();
+    // Any enclosing synchronous transaction must settle before its events leave.
+    queueMicrotask(() => this.#cloud?.notifyOutbox());
   }
 
-  async #sendDesiredIfActive(light: EdgeLight): Promise<void> {
-    const home = this.#requiredHome(light.homeId);
+  async #sendDesiredIfActive(homeId: string, lightId: string): Promise<void> {
+    if (this.#stopped) return;
+    const home = this.#store.home(homeId);
+    const light = this.#store.light(homeId, lightId);
+    if (!home || !light || !this.acceptsHome(homeId) || this.authorityReleased) return;
     if (
       home.lifecycle !== 'active' ||
       !this.#activeLease ||
       !light.managed ||
-      light.overrideMode === 'external_override'
+      light.overrideMode === 'external_override' ||
+      (light.overrideMode === 'auto' &&
+        (this.#awaitingDemand.has(homeId) || light.lastReason === 'resume_auto' ||
+          (light.desiredOn && this.#heldOnly.get(homeId)?.has(lightId))))
     ) {
       return;
     }
-    if (
+    const pending = this.#pendingCommands.get(light.entityId);
+    const reversed = pending !== undefined && pending.desiredOn !== light.desiredOn;
+    if (!pending && (
       (light.reportedState === 'on' && light.desiredOn) ||
       (light.reportedState === 'off' && !light.desiredOn)
-    ) {
+    )) {
       return;
     }
     if (!this.#homeAssistant?.connected) return;
-    const pending = this.#pendingCommands.get(light.entityId);
-    if (
-      pending &&
-      pending.desiredOn === light.desiredOn &&
-      pending.expiresAt >= Date.now()
-    ) {
-      return;
-    }
-    this.#pendingCommands.set(light.entityId, {
+    if (pending && !reversed && !pending.retryDue) return;
+    if (reversed) this.#clearRetry(light.entityId);
+    const command = {
       desiredOn: light.desiredOn,
-      expiresAt: Date.now() + 5000,
-    });
+      superseded: (pending?.superseded ?? 0) + Number(reversed),
+      retryDue: false,
+    };
+    this.#pendingCommands.set(light.entityId, command);
     try {
       await this.#homeAssistant.setLight(light.entityId, light.desiredOn);
-      this.#commandAttempts.delete(light.entityId);
-      const retry = this.#retryTimers.get(light.entityId);
-      if (retry) clearTimeout(retry);
-      this.#retryTimers.delete(light.entityId);
+      if (this.#pendingCommands.get(light.entityId) !== command) return;
+      // A service receipt acknowledges transport, not the physical lamp. Keep one
+      // deadline per outstanding request until a matching observation arrives.
+      this.#retryLight(light, true);
     } catch (error) {
+      if (this.#pendingCommands.get(light.entityId) !== command) return;
       this.#pendingCommands.delete(light.entityId);
+      const current = this.#store.light(homeId, lightId);
+      if (!current || current.entityId !== light.entityId ||
+          current.desiredOn !== light.desiredOn || current.overrideMode === 'external_override') return;
       const unavailable: EdgeLight = {
-        ...light,
+        ...current,
         connected: false,
         reportedState: 'unavailable',
-        observedAt: Date.now(),
       };
       this.#store.upsertLight(unavailable);
       this.#event(light.homeId, 'light_runtime', unavailable);
-      const attempt = (this.#commandAttempts.get(light.entityId) ?? 0) + 1;
-      this.#commandAttempts.set(light.entityId, attempt);
-      const delay = Math.min(30_000, 500 * (2 ** Math.min(attempt, 6)));
-      const prior = this.#retryTimers.get(light.entityId);
-      if (prior) clearTimeout(prior);
-      this.#retryTimers.set(light.entityId, setTimeout(() => {
-        this.#retryTimers.delete(light.entityId);
-        const current = this.#store.lights(light.homeId).find(
-          (candidate) => candidate.id === light.id,
-        );
-        if (
-          current &&
-          current.desiredOn === light.desiredOn &&
-          current.overrideMode !== 'external_override'
-        ) {
-          void this.#sendDesiredIfActive(current);
-        }
-      }, delay));
+      this.#retryLight(light, false);
     }
   }
 
-  async #idempotent<T>(
-    key: string,
-    homeId: string,
-    operation: () => Promise<T>,
-  ): Promise<T> {
-    if (!/^[a-zA-Z0-9._:-]{8,200}$/u.test(key)) {
-      throw new Error('A valid idempotency key is required.');
-    }
-    const previous = this.#store.commandResult(key);
-    if (previous !== undefined) return JSON.parse(previous) as T;
-    const result = await operation();
-    this.#store.recordCommand(key, homeId, result);
-    return result;
+  #clearRetry(entityId: string): void {
+    this.#pendingCommands.delete(entityId);
+    this.#commandAttempts.delete(entityId);
+    clearTimeout(this.#retryTimers.get(entityId));
+    this.#retryTimers.delete(entityId);
   }
+
+  async #confirmOrRetry(light: EdgeLight, delivered: boolean, timer: NodeJS.Timeout): Promise<void> {
+    const ownsDeadline = () => this.#retryTimers.get(light.entityId) === timer;
+    if (!ownsDeadline()) return;
+    if (delivered && this.#homeAssistant?.connected) {
+      // A lost state_changed notification is common across HA reconnects. Share
+      // one bounded read across lamps whose confirmation deadlines overlap.
+      const generation = this.#haGeneration;
+      if (this.#confirmation?.generation !== generation) {
+        const read = this.#homeAssistant.lightCandidates()
+          .then(states => new Map(states.map(state => [state.entityId, state])))
+          .catch(() => undefined);
+        this.#confirmation = {generation, read, touched: new Set()};
+      }
+      const batch = this.#confirmation;
+      const state = (await batch.read)?.get(light.entityId);
+      if (this.#confirmation === batch) this.#confirmation = undefined;
+      if (!ownsDeadline()) return;
+      if (generation === this.#haGeneration && !batch.touched.has(light.entityId) &&
+          state?.connected && (state.reportedState === (light.desiredOn ? 'on' : 'off') ||
+            this.#pendingCommands.get(light.entityId)?.superseded)) {
+        await this.#applyLightState(state, ownsDeadline, true).catch(reportRuntimeFailure);
+        if (!ownsDeadline()) return;
+      }
+    }
+    this.#retryTimers.delete(light.entityId);
+    const current = this.#store.light(light.homeId, light.id);
+    if (!current || current.entityId !== light.entityId || current.desiredOn !== light.desiredOn ||
+        current.overrideMode === 'external_override' || !current.managed) {
+      this.#clearRetry(light.entityId);
+      return;
+    }
+    // Preserve attribution while disconnected or waiting for fresh demand.
+    // A cached pre-command value cannot confirm a delivered reversal.
+    const pending = this.#pendingCommands.get(light.entityId);
+    if (pending) pending.retryDue = true;
+    await this.#sendDesiredIfActive(light.homeId, light.id);
+  }
+
+  #retryLight(light: EdgeLight, delivered: boolean): void {
+    const attempt = (this.#commandAttempts.get(light.entityId) ?? 0) + 1;
+    this.#commandAttempts.set(light.entityId, attempt);
+    const delay = Math.min(30_000, (delivered ? 5_000 : 1_000) * 2 ** Math.min(attempt - 1, 5));
+    clearTimeout(this.#retryTimers.get(light.entityId));
+    const timer = setTimeout(() => {
+      void this.#confirmOrRetry(light, delivered, timer).catch(reportRuntimeFailure);
+    }, delay);
+    timer.unref();
+    this.#retryTimers.set(light.entityId, timer);
+  }
+
+}
+
+function monotonicMs(): number {
+  return Number(process.hrtime.bigint() / 1_000_000n);
+}
+
+function reportRuntimeFailure(): void {
+  process.stderr.write('[edge-runtime] Background device update failed.\n');
 }
 
 export class RevisionConflictError extends Error {
@@ -1185,14 +1877,6 @@ function wireString(
   if (typeof result === 'string' && result.length > 0) return result;
   if (fallback !== undefined) return fallback;
   throw new Error(`${key} is required in the synchronized catalog.`);
-}
-
-function wireOptionalString(
-  value: Record<string, unknown>,
-  key: string,
-): string | undefined {
-  const result = value[key];
-  return typeof result === 'string' && result.length > 0 ? result : undefined;
 }
 
 function wireNumber(

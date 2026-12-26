@@ -106,15 +106,15 @@ services:
       LUMEN_E2E_WORKER_SECRET: rollout-only-worker-secret-0db23c9c52a44d79
       LUMEN_E2E_STATE_KEY_FILE: /run/secrets/rollout_state_key
       LUMEN_E2E_STATE_PATH: /state/rollout-state.json
-      LUMEN_E2E_DESKTOP_SESSION_PATH: /state/desktop-session.json
+      LUMEN_E2E_CLI_SESSION_PATH: /state/cli-session.json
     secrets:
       - rollout_state_key
     volumes:
-      - ./.runtime:/state
+      - "./.runtime/project-${COMPOSE_PROJECT_NAME:-lumensight-rollout-e2e}:/state"
 
 secrets:
   rollout_state_key:
-    file: ./.runtime/state.key
+    file: "./.runtime/project-${COMPOSE_PROJECT_NAME:-lumensight-rollout-e2e}/state.key"
 
 volumes:
   postgres-data:

@@ -3,6 +3,9 @@
 
 #if defined(LUMEN_ENABLE_VULKAN_EDITOR) && LUMEN_ENABLE_VULKAN_EDITOR
 
+#include "detail/box_topology.hpp"
+#include "detail/environment.hpp"
+
 #define VK_NO_PROTOTYPES
 #define VOLK_NAMESPACE
 #define VOLK_IMPLEMENTATION
@@ -35,6 +38,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -86,7 +90,7 @@ constexpr std::uint64_t kFenceTimeoutNs =
     }
 }
 
-[[nodiscard]] bool failed(
+[[nodiscard]] bool vkFailed(
     VkResult result,
     std::string_view operation,
     std::string& error) {
@@ -346,7 +350,7 @@ struct FrameResources {
     bool timestampSubmitted{};
     BufferResource staging;
     BufferResource vertices;
-    std::uint64_t uploadedBatchVersion{};
+    UploadedBatch uploaded;
 };
 
 struct SwapImageResources {
@@ -354,6 +358,7 @@ struct SwapImageResources {
     VkImageView swapView{VK_NULL_HANDLE};
     ImageResource worldColor;
     ImageResource worldResolve;
+    RenderedWorld renderedWorld;
     ImageResource depth;
     VkFramebuffer worldFramebuffer{VK_NULL_HANDLE};
     VkFramebuffer compositeFramebuffer{VK_NULL_HANDLE};
@@ -420,6 +425,7 @@ private:
     bool sdlVulkanLoaded_{};
     bool validationEnabled_{};
     bool deviceLost_{};
+    bool frameFailed_{};
     bool minimized_{};
 
     VkInstance instance_{VK_NULL_HANDLE};
@@ -454,6 +460,8 @@ private:
     VkPipeline trianglePipeline_{VK_NULL_HANDLE};
     VkPipeline translucentTrianglePipeline_{VK_NULL_HANDLE};
     VkPipeline linePipeline_{VK_NULL_HANDLE};
+    VkPipeline voxelFacePipeline_{VK_NULL_HANDLE};
+    VkPipeline voxelEdgePipeline_{VK_NULL_HANDLE};
     VkPipeline compositePipeline_{VK_NULL_HANDLE};
     VkFormat pipelineFormat_{VK_FORMAT_UNDEFINED};
     VkSampleCountFlagBits pipelineSamples_{
@@ -465,6 +473,22 @@ private:
     std::size_t currentFrame_{};
     std::uint64_t allocationCount_{};
     std::chrono::steady_clock::time_point lastPresentedAt_{};
+
+    [[nodiscard]] bool failed(
+        VkResult result, std::string_view operation, std::string& error) {
+        if (result == VK_ERROR_DEVICE_LOST) deviceLost_ = true;
+        return vkFailed(result, operation, error);
+    }
+
+    [[nodiscard]] EditorFrameReport frameError(
+        std::string error, bool rendered = false) {
+        frameFailed_ = true;
+        return {
+            deviceLost_ ? EditorFrameOutcome::DeviceLost
+                        : EditorFrameOutcome::Error,
+            rendered, false, true, std::move(error),
+        };
+    }
 
     [[nodiscard]] bool createInstance(std::string& error);
     [[nodiscard]] bool createSurface(std::string& error);
@@ -506,6 +530,10 @@ private:
         const EditorRenderFrame& frame,
         VkCommandBuffer commandBuffer,
         std::string& error);
+    [[nodiscard]] std::uint64_t recordWorld(
+        const FrameResources& resources,
+        std::uint32_t imageIndex,
+        const EditorRenderFrame& frame);
     [[nodiscard]] bool recordCommands(
         FrameResources& resources,
         std::uint32_t imageIndex,
@@ -1520,7 +1548,7 @@ bool VulkanState::createRenderPasses(std::string& error) {
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_ACCESS_SHADER_READ_BIT,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            VK_DEPENDENCY_BY_REGION_BIT,
+            0,
         },
         {
             0,
@@ -1529,7 +1557,10 @@ bool VulkanState::createRenderPasses(std::string& error) {
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             VK_ACCESS_SHADER_READ_BIT,
-            VK_DEPENDENCY_BY_REGION_BIT,
+            // The composite pass samples scaled/translated texels, including
+            // linear-filter neighbors, rather than matching framebuffer pixels.
+            // Make all world attachment writes visible before those reads.
+            0,
         },
     }};
 
@@ -1794,36 +1825,29 @@ bool VulkanState::createPipelines(std::string& error) {
         };
 
     VkShaderModule worldVertex = VK_NULL_HANDLE;
+    VkShaderModule voxelVertex = VK_NULL_HANDLE;
     VkShaderModule worldFragment = VK_NULL_HANDLE;
     VkShaderModule compositeVertex = VK_NULL_HANDLE;
     VkShaderModule compositeFragment = VK_NULL_HANDLE;
-    const auto destroyModules = [&]() {
-        if (worldVertex) {
-            vkDestroyShaderModule(
-                device_, worldVertex, nullptr);
+    struct ModuleCleanup {
+        VkDevice device;
+        std::array<VkShaderModule*, 5> modules;
+        ~ModuleCleanup() {
+            for (const VkShaderModule* module : modules) {
+                if (*module) vkDestroyShaderModule(device, *module, nullptr);
+            }
         }
-        if (worldFragment) {
-            vkDestroyShaderModule(
-                device_, worldFragment, nullptr);
-        }
-        if (compositeVertex) {
-            vkDestroyShaderModule(
-                device_, compositeVertex, nullptr);
-        }
-        if (compositeFragment) {
-            vkDestroyShaderModule(
-                device_, compositeFragment, nullptr);
-        }
-    };
+    } cleanup{device_, {&worldVertex, &voxelVertex, &worldFragment,
+                       &compositeVertex, &compositeFragment}};
 
     if (!makeShader("editor_world.vert.spv", worldVertex)
+        || !makeShader("editor_voxel.vert.spv", voxelVertex)
         || !makeShader("editor_world.frag.spv", worldFragment)
         || !makeShader(
             "editor_composite.vert.spv", compositeVertex)
         || !makeShader(
             "editor_composite.frag.spv",
             compositeFragment)) {
-        destroyModules();
         return false;
     }
 
@@ -1836,7 +1860,7 @@ bool VulkanState::createPipelines(std::string& error) {
             result.pName = "main";
             return result;
         };
-    const std::array<VkPipelineShaderStageCreateInfo, 2>
+    std::array<VkPipelineShaderStageCreateInfo, 2>
         worldStages{{
             shaderStage(
                 VK_SHADER_STAGE_VERTEX_BIT, worldVertex),
@@ -1974,7 +1998,31 @@ bool VulkanState::createPipelines(std::string& error) {
             false,
             true,
             linePipeline_)) {
-        destroyModules();
+        return false;
+    }
+
+    // Each instance supplies the eight shared corners and two packed
+    // color vectors. The shader uses the vertex index for fixed box topology.
+    worldStages[0].module = voxelVertex;
+    binding.stride = sizeof(EditorVoxelInstance);
+    binding.inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+    std::array<VkVertexInputAttributeDescription, 10> instanceAttributes{};
+    for (std::uint32_t i = 0; i < 8; ++i) {
+        instanceAttributes[i] = {
+            i, 0, VK_FORMAT_R32G32B32_SFLOAT,
+            static_cast<std::uint32_t>(offsetof(EditorVoxelInstance, corners) + i * 3 * sizeof(float)),
+        };
+    }
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        instanceAttributes[i + 8] = {
+            i + 8, 0, VK_FORMAT_R32G32B32A32_UINT,
+            static_cast<std::uint32_t>(offsetof(EditorVoxelInstance, colors) + i * 4 * sizeof(std::uint32_t)),
+        };
+    }
+    vertexInput.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(instanceAttributes.size());
+    vertexInput.pVertexAttributeDescriptions = instanceAttributes.data();
+    if (!makeWorldPipeline(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true, false, voxelFacePipeline_)
+        || !makeWorldPipeline(VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, true, voxelEdgePipeline_)) {
         return false;
     }
 
@@ -2023,7 +2071,6 @@ bool VulkanState::createPipelines(std::string& error) {
             &compositePipeline_),
         "Unable to create Vulkan composite pipeline",
         error);
-    destroyModules();
     return compositeCreated;
 }
 
@@ -2162,7 +2209,7 @@ bool VulkanState::growFrameBuffers(
     vertexInfo.size = capacity;
     vertexInfo.usage =
         VK_BUFFER_USAGE_TRANSFER_DST_BIT
-        | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
     vertexInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VmaAllocationCreateInfo vertexAllocation{};
     vertexAllocation.usage =
@@ -2188,7 +2235,7 @@ bool VulkanState::growFrameBuffers(
     destroyBuffer(frame.vertices);
     frame.staging = newStaging;
     frame.vertices = newVertices;
-    frame.uploadedBatchVersion = 0;
+    frame.uploaded = {};
     status_.allocationCount = allocationCount_;
     return true;
 }
@@ -2198,29 +2245,32 @@ bool VulkanState::uploadRequired(
     const EditorRenderFrame& frame,
     VkCommandBuffer commandBuffer,
     std::string& error) {
-    const bool needsUpload =
-        frame.batchVersion == 0
-        || frame.batchVersion
-            != resources.uploadedBatchVersion;
-    if (!needsUpload) return true;
+    if (resources.uploaded.matches(frame)) return true;
 
-    const std::uint64_t vertexCount = frame.vertexCount();
-    if (vertexCount
-        > std::numeric_limits<VkDeviceSize>::max()
-            / sizeof(EditorRenderVertex)) {
+    const VkDeviceSize bytes = frame.uploadBytes();
+    if (bytes > std::numeric_limits<std::size_t>::max()
+        || bytes == std::numeric_limits<VkDeviceSize>::max()) {
         error = "Editor vertex batch is too large";
         return false;
     }
-    const VkDeviceSize bytes =
-        static_cast<VkDeviceSize>(vertexCount)
-        * sizeof(EditorRenderVertex);
     if (bytes != 0) {
         if (!growFrameBuffers(resources, bytes, error)) {
             return false;
         }
-        auto* destination =
-            static_cast<EditorRenderVertex*>(
-                resources.staging.mapped);
+        // Growth replaces both buffers and invalidates the slot. Decide
+        // which bytes survive only after the allocation has succeeded.
+        const VkDeviceSize offset = resources.uploaded.retainedVoxelBytes(frame);
+        if (offset == bytes) return true;
+        const VkDeviceSize changed = bytes - offset;
+        auto* mapped = static_cast<std::byte*>(resources.staging.mapped);
+        if (frame.voxelCount() != 0 && !offset) {
+            std::memcpy(mapped, detail::voxelIndices.data(), sizeof(detail::voxelIndices));
+            mapped += sizeof(detail::voxelIndices);
+            const auto instanceBytes = frame.voxelCount() * sizeof(EditorVoxelInstance);
+            std::memcpy(mapped, frame.voxelInstances->data(), instanceBytes);
+            mapped += instanceBytes;
+        }
+        auto* destination = reinterpret_cast<EditorRenderVertex*>(mapped);
         if (!frame.triangles.empty()) {
             std::memcpy(
                 destination,
@@ -2249,13 +2299,13 @@ bool VulkanState::uploadRequired(
                     allocator_,
                     resources.staging.allocation,
                     0,
-                    bytes),
+                    changed),
                 "Unable to flush Vulkan staging memory",
                 error)) {
             return false;
         }
 
-        const VkBufferCopy copy{0, 0, bytes};
+        const VkBufferCopy copy{0, offset, changed};
         vkCmdCopyBuffer(
             commandBuffer,
             resources.staging.buffer,
@@ -2266,14 +2316,14 @@ bool VulkanState::uploadRequired(
             VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask =
-            VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+            VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
         barrier.srcQueueFamilyIndex =
             VK_QUEUE_FAMILY_IGNORED;
         barrier.dstQueueFamilyIndex =
             VK_QUEUE_FAMILY_IGNORED;
         barrier.buffer = resources.vertices.buffer;
-        barrier.offset = 0;
-        barrier.size = bytes;
+        barrier.offset = offset;
+        barrier.size = changed;
         vkCmdPipelineBarrier(
             commandBuffer,
             VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -2284,48 +2334,13 @@ bool VulkanState::uploadRequired(
             0, nullptr);
     }
 
-    resources.uploadedBatchVersion = frame.batchVersion;
-    status_.uploadBytes += bytes;
-    status_.uploadedVertices += vertexCount;
     return true;
 }
 
-bool VulkanState::recordCommands(
-    FrameResources& resources,
+std::uint64_t VulkanState::recordWorld(
+    const FrameResources& resources,
     std::uint32_t imageIndex,
-    const EditorRenderFrame& frame,
-    EditorOverlayRecorder overlayRecorder,
-    void* overlayUserData,
-    std::string& error) {
-    VkCommandBufferBeginInfo beginInfo{
-        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (failed(
-            vkBeginCommandBuffer(
-                resources.commandBuffer, &beginInfo),
-            "Unable to begin Vulkan command recording",
-            error)) {
-        return false;
-    }
-    if (resources.timestampQueries) {
-        vkCmdResetQueryPool(
-            resources.commandBuffer,
-            resources.timestampQueries,
-            0, 2);
-        vkCmdWriteTimestamp(
-            resources.commandBuffer,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            resources.timestampQueries,
-            0);
-    }
-
-    if (!uploadRequired(
-            resources, frame,
-            resources.commandBuffer, error)) {
-        vkEndCommandBuffer(resources.commandBuffer);
-        return false;
-    }
-
+    const EditorRenderFrame& frame) {
     std::array<VkClearValue, 2> worldClear{};
     worldClear[0].color.float32[0] = frame.clearRed;
     worldClear[0].color.float32[1] = frame.clearGreen;
@@ -2373,15 +2388,23 @@ bool VulkanState::recordCommands(
         sizeof(projection),
         projection.data());
 
-    const VkDeviceSize vertexOffset = 0;
-    if (frame.vertexCount() != 0) {
-        vkCmdBindVertexBuffers(
-            resources.commandBuffer,
-            0, 1,
-            &resources.vertices.buffer,
-            &vertexOffset);
-    }
+    const auto instances = static_cast<std::uint32_t>(frame.voxelCount());
+    const VkDeviceSize instanceOffset = instances ? sizeof(detail::voxelIndices) : 0;
+    const VkDeviceSize vertexOffset = frame.voxelBytes();
+    const auto bind = [&](VkDeviceSize offset) {
+        vkCmdBindVertexBuffers(resources.commandBuffer, 0, 1, &resources.vertices.buffer, &offset);
+    };
     std::uint64_t drawCalls = 0;
+    if (instances != 0) {
+        vkCmdBindIndexBuffer(resources.commandBuffer, resources.vertices.buffer, 0, VK_INDEX_TYPE_UINT16);
+        bind(instanceOffset);
+        vkCmdBindPipeline(resources.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, voxelFacePipeline_);
+        vkCmdDrawIndexed(resources.commandBuffer, 36, instances, 0, 0, 0);
+        ++drawCalls;
+    }
+    if (!frame.triangles.empty() || !frame.translucentTriangles.empty() || !frame.lines.empty()) {
+        bind(vertexOffset);
+    }
     if (!frame.triangles.empty()) {
         vkCmdBindPipeline(
             resources.commandBuffer,
@@ -2409,22 +2432,76 @@ bool VulkanState::recordCommands(
             0);
         ++drawCalls;
     }
-    if (!frame.lines.empty()) {
-        vkCmdBindPipeline(
-            resources.commandBuffer,
-            VK_PIPELINE_BIND_POINT_GRAPHICS,
-            linePipeline_);
-        vkCmdDraw(
-            resources.commandBuffer,
-            static_cast<std::uint32_t>(frame.lines.size()),
-            1,
-            static_cast<std::uint32_t>(
-                frame.triangles.size()
-                + frame.translucentTriangles.size()),
-            0);
+    const auto drawLines = [&](std::size_t start, std::size_t count) {
+        if (count == 0) return;
+        vkCmdBindPipeline(resources.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, linePipeline_);
+        const auto first = frame.triangles.size() + frame.translucentTriangles.size() + start;
+        vkCmdDraw(resources.commandBuffer, static_cast<std::uint32_t>(count), 1,
+                  static_cast<std::uint32_t>(first), 0);
         ++drawCalls;
+    };
+    if (instances != 0) {
+        // Preserve blending order between the grid, voxel edges and authored lines.
+        drawLines(0, frame.gridVertices);
+        bind(instanceOffset);
+        vkCmdBindPipeline(resources.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, voxelEdgePipeline_);
+        vkCmdDrawIndexed(resources.commandBuffer, 24, instances, 36, 0, 0);
+        ++drawCalls;
+        if (frame.gridVertices < frame.lines.size()) {
+            bind(vertexOffset);
+            drawLines(frame.gridVertices, frame.lines.size() - frame.gridVertices);
+        }
+    } else {
+        drawLines(0, frame.lines.size());
     }
     vkCmdEndRenderPass(resources.commandBuffer);
+    return drawCalls;
+}
+
+bool VulkanState::recordCommands(
+    FrameResources& resources,
+    std::uint32_t imageIndex,
+    const EditorRenderFrame& frame,
+    EditorOverlayRecorder overlayRecorder,
+    void* overlayUserData,
+    std::string& error) {
+    VkCommandBufferBeginInfo beginInfo{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (failed(
+            vkBeginCommandBuffer(
+                resources.commandBuffer, &beginInfo),
+            "Unable to begin Vulkan command recording",
+            error)) {
+        return false;
+    }
+    if (resources.timestampQueries) {
+        vkCmdResetQueryPool(
+            resources.commandBuffer,
+            resources.timestampQueries,
+            0, 2);
+        vkCmdWriteTimestamp(
+            resources.commandBuffer,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            resources.timestampQueries,
+            0);
+    }
+
+    if (!uploadRequired(
+            resources, frame,
+            resources.commandBuffer, error)) {
+        vkEndCommandBuffer(resources.commandBuffer);
+        return false;
+    }
+
+    // Reacquisition and the image fence protect this stored attachment.
+    // Its last world pass made the result visible to subsequent shader reads.
+    // The swap-chain composite and UI overlay are still recorded every time.
+    std::uint64_t drawCalls = 0;
+    if (!swapImages_[imageIndex].renderedWorld.matches(
+            frame, worldExtent_.width, worldExtent_.height)) {
+        drawCalls = recordWorld(resources, imageIndex, frame);
+    }
 
     VkClearValue compositeClear{};
     compositeClear.color.float32[0] = frame.clearRed;
@@ -2511,17 +2588,8 @@ bool VulkanState::recordCommands(
 EditorFrameReport VulkanState::frameFailure(
     VkResult result,
     std::string operation) {
-    const bool lost = result == VK_ERROR_DEVICE_LOST;
-    if (lost) deviceLost_ = true;
-    return {
-        lost
-            ? EditorFrameOutcome::DeviceLost
-            : EditorFrameOutcome::Error,
-        false,
-        false,
-        lost,
-        std::move(operation) + ": " + vkResultName(result),
-    };
+    if (result == VK_ERROR_DEVICE_LOST) deviceLost_ = true;
+    return frameError(std::move(operation) + ": " + vkResultName(result));
 }
 
 EditorFrameReport VulkanState::render(
@@ -2536,7 +2604,14 @@ EditorFrameReport VulkanState::render(
             "Vulkan device is lost; recovery is required",
         };
     }
-    if (!frame.valid()) {
+    if (frameFailed_) {
+        return {
+            EditorFrameOutcome::Error,
+            false, false, true,
+            "Vulkan frame failed; renderer replacement is required",
+        };
+    }
+    if (!frames_[currentFrame_].uploaded.valid(frame)) {
         return {
             EditorFrameOutcome::Error,
             false, false, false,
@@ -2584,11 +2659,7 @@ EditorFrameReport VulkanState::render(
         minimized_ = false;
         std::string resizeError;
         if (!recreateSwapchain(resizeError)) {
-            return {
-                EditorFrameOutcome::Error,
-                false, false, true,
-                std::move(resizeError),
-            };
+            return frameError(std::move(resizeError));
         }
     }
 
@@ -2632,11 +2703,7 @@ EditorFrameReport VulkanState::render(
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
         std::string recreateError;
         if (!recreateSwapchain(recreateError)) {
-            return {
-                EditorFrameOutcome::Error,
-                false, false, true,
-                std::move(recreateError),
-            };
+            return frameError(std::move(recreateError));
         }
         return {
             EditorFrameOutcome::Reconfigured,
@@ -2647,11 +2714,7 @@ EditorFrameReport VulkanState::render(
     if (result == VK_ERROR_SURFACE_LOST_KHR) {
         std::string surfaceError;
         if (!recreateSurfaceAndSwapchain(surfaceError)) {
-            return {
-                EditorFrameOutcome::Error,
-                false, false, true,
-                std::move(surfaceError),
-            };
+            return frameError(std::move(surfaceError));
         }
         return {
             EditorFrameOutcome::Reconfigured,
@@ -2665,11 +2728,7 @@ EditorFrameReport VulkanState::render(
             result, "Unable to acquire Vulkan swap-chain image");
     }
     if (imageIndex >= swapImages_.size()) {
-        return {
-            EditorFrameOutcome::Error,
-            false, false, true,
-            "Vulkan returned an invalid swap-chain image",
-        };
+        return frameError("Vulkan returned an invalid swap-chain image");
     }
 
     if (imageInFlight_[imageIndex]
@@ -2695,11 +2754,7 @@ EditorFrameReport VulkanState::render(
             resources, imageIndex, frame,
             overlayRecorder, overlayUserData,
             recordError)) {
-        return {
-            EditorFrameOutcome::Error,
-            false, false, true,
-            std::move(recordError),
-        };
+        return frameError(std::move(recordError));
     }
 
     result = vkResetFences(device_, 1, &resources.fence);
@@ -2723,13 +2778,23 @@ EditorFrameReport VulkanState::render(
     result = vkQueueSubmit(
         queue_, 1, &submitInfo, resources.fence);
     if (result != VK_SUCCESS) {
-        // A failed submit leaves the reset fence unsignalled. Device recovery
-        // must replace this state instead of trying to reuse the frame.
-        deviceLost_ = true;
+        // A failed submit leaves the reset fence unsignalled. Stop frame reuse,
+        // but only actual device loss permits skipping the outstanding queue
+        // drain: other frame slots can still be executing after submission OOM.
         return frameFailure(
             result, "Unable to submit Vulkan frame");
     }
     imageInFlight_[imageIndex] = resources.fence;
+    swapImages_[imageIndex].renderedWorld.submitted(
+        frame, worldExtent_.width, worldExtent_.height);
+    // A resize can change the active frame slot. Publish only the upload
+    // belonging to the slot whose commands were successfully submitted.
+    if (!resources.uploaded.matches(frame)) {
+        const auto retained = resources.uploaded.retainedVoxelBytes(frame);
+        status_.uploadedVertices += frame.vertexCount() - (retained ? frame.voxelCount() * 8ULL : 0ULL);
+        status_.uploadBytes += frame.uploadBytes() - retained;
+        resources.uploaded.submitted(frame);
+    }
     resources.timestampSubmitted =
         resources.timestampQueries != VK_NULL_HANDLE;
 
@@ -2751,11 +2816,7 @@ EditorFrameReport VulkanState::render(
     if (result == VK_ERROR_SURFACE_LOST_KHR) {
         std::string surfaceError;
         if (!recreateSurfaceAndSwapchain(surfaceError)) {
-            return {
-                EditorFrameOutcome::Error,
-                true, false, true,
-                std::move(surfaceError),
-            };
+            return frameError(std::move(surfaceError), true);
         }
         return {
             EditorFrameOutcome::Reconfigured,
@@ -2763,16 +2824,18 @@ EditorFrameReport VulkanState::render(
             "Vulkan surface recreated",
         };
     }
+    if (result != VK_SUCCESS
+        && result != VK_ERROR_OUT_OF_DATE_KHR
+        && result != VK_SUBOPTIMAL_KHR) {
+        return frameFailure(
+            result, "Unable to present Vulkan frame");
+    }
     if (result == VK_ERROR_OUT_OF_DATE_KHR
         || result == VK_SUBOPTIMAL_KHR
         || suboptimal) {
         std::string recreateError;
         if (!recreateSwapchain(recreateError)) {
-            return {
-                EditorFrameOutcome::Error,
-                true, false, true,
-                std::move(recreateError),
-            };
+            return frameError(std::move(recreateError), true);
         }
         return {
             EditorFrameOutcome::Reconfigured,
@@ -2782,11 +2845,6 @@ EditorFrameReport VulkanState::render(
             "Swap chain recreated after presentation",
         };
     }
-    if (result != VK_SUCCESS) {
-        return frameFailure(
-            result, "Unable to present Vulkan frame");
-    }
-
     const auto cpuEnd = std::chrono::steady_clock::now();
     const double cpuMilliseconds =
         std::chrono::duration<double, std::milli>(
@@ -2814,49 +2872,30 @@ bool VulkanState::waitForOutstandingWork(std::string& error) {
             : "Vulkan device is unavailable";
         return false;
     }
-    for (const FrameResources& frame : frames_) {
-        if (!frame.fence) continue;
-        const VkResult result = vkWaitForFences(
-            device_, 1, &frame.fence,
-            VK_TRUE, kFenceTimeoutNs);
-        if (failed(
-                result,
-                "Unable to drain Vulkan frame work",
-                error)) {
-            if (result == VK_ERROR_DEVICE_LOST) {
-                deviceLost_ = true;
-            }
-            return false;
-        }
-    }
+    // All rendering and presentation use this queue. Its idle wait drains
+    // successfully submitted work without waiting on a reset frame fence whose
+    // submission failed, and also covers presentation's semaphore lifetime.
     const VkResult queueResult = vkQueueWaitIdle(queue_);
     if (failed(
             queueResult,
             "Unable to drain Vulkan presentation work",
             error)) {
-        if (queueResult == VK_ERROR_DEVICE_LOST) {
-            deviceLost_ = true;
-        }
         return false;
     }
+    error.clear();
     return true;
 }
 
 void VulkanState::destroySwapchainResources() {
     if (!device_) return;
 
-    std::vector<VkDescriptorSet> sets;
-    sets.reserve(swapImages_.size());
+    // Teardown also runs during allocation-failure unwinding. Do not allocate
+    // a temporary collection before releasing the already-owned resources.
     for (const SwapImageResources& image : swapImages_) {
-        if (image.compositeDescriptor) {
-            sets.push_back(image.compositeDescriptor);
+        if (descriptorPool_ && image.compositeDescriptor) {
+            vkFreeDescriptorSets(
+                device_, descriptorPool_, 1, &image.compositeDescriptor);
         }
-    }
-    if (descriptorPool_ && !sets.empty()) {
-        vkFreeDescriptorSets(
-            device_, descriptorPool_,
-            static_cast<std::uint32_t>(sets.size()),
-            sets.data());
     }
 
     for (SwapImageResources& image : swapImages_) {
@@ -2900,6 +2939,14 @@ void VulkanState::destroyPipelinesAndRenderPasses() {
         vkDestroyPipeline(
             device_, compositePipeline_, nullptr);
         compositePipeline_ = VK_NULL_HANDLE;
+    }
+    if (voxelEdgePipeline_) {
+        vkDestroyPipeline(device_, voxelEdgePipeline_, nullptr);
+        voxelEdgePipeline_ = VK_NULL_HANDLE;
+    }
+    if (voxelFacePipeline_) {
+        vkDestroyPipeline(device_, voxelFacePipeline_, nullptr);
+        voxelFacePipeline_ = VK_NULL_HANDLE;
     }
     if (linePipeline_) {
         vkDestroyPipeline(device_, linePipeline_, nullptr);
@@ -2998,8 +3045,9 @@ bool VulkanState::recreateSurfaceAndSwapchain(
 
 void VulkanState::shutdown() {
     if (device_ && !deviceLost_) {
-        std::string ignored;
-        static_cast<void>(waitForOutstandingWork(ignored));
+        // Destruction must not allocate an error message that nobody reads.
+        // Keep the same queue drain and actual device-loss bookkeeping.
+        if (vkQueueWaitIdle(queue_) == VK_ERROR_DEVICE_LOST) deviceLost_ = true;
     }
     destroySwapchainResources();
     destroyPipelinesAndRenderPasses();
@@ -3110,6 +3158,136 @@ std::string VulkanState::graphicsInfo() const {
     }
     return info.str();
 }
+
+// Fault injection is confined to an explicitly requested smoke-test process.
+// The original dispatch is restored and the real queue is drained even when
+// a regression is detected, so externally owned ImGui resources remain safe.
+class SmokeFailureInjection {
+public:
+    explicit SmokeFailureInjection(std::string_view operation, VkQueue queue)
+        : operation_(operation), queue_(queue) {
+        active_ = this;
+        vkResetCommandPool = resetCommandPool;
+        vkResetFences = resetFences;
+        vkEndCommandBuffer = endCommandBuffer;
+        vkQueueSubmit = queueSubmit;
+        vkQueuePresentKHR = queuePresent;
+        vkAcquireNextImageKHR = acquireNextImage;
+        vkWaitForFences = waitForFences;
+        vkQueueWaitIdle = queueWaitIdle;
+    }
+
+    ~SmokeFailureInjection() {
+        vkResetCommandPool = originalResetCommandPool_;
+        vkResetFences = originalResetFences_;
+        vkEndCommandBuffer = originalEndCommandBuffer_;
+        vkQueueSubmit = originalQueueSubmit_;
+        vkQueuePresentKHR = originalQueuePresent_;
+        vkAcquireNextImageKHR = originalAcquireNextImage_;
+        vkWaitForFences = originalWaitForFences_;
+        vkQueueWaitIdle = originalQueueWaitIdle_;
+        active_ = nullptr;
+        // In particular, the unfixed submit-OOM path falsely labels the real
+        // device lost and skips this drain during ordinary teardown.
+        static_cast<void>(originalQueueWaitIdle_(queue_));
+    }
+
+    SmokeFailureInjection(const SmokeFailureInjection&) = delete;
+    SmokeFailureInjection& operator=(const SmokeFailureInjection&) = delete;
+
+    [[nodiscard]] bool injected() const { return injected_; }
+    [[nodiscard]] bool drained() const { return drained_; }
+    [[nodiscard]] bool waitedOnUnsubmittedFence() const {
+        return waitedOnUnsubmittedFence_;
+    }
+    [[nodiscard]] std::uint32_t submissionAttempts() const {
+        return submissionAttempts_;
+    }
+
+private:
+    std::string_view operation_;
+    VkQueue queue_;
+    bool injected_{};
+    bool drained_{};
+    bool waitedOnUnsubmittedFence_{};
+    std::uint32_t submissionAttempts_{};
+    VkFence unsubmittedFence_{VK_NULL_HANDLE};
+    PFN_vkResetCommandPool originalResetCommandPool_{vkResetCommandPool};
+    PFN_vkResetFences originalResetFences_{vkResetFences};
+    PFN_vkEndCommandBuffer originalEndCommandBuffer_{vkEndCommandBuffer};
+    PFN_vkQueueSubmit originalQueueSubmit_{vkQueueSubmit};
+    PFN_vkQueuePresentKHR originalQueuePresent_{vkQueuePresentKHR};
+    PFN_vkAcquireNextImageKHR originalAcquireNextImage_{vkAcquireNextImageKHR};
+    PFN_vkWaitForFences originalWaitForFences_{vkWaitForFences};
+    PFN_vkQueueWaitIdle originalQueueWaitIdle_{vkQueueWaitIdle};
+    inline static SmokeFailureInjection* active_{};
+
+    bool fail(std::string_view operation) {
+        if (injected_ || operation_ != operation) return false;
+        injected_ = true;
+        return true;
+    }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL resetCommandPool(
+        VkDevice device, VkCommandPool pool, VkCommandPoolResetFlags flags) {
+        if (active_->fail("reset-pool")) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        return active_->originalResetCommandPool_(device, pool, flags);
+    }
+    static VKAPI_ATTR VkResult VKAPI_CALL resetFences(
+        VkDevice device, std::uint32_t count, const VkFence* fences) {
+        if (active_->fail("reset-fence")) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        return active_->originalResetFences_(device, count, fences);
+    }
+    static VKAPI_ATTR VkResult VKAPI_CALL endCommandBuffer(
+        VkCommandBuffer commandBuffer) {
+        if (active_->fail("record-end")) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        return active_->originalEndCommandBuffer_(commandBuffer);
+    }
+    static VKAPI_ATTR VkResult VKAPI_CALL queueSubmit(
+        VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits,
+        VkFence fence) {
+        ++active_->submissionAttempts_;
+        if (active_->fail("submit")) {
+            active_->unsubmittedFence_ = fence;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        return active_->originalQueueSubmit_(queue, count, submits, fence);
+    }
+    static VKAPI_ATTR VkResult VKAPI_CALL queuePresent(
+        VkQueue queue, const VkPresentInfoKHR* present) {
+        if (active_->fail("present") || active_->fail("present-suboptimal")) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        return active_->originalQueuePresent_(queue, present);
+    }
+    static VKAPI_ATTR VkResult VKAPI_CALL acquireNextImage(
+        VkDevice device, VkSwapchainKHR swapchain, std::uint64_t timeout,
+        VkSemaphore semaphore, VkFence fence, std::uint32_t* imageIndex) {
+        const VkResult result = active_->originalAcquireNextImage_(
+            device, swapchain, timeout, semaphore, fence, imageIndex);
+        return result == VK_SUCCESS && active_->operation_ == "present-suboptimal"
+            ? VK_SUBOPTIMAL_KHR : result;
+    }
+    static VKAPI_ATTR VkResult VKAPI_CALL waitForFences(
+        VkDevice device, std::uint32_t count, const VkFence* fences,
+        VkBool32 waitAll, std::uint64_t timeout) {
+        if (active_->unsubmittedFence_) {
+            for (std::uint32_t index = 0; index < count; ++index) {
+                if (fences[index] == active_->unsubmittedFence_) {
+                    active_->waitedOnUnsubmittedFence_ = true;
+                    return VK_TIMEOUT;
+                }
+            }
+        }
+        return active_->originalWaitForFences_(
+            device, count, fences, waitAll, timeout);
+    }
+    static VKAPI_ATTR VkResult VKAPI_CALL queueWaitIdle(VkQueue queue) {
+        const VkResult result = active_->originalQueueWaitIdle_(queue);
+        if (result == VK_SUCCESS) active_->drained_ = true;
+        return result;
+    }
+};
 
 class VulkanEditorRenderer final : public IEditorRenderer {
 public:
@@ -3304,6 +3482,43 @@ public:
         result.message = result.passed
             ? "Vulkan smoke test passed"
             : "Vulkan smoke test did not present every frame";
+        const auto operation = detail::environment("LUMEN_VULKAN_SMOKE_FAILURE");
+        if (result.passed && !operation.empty()) {
+            if (operation != "reset-pool" && operation != "reset-fence"
+                && operation != "record-end" && operation != "submit"
+                && operation != "present" && operation != "present-suboptimal") {
+                result.passed = false;
+                result.message = "Unknown Vulkan smoke failure operation";
+                return result;
+            }
+            SmokeFailureInjection injection(
+                operation,
+                reinterpret_cast<VkQueue>(state_->nativeHandles().queue));
+            const EditorFrameReport failedFrame = render(frame);
+            std::string drainError;
+            const bool drained = state_->waitIdle(drainError);
+            if (!injection.injected() || failedFrame.succeeded()
+                || !failedFrame.fallbackRecommended || !drained
+                || !injection.drained()
+                || injection.waitedOnUnsubmittedFence()) {
+                result.passed = false;
+                result.message = "Vulkan failure smoke test failed ("
+                    + std::string(operation)
+                    + "): failed frame must require fallback and safely drain "
+                      "submitted work: " + failedFrame.message
+                    + (drainError.empty() ? "" : "; " + drainError);
+                return result;
+            }
+            const std::uint32_t submissions = injection.submissionAttempts();
+            const EditorFrameReport retry = render(frame);
+            result.passed = !retry.succeeded()
+                && retry.fallbackRecommended
+                && injection.submissionAttempts() == submissions;
+            result.message = result.passed
+                ? "Vulkan failure smoke test passed (" + std::string(operation)
+                    + "): failed state fenced off and submitted work drained"
+                : "Vulkan failure smoke test failed: poisoned frame was reused";
+        }
         return result;
     }
 

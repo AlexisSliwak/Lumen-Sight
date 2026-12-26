@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
 import {
   mkdtempSync,
   readFileSync,
@@ -9,6 +10,7 @@ import {
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
+import {ConstantRelativeDepth, FixtureDecoder, proceduralRgb} from './depth-fixtures.js';
 import {fileURLToPath} from 'node:url';
 import {
   DEPTH_ANYTHING_INPUT_SIZE,
@@ -19,11 +21,7 @@ import {
   prepareDepthAnythingInput,
   RgbOnlyDepthFallback,
   verifyDepthAnythingArtifact,
-  type DecodedRgbFrame,
-  type RelativeDepthInference,
-  type RelativeInverseDepth,
   type RgbFallbackFrame,
-  type RgbImageDecoder,
 } from '../services/depth-anything.js';
 
 test('model manifest pins the reviewed Depth Anything V2 Small release', () => {
@@ -109,6 +107,34 @@ test('Depth Anything preprocessing is bounded and ImageNet-normalized', () => {
   );
 });
 
+test('Depth Anything preprocessing preserves exact reference tensors across sampling geometries', () => {
+  // SHA-256 of the complete little-endian Float32 tensors from the original
+  // reviewed cubic implementation, using deterministic project-owned RGB.
+  const cases = [
+    [16, 16, '452cb1ee5109329fde49b00bca8bc58f453aad3d627fc75fd82aed4f63d90f7c'],
+    [16, 1024, 'a2bcdc7dc62767ac2d7a22fc128c91b2295429036465ab7484dfa949a27a5cd6'],
+    [1024, 16, '6d5c0724c6574fbd32bc3a71ff370f4913bfa848c3ec2d22e1ae2e11e48214d1'],
+    [518, 518, '6b21e2082e876ed494298705e2ce554f5420637eee1b72adf97b973ca1e561fb'],
+    [640, 480, 'a53dd96124aaf30db4b1649398875a911bcc501e0833300c3ab5071d5d5424b3'],
+    [1920, 1080, 'aa666bfd03fc77bf692bf3d420ac23520b7db93c79a890091eecf87ce783035d'],
+    [4032, 3024, '0e7ec4953fd320a85995f9eda45fbead422f8c3524961cb8868cdeca7ba148b2'],
+  ] as const;
+  for (const [width, height, expected] of cases) {
+    const rgb = new Uint8Array(width * height * 3);
+    for (let index = 0; index < rgb.length; index += 1) {
+      rgb[index] = (index * 37 + (index >>> 7)) % 256;
+    }
+    const tensor = prepareDepthAnythingInput({width, height, rgb});
+    const bytes = Buffer.alloc(tensor.byteLength);
+    for (let index = 0; index < tensor.length; index += 1) {
+      bytes.writeFloatLE(tensor[index]!, index * 4);
+    }
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), expected, `${width}x${height}`);
+  }
+  assert.throws(() => prepareDepthAnythingInput({width: 1, height: 1, rgb: new Uint8Array(3)}),
+    /dimensions exceed/u, 'one-pixel inputs remain outside the supported mapping bound');
+});
+
 test('Depth Anything output stays relative and rejects malformed maps', () => {
   const size = DEPTH_ANYTHING_INPUT_SIZE;
   const values = new Float32Array(size * size);
@@ -172,6 +198,23 @@ test('FFmpeg mapping decode is byte-bounded before and after the adapter', async
   } finally {
     rmSync(directory, {recursive: true, force: true});
   }
+});
+
+test('FFmpeg input pipe failure rejects decode without crashing the edge process', () => {
+  const moduleUrl = new URL('../services/depth-anything.js', import.meta.url).href;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import {FfmpegJpegDecoder} from ${JSON.stringify(moduleUrl)};
+    try {
+      await new FfmpegJpegDecoder(process.execPath, ['-e', 'process.exit(1)', '--'])
+        .decode(new Uint8Array(16 * 1024 * 1024), 16, 16);
+      process.exitCode = 2;
+    } catch (error) {
+      if (!/could not decode/.test(error.message)) throw error;
+      process.stdout.write('contained');
+    }
+  `], {encoding:'utf8',timeout:10000,windowsHide:true});
+  assert.equal(result.status,0,result.stderr);
+  assert.equal(result.stdout,'contained');
 });
 
 test('RGB fallback recovers metric scale only from translated consistent views', async () => {
@@ -266,54 +309,6 @@ test('RGB fallback reports pose, baseline, photometric, and scale gate failures'
   );
 });
 
-class FixtureDecoder implements RgbImageDecoder {
-  readonly #frames: readonly Uint8Array[];
-  readonly #width: number;
-  readonly #height: number;
-  #index = 0;
-
-  constructor(
-    frames: readonly Uint8Array[],
-    width: number,
-    height: number,
-  ) {
-    this.#frames = frames;
-    this.#width = width;
-    this.#height = height;
-  }
-
-  async decode(
-    _encoded: Uint8Array,
-    width: number,
-    height: number,
-  ): Promise<DecodedRgbFrame> {
-    assert.equal(width, this.#width);
-    assert.equal(height, this.#height);
-    const rgb = this.#frames[this.#index++];
-    assert.ok(rgb);
-    return {width, height, rgb};
-  }
-}
-
-class ConstantRelativeDepth implements RelativeDepthInference {
-  readonly #width: number;
-  readonly #height: number;
-
-  constructor(width: number, height: number) {
-    this.#width = width;
-    this.#height = height;
-  }
-
-  async infer(_frame: DecodedRgbFrame): Promise<RelativeInverseDepth> {
-    return {
-      kind: 'relative_inverse_depth',
-      width: this.#width,
-      height: this.#height,
-      values: new Float32Array(this.#width * this.#height).fill(1),
-    };
-  }
-}
-
 function mappingFrame(
   frameId: string,
   frameSequence: number,
@@ -343,31 +338,59 @@ function mappingFrame(
   };
 }
 
-function proceduralRgb(
-  width: number,
-  height: number,
-  sourceShift: number,
-): Uint8Array {
-  const result = new Uint8Array(width * height * 3);
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      const sourceX = x + sourceShift;
-      const value = Math.max(
-        0,
-        Math.min(
-          1,
-          0.5 +
-            0.22 * Math.sin(sourceX * 0.31) +
-            0.18 * Math.cos(y * 0.27) +
-            0.1 * Math.sin((sourceX + y) * 0.17),
-        ),
-      );
-      const byte = Math.round(value * 255);
-      const offset = (y * width + x) * 3;
-      result[offset] = byte;
-      result[offset + 1] = byte;
-      result[offset + 2] = byte;
-    }
+test('stationary RGB fallback preserves failure precedence and stops once two frames validate', async () => {
+  const width = 64, height = 48;
+  const frames = Array.from({length: 8}, (_, i) => mappingFrame(String(i), i, i * 0.01, width, height));
+  const rgb = proceduralRgb(width, height, 0);
+  for (const failures of [0, 2, 7, 8]) {
+    let attempts = 0;
+    const model = new ConstantRelativeDepth(width, height);
+    const fallback = new RgbOnlyDepthFallback({decode: async () => ({width, height, rgb})}, {
+      infer: async (frame) => {
+        if (attempts++ < failures) throw new Error('Fixture model unavailable');
+        return await model.infer(frame);
+      },
+    });
+    const output = await fallback.reconstruct(frames);
+    assert.deepEqual(output, {frames: [], reasons: [
+      failures > 6 ? 'rgb_depth_inference_failed' : 'rgb_multiview_baseline_insufficient',
+    ]});
+    assert.equal(attempts, Math.min(frames.length, failures + 2));
   }
-  return result;
-}
+});
+
+test('a late translated camera remains eligible at both baseline boundaries', async () => {
+  const width = 64, height = 48;
+  for (const baseline of [0.15, 3]) {
+    const frames = Array.from({length: 8}, (_, i) =>
+      mappingFrame(String(i), i, i === 7 ? baseline : 0, width, height));
+    let attempts = 0;
+    const rgb = new Uint8Array(width * height * 3);
+    const model = new ConstantRelativeDepth(width, height);
+    const fallback = new RgbOnlyDepthFallback({decode: async () => ({width, height, rgb})}, {
+      infer: async (frame) => {attempts++; return await model.infer(frame);},
+    });
+    const output = await fallback.reconstruct(frames);
+    assert.deepEqual(output, {frames: [], reasons: ['rgb_photometric_consistency_failed']});
+    assert.equal(attempts, frames.length);
+  }
+});
+
+test('invalid camera poses cannot turn a stationary capture into a translated pair', async () => {
+  const width = 64, height = 48;
+  const frame = mappingFrame('stationary', 0, 0, width, height);
+  const frames = [frame, {...frame, frameId: 'other', frameSequence: 1}];
+  for (const value of [NaN, 0]) {
+    const translated = mappingFrame('broken', 2, 0.2, width, height);
+    const transform = [...translated.transformColumnMajor];
+    transform[0] = value;
+    const rgb = new Uint8Array(width * height * 3);
+    const fallback = new RgbOnlyDepthFallback({decode: async () => ({width, height, rgb})},
+      new ConstantRelativeDepth(width, height));
+    const broken = {...translated, transformColumnMajor: transform};
+    assert.deepEqual(await fallback.reconstruct([...frames, broken]),
+      {frames: [], reasons: ['rgb_multiview_baseline_insufficient']});
+    assert.deepEqual(await fallback.reconstruct([frame, broken]),
+      {frames: [], reasons: ['rgb_pose_quality_insufficient']});
+  }
+});

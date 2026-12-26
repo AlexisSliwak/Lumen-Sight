@@ -1,296 +1,130 @@
 # LumenSight
 
-LumenSight 0.9.0 is a local-first, multi-property camera and lighting system.
-Each property runs one Linux edge agent for camera decoding, pose inference,
-occupancy, and Home Assistant control. A TypeScript control plane synchronizes
-accounts, households, home catalogs, world revisions, commands, and live state
-for the desktop editor and Android/iOS app.
+LumenSight turns lights on when a clear line from a person’s eyes reaches a
+mapped zone, and turns them off after the configured delay. A Linux controller
+runs the lighting loop at the property, even when the internet is down. You
+choose the Home Assistant lights, confirm which zones they serve and decide
+when to let automation take over.
 
-A furnished demo works without a server, account or devices. A real property
-needs a control plane and its own Linux edge. Local lighting keeps working
-when the internet goes down. Fixed-camera video stays on the property by
-default. An Owner can opt in to encrypted, memory-only cloud inference per camera.
+![LumenSight showing the sightline from the sofa to a desk zone](docs/images/studio.png)
 
-## Try the demo
+## Try a room without hardware
 
-Launch **LumenSight Editor** from the applications menu on Windows, macOS
-or Linux. In **Timeline**, choose **Add sample walk** and press **Play**.
-The person looks away long enough for a light to switch off, then returns.
-Drag to the 12-second mark to see the off state. One undo removes the walk.
+Choose the **LumenSight Desktop** installer for your operating system and CPU
+on [GitHub Releases](https://github.com/AlexisSliwak/Lumen-Sight/releases).
+[Verify the package](docs/releases.md#install-and-verify), install it and
+open **LumenSight**. The full Studio package includes the model editor and
+offline guide. **Editor only** is for standalone spatial editing. Older
+releases may offer only a portable archive.
 
-From a Linux or macOS source checkout, start at the repository root with
-Git, CMake 3.22+, a C++20 compiler, Node 24 and pnpm 11.5.1. Review the
-dependency prompts before accepting downloads. The first native build
-can take several minutes.
-
-```bash
-bash ./scripts/activate.sh
-```
-
-For a shorter introduction, run the guide by itself. Open the loopback URL
-printed after `LUMEN_GUIDE_READY` and select **Standalone editor**.
+To build from source, use Bash in a graphical session with Git, Node 24,
+pnpm 11.5.1, CMake 3.22+ and a C++20 compiler. On macOS, use Xcode 26 or
+later. For a Linux build on Windows, use WSL with Linux tools. From the
+repository root run
 
 ```bash
-pnpm --dir guide-site install --frozen-lockfile
-pnpm --dir guide-site dev
+bash scripts/activate.sh
 ```
 
-[See the interface tour](docs/interfaces.md) or
-[choose a setup path](docs/running-locally.md).
+The first build restores pinned graphics dependencies and builds the native
+editor, Electron workspace and offline guide. On Linux, allow a sandboxed
+Chromium session and unlock your Secret Service keyring for sign-in.
+[Running locally](docs/running-locally.md) covers prerequisites and recovery.
 
-## What 0.9.0 includes
+In the workspace, select **Raise partition** and watch the desk light lose its
+sightline. Open **Light study** to move the person and explore obstructions.
+For a [walk through the model](docs/interfaces.md#test-how-movement-changes-the-lights),
+open **Model editor → File → New Default Home**, choose **Add sample walk**
+and press **Play**. Every managed property starts empty.
 
-- A Node 24/Fastify control plane backed by PostgreSQL, Redis, and
-  S3-compatible snapshot storage, with local Docker Compose and Railway
-  deployment files.
-- One Linux x64 or ARM64 Docker edge per property, with ONVIF Profile T
-  discovery, Profile S fallback, manual RTSP, FFmpeg decoding, pinned RTMO-s
-  inference, SQLite recovery, and Home Assistant WebSocket control.
-- **Home controls** in the native desktop editor for accounts, properties,
-  edge setup, device configuration, live status and diagnostics. An issues
-  filter highlights uncertain counts, camera faults and inconsistent lights.
-- Android and iOS Flutter clients for account/TOTP login, home selection,
-  camera and light status, overrides, outside-light classification, occupancy
-  reconciliation, and guided mapping.
-- A managed editor mode with immutable runtime overlays for tracks, camera
-  frustums, sections, occupancy, zones, and fixtures.
-- Checksummed `.lumenworld` schema v3 projects and protocol v2 contracts.
-- Deterministic blind-section occupancy, including multi-person counting,
-  uncertain indoor tokens, bounded outdoor expiry, property-exit portals, and
-  an explicit outdoor-fixture opt-in.
+## Set up a property
 
-LumenSight does not perform facial recognition or permanent phone-camera
-monitoring. Cameras and reconstruction never create lights or light zones.
+1. In **Services**, start the private Docker stack or connect an existing
+   Railway environment. For another self-hosted coordinator, set its URL under
+   **Account → Change server**. Phones and remote controllers need trusted HTTPS.
+2. Create an Owner account, save the recovery codes offline and verify your
+   authenticator. Create a property and generate a one-time edge code.
+3. In **Controller**, choose **Set up this computer** on a compatible Docker
+   host. Supply the pinned RTMO-S model and a trusted TLS key pair. To use a
+   separate Linux controller, pair it and select **Bind local edge** instead.
+4. Connect Home Assistant and select individual fixtures in **Lights**.
+   Map the space with a [phone](docs/mobile.md) or open the model editor.
+   Publish the boundary, sections, portals, camera positions and zones through
+   the bound controller. A survey never enrolls lights.
+5. Bind ONVIF or RTSP sources under **Cameras** and calibrate them with
+   surveyed floor and raised points. Confirm fixture assignments and enable
+   management. A fixture in Auto responds to any of its active zones.
+6. Select **Request Shadow** and wait for the controller to confirm the mode.
+   Review the plan, rays and readiness checks without operating hardware.
+   An Owner can **Activate** when the checks pass. Compare requested mode with
+   applied mode, and desired light state with device feedback. **Pause locally**
+   reaches the bound controller during a coordinator outage. **Local Shadow**
+   shows the confirmed pause until the coordinator catches up.
 
-## System shape
+Use `Ctrl+K` or `⌘K` to find tools and properties. Inside a property, search
+by name or ID to inspect a fixture, zone, camera or section. **Live status →
+Issues only** highlights camera feed and calibration problems, uncertain
+occupancy, disconnected lights, missing readings and differences between
+reported and desired light state. The connection indicator shows when you
+are seeing the last known state.
 
-```text
-Desktop editor / phone app
-          |
-          | home-scoped HTTPS + resumable WebSocket state
-          v
-control plane ---- PostgreSQL / Redis / private snapshot bucket
-          |
-          | one active lease and one world writer per property
-          v
-Linux edge ---- ONVIF/RTSP cameras
-     |     \---- Home Assistant
-     \---------- deterministic native core + SQLite cache/outbox
-```
+On first launch, choose **Enable checks** to check GitHub for
+[Stable or Nightly updates](docs/releases.md) at launch and daily while open.
+Studio and the phone show **View update** when a release is available.
+Choose **No thanks** to keep checks manual. Stable is the default.
+Open **Application** to read **What’s new**, check manually or allow
+automatic downloads separately. Choose **Later** to keep a verified installer
+for another session. The operating system handles installation and removal.
 
-The deterministic C++ core accepts explicit observations and adapter-supplied
-monotonic time. It does not open sockets, read wall time, decode cameras, or
-contact devices. FFmpeg, ONNX Runtime, ONVIF, Home Assistant, SQLite, and cloud
-links live in the edge adapter.
+Use **Account → Use browser** to approve sign-in on your own server.
+Open **Account → Account details** to review sessions, export personal data
+or arrange an Owner handoff. When retiring a phone, also review **Controller
+→ Paired phones** in each property. Revoke every active grant matching the
+device fingerprint shown in **Map → Local pairing** on the phone.
 
-See [Run locally](docs/running-locally.md), [Architecture](docs/architecture.md),
-[Protocol v2](docs/protocol.md), [Mobile](docs/mobile.md), and
-[Deployment](docs/deployment.md).
+In the model editor, use **File → Recover draft** to open a local copy after
+an interruption. **Save As** keeps a separate copy if another window changed
+the saved project. For a managed property use **Export Local Draft**. See
+[Deployment](docs/deployment.md) for model checksums, networking, permissions,
+upgrades and backups.
 
-## Connect a property
+## How lighting decisions work
 
-Open **Home controls** from the editor menu. **Back to editor** returns to
-the current layout. Keep the demo separate from your actual property.
+**Reachable** tests unobstructed paths from estimated eye height into a
+volume. **In view** also checks a measured viewing direction. This estimate
+uses head landmarks and cannot tell exactly where a pupil is pointing.
+Author obstructions and validate the scene in Shadow before activation.
 
-| Task | Where to go |
-| --- | --- |
-| Configure the server | **Account → Change server**. Use trusted HTTPS for a real installation. The local desktop test uses `http://127.0.0.1:8787`. |
-| Enroll or sign in | **Account → Create owner account**. Save the recovery codes offline and verify the authenticator. Existing users can sign in directly or choose **Use browser**. |
-| Choose or create a home | **Properties**. A new property starts with an empty world at revision 0, in Draft. |
-| Connect the edge | **Property edge → Generate edge code**, then **Bind local edge** after claim. Use **Release edge** only to replace the existing edge. |
-| Connect lighting | **Property edge → Connect Home Assistant**, then **Lights → Choose Home Assistant lights → Add fixture**. |
-| Map and author | **Property edge → Pair a phone**. Use **Overview → Open property model** to confirm geometry, portals, cameras, zones and fixtures. |
-| Commission | **Cameras → Discover cameras**, **Bind authored camera** and **Calibrate**. In **Lights → Manage fixture**, classify the fixture and assign its zones. |
-| Check decisions | **Overview → Use shadow mode**. In **Live status**, compare reported and desired states, filter **Issues only** or **Save status JSON**. |
-| Operate | Once readiness is confirmed, the Owner can choose **Activate automation**. Use **Use shadow mode** to stop automation. Forced fixture overrides persist until **Resume auto**. |
-| Get help | **Settings → Operator guide**. **Get local link** serves the guide without launching a browser. **Diagnostics** checks the installation and can save a redacted JSON report. |
+Cameras reject mirror ghosts, occluded and late observations before fusion.
+A confirmed portal crossing can keep a blind section occupied. Indoor counts
+persist through uncertainty until an exit or operator correction. Outdoor
+inference requires opt-in and expires after ten minutes by default. Fresh
+visibility at the off deadline cancels the transition. A manual override
+lasts until you resume Auto.
 
-The editor replaces the standalone terminal application. There is no
-`lumen` command or non-interactive operator entry point. Existing protected
-sessions keep their original keyring identifiers. For integrations use the
-[home-scoped API](docs/protocol.md). Keep passwords, camera addresses,
-access tokens, recovery codes and pairing challenges out of scripts and logs.
+Fixed-camera video stays at the property by default. An Owner can opt an
+individual camera into encrypted, memory-only cloud inference. The phone
+camera runs during mapping passes. Projects contain no credentials or frames.
 
-If an action times out, refresh the affected property before trying again.
-During an interruption in property creation, retry with the same name and
-household. For trusted certificates, commissioning checks, machine roles and
-recovery, follow the [deployment guide](docs/deployment.md).
+## Verify changes
 
-## Layouts and recovery
-
-**Cutaway** reveals a single-floor interior. Select an object by its label
-or use **Ctrl+F** (**⌘F** on macOS) to search Object Explorer. Undo and redo
-apply to authored changes. Live overlays never enter the undo history.
-
-Use **File → Recent layouts** for saved projects. The editor writes separate
-recovery copies while you work. Choose **Open latest copy** after an
-interruption or find a copy in **File → Recover draft**. Use **Save As** for
-a new destination. Recovery never overwrites the original or publishes a
-change to a property. **View → Reset Workspace** restores the panel layout.
-
-## Blind-section behavior
-
-The runtime order is fixed:
-
-```text
-decode/infer -> transform -> validate/reject -> fuse -> associate
--> portal crossing -> occupancy demand -> direct visibility -> hysteresis
-```
-
-Mirror ghosts, static-occluded detections, late frames, and malformed
-observations are rejected before fusion and can never increment occupancy.
-A valid fused crossing into a confirmed blind section creates one anonymous
-token per person. Two people produce two tokens; duplicate multi-camera
-evidence does not.
-
-Indoor tokens become uncertain after two seconds without compatible evidence
-but remain counted until a valid exit or operator correction. Check the
-room before choosing **Occupancy → Clear count** in Home controls.
-
-A confirmed property-exit crossing clears an outdoor token immediately. A
-missed outdoor exit expires after ten minutes by default, after which the
-zone's normal off-delay applies. Demand arriving exactly at an off deadline
-cancels the pending-off transition.
-
-## Mobile app
-
-Build or install the Flutter app, set its control-plane URL at build time, log
-in with the same account/TOTP, and choose a home. The app exposes the complete
-camera, light, and occupancy state for that home and supports forced on/off,
-Resume Auto, outside-light classification, and reconciliation.
-
-In **Property edge → Pair a phone**, request a short-lived challenge.
-On the phone, open **Map → Pair local edge**. Compare the trusted HTTPS
-address and edge fingerprint. The capture session is protected by Android
-Keystore or iOS Keychain and expires after 30 days. Owners can review or
-revoke access under **Property edge → Phone access**.
-
-The phone keeps each frame encrypted until the edge confirms its capture,
-frame, sequence and ordered chunk hashes, or you confirm a discard. After
-an interruption, choose **Finish and upload** in Map to send saved frames.
-Use **Settings & help → Saved mapping passes** to remove a local copy,
-even after signing out or losing access to a property.
-
-See [Mobile](docs/mobile.md) for platform requirements and the precise capture
-flow.
-
-## Preferences, accounts and updates
-
-On desktop, open **Home controls → Settings**. On the phone, open
-**Settings & help**. In the browser, open **Guide settings**. New profiles
-default to Stable. Automatic release checks require permission, and alerts
-can be muted independently. You can always check manually. A channel change
-stays pending until the new build opens.
-
-- Background downloads on desktop require a separate choice. Importing
-  settings preserves both local permissions. A verified installer stays
-  in the local cache until you open it through the system installer. Save
-  your work first. Linux sign-in requires `secret-tool` and an unlocked
-  Secret Service keyring.
-- Phone releases use platform stores or test tracks when a matching build
-  has been published. The app never installs its own package.
-- The browser guide can export and import setup progress. Export before
-  changing files, browser profiles or loopback ports. Each origin keeps
-  its own permission to check GitHub Releases.
-
-Under **Account → Account details** on desktop or **Manage account** on
-mobile, review sessions, sign out other devices, export personal data or
-review deletion. Transfer ownership and release edges as indicated by the
-review before confirming. Restoring app preferences keeps user data.
-
-## Projects and protocol
-
-Schema v3 adds checksummed structured records for:
-
-- `PropertyBoundary`
-- `Section`
-- `Portal`
-- `CameraDefinition`
-- `LightZone`
-- `LightFixture`
-
-Credentials, live tracks, actual light telemetry, occupancy tokens, pairing
-material, and raw frames never enter the project. A zone can drive multiple
-fixtures and a fixture can belong to multiple zones; Auto demand is the logical
-OR of all mapped active zones. Schema-v1/v2 projects are loaded into a new v3
-copy so the source remains unchanged.
-
-Protocol v2 uses home-scoped JSON/OpenAPI over HTTPS for authentication, CRUD,
-and commands. Generated Protobuf `LiveEnvelope` and `EdgeEnvelope` messages
-carry snapshots, runtime events, edge synchronization, preview batches, and
-capture acknowledgements over authenticated binary WebSockets. JSON framing is
-compatibility-only; managed clients negotiate a protocol-v2 subprotocol.
-Connections rotate after 12 minutes with sequence resumption. Independent
-`world_revision`, `config_revision`, and `event_sequence` values prevent one
-kind of change from impersonating another. Mobile and editor streams
-resume from the last fully validated sequence; authentication expiry triggers
-secure refresh and reconnect. A sequence gap, inconsistent revision, explicit
-resync request, or malformed non-snapshot event stops incremental application,
-fetches a full home runtime snapshot, and resumes from that snapshot.
-
-## Build and verify
-
-From the root, restore the workspaces used by the checks. Run Docker
-services only with isolated test data. The rollout test starts its own stack.
+Use the [local runbook](docs/running-locally.md) to prepare Docker, the
+graphics toolchain, Java 17, Android SDK and the verified model. Then run
 
 ```bash
-pnpm install --frozen-lockfile
-pnpm --dir guide-site install --frozen-lockfile
-pnpm --dir edge install --frozen-lockfile
-pnpm --dir cloud-worker install --frozen-lockfile
-pnpm run typecheck
-pnpm test
-pnpm --dir guide-site test
-pnpm --dir edge run typecheck
-pnpm --dir edge test
-pnpm --dir cloud-worker run typecheck
-pnpm --dir cloud-worker test
+bash scripts/verify.sh
 pnpm run test:e2e:rollout
 ```
 
-After configuring the native workspace, build and run its scenarios.
+The Bash gate covers native scenarios, desktop and service tests,
+the guide’s runnable examples, Compose validation, React Native account
+integration, Android and the unsigned iOS build on macOS.
+The isolated rollout exercises pairing, lighting, recovery and resynchronization.
+Native CI runners also exercise rendering and platform packaging.
 
-```bash
-cmake --build build/managed/debug --target lumen_checks
-ctest --test-dir build/managed/debug --output-on-failure
-```
-
-For Flutter, Android camera tests and release signing, see the
-[mobile checks](mobile/README.md#build-and-test). See also [scenario syntax](docs/scenario-reference.md)
-and the [contributor contract](AGENTS.md) for required checks by component.
-The Android and iOS builds need their respective SDKs. iOS builds require
-macOS and Xcode.
-
-## Repository map
-
-| Path | Responsibility |
-| --- | --- |
-| `include/lumen`, `src/` | deterministic core, world, reconstruction, editor, native edge oracle |
-| `scenarios/` | executable product requirements |
-| `protocol/` | protocol v1 compatibility and protocol v2 contracts |
-| `shared/` | TypeScript client/server runtime contracts |
-| `server/` | Fastify control plane, migrations, Compose, Railway config |
-| `edge/` | Linux property edge and physical integrations |
-| `cloud-worker/` | opt-in memory-only encrypted inference worker |
-| `e2e/rollout/` | durable Docker rollout, interruption, and cross-client parity test |
-| `desktop/` | Private service for the editor’s Home controls and updates |
-| `mobile/` | Android/iOS Flutter app and capture bridges |
-| `guide-site/` | packaged backend-free operator guide |
-| `models/` | pinned hashes, provenance, and third-party notices |
-| `packaging/` | desktop installer inputs |
-
-## Supported and excluded boundaries
-
-In scope for 0.9.0: ONVIF Profile T/S IP cameras, RTSP, guided phone mapping,
-Home Assistant lights, Android/iOS management, one Linux Docker edge per
-property, multi-user households, Railway-compatible control plane deployment,
-live 3D editor overlays, and per-camera opt-in cloud inference.
-
-Out of scope: USB cameras, vendor-cloud camera APIs, direct Matter/Zigbee
-commissioning, facial recognition, permanent phone-camera monitoring, raw
-video recording, and automatically discovered or camera-created lights.
-
-The [release workflow](.github/workflows/release-installers.yml) builds native
-installers for both channels. Local builds and fixture feeds do not establish
-a public release or store listing. Verify the publisher, package signature
-and checksums before installing on an operational machine.
+Read [Architecture](docs/architecture.md) for the runtime and storage model,
+[Protocol](docs/protocol.md) for revisions and recovery and
+[Scenarios](docs/scenario-reference.md) for executable requirements.
+[Release operations](docs/releases.md) describes stable and nightly builds.
+The [change rules](AGENTS.md) and [local audit workflow](.agents/skills/audit-codebase/SKILL.md)
+cover review, testing and evidence.

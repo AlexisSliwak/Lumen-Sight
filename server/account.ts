@@ -10,8 +10,7 @@ export function accountOverview(state: ControlState, user: UserRecord, sessionId
     const others = state.memberships.filter(other =>
       other.householdId === household.id && other.userId !== user.id);
     const properties = state.homes.filter(h => h.summary.householdId === household.id)
-      .map(h => ({id: h.summary.id, name: h.summary.name, paired: h.edge.id !== null ||
-        state.edgeCredentials.some(c => c.homeId === h.summary.id && c.revokedAt === null)}));
+      .map(h => ({id: h.summary.id, name: h.summary.name, paired: h.edge.id !== null}));
     const outcome = m.role !== 'owner' || others.some(o => o.role === 'owner' && available.has(o.userId))
       ? 'leave' : others.length ? 'transfer' : properties.some(p => p.paired) ? 'release' : 'remove';
     return {id: household.id, name: household.name, role: m.role, outcome, properties};
@@ -60,7 +59,7 @@ export function removeAccount(
   const homes = new Set(state.homes.filter(h => removed.has(h.summary.householdId)).map(h => h.summary.id));
   if (households.some(h => h.outcome !== 'leave' && h.outcome !== 'remove') ||
       state.edgeCredentials.some(c => homes.has(c.homeId) && c.revokedAt === null)) {
-    throw new Error('Account removal would leave an edge or a household without an Owner.');
+    throw new Error('Account removal would leave a controller or a household without an Owner.');
   }
   state.users = state.users.filter(u => u.id !== id);
   state.memberships = state.memberships.filter(m => m.userId !== id);
@@ -76,7 +75,7 @@ export function removeAccount(
   state.edgeSequences = state.edgeSequences.filter(s => !homes.has(s.homeId));
   state.edgeCommands = state.edgeCommands.filter(c => !homes.has(c.homeId));
   state.idempotency = state.idempotency.filter(row =>
-    row.userId !== id && !(row.scope.startsWith('homes.') && homes.has(row.scope.split('.')[1]!))).map(row => {
+    row.userId !== id && !(row.event && homes.has(row.event.homeId))).map(row => {
     // A delayed retry by another Owner must not recreate an invitation or reveal its code.
     if (!row.scope.endsWith('.invitations.create') || !addressedTo(openReceipt(row.response), email)) return row;
     return {...row, statusCode: 410, response: sealReceipt({error: {

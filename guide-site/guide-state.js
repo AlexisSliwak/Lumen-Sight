@@ -3,6 +3,41 @@ export const maximumArchiveBytes = 32768;
 export const project = "https://github.com/AlexisSliwak/Lumen-Sight";
 export const defaults = Object.freeze({channel: "stable", alerts: true, automatic: false});
 
+export function searchText(value) {
+  return value.toLowerCase()
+    .replaceAll("⌘", "ctrl ").replaceAll("⇧", "shift ").replaceAll("⌥", "alt ")
+    .replace(/\b(?:cmd|command|control)(?=\s*[-+])/g, "ctrl")
+    .replace(/\b(ctrl|shift|alt)\s*[-+]\s*/g, "$1 ")
+    .trim().replace(/\s+/g, " ");
+}
+
+export function searchGuide(index, query, currentRoute) {
+  const phrase = searchText(query);
+  const terms = phrase ? phrase.split(" ") : [];
+  const results = [];
+  for (const entry of index) {
+    if (entry.variants && !terms.length) continue;
+    const title = entry.title.toLowerCase();
+    const missing = terms.filter(term => !title.includes(term));
+    const matches = text => missing.every(term => text.includes(term));
+    let step;
+    if (entry.variants) {
+      const options = entry.variants.filter(item => matches(item.text));
+      step = options.find(item => item.route === currentRoute) ??
+        options.find(item => item.route === "property") ?? options[0];
+      if (!step) continue;
+    } else if (!matches(entry.text)) continue;
+    results.push({
+      title: entry.title,
+      href: step?.href ?? entry.href,
+      kind: step ? entry.kind + " · " + step.name : entry.kind,
+      score: terms.length - missing.length +
+        (terms.length > 1 && (step?.text ?? entry.text).includes(phrase) ? 0.5 : 0),
+    });
+  }
+  return results.sort((a, b) => b.score - a.score);
+}
+
 function requireValid(value) {
   if (!value) throw new Error("Use an unmodified LumenSight guide export. Your progress is unchanged.");
 }
@@ -62,12 +97,14 @@ export function selectRelease(data, running, channel) {
   }
   const file = "LumenSight-" + build.version + "-guide.html";
   const assets = Array.isArray(release.assets) && release.assets.filter(asset => asset?.name === file);
-  if (!/^[a-f0-9]{40}$/.test(release.target_commitish) || assets?.length !== 1 ||
+  if (typeof release.target_commitish !== "string" || !/^[a-f0-9]{40}$/.test(release.target_commitish) ||
+      assets?.length !== 1 || typeof assets[0].digest !== "string" ||
       assets[0].state !== "uploaded" || !Number.isSafeInteger(assets[0].size) || assets[0].size <= 0 ||
       !/^sha256:[0-9a-f]{64}$/.test(assets[0].digest)) {
     throw new Error("The guide file is missing or still uploading. Keep this guide and check later.");
   }
-  return {version: build.version, notes, href: project + "/releases/download/v" + build.version + "/" + file};
+  return {version: build.version, notes, sha256: assets[0].digest.slice("sha256:".length),
+    href: project + "/releases/download/v" + build.version + "/" + file};
 }
 
 export async function findUpdate(running, channel, signal) {

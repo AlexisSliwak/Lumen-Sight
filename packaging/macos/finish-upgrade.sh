@@ -8,7 +8,7 @@ volume=$(cd -P "$3" && pwd -P)
 volume=${volume%/}
 bundle="$volume/Applications/LumenSight Editor.app/Contents"
 test -x "$bundle/MacOS/lumen_editor_native"
-test -f "$bundle/Resources/app/dist/desktop/desktop-service.js"
+test -f "$bundle/Resources/app/dist/cli/desktop-service.js"
 
 # An unrelated tool can own /usr/local/bin/lumen. Only unlink the exact
 # wrappers from the previous package, never links or redirected directories.

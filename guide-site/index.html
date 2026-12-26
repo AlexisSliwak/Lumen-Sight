@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="guide-version" content="0.9.0">
     <meta name="theme-color" content="#0d0e10">
-    <meta name="description" content="Run the complete LumenSight stack locally: control plane, desktop editor, edge, mobile app, cameras, lights, and deterministic simulations.">
+    <meta name="description" content="Set up LumenSight Studio, map rooms with your phone and test how lighting responds before activating a property.">
     <meta property="og:title" content="LumenSight — Light Engine Operator Guide">
-    <meta property="og:description" content="A visual, step-by-step guide to running the complete LumenSight frontend and backend locally.">
+    <meta property="og:description" content="Try a room without hardware or connect Studio, a controller, cameras and lights.">
     <meta property="og:type" content="website">
     <meta property="og:image" content="https://lumensight-operator-guide.sliwakalexis.chatgpt.site/og-v2.png">
     <meta property="og:image:alt" content="LumenSight operator guide and a cutaway of an illuminated apartment">
@@ -93,6 +93,7 @@
           <div class="guide-offer" hidden>
             <h4 data-offer-title></h4>
             <p data-offer-notes></p>
+            <p>Before opening the downloaded file, compare its SHA-256 with <code data-guide-digest></code>.</p>
             <p>Export your progress before opening the new guide. Browsers may store each file separately. Import the saved file in the new copy to resume.</p>
             <div class="guide-actions">
               <button data-export>Export progress</button>
@@ -100,7 +101,7 @@
               <button data-later>Later</button>
             </div>
           </div>
-          <details><summary>What’s new in this guide</summary><p data-running-notes>Choose a setup, resume any step and move checklists between browsers. The desktop walkthrough covers Home controls, property setup and recovery. The interactive editor tour and simulations work offline.</p></details>
+          <details><summary>What’s new in this guide</summary><p data-running-notes>Choose a setup, resume any step and move checklists between browsers. Follow Studio setup, map rooms from your phone and recover interrupted work. The interactive editor tour and simulations work offline.</p></details>
         </section>
         <section aria-labelledby="progress-title">
           <h3 id="progress-title">Setup progress</h3>
@@ -179,7 +180,7 @@
             <a class="route-card" data-route="desktop" data-steps="1 2 3 4 5 6 10" href="#setup-desktop-1">
               <svg aria-hidden="true" class="icon"><use href="#i-desktop"/></svg><svg aria-hidden="true" class="icon"><use href="#i-up"/></svg>
               <h3>Local desktop</h3>
-              <p>Connect the editor to a local control plane.</p>
+              <p>Connect Studio to a local coordinator.</p>
               <small>7 steps</small>
             </a>
             <a class="route-card" data-route="editor" data-steps="1 2" href="#setup-editor-1">
@@ -242,38 +243,35 @@
           <div class="runbook-panels">
             <article id="run-panel-1" data-run-panel="1">
               <div class="panel-heading"><span>01 / PREPARATION</span><h3>Check your tools</h3><p data-route-intro>Use a terminal at the repository root. Run the version checks for your setup.</p></div>
-              <div class="code-block run-command"><button class="copy" data-copy="node --version&#10;pnpm --version&#10;docker compose version&#10;git --version&#10;cmake --version&#10;flutter --version" aria-label="Copy prerequisite checks">Copy</button><code>node --version          # 24+
+              <div class="code-block run-command"><button class="copy" data-copy="node --version&#10;pnpm --version&#10;docker compose version&#10;git --version&#10;cmake --version" aria-label="Copy prerequisite checks">Copy</button><code>node --version          # 24
 pnpm --version          # 11.5.1
 docker compose version  # 03, 04, 07
 git --version           # native build
-cmake --version         # 3.22+ editor
-flutter --version       # mobile only</code></div>
+cmake --version         # 3.22+ editor</code></div>
               <aside class="run-note warning" data-only="property"><strong>Use trusted HTTPS</strong><span>A physical phone and a production edge require a reachable control plane with trusted HTTPS/WSS. The bundled HTTP Compose server is for desktop development only.</span></aside>
               <div class="command-contract" aria-label="Where to work">
                 <div><span>SOURCE</span><code>Repository root</code><p>Run build and service commands from this folder. Use a separate shell for each running service.</p></div>
-                <div><span>DESKTOP</span><code>Home controls</code><p>Open the editor to manage accounts, properties and devices. Return to the same layout with Back to editor.</p></div>
-                <div><span>INSTALLED APP</span><code>LumenSight Editor</code><p>Already installed? Skip the build and <a href="#quickstart">open the quick start</a>.</p></div>
+                <div><span>DESKTOP</span><code>Studio</code><p>Use a graphical session to open the workspace and the model editor. Linux sign-in requires an unlocked Secret Service keyring.</p></div>
+                <div><span>INSTALLED APP</span><code>LumenSight</code><p>Already installed? Skip the build and <a href="#quickstart">open the quick start</a>.</p></div>
               </div>
-              <aside class="checkpoint"><span>Ready to continue</span><p>All the tools for your setup report a version. Check that Node is 24 or newer and pnpm is 11.5.1.</p></aside>
+              <aside class="checkpoint"><span>Ready to continue</span><p>The required tools report a version. Use Node 24 and pnpm 11.5.1. For the editor, have a C++20 compiler and the native build prerequisites listed in <code>docs/running-locally.md</code>.</p></aside>
               <label class="run-done"><input type="checkbox" data-run-check="1"><span>I verified the tools for this setup.</span></label>
             </article>
 
             <article id="run-panel-2" data-run-panel="2">
-              <div class="panel-heading"><span>02 / RESTORE</span><h3>Prepare the workspaces</h3><p>Use the repository root. Leave the editor open while you bring up the backend.</p></div>
-              <div class="step-purpose"><span>WHAT THIS DOES</span><p>Install the pinned dependencies for the control plane, desktop services, edge, optional worker and guide.</p></div>
-              <div class="split-commands">
-                <div><p>ALL JAVASCRIPT WORKSPACES</p><div class="code-block run-command"><button class="copy" data-copy="corepack enable&#10;corepack prepare pnpm@11.5.1 --activate&#10;pnpm install --frozen-lockfile&#10;pnpm --dir edge install --frozen-lockfile&#10;pnpm --dir cloud-worker install --frozen-lockfile&#10;pnpm --dir guide-site install --frozen-lockfile" aria-label="Copy dependency commands">Copy</button><code>corepack enable
-corepack prepare pnpm@11.5.1 --activate
-pnpm install --frozen-lockfile
-pnpm --dir edge install --frozen-lockfile
-pnpm --dir cloud-worker install --frozen-lockfile
-pnpm --dir guide-site install --frozen-lockfile</code></div></div>
-                <div><p>CHECK THE APPLICATION</p><div class="code-block run-command"><button class="copy" data-copy="pnpm run build" aria-label="Copy application build command">Copy</button><code>pnpm run build</code></div><small>The desktop service and control plane compile together.</small></div>
-                <div data-only="editor desktop property"><p>BUILD AND OPEN THE EDITOR</p><div class="code-block run-command"><button class="copy" data-copy="bash ./scripts/activate.sh" aria-label="Copy editor build and launch command">Copy</button><code>bash ./scripts/activate.sh</code></div><small>On Linux and macOS, review the toolchain and dependency prompts. Windows users can open LumenSight Editor from the Start menu after installing the MSI.</small></div>
+              <div class="panel-heading"><span>02 / RESTORE</span><h3>Prepare the workspaces</h3><p>Use Bash at the repository root with Node 24 and <code>pnpm@11.5.1</code>. On Windows, run Linux builds in WSL with Linux tools.</p></div>
+              <div data-only="proof">
+                <div class="step-purpose"><span>PROTOCOL TEST</span><p>Restore the root dependencies. This route runs without the graphical apps, cameras or lights.</p></div>
+                <div class="code-block run-command"><button class="copy" data-copy="pnpm install --frozen-lockfile" aria-label="Copy dependency command">Copy</button><code>pnpm install --frozen-lockfile</code></div>
+                <aside class="checkpoint"><span>Continue when</span><p>The install finishes successfully and Docker Compose is running.</p></aside>
               </div>
-              <div class="code-block run-command"><button class="copy" data-copy="pnpm --dir guide-site dev" aria-label="Copy guide command">Copy</button><code>pnpm --dir guide-site dev</code></div>
-              <p class="panel-copy">For a separate guide preview, open the address printed after <code>LUMEN_GUIDE_READY</code>. The packaged guide is available in <strong>Home controls → Settings → Operator guide</strong>.</p>
-              <aside class="checkpoint"><span>CONTINUE WHEN</span><p>The build completes without errors. For desktop setups, open the furnished demo and locate Home controls in the menu bar.</p></aside>
+              <div data-only="editor desktop property">
+                <div class="step-purpose"><span>BUILD AND OPEN STUDIO</span><p>Review the setup prompts. The helper builds the native editor, private desktop services, offline guide and Electron workspace.</p></div>
+                <div class="code-block run-command"><button class="copy" data-copy="bash ./scripts/activate.sh" aria-label="Copy Studio build and launch command">Copy</button><code>bash ./scripts/activate.sh</code></div>
+                <p class="panel-copy">Open <b>Application → Operator guide</b> for the built-in guide. For a separate preview, use a second terminal and open the address printed after <code>LUMEN_GUIDE_READY</code>.</p>
+                <div class="code-block run-command"><button class="copy" data-copy="pnpm --dir guide-site dev" aria-label="Copy guide command">Copy</button><code>pnpm --dir guide-site dev</code></div>
+                <aside class="checkpoint"><span>Continue when</span><p>The LumenSight workspace opens. Choose <b>Light study</b> to test a sightline or <b>Model editor</b> to open a standalone layout.</p></aside>
+              </div>
               <div data-only="editor"><p class="kicker">Try the demo</p><p>Use the <a href="#editor">editor tour</a> to load the sample walk. Save a local copy to keep your changes.</p></div>
               <label class="run-done"><input type="checkbox" data-run-check="2"><span>I built the workspaces for this setup.</span></label>
             </article>
@@ -282,17 +280,18 @@ pnpm --dir guide-site install --frozen-lockfile</code></div></div>
               <div class="panel-heading"><span>03 / OPTIONAL PROOF</span><h3>Prove the protocol without hardware.</h3><p>This check starts and removes its own Docker stack. Keep the Step 04 stack off.</p></div>
               <div class="step-purpose"><span>WHAT THIS DOES</span><p>Creates two homes, simulates camera/HA events, checks blind occupancy and client parity, interrupts cloud, restarts edge, and verifies recovery.</p></div>
               <div class="code-block run-command"><button class="copy" data-copy="pnpm run test:e2e:rollout" aria-label="Copy rollout command">Copy</button><code>pnpm run test:e2e:rollout</code></div>
-              <aside class="run-note"><strong>What this proves</strong><span>Protocol clients use the durable control plane and a simulated property adapter. The proof runs without the graphical apps, production edge, RTMO or physical devices.</span></aside>
-              <div class="env-table"><div><span>VARIABLES HERE</span><strong>None</strong><p>Ephemeral encrypted state is removed from <code>e2e/rollout/.runtime</code>.</p></div></div>
+              <aside class="run-note"><strong>What this proves</strong><span>Protocol clients use the durable control plane and a simulated property adapter. The test runs without React Native, Studio, the production edge, RTMO or physical devices. It removes its own stack and encrypted test state on exit.</span></aside>
               <aside class="checkpoint"><span>CONTINUE WHEN</span><p>The command exits 0 and prints <code>LumenSight rollout E2E passed</code>. Hardware-free users are done.</p></aside>
               <label class="run-done"><input type="checkbox" data-run-check="3"><span>I verified the result or skipped this optional proof.</span></label>
             </article>
 
             <article id="run-panel-4" data-run-panel="4">
-              <div class="panel-heading"><span>04 / SHARED BACKEND</span><h3>Start the backend your clients can reach.</h3><p>Local Compose is for desktop use. A property with a real edge or phone requires trusted HTTPS.</p></div>
+              <div class="panel-heading"><span>04 / COORDINATOR</span><h3>Choose one coordinator</h3><p>Keep the development stack on loopback. A physical phone or separate controller needs trusted HTTPS to the same coordinator.</p></div>
+              <aside class="run-note" data-only="desktop"><strong>Private stack</strong><span>Choose <b>Services → This computer → Private stack → Start</b> in Studio. Have an unlocked keyring and Docker access to the matching GHCR images. Confirm five running services and a healthy gateway. The source command below is an alternative. Only one stack can use port 8787.</span></aside>
+              <aside class="run-note" data-only="property"><strong>Existing Railway deployment</strong><span>Connect under <b>Services → Railway</b> with a project token scoped to the intended environment. Check the target before changing any service. Disconnect to forget the token.</span></aside>
               <div class="split-commands">
-                <div data-only="desktop"><p>DESKTOP</p><div class="code-block run-command"><button class="copy" data-copy="docker compose -f server/docker-compose.yml up --build -d --wait&#10;docker compose -f server/docker-compose.yml ps" aria-label="Copy backend commands">Copy</button><code>docker compose -f server/docker-compose.yml up --build -d --wait
-docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, PostgreSQL, Redis, MinIO, bucket creation, migrations; <code>127.0.0.1:8787</code>.</small></div>
+                <div data-only="desktop"><p>DEVELOPMENT STACK</p><div class="code-block run-command"><button class="copy" data-copy="docker compose -f server/docker-compose.yml up --build -d --wait&#10;docker compose -f server/docker-compose.yml ps" aria-label="Copy backend commands">Copy</button><code>docker compose -f server/docker-compose.yml up --build -d --wait
+docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, PostgreSQL, Redis, Silo object storage, bucket creation and migrations on <code>127.0.0.1:8787</code>.</small></div>
                 <div data-only="property"><p>REAL PROPERTY</p><div class="production-callout"><b>TRUSTED HTTPS REQUIRED</b><p>Deploy <code>server/Dockerfile</code> with <code>server/railway.json</code>, or equivalent trusted TLS. Set final HTTPS <code>PUBLIC_URL</code> before account creation. See <code>docs/deployment.md</code>.</p></div></div>
               </div>
               <div class="endpoint-grid" data-only="desktop">
@@ -302,7 +301,7 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
               </div>
               <aside class="run-note"><strong>Check the chosen origin</strong><span>Check <code>/healthz</code> and <code>/readyz</code> on your chosen backend. For a property, verify the final <code>PUBLIC_URL</code> from the workstation, phone network, and edge host.</span></aside>
               <div class="env-table multi">
-                <div data-only="desktop"><span>LOCAL COMPOSE</span><strong>Nothing to set</strong><p>Embedded dev values and HTTP <code>PUBLIC_URL</code>; never expose it.</p></div>
+                <div data-only="desktop"><span>SOURCE COMPOSE</span><strong>Local use only</strong><p>Keep the embedded development values and HTTP <code>PUBLIC_URL</code> private.</p></div>
                 <div data-only="property"><span>NODE_ENV</span><strong>production</strong><p>Required production security and durable-dependency policy.</p></div>
                 <div data-only="property"><span>PUBLIC_URL</span><strong>Required, non-secret</strong><p>Final trusted HTTPS origin for login and live sync.</p></div>
                 <div data-only="property"><span>LUMEN_SIGNING_SECRET</span><strong>Required secret</strong><p>At least 32 bytes; signs control-plane credentials.</p></div>
@@ -317,16 +316,16 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
             </article>
 
             <article id="run-panel-5" data-run-panel="5">
-              <div class="panel-heading"><span>05 / FIRST OWNER</span><h3>Create the Owner and enroll an authenticator</h3><p>Open <strong>Home controls → Account</strong> in LumenSight Editor. If you already have an account, sign in and continue to the next step.</p></div>
+              <div class="panel-heading"><span>05 / FIRST OWNER</span><h3>Create the Owner and enroll an authenticator</h3><p>Open <b>Account</b> in Studio. For an existing account, choose <b>Account → Sign in</b> and continue to the next step.</p></div>
               <div class="step-purpose"><span>SERVER</span><p>Choose <b>Change server</b> and verify <code data-control-origin>http://127.0.0.1:8787</code> before entering your credentials.</p></div>
               <aside class="run-note warning" data-only="property"><strong>Use trusted HTTPS</strong><span>Replace the placeholder with the public address you checked in Step 04. Never send account or device credentials to an unverified host.</span></aside>
               <div class="ordered-actions compact">
                 <div><b>1</b><span><strong>Create owner account</strong><small>Enter your email, a password of at least 12 characters and a household name. Create the household once.</small></span></div>
-                <div><b>2</b><span><strong>Save your recovery codes offline</strong><small>Add the displayed key to your authenticator. Save all eight single-use recovery codes privately before leaving this screen.</small></span></div>
-                <div><b>3</b><span><strong>Verify enrollment</strong><small>Enter your password and a fresh authenticator code. If interrupted after saving the key, choose <b>Finish authenticator enrollment</b> on the Account page.</small></span></div>
+                <div><b>2</b><span><strong>Save your recovery codes offline</strong><small>Add the displayed setup key to your authenticator. Keep each single-use recovery code private.</small></span></div>
+                <div><b>3</b><span><strong>Verify enrollment</strong><small>Enter your password and a fresh authenticator code. After an interruption, choose <b>Finish authenticator enrollment</b>. If the key or recovery codes were lost before verification, choose <b>Restart authenticator enrollment</b> with the original password. Keep only the new key and codes.</small></span></div>
               </div>
               <div class="env-table"><div><span>LUMEN_CONTROL_URL</span><strong>Optional desktop server address</strong><p>A developer can set the initial address before launch. The edge has its own <code>LUMEN_CONTROL_PLANE_URL</code>.</p></div></div>
-              <aside class="checkpoint"><span>CONTINUE WHEN</span><p>The editor says Signed in and your recovery codes are stored safely.</p></aside>
+              <aside class="checkpoint"><span>Continue when</span><p>You are signed in and the recovery codes are stored safely.</p></aside>
               <label class="run-done"><input type="checkbox" data-run-check="5"><span>I verified the Owner account.</span></label>
             </article>
 
@@ -334,24 +333,26 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
               <div class="panel-heading"><span>06 / PROPERTY</span><h3>Choose a property</h3><p>Open <b>Account → Account details</b> and confirm your email, household and role. If signed out, enter your account details and a fresh code, or select <b>Use browser</b> and approve your own device code.</p></div>
               <div class="ordered-actions compact">
                 <div><b>1</b><span><strong>Open Properties</strong><small>Choose <b>Open property</b> for an existing home. Check the name, role and revisions before making changes.</small></span></div>
-                <div><b>2</b><span><strong>Create a property only if needed</strong><small>Select <b>Create property</b>. Enter its name and, if you belong to several households, the household ID from Account details. A new home has an empty schema-v3 world in <code>draft</code>.</small></span></div>
+                <div><b>2</b><span><strong>Create a property only if needed</strong><small>Select <b>Create property</b>. Enter its name and, if you belong to several households, the household ID from Account details. A new home’s lifecycle is <code>draft</code>.</small></span></div>
                 <div><b>3</b><span><strong>Review the draft</strong><small>Open <b>Overview</b>. If creation was interrupted, check Properties first. Retry with the same name and household to recover a pending request.</small></span></div>
               </div>
               <p class="panel-copy">A new property starts from a deterministic empty schema-v3 snapshot with no sample camera, person, light zone, or fixture. A first claim does not assume a seeded <code>/var/lib/lumensight/world</code> directory.</p>
-              <aside class="run-note" data-only="property"><strong>First edge only</strong><span>As Owner, choose <b>Property edge → Generate edge code</b> when ready to claim the edge. Keep the one-time code private and check the expiry time. Leave an existing pairing intact.</span></aside>
+              <aside class="run-note" data-only="property"><strong>First edge only</strong><span>As Owner, choose <b>Controller → Generate edge code</b> when ready to claim the edge. Keep the one-time code private and check the expiry time. Leave an existing pairing intact.</span></aside>
               <aside class="checkpoint"><span>CONTINUE WHEN</span><p>The right property is open. For a desktop-only setup, leave the home in Draft and go to the review step.</p></aside>
               <label class="run-done"><input type="checkbox" data-run-check="6"><span>I checked my property and role.</span></label>
             </article>
 
             <article id="run-panel-7" data-run-panel="7">
-              <div class="panel-heading"><span>07 / PROPERTY EDGE</span><h3>Claim edge, bind HA, select lights.</h3><p>This real-property stage runs on the Linux edge and authenticated workstation.</p></div>
+              <div class="panel-heading"><span>07 / PROPERTY EDGE</span><h3>Pair a controller and select lights</h3><p>Choose one controller for this property. Verify the pinned RTMO-S model and matching trusted TLS certificate and private key before starting.</p></div>
+              <aside class="run-note"><strong>Run on this computer</strong><span>In Studio choose <b>Controller → Set up this computer</b>. Select the model and TLS files, enable Docker host networking and limit access to your trusted network. Use <b>Reconnect this computer</b> after signing back in. Skip the separate Linux setup below and continue with Home Assistant.</span></aside>
+              <p class="panel-copy">For a separate Linux edge, start at the repository root on that host. Preserve any existing configuration.</p>
               <div class="code-block run-command"><button class="copy" data-copy="test -e edge/.env || (umask 077 &amp;&amp; set -C &amp;&amp; cat edge/.env.example &gt; edge/.env)&#10;chmod 600 edge/.env" aria-label="Copy first-time edge preparation">Copy</button><code>test -e edge/.env || (umask 077 &amp;&amp; set -C &amp;&amp; cat edge/.env.example &gt; edge/.env)
 chmod 600 edge/.env</code></div>
               <div class="ordered-actions compact">
                 <div><b>1</b><span><strong>Edit <code>edge/.env</code> on Linux.</strong><small>The command above keeps an existing file. Replace every <code>CHANGE_ME</code>, set the host paths and save before starting the agent. Preserve the secret key on an existing edge.</small></span></div>
                 <div><b>2</b><span><strong>Verify RTMO-s.</strong><small>Run <code>sha256sum /path/to/rtmo-s-body7-640.onnx</code> with your actual model path. The SHA-256 must match <code>d0703d40d19f3921da51ae725402d5fdae4d2478c7442072d3101bd396f370d8</code>.</small></span></div>
-                <div><b>3</b><span><strong>Start and claim.</strong><small>For a first claim only, set the Step 06 code in the file. Wait for HTTPS to start and the edge to come online.</small></span></div>
-                <div><b>4</b><span><strong>Bind local edge</strong><small>In <b>Property edge</b>, enter the trusted local HTTPS address and local administrator token.</small></span></div>
+                <div><b>3</b><span><strong>Start and claim</strong><small>For a first claim only, set the one-time code from Step 06 and the expected property ID in the file. Start the container with the Linux command below. Check that HTTPS is working and the controller is online.</small></span></div>
+                <div><b>4</b><span><strong>Bind local edge</strong><small>In <b>Controller</b>, enter the trusted local HTTPS address and local administrator token.</small></span></div>
                 <div><b>5</b><span><strong>Connect Home Assistant</strong><small>In the same panel, enter the Home Assistant URL and access token. The bound edge receives the credential.</small></span></div>
                 <div><b>6</b><span><strong>Choose the first lights</strong><small>In <b>Lights → Choose Home Assistant lights</b>, select <b>Add fixture</b> for each intended light. They start unassigned and unmanaged.</small></span></div>
               </div>
@@ -359,7 +360,7 @@ chmod 600 edge/.env</code></div>
                 <div><span>SECRET STORE</span><code>LUMEN_EDGE_SECRET_KEY</code><small>base64 32-byte key</small></div>
                 <div><span>LOCAL ADMIN</span><code>LUMEN_EDGE_LOCAL_TOKEN</code><small>private, entered in Bind local edge</small></div>
                 <div><span>CLOUD ORIGIN</span><code>LUMEN_CONTROL_PLANE_URL</code><small>trusted HTTPS seen by edge</small></div>
-                <div><span>FIRST CLAIM</span><code>LUMEN_EDGE_PAIRING_CODE</code><small>remove after claim</small></div>
+                <div><span>FIRST CLAIM</span><code>LUMEN_EDGE_PAIRING_CODE</code><small>Remove after claim. Set <code>LUMEN_EDGE_EXPECTED_HOME_ID</code> to guard against pairing the wrong property.</small></div>
                 <div><span>POSE MODEL</span><code>LUMEN_RTMO_MODEL_PATH</code><small>host mount path</small></div>
                 <div><span>EDGE HTTPS</span><code>HOST / PORT / CERT / KEY</code><small>LAN bind; default 7341</small></div>
               </div>
@@ -368,50 +369,51 @@ chmod 600 edge/.env</code></div>
   -f edge/compose.yaml up --build -d --wait
 docker compose --env-file edge/.env \
   -f edge/compose.yaml logs --tail 50 edge</code></div></div>
-                <div><p>DESKTOP</p><p>Wait for <b>Property edge</b> to show the new edge online. Compare its address with your edge host before entering the token.</p></div>
+                <div><p>DESKTOP</p><p>Wait for <b>Controller</b> to show the new edge online. Compare its address with your edge host before entering the token.</p></div>
               </div>
-              <aside class="run-note warning"><strong>Stay in Shadow</strong><span>Choose <b>Overview → Use shadow mode</b> during commissioning. Review decisions in Live status while physical automation remains disabled. Remove <code>LUMEN_EDGE_PAIRING_CODE</code> from the edge environment after a successful claim.</span></aside>
-              <aside class="checkpoint"><span>CONTINUE WHEN</span><p>Edge online, local binding and HA connected, candidates have actual telemetry, light IDs recorded, lifecycle <code>shadow</code>.</p></aside>
+              <aside class="run-note warning"><strong>Stay in Shadow</strong><span>Choose <b>Overview → Request Shadow</b> and wait for the applied mode before commissioning. For a separate edge, remove <code>LUMEN_EDGE_PAIRING_CODE</code> after a successful claim and recreate the container with its persistent volume.</span></aside>
+              <aside class="checkpoint"><span>Continue when</span><p>The edge is online in Shadow, Home Assistant is connected and the intended fixtures show current device readings.</p></aside>
               <label class="run-done"><input type="checkbox" data-run-check="7"><span>The edge, HA, and initial lights are connected.</span></label>
             </article>
 
             <article id="run-panel-8" data-run-panel="8">
-              <div class="panel-heading"><span>08 / MAP + AUTHOR</span><h3>Capture, then confirm property topology.</h3><p>This managed-property step requires Step 07's bound edge. Mobile proposes structure; the native editor confirms every safety-relevant record.</p></div>
+              <div class="panel-heading"><span>08 / MAP + AUTHOR</span><h3>Map and publish the property model</h3><p>Start with a bound controller in Shadow. A phone can propose the structure. The model editor is where you confirm records and fixture assignments.</p></div>
               <div class="ordered-actions compact">
-                <div><b>1</b><span><strong>Run mobile against the same HTTPS control plane.</strong><small>Log in and select the Step 06 home.</small></span></div>
-                <div><b>2</b><span><strong>Choose Property edge → Pair a phone.</strong><small>In <b>Map → Pair local edge</b>, enter the endpoint and code. Compare the fingerprint.</small></span></div>
-                <div><b>3</b><span><strong>Finish the guided pass.</strong><small>Keep overlap and wait for exact frame acknowledgements.</small></span></div>
+                <div><b>1</b><span><strong>Choose the same property</strong><small>Sign in to the verified HTTPS coordinator on your phone and select the home from Step 06.</small></span></div>
+                <div><b>2</b><span><strong>Controller → Pair a phone</strong><small>In <b>Map → Local pairing → Pair local edge</b>, enter the trusted endpoint and one-time code. Compare the fingerprint before confirming.</small></span></div>
+                <div><b>3</b><span><strong>Finish the guided pass</strong><small>Follow the <a href="#mobile">survey and capture steps</a>. Wait for frame acknowledgements. Check the surveyed geometry and revision, then choose <b>Apply reviewed map</b> only if they match the property.</small></span></div>
                 <div><b>4</b><span><strong>Author in dependency order.</strong><small>Boundary &rarr; sections &rarr; portals &rarr; cameras/coverage &rarr; fixtures using Step 07 IDs/entities &rarr; zones/two-way mappings.</small></span></div>
-                <div><b>5</b><span><strong>Confirm and save.</strong><small>Transient runtime tracks never dirty the world.</small></span></div>
+                <div><b>5</b><span><strong>Confirm and publish</strong><small>Use <b>File → Publish Home</b> in the managed editor. Wait for confirmation from the active controller.</small></span></div>
               </div>
               <div class="split-commands">
-                <div><p>MOBILE TERMINAL</p><div class="code-block run-command"><button class="copy" data-copy="cd mobile&#10;flutter pub get&#10;flutter analyze&#10;flutter test&#10;flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOST" aria-label="Copy mobile commands">Copy</button><code>cd mobile
-flutter pub get
-flutter analyze
-flutter test
-flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOST</code></div></div>
-                <div><p>DESKTOP EDITOR</p><p>Choose <b>Overview → Open property model</b>. In the new window, use <b>Inspector → Managed Home Schema</b> to review the structure and confirm the authored records.</p></div>
+                <div><p>REACT NATIVE SOURCE BUILD</p><div class="code-block run-command"><button class="copy" data-copy aria-label="Copy mobile setup commands">Copy</button><code>cd mobile
+pnpm install --frozen-lockfile
+pnpm run typecheck
+pnpm run lint
+pnpm test
+pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</code> terminal use <code>pnpm android</code> with JDK 17 and the Android SDK. On macOS with Xcode, run <code>bundle install</code> and <code>bundle exec pod install --project-directory=ios</code> before <code>pnpm ios</code>.</small></div>
+                <div><p>DESKTOP EDITOR</p><p>In Studio choose <b>Overview → Open model</b>. In the native Workspace, choose <b>Open property model</b>. Use <b>Inspector → Managed Home Schema</b> to review the structure and confirm authored records.</p></div>
               </div>
               <div class="env-table">
-                <div><span>LUMEN_API_ENDPOINT</span><strong>Flutter build-time origin</strong><p>Non-secret, device-reachable trusted HTTPS; host localhost is wrong.</p></div>
-                <div><span>LOCAL EDGE ENDPOINT</span><strong>Entered in app</strong><p>Second trusted HTTPS origin; mapping frames upload directly.</p></div>
+                <div><span>COORDINATOR</span><strong>Use this coordinator</strong><p>Enter the verified HTTPS address from Step 04. The phone must be able to reach it.</p></div>
+                <div><span>LOCAL EDGE ENDPOINT</span><strong>Pair on the property network</strong><p>Use a second trusted HTTPS address for the controller. Mapping frames upload directly to it.</p></div>
               </div>
-              <aside class="run-note warning"><strong>Replace before running</strong><span>Replace <code>CHANGE_ME_CONTROL_PLANE_HOST</code> with Step 04's device-reachable trusted hostname. Capture can propose structural surfaces only. Author fixtures from explicit HA selections and create zones manually.</span></aside>
+              <aside class="run-note warning"><strong>Choose every fixture</strong><span>Capture only proposes structure. Select fixtures explicitly in Home Assistant and author each zone manually.</span></aside>
               <aside class="checkpoint"><span>CONTINUE WHEN</span><p>Capture finishes, required records are confirmed, fixture/zone links agree, save advances <code>world_revision</code>.</p></aside>
               <label class="run-done"><input type="checkbox" data-run-check="8"><span>The confirmed world is saved through the edge.</span></label>
             </article>
 
             <article id="run-panel-9" data-run-panel="9">
-              <div class="panel-heading"><span>09 / COMMISSION</span><h3>Bind cameras, calibrate, finalize lights.</h3><p>Secrets go only to the bound edge through protected stdin. Replace example IDs and coordinates with real authored data.</p></div>
+              <div class="panel-heading"><span>09 / COMMISSION</span><h3>Calibrate cameras and assign lights</h3><p>Keep credentials on the bound controller. Use real surveyed coordinates and authored camera IDs.</p></div>
               <div class="ordered-actions compact">
-                <div><b>1</b><span><strong>Discover and connect an authored camera.</strong><small>ONVIF needs address and credentials; manual RTSP uses <code>rtsp(s)://</code> and <code>--profile manual</code>.</small></span></div>
-                <div><b>2</b><span><strong>Submit at least four real marker points.</strong><small><code>image-x,image-y,world-x,world-z</code>, floor height, forward vector.</small></span></div>
-                <div><b>3</b><span><strong>Poll until online/calibrated.</strong><small>The editor queues work. Confirm frustum and coverage.</small></span></div>
+                <div><b>1</b><span><strong>Connect an authored camera</strong><small>In <b>Cameras</b> choose <b>Discover cameras</b>, then <b>Bind authored camera</b>. Enter its ID, ONVIF or RTSP address and credentials. Select the matching profile or use automatic selection.</small></span></div>
+                <div><b>2</b><span><strong>Calibrate with a local 640 × 640 still</strong><small>Measure at least four floor points and three raised points. For each marker enter image X Y in pixels, world X Z in metres and height Y for raised points. Supply floor height and the camera’s forward vector.</small></span></div>
+                <div><b>3</b><span><strong>Check calibration</strong><small>Reopen Cameras to check health, coverage and calibration status. If the revisions differ, refresh and verify the camera ID before retrying.</small></span></div>
                 <div><b>4</b><span><strong>Classify and assign each light.</strong><small>Outdoor inferred occupancy is separate Owner opt-in.</small></span></div>
-                <div><b>5</b><span><strong>Inspect Actual versus Desired.</strong><small>Never call an unacknowledged command physical state.</small></span></div>
+                <div><b>5</b><span><strong>Compare reported and desired states</strong><small>Wait for a fresh fixture observation after every change. A queued command only records the request.</small></span></div>
               </div>
               <div class="split-commands">
-                <div><p>CAMERAS</p><p>Choose <b>Discover cameras</b>, then <b>Bind authored camera</b> with the matching camera ID, local source and credentials. For <b>Calibrate</b>, enter one row of four coordinates per real marker. Wait for confirmation before checking coverage.</p></div>
+                <div><p>CAMERAS</p><p>In <b>Calibrate</b>, choose <b>Reachable</b> to check clear paths from eye height to a zone. <b>In view</b> also requires measured viewing direction.</p></div>
                 <div><p>LIGHTS</p><p>Choose <b>Manage fixture → Classify fixture</b>. Only the Owner can enable inferred outdoor occupancy. In <b>Assign zones</b>, choose matching zones and confirm whether to enable management.</p></div>
               </div>
               <aside class="run-note warning"><strong>Check the readings</strong><span>Compare each fixture’s reported state with the desired state and its last observation. Keep conflicting readings in Shadow until the cause is clear.</span></aside>
@@ -421,26 +423,27 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
 
             <article id="run-panel-10" data-run-panel="10">
               <div class="panel-heading"><span>10 / REVIEW + OPERATE</span><h3>Review the property in shadow mode</h3><p>Shadow computes decisions without physical commands. Activation is the final Owner action for a commissioned property.</p></div>
-              <aside class="run-note" data-only="desktop"><strong>Desktop-only setup</strong><span>Keep the unpaired home in Draft. Verify the name and revisions in Overview, then open Live status to check the connection.</span></aside>
+              <aside class="run-note" data-only="desktop"><strong>Desktop-only setup</strong><span>Keep the unpaired home in Draft. Verify its name and revisions in Overview. Check <b>Application → Installation diagnostics</b>. Stop a private stack from <b>Services</b> or use the stop command below for a source deployment.</span></aside>
               <div data-only="property">
                 <div class="ordered-actions compact">
-                <div><b>1</b><span><strong>Verify the physical property</strong><small>In Home controls, check the edge heartbeat, camera coverage, fixture assignments and occupancy. Walk across a confirmed portal and compare Live status with what you see.</small></span></div>
-                <div><b>2</b><span><strong>Activate only after review</strong><small>The Owner chooses <b>Overview → Activate automation</b> and confirms. Check actual fixture feedback before relying on automation.</small></span></div>
-                <div><b>3</b><span><strong>Return to Shadow</strong><small>Use <b>Overview → Use shadow mode</b> to stop automation. Check forced lights separately and choose <b>Resume auto</b> when the override is no longer needed.</small></span></div>
+                <div><b>1</b><span><strong>Verify the property in Shadow</strong><small>Confirm the applied mode and controller connection. Review the plan, rays, occupancy, fixture assignments and reported device states. Walk across a confirmed portal and compare the counts with what you see.</small></span></div>
+                <div><b>2</b><span><strong>Activate only after review</strong><small>When all readiness checks pass, the Owner chooses <b>Overview → Activate</b> in Studio. Confirm the applied mode and actual fixture feedback. If a follow-up read fails, refresh before sending another action.</small></span></div>
+                <div><b>3</b><span><strong>Return to Shadow</strong><small>Choose <b>Request Shadow</b> and wait for confirmation. During a coordinator outage use <b>Pause locally</b> on the bound Owner desktop. Review any newer configuration before confirming again. Wait for <b>Local Shadow</b> and the confirmed revision. Recheck each light after sync. Pausing leaves individual lights and overrides in their current states.</small></span></div>
               </div>
               </div>
               <div class="frontend-grid">
-                <div><span>HOME CONTROLS</span><h4>Live status</h4><p>Check the last received snapshot and connection state. Select <b>Issues only</b> to isolate faults and uncertain counts, then <b>Show all</b> to return. Use <b>Save status JSON</b> for an offline record.</p></div>
+                <div><span>STUDIO</span><h4>Find a device</h4><p>Use <b>Go to</b> (<kbd>Ctrl+K</kbd> or <kbd>⌘K</kbd>) to find properties and tools. In an open property, search by name or ID for a fixture, zone, camera or occupancy section. Selecting a result opens its details without switching a light.</p></div>
+                <div data-only="property"><span>WORKSPACE</span><h4>Live status</h4><p>Check the last received snapshot and connection state. Choose <b>Issues only</b> to isolate faults and uncertain counts, then <b>Show all</b> to return. <b>Save status JSON</b> includes private property data. Keep it in a secure location.</p></div>
                 <div data-only="property"><span>SPATIAL EDITOR</span><h4>Live 3D</h4><p>Compare the model’s world revision and live overlays with Overview.</p></div>
                 <div data-only="property"><span>MOBILE</span><h4>Same home</h4><p>Compare lifecycle, camera health, occupancy, light states and times.</p></div>
               </div>
               <div class="split-commands">
                 <div><p>VERIFY THE PROTOCOL</p><div class="code-block run-command"><button class="copy" data-copy="pnpm run test:e2e:rollout" aria-label="Copy protocol test">Copy</button><code>pnpm run test:e2e:rollout</code></div></div>
                 <div data-only="desktop"><p>STOP &middot; KEEP DATA</p><div class="code-block"><button class="copy" data-copy="docker compose -f server/docker-compose.yml down" aria-label="Copy local stop command">Copy</button><code>docker compose -f server/docker-compose.yml down</code></div></div>
-                <div data-only="property"><p>STOP &middot; KEEP DATA</p><div class="code-block run-command"><button class="copy" data-copy="docker compose --env-file edge/.env -f edge/compose.yaml down" aria-label="Copy edge stop command">Copy</button><code>docker compose --env-file edge/.env -f edge/compose.yaml down</code></div></div>
+                <div data-only="property"><p>SEPARATE EDGE · STOP FOR MAINTENANCE</p><small>First confirm Shadow and arrange manual lighting. Stopping the controller interrupts local automation.</small><div class="code-block run-command"><button class="copy" data-copy="docker compose --env-file edge/.env -f edge/compose.yaml down" aria-label="Copy edge stop command">Copy</button><code>docker compose --env-file edge/.env -f edge/compose.yaml down</code></div></div>
               </div>
               <div class="env-table">
-                <div><span>LUMEN_RTMO_GOLDEN_MODEL_PATH</span><strong>Optional test input</strong><p>Verified real model; without it golden test skips.</p></div>
+                <div><span>LUMEN_RTMO_GOLDEN_MODEL_PATH</span><strong>Optional test input</strong><p>Set this to the verified model for the separate real-inference test.</p></div>
               </div>
               <aside class="checkpoint"><span>FINISHED WHEN</span><p>Clients agree, verification passes, and services are running or stopped as intended. For a property, verify rollback before reactivating.</p></aside>
               <label class="run-done"><input type="checkbox" data-run-check="10"><span>The route is verified and safely operating or stopped.</span></label>
@@ -461,48 +464,58 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
         <div class="section-number">Chapter 01 / Install LumenSight</div>
         <div class="section-intro">
           <h2>Install the desktop package</h2>
-          <p>Choose one of eight release packages for LumenSight Editor to get the spatial workspace, Home controls, a private Node runtime and this local guide. Operators do not need pnpm, CMake, vcpkg, or a compiler.</p>
+          <p>Choose one of eight release packages per channel for <b>LumenSight Desktop</b>. Studio includes the Electron workspace, native model editor, a private Node runtime and this offline guide. Operators do not need pnpm, CMake, vcpkg, or a compiler.</p>
         </div>
         <div class="steps">
           <article class="step-card dark-card">
             <span class="step-index">01</span>
             <p class="card-label">INSTALL</p>
             <h3>Choose a native package</h3>
-            <p>Open the <a href="https://github.com/AlexisSliwak/Lumen-Sight/releases" target="_blank" rel="noreferrer">project releases</a>. Match x64 or ARM64 to your computer, then choose MSI on Windows, PKG on macOS, DEB on Debian or Ubuntu, or RPM on Fedora or RHEL. Check the package trust and checksum before installing.</p>
+            <p>Open <a href="https://github.com/AlexisSliwak/Lumen-Sight/releases" target="_blank" rel="noreferrer">GitHub Releases</a>. Match x64 or ARM64, then choose MSI on Windows, PKG on macOS, DEB on Debian or Ubuntu, or RPM on Fedora. Verify the file against <code>SHA256SUMS</code> and confirm the commit in <code>build.json</code>. Keep Nightly on a test property in Shadow.</p>
           </article>
           <article class="step-card cyan-card">
             <span class="step-index">02</span>
             <p class="card-label">OPEN</p>
             <h3>Start with a local layout</h3>
-            <p>Launch LumenSight Editor from your applications menu. Explore the demo without an account, or open <b>Home controls → Account</b> to connect a property. You can explore the local creative demo and return to the same layout after managing a property.</p>
+            <p>Launch LumenSight and try <b>Raise partition</b> in the isolated demo. Use <b>Light study</b> to move the observer or <b>Model editor</b> to explore the layout. If you chose the separate editor package, open LumenSight Editor from your applications menu.</p>
           </article>
           <article class="step-card paper-card">
             <span class="step-index">03</span>
             <p class="card-label">CHECK</p>
             <h3>Verify your installation</h3>
-            <p>Choose <b>Home controls → Settings → Diagnostics</b> to check the editor, runtime and guide. Select <b>Save diagnostics JSON</b> for a report without home data, file paths or credentials. On Linux, sign-in also needs <code>secret-tool</code> and an unlocked Secret Service keyring.</p>
+            <p>Under <b>Application → Installation diagnostics</b> check the editor, guide and private runtime. The installed app never builds the source tree. Use <b>Save diagnostics JSON</b> for a report. On Linux, sign-in needs <code>secret-tool</code> and an unlocked Secret Service keyring.</p>
           </article>
         </div>
         <div class="success-strip">
           <span class="pulse"></span>
           <div>
-            <p><strong>Read the guide offline.</strong> In Settings, choose <b>Operator guide</b>. The editor serves the built-in pages on <code>127.0.0.1</code>. Use <b>Get local link</b> to open them in another browser and <b>Stop guide</b> to close the local server.</p>
+            <p><strong>Read the guide offline.</strong> Choose <b>Application → Operator guide</b> in Studio or <b>Open operator guide</b> in the native Workspace. The guide opens on <code>127.0.0.1</code>. Use <b>Get local link</b> to open the address yourself. <b>Stop local guide</b> or <b>Stop guide</b> closes the server. Export progress before closing if you will use another browser, file or port.</p>
             <details>
-              <summary>Updates and release channels</summary>
-              <p>Find your running version, channel and <b>Current release notes</b> in Settings. New installations default to Stable. In <b>Updates and alerts</b>, select Stable or Nightly. A different channel stays pending until you install a matching build.</p>
-              <p>Allow automatic checks to contact GitHub Releases or your configured local feed at launch and daily. You can mute alerts independently. Enable <b>Download installers in the background</b> separately to allow automatic downloads. <b>Check now</b> also works with automatic checks off. Review the offered version, read what changed, and save all layouts before opening an installer.</p>
-              <p>Imports keep this computer’s update permissions. If another window changes your choices while you edit, reopen <b>Updates and alerts</b> and review the current settings. Turning off background downloads leaves a download you started manually running.</p>
-              <p>The editor checks compatibility, package type, size and SHA-256 before opening the system installer. The installer controls installation and removal. If verification fails, keep the working build and try again when the publisher provides a compatible package.</p>
+              <summary>Studio and phone updates</summary>
+            <p>At first launch, choose <b>Enable checks</b> to check GitHub at launch and daily while open. Studio and the phone show the channel and version on the main screen. Choose <b>View update</b> for details or dismiss that version until your next launch. <b>No thanks</b> keeps checks manual.</p>
+            <p>Choose Application → Stable or Nightly → Check for updates. Read <b>What’s new</b> for the running and offered builds. Choose <b>Download installer</b>, then <b>Open installer</b> or <b>Later</b>. The verified package stays under Application. Reopen the installed channel and check the running version. A pending switch still runs the original build.</p>
+              <p>Stable is the default. Change automatic checks in Application or phone Settings. In Studio, turn on Automatic downloads separately. Use Cancel update to stop a transfer. Import keeps this computer’s permissions for checks and downloads. Restore defaults turns both off. Choose separate alerts for versions, connectivity and automation. Export, import or restore preferences without changing accounts, saved passes or property data. Use Report a bug or Suggest an improvement to review a draft before sending.</p>
+              <p>For a private release, sign in to GitHub in a browser. Keep the installer or portable archive, <code>build.json</code> and <code>SHA256SUMS</code> together. Under Offline and portable options, choose Verify a local release and compare the commit independently. Default packages are intentionally unsigned or ad hoc signed. Keep system protections enabled. If compatibility is unknown, keep the running build and check again later.</p>
+              <p>On the phone, open Settings to check either channel. Use your approved store or <b>Download Android installer</b> if available. Verify the displayed checksum. Android needs a newer build from the same signer. Wait for the next release if the switch is blocked. Removing the app can erase saved passes. For source builds, use Download phone source and follow <code>docs/mobile.md</code> on a computer.</p>
+              <p>To remove Studio, close it and use Installed apps on Windows, move the selected app to Trash on macOS or remove the selected Linux package. Keep projects and backups outside the app. Other channels, user profiles, controllers and hosted services remain in place.</p>
+            </details>
+            <details>
+              <summary>Standalone editor and local update feed</summary>
+              <p>In the standalone editor, choose <b>Workspace → Settings → Check now</b>. Choose <b>Updates and alerts</b> to select Stable or Nightly and allow automatic checks or background downloads. An editor opened by Studio uses Studio’s update controls.</p>
+              <p>By default the editor checks GitHub Releases. For a trusted local feed, set <code>LUMEN_UPDATE_SOURCE</code> to the folder containing <code>manifest.json</code> or use <code>%ProgramData%\LumenSight\UpdateFeed</code>, <code>/Library/Application Support/LumenSight/UpdateFeed</code>, or <code>/var/lib/lumensight/update-feed</code>.</p>
+              <p>Review the offered version. On Windows choose <b>Download MSI installer</b>, then <b>Open MSI installer</b>. Other systems show PKG, DEB or RPM. Use <b>Cancel update task</b> to stop a check or download. Switching back to Stable can offer an older build. Back up your layouts before switching.</p>
+              <p>The editor takes a single-update lock and checks the selected package’s size and SHA-256 before opening it. Wrong-platform, wrong-architecture, missing, corrupt, malformed, symlinked, and path-traversing artifacts are rejected.</p>
+              <p>After confirmation, Windows uses MSI, macOS opens the PKG in Installer, and Linux invokes the matching DEB or RPM package manager with its visible privilege prompt. Save your layouts before completing installation.</p>
+              <p>The local feed checks file integrity. It cannot establish publisher identity. Follow your organization’s policy for signed/notarized platform packages. Automatic installation is never enabled.</p>
             </details>
             <details>
               <summary>Settings, privacy and help</summary>
-              <p>Use <b>Export</b> and <b>Import</b> for preferences. Restore defaults keeps layouts, pairings and accounts. Choose <b>Report a bug</b> or <b>Suggest an improvement</b> to prepare a report and review it before posting. Remove credentials, home identifiers and camera images.</p>
-              <p>In <b>Account → Account details</b>, review active sessions, sign out another device, export personal data or review account deletion. Transfer any shared household and release a paired edge before deleting the only Owner. Confirm the impact and verify your credentials to proceed.</p>
-              <p>If the editor cannot read your login, unlock the credential store and reopen <b>Account</b>. For a missing or damaged login, <b>Reset local session</b> clears the saved sign-in and local edge bindings after confirmation. Sign in again and check <b>Active sessions</b> to revoke the old login.</p>
+              <p>Use <b>Export</b> and <b>Import</b> for preferences. Restore defaults keeps layouts, pairings and accounts. Use <b>Report a bug</b> or <b>Suggest an improvement</b> to prepare a draft. Remove credentials, home identifiers and camera images before posting.</p>
+              <p>Without GitHub, choose <b>Get help from your Owner</b> in Studio or <b>Share support template</b> in phone Settings.</p>
+              <p>If a sign-in cannot be read, unlock the credential store and reopen <b>Account</b>. For a missing or damaged login, use <b>Reset local session</b> after checking what will be removed. Sign in again and review <b>Active sessions</b> to sign out another device.</p>
             </details>
           </div>
         </div>
-      </section>
       </section>
 
       <section class="section wrap" id="managed">
@@ -511,12 +524,12 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
           <h2>Set up a managed home</h2>
           <p>
             LumenSight 0.9 adds a shared control plane and one Linux edge per
-            property. The mobile app and editor consume the same
+            property. Studio, the mobile app and the editor consume the same
             home-scoped state while camera inference and Home Assistant
             decisions remain on the property.
           </p>
         </div>
-        <aside class="run-note"><strong>In the editor</strong><span>Open <b>Home controls</b> from the menu bar. Only authorized actions appear for the selected property. Always verify the property name and mode before changing devices.</span></aside>
+        <aside class="run-note"><strong>Check the selected property</strong><span>Verify the property name and applied mode before changing a device. Use <b>Properties</b> in Studio or <b>Workspace</b> in the native editor. Actions depend on your role and the current connection.</span></aside>
         <div class="architecture-flow" aria-label="Managed property architecture">
           <article>
             <span>CHOOSE</span>
@@ -557,17 +570,27 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
             <span class="step-index">02</span>
             <p class="card-label">PROPERTY EDGE</p>
             <h3>Claim and bind one edge</h3>
-            <p>New properties start with an empty schema-v3 world at revision 0. Choose <b>Generate edge code</b> to claim your Linux edge, then <b>Bind local edge</b> and <b>Connect Home Assistant</b>. Use <b>Release edge</b> only after reviewing the impact of replacing an existing edge.</p>
+            <p>Home creation is intentionally empty. A property begins with an empty schema-v3 world at revision 0. Choose <b>Generate edge code</b> to claim the controller, then <b>Bind local edge</b> and <b>Connect Home Assistant</b>. Before replacing a writer, choose <b>Release edge</b> while the old controller is reachable.</p>
           </article>
           <article class="step-card dark-card">
             <span class="step-index">03</span>
             <p class="card-label">REVIEW + ACTIVATE</p>
             <h3>Begin in shadow mode.</h3>
-            <p>Choose <b>Overview → Open property model</b>. Load the current property, then confirm the authored records.</p>
+            <p>Choose <b>Overview → Open model</b> in Studio or <b>Open property model</b> in the native Workspace. Load the current property and confirm the authored records.</p>
             <p>Open <b>Inspector → Managed Home Schema</b> to create and edit the property boundary, indoor/outdoor sections, directed portals, authored camera coverage, explicit Home Assistant fixture records, and light zones. Fixture mappings update both records atomically, and deleting a referenced record clears its dependent links in the same undoable transaction. Cameras never create fixtures or zones. Physical automation remains shadowed until an Owner confirms all managed fixtures, observed portals, and calibrated cameras.</p>
-            <p>New homes start in <code>draft</code>. Select <b>Use shadow mode</b> before commissioning. Only an Owner can choose <b>Activate automation</b>. Return to Shadow to stop automation.</p>
+            <p>New homes start in <code>draft</code>. In Studio choose <b>Request Shadow</b> before commissioning and <b>Activate</b> after review. The native Workspace labels these actions <b>Use shadow mode</b> and <b>Activate automation</b>. Wait for the controller to confirm the applied mode.</p>
           </article>
         </div>
+        <div class="success-strip"><span class="pulse"></span><div>
+          <details>
+            <summary>Manage your account and devices</summary>
+            <p>In Studio, open Account → Account details. On the phone, open Settings → Load account details. Active sessions shows your sign-ins. Confirm before signing out another device. Export personal data to a trusted destination.</p>
+            <p>Choose Replace authenticator in account details. On the phone, tap Prepare new authenticator. Save the new recovery codes offline. Within ten minutes, enter your password, a current code or an unused recovery code and a code from the new authenticator. If you signed in with a recovery code, use a different one. Keep both sets until the change is confirmed. If disconnected, check the replacement status. Success ends your other coordinator sessions.</p>
+            <p>For a lost phone, also open Controller → Paired phones as an Owner on the bound desktop. Match the complete device fingerprint in Map → Local pairing. Confirm Revoke access for each matching active grant in every affected property. Forget local pairing on the phone keeps encrypted passes.</p>
+            <p>To hand over a property, use Invite Owner. The recipient must sign in with the matching email and choose Accept invitation. Refresh the account before you continue.</p>
+            <p>Review account deletion lists every affected household and property. A sole Owner must arrange a successor for shared households. Release paired controllers before deleting a private household. Deletion ends all sessions. Device files, local passes and backups stay on their devices.</p>
+          </details>
+        </div></div>
         <div class="target-map">
           <div class="target-heading">
             <span>FIXED CAMERAS</span>
@@ -576,9 +599,10 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
           <div class="target-list">
             <div><code>Discover cameras</code><span>Find local ONVIF sources. Profile T is preferred, with Profile S as fallback.</span></div>
             <div><code>Bind authored camera</code><span>Select the matching camera ID and supply its local ONVIF or RTSP address and credentials.</span></div>
-            <div><code>Calibrate</code><span>Enter four or more image and floor correspondences, one per line. Verify the resulting frustum.</span></div>
-            <div><code>Enable cloud inference</code><span>Only an Owner can opt in for each camera. Select Disable cloud inference to withdraw.</span></div>
-            <div><code>Cameras</code><span>Review health, inference rate and calibration. Choose <b>Check calibration</b> before moving to the next camera. If another operator changed the configuration, reopen Cameras or Property edge to review it. Choose Remove binding to detach a camera after confirmation.</span></div>
+            <div><code>Calibrate</code><span>Use four or more floor points and at least three measured raised markers. Verify the frustum and coverage after calibration.</span></div>
+            <div><code>Allow cloud inference</code><span>Only an Owner can opt in for each camera. Select <b>Disable cloud inference</b> to withdraw permission.</span></div>
+            <div><code>Cameras</code><span>Review health, inference rate and calibration. Choose <b>Check calibration</b> before moving to the next camera. Refresh the property after any configuration conflict.</span></div>
+            <div><code>Missing camera credentials</code><span>Pause automation, reconnect the source on the controller and check calibration again.</span></div>
           </div>
         </div>
         <div class="target-map">
@@ -598,7 +622,7 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
         <div class="success-strip">
           <span class="pulse"></span>
           <div>
-            <p><strong>Blind sections count crossings, not guesses.</strong> A valid fused track crossing a confirmed portal creates one anonymous token. Duplicate cameras collapse to one crossing, counts never underflow, and mirror/static-occluded detections are rejected before they can count.</p>
+            <p><strong>Blind sections count confirmed crossings.</strong> A valid fused track crossing a confirmed portal creates one anonymous token. Overlapping camera views count the same person once.</p>
             <details>
               <summary>Indoor, backyard, and property-exit behavior</summary>
               <p>A blind indoor token becomes uncertain after two seconds without evidence but stays counted until a valid exit or a reviewed <b>Occupancy → Clear count</b> correction. Eligible zones stay demanded.</p>
@@ -813,7 +837,7 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
             offline behavior.
           </p>
         </div>
-        <p>On <b>Home</b>, open a warning under <b>Needs attention</b> to inspect that camera, light, or section. Check Actual against Desired in <b>Lights</b>. Use <b>People → Review count</b> to reconcile a section. During capture, <b>View pass</b> returns you to <b>Map</b>. Finish or cancel the pass before switching properties.</p>
+        <p>On <b>Home → Needs attention</b>, tap a warning to see the affected light, camera or section first in <b>Lights</b>, <b>Cameras</b> or <b>People</b>. Choose <b>Show flagged only</b> to focus on unresolved conditions. Search is available for lists of five or more. Compare reported and desired states and check the last reading before acting.</p>
         <div class="mobile-guide">
           <div class="phone-stage">
             <div class="phone-shell" role="group" aria-label="Simulated LumenSight mapping pass">
@@ -833,7 +857,7 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
                   <div class="mobile-point target" aria-hidden="true"></div>
                   <div class="guidance-card" aria-live="polite">
                     <span class="guidance-icon" aria-hidden="true">✓</span>
-                    <span><strong data-mobile-guidance>Ready to capture</strong><small data-mobile-detail>The local edge is paired. Capture can continue offline.</small></span>
+                    <span><strong data-mobile-guidance>Ready to capture</strong><small data-mobile-detail>Check the controller before starting. A connection drop during capture queues frames locally.</small></span>
                   </div>
                   <div class="mobile-controls">
                     <div class="mobile-metrics" aria-label="Capture metrics">
@@ -849,34 +873,35 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
                 </div>
               </div>
             </div>
-            <p class="demo-caption">This demo uses sample frames. Tap <b>Paired</b> to simulate an outage, then start a pass.</p>
+            <p class="demo-caption">This demo uses sample frames. Start a pass, then tap <b>Paired</b> to simulate a network outage and <b>Offline</b> to reconnect.</p>
           </div>
           <div class="mobile-steps">
             <p class="kicker">USE THE APP</p>
             <ol>
               <li>
                 <span>01</span>
-                <div><h3>Authenticate and choose a home</h3><p>Use the same account and TOTP as the control plane, then select a property. Developers run <code>flutter pub get</code> once, replace the hostname, then use <code>flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOST</code> from <code>mobile/</code>.</p></div>
+                <div><h3>Authenticate and choose a home</h3><p>Enter the trusted HTTPS address and choose <b>Use this coordinator</b>. If you opened an existing address, choose <b>Keep current address</b> to cancel. Confirm the destination before entering your password. Use an authenticator code or an unused recovery code, then select a property. The default in <code>mobile/src/config.ts</code> asks for an address. For a source build, run <code>pnpm install --frozen-lockfile</code> and <code>pnpm start</code> in <code>mobile/</code>. Use <code>pnpm android</code> in another mobile terminal. For <code>pnpm ios</code>, use macOS and CocoaPods.</p></div>
               </li>
               <li>
                 <span>02</span>
-                <div><h3>Pair the local edge securely</h3><p>Choose <b>Property edge → Pair a phone</b> in the desktop editor. In <b>Map → Pair local edge</b>, enter its trusted HTTPS endpoint and one-time code, then compare the fingerprint. The phone proves possession of a device Ed25519 key and stores only a home-scoped capture token in Keystore or Keychain. That token expires after 30 days. In <b>Property edge → Phone access</b>, the Owner can choose <b>Revoke phone access</b> for a missing device. Sign out its account session separately in Account details.</p>
+                <div><h3>Pair the local edge securely</h3><p>In Studio choose <b>Controller → Pair a phone</b>. On your phone, go to <b>Map → Local pairing → Pair local edge</b>. Enter the exact trusted HTTPS endpoint and one-time code, then compare the SHA-256 fingerprint before confirming. The phone proves possession of a device Ed25519 key and protects the home-scoped capture token with Keystore or Keychain. That token expires after 30 days.</p>
                 <details><summary>Local administrator API</summary><p>List paired capture devices using <code>GET /api/v2/homes/{home_id}/mobile-sessions</code>. Revoke a device with <code>DELETE /api/v2/homes/{home_id}/mobile-sessions/{session_id}</code>.</p></details></div>
               </li>
               <li>
                 <span>03</span>
-                <div><h3>Start a mapping pass</h3><p>Tap <b>Start mapping pass</b>, then move slowly around the room. CameraX supplies Android frames. iOS uses ARKit scene depth when available and falls back to AVFoundation RGB. Keep previously seen surfaces in view.</p></div>
+                <div><h3>Start a walkthrough</h3><p>Choose <b>Check controller</b>, then <b>Start mapping pass</b>. The first pass in an empty world establishes the origin. For an existing world, hold the rear lens at three surveyed positions. Enter X, height Y and Z in metres. Keep A and B at least 1 m apart horizontally, with C at least 0.5 m to the side. Use <b>Mark position A</b>, then B and C. Hold still until each count advances. C must agree within 10 cm. Move slowly and keep earlier surfaces in view.</p></div>
               </li>
               <li>
                 <span>04</span>
-                <div><h3>Finish or resume</h3><p>Tap <b>Finish this pass</b> when coverage is complete. Each frame stays encrypted on your phone until the edge acknowledges the capture, frame, sequence, and ordered chunk hashes. If the edge is offline, choose <b>Retry upload</b> after reconnecting. For an interrupted recording, confirm <b>Finish and upload</b> to send saved frames or <b>Discard pass</b> to remove them.</p></div>
+                <div><h3>Finish or resume</h3><p>Use <b>Return to Map</b> to reach capture controls. <b>Pause uploads</b> keeps the recording on the phone. Choose <b>Resume uploads</b> to continue. After a disconnect choose <b>Retry upload</b>. Encrypted frames stay on the phone until the controller acknowledges each frame, sequence and ordered chunk hashes.</p>
+                  <p>Choose <b>Finish this pass</b> when coverage is complete. For an interrupted recording confirm <b>Finish and upload</b> from the same property. Check the sampled geometry, extent and revision before choosing <b>Apply reviewed map</b>. If you lose the final reply, retry the upload. If the camera fails to stop after an access change, choose <b>Retry camera stop</b> or close the app.</p></div>
               </li>
               <li>
                 <span>05</span>
-                <div><h3>Review saved passes</h3><p>Open <b>Settings &amp; help → Saved mapping passes</b> to see interrupted and finished passes, even when signed out. If only the final reply was lost, retry the upload in Map. Before deleting your account, upload any passes you need. To free space, check the date and frame count, then confirm <b>Discard from phone</b>. This leaves the edge’s copy alone.</p></div>
+                <div><h3>Review saved passes</h3><p>Switching property or signing out keeps your encrypted passes. Open <b>Settings → Saved mapping passes</b> to check all coordinators, even while signed out. Upload anything you need before deleting your account. To free space, verify the property, date and frame count before confirming <b>Discard from phone</b>. In Map, <b>Discard saved pass</b> removes a saved attempt and <b>Cancel and delete pass</b> ends an active one. These actions cannot be undone.</p></div>
               </li>
             </ol>
-            <p class="implementation-note"><strong>Current scope:</strong> Camera pixels, production pairing credentials, CameraX, ARKit scene depth, AVFoundation fallback, device-secure tokens, restart recovery, exact acknowledgements, and real guided mapping are implemented. The phone is mapping-only; fixed cameras, never a permanent phone feed, provide occupancy.</p>
+            <p class="implementation-note"><strong>Current scope:</strong> Camera pixels, production pairing credentials, ARCore, CameraX, ARKit scene depth, AVFoundation fallback, device-secure tokens, restart recovery, exact acknowledgements, and real guided mapping are implemented. The phone uses its camera for mapping. Fixed cameras provide ongoing occupancy.</p>
           </div>
         </div>
       </section>
@@ -997,7 +1022,7 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
         </div>
         <details class="editor-detail"><summary>Opening, saving, and synchronizing a home</summary>
           <p>
-            Use <b>File → Recent layouts</b> to reopen a local project. While you edit, the editor saves recovery copies in your profile. After an interruption, select <b>Open latest copy</b> or use <b>File → Recover draft</b>. The draft opens as an unsaved local layout. Choose <b>Save As</b> and a new destination to preserve the original. Recovering a managed draft never publishes it.
+            Use <b>File → Recent layouts</b> to reopen a local project. Choose <b>New Empty Layout</b> for a blank local project or <b>New Default Home</b> for the furnished demo. While you edit, the editor saves recovery copies in your profile. After an interruption, choose <b>Open latest copy</b> or <b>File → Recover draft</b>. The draft opens as an unsaved local layout. If another window saved the project, use <b>Save As</b> and a new destination to preserve the original. Recovering a managed draft never publishes it.
           </p>
           <p>
             Open the complete rectangular starter home from the File
@@ -1007,8 +1032,8 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
             same graphical shell on Windows, Linux, and macOS.
           </p>
           <p>
-            Select the home in <b>Home controls → Properties</b>, then choose
-            <b>Overview → Open property model</b>. The editor retrieves credentials
+            Select your home in <b>Properties</b>, then choose <b>Overview → Open model</b>
+            in Studio or <b>Open property model</b> in the native Workspace. The editor retrieves credentials
             from protected system storage. Live anonymous tracks,
             camera frustums and health, confirmed or blind sections, occupancy
             counts, activation reasons, and fixture Actual/Desired state are
@@ -1033,8 +1058,8 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
           <article><span>SHAPE</span><h3>Cut, extrude, and snap.</h3><p>Use the color- and label-coded X/Y/Z gizmo, extrude a face, or press K / 7 and drag a Knife line to insert vertices at every crossed edge. Every topology change is undoable.</p></article>
           <article><span>RECOVER</span><h3>Everything meaningful is undoable.</h3><p>Creation, erase, topology edits, component changes, and high-confidence ML patches share the same revisioned transaction history.</p></article>
         </div>
-        <p class="context-note"><strong>Find and restore.</strong> Press <kbd>Ctrl+F</kbd> or <kbd>⌘F</kbd> to search in Object Explorer. Your window and visible panels return on the next launch. Use <b>View → Reset Workspace</b> to restore the layout. To reset rendering preferences, select <b>Graphics Options → Restore defaults → Apply</b>.</p>
-        <p class="context-note"><strong>Graphics setup and diagnostics.</strong> The installer includes the native SDL3/Dear ImGui editor and its required runtime libraries. Windows source builds also copy their matching compiler runtimes beside the editor, avoiding incompatible DLLs from <code>PATH</code>. Reviewed Vulkan 1.1 shaders are embedded. macOS GPU rendering can use the packaged MoltenVK path, while the editor retains its portable renderer when Vulkan cannot present. Open <b>Home controls → Settings → Diagnostics</b> to inspect the installed payload, or use <code>lumen_editor_native --graphics-info</code> and <code>lumen_editor_native --smoke-test --renderer=portable|vulkan</code> for developer diagnostics. The Vulkan smoke also fails if opaque UI geometry covers the 3D viewport.</p>
+        <p class="context-note"><strong>Find and restore.</strong> Use <b>View → Find Object</b> or press <kbd>Ctrl+F</kbd> or <kbd>⌘F</kbd> to search in Object Explorer. Press Enter to frame a surface or inspect a match. Your window and visible panels return on the next launch. Use <b>View → Reset Workspace</b> to restore the layout. To reset rendering preferences, select <b>Graphics Options → Restore defaults → Apply</b>.</p>
+        <p class="context-note"><strong>Graphics setup and diagnostics.</strong> The installer includes the native SDL3/Dear ImGui editor and its required runtime libraries. Windows source builds also copy their matching compiler runtimes beside the editor, avoiding incompatible DLLs from <code>PATH</code>. Reviewed Vulkan 1.1 shaders are embedded. macOS GPU rendering can use the packaged MoltenVK path, while the editor retains its portable renderer when Vulkan cannot present. Open <b>Application → Installation diagnostics</b> to inspect the installed payload, or use <code>lumen_editor_native --graphics-info</code> and <code>lumen_editor_native --smoke-test --renderer=portable|vulkan</code> for developer diagnostics. The Vulkan smoke also fails if opaque UI geometry covers the 3D viewport.</p>
         <div class="tool-workflows" aria-label="Editor tool walkthrough">
           <article>
             <div><span>01</span><h3>Select and reshape</h3></div>
@@ -1084,7 +1109,9 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
               <li>Hidden objects are translucent references ignored by viewport picking. Use each object's visibility action, <b>SHOW ALL HIDDEN</b>, or <kbd>Alt+H</kbd>. Use the arrows to expand or collapse nested folders.</li>
               <li>Open <b>View → Graphics Options</b> to choose the <b>Auto</b>, <b>Vulkan</b>, or <b>Portable</b> backend, automatic or explicit <b>GPU Device</b>, VSync/Low Latency/Uncapped <b>Presentation</b>, display/fixed/custom/unlimited <b>Frame Cap</b>, one to three <b>Frames in Flight</b>, 50–200% <b>Render Scale</b>, Off/2x/4x/8x <b>MSAA</b>, and automatic or 75–200% <b>UI Scale</b>. Performance, Balanced, and Quality presets provide starting points; <b>Apply</b>/<b>Revert</b> makes reconfiguration transactional.</li>
               <li>Enable <b>SHOW FRAMERATE</b> and choose <b>TOP LEFT</b>, <b>TOP RIGHT</b>, <b>BOTTOM LEFT</b>, or <b>BOTTOM RIGHT</b>. Live telemetry reports effective backend/GPU, fallback reason, CPU/GPU frame time, current scene vertices and draw count, and explicitly labeled lifetime uploads. Per-user settings live in versioned <code>editor-preferences.ini</code>, never in a <code>*.lumenworld</code> project.</li>
-              <li>Use <b>File → Save</b>, <b>Save As</b>, or <b>Open Layout</b> for checksummed <code>*.lumenworld</code> folders. Opening a schema-v1 or schema-v2 layout creates an available <code>-v3.lumenworld</code> sibling and edits that copy; the source remains untouched. <b>New Default Home</b> restores the floor, ceiling, four wall assemblies, door, camera, person, and light zone for the local demo. Managed homes always start with the empty schema-v3 template.</li>
+              <li>Choose <b>File → Publish Home</b> in a managed editor. You can keep editing while it saves. Publish again to include later changes. A pending close waits for confirmation and keeps your window open if edits remain.</li>
+              <li>If the writer does not confirm a save, choose <b>File → Review Latest and Reapply Draft</b> before publishing again. Use <b>Export Local Draft</b> to keep a separate copy outside the editor cache.</li>
+              <li>Use <b>File → Save</b>, <b>Save As</b>, or <b>Open Layout</b> for checksummed <code>*.lumenworld</code> folders. Opening a schema-v1 or schema-v2 layout creates an available <code>-v3.lumenworld</code> sibling and edits that copy; the source remains untouched. <b>New Default Home</b> restores the floor, ceiling, four wall assemblies, teal door, camera, person, and light zone only for the local creative demo; newly created managed homes always use the empty schema-v3 template.</li>
             </ol>
           </article>
           <article>
@@ -1129,8 +1156,8 @@ flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOS
             <article><p>PRESETS</p><div><kbd>Alt 1-6</kbd><span>Box / wall / slab / sphere / cylinder / cone</span><kbd>Palette</kbd><span>Door / slide / window / mirror / furniture / camera / person</span><kbd>LMB drag</kbd><span>Size new object</span><kbd>Double LMB</kbd><span>Toggle door</span><kbd>Esc</kbd><span>Cancel drag / preview</span></div></article>
             <article><p>TIMELINE</p><div><kbd>P</kbd><span>Play / pause / resume</span><kbd>&lt; / &gt;</kbd><span>Step backward / forward one frame</span><kbd>Shift + drag</kbd><span>Scrub without snapping</span><kbd>RESET</kbd><span>Return to time zero</span><kbd>0.25x–4x</kbd><span>Set deterministic rate</span></div></article>
             <article><p>WORLD</p><div><kbd>`</kbd><span>Voxel / smooth</span><kbd>H / Alt H</kbd><span>Hide selected / show all</span></div></article>
-            <article><p>FILE</p><div><kbd>Ctrl F</kbd><span>Find an object, type or collection</span><kbd>Ctrl N</kbd><span>New default home</span><kbd>Ctrl O</kbd><span>Open layout</span><kbd>Ctrl S</kbd><span>Save layout</span><kbd>Menu</kbd><span>Save As / Exit</span></div></article>
-            <article><p>ACTIONS</p><div><kbd>G / R</kbd><span>Move / rotate gizmo</span><kbd>F</kbd><span>Frame selection</span><kbd>Delete</kbd><span>Object mode + deletable selection</span><kbd>X / + Face</kbd><span>Extrude one selected face</span><kbd>Ctrl Z</kbd><span>Cancel operation + undo</span><kbd>Ctrl Y</kbd><span>Cancel operation + redo</span></div></article>
+            <article><p>FILE</p><div><kbd>Ctrl F</kbd><span>Find an object, type or collection</span><kbd>Ctrl N</kbd><span>New default home</span><kbd>Ctrl O</kbd><span>Open layout</span><kbd>Ctrl S</kbd><span>Save layout</span><kbd>Ctrl Shift S</kbd><span>Save As / Export Local Draft</span><kbd>Menu</kbd><span>Exit</span></div></article>
+            <article><p>ACTIONS</p><div><kbd>G / R</kbd><span>Move / rotate gizmo</span><kbd>F</kbd><span>Frame selection</span><kbd>Delete</kbd><span>Object mode + deletable selection</span><kbd>X / + Face</kbd><span>Extrude one selected face</span><kbd>Ctrl Z</kbd><span>Cancel operation + undo</span><kbd>Ctrl Y / Ctrl Shift Z</kbd><span>Cancel operation + redo</span></div></article>
           </div>
         </div>
         <p class="context-note"><strong>The editor legend is contextual.</strong> Navigation remains available, but selection, transform, snap, Delete, and Extrude entries appear only when the active tool, mode, and selection make them valid.</p>
@@ -1192,10 +1219,11 @@ at 175ms expect light=above:on command=above:on</code></pre>
         </div>
         <p class="context-note"><strong>Managed behavior is executable too.</strong> <code>scenarios/13_blind_occupancy.sim</code> covers multi-person counting, duplicate-camera collapse, mirror rejection, uncertainty, reconciliation, reacquisition, and exact-deadline cancellation. <code>scenarios/14_outdoor_property.sim</code> covers the backyard, outside-fixture opt-in, expiry, and property exit. <code>scenarios/15_reconstruction_protection.sim</code> rejects protected camera, topology, zone, and fixture edits atomically. Graphics policy remains covered by <code>scenarios/12_editor_graphics_preferences.sim</code>, which proves presentation settings cannot change the editor world revision.</p>
         <div class="scenario-run">
-          <div><p class="kicker">RUN IT</p><h3>Every <code>.sim</code> file is a CTest case.</h3></div>
+          <div><p class="kicker">RUN IT</p><h3>Run the full scenario</h3><p>These examples are short, runnable tests. After building the native tools, use Bash at the repository root to run the full CTest fixture for this tab and write its trace.</p></div>
           <div class="code-block">
-            <button class="copy" data-copy="./build/managed/debug/lumen_sim scenarios/05_continuous_space.sim --trace work/sheet.jsonl" aria-label="Copy trace command">Copy</button>
-            <code>./build/managed/debug/lumen_sim scenarios/05_continuous_space.sim --trace work/sheet.jsonl</code>
+            <button class="copy" data-copy aria-label="Copy trace command">Copy</button>
+            <code id="scenario-command">mkdir -p work
+./build/managed/debug/lumen_sim scenarios/05_continuous_space.sim --trace work/sheet.jsonl</code>
           </div>
         </div>
       </section>
@@ -1208,7 +1236,7 @@ at 175ms expect light=above:on command=above:on</code></pre>
             Raw camera video stays on the property. A phone maps directly to its
             paired local edge. Only an Owner-enabled camera may use
             application-encrypted, bandwidth-limited, memory-only cloud inference.
-            Model licenses and hashes belong in manifests, not tribal knowledge.
+            Verify model checksums and licenses against the manifests before use.
           </p>
         </div>
         <div class="operations-grid">
@@ -1225,7 +1253,7 @@ at 175ms expect light=above:on command=above:on</code></pre>
           <article>
             <span>LICENSED</span>
             <h3>Models are replaceable packages.</h3>
-            <p>The desktop simulator's historical boundary still reads “no production person detector is installed”: its synthetic fixture never reads pixels and does not pretend the image-to-light bridge is complete. The 0.9 property edge separately runs the pinned RTMO-s pose artifact after hash verification.</p>
+            <p>The desktop simulator uses synthetic observations. The 0.9 property controller separately runs the pinned RTMO-S pose model after verifying its hash. Only commissioned devices in an active property can automate lighting.</p>
           </article>
           <article>
             <span>OBSERVABLE</span>
@@ -1235,16 +1263,16 @@ at 175ms expect light=above:on command=above:on</code></pre>
         </div>
         <div class="finish-card">
           <div>
-            <p class="kicker">THE DAILY LOOP</p>
-            <h2>Edit. Simulate. Verify. Commit.</h2>
-            <p>Keep behavior executable and the spatial model revisioned. Physical adapters may fail or disconnect without weakening the deterministic contract.</p>
+            <p class="kicker">AFTER AN EDIT</p>
+            <h2>Verify before activation</h2>
+            <p>Keep a local copy of your project and check each change in Shadow before relying on automatic lighting.</p>
           </div>
           <ol>
-            <li><span>1</span>Make one world or behavior change.</li>
-            <li><span>2</span>Add or update its deterministic scenario.</li>
-            <li><span>3</span>Run <code>ctest --test-dir build/managed/debug --output-on-failure</code> after building the tests.</li>
-            <li><span>4</span>Inspect the trace or native editor.</li>
-            <li><span>5</span>Commit the coherent change.</li>
+            <li><span>1</span>Confirm the current property and controller.</li>
+            <li><span>2</span>Review the changed geometry and mapped fixtures.</li>
+            <li><span>3</span>Publish through the bound controller and check the world revision.</li>
+            <li><span>4</span>Compare decisions with a real walk in Shadow.</li>
+            <li><span>5</span>Activate only after review and compare actual light feedback.</li>
           </ol>
         </div>
       </section>
@@ -1254,7 +1282,7 @@ at 175ms expect light=above:on command=above:on</code></pre>
       <a href="#library">Guide reference ↑</a>
     </footer>
 
-    <template id="scenario-sheet"><code>world min=-10,-10,-10 max=10,10,10
+    <template id="scenario-sheet" data-source="05_continuous_space.sim" data-time="175 ms" data-assertions="6"><code>world min=-10,-10,-10 max=10,10,10
 camera id=below pos=0,0.5,0
 zone id=above min=-1,2,-1 max=1,3,1 on_ms=75ms
 obstacle id=thin_sheet min=-3,1.5,-3 max=3,1.5,3
@@ -1266,7 +1294,11 @@ at 0 expect tracks=1 visible=-
 at 100ms obstacle id=thin_sheet active=false
 at 100ms expect visible=above light=above:pending_on
 at 175ms expect light=above:on command=above:on</code></template>
-    <template id="scenario-patch"><code>at 0 patch id=weak confidence=0.70 frames=30 \
+    <template id="scenario-patch" data-source="06_patch_policy.sim" data-time="2.0 s" data-assertions="4"><code>world min=-10,-10,-10 max=10,10,10
+camera id=fixture pos=0,2,-5
+zone id=fixture_zone min=8,0,8 max=9,2,9
+
+at 0 patch id=weak confidence=0.70 frames=30 \
     span=3s viewpoints=2 metric_depth=false \
     pose_stable=true edits=1
 at 0 expect patch=pending
@@ -1278,7 +1310,9 @@ at 1s expect patch=committed revision=1
 
 at 2s undo_patch
 at 2s expect revision=0</code></template>
-    <template id="scenario-mirror"><code>camera id=cam pos=1,1.5,1
+    <template id="scenario-mirror" data-source="03_multicamera_reflection.sim" data-time="0 ms" data-assertions="3"><code>world min=0,0,0 max=10,3,10
+zone id=behind min=3,0,1 max=4,2,2
+camera id=cam pos=1,1.5,1
 obstacle id=mirror min=0,0,3 max=4,3,3.05 \
     material=mirror dynamic=false
 
@@ -1287,7 +1321,10 @@ at 0 observe camera=cam actor=ghost \
 at 0 expect tracks=0 rejected=1 visible=-
 
 # Mirror ghosts are rejected before camera election.</code></template>
-    <template id="scenario-door"><code>obstacle id=door min=4,0,3 max=4.2,2.5,4 \
+    <template id="scenario-door" data-source="02_dynamic_door.sim" data-time="50 ms" data-assertions="3"><code>world min=0,0,0 max=10,3,10
+camera id=hall pos=1,1.8,3.5
+zone id=room min=1,0,3 max=2,2,4
+obstacle id=door min=4,0,3 max=4.2,2.5,4 \
     material=solid dynamic=true active=true
 
 # Sensor proof may carve only this dynamic component,
@@ -1298,7 +1335,11 @@ at 0 expect tracks=1 corridors=1
 
 at 50ms frame
 at 50ms expect corridors=0</code></template>
-    <template id="scenario-editor"><code>at 0 editor_entity id=build_box kind=furniture \
+    <template id="scenario-editor" data-source="07_editor_mesh_tools.sim" data-time="30 ms" data-assertions="8"><code>world min=-10,-10,-10 max=10,10,10
+camera id=fixture pos=0,2,-5
+zone id=fixture_zone min=8,0,8 max=9,2,9
+
+at 0 editor_entity id=build_box kind=furniture \
     type="box primitive" min=1,0,1 max=3,1,4 dynamic=false
 at 0 expect editor_vertices=build_box:8 \
     editor_edges=build_box:12 editor_faces=build_box:6
@@ -1317,16 +1358,20 @@ at 30ms expect editor_vertices=build_box:9 \
 # constrained XZ snapping, delete, locks, undo, redo, and metric extents.
 # Multi-person volume visibility is executable in
 # scenarios/08_person_zone_visibility.sim.</code></template>
-    <template id="scenario-path"><code>person_path id=walker anchor=0,0,0 size=0.6,1.8,0.6 \
+    <template id="scenario-path" data-source="09_person_path_transport.sim" data-time="1.5 s" data-assertions="7"><code>world min=-10,-10,-10 max=10,10,10
+camera id=fixture pos=0,2,-5
+zone id=fixture_zone min=8,0,8 max=9,2,9
+
+person_path id=walker anchor=0,0,0 size=0.6,1.8,0.6 \
     confidence=0.95 posture=standing loop=false
 waypoint person=walker time=0 position=0,0,0 gaze=1,0,0
 waypoint person=walker time=2s position=4,0,0 gaze=0,0,1
 
 at 0 playback action=play
-at 1s expect playback=playing playhead=1s \
-    playback_rate=1x person_position=walker:2,0,0
-
 at 1s playback action=rate rate=2x
+at 1s expect playback=playing playhead=1s \
+    playback_rate=2x person_position=walker:2,0,0
+
 at 1500ms expect playhead=2s playback_rate=2x \
     person_position=walker:4,0,0
 

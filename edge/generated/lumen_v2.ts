@@ -485,6 +485,8 @@ export interface EdgeStatus {
   version: string;
   observedAtUnixMs: number;
   diagnostic: string;
+  /** Absent on older senders. A live socket alone never renews this deadline. */
+  leaseExpiresAtUnixMs?: number | undefined;
 }
 
 export interface CameraStatus {
@@ -494,9 +496,14 @@ export interface CameraStatus {
   connection: CameraConnectionState;
   calibrated: boolean;
   cloudInferenceEnabled: boolean;
-  cloudInferenceActive: boolean;
+  cloudInferenceActive?: boolean | undefined;
   observedAtUnixMs: number;
   diagnostic: string;
+  /** Health updates need not contain a decoded image. */
+  lastFrameAtUnixMs?: number | undefined;
+  calibrationStatus?: string | undefined;
+  calibrationError?: string | undefined;
+  eyeCalibrated?: boolean | undefined;
 }
 
 export interface SectionOccupancy {
@@ -509,6 +516,10 @@ export interface SectionOccupancy {
   outdoorExpiryMonotonicMs: number;
   classification: SectionClassification;
   inferredOccupancyEnabled: boolean;
+  /** Earlier writers only reported aggregate confidence. Missing means unknown. */
+  uncertainCount?: number | undefined;
+  coverageUncertain?: boolean | undefined;
+  coverage?: string | undefined;
 }
 
 export interface ZoneRuntimeState {
@@ -531,6 +542,8 @@ export interface LightRuntimeState {
   zoneIds: string[];
   outside: boolean;
   inferredOccupancyEligible: boolean;
+  managed?: boolean | undefined;
+  entityId?: string | undefined;
 }
 
 export interface RuntimeSnapshot {
@@ -544,6 +557,11 @@ export interface RuntimeSnapshot {
   occupancy: SectionOccupancy[];
   zones: ZoneRuntimeState[];
   lights: LightRuntimeState[];
+  /** lifecycle is requested. Only the writer can attest to application. */
+  appliedLifecycle?: HomeLifecycle | undefined;
+  lifecycleStatus?: string | undefined;
+  appliedConfigRevision?: number | undefined;
+  lifecycleError?: string | undefined;
 }
 
 export interface RuntimeEvent {
@@ -766,6 +784,17 @@ export interface RuntimeSnapshotAck {
   eventSequence: number;
 }
 
+/**
+ * A complete encoded snapshot is installed only after sequential chunks
+ * arrive on the same authenticated connection and its digest is verified.
+ */
+export interface EdgeSnapshotChunk {
+  contentSha256: string;
+  index: number;
+  count: number;
+  data: Uint8Array;
+}
+
 export interface EdgeEnvelope {
   homeId: string;
   edgeId: string;
@@ -786,6 +815,7 @@ export interface EdgeEnvelope {
     | { $case: "leaseRevoked"; value: EdgeLeaseRevoked }
     | { $case: "error"; value: EdgeError }
     | { $case: "runtimeSnapshotAck"; value: RuntimeSnapshotAck }
+    | { $case: "snapshotChunk"; value: EdgeSnapshotChunk }
     | undefined;
 }
 
@@ -1371,6 +1401,7 @@ function createBaseEdgeStatus(): EdgeStatus {
     version: "",
     observedAtUnixMs: 0,
     diagnostic: "",
+    leaseExpiresAtUnixMs: undefined,
   };
 }
 
@@ -1396,6 +1427,9 @@ export const EdgeStatus: MessageFns<EdgeStatus> = {
     }
     if (message.diagnostic !== "") {
       writer.uint32(58).string(message.diagnostic);
+    }
+    if (message.leaseExpiresAtUnixMs !== undefined) {
+      writer.uint32(64).sint64(message.leaseExpiresAtUnixMs);
     }
     return writer;
   },
@@ -1463,6 +1497,14 @@ export const EdgeStatus: MessageFns<EdgeStatus> = {
           message.diagnostic = reader.string();
           continue;
         }
+        case 8: {
+          if (tag !== 64) {
+            break;
+          }
+
+          message.leaseExpiresAtUnixMs = longToNumber(reader.sint64());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1497,6 +1539,11 @@ export const EdgeStatus: MessageFns<EdgeStatus> = {
         ? globalThis.Number(object.observed_at_unix_ms)
         : 0,
       diagnostic: isSet(object.diagnostic) ? globalThis.String(object.diagnostic) : "",
+      leaseExpiresAtUnixMs: isSet(object.leaseExpiresAtUnixMs)
+        ? globalThis.Number(object.leaseExpiresAtUnixMs)
+        : isSet(object.lease_expires_at_unix_ms)
+        ? globalThis.Number(object.lease_expires_at_unix_ms)
+        : undefined,
     };
   },
 
@@ -1523,6 +1570,9 @@ export const EdgeStatus: MessageFns<EdgeStatus> = {
     if (message.diagnostic !== "") {
       obj.diagnostic = message.diagnostic;
     }
+    if (message.leaseExpiresAtUnixMs !== undefined) {
+      obj.leaseExpiresAtUnixMs = Math.round(message.leaseExpiresAtUnixMs);
+    }
     return obj;
   },
 
@@ -1538,6 +1588,7 @@ export const EdgeStatus: MessageFns<EdgeStatus> = {
     message.version = object.version ?? "";
     message.observedAtUnixMs = object.observedAtUnixMs ?? 0;
     message.diagnostic = object.diagnostic ?? "";
+    message.leaseExpiresAtUnixMs = object.leaseExpiresAtUnixMs ?? undefined;
     return message;
   },
 };
@@ -1550,9 +1601,13 @@ function createBaseCameraStatus(): CameraStatus {
     connection: 0,
     calibrated: false,
     cloudInferenceEnabled: false,
-    cloudInferenceActive: false,
+    cloudInferenceActive: undefined,
     observedAtUnixMs: 0,
     diagnostic: "",
+    lastFrameAtUnixMs: undefined,
+    calibrationStatus: undefined,
+    calibrationError: undefined,
+    eyeCalibrated: undefined,
   };
 }
 
@@ -1576,7 +1631,7 @@ export const CameraStatus: MessageFns<CameraStatus> = {
     if (message.cloudInferenceEnabled !== false) {
       writer.uint32(48).bool(message.cloudInferenceEnabled);
     }
-    if (message.cloudInferenceActive !== false) {
+    if (message.cloudInferenceActive !== undefined) {
       writer.uint32(56).bool(message.cloudInferenceActive);
     }
     if (message.observedAtUnixMs !== 0) {
@@ -1584,6 +1639,18 @@ export const CameraStatus: MessageFns<CameraStatus> = {
     }
     if (message.diagnostic !== "") {
       writer.uint32(74).string(message.diagnostic);
+    }
+    if (message.lastFrameAtUnixMs !== undefined) {
+      writer.uint32(80).sint64(message.lastFrameAtUnixMs);
+    }
+    if (message.calibrationStatus !== undefined) {
+      writer.uint32(90).string(message.calibrationStatus);
+    }
+    if (message.calibrationError !== undefined) {
+      writer.uint32(98).string(message.calibrationError);
+    }
+    if (message.eyeCalibrated !== undefined) {
+      writer.uint32(104).bool(message.eyeCalibrated);
     }
     return writer;
   },
@@ -1667,6 +1734,38 @@ export const CameraStatus: MessageFns<CameraStatus> = {
           message.diagnostic = reader.string();
           continue;
         }
+        case 10: {
+          if (tag !== 80) {
+            break;
+          }
+
+          message.lastFrameAtUnixMs = longToNumber(reader.sint64());
+          continue;
+        }
+        case 11: {
+          if (tag !== 90) {
+            break;
+          }
+
+          message.calibrationStatus = reader.string();
+          continue;
+        }
+        case 12: {
+          if (tag !== 98) {
+            break;
+          }
+
+          message.calibrationError = reader.string();
+          continue;
+        }
+        case 13: {
+          if (tag !== 104) {
+            break;
+          }
+
+          message.eyeCalibrated = reader.bool();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1700,13 +1799,33 @@ export const CameraStatus: MessageFns<CameraStatus> = {
         ? globalThis.Boolean(object.cloudInferenceActive)
         : isSet(object.cloud_inference_active)
         ? globalThis.Boolean(object.cloud_inference_active)
-        : false,
+        : undefined,
       observedAtUnixMs: isSet(object.observedAtUnixMs)
         ? globalThis.Number(object.observedAtUnixMs)
         : isSet(object.observed_at_unix_ms)
         ? globalThis.Number(object.observed_at_unix_ms)
         : 0,
       diagnostic: isSet(object.diagnostic) ? globalThis.String(object.diagnostic) : "",
+      lastFrameAtUnixMs: isSet(object.lastFrameAtUnixMs)
+        ? globalThis.Number(object.lastFrameAtUnixMs)
+        : isSet(object.last_frame_at_unix_ms)
+        ? globalThis.Number(object.last_frame_at_unix_ms)
+        : undefined,
+      calibrationStatus: isSet(object.calibrationStatus)
+        ? globalThis.String(object.calibrationStatus)
+        : isSet(object.calibration_status)
+        ? globalThis.String(object.calibration_status)
+        : undefined,
+      calibrationError: isSet(object.calibrationError)
+        ? globalThis.String(object.calibrationError)
+        : isSet(object.calibration_error)
+        ? globalThis.String(object.calibration_error)
+        : undefined,
+      eyeCalibrated: isSet(object.eyeCalibrated)
+        ? globalThis.Boolean(object.eyeCalibrated)
+        : isSet(object.eye_calibrated)
+        ? globalThis.Boolean(object.eye_calibrated)
+        : undefined,
     };
   },
 
@@ -1730,7 +1849,7 @@ export const CameraStatus: MessageFns<CameraStatus> = {
     if (message.cloudInferenceEnabled !== false) {
       obj.cloudInferenceEnabled = message.cloudInferenceEnabled;
     }
-    if (message.cloudInferenceActive !== false) {
+    if (message.cloudInferenceActive !== undefined) {
       obj.cloudInferenceActive = message.cloudInferenceActive;
     }
     if (message.observedAtUnixMs !== 0) {
@@ -1738,6 +1857,18 @@ export const CameraStatus: MessageFns<CameraStatus> = {
     }
     if (message.diagnostic !== "") {
       obj.diagnostic = message.diagnostic;
+    }
+    if (message.lastFrameAtUnixMs !== undefined) {
+      obj.lastFrameAtUnixMs = Math.round(message.lastFrameAtUnixMs);
+    }
+    if (message.calibrationStatus !== undefined) {
+      obj.calibrationStatus = message.calibrationStatus;
+    }
+    if (message.calibrationError !== undefined) {
+      obj.calibrationError = message.calibrationError;
+    }
+    if (message.eyeCalibrated !== undefined) {
+      obj.eyeCalibrated = message.eyeCalibrated;
     }
     return obj;
   },
@@ -1753,9 +1884,13 @@ export const CameraStatus: MessageFns<CameraStatus> = {
     message.connection = object.connection ?? 0;
     message.calibrated = object.calibrated ?? false;
     message.cloudInferenceEnabled = object.cloudInferenceEnabled ?? false;
-    message.cloudInferenceActive = object.cloudInferenceActive ?? false;
+    message.cloudInferenceActive = object.cloudInferenceActive ?? undefined;
     message.observedAtUnixMs = object.observedAtUnixMs ?? 0;
     message.diagnostic = object.diagnostic ?? "";
+    message.lastFrameAtUnixMs = object.lastFrameAtUnixMs ?? undefined;
+    message.calibrationStatus = object.calibrationStatus ?? undefined;
+    message.calibrationError = object.calibrationError ?? undefined;
+    message.eyeCalibrated = object.eyeCalibrated ?? undefined;
     return message;
   },
 };
@@ -1771,6 +1906,9 @@ function createBaseSectionOccupancy(): SectionOccupancy {
     outdoorExpiryMonotonicMs: 0,
     classification: 0,
     inferredOccupancyEnabled: false,
+    uncertainCount: undefined,
+    coverageUncertain: undefined,
+    coverage: undefined,
   };
 }
 
@@ -1802,6 +1940,15 @@ export const SectionOccupancy: MessageFns<SectionOccupancy> = {
     }
     if (message.inferredOccupancyEnabled !== false) {
       writer.uint32(72).bool(message.inferredOccupancyEnabled);
+    }
+    if (message.uncertainCount !== undefined) {
+      writer.uint32(80).uint32(message.uncertainCount);
+    }
+    if (message.coverageUncertain !== undefined) {
+      writer.uint32(88).bool(message.coverageUncertain);
+    }
+    if (message.coverage !== undefined) {
+      writer.uint32(98).string(message.coverage);
     }
     return writer;
   },
@@ -1885,6 +2032,30 @@ export const SectionOccupancy: MessageFns<SectionOccupancy> = {
           message.inferredOccupancyEnabled = reader.bool();
           continue;
         }
+        case 10: {
+          if (tag !== 80) {
+            break;
+          }
+
+          message.uncertainCount = reader.uint32();
+          continue;
+        }
+        case 11: {
+          if (tag !== 88) {
+            break;
+          }
+
+          message.coverageUncertain = reader.bool();
+          continue;
+        }
+        case 12: {
+          if (tag !== 98) {
+            break;
+          }
+
+          message.coverage = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1925,6 +2096,17 @@ export const SectionOccupancy: MessageFns<SectionOccupancy> = {
         : isSet(object.inferred_occupancy_enabled)
         ? globalThis.Boolean(object.inferred_occupancy_enabled)
         : false,
+      uncertainCount: isSet(object.uncertainCount)
+        ? globalThis.Number(object.uncertainCount)
+        : isSet(object.uncertain_count)
+        ? globalThis.Number(object.uncertain_count)
+        : undefined,
+      coverageUncertain: isSet(object.coverageUncertain)
+        ? globalThis.Boolean(object.coverageUncertain)
+        : isSet(object.coverage_uncertain)
+        ? globalThis.Boolean(object.coverage_uncertain)
+        : undefined,
+      coverage: isSet(object.coverage) ? globalThis.String(object.coverage) : undefined,
     };
   },
 
@@ -1957,6 +2139,15 @@ export const SectionOccupancy: MessageFns<SectionOccupancy> = {
     if (message.inferredOccupancyEnabled !== false) {
       obj.inferredOccupancyEnabled = message.inferredOccupancyEnabled;
     }
+    if (message.uncertainCount !== undefined) {
+      obj.uncertainCount = Math.round(message.uncertainCount);
+    }
+    if (message.coverageUncertain !== undefined) {
+      obj.coverageUncertain = message.coverageUncertain;
+    }
+    if (message.coverage !== undefined) {
+      obj.coverage = message.coverage;
+    }
     return obj;
   },
 
@@ -1974,6 +2165,9 @@ export const SectionOccupancy: MessageFns<SectionOccupancy> = {
     message.outdoorExpiryMonotonicMs = object.outdoorExpiryMonotonicMs ?? 0;
     message.classification = object.classification ?? 0;
     message.inferredOccupancyEnabled = object.inferredOccupancyEnabled ?? false;
+    message.uncertainCount = object.uncertainCount ?? undefined;
+    message.coverageUncertain = object.coverageUncertain ?? undefined;
+    message.coverage = object.coverage ?? undefined;
     return message;
   },
 };
@@ -2112,6 +2306,8 @@ function createBaseLightRuntimeState(): LightRuntimeState {
     zoneIds: [],
     outside: false,
     inferredOccupancyEligible: false,
+    managed: undefined,
+    entityId: undefined,
   };
 }
 
@@ -2152,6 +2348,12 @@ export const LightRuntimeState: MessageFns<LightRuntimeState> = {
     }
     if (message.inferredOccupancyEligible !== false) {
       writer.uint32(96).bool(message.inferredOccupancyEligible);
+    }
+    if (message.managed !== undefined) {
+      writer.uint32(104).bool(message.managed);
+    }
+    if (message.entityId !== undefined) {
+      writer.uint32(114).string(message.entityId);
     }
     return writer;
   },
@@ -2259,6 +2461,22 @@ export const LightRuntimeState: MessageFns<LightRuntimeState> = {
           message.inferredOccupancyEligible = reader.bool();
           continue;
         }
+        case 13: {
+          if (tag !== 104) {
+            break;
+          }
+
+          message.managed = reader.bool();
+          continue;
+        }
+        case 14: {
+          if (tag !== 114) {
+            break;
+          }
+
+          message.entityId = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -2314,6 +2532,12 @@ export const LightRuntimeState: MessageFns<LightRuntimeState> = {
         : isSet(object.inferred_occupancy_eligible)
         ? globalThis.Boolean(object.inferred_occupancy_eligible)
         : false,
+      managed: isSet(object.managed) ? globalThis.Boolean(object.managed) : undefined,
+      entityId: isSet(object.entityId)
+        ? globalThis.String(object.entityId)
+        : isSet(object.entity_id)
+        ? globalThis.String(object.entity_id)
+        : undefined,
     };
   },
 
@@ -2355,6 +2579,12 @@ export const LightRuntimeState: MessageFns<LightRuntimeState> = {
     if (message.inferredOccupancyEligible !== false) {
       obj.inferredOccupancyEligible = message.inferredOccupancyEligible;
     }
+    if (message.managed !== undefined) {
+      obj.managed = message.managed;
+    }
+    if (message.entityId !== undefined) {
+      obj.entityId = message.entityId;
+    }
     return obj;
   },
 
@@ -2375,6 +2605,8 @@ export const LightRuntimeState: MessageFns<LightRuntimeState> = {
     message.zoneIds = object.zoneIds?.map((e) => e) || [];
     message.outside = object.outside ?? false;
     message.inferredOccupancyEligible = object.inferredOccupancyEligible ?? false;
+    message.managed = object.managed ?? undefined;
+    message.entityId = object.entityId ?? undefined;
     return message;
   },
 };
@@ -2391,6 +2623,10 @@ function createBaseRuntimeSnapshot(): RuntimeSnapshot {
     occupancy: [],
     zones: [],
     lights: [],
+    appliedLifecycle: undefined,
+    lifecycleStatus: undefined,
+    appliedConfigRevision: undefined,
+    lifecycleError: undefined,
   };
 }
 
@@ -2425,6 +2661,18 @@ export const RuntimeSnapshot: MessageFns<RuntimeSnapshot> = {
     }
     for (const v of message.lights) {
       LightRuntimeState.encode(v!, writer.uint32(82).fork()).join();
+    }
+    if (message.appliedLifecycle !== undefined) {
+      writer.uint32(88).int32(message.appliedLifecycle);
+    }
+    if (message.lifecycleStatus !== undefined) {
+      writer.uint32(98).string(message.lifecycleStatus);
+    }
+    if (message.appliedConfigRevision !== undefined) {
+      writer.uint32(104).uint64(message.appliedConfigRevision);
+    }
+    if (message.lifecycleError !== undefined) {
+      writer.uint32(114).string(message.lifecycleError);
     }
     return writer;
   },
@@ -2516,6 +2764,38 @@ export const RuntimeSnapshot: MessageFns<RuntimeSnapshot> = {
           message.lights.push(LightRuntimeState.decode(reader, reader.uint32()));
           continue;
         }
+        case 11: {
+          if (tag !== 88) {
+            break;
+          }
+
+          message.appliedLifecycle = reader.int32() as any;
+          continue;
+        }
+        case 12: {
+          if (tag !== 98) {
+            break;
+          }
+
+          message.lifecycleStatus = reader.string();
+          continue;
+        }
+        case 13: {
+          if (tag !== 104) {
+            break;
+          }
+
+          message.appliedConfigRevision = longToNumber(reader.uint64());
+          continue;
+        }
+        case 14: {
+          if (tag !== 114) {
+            break;
+          }
+
+          message.lifecycleError = reader.string();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -2561,6 +2841,26 @@ export const RuntimeSnapshot: MessageFns<RuntimeSnapshot> = {
       lights: globalThis.Array.isArray(object?.lights)
         ? object.lights.map((e: any) => LightRuntimeState.fromJSON(e))
         : [],
+      appliedLifecycle: isSet(object.appliedLifecycle)
+        ? homeLifecycleFromJSON(object.appliedLifecycle)
+        : isSet(object.applied_lifecycle)
+        ? homeLifecycleFromJSON(object.applied_lifecycle)
+        : undefined,
+      lifecycleStatus: isSet(object.lifecycleStatus)
+        ? globalThis.String(object.lifecycleStatus)
+        : isSet(object.lifecycle_status)
+        ? globalThis.String(object.lifecycle_status)
+        : undefined,
+      appliedConfigRevision: isSet(object.appliedConfigRevision)
+        ? globalThis.Number(object.appliedConfigRevision)
+        : isSet(object.applied_config_revision)
+        ? globalThis.Number(object.applied_config_revision)
+        : undefined,
+      lifecycleError: isSet(object.lifecycleError)
+        ? globalThis.String(object.lifecycleError)
+        : isSet(object.lifecycle_error)
+        ? globalThis.String(object.lifecycle_error)
+        : undefined,
     };
   },
 
@@ -2596,6 +2896,18 @@ export const RuntimeSnapshot: MessageFns<RuntimeSnapshot> = {
     if (message.lights?.length) {
       obj.lights = message.lights.map((e) => LightRuntimeState.toJSON(e));
     }
+    if (message.appliedLifecycle !== undefined) {
+      obj.appliedLifecycle = homeLifecycleToJSON(message.appliedLifecycle);
+    }
+    if (message.lifecycleStatus !== undefined) {
+      obj.lifecycleStatus = message.lifecycleStatus;
+    }
+    if (message.appliedConfigRevision !== undefined) {
+      obj.appliedConfigRevision = Math.round(message.appliedConfigRevision);
+    }
+    if (message.lifecycleError !== undefined) {
+      obj.lifecycleError = message.lifecycleError;
+    }
     return obj;
   },
 
@@ -2616,6 +2928,10 @@ export const RuntimeSnapshot: MessageFns<RuntimeSnapshot> = {
     message.occupancy = object.occupancy?.map((e) => SectionOccupancy.fromPartial(e)) || [];
     message.zones = object.zones?.map((e) => ZoneRuntimeState.fromPartial(e)) || [];
     message.lights = object.lights?.map((e) => LightRuntimeState.fromPartial(e)) || [];
+    message.appliedLifecycle = object.appliedLifecycle ?? undefined;
+    message.lifecycleStatus = object.lifecycleStatus ?? undefined;
+    message.appliedConfigRevision = object.appliedConfigRevision ?? undefined;
+    message.lifecycleError = object.lifecycleError ?? undefined;
     return message;
   },
 };
@@ -6492,6 +6808,118 @@ export const RuntimeSnapshotAck: MessageFns<RuntimeSnapshotAck> = {
   },
 };
 
+function createBaseEdgeSnapshotChunk(): EdgeSnapshotChunk {
+  return { contentSha256: "", index: 0, count: 0, data: new Uint8Array(0) };
+}
+
+export const EdgeSnapshotChunk: MessageFns<EdgeSnapshotChunk> = {
+  encode(message: EdgeSnapshotChunk, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.contentSha256 !== "") {
+      writer.uint32(10).string(message.contentSha256);
+    }
+    if (message.index !== 0) {
+      writer.uint32(16).uint32(message.index);
+    }
+    if (message.count !== 0) {
+      writer.uint32(24).uint32(message.count);
+    }
+    if (message.data.length !== 0) {
+      writer.uint32(34).bytes(message.data);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): EdgeSnapshotChunk {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseEdgeSnapshotChunk();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.contentSha256 = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.index = reader.uint32();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.count = reader.uint32();
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.data = reader.bytes();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): EdgeSnapshotChunk {
+    return {
+      contentSha256: isSet(object.contentSha256)
+        ? globalThis.String(object.contentSha256)
+        : isSet(object.content_sha256)
+        ? globalThis.String(object.content_sha256)
+        : "",
+      index: isSet(object.index) ? globalThis.Number(object.index) : 0,
+      count: isSet(object.count) ? globalThis.Number(object.count) : 0,
+      data: isSet(object.data) ? bytesFromBase64(object.data) : new Uint8Array(0),
+    };
+  },
+
+  toJSON(message: EdgeSnapshotChunk): unknown {
+    const obj: any = {};
+    if (message.contentSha256 !== "") {
+      obj.contentSha256 = message.contentSha256;
+    }
+    if (message.index !== 0) {
+      obj.index = Math.round(message.index);
+    }
+    if (message.count !== 0) {
+      obj.count = Math.round(message.count);
+    }
+    if (message.data.length !== 0) {
+      obj.data = base64FromBytes(message.data);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<EdgeSnapshotChunk>): EdgeSnapshotChunk {
+    return EdgeSnapshotChunk.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<EdgeSnapshotChunk>): EdgeSnapshotChunk {
+    const message = createBaseEdgeSnapshotChunk();
+    message.contentSha256 = object.contentSha256 ?? "";
+    message.index = object.index ?? 0;
+    message.count = object.count ?? 0;
+    message.data = object.data ?? new Uint8Array(0);
+    return message;
+  },
+};
+
 function createBaseEdgeEnvelope(): EdgeEnvelope {
   return { homeId: "", edgeId: "", sequence: 0, idempotencyKey: "", outboxId: 0, payload: undefined };
 }
@@ -6552,6 +6980,9 @@ export const EdgeEnvelope: MessageFns<EdgeEnvelope> = {
         break;
       case "runtimeSnapshotAck":
         RuntimeSnapshotAck.encode(message.payload.value, writer.uint32(178).fork()).join();
+        break;
+      case "snapshotChunk":
+        EdgeSnapshotChunk.encode(message.payload.value, writer.uint32(186).fork()).join();
         break;
     }
     return writer;
@@ -6708,6 +7139,14 @@ export const EdgeEnvelope: MessageFns<EdgeEnvelope> = {
           message.payload = { $case: "runtimeSnapshotAck", value: RuntimeSnapshotAck.decode(reader, reader.uint32()) };
           continue;
         }
+        case 23: {
+          if (tag !== 186) {
+            break;
+          }
+
+          message.payload = { $case: "snapshotChunk", value: EdgeSnapshotChunk.decode(reader, reader.uint32()) };
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -6784,6 +7223,10 @@ export const EdgeEnvelope: MessageFns<EdgeEnvelope> = {
         ? { $case: "runtimeSnapshotAck", value: RuntimeSnapshotAck.fromJSON(object.runtimeSnapshotAck) }
         : isSet(object.runtime_snapshot_ack)
         ? { $case: "runtimeSnapshotAck", value: RuntimeSnapshotAck.fromJSON(object.runtime_snapshot_ack) }
+        : isSet(object.snapshotChunk)
+        ? { $case: "snapshotChunk", value: EdgeSnapshotChunk.fromJSON(object.snapshotChunk) }
+        : isSet(object.snapshot_chunk)
+        ? { $case: "snapshotChunk", value: EdgeSnapshotChunk.fromJSON(object.snapshot_chunk) }
         : undefined,
     };
   },
@@ -6831,6 +7274,8 @@ export const EdgeEnvelope: MessageFns<EdgeEnvelope> = {
       obj.error = EdgeError.toJSON(message.payload.value);
     } else if (message.payload?.$case === "runtimeSnapshotAck") {
       obj.runtimeSnapshotAck = RuntimeSnapshotAck.toJSON(message.payload.value);
+    } else if (message.payload?.$case === "snapshotChunk") {
+      obj.snapshotChunk = EdgeSnapshotChunk.toJSON(message.payload.value);
     }
     return obj;
   },
@@ -6924,6 +7369,12 @@ export const EdgeEnvelope: MessageFns<EdgeEnvelope> = {
             $case: "runtimeSnapshotAck",
             value: RuntimeSnapshotAck.fromPartial(object.payload.value),
           };
+        }
+        break;
+      }
+      case "snapshotChunk": {
+        if (object.payload?.value !== undefined && object.payload?.value !== null) {
+          message.payload = { $case: "snapshotChunk", value: EdgeSnapshotChunk.fromPartial(object.payload.value) };
         }
         break;
       }

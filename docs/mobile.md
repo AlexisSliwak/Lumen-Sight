@@ -1,68 +1,224 @@
 # Mobile app
 
-The LumenSight 0.9.0 Flutter app is an Android/iOS management client and guided
-mapping tool. It shares accounts and home-scoped state with the desktop
-editor. The phone camera runs only during a mapping pass. Fixed ONVIF
-cameras provide ongoing occupancy observations.
+The LumenSight React Native app is an Android/iOS management client and guided
+mapping tool. It uses the same account and home-scoped readings as LumenSight
+Studio. The phone camera runs only during a mapping pass. Fixed cameras
+provide ongoing occupancy observations.
 
 ## Build and launch
 
-Requirements:
+When the release page offers a publisher-signed Android package, use
+**Install on Android** for ARM64 or x86-64. Compare its SHA-256 with the
+same release’s `SHA256SUMS` before opening it. Use the system installer and
+reopen the app to check its version. If your organization supplies an
+approved store build, install and update through that store.
 
-- Flutter 3.41 or newer (CI uses 3.50.4);
-- Android SDK, JDK 17, CMake, and the Android NDK for Android builds;
-- macOS, Xcode, and an iOS 14 or newer deployment target for iOS builds; and
-- a reachable HTTPS control plane.
+For a source build, use a checkout or extract the **LumenSight-Mobile** source archive.
+Keep `mobile/`, `shared/` and `docs/` together. The shared account, preferences
+and release contracts are part of the app. On Linux, compare
+`sha256sum LumenSight-Mobile-*-source.tar.gz` with the digest in Settings
+or the matching release's `SHA256SUMS` before extracting.
 
-For Android camera tests and required release credentials, see
-[Build and test](../mobile/README.md#build-and-test).
+Install Node 24 and pnpm 11.5.1. The mobile package installs independently
+and pins React Native 0.87.1. iOS builds require macOS, Xcode, Ruby, Bundler
+and CocoaPods. The deployment target is in `mobile/ios/Podfile`.
 
-From `mobile/`, substitute your control plane’s trusted hostname.
+For Android, point `JAVA_HOME` at JDK 17 and `ANDROID_HOME` at your Android
+SDK. Put the SDK command-line tools on your Bash path and accept the SDK
+licenses. From `mobile/`, install the same set of packages used by CI.
+The Gradle plugin also requests Build Tools 36 alongside version 37.
 
 ```bash
-flutter pub get
-flutter analyze
-flutter test
-flutter run --dart-define=LUMEN_API_ENDPOINT=https://control.example.com
+sdkmanager --package_file=android/sdk-packages.txt
 ```
 
-The default API endpoint is intentionally invalid. A build cannot silently
-send account data to an unintended server.
+The initial `https://control.example.invalid` address prompts for a
+coordinator at sign-in. Supply a trusted, device-reachable HTTPS URL. It may
+include a reverse proxy path. A physical phone resolves `localhost` to itself.
+Local Docker and Railway can serve the same client. No rebuild is needed to
+switch coordinators. Keep credentials out of `mobile/src/config.ts`.
 
-Android requests camera permission only when mapping starts. iOS declares
-camera and local-network use in `Info.plist`.
+Start the app from `mobile/`.
+
+```bash
+pnpm install --frozen-lockfile
+pnpm run typecheck
+pnpm run lint
+pnpm test
+pnpm start
+```
+
+Keep Metro running, then use `pnpm android` in another mobile terminal to install
+on an Android emulator/device. On macOS, run `bundle install` once from `mobile/`,
+then `bundle exec pod install --project-directory=ios` before `pnpm ios`.
+The native projects are checked in; do not initialize a replacement app over them.
+
+`pnpm run build:android` builds the debug APK and `pnpm run test:android` runs the
+Android JVM adapters. On macOS, `pnpm run build:ios` performs an unsigned debug
+build. CI requires both platform builds as well as typecheck, lint and tests.
+The Android job also assembles a release APK with a temporary test key. It
+checks the bundled JavaScript, signature and 16 KiB alignment of the APK and
+native libraries on both supported architectures. It removes the key and APK
+on exit. Production signing and real-camera capture need separate validation.
+
+The app uses strict TypeScript, function components and hooks, Hermes, and React
+Native's New Architecture. Codegen TurboModule specs define the capture and secure
+storage boundary. Camera lifecycle, ARCore/ARKit, and device-backed secrets remain
+native; the JS layer owns UI and home-scoped coordination. Preserve accessibility,
+safe areas, background cleanup and bounded queues when extending it. See the
+[official environment setup](https://reactnative.dev/docs/set-up-your-environment)
+and [TurboModule guide](https://reactnative.dev/docs/turbo-native-modules-introduction).
+
+The phone asks for camera access only when you start a mapping pass. If you
+decline, allow camera access in the phone’s app settings and try again.
+Reviewing saved passes requires no camera access. iOS declares camera and
+local-network use in `Info.plist`.
+
+## Settings and updates
+
+At first launch, choose **Enable checks** to check GitHub immediately and
+on each launch, then daily while the phone app is open. **No thanks** keeps
+checks manual. The phone remembers your choice. Turning off checks cancels
+an automatic check in progress. Checks pause in the background.
+A release notice shows the channel and version above
+the current screen, even before sign-in. Tap **View update** for the
+download details or **Dismiss** to hide that version until the next launch.
+Notices wait until an active mapping pass ends.
+
+Open **Settings** even while signed out. **What’s new** shows highlights
+for the running build offline. Choose **Stable** or **Nightly**, then
+**Check for updates** to read the offered changes. A pending switch finishes
+when you launch the matching build. A private repository requires signing
+in to GitHub through the browser. Keep the app installed if compatibility
+with saved passes cannot be verified.
+
+**Download Android installer** appears in a direct build only for a newer
+package signed by the same publisher. Android checks its signature. If the
+Stable package has a lower version code than the installed Nightly, wait
+for a newer Stable build. Removing the app or clearing its data may erase
+encrypted passes and pairing keys. Your store determines which builds are
+available and when they install.
+
+**Download phone source** opens the tagged source archive. Its
+`mobile/package.json` sets the running version and Android version name.
+The iOS native project keeps the base marketing version. Preserve the
+trusted signing identity when rebuilding to keep access to local data.
+
+Source releases do not include a distribution key or a signed store build.
+A distributor with approved App Store, TestFlight or Google Play tracks can
+set the corresponding public links in `mobile/src/config.ts`. Verify both
+tracks against the packaged app before distributing it. Never put access
+keys in that file. For a store installation, the published version must
+also advertise this platform and the exact link for the selected track in
+the release’s store metadata. The publication workflow accepts it as
+`mobile_stores` and validates the version and track. Wait for capture and uploads to
+finish before opening the store. If a track has no matching listing, keep
+the current app installed and check again later. A store build never offers
+a source archive or direct Android package as a substitute.
+
+Change automatic checks separately from **New versions**, controller
+connection and automation alerts in **Settings**. **Export
+preferences** shares JSON through the device share sheet. To restore, paste
+the complete JSON under **Import preferences** and review the proposed
+channel and alerts. This phone keeps its own choice about automatic checks,
+including an unanswered prompt. If storage is locked, unlock the phone and
+use **Retry loading preferences** or **Retry saving preferences**. A failed
+opt-out stops checks for the current session. Retry saving before closing
+the app. **Restore default preferences** replaces the saved choices and
+preserves the coordinator, session, saved passes and pairings.
+**Open quick guide** works offline.
+Reports open an editable draft on GitHub and require repository access.
+For a private installation, **Share support template** opens the phone's share
+sheet with the app version, platform and questions to answer for your Owner.
+Leave out camera images, property details and access codes.
 
 ## Sign in and select a property
 
-1. Open the app and enter the account email and password.
-2. Enter the TOTP code when the server requests two-factor verification.
-3. Choose a property from **Your properties**.
-4. Refresh the list if a property created in the desktop editor is missing.
+1. While signed out, choose **Change coordinator** if the address needs
+   updating. Check **HTTPS address** and choose **Use this coordinator**
+   or **Keep current address**. Password entry stays locked until you
+   confirm the destination. Each coordinator has separate local pairings
+   and saved passes.
+2. Enter your email and password. Supply an authenticator code or a saved
+   single-use recovery code with its hyphens. If the challenge expires,
+   enter your password again to start a fresh challenge.
+3. Select the property. Choose **Refresh properties** to find a new home.
 
-Owners, Managers, and Viewers see only homes available through their household
-memberships. Role restrictions are applied by the control plane, not just by
-disabled app buttons.
+Owners, Managers and Viewers see only homes available through their household
+memberships. The coordinator checks access for every property request.
+Viewers can inspect readings. The phone hides controls that require a higher
+role. If the list cannot load, check your connection and choose **Refresh
+properties**. For a missing property snapshot choose **Retry connection**.
 
-Tap a property name to switch homes. Use the bottom bar on a phone or the
-side rail on a larger screen to reach the five views.
+In **Settings → Load account details**, review **Active sessions** and
+confirm any remote sign-out. **Export personal data** sends a private JSON
+copy to the destination you choose. For a large archive, save to a file
+from Studio. Use **Review account deletion** to check property impact.
+Transfer ownership by having another user accept an Owner invitation.
+Release paired controllers before deleting an otherwise private household.
+Confirm your email, password and current authenticator or recovery code.
+Finish or cancel a live pass before opening Settings. Account deletion
+preserves local passes and pairings. The confirmation shows how many saved
+passes will remain or warns if the phone cannot read storage. Use **Review
+saved passes** before deleting access you may need to upload them.
 
-- **Home** shows the current mode, edge, camera and light status, and people
-  counted. Tap a metric to open its list. **Needs attention** links to the
-  affected camera, fixture, or section. Owners choose **Review & enable**
-  to authorize physical commands or **Return to shadow** to stop them.
-  A changed world or configuration cancels an open activation review.
-- **Lights** compares Actual and Desired readings, shows the connection,
-  zones, last reason, and override mode, and offers a menu for controls.
-- **Cameras** shows connection, calibration, diagnostics, and cloud fallback.
-  Owners confirm before enabling encrypted cloud inference per camera.
-- **People** shows section counts, indoor/outdoor classification, inferred
-  automation, uncertainty, and reconciliation.
-- **Map** shows local edge pairing, capture capability, encrypted pending
-  frames, and pass controls.
+To manage local storage while signed in or out, open **Settings → Saved
+mapping passes**. Review the property ID, coordinator, time, pass ID and
+pending count. **Discard from phone** permanently deletes only the selected
+local copy after confirmation. It cannot remove frames the controller already
+accepted. This action works offline. If the journal cannot be opened, free
+space or unlock the phone and choose **Retry storage check**.
 
-The three device and section lists put flagged items first. Tap the filter
-icon to show only flagged entries. Lists with five or more items include
-name search. Opening a warning from Home puts that item first.
+To move to a new authenticator, choose **Replace authenticator** under
+**Load account details** and select **Prepare new authenticator**. Save
+the new key in your authenticator and the new recovery codes offline.
+Keep the old credentials until the replacement is confirmed. You'll need
+your password, a code from the current authenticator or an unused recovery
+code, and a six-digit code from the new authenticator. If you used a
+recovery code to sign in, you need another unused one for this step.
+
+A successful replacement signs out your other coordinator sessions.
+It leaves local controller pairings alone. If the connection drops, check
+the replacement status before trying again.
+
+The selected property has five tabs. Larger screens put them beside the
+readings. On a small screen, expand **Property controls** for lifecycle,
+controller state, observation time, refresh, sign-out and **Properties**.
+Returning to the foreground refreshes live state once any busy operation finishes.
+When the stream rejects an expired token, an HTTPS authorization check refreshes
+the session. Confirmed loss of property access closes that view and stops
+mapping. A role change to Viewer also ends capture. Incoming frames are
+ignored as soon as access changes. If the phone cannot confirm shutdown,
+choose **Retry camera stop** even from the property list, or **Retry sign out**
+if sign-out is pending. Close the app if the camera remains active.
+Expired or rejected account access returns to sign-in. A network
+failure leaves the last known state visible. A quiet or disconnected phone
+can learn of a remote change only on a later request, event or reconnect.
+Owners can request **Shadow** or confirm **Enable automation** after
+checking the property name, world and configuration revisions. If a revision
+changes while confirmation is open, review the new state first.
+Compare the requested mode with the applied one. A queued or rejected change
+does not confirm that the controller switched modes. If the coordinator is
+offline, use **Pause locally** from the bound desktop.
+
+- **Home** shows lights reporting on, cameras reporting online and people
+  counted. Tap a total to see its list. Tap a **Needs attention** item to
+  bring that camera, light or section to the top of its list.
+- **Lights** shows Reported, Desired, connectivity, zones, observation time,
+  last reason and override mode.
+- **Cameras** shows connection, calibration, last frame and cloud inference.
+  Owners enable encrypted cloud inference through explicit confirmation.
+- **People** shows section counts, indoor/outdoor classification, uncertainty
+  and manual reconciliation.
+- **Map** handles local pairing, capture, encrypted pending frames and pass controls.
+
+Lights, cameras and sections put flagged items first. Choose **Show flagged
+only** or **Show all**. Lists with five or more items support name or ID
+search. Muting a Home alert leaves the readings and flags visible in these
+lists. A paused live feed or an expired controller lease leaves the last
+known readings visible. If the phone loses its live feed, remote commands
+wait for reconnection or a successful **Refresh property state**. You can
+still use a valid local pairing for mapping.
 
 The app negotiates the binary `lumen.v2.protobuf` runtime stream and reconnects
 at 11 minutes 45 seconds, before the control plane's 12-minute rotation. It
@@ -71,53 +227,30 @@ uses the refresh token from secure storage and reconnects; revoked access is
 reported instead of silently retrying. A sequence gap, inconsistent revision,
 explicit resync request, or invalid event payload stops incremental updates,
 fetches a complete home-scoped runtime snapshot over HTTPS, and resumes from
-that snapshot.
+that snapshot. If the connection keeps failing, the phone doubles the retry
+interval from two seconds to a maximum of 30 seconds. A stable connection or
+newer data restores the short interval. You can refresh manually while waiting.
 
-Lifecycle, outside-light classification, and camera cloud-consent actions send
-the snapshot's `expected_config_revision`. A stale view receives a conflict
-rather than overwriting newer configuration; the app refreshes state before
-the operator retries.
-
-## Settings, updates and account access
-
-Open **Settings & help** from sign-in or from a property. New profiles
-start on Stable. Allowing automatic checks permits a GitHub Releases check
-at launch and daily while open. Manual checks remain available. Under
-**In-app alerts**, control **Update alerts**, **Devices** and **Automation**
-separately. Muting a category hides its Home alerts and leaves the underlying
-readings available in the device and occupancy tabs.
-
-**What’s New** describes the running version. A different channel stays
-pending until you install the corresponding build. Review an offered release
-and open the verified store link, or choose **Later**. The store controls
-eligibility, installation and removal. If a store cannot provide a safe
-switch, keep the working app and finish pending captures. Uninstalling can
-remove local frames. See [release delivery](deployment.md#desktop-mobile-and-browser-delivery).
-
-**Copy preferences** and **Import preferences** transfer the channel and
-alerts. The receiving phone keeps its own permission for automatic checks.
-**Restore defaults** keeps accounts, properties, pairings and saved frames.
-
-When signed in, open **Manage account**. Use **Export personal data** to
-save a private file in the system document picker. Use **Sign out device**
-to end another sign-in. Revoke local capture access separately. **Review
-account deletion** explains which properties would be removed. Arrange
-another Owner or release the edge as instructed in the desktop editor.
-Use **Review saved passes** before deleting your account. You may lose
-permission to upload. The confirmation shows how many saved passes will
-remain on the phone or warns if the phone could not check storage.
-Review the impact again and provide the email, password and a fresh code
-only when ready to delete.
+Mode overrides, lifecycle, outside-light classification and camera cloud
+consent send the reviewed `expected_config_revision`. A conflict triggers
+a fresh property read. Review the current configuration before confirming
+again. After a lost reply, the phone checks the latest state without repeating
+the command. A matching reading alone cannot confirm that the request
+succeeded. The phone shows an accepted request separately from a failed
+follow-up read. Use **Refresh property state** to get a new snapshot before
+sending another command. Retrying the same count or
+invitation with the same details reuses its original request ID across a
+restart. Signing out ends that session’s retry history.
 
 ## Light controls
 
-In the desktop editor, open **Home controls → Lights → Choose Home Assistant
-lights** for the bound property and choose **Add fixture** for each intended
-entity. The phone then shows the selected fixtures.
+The app never creates or imports Home Assistant fixtures. Use
+**Lights → Choose Home Assistant lights** against the bound property edge,
+then add each chosen entity explicitly with **Add fixture**.
 
 For each fixture:
 
-- **Actual** is Home Assistant telemetry:
+- **Reported** is Home Assistant telemetry:
   `on`, `off`, `unknown`, or `unavailable`.
 - **Desired** is LumenSight demand.
 - **Force On** and **Force Off** persist.
@@ -125,7 +258,7 @@ For each fixture:
 - A physical or third-party Home Assistant change appears as an external
   override rather than being immediately reversed.
 
-Classifying a light as **Outside** opens a separate choice:
+Classifying a light as outside reveals a separate inferred-occupancy switch:
 
 - keep inferred outdoor occupancy disabled (default); or
 - allow confirmed blind occupancy in its bounded outdoor-property section to
@@ -134,19 +267,20 @@ Classifying a light as **Outside** opens a separate choice:
 This permission is per fixture. Classifying a backyard does not implicitly
 enable every outdoor light.
 
-Outside inferred occupancy and encrypted cloud inference require Owner access.
+Enabling outside inferred occupancy and changing encrypted cloud inference require Owner access. Managers can disable outside inferred occupancy.
 Managers may perform ordinary device configuration and light control; Viewers
 remain read-only. The server enforces these rules even if a client is modified.
 
 ## Occupancy reconciliation
 
-The **People** view lists each confirmed section and its count. An indoor token
+The **People** tab lists each confirmed section and its count. An indoor token
 that loses evidence becomes uncertain after two seconds but stays counted and
 continues to demand eligible zones.
 
-After checking the property, an Owner or Manager can tap **Review count**,
-enter the corrected number, and choose **Save**. If the reading changed
-during review, reopen it and check the new value. Reconciliation is audited. Do not clear a count merely because
+After checking the property, an Owner or Manager may enter the corrected count
+for the section. Reconciliation queues a request for the paired edge and is
+audited. The reported count stays unchanged until the edge confirms its state,
+including when the edge is offline or rejects the request. Do not clear a count merely because
 a fixed camera is temporarily offline.
 
 An observed property-exit portal clears outdoor occupancy immediately. A missed
@@ -165,13 +299,16 @@ Prerequisites:
 - an Owner has created a short-lived mobile pairing code on that edge; and
 - the displayed endpoint is the same endpoint the phone will use.
 
-On the desktop, open **Home controls → Property edge** for this home. If
-needed, choose **Bind local edge**. Select **Pair a phone**.
+In the desktop workspace, choose **Controller → Bind local edge**, then **Pair a phone**.
 
-1. On the phone choose **Map → Pair local edge**.
-2. Enter the exact HTTPS endpoint from the editor, including its port.
-3. Enter the one-time pairing code.
-4. Compare the fingerprint with the one displayed by the editor.
+In **mapping**:
+
+1. Choose **Pair local edge**.
+2. Enter the exact HTTPS endpoint shown on the desktop, including its port. Use a bare origin without a path.
+3. Enter the one-time mobile pairing code.
+4. Compare the app fingerprint with the fingerprint shown on the desktop.
+5. Choose **Confirm** only after comparing the complete value;
+   cancelling leaves the code unclaimed and stores no edge session.
 
 The phone creates a persistent Ed25519 device identity in secure storage. It
 requests a challenge, signs:
@@ -183,15 +320,35 @@ lumensight-mobile-pair-v2\0<pairing-id>\0<home-id>\0<challenge>
 and claims a single-use code. Only then does it store the home-scoped capture
 token and endpoint. Android protects these values through Keystore-backed
 AES-GCM; iOS uses device-only Keychain entries.
+An interrupted initial identity write is recovered on the next pairing attempt;
+complete identities and existing home pairings remain intact.
+Background upload reads and pairing replacement commits share a local credential
+queue, so an upload receives an endpoint and token from the same pairing. Network
+requests do not hold that queue; already-started requests keep their original pair.
+Fingerprint confirmation happens before the claim. Pairing and control HTTP
+requests have a 30-second deadline covering both response headers and body.
 
 The mobile token can access capture routes for exactly its paired home. It
 cannot read runtime state, configure devices, control lights, or act as an edge
 administrator.
 
-The capture token expires after 30 days. Pair again when it expires.
-To remove a device, use **Property edge → Phone access → Revoke phone
-access** in the desktop editor. The local administrator API supports both
-operations.
+The capture token expires 30 days after a successful claim. Pair the device
+again after expiry. To retire a phone, complete both local and account steps.
+
+1. On the phone open **Map → Local pairing** to find the device fingerprint.
+   This identifies the phone. The fingerprint shown when pairing identifies
+   the controller.
+2. As an Owner in Studio, open **Controller → Paired phones** on the bound
+   property. Match the complete device fingerprint. Choose **Revoke access**
+   and confirm for every active matching row, in each affected property.
+3. On the phone, stop capture and confirm **Forget local pairing** for that
+   property. This clears its local credential and preserves other properties,
+   the device identity and encrypted passes. Pair again to upload saved work.
+4. Review **Active sessions** to sign the device out of the coordinator.
+   This is separate from the controller grants. If the phone is missing,
+   complete the controller and coordinator steps remotely where available.
+
+A local edge administrator can also inspect and revoke grants through HTTPS.
 
 ```text
 GET    /api/v2/homes/{home_id}/mobile-sessions
@@ -202,8 +359,11 @@ Both are local-edge HTTPS routes authenticated with the administrator bearer
 token, not the phone token or cloud account token. The list contains session
 ID, SHA-256 device-key fingerprint, created/expiry times, optional revocation
 time, and `active`. It never exposes the capture token or device public key.
-Revocation immediately blocks the next capture request; remove the paired edge
-from the phone as well if the device is being retired.
+The next capture request after revocation is rejected. A confirmed
+controller denial stops capture and blocks uploads until the phone is paired
+again. This applies even when a later check times out or you have switched
+properties. A delayed denial for an old pairing cannot disable its replacement.
+A transport failure alone preserves the ability to capture offline.
 
 If pairing is missing, expired, has a different fingerprint, uses plain HTTP,
 or returns a different endpoint, no credential is saved and mapping remains
@@ -211,38 +371,70 @@ disabled.
 
 ## Guided mapping pass
 
-1. Stand at a stable starting point and choose **Start mapping pass**.
-2. Move slowly through the property while keeping textured walls, corners,
-   doors, and floor boundaries visible.
-3. Follow the pose/depth quality guidance. Avoid fast turns, featureless walls,
-   and covering the camera.
-4. The app shows real frames captured, encrypted frames pending, and upload
-   state. It does not display a synthetic live room.
-5. Choose **Finish this pass** when coverage is complete, or **Cancel and
-   delete pass** and confirm removal of that pass’s local frames.
-6. Use **Pause uploads** and **Resume uploads** to control transfer. When
-   the edge becomes unavailable, reconnect and use **Retry upload**.
-7. If recording was interrupted, reopen Map and choose **Finish and upload**
-   to use the saved frames or confirm **Discard pass**. Interrupted recordings
-   stay local until you decide. Start a new pass to capture more frames.
-8. To free space, open **Settings & help → Saved mapping passes**. This
-   works while signed out and includes finished and interrupted passes for
-   every property on the phone. Check the time and pending frame count.
-   **Discard from phone** asks for confirmation and removes only that local
-   copy. It cannot remove data that the edge already accepted.
+1. Choose **Check controller**. Verify the base world revision and whether
+   metric depth or a supported fallback is available. Keep the controller
+   paused during mapping. Select **Start mapping pass**.
+2. For an empty first world the pass establishes the origin. When **Three
+   surveyed positions required** appears, use the modeled coordinates of
+   three real rear-lens positions. Separate A and B horizontally by at least
+   1 m. Place C at least 0.5 m to the side of that line.
+3. At each mark, hold the rear camera lens at the measured location. Enter
+   X, height Y and Z in metres, select **Mark position A**, **B** or **C**
+   and stay still until the counter advances. Tracking must be available.
+   The controller checks C independently within 10 cm. A new world revision
+   invalidates an earlier survey.
+4. Move slowly. Keep textured walls, corners and floor boundaries visible.
+   Watch pose, depth and the pending encrypted frame count. Select
+   **Finish this pass** once coverage and any required survey are complete.
+5. Review the sampled geometry, extent, survey check and base revision.
+   Choose **Apply reviewed map** and confirm only if the result matches the
+   property. For a bad pass, use **Discard saved pass**. During capture,
+   **Cancel and delete pass** removes the local spool.
+6. A commit reports the new revision and sync status. Pending or rejected
+   results explain the quality issue and leave the world unchanged. On a
+   disconnect return to the property network and choose **Retry upload**.
+   The phone retains pending encrypted frames across restarts. An expired
+   upload whose acknowledged prefix is missing needs a fresh pass.
 
-Switching tabs during capture keeps the pass running. Tap **View pass** to
-return to it. Finish or cancel the pass before switching properties.
+Use **Pause uploads** to keep recording locally without starting more upload
+requests. A request already sent may finish. **Finish this pass** saves the
+recording while paused. **Resume uploads** restarts delivery for this
+property. The pause applies to this selection and resets when you leave it.
+
+During a walkthrough, a failed upload retries on the next captured frame.
+After another failure the phone waits for a frame at least one second later,
+then two, four, eight and finally ten seconds after each failure. Frames stay
+encrypted on the phone while it waits. **Retry upload** and **Finish this pass**
+bypass this delay when uploads are enabled.
+
+During capture, **Properties** returns to **Map**. Finish or cancel the pass
+before switching. If the app closes unexpectedly, you sign out or your
+access changes during capture, any saved frames remain encrypted on this
+phone. Sign in on the original coordinator and open the same property as
+an Owner or Manager. Finished passes retry automatically. For an **Interrupted
+recording**, choose **Finish and upload** to send it for review, or
+**Discard saved pass** to remove it. **Resume uploads** and **Retry upload**
+leave interrupted recordings alone. Viewers cannot upload.
+
+The Map tab shows only the selected property's pending count. Switching
+properties clears unfinished pairing entries. Native callbacks from an
+earlier pass cannot enter a later one.
 
 Android uses ARCore at up to 5 fps when a usable ARCore installation is
-present. It creates a stable pass origin and sends the physical camera pose in
-that right-handed metric frame, unrotated CPU-image intrinsics, JPEG RGB, and
+present. It creates a stable pass origin at the first camera position while
+retaining ARCore's world axes, so initial phone tilt does not tilt the property.
+It sends the physical camera pose in that right-handed metric frame,
+unrotated CPU-image intrinsics, JPEG RGB, and
 Depth API data when supported and available. Metric depth is converted from
 the API's unsigned 16-bit millimeters to tightly packed little-endian float32
 meters. Metadata includes depth dimensions, row size, timestamp, and the
 depth-UV-to-RGB-pixel transform needed when ARCore crops depth relative to the
 CPU image. Transform corners are ordered top-left, top-right, bottom-right,
 then bottom-left.
+
+The edge applies this crop to camera intrinsics before reconstruction. Axial
+depth becomes calibrated ray range in the native adapter. Rotated, sheared,
+reflected, or degenerate crop transforms are rejected explicitly.
 
 Depth from motion can be temporarily unavailable while the user is stationary
 or tracking lacks features. Those individual frames are marked
@@ -251,14 +443,15 @@ ARCore device lacks automatic metric depth, it still sends real world pose,
 intrinsics, and RGB so the edge can apply the gated monocular-depth fallback.
 Only a missing, unsupported, or failed ARCore session moves Android to CameraX
 RGB at up to 5 fps with `pose_confidence=0` and no metric-depth claim.
-Backgrounding pauses the ARCore session and foregrounding resumes the same
-capture pass. iOS uses ARKit world tracking and real scene-depth bytes on
+Backgrounding finishes the current capture pass and preserves its encrypted
+pending frames. Start a new pass when returning to capture. iOS uses ARKit world tracking and real scene-depth bytes on
 supported hardware, with AVFoundation RGB fallback.
 
 Because LumenSight is AR Optional, starting an Android pass can open the system
-installation/update flow for Google Play Services for AR. The pending capture
-continues automatically when the app resumes. If the user declines or setup is
-unavailable, the same pass starts with CameraX RGB fallback instead.
+installation/update flow for Google Play Services for AR. If that system flow
+backgrounds LumenSight, it ends the pending pass just like other background
+transitions. Complete setup, return to the app, and choose **Start mapping pass**
+again. If setup is declined or unavailable, CameraX RGB fallback remains available.
 
 RGB-only data must pass the shared pose and multi-view quality gates. Optional
 Depth Anything V2 Small is an edge-side, operator-supplied, hash-pinned
@@ -275,6 +468,14 @@ with a concrete reason: `rgb_pose_quality_insufficient`,
 
 ## Encrypted durable spool
 
+The schema-3 journal references hashed segments of at most 64 frames. Each
+append or acknowledgement replaces only its affected segment and the journal
+root; the root commits before obsolete files are removed. Recovery validates
+all referenced segments and ciphertext before cleanup. Existing schema-2 journals
+migrate automatically without re-encrypting captures. This local migration is
+forward-only: older apps cannot open schema-3 journals, including drained ones.
+
+
 Each mapping pass has a unique `capture_id`; each frame has a unique
 `frame_id` and strict sequence. Before upload, the app:
 
@@ -285,21 +486,55 @@ Each mapping pass has a unique `capture_id`; each frame has a unique
   and
 - keeps keys outside the journal.
 
-The edge acknowledges the exact capture ID, frame ID, sequence, and ordered
-chunk hashes. The phone deletes a frame only when every value matches. A
+The edge acknowledges the exact home ID, capture ID, frame ID, sequence, and
+ordered chunk hashes, with an explicit `accepted: true`. The phone deletes a
+frame only when every value matches. A
 partial or mismatched acknowledgement leaves the encrypted frame available for
-retry. If the final reply was lost after all frames were accepted, choose
-**Retry upload**. The phone requests completion again without resending
-frames. The edge keeps a completion receipt for seven days by default.
-If the receipt has expired, check the property in the editor before
-discarding a pass. A rejected pass stays saved while others can upload.
-Revoked pairing pauses uploads for the property until you pair again.
+retry. After a lost final reply, **Retry upload** requests the completion
+receipt again without restarting the pass or resending accepted frames.
+The phone checks the property, pass ID and final sequence. If the receipt
+is unavailable, check the world in Studio before discarding the local copy.
+The phone decrypts and verifies one chunk at a time before sending it.
+The app reuses each chunk's verified Base64 representation for storage and
+hashing. Empty encryption results and malformed encodings fail before the
+journal can reference them. If a stored chunk fails its integrity check, the
+app stops the upload and keeps the frame. If the edge refuses an individual pass, the app retains it for retry
+and continues uploading other passes for the selected property. Connection and
+authorization failures pause the batch.
+
+Journal writes, frame appends, acknowledgements, and deletion are serialized.
+Frames delivered during camera startup are retained. Finish and cancel wait
+for capture work already in progress; cancel also interrupts pending native
+startup so an AR installation prompt cannot leave the pass stuck.
+
+At most eight native frames wait for encryption. A persistence failure
+interrupts the pass and preserves committed frames rather than skipping a
+sequence. Each local HTTP request has a 30-second total deadline and aborts stalled
+connections so finishing, cancelling, or leaving a property can complete.
+
+Before encoding, native capture reserves a single delivery slot. It releases
+that slot only when JavaScript acknowledges the exact capture and frame IDs,
+so a stalled app cannot accumulate raw frames in the native event queue. This
+receipt does not delete encrypted data: deletion still requires edge acceptance.
+A terminal camera failure finishes the interrupted pass, preserves committed
+frames, and allows a new pass to start; late failures and encoding diagnostics from an older pass/session are ignored.
+
+During native startup or capture, **Return to Map** takes you back to the
+pass. If camera startup stops before any frame arrives, the phone drops
+the empty pass. If storage fills after capture stops, keep the app installed,
+free space and retry the upload. Reopen the app if a confirmed cancellation
+reports that encrypted files still need cleanup.
 
 Raw frames exist in app memory only long enough to enter the encrypted spool.
 They are not uploaded to the cloud control plane. Preview interruption does not
 stop capture.
 
 ## Privacy and troubleshooting
+
+If sign-out reports incomplete local cleanup, choose **Retry sign out** before
+sharing the device. Sign-in stays disabled until account cleanup and capture
+shutdown succeed. If only server sign-out could not be confirmed, the app
+reports that it has signed out locally; this does not block a new sign-in.
 
 - The app performs no facial recognition.
 - The phone is not a permanent occupancy camera.
@@ -317,9 +552,16 @@ If **Mapping unavailable** appears:
 4. confirm the phone is on the property network;
 5. confirm the HTTPS certificate is valid and trusted;
 6. pair again with a fresh mobile code; and
-7. use **Retry Upload** before cancelling, because pending frames remain
+7. use **Retry upload** before cancelling, because pending frames remain
    encrypted on the device.
 
 If account state is stale but mapping is already paired, refresh the home. If
 the cloud is offline, local capture can continue; management state resumes when
 the runtime stream reconnects.
+
+If the edge reports conflicting capture directory identities, stop
+the edge and preserve its capture SQLite database (including WAL/SHM files) and
+entire capture directory together. Investigate a copy, retaining indexed IDs,
+paths, and payload hashes. Do not delete an aliased directory or merge IDs to
+clear the error: it may contain another capture's acknowledged frames. Startup
+stops before cleanup rather than guessing which payload belongs to which ID.

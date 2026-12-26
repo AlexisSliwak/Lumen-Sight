@@ -1,11 +1,16 @@
 #include "lumen/editor_app.hpp"
+#include "../src/detail/box_topology.hpp"
+#include "../src/detail/editor_batch.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -16,6 +21,206 @@ namespace {
 
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+void testVoxelFrameMatchesEditableBox() {
+    for (const auto precision : {lumen::PrecisionLevel::Base,
+             lumen::PrecisionLevel::Fine, lumen::PrecisionLevel::Detail}) {
+        for (const auto semantic : {lumen::SemanticClass::Structure,
+                 lumen::SemanticClass::Window, lumen::SemanticClass::Furniture}) {
+            lumen::SpatialWorld world;
+            const lumen::VoxelKey key{{-2, 1, -3, precision}, 1057};
+            lumen::VoxelCell cell;
+            cell.occupancy = 0.5F;
+            cell.semantic = semantic;
+            cell.material = lumen::Material::Mirror;
+            world.voxels.emplace(key, cell);
+            auto absent = key;
+            absent.localIndex = 1058;
+            cell.occupancy = 0.49F;
+            world.voxels.emplace(absent, cell);
+            lumen::EditorApplication voxels(world);
+            lumen::SpatialWorld authored;
+            lumen::SpatialEntity entity;
+            entity.id = "reference-box";
+            entity.kind = semantic == lumen::SemanticClass::Window
+                ? lumen::EntityKind::Window : lumen::EntityKind::Furniture;
+            const auto mesh = lumen::boxMesh(lumen::voxelBounds(key));
+            entity.closedBounds = lumen::voxelBounds(key);
+            entity.controlVertices = mesh.vertices;
+            entity.controlEdges = mesh.edges;
+            entity.controlFaces = mesh.faces;
+            authored.entities.emplace(entity.id, entity);
+            // Structure uses its explicit semantic RGB; compare geometry for all
+            // semantics and exact color against the matching editable kinds.
+            lumen::EditorApplication boxes(authored);
+            for (int cameraIndex = 0; cameraIndex < 2; ++cameraIndex) {
+                auto camera = voxels.session().camera();
+                camera.position = {10000.25 + cameraIndex, -3.5, -20000.75};
+                voxels.session().setCamera(camera);
+                boxes.session().setCamera(camera);
+                const auto& frame = voxels.renderFrame();
+                const auto& reference = boxes.renderFrame();
+                require(frame.triangles.size() == 12 && frame.gridLineCount == 125 && frame.lines.size() == 137,
+                    "occupied threshold must emit one complete cube and skip subthreshold cell");
+                const auto compare = [&](const auto& first, const auto& second) {
+                    require(first.x == second.x && first.y == second.y && first.z == second.z,
+                        "voxel geometry must retain editable cube corner and triangle order");
+                    if (semantic != lumen::SemanticClass::Structure) {
+                        require(first.color == second.color,
+                            "voxel face shading and translucent edges must match editable box");
+                    }
+                };
+                for (std::size_t index = 0; index < frame.triangles.size(); ++index) {
+                    for (std::size_t vertex = 0; vertex < 3; ++vertex)
+                        compare(frame.triangles[index].vertices[vertex],
+                            reference.triangles[index].vertices[vertex]);
+                }
+                for (std::size_t index = 0; index < frame.lines.size(); ++index) {
+                    for (std::size_t vertex = 0; vertex < 2; ++vertex)
+                        compare(frame.lines[index].vertices[vertex], reference.lines[index].vertices[vertex]);
+                }
+                const auto version = frame.version;
+                require(voxels.renderFrame().version == version,
+                    "unchanged voxel frame must retain its cache");
+                if (semantic == lumen::SemanticClass::Window) {
+                    voxels.setVoxelInstancing(true);
+                    const auto& glass = voxels.renderFrame();
+                    require(!glass.voxelInstances && glass.triangles.size() == 12 && glass.gridLineCount == 125 && glass.lines.size() == 137,
+                            "entirely translucent grids use the normal sorted draw without instances");
+                    voxels.setVoxelInstancing(false);
+                }
+            }
+        }
+    }
+}
+
+void testCompactVoxelsPreserveTheExpandedBatch() {
+    lumen::SpatialWorld world;
+    for (std::uint16_t index = 0; index < 4; ++index) {
+        lumen::VoxelCell cell;
+        cell.occupancy = index == 3 ? 0.49F : 0.5F;
+        cell.semantic = index == 1 ? lumen::SemanticClass::Window
+            : index == 2 ? lumen::SemanticClass::Furniture : lumen::SemanticClass::Structure;
+        world.voxels.emplace(lumen::VoxelKey{{-40000, 1, -3, lumen::PrecisionLevel::Base}, index}, cell);
+    }
+    lumen::Zone zone;
+    zone.id = "task";
+    zone.bounds = {{-1, 0, -1}, {1, 2, 1}};
+    world.lightZones.emplace(zone.id, zone);
+    lumen::EditorApplication app(std::move(world));
+    lumen::detail::EditorBatchBuilder builder;
+    const auto prepare = [&]() {
+        return builder.prepare(app.renderFrame(), {0, 0, 1280, 720});
+    };
+    for (const auto offset : {0.0, 40.0, 130.0}) {
+        auto camera = app.session().camera();
+        camera.position = {-64000.15 + offset, -3.5, -8.25};
+        camera.rotationEulerDegrees = {14.0, offset, 0.0};
+        app.session().setCamera(camera);
+        const auto expanded = prepare();
+        app.setVoxelInstancing(true);
+        const auto packed = prepare();
+        require(packed.voxelCount() == 3 && packed.triangles.empty()
+                    && packed.translucentTriangles == expanded.translucentTriangles
+                    && packed.translucentTriangles.size() == 36 && packed.gridVertices == 0,
+                "only transparent faces need sorting and the distant grid is outside the frustum");
+        const auto vertex = [](const lumen::EditorVoxelInstance& cell, unsigned corner, unsigned side) {
+            const auto& point = cell.corners[corner];
+            const auto color = cell.colors[side];
+            const auto channel = [color](unsigned shift) {
+                return static_cast<float>((color >> shift) & 255U) * (1.0F / 255.0F);
+            };
+            return lumen::EditorRenderVertex{point[0], point[1], point[2],
+                channel(0), channel(8), channel(16), channel(24)};
+        };
+        auto lines = packed.lines;
+        auto outline = lines.begin() + static_cast<std::ptrdiff_t>(packed.gridVertices);
+        std::vector<lumen::EditorRenderVertex> faces;
+        for (const auto& cell : *packed.voxelInstances) {
+            for (const auto index : lumen::detail::voxelIndices) {
+                const unsigned corner = index & 7U;
+                const unsigned slot = index >> 3U;
+                require(slot <= 6, "voxel indices must use a defined face or outline color");
+                if (slot == 6) {
+                    outline = lines.insert(outline, vertex(cell, corner, slot)) + 1;
+                } else if ((cell.colors[slot] >> 24U) == 255U) {
+                    faces.push_back(vertex(cell, corner, slot));
+                }
+            }
+        }
+        require(faces == expanded.triangles && lines == expanded.lines,
+                "all camera-space positions, color channels, grid and outline ordering must match");
+        app.resizeViewport(800 + static_cast<int>(offset), 600);
+        require(prepare().voxelInstances == packed.voxelInstances, "resizing must reuse the compact geometry");
+        app.addLookDelta(6.0, -3.0);
+        app.fixedUpdate(1.0 / 120.0);
+        require(prepare().voxelInstances != packed.voxelInstances, "rotating needs new view-space corners");
+        app.setVoxelInstancing(false);
+        const auto portable = app.renderFrame();
+        require(!portable.voxelInstances && portable.triangles.size() == 36,
+                "switching to portable must regenerate ordinary voxel geometry");
+    }
+}
+
+void testVoxelBatchFollowsPoseAndUndoBranches() {
+    lumen::SpatialWorld world;
+    const lumen::VoxelKey key{{-2, 0, 3, lumen::PrecisionLevel::Detail}, 62};
+    lumen::VoxelCell cell;
+    cell.occupancy = 0.5F;
+    cell.semantic = lumen::SemanticClass::Window;
+    world.voxels.emplace(key, cell);
+    lumen::EditorApplication app(world);
+    const auto original = app.renderFrame();
+    require(original.vertexBatchVersion != 0, "the first scene must publish its vertices");
+    static_cast<void>(app.store().apply({
+        "note", "test", 0, {lumen::SetLabelEdit{"note", "draft"}},
+    }));
+    const auto& annotated = app.renderFrame();
+    require(annotated.worldRevision != original.worldRevision
+                && annotated.vertexBatchVersion == original.vertexBatchVersion,
+            "editing an unrelated label must preserve an identical voxel batch");
+    app.addLookDelta(13, -2);
+    app.fixedUpdate(1.0 / 120.0);
+    const auto rotated = app.renderFrame();
+    require(rotated.vertexBatchVersion != original.vertexBatchVersion
+                && rotated.cameraOrigin == original.cameraOrigin
+                && rotated.triangles.front().vertices.front().x
+                    == original.triangles.front().vertices.front().x,
+            "looking around must rotate the GPU batch while retaining camera-relative corners");
+    auto camera = app.session().camera();
+    camera.position.x += 1.0;
+    app.session().setCamera(camera);
+    const auto translated = app.renderFrame();
+    require(translated.vertexBatchVersion != rotated.vertexBatchVersion
+                && translated.triangles.front().vertices.front().x
+                    != rotated.triangles.front().vertices.front().x
+                && translated.lines.front().vertices.front().x
+                    != rotated.lines.front().vertices.front().x,
+            "moving the origin must regenerate both grid and voxel coordinates");
+    cell.semantic = lumen::SemanticClass::Structure;
+    static_cast<void>(app.store().apply({
+        "paint", "test", 0, {lumen::SetVoxelEdit{key, cell}},
+    }));
+    const auto painted = app.renderFrame();
+    require(painted.vertexBatchVersion != translated.vertexBatchVersion
+                && painted.triangles.front().vertices.front().color.a == 255,
+            "same-size edits must refresh the opaque and translucent partitions");
+    app.undo();
+    static_cast<void>(app.store().apply({
+        "branch", "test", 0, {lumen::SetLabelEdit{"note", "different"}},
+    }));
+    const auto& branched = app.renderFrame();
+    require(branched.worldRevision == painted.worldRevision
+                && branched.vertexBatchVersion != painted.vertexBatchVersion
+                && branched.triangles.front().vertices.front().color.a < 255,
+            "a different voxel store at the same revision must restore translucent geometry");
+    cell.occupancy = 0.49F;
+    static_cast<void>(app.store().apply({
+        "erase", "test", 0, {lumen::SetVoxelEdit{key, cell}},
+    }));
+    require(app.renderFrame().triangles.empty() && app.renderFrame().lines.size() == 125,
+            "falling below the occupancy threshold must remove all voxel faces and edges");
 }
 
 void testRenderFrameCachingAndCameraPrecision() {
@@ -53,6 +258,597 @@ void testRenderFrameCachingAndCameraPrecision() {
     }
 }
 
+void testSelectionModeChangesInvalidateFrame() {
+    lumen::SpatialWorld world;
+    lumen::SpatialEntity entity;
+    entity.id = "selected-box";
+    entity.kind = lumen::EntityKind::Furniture;
+    entity.closedBounds = {{0, 0, 0}, {1, 1, 1}};
+    const auto mesh = lumen::boxMesh(entity.closedBounds);
+    entity.controlVertices = mesh.vertices;
+    entity.controlEdges = mesh.edges;
+    entity.controlFaces = mesh.faces;
+    world.entities.emplace(entity.id, entity);
+    lumen::EditorApplication application(world);
+    application.session().selectEntityElement(
+        entity.id, lumen::EditorSelectionMode::Object, 0);
+    const auto initialWorld = application.snapshot().world;
+    const auto objectColor = application.renderFrame().triangles.front().vertices.front().color;
+    auto version = application.renderFrame().version;
+    auto batch = application.renderFrame().vertexBatchVersion;
+    for (const auto mode : {lumen::EditorSelectionMode::Face,
+             lumen::EditorSelectionMode::Edge, lumen::EditorSelectionMode::Vertex,
+             lumen::EditorSelectionMode::Object}) {
+        application.session().setSelectionMode(mode);
+        const auto& frame = application.renderFrame();
+        require(frame.version != version && frame.vertexBatchVersion != batch,
+            "selection mode changes must refresh selected face shading without explicit invalidation");
+        const auto color = frame.triangles.front().vertices.front().color;
+        require((color == objectColor) == (mode == lumen::EditorSelectionMode::Object),
+            "selected face shading must follow object versus element selection mode");
+        version = frame.version;
+        batch = frame.vertexBatchVersion;
+        application.session().setSelectionMode(mode);
+        require(application.renderFrame().version == version,
+            "unchanged selection mode must reuse the frame");
+    }
+    require(application.snapshot().world == initialWorld && !application.dirty(),
+        "selection mode changes must preserve authored world state");
+}
+
+void testClippedGridFollowsProjection() {
+    lumen::EditorApplication app;
+    app.setVoxelInstancing(true);
+    lumen::detail::EditorBatchBuilder builder;
+    const auto prepare = [&](int width, int height) {
+        return builder.prepare(app.renderFrame(), {0, 0, width, height});
+    };
+    const auto first = prepare(1280, 720);
+    const auto sceneVersion = app.renderFrame().vertexBatchVersion;
+    require(first.valid() && !first.lines.empty()
+                && first.lines.size() < app.renderFrame().lines.size() * 2,
+            "the grid should be clipped before upload");
+    require(prepare(1280, 720).batchVersion == first.batchVersion,
+            "an unchanged projection should retain uploaded vertices");
+    const auto narrow = prepare(360, 720);
+    require(first.batchVersion != narrow.batchVersion && first.lines != narrow.lines
+                && first.triangles == narrow.triangles
+                && app.renderFrame().vertexBatchVersion == sceneVersion,
+            "aspect changes must reclip the grid without rebuilding scene geometry");
+    auto camera = app.session().camera();
+    camera.farM = 1.0;
+    app.session().setCamera(camera);
+    const auto distant = prepare(360, 720);
+    require(distant.lines.size() < narrow.lines.size()
+                && distant.batchVersion != narrow.batchVersion,
+            "changing only the far clip plane must discard distant grid lines");
+}
+
+void testCameraClipChangesInvalidateFrame() {
+    lumen::EditorApplication application;
+    const auto initialWorld = application.snapshot().world;
+    const std::uint64_t originalVersion = application.renderFrame().version;
+    const auto batch = application.renderFrame().vertexBatchVersion;
+    const auto labelCount = application.renderFrame().overlays.size();
+    lumen::EditorCamera camera = application.session().camera();
+    camera.nearM *= 2.0;
+    application.session().setCamera(camera);
+    const auto nearVersion = application.renderFrame().version;
+    require(nearVersion != originalVersion
+                && application.renderFrame().camera.nearM == camera.nearM,
+            "changing only the near plane must refresh the rendered camera");
+    camera.farM = 1.0;
+    application.session().setCamera(camera);
+    const auto farVersion = application.renderFrame().version;
+    require(farVersion != nearVersion
+                && application.renderFrame().camera.farM == camera.farM,
+            "changing only the far plane must refresh the rendered camera");
+    require(application.renderFrame().version == farVersion,
+            "unchanged clipping must reuse the frame");
+    require(application.renderFrame().overlays.size() < labelCount
+                && application.renderFrame().vertexBatchVersion == batch,
+            "clipping labels must keep identical camera-space geometry");
+    camera.horizontalFovDegrees = 85.0;
+    application.session().setCamera(camera);
+    const auto zoomed = application.renderFrame().version;
+    require(zoomed != farVersion && application.renderFrame().vertexBatchVersion == batch,
+            "zoom must refresh the portable projection while retaining the GPU batch");
+    application.resizeViewport(720, 900);
+    const auto& resized = application.renderFrame();
+    require(resized.version != zoomed && resized.vertexBatchVersion == batch
+                && resized.viewportWidth == 720 && resized.viewportHeight == 900,
+            "a resize must update the projection independently of the vertex buffer");
+    require(application.snapshot().world == initialWorld && !application.dirty(),
+            "camera clipping changes must preserve authored world state");
+}
+
+void testPaintingRejectsClippedVoxels() {
+    lumen::SpatialWorld world;
+    const lumen::VoxelKey key{{0, 0, 0, lumen::PrecisionLevel::Fine}, 32};
+    lumen::VoxelCell cell;
+    cell.occupancy = 1.0F;
+    cell.semantic = lumen::SemanticClass::Structure;
+    world.voxels.emplace(key, cell);
+    lumen::EditorApplication application(world);
+    lumen::EditorCamera camera;
+    camera.position = {0.0125, 0.0375, -1.0};
+    camera.rotationEulerDegrees = {};
+    camera.farM = 0.5;
+    application.session().setCamera(camera);
+    application.session().handleKey("4");
+    const auto original = application.snapshot().world;
+    require(!application.pick({640.0F, 360.0F}),
+            "a voxel beyond the rendered far plane must not be picked");
+    application.primaryAction({640.0F, 360.0F});
+    require(application.snapshot().world == original,
+            "painting empty clipped space must not alter an invisible voxel");
+    camera.farM = 10.0;
+    camera.nearM = 2.0;
+    application.session().setCamera(camera);
+    require(!application.pick({640.0F, 360.0F}),
+            "a voxel before the rendered near plane must not be picked");
+    application.primaryAction({640.0F, 360.0F});
+    require(application.snapshot().world == original,
+            "near-clipped painting must preserve the authored world");
+}
+
+void testOffAxisPickingUsesCameraDepth() {
+    lumen::EditorCamera camera;
+    camera.position = {};
+    camera.rotationEulerDegrees = {};
+    camera.horizontalFovDegrees = 90.0;
+    camera.nearM = 1.0;
+    camera.farM = 2.0;
+    const lumen::Vec3 direction = lumen::normalized(lumen::Vec3{0.8, 0.0, 1.0});
+    const auto [start, end] = lumen::editorViewSegment(camera, direction);
+    require(std::abs(start.z - 1.0) < 1e-12 && std::abs(end.z - 2.0) < 1e-12,
+            "off-axis pick endpoints must lie on axial clipping planes");
+    require(lumen::length(end) > camera.farM,
+            "visible off-axis points can exceed the radial far distance");
+    lumen::SpatialWorld world;
+    lumen::SpatialEntity entity;
+    entity.id = "off-axis";
+    entity.kind = lumen::EntityKind::Furniture;
+    entity.closedBounds = {{1.4, -0.1, 1.8}, {1.55, 0.1, 1.9}};
+    world.entities.emplace(entity.id, entity);
+    lumen::EditorApplication application(world);
+    application.session().setCamera(camera);
+    require(application.pick({1152.0F, 360.0F}).has_value(),
+            "a visible off-axis box beyond radial far distance must be pickable");
+    camera.nearM = 1.95;
+    application.session().setCamera(camera);
+    require(!application.pick({1152.0F, 360.0F}),
+            "off-axis objects before the axial near plane must be excluded");
+    camera.position.y = 1.0;
+    camera.nearM = 0.05;
+    application.session().setCamera(camera);
+    const auto ground = application.groundPoint({1152.0F, 700.0F});
+    require(ground && ground->z < camera.farM
+                && lumen::length(*ground - camera.position) > camera.farM,
+            "ground placement must use axial depth rather than radial distance");
+}
+
+void testConcaveEditedFacesPreserveArea() {
+    lumen::SpatialWorld world;
+    lumen::SpatialEntity entity;
+    entity.id = "concave";
+    entity.kind = lumen::EntityKind::Furniture;
+    entity.closedBounds = {{0.0, 0.0, 0.0}, {3.0, 3.0, 0.0}};
+    world.entities.emplace(entity.id, entity);
+    lumen::EditorApplication application(world);
+    lumen::EditorMesh mesh;
+    mesh.vertices = {
+        {0.0, 0.0, 0.0}, {3.0, 0.0, 0.0},
+        {3.0, 3.0, 0.0}, {2.0, 3.0, 0.0},
+        {2.0, 1.0, 0.0}, {1.0, 1.0, 0.0},
+        {1.0, 3.0, 0.0}, {0.0, 3.0, 0.0},
+    };
+    mesh.faces = {{0, 1, 2, 3, 4, 5, 6, 7}};
+    lumen::EditorCamera camera;
+    camera.position = {};
+    camera.rotationEulerDegrees = {};
+    application.session().setCamera(camera);
+    const auto covers = [](const lumen::EditorSceneFrame& frame,
+                           double x, double y, int axis = 2) {
+        return std::any_of(frame.triangles.begin(), frame.triangles.end(),
+            [=](const auto& triangle) {
+                const auto edge = [=](const auto& a, const auto& b) {
+                    const double ax = axis == 0 ? a.y : a.x;
+                    const double ay = axis == 2 ? a.y : a.z;
+                    const double bx = axis == 0 ? b.y : b.x;
+                    const double by = axis == 2 ? b.y : b.z;
+                    return (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+                };
+                const double a = edge(triangle.vertices[0], triangle.vertices[1]);
+                const double b = edge(triangle.vertices[1], triangle.vertices[2]);
+                const double c = edge(triangle.vertices[2], triangle.vertices[0]);
+                return (a >= 0.0 && b >= 0.0 && c >= 0.0)
+                    || (a <= 0.0 && b <= 0.0 && c <= 0.0);
+            });
+    };
+    for (int winding = 0; winding < 2; ++winding) {
+        application.session().updateEntityMesh(entity.id, mesh);
+        const auto& frame = application.renderFrame();
+        require(!covers(frame, 1.5, 2.0),
+                "the notch of a concave face must remain uncovered");
+        require(covers(frame, 0.5, 2.0) && covers(frame, 2.5, 2.0)
+                    && covers(frame, 1.5, 0.5),
+                "triangulation must cover both arms and base of a concave face");
+        double area = 0.0;
+        for (const auto& triangle : frame.triangles) {
+            const auto& a = triangle.vertices[0];
+            const auto& b = triangle.vertices[1];
+            const auto& c = triangle.vertices[2];
+            area += 0.5 * std::abs(
+                static_cast<double>(b.x - a.x) * (c.y - a.y)
+                - static_cast<double>(b.y - a.y) * (c.x - a.x));
+        }
+        require(std::abs(area - 7.0) < 1e-6,
+                "concave face triangles must preserve polygon area in either winding");
+        std::reverse(mesh.faces.front().begin(), mesh.faces.front().end());
+    }
+    const auto originalVertices = mesh.vertices;
+    for (int axis : {0, 1}) {
+        for (std::size_t index = 0; index < mesh.vertices.size(); ++index) {
+            const auto& point = originalVertices[index];
+            mesh.vertices[index] = axis == 0
+                ? lumen::Vec3{0.0, point.x, point.y}
+                : lumen::Vec3{point.x, 0.0, point.y};
+        }
+        for (int winding = 0; winding < 2; ++winding) {
+            application.session().updateEntityMesh(entity.id, mesh);
+            const auto& frame = application.renderFrame();
+            require(!covers(frame, 1.5, 2.0, axis)
+                        && covers(frame, 0.5, 2.0, axis)
+                        && covers(frame, 2.5, 2.0, axis)
+                        && covers(frame, 1.5, 0.5, axis),
+                    "concave XZ and YZ faces must preserve their contour in either winding");
+            std::reverse(mesh.faces.front().begin(), mesh.faces.front().end());
+        }
+    }
+    mesh.vertices = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0},
+                     {2.0, 0.0, 0.0}, {2.0, 2.0, 0.0},
+                     {0.0, 2.0, 0.0}};
+    mesh.faces = {{0, 1, 2, 3, 4}};
+    application.session().updateEntityMesh(entity.id, mesh);
+    require(covers(application.renderFrame(), 1.0, 1.0),
+            "a collinear boundary vertex must not remove the face interior");
+    mesh.vertices = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0},
+                     {2.0, 0.0, 0.0}};
+    mesh.faces = {{0, 1, 2}};
+    application.session().updateEntityMesh(entity.id, mesh);
+    require(application.renderFrame().triangles.empty(),
+            "an entirely collinear face must not emit degenerate triangles");
+}
+
+void testVoxelPickingPreservesPrecision() {
+    lumen::SpatialWorld world;
+    const lumen::VoxelKey fine{{0, 0, 0, lumen::PrecisionLevel::Fine}, 32};
+    const lumen::VoxelKey base{{0, 0, 0, lumen::PrecisionLevel::Base}, 32};
+    lumen::VoxelCell cell;
+    cell.occupancy = 1.0F;
+    world.voxels.emplace(fine, cell);
+    world.voxels.emplace(base, cell);
+    require(lumen::voxelObjectId(fine) != lumen::voxelObjectId(base),
+            "voxel identity must include precision");
+    lumen::EditorApplication application(world);
+    application.resizeViewport(1280, 720);
+    lumen::EditorCamera camera;
+    camera.position = {0.0125, 0.0375, -1.0};
+    camera.rotationEulerDegrees = {};
+    application.session().setCamera(camera);
+    // The fine cell sits below the base cell with the same integer address.
+    // The active base brush precision is irrelevant to erasing the fine hit.
+    const auto picked = application.pick({640.0F, 360.0F});
+    require(picked && picked->voxel, "occupied voxel must expose its typed key");
+    const auto pickedKey = *picked->voxel;
+    require(pickedKey == fine, "the ray must hit the fine-resolution cell");
+    application.session().handleKey("4");
+    application.primaryAction({640.0F, 360.0F});
+    require(application.snapshot().world->voxels.at(pickedKey).semantic
+                == lumen::SemanticClass::Fixture,
+            "paint must modify the picked resolution");
+    application.session().handleKey("3");
+    application.primaryAction({640.0F, 360.0F});
+    require(!application.snapshot().world->voxels.contains(pickedKey)
+                && application.snapshot().world->voxels.size() == 1,
+            "erase must remove exactly the picked resolution");
+    application.undo();
+    application.session().handleKey("1");
+    application.primaryAction({640.0F, 360.0F});
+    const auto beforeHide = application.snapshot().world;
+    application.hideSelection();
+    require(application.snapshot().world == beforeHide && !application.session().hasObjectSelection()
+                && application.session().status().selection == lumen::voxelObjectId(pickedKey),
+            "unsupported object commands must leave the picked voxel selected for deletion");
+    application.session().deleteSelection();
+    require(!application.snapshot().world->voxels.contains(pickedKey)
+                && application.snapshot().world->voxels.size() == 1,
+            "selection deletion must agree with viewport voxel identity");
+    application.undo();
+    application.attachManagedHome({"home", "https://example.test"});
+    application.session().handleKey("3");
+    const auto beforeReadOnlyAction = application.snapshot().world;
+    application.primaryAction({640.0F, 360.0F});
+    require(application.snapshot().world == beforeReadOnlyAction,
+            "a read-only managed primary action must not mutate a picked voxel");
+}
+
+void testVoxelSelectionTracksTheExactAddress() {
+    lumen::EditorApplication app(lumen::SpatialWorld{});
+    auto& editor = app.session();
+    for (const auto level : {lumen::PrecisionLevel::Base, lumen::PrecisionLevel::Fine,
+                             lumen::PrecisionLevel::Detail}) {
+        const lumen::VoxelKey key{{-3, 2, -1, level}, 32767};
+        const auto id = lumen::voxelObjectId(key);
+        static_cast<void>(app.store().apply({
+            id, "test", 0, {lumen::SetVoxelEdit{key, lumen::VoxelCell{}}},
+        }));
+        editor.setSelection(id + "x");
+        require(!editor.status().selection, "reject trailing data in a voxel identifier");
+        editor.setSelection(id);
+        require(editor.status().selection == id && !editor.hasObjectSelection(),
+                "select a voxel in a signed chunk at any resolution");
+        app.undo();
+        require(!editor.status().selection && !app.dirty(), "undo must clear an absent cell");
+        app.redo();
+        editor.setSelection(id);
+        editor.deleteSelection();
+        require(app.snapshot().world->voxels.empty(), "delete only the addressed voxel");
+        app.undo();
+        app.undo();
+    }
+}
+
+void testPickCacheFollowsWorldIdentity() {
+    lumen::SpatialWorld world;
+    lumen::SpatialEntity person;
+    person.id = "walker";
+    person.kind = lumen::EntityKind::Person;
+    person.closedBounds = {{-0.25, 0, -0.25}, {0.25, 1.8, 0.25}};
+    person.personPath = lumen::PersonPath{{
+        {0, {0, 0, 0}, {0, 0, 1}},
+        {1'000'000'000LL, {4, 0, 0}, {0, 0, 1}},
+    }, false};
+    world.entities.emplace(person.id, person);
+    lumen::InMemoryWorldStore store(std::move(world));
+    lumen::EditorPickCache cache;
+    const auto pick = [&](std::int64_t time, const std::vector<std::string>& ignored = {}) {
+        const auto current = store.snapshot();
+        return lumen::firstEditorSceneHit(cache.query(current), *current.world,
+            {0.025, 1.025, -2}, {0.025, 1.025, 2}, time, ignored);
+    };
+    const auto initial = pick(0);
+    require(initial && initial->objectId == person.id && !pick(1'000'000'000LL)
+                && !pick(0, {person.id}) && pick(0),
+            "a reused geometry query must follow the current playhead and ignore list");
+
+    const auto front = lumen::addressFor({0.025, 1.025, -1.025}).key;
+    const auto back = lumen::addressFor({0.025, 1.025, -0.525}).key;
+    lumen::VoxelCell cell;
+    cell.occupancy = 1.0F;
+    const auto revision = store.apply({"front", "test", 0,
+        {lumen::SetVoxelEdit{front, cell}}}).revision;
+    const auto first = pick(0);
+    const auto behind = pick(0, {lumen::voxelObjectId(front)});
+    require(first && first->voxelKey == front && behind && behind->objectId == person.id,
+            "the first voxel must occlude the person until ignored");
+    store.undo();
+    require(!pick(1'000'000'000LL), "undo must remove the cached occluder");
+    store.redo();
+    const auto restored = pick(0);
+    require(restored && restored->voxelKey == front, "redo must restore the voxel hit");
+
+    // No query between undo and the new edit. The previous query has the same revision.
+    store.undo();
+    store.apply({"back", "test", 0, {lumen::SetVoxelEdit{back, cell}}});
+    const auto branched = pick(0);
+    require(store.snapshot().revision == revision && branched && branched->voxelKey == back,
+            "a different branch at the same revision must use its own geometry");
+    const std::weak_ptr<const lumen::SpatialWorld> old = store.snapshot().world;
+    store.reset({});
+    cache.discardIfChanged(store.snapshot());
+    require(old.expired() && !pick(0),
+            "closing a project must release the old world even before the next pick");
+    lumen::SpatialWorld replacement;
+    replacement.voxels.emplace(front, cell);
+    store.reset(std::move(replacement));
+    const auto reopened = pick(0);
+    require(reopened && reopened->voxelKey == front,
+            "reopening a project at revision zero must replace a cached miss");
+}
+
+void testDraftSchedule() {
+    lumen::DraftSchedule schedule;
+    const lumen::WorldSnapshot first{5, std::make_shared<const lumen::SpatialWorld>()};
+    const lumen::WorldSnapshot branch{5, std::make_shared<const lumen::SpatialWorld>()};
+    require(!schedule.due(first, 0) && !schedule.due(first, 2999) && schedule.due(first, 3000),
+        "recovery should wait until edits settle");
+    require(!schedule.due(first, 40000), "unchanged worlds must not be written again");
+    require(!schedule.due(branch, 40001) && schedule.due(branch, 43001),
+        "a different world with the same revision needs its own checkpoint");
+    for (std::uint64_t i = 0; i <= 30; ++i) {
+        const lumen::WorldSnapshot next{i, std::make_shared<const lumen::SpatialWorld>()};
+        require(schedule.due(next, 44000 + 1000 * i) == (i == 30),
+            "continuous editing should still get a checkpoint every thirty seconds");
+    }
+    require(!schedule.due(first, 90000) && !schedule.due(first, 10)
+            && !schedule.due(first, 3009) && schedule.due(first, 3010),
+        "a reset clock must not turn a debounce into an immediate write");
+}
+
+void testConcurrentDraftAndForegroundSaves() {
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto root = std::filesystem::temp_directory_path()
+        / ("lumen-editor-shared-encoding-" + std::to_string(nonce));
+    require(std::filesystem::create_directory(root), "expected a private save fixture");
+    const auto project = root / "local.lumenworld";
+    const auto recovery = root / "draft.lumenworld";
+    const auto publication = root / "published.lumenworld";
+    const auto key = lumen::addressFor({1.25, 0.5, 4.0}).key;
+    lumen::EditorApplication app(lumen::SpatialWorld{});
+    const auto paint = [&](float value) {
+        lumen::VoxelCell cell;
+        cell.occupancy = value;
+        return app.store().apply({"paint", "test", 0, {lumen::SetVoxelEdit{key, cell}}});
+    };
+
+    const auto original = paint(0.25F);
+    require(app.saveProjectAs(project), "the foreground writer should store the initial layout");
+    std::weak_ptr<lumen::WorldSaveBuffer> previous = app.saveBuffer();
+    app.undo();
+    const auto edited = paint(0.75F);
+    require(original.revision == edited.revision, "the two writers must have distinct same-revision inputs");
+    auto background = std::async(std::launch::async,
+        [original, recovery, buffer = app.saveBuffer()] {
+            lumen::WorldProjectStore::save(recovery, original, buffer.get());
+        });
+    require(app.saveProject() && !app.dirty(), "foreground save failed while a checkpoint was queued");
+    background.get();
+    require(lumen::WorldProjectStore::load(project).voxels.at(key).occupancy == 0.75F
+                && lumen::WorldProjectStore::load(recovery).voxels.at(key).occupancy == 0.25F,
+            "a concurrent draft must store its own immutable branch");
+
+    // A failed open still owns the original layout. An already queued save
+    // can finish after a successful switch without retaining the new layout.
+    require(!app.openProject(root / "absent.lumenworld") && !previous.expired(),
+            "a failed open must leave the current layout intact");
+    {
+        const auto queued = app.saveBuffer();
+        require(app.openProject(recovery), "could not switch to a saved draft");
+        lumen::WorldProjectStore::save(publication, edited, queued.get());
+    }
+    require(previous.expired() && app.saveProject()
+                && lumen::WorldProjectStore::load(publication).voxels.at(key).occupancy == 0.75F
+                && lumen::WorldProjectStore::load(recovery).voxels.at(key).occupancy == 0.25F,
+            "an old worker must release its encoding without changing the new layout");
+    previous = app.saveBuffer();
+    app.newDefaultHome();
+    require(previous.expired(), "starting a new layout must release the previous encoding");
+    std::filesystem::remove_all(root);
+}
+
+void testSavingConflictsKeepBothLayouts() {
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto root = std::filesystem::temp_directory_path()
+        / ("lumen-editor-save-conflict-" + std::to_string(nonce));
+    require(std::filesystem::create_directory(root), "expected a private save fixture");
+    const auto project = root / "house.lumenworld";
+    const auto copy = root / "my-edits.lumenworld";
+    const auto draft = root / "recovery.lumenworld";
+    lumen::EditorApplication first(lumen::SpatialWorld{});
+    lumen::EditorApplication second(lumen::SpatialWorld{});
+    const auto edit = [](lumen::EditorApplication& app, const std::string& note) {
+        return app.store().apply({note, "test", 0, {lumen::SetLabelEdit{"note", note}}});
+    };
+    const auto noteAt = [](const std::filesystem::path& path) {
+        return lumen::WorldProjectStore::load(path).labels.at("note");
+    };
+    const auto original = edit(first, "original");
+    require(first.saveProjectAs(project) && second.openProject(project),
+            "two editors must be able to open a saved layout");
+    first.undo();
+    const auto branch = edit(first, "new branch");
+    const auto other = edit(second, "local work");
+    require(original.revision == branch.revision && branch.revision == other.revision,
+            "fixture requires different branches at the same revision");
+    require(first.saveProject() && first.saveProject(), "a writer can update its own branch");
+    require(!second.saveProject() && second.lastError().find("Save As") != std::string::npos
+                && second.dirty() && second.projectPath() == project
+                && second.snapshot().world == other.world && noteAt(project) == "new branch",
+            "stale Save must protect the newer layout and retain unsaved work");
+    require(!second.saveDraft(project / ".") && !second.saveProjectAs(project / "manifest.json" / "bad")
+                && second.projectPath() == project && second.dirty() && noteAt(project) == "new branch",
+            "an alias of the saved layout is never a recovery destination, even after a conflict");
+    require(second.saveDraft(draft) && noteAt(draft) == "local work"
+                && !second.saveProject() && second.dirty() && noteAt(project) == "new branch",
+            "saving a checkpoint must not bypass conflict detection on retry");
+    require(second.saveProjectAs(copy) && !second.dirty() && second.projectPath() == copy
+                && noteAt(copy) == "local work" && noteAt(project) == "new branch",
+            "Save As must preserve both authors' work");
+    second.undo();
+    require(second.dirty() && second.saveProject() && noteAt(copy) == "original",
+            "after Save As the next normal save must target the new layout");
+    require(second.openProject(project), "the newer layout should reopen after a conflict");
+    edit(second, "merged");
+    require(second.saveProject() && noteAt(project) == "merged",
+            "reopening must pick up the latest saved version");
+    edit(second, "more work");
+    std::filesystem::remove(project / "manifest.json");
+    require(!second.saveProject() && second.dirty()
+                && second.lastError().find("Save As") != std::string::npos
+                && !std::filesystem::exists(project / "manifest.json"),
+            "a missing manifest must not be silently replaced");
+    std::filesystem::remove_all(project);
+    require(!second.saveDraft(project) && !second.saveProject() && second.dirty()
+                && second.lastError().find("Save As") != std::string::npos
+                && !std::filesystem::exists(project),
+            "a removed project must not be silently recreated");
+    require(second.saveProjectAs(copy) && noteAt(copy) == "more work",
+            "an explicit replacement should still work after a conflict");
+    std::filesystem::remove_all(root);
+}
+
+void testSavedStateSurvivesUndoBranches() {
+    lumen::EditorApplication application(lumen::SpatialWorld{});
+    const auto edit = [&](const std::string& value) {
+        static_cast<void>(application.store().apply({
+            value, "test", 0, {lumen::SetLabelEdit{"note", value}},
+        }));
+    };
+    const auto path = std::filesystem::temp_directory_path()
+        / "lumen-editor-dirty-branch.lumenworld";
+    edit("saved");
+    require(application.saveProjectAs(path), "test snapshot should save");
+    const auto saved = application.snapshot();
+    require(!application.dirty(), "successful save must clear dirty state");
+    application.undo();
+    require(application.dirty(), "undoing a saved edit must become dirty");
+    application.redo();
+    require(!application.dirty(), "redoing the exact saved edit must become clean");
+    application.undo();
+    edit("branch");
+    require(application.snapshot().revision == saved.revision && application.dirty(),
+            "a different branch at the saved revision must retain the save prompt");
+    require(lumen::WorldProjectStore::load(path).labels.at("note") == "saved",
+            "the dirty branch must still differ from the saved project");
+    const auto draft = path.parent_path() / "lumen-editor-unsent.lumenworld";
+    require(application.saveDraft(draft), "a local layout should support a recovery copy");
+    application.attachManagedHome({"home", "https://example.test"});
+    application.requireManagedWorldReload();
+    edit("unpublished");
+    require(!application.saveProject() && !application.saveProjectAs(path)
+                && application.saveProjectAs(draft) && application.managed() && application.dirty()
+                && application.projectPath() == path && lumen::WorldProjectStore::load(draft).labels.at("note") == "unpublished",
+            "managed Save As must export a copy and preserve the bound project and unsent changes");
+    require(!application.saveDraft(path)
+                && lumen::WorldProjectStore::load(path).labels.at("note") == "saved",
+            "a managed draft must not overwrite the installed project");
+    require(application.saveDraft(draft)
+                && lumen::WorldProjectStore::load(draft).labels.at("note") == "unpublished"
+                && application.dirty() && application.readOnly() && application.projectPath() == path,
+            "a conflicted draft must be recoverable without granting write access or clearing unsaved edits");
+    require(!application.recoverDraft(draft) && application.managed() && application.readOnly(),
+        "a recovery must not replace a managed editor's bound world");
+    lumen::EditorApplication recovered(lumen::SpatialWorld{});
+    require(recovered.recoverDraft(draft) && recovered.dirty() && recovered.projectPath().empty()
+        && recovered.isRecoveredDraft() && recovered.layoutName() == "Recovered draft"
+        && !recovered.managed() && !recovered.saveProject()
+        && recovered.snapshot().world->labels.at("note") == "unpublished",
+        "a recovered draft should reopen as an unsaved local copy");
+    const auto copy = path.parent_path() / "lumen-editor-recovered.lumenworld";
+    require(recovered.saveProjectAs(copy) && !recovered.dirty() && !recovered.isRecoveredDraft()
+        && lumen::WorldProjectStore::load(copy).labels.at("note") == "unpublished"
+        && lumen::WorldProjectStore::load(path).labels.at("note") == "saved",
+        "Save As must preserve the original world and all recovered edits");
+    std::filesystem::remove_all(copy);
+    require(!application.saveDraft(draft / "manifest.json" / "invalid")
+                && application.dirty() && application.projectPath() == path,
+            "a failed recovery must preserve both dirty status and active project");
+    std::filesystem::remove_all(draft);
+    std::filesystem::remove_all(path);
+}
+
 void testDefaultCameraFramesTheHome() {
     lumen::EditorApplication application;
     application.resizeViewport(1280, 720);
@@ -88,6 +884,230 @@ void testDefaultCameraFramesTheHome() {
         "the default home should begin entirely in front of the camera");
 }
 
+void testRenderingSurvivesUndoBranches() {
+    lumen::EditorApplication application;
+    const auto original = application.renderFrame().lightZoneStates;
+    auto person = application.snapshot().world->entities.at("detected-person");
+    person.gazeDirection = {-1.0, 0.0, 0.0};
+    static_cast<void>(application.store().apply({
+        "away", "test", 0, {lumen::SetEntityEdit{person.id, person}},
+    }));
+    const auto changed = application.renderFrame().lightZoneStates;
+    require(changed != original, "the changed gaze must alter simulated lighting");
+    static_cast<void>(application.store().undo());
+    static_cast<void>(application.store().apply({
+        "branch", "test", 0, {lumen::SetLabelEdit{"note", "branch"}},
+    }));
+    require(application.renderFrame().lightZoneStates == original,
+            "rendering and lighting must follow a new branch at the same revision");
+}
+
+void testGeometryOnlyLightingTransitions() {
+    lumen::SpatialWorld world;
+    lumen::VoxelCell cell;
+    cell.occupancy = 1.0F;
+    world.voxels.emplace(lumen::VoxelKey{}, cell);
+    lumen::EditorApplication app(world);
+    const auto checkDraft = [&] {
+        const auto& frame = app.renderFrame();
+        require(frame.lightZoneStates.empty() && frame.triangles.size() == 12,
+                "a geometry-only draft must drop all simulated lights and keep its voxel");
+    };
+    checkDraft();
+    lumen::SpatialEntity zone;
+    zone.id = "zone";
+    zone.kind = lumen::EntityKind::LightZone;
+    zone.closedBounds = {{1, 0, 0}, {2, 1, 1}};
+    static_cast<void>(app.store().apply({
+        "add-zone", "test", 0, {lumen::SetEntityEdit{zone.id, zone}},
+    }));
+    const auto litRevision = app.snapshot().revision;
+    const auto states = app.renderFrame().lightZoneStates;
+    require(states.size() == 1 && states.contains(zone.id),
+            "adding the first simulated zone must start local evaluation");
+    app.undo();
+    checkDraft();
+    app.redo();
+    require(app.renderFrame().lightZoneStates == states,
+            "redo must restore the zone after a geometry-only frame");
+    app.undo();
+    static_cast<void>(app.store().apply({
+        "branch", "test", 0, {lumen::SetLabelEdit{"note", "draft"}},
+    }));
+    require(app.snapshot().revision == litRevision,
+            "the geometry-only branch must reuse the simulated world revision");
+    checkDraft();
+
+    // Initial in-memory worlds can bypass file and transaction validation.
+    const auto checkInvalid = [&](const std::string& diagnostic) {
+        app.store().reset(world);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            try {
+                static_cast<void>(app.renderFrame());
+                require(false, "a failed conversion must never publish a reusable frame");
+            } catch (const std::invalid_argument& error) {
+                require(std::string(error.what()).starts_with(diagnostic),
+                        "world validation must preserve the conversion diagnostic");
+            }
+        }
+    };
+    auto& surface = world.surfaces["bad-surface"];
+    surface.id = "bad-surface";
+    surface.vertices = {{0, 0, 0}};
+    checkInvalid("Invalid obstacle surface");
+    world.surfaces.clear();
+    auto& person = world.entities["bad-person"];
+    person.id = "bad-person";
+    person.kind = lumen::EntityKind::Person;
+    person.personPath.emplace();
+    checkInvalid("Invalid person path");
+    world.entities.clear();
+    app.store().reset(world);
+    checkDraft();
+}
+
+void testShowAllHiddenIsOneTransaction() {
+    lumen::SpatialWorld world;
+    for (const std::string id : {"shared", "entity", "visible"}) {
+        lumen::SpatialEntity entity;
+        entity.id = id;
+        entity.locked = true;
+        entity.closedBounds = {{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}};
+        world.entities.emplace(id, entity);
+    }
+    for (const std::string id : {"shared", "surface"}) {
+        lumen::SurfacePrimitive surface;
+        surface.id = id;
+        surface.locked = true;
+        surface.vertices = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}};
+        world.surfaces.emplace(id, surface);
+    }
+    for (const std::string id : {"shared", "entity", "surface", "orphan"}) {
+        world.labels.emplace("editor.hidden." + id, "true");
+    }
+    world.labels.emplace("editor.hidden.visible", "false");
+    world.labels.emplace("note", "preserve");
+    lumen::EditorApplication application(std::move(world));
+    const auto original = application.snapshot().world;
+    application.session().setSelection("visible");
+    application.showAllHidden();
+    const auto shown = application.snapshot().world;
+    require(application.snapshot().revision == 1,
+            "Show all must publish one transaction regardless of object count");
+    for (const std::string id : {"shared", "entity", "surface"}) {
+        require(!lumen::editorObjectHidden(*shown, id),
+                "Show all must reveal both locked entities and surfaces");
+    }
+    require(shown->labels.at("editor.hidden.orphan") == "true"
+                && shown->labels.at("editor.hidden.visible") == "false"
+                && shown->labels.at("note") == "preserve"
+                && shown->entities.at("entity").locked
+                && shown->surfaces.at("surface").locked
+                && application.session().status().selection == "visible",
+            "Show all must preserve unrelated metadata, geometry locks and selection");
+    application.showAllHidden();
+    require(application.snapshot().world == shown,
+            "Show all with no hidden objects must not create history");
+    application.undo();
+    require(application.snapshot().world == original && !application.dirty(),
+            "One undo must restore every hidden object and the saved identity");
+    application.redo();
+    require(application.snapshot().world == shown,
+            "One redo must reveal every object again");
+    application.undo();
+    application.showAllHidden();
+    require(!application.store().canRedo()
+                && !lumen::editorObjectHidden(*application.snapshot().world, "surface"),
+            "Show all after undo must replace the old redo branch atomically");
+    lumen::EditorApplication empty(lumen::SpatialWorld{});
+    const auto emptyWorld = empty.snapshot().world;
+    empty.showAllHidden();
+    require(empty.snapshot().world == emptyWorld && !empty.store().canUndo(),
+            "Show all on an empty world must leave history untouched");
+}
+
+void testRejectedBoundsOnlyExtrusionsLeaveHistoryIntact() {
+    lumen::SpatialWorld world;
+    lumen::SpatialEntity box;
+    box.id = "box";
+    box.closedBounds = {{0, 0, 0}, {1, 1, 1}};
+    world.entities.emplace(box.id, box);
+    box.id = "locked";
+    box.locked = true;
+    world.entities.emplace(box.id, box);
+    lumen::EditorApplication app(std::move(world));
+    const auto initial = app.snapshot();
+    auto& editor = app.session();
+    bool invalidFace = false;
+    try {
+        editor.extrudeEntityFace("box", 6, 0.5);
+    } catch (const std::out_of_range&) {
+        invalidFace = true;
+    }
+    bool locked = false;
+    try {
+        editor.extrudeEntityFace("locked", 1, 0.5);
+    } catch (const std::invalid_argument&) {
+        locked = true;
+    }
+    require(invalidFace && locked && app.snapshot().world == initial.world
+                && !app.dirty() && !app.store().canUndo(),
+            "invalid or locked extrusions cannot materialize geometry or add to history");
+}
+
+void testSelectionFollowsHistoryAndObjectIdentity() {
+    lumen::EditorApplication app(lumen::SpatialWorld{});
+    auto& editor = app.session();
+    lumen::SpatialEntity entity;
+    entity.id = "desk";
+    entity.closedBounds = {{0, 0, 0}, {1, 1, 1}};
+    editor.placeComponent(entity);
+    app.undo();
+    require(!editor.status().selection, "undoing placement must clear the missing selection");
+    app.hideSelection();
+    require(!app.dirty() && app.store().canRedo(), "Hide after undo must preserve redo");
+    app.redo();
+    editor.setObjectCollection(entity.id, "Office");
+    editor.setObjectHidden(entity.id, true);
+    editor.setSelection(entity.id);
+    const auto hidden = app.snapshot();
+    editor.deleteSelection();
+    const auto removed = app.snapshot();
+    require(removed.revision == hidden.revision + 1 && !removed.world->entities.contains(entity.id)
+                && !removed.world->labels.contains("editor.hidden.desk")
+                && !removed.world->labels.contains("editor.collection_of.desk")
+                && removed.world->labels.contains("editor.collection.Office"),
+            "deleting geometry should remove only its own metadata in the same transaction");
+    app.undo();
+    require(app.snapshot().world == hidden.world, "undo must restore geometry and metadata together");
+    app.redo();
+    editor.placeComponent(entity);
+    require(!lumen::editorObjectHidden(*app.snapshot().world, entity.id)
+                && lumen::editorObjectCollection(*app.snapshot().world, entity.id).empty(),
+            "a new component reusing an identifier must start visible and unassigned");
+
+    lumen::SurfacePrimitive surface;
+    surface.id = entity.id;
+    surface.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    surface.normal = {0, 0, 1};
+    static_cast<void>(app.store().apply({
+        "shared", "test", 0, {lumen::SetSurfaceEdit{surface.id, surface}},
+    }));
+    editor.setObjectCollection(entity.id, "Office");
+    editor.deleteSelection();
+    require(app.snapshot().world->surfaces.contains(surface.id)
+                && lumen::editorObjectCollection(*app.snapshot().world, surface.id) == "Office",
+            "a surviving surface sharing the identifier must keep its metadata");
+    editor.setSelection(surface.id);
+    editor.deleteSelection();
+    require(!app.snapshot().world->labels.contains("editor.collection_of.desk"),
+            "deleting the last surface should retire the shared metadata");
+    app.undo();
+    editor.setSelection(surface.id);
+    app.redo();
+    require(!editor.status().selection, "redoing a surface deletion must clear the selection");
+}
+
 void testCutawayAffectsOnlyViewportGeometryAndPicking() {
     lumen::EditorApplication application;
     application.resizeViewport(1280, 720);
@@ -121,6 +1141,13 @@ void testCutawayAffectsOnlyViewportGeometryAndPicking() {
     require(selected && selected->objectId == first->objectId
                 && application.renderFrame().triangles.size() > view.triangles.size(),
             "an explorer selection must restore the selected facade");
+    const auto facadeFrame = application.renderFrame().version;
+    const auto otherId = first->objectId == "ceiling" ? "right-wall" : "ceiling";
+    application.session().setSelection(otherId);
+    require(application.renderFrame().version != facadeFrame
+                && !application.cutawayObjects().contains(otherId)
+                && application.cutawayObjects().contains(first->objectId),
+            "changing the selected facade must refresh the cutaway even with one object still selected");
     application.session().setSelection(std::nullopt);
     auto camera = application.session().camera();
     camera.position = {-7.5, 5.0, 9.0};
@@ -146,79 +1173,26 @@ void testCutawayAffectsOnlyViewportGeometryAndPicking() {
             "do not guess a perimeter for an unstructured scene");
 }
 
-void testDraftSchedule() {
-    lumen::DraftSchedule schedule;
-    const lumen::WorldSnapshot first{5, std::make_shared<const lumen::SpatialWorld>()};
-    const lumen::WorldSnapshot branch{5, std::make_shared<const lumen::SpatialWorld>()};
-    require(!schedule.due(first, 0) && !schedule.due(first, 2999) && schedule.due(first, 3000),
-        "recovery should wait until edits settle");
-    require(!schedule.due(first, 40000), "unchanged worlds must not be written again");
-    require(!schedule.due(branch, 40001) && schedule.due(branch, 43001),
-        "a different world with the same revision needs its own checkpoint");
-    for (std::uint64_t i = 0; i <= 30; ++i) {
-        const lumen::WorldSnapshot next{i, std::make_shared<const lumen::SpatialWorld>()};
-        require(schedule.due(next, 44000 + 1000 * i) == (i == 30),
-            "continuous editing should still get a checkpoint every thirty seconds");
-    }
-    require(!schedule.due(first, 90000) && !schedule.due(first, 10)
-            && !schedule.due(first, 3009) && schedule.due(first, 3010),
-        "a reset clock must not turn a debounce into an immediate write");
-}
-
-void testSavedStateSurvivesUndoBranches() {
-    lumen::EditorApplication application(lumen::SpatialWorld{});
-    const auto edit = [&](const std::string& value) {
-        static_cast<void>(application.store().apply({
-            value, "test", 0, {lumen::SetLabelEdit{"note", value}},
-        }));
-    };
-    const auto path = std::filesystem::temp_directory_path()
-        / "lumen-editor-dirty-branch.lumenworld";
-    edit("saved");
-    require(application.saveProjectAs(path), "test snapshot should save");
-    const auto saved = application.snapshot();
-    require(!application.dirty(), "successful save must clear dirty state");
-    application.undo();
-    require(application.dirty(), "undoing a saved edit must become dirty");
-    application.redo();
-    require(!application.dirty(), "redoing the exact saved edit must become clean");
-    application.undo();
-    edit("branch");
-    require(application.snapshot().revision == saved.revision && application.dirty(),
-            "a different branch at the saved revision must retain the save prompt");
-    require(lumen::WorldProjectStore::load(path).labels.at("note") == "saved",
-            "the dirty branch must still differ from the saved project");
-    const auto draft = path.parent_path() / "lumen-editor-unsent.lumenworld";
-    require(application.saveDraft(draft), "a local layout should support a recovery copy");
-    application.attachManagedHome({"home", "https://example.test"});
-    application.requireManagedWorldReload();
-    edit("unpublished");
-    require(!application.saveDraft(path)
-                && lumen::WorldProjectStore::load(path).labels.at("note") == "saved",
-            "a managed draft must not overwrite the installed project");
-    require(application.saveDraft(draft)
-                && lumen::WorldProjectStore::load(draft).labels.at("note") == "unpublished"
-                && application.dirty() && application.readOnly() && application.projectPath() == path,
-            "a conflicted draft must be recoverable without granting write access or clearing unsaved edits");
-    require(!application.recoverDraft(draft) && application.managed() && application.readOnly(),
-        "a recovery must not replace a managed editor's bound world");
-    lumen::EditorApplication recovered(lumen::SpatialWorld{});
-    require(recovered.recoverDraft(draft) && recovered.dirty() && recovered.projectPath().empty()
-        && recovered.isRecoveredDraft() && recovered.windowTitle().find("Recovered draft") != std::string::npos
-        && !recovered.managed() && !recovered.saveProject()
-        && recovered.snapshot().world->labels.at("note") == "unpublished",
-        "a recovered draft should reopen as an unsaved local copy");
-    const auto copy = path.parent_path() / "lumen-editor-recovered.lumenworld";
-    require(recovered.saveProjectAs(copy) && !recovered.dirty() && !recovered.isRecoveredDraft()
-        && lumen::WorldProjectStore::load(copy).labels.at("note") == "unpublished"
-        && lumen::WorldProjectStore::load(path).labels.at("note") == "saved",
-        "Save As must preserve the original world and all recovered edits");
-    std::filesystem::remove_all(copy);
-    require(!application.saveDraft(draft / "manifest.json" / "invalid")
-                && application.dirty() && application.projectPath() == path,
-            "a failed recovery must preserve both dirty status and active project");
-    std::filesystem::remove_all(draft);
-    std::filesystem::remove_all(path);
+void testNewEmptyLayoutKeepsDemoOutOfRealProjects() {
+    lumen::EditorApplication app;
+    app.setCutawayEnabled(true);
+    app.addSampleWalk();
+    app.newEmptyLayout();
+    const auto empty = app.snapshot();
+    require(empty.world->entities.empty() && empty.world->lightFixtures.empty()
+                && empty.world->lightZones.empty() && !app.dirty() && !app.canAddSampleWalk()
+                && !app.cutawayEnabled() && !app.store().canUndo() && app.projectPath().empty()
+                && app.windowTitle().find("Untitled") != std::string::npos,
+            "a blank local project must not inherit the demo, cutaway or undo history");
+    app.attachManagedHome({"home", "https://control.example.test"});
+    app.newDefaultHome();
+    app.addSampleWalk();
+    app.newEmptyLayout();
+    require(app.snapshot().world == empty.world && app.managed() && !app.canAddSampleWalk(),
+            "local layout commands must never replace a managed home");
+    app.detachManagedHome();
+    app.newDefaultHome();
+    require(app.canAddSampleWalk() && !app.dirty(), "the demo must be explicitly restorable");
 }
 
 void testSampleWalkIsAnExplicitUndoableEdit() {
@@ -291,6 +1265,23 @@ void testEditingAndHiddenStateUseWorldTransactions() {
     require(
         application.snapshot().revision == beforeHide,
         "undo should restore the hidden-state transaction");
+
+    const std::string longId = "selected-component-with-an-owned-long-identifier";
+    lumen::SpatialEntity entity;
+    entity.id = longId;
+    entity.closedBounds = {{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}};
+    static_cast<void>(application.store().apply({
+        "long-id", "test", 0, {lumen::SetEntityEdit{longId, entity}},
+    }));
+    application.session().setSelection(longId);
+    application.hideSelection();
+    require(!application.session().status().selection
+                && application.session().status().message == "Hidden " + longId
+                && lumen::editorObjectHidden(*application.snapshot().world, longId),
+            "hiding a selection must preserve its identifier after clearing selection");
+    application.undo();
+    require(!lumen::editorObjectHidden(*application.snapshot().world, longId),
+            "hiding a long identifier remains undoable");
 }
 
 void testExplicitFixedPlaybackTime() {
@@ -310,14 +1301,156 @@ void testExplicitFixedPlaybackTime() {
     };
     application.session().setPersonPath(personId, path);
     const std::uint64_t revision = application.snapshot().revision;
+    const auto batch = application.renderFrame().vertexBatchVersion;
     application.session().playSimulation();
     application.fixedUpdate(1.0 / 120.0);
+    require(application.renderFrame().vertexBatchVersion != batch,
+            "animation must update the rendered person without a world edit");
     require(
         application.session().status().playbackTimeNs > 0,
         "the shell should advance playback from explicit elapsed time");
     require(
         application.snapshot().revision == revision,
         "timeline playback must not create world revisions");
+}
+
+void testPlaybackLightingIsIndependentOfDrawing() {
+    const auto check = [](const lumen::PersonPath& path, int ticks,
+                          lumen::LightState initial, lumen::LightState expected) {
+        // Draw every tick, every 50 ms, or only on restoration.
+        for (const int interval : {1, 6, 0}) {
+            lumen::EditorApplication app;
+            app.session().setPersonPath("detected-person", path);
+            app.session().playSimulation();
+            const auto& first = app.renderFrame();
+            const auto firstVersion = first.version;
+            require(first.lightZoneStates.at("living-light-zone") == initial,
+                    "playback must start with the programmed gaze");
+            for (int tick = 1; tick <= ticks; ++tick) {
+                app.fixedUpdate(1.0 / 120.0);
+                if (interval && tick % interval == 0) {
+                    static_cast<void>(app.renderFrame());
+                }
+            }
+            const auto& restored = app.renderFrame();
+            require(restored.playbackTimeNs == ticks * 8'333'333LL
+                        && restored.lightZoneStates.at("living-light-zone") == expected,
+                    "skipping draws must preserve gaze history and delayed-off deadlines");
+            if (interval == 0) {
+                require(restored.version == firstVersion + 1,
+                        "hidden playback must not build intermediate scene frames");
+            }
+            const auto pausedVersion = restored.version;
+            app.session().pauseSimulation();
+            app.fixedUpdate(1.0 / 120.0);
+            require(app.renderFrame().version == pausedVersion,
+                    "an idle paused tick must leave the rendered scene intact");
+        }
+    };
+    const auto toward = lumen::normalized({1.0, 0.0, 0.15});
+    const auto away = lumen::normalized({-1.0, 0.0, 0.15});
+    check({{{0, {}, away}, {500'000'000, {}, toward}, {1'500'000'000, {}, toward},
+            {2'000'000'000, {}, away}, {12'000'000'000LL, {}, away}}, false},
+          360, lumen::LightState::Off, lumen::LightState::PendingOff);
+    check({{{0, {}, toward}, {500'000'000, {}, away}, {12'000'000'000LL, {}, away}}, false},
+          1200, lumen::LightState::On, lumen::LightState::Off);
+}
+
+void testPathPlotMatchesPoseSampling() {
+    lumen::SpatialEntity person;
+    person.kind = lumen::EntityKind::Person;
+    person.closedBounds = {{4.0, -2.0, 8.0}, {6.0, 1.0, 10.0}};
+    person.personPath = lumen::PersonPath{{
+        {0, {1.0, 2.0, -3.0}, {1.0, 0.0, 0.0}},
+        {7, {9.0, -1.0, 5.0}, {-1.0, 0.0, 0.0}},
+        {19, {-2.0, 4.0, 11.0}, {0.0, 0.0, 1.0}},
+        {53, {13.0, 8.0, -7.0}, {0.0, 1.0, 0.0}},
+    }, false};
+    const auto check = [&](std::int64_t interval, std::size_t maximum) {
+        const auto plot = lumen::buildEditorPathPlot(person, interval, maximum);
+        require(plot.densitySamples.size() <= maximum
+                    && plot.densitySamples.front().atNs == 0
+                    && plot.densitySamples.back().atNs
+                        == person.personPath->keyframes.back().atNs,
+                "density samples must remain bounded and include both endpoints");
+        for (const auto& sample : plot.densitySamples) {
+            const auto expected = lumen::evaluatePersonPose(person, sample.atNs);
+            require(sample.position.x == expected.position.x
+                        && sample.position.y == expected.position.y
+                        && sample.position.z == expected.position.z,
+                    "density positions must exactly match ordinary pose sampling");
+        }
+    };
+    for (const double parameter : {0.0, 0.5, 1.0}) {
+        person.parameter = parameter;
+        person.openOffset = {3.0, 4.0, -7.0};
+        person.openRotationDegrees = {10.0, 35.0, -20.0};
+        for (const bool loop : {false, true}) {
+            person.personPath->loop = loop;
+            check(1, 100); // Includes exact keyframes and interpolated samples.
+            check(2, 7); // Forces adaptive sample spacing.
+            check(100, 2); // Only the start and loop/non-loop endpoint.
+        }
+    }
+    person.personPath->keyframes.back().atNs =
+        std::numeric_limits<std::int64_t>::max();
+    for (const bool loop : {false, true}) {
+        person.personPath->loop = loop;
+        check(1, 512);
+    }
+    const auto rejects = [&](std::int64_t interval, std::size_t maximum) {
+        bool rejected = false;
+        try { static_cast<void>(lumen::buildEditorPathPlot(person, interval, maximum)); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected, "invalid paths and sampling parameters must still reject");
+    };
+    rejects(0, 512);
+    rejects(1, 1);
+    person.personPath->keyframes[1].atNs = 0;
+    rejects(1, 512);
+    person.personPath->keyframes[1].atNs = 7;
+    person.personPath->keyframes[1].gazeDirection = {};
+    rejects(1, 512); // Gaze remains validated even though the plot only uses position.
+    person.personPath->keyframes[1].gazeDirection = {1.0, 0.0, 0.0};
+    person.personPath->keyframes[1].positionOffset.x =
+        std::numeric_limits<double>::quiet_NaN();
+    rejects(1, 512);
+}
+
+void testPathAppendRejectsTimeOverflow() {
+    lumen::SpatialWorld world;
+    lumen::SpatialEntity person;
+    person.id = "person";
+    person.kind = lumen::EntityKind::Person;
+    person.closedBounds = {{0.0, 0.0, 0.0}, {0.5, 1.8, 0.5}};
+    lumen::PersonPath path;
+    path.keyframes = {
+        {0, {}, {0.0, 0.0, 1.0}},
+        {std::numeric_limits<std::int64_t>::max(), {}, {0.0, 0.0, 1.0}},
+    };
+    person.personPath = path;
+    const auto plot = lumen::buildEditorPathPlot(person);
+    require(plot.densitySamples.size() <= 512
+                && plot.densitySamples.back().atNs
+                    == std::numeric_limits<std::int64_t>::max(),
+            "maximum-duration path density must remain bounded and reach its endpoint");
+    world.entities.emplace(person.id, person);
+    lumen::EditorApplication application(world);
+    application.resizeViewport(1280, 720);
+    application.session().setSelection("person");
+    application.session().handleKey("8");
+    require(application.groundPoint({640.0F, 600.0F}).has_value(),
+            "path regression requires a ground intersection");
+    const auto before = application.snapshot().world;
+    bool rejected = false;
+    try {
+        application.primaryAction({640.0F, 600.0F});
+    } catch (const std::runtime_error& error) {
+        rejected = std::string(error.what()).find("one-second step")
+            != std::string::npos;
+    }
+    require(rejected && application.snapshot().world == before,
+            "an unrepresentable path extension must fail without mutation");
 }
 
 void testHiddenObjectsRemainTranslucentReferences() {
@@ -373,6 +1506,9 @@ void testComponentHighlightsAreDerivedFromSelectedVertices() {
         {0, 1}, {1, 2}, {2, 3}, {3, 0},
     };
     entity.controlFaces = {{0, 1, 2, 3}};
+    const lumen::EditorMesh mesh{entity.controlVertices, entity.controlEdges, entity.controlFaces};
+    const auto none = lumen::deriveMeshSelection(mesh, {});
+    require(none.edges.empty() && none.faces.empty(), "an unselected mesh has no highlighted components");
     world.entities.emplace(entity.id, entity);
 
     lumen::EditorApplication application(std::move(world));
@@ -563,15 +1699,17 @@ void testManagedTargetRejectsSecretsAndIncompleteRouting() {
                 == "https://control.example.test/api/v2",
         "managed editor routing should preserve a credential-free target");
 
-    const auto rejects = [](const std::string& endpoint) {
+    const auto rejects = [](const std::string& endpoint, const std::string& home = "home-123") {
         try {
-            static_cast<void>(lumen::validateEditorManagedTarget(
-                "home-123", endpoint));
+            static_cast<void>(lumen::validateEditorManagedTarget(home, endpoint));
             return false;
         } catch (const std::invalid_argument&) {
             return true;
         }
     };
+    require(
+        rejects(target.endpoint, ".") && rejects(target.endpoint, "..") && rejects(target.endpoint, "..."),
+        "a managed home must name a property within its own cache directory");
     require(
         rejects("https://user:secret@control.example.test")
             && rejects("https://control.example.test?token=secret")
@@ -585,6 +1723,120 @@ void testManagedTargetRejectsSecretsAndIncompleteRouting() {
                 .endpoint
             == "http://127.0.0.1:8787",
         "loopback HTTP should remain available for local development");
+}
+
+void testReceiptAcknowledgesOnlyThePublishedSnapshot() {
+    lumen::EditorApplication app(lumen::SpatialWorld{});
+    app.attachManagedHome({"demo", "https://example.test"}, 8);
+    const auto edit = [&](std::string value) {
+        static_cast<void>(app.store().apply({
+            "draft", "test", 0, {lumen::SetLabelEdit{"desk", std::move(value)}},
+        }));
+    };
+    edit("sent");
+    const auto sent = app.snapshot();
+    edit("newer");
+    const auto newer = app.snapshot();
+    for (const auto wrong : {8U, 10U}) {
+        bool rejected = false;
+        try {
+            app.acceptManagedSave("stale.lumenworld", sent, wrong);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected && app.dirty() && app.projectPath().empty() && app.snapshot().world == newer.world,
+                "a mismatched receipt cannot acknowledge or replace a layout");
+    }
+    auto runtime = std::make_shared<lumen::EditorLiveRuntimeSnapshot>();
+    runtime->homeId = "demo";
+    runtime->worldRevision = 10;
+    runtime->eventSequence = 22;
+    require(app.ingestRuntimeSnapshot(runtime) == lumen::EditorRuntimeIngestResult::Applied,
+            "newer writer state must be observed during publication");
+    app.acceptManagedSave("sent.lumenworld", sent, 9);
+    require(app.dirty() && app.snapshot().world == newer.world && app.managedWorldReloadRequired()
+                && app.projectPath() == "sent.lumenworld",
+            "a late acknowledgment must retain newer edits and a newer writer conflict");
+    static_cast<void>(app.store().undo());
+    require(!app.dirty() && app.snapshot().world == sent.world,
+            "undoing a later change returns to the acknowledged layout");
+    static_cast<void>(app.store().redo());
+    require(app.dirty() && app.snapshot().world == newer.world,
+            "redoing an unpublished change remains dirty");
+}
+
+void testManagedZoneOverlayOrder() {
+    lumen::SpatialWorld world;
+    for (const auto* id : {"a", "b", "c", "d"}) {
+        lumen::Zone zone;
+        zone.id = id;
+        zone.bounds = {{-1.0, 0.0, -1.0}, {1.0, 2.5, 1.0}};
+        world.lightZones.emplace(zone.id, zone);
+    }
+    lumen::EditorApplication app(std::move(world));
+    app.attachManagedHome({"demo", "https://example.test"}, 1);
+    auto snapshot = std::make_shared<lumen::EditorLiveRuntimeSnapshot>();
+    snapshot->homeId = "demo";
+    snapshot->worldRevision = 1;
+    snapshot->eventSequence = 7;
+    snapshot->edgeReachable = true;
+    const auto labels = [&]() {
+        require(app.ingestRuntimeSnapshot(snapshot) == lumen::EditorRuntimeIngestResult::Applied,
+                "zone sample should be accepted");
+        std::vector<std::string> result;
+        for (const auto& overlay : app.renderFrame().overlays) {
+            if (overlay.text.starts_with("AUTHORED ZONE ")) result.push_back(overlay.text);
+            constexpr std::string_view prefix = "ZONE ACTIVE  |  ";
+            if (overlay.text.starts_with(prefix)) result.push_back(overlay.text.substr(0, prefix.size() + 1));
+        }
+        return result;
+    };
+    for (const auto* id : {"d", "remote", "b", "b"}) {
+        snapshot->zones.push_back({id, lumen::LightState::On, true, {}});
+    }
+    require(labels() == std::vector<std::string>{
+        "AUTHORED ZONE a", "AUTHORED ZONE c", "ZONE ACTIVE  |  d", "ZONE ACTIVE  |  b", "ZONE ACTIVE  |  b"},
+        "missing zones precede live overlays in their original order and remote-only IDs are ignored");
+    snapshot->zones.clear();
+    ++snapshot->eventSequence;
+    require(labels() == std::vector<std::string>{
+        "AUTHORED ZONE a", "AUTHORED ZONE b", "AUTHORED ZONE c", "AUTHORED ZONE d"},
+        "removing live zone data should restore every authored label");
+}
+
+void testAccountChangeRetiresManagedStateWithoutLosingDraft() {
+    lumen::EditorApplication app;
+    app.attachManagedHome({"home", "https://control.example.test"}, 4);
+    auto state = std::make_shared<lumen::EditorLiveRuntimeSnapshot>();
+    state->homeId = "home";
+    state->worldRevision = 4;
+    state->eventSequence = 5;
+    require(app.ingestRuntimeSnapshot(state) == lumen::EditorRuntimeIngestResult::Applied,
+            "the current home should receive a live snapshot");
+    app.setLocalWriterReachable(true);
+    require(!app.readOnly() && app.renderFrame().liveRuntime, "the local writer must be available");
+    app.setRuntimeConnectivity(false, false);
+    require(app.liveRuntime() && app.liveRuntime()->eventSequence == 5,
+            "a transport interruption must retain the last authorized reading");
+    static_cast<void>(app.store().apply({"edit", "test", 0,
+        {lumen::SetLabelEdit{"note", "unpublished"}}}));
+    const auto draft = app.snapshot();
+    app.rejectManagedAccess();
+    require(app.managed() && app.readOnly() && app.dirty() && !app.liveRuntime()
+                && !app.renderFrame().liveRuntime && !app.localSight() && app.snapshot().world == draft.world,
+            "an account change must clear live data and keep the unsaved bound draft");
+    app.setLocalWriterReachable(true);
+    app.setRuntimeConnectivity(true, true);
+    require(app.ingestRuntimeSnapshot(state) == lumen::EditorRuntimeIngestResult::IgnoredStale
+                && app.readOnly() && !app.liveRuntime(),
+            "a later connectivity signal or queued snapshot cannot restore the rejected session");
+    app.acceptManagedSave("published.lumenworld", draft, 5);
+    require(!app.dirty() && app.readOnly() && app.managedWorldReloadRequired(),
+            "a confirmed in-flight save remains acknowledged without restoring access");
+    app.attachManagedHome({"home", "https://control.example.test"}, 5);
+    state->worldRevision = 5;
+    require(app.ingestRuntimeSnapshot(state) == lumen::EditorRuntimeIngestResult::Applied,
+            "an explicitly reopened session may receive its own readings");
 }
 
 void testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld() {
@@ -654,14 +1906,20 @@ void testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld() {
         true,
         0.42,
         false,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        {}, {}, {},
     });
     initial->sections.push_back({
         "blind-hall",
         "Blind Hall",
         lumen::SectionKind::Indoor,
-        lumen::SectionCoverage::Blind,
+        std::nullopt,
         2,
         1,
+        false,
+        true,
         true,
     });
     initial->zones.push_back({
@@ -685,9 +1943,20 @@ void testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld() {
         application.ingestRuntimeSnapshot(initial)
             == lumen::EditorRuntimeIngestResult::Applied,
         "the first complete live snapshot should be accepted");
+    require(application.readOnly(),
+        "cloud telemetry about a connected edge cannot establish local writer access");
+    application.setLocalWriterReachable(true);
     require(
         !application.readOnly(),
         "a reachable edge should enable managed editing");
+    application.setLocalWriterReachable(false);
+    application.setRuntimeConnectivity(true, true);
+    require(application.readOnly(),
+        "cloud connectivity must not bypass a failed local writer probe");
+    application.setLocalWriterReachable(true);
+    application.setRuntimeConnectivity(false, true);
+    require(!application.readOnly(),
+        "local writer recovery must enable offline authoring without a newer cloud event");
     initial->tracks.front().id = "mutated-by-caller";
     require(
         application.liveRuntime()->tracks.front().id == "track-1",
@@ -748,16 +2017,48 @@ void testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld() {
         application.runtimeResyncRequired()
             && application.readOnly(),
         "a sequence gap must make optimistic editing read-only");
+    auto stale = std::make_shared<lumen::EditorLiveRuntimeSnapshot>(*initial);
+    stale->eventSequence = 19;
+    require(
+        application.ingestRuntimeSnapshot(stale) == lumen::EditorRuntimeIngestResult::IgnoredStale
+            && application.liveRuntime()->eventSequence == 20
+            && application.runtimeResyncRequired() && application.readOnly(),
+        "a stale replacement must preserve the resume cursor and resync latch");
     require(
         application.ingestRuntimeSnapshot(gap)
             == lumen::EditorRuntimeIngestResult::Applied
             && !application.runtimeResyncRequired(),
         "a complete snapshot should clear the sequence-gap latch");
 
+    auto local = std::make_shared<lumen::EditorLiveRuntimeSnapshot>(*gap);
+    local->source = lumen::EditorRuntimeSource::LocalEdge;
+    local->eventSequence = 3;
+    require(application.ingestRuntimeSnapshot(local) == lumen::EditorRuntimeIngestResult::Applied
+                && !application.readOnly(),
+            "a reachable local writer may have a smaller counter than the cloud stream");
+    require(application.ingestRuntimeSnapshot(stale) == lumen::EditorRuntimeIngestResult::IgnoredStale
+                && application.liveRuntime()->source == lumen::EditorRuntimeSource::LocalEdge,
+            "switching sources must retain the cloud resume cursor");
+    auto lagging = std::make_shared<lumen::EditorLiveRuntimeSnapshot>(*gap);
+    lagging->eventSequence = 23;
+    --lagging->worldRevision;
+    require(application.ingestRuntimeSnapshot(lagging) == lumen::EditorRuntimeIngestResult::IgnoredStale
+                && !application.readOnly(),
+            "a lagging cloud copy must not disable the current local writer");
+    auto nextLocal = std::make_shared<lumen::EditorLiveRuntimeSnapshot>(*local);
+    nextLocal->eventSequence = 4;
+    require(application.ingestRuntimeEvent({"home-123", 4, nextLocal})
+                == lumen::EditorRuntimeIngestResult::Applied,
+            "local updates must continue from the edge cursor");
+    require(application.ingestRuntimeSnapshot(gap) == lumen::EditorRuntimeIngestResult::Applied
+                && application.liveRuntime()->source == lumen::EditorRuntimeSource::ControlPlane,
+            "a complete current cloud view may resume after local operation");
+    require(application.ingestRuntimeSnapshot(local) == lumen::EditorRuntimeIngestResult::IgnoredStale,
+            "a prior local view must not overwrite the resumed cloud view");
     const std::filesystem::path cached =
         std::filesystem::temp_directory_path()
         / "managed-editor-cache-test.lumenworld";
-    application.acceptManagedSave(cached);
+    application.acceptManagedSave(cached, application.snapshot(), gap->worldRevision);
     require(
         !application.dirty()
             && application.projectPath() == cached,
@@ -780,6 +2081,7 @@ void testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld() {
     offline->eventSequence = 23;
     offline->edgeReachable = false;
     offline->cloudReachable = false;
+    application.setLocalWriterReachable(false);
     require(
         application.ingestRuntimeEvent({
             "home-123", 23, offline,
@@ -787,6 +2089,258 @@ void testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld() {
             && application.readOnly(),
         "a managed home must become read-only when cloud and edge are "
         "both unreachable");
+}
+
+void testEditorVisibilityUsesTheAuthoredOutline() {
+    for (const double slope : {0.0, 0.25}) {
+        for (const bool closed : {false, true}) {
+            lumen::SurfacePrimitive sheet;
+            sheet.id = "wall";
+            sheet.normal = lumen::normalized({-slope, 0, 1});
+            sheet.vertices = {{0, 0, 0}, {3, 0, 0}};
+            if (closed) {
+                sheet.vertices.emplace_back(3, 3, 0);
+            } else {
+                sheet.vertices.insert(sheet.vertices.end(), {{3, 1, 0}, {1, 1, 0}, {1, 3, 0}});
+            }
+            sheet.vertices.emplace_back(0, 3, 0);
+            for (auto& vertex : sheet.vertices) vertex.z = slope * vertex.x;
+            lumen::SpatialWorld layout;
+            layout.surfaces.emplace(sheet.id, sheet);
+            auto preview = lumen::visibilityWorldForSpatial(layout);
+            const auto& obstacle = preview.obstacles.at(sheet.id);
+            require(obstacle.outline && obstacle.outline->vertices == sheet.vertices,
+                    "the editor must retain the authored outline for broad-phase bounds");
+            preview.bounds = {{-1, -1, -4}, {4, 4, 4}};
+            preview.cameras.clear();
+            preview.cameras.emplace("camera", lumen::Camera{"camera", {2, 2, -3}});
+            lumen::Zone desk;
+            desk.id = "desk";
+            desk.bounds = {{1.9, 1.9, 2}, {2.1, 2.1, 2.2}};
+            preview.zones.emplace(desk.id, desk);
+            lumen::SpatialEngine simulation(std::move(preview));
+            const lumen::Observation eye{"camera", "synthetic", {2, 0, -2}, {0, 0, 1}, 1.0,
+                lumen::Posture::Standing, {lumen::SightPolicy::Reachable, {2, 2, -2}, 0.0}};
+            static_cast<void>(simulation.processFrame(0, {eye}));
+            require(simulation.visibleZones().contains("desk") == !closed,
+                    "solid and notched walls must remain distinct, including an oblique partition");
+        }
+    }
+}
+
+void testEvidenceExpiresWithoutEvents() {
+    lumen::EditorApplication app;
+    app.attachManagedHome({"home", "https://example.test"}, 1);
+    auto sample = std::make_shared<lumen::EditorLiveRuntimeSnapshot>();
+    sample->homeId = "home";
+    sample->worldRevision = 1;
+    sample->edgeReachable = true;
+    sample->eventSequence = 7;
+    sample->leaseExpiresAtUnixMs = 90'000;
+    auto& camera = sample->cameras.emplace_back();
+    camera.id = "hall";
+    camera.healthObservedAtUnixMs = 20'000;
+    camera.cloudInferenceEnabled = true;
+    camera.cloudInferenceActive = false;
+    require(app.ingestRuntimeSnapshot(sample) == lumen::EditorRuntimeIngestResult::Applied
+                && app.expireRuntimeObservations(79'999) == 80'000
+                && app.liveRuntime()->cameras.front().cloudInferenceActive == false,
+            "an explicit inactive report remains distinct from a missing one before the deadline");
+    const auto original = app.liveRuntime();
+    require(app.expireRuntimeObservations(80'000) == 90'000
+                && !app.liveRuntime()->cameras.front().cloudInferenceActive
+                && app.liveRuntime()->cameras.front().cloudInferenceEnabled == true
+                && original->cameras.front().cloudInferenceActive == false
+                && app.liveRuntime()->eventSequence == 7 && app.liveRuntime()->edgeReachable,
+            "health expiry clears only effective processing and cannot mutate a previous snapshot");
+    require(!app.expireRuntimeObservations(90'000) && !app.liveRuntime()->edgeReachable,
+            "a quiet transport cannot extend an expired lease");
+    sample->leaseExpiresAtUnixMs = 150'000;
+    camera.healthObservedAtUnixMs = 90'000;
+    camera.cloudInferenceActive = true;
+    require(app.ingestRuntimeSnapshot(sample) == lumen::EditorRuntimeIngestResult::Applied
+                && app.expireRuntimeObservations(90'001) == 150'000
+                && app.liveRuntime()->cameras.front().cloudInferenceActive == true
+                && app.liveRuntime()->eventSequence == 7,
+            "a newer complete lease receipt may restore fresh evidence at the same event cursor");
+    require(app.ingestRuntimeSnapshot(original) == lumen::EditorRuntimeIngestResult::IgnoredStale
+                && !app.expireRuntimeObservations(150'000)
+                && !app.liveRuntime()->cameras.front().cloudInferenceActive,
+            "renewal cannot be replaced by a delayed receipt");
+    ++sample->eventSequence;
+    sample->source = lumen::EditorRuntimeSource::LocalEdge;
+    sample->leaseExpiresAtUnixMs.reset();
+    camera.healthObservedAtUnixMs = 150'000;
+    app.setLocalWriterReachable(true);
+    require(app.ingestRuntimeSnapshot(sample) == lumen::EditorRuntimeIngestResult::Applied
+                && app.expireRuntimeObservations(150'000) == 210'000,
+            "a directly authenticated local writer does not need a cloud lease timestamp");
+    app.setLocalWriterReachable(false);
+    require(!app.expireRuntimeObservations(150'001) && !app.liveRuntime()->edgeReachable
+                && !app.liveRuntime()->cameras.front().cloudInferenceActive && !app.dirty(),
+            "losing the local writer must clear claims about current processing");
+}
+
+void testLocalSightFollowsOnlyVerifiedGeometry() {
+    lumen::SpatialWorld base;
+    base.id = "mapped";
+    lumen::Zone zone;
+    zone.id = "desk";
+    zone.bounds = {{-1, 0, -1}, {1, 2, 1}};
+    base.lightZones.emplace(zone.id, zone);
+    lumen::EditorApplication app(base);
+    app.attachManagedHome({"home", "https://example.test"}, 3);
+    auto writer = std::make_shared<lumen::EditorLiveRuntimeSnapshot>();
+    writer->homeId = "home";
+    writer->worldRevision = 3;
+    writer->eventSequence = 9;
+    writer->edgeReachable = true;
+    writer->source = lumen::EditorRuntimeSource::LocalEdge;
+    require(app.ingestRuntimeSnapshot(writer) == lumen::EditorRuntimeIngestResult::Applied,
+            "a matching runtime should initialize local monitoring");
+    lumen::EditorSightFrame sample{"home", 3, {{
+        "desk", "blocked", "reachable", "screen", true,
+        lumen::Vec3{2, 1.6, 0}, lumen::Vec3{0, 1, 0}, std::nullopt,
+    }}};
+    const auto baseline = app.renderFrame().lines.size();
+    app.setLocalSight(sample);
+    require(!app.localSight(), "a viewer without a reachable active writer cannot project rays");
+    app.setLocalWriterReachable(true);
+    app.setLocalSight(sample);
+    const auto direct = app.renderFrame().lines.size();
+    const auto directBatch = app.renderFrame().vertexBatchVersion;
+    require(app.localSight() && !app.dirty() && direct > baseline && app.liveRuntime()->tracks.empty(),
+            "one anonymous sight segment must draw without adding a person or modifying the project");
+    sample.zones.front().state = "clear";
+    app.setLocalSight(sample);
+    app.resizeViewport(900, 680);
+    require(app.renderFrame().lines.size() == direct
+                && app.renderFrame().vertexBatchVersion != directBatch,
+            "a same-size sight update during a resize must refresh the GPU line colors");
+    sample.zones.front().reflection = lumen::Vec3{1, 1.4, 1};
+    app.setLocalSight(sample);
+    require(app.renderFrame().lines.size() > direct, "a reflected path must show the second segment");
+    app.setLocalSight(std::nullopt);
+    require(!app.localSight() && app.renderFrame().lines.size() == baseline,
+            "expiry must immediately remove stale evidence from the cached frame");
+    sample.homeId = "other";
+    app.setLocalSight(sample);
+    require(!app.localSight(), "another home's coordinates must never be accepted");
+    sample.homeId = "home";
+    sample.worldRevision = 2;
+    app.setLocalSight(sample);
+    require(!app.localSight(), "an earlier world must never be projected onto new geometry");
+    sample.worldRevision = 3;
+    sample.zones.front().zoneId = "missing";
+    app.setLocalSight(sample);
+    require(!app.localSight(), "unknown zones are not part of the verified project");
+    sample.zones.clear();
+    app.setLocalSight(sample);
+    require(app.localSight() && app.localSight()->zones.empty(), "a fresh empty sample differs from a missing frame");
+    app.setLocalWriterReachable(false);
+    app.setLocalWriterReachable(true);
+    require(!app.localSight(), "reconnection cannot revive a stale local observation");
+    app.setLocalSight(sample);
+    ++writer->eventSequence;
+    ++writer->worldRevision;
+    require(app.ingestRuntimeSnapshot(writer) == lumen::EditorRuntimeIngestResult::Applied
+                && !app.localSight() && app.readOnly(), "a revision switch must clear even an empty sample");
+}
+
+void testManagedGeometryAndDraftRecovery() {
+    lumen::SpatialWorld base;
+    base.id = "home-world";
+    base.labels["entry"] = "original";
+    lumen::EditorApplication app(base);
+    const lumen::Aabb volume{{-1, 0, -1}, {1, 2, 1}};
+    app.session().handleKey("6");
+    require(!app.placeManagedTool(volume), "local layouts retain simulation tools");
+    app.attachManagedHome({"home-1", "https://example.test"}, 1);
+    require(!app.placeManagedTool(volume) && !app.dirty(), "an unverified writer cannot create zones");
+    auto writer = std::make_shared<lumen::EditorLiveRuntimeSnapshot>();
+    writer->homeId = "home-1";
+    writer->edgeReachable = true;
+    writer->source = lumen::EditorRuntimeSource::LocalEdge;
+    writer->worldRevision = 1;
+    writer->eventSequence = 1;
+    app.setLocalWriterReachable(true);
+    require(app.ingestRuntimeSnapshot(writer) == lumen::EditorRuntimeIngestResult::Applied
+                && app.renderFrame().liveRuntime, "the matching writer may supply overlays");
+    require(app.placeManagedTool(volume) && !app.renderFrame().liveRuntime,
+            "a managed zone drag should pause live overlays while the geometry is dirty");
+    const auto zone = app.snapshot().world->lightZones.begin()->second;
+    require(zone.bounds == volume && !zone.confirmed && zone.fixtureIds.empty()
+                && app.snapshot().world->entities.empty() && app.snapshot().world->lightFixtures.empty(),
+            "dragging a managed volume cannot create a simulation entity or physical light");
+    app.undo();
+    require(app.snapshot().world->lightZones.empty() && app.renderFrame().liveRuntime,
+            "undo restores the eligible live overlay");
+    app.redo();
+    app.session().handleKey("5");
+    app.session().setComponentPreset(lumen::ComponentPreset::Camera);
+    require(app.placeManagedTool({{1, 2, 3}, {1.2, 2.2, 3.2}})
+                && app.snapshot().world->cameraDefinitions.size() == 1
+                && app.snapshot().world->cameraDefinitions.begin()->second.sourceBindingId.empty()
+                && app.snapshot().world->entities.empty(), "placing a camera never binds a source");
+    static_cast<void>(app.store().apply({
+        "draft", "editor", 0, {lumen::SetLabelEdit{"entry", "edited"}},
+    }));
+    auto newWriter = std::make_shared<lumen::EditorLiveRuntimeSnapshot>(*writer);
+    newWriter->worldRevision = 2;
+    newWriter->eventSequence = 2;
+    require(app.ingestRuntimeSnapshot(newWriter) == lumen::EditorRuntimeIngestResult::Applied
+                && app.managedWorldReloadRequired() && app.readOnly() && !app.renderFrame().liveRuntime,
+            "a newer runtime must not project onto draft or older geometry");
+    const auto pending = app.snapshot().world;
+    const auto path = std::filesystem::temp_directory_path() / "lumensight-editor-latest.lumenworld";
+    require(app.saveDraft(path) && app.dirty() && app.readOnly(),
+            "a local recovery copy must leave the managed draft open and unpublished");
+    const std::weak_ptr<lumen::WorldSaveBuffer> draftBuffer = app.saveBuffer();
+    const auto recovered = lumen::WorldProjectStore::load(path);
+    require(recovered.lightZones.at(zone.id) == zone && recovered.cameraDefinitions == pending->cameraDefinitions
+                && lumen::visibilityWorldForSpatial(recovered).zones.empty(),
+            "a recovered managed zone must keep its own timers and never become a simulation entity");
+    auto revised = base;
+    auto moved = zone;
+    moved.bounds.max.x += 0.25;
+    revised.lightZones.emplace(moved.id, moved);
+    lumen::WorldProjectStore::save(path, {2, std::make_shared<const lumen::SpatialWorld>(revised)});
+    require(!app.reviewManagedWorld(path, newWriter, true) && app.lastError().find(zone.id) != std::string::npos
+                && app.snapshot().world == pending, "same-ID geometry changes require explicit review");
+    revised = base;
+    revised.labels["entry"] = "writer changed the same label";
+    lumen::WorldProjectStore::save(path, {2, std::make_shared<const lumen::SpatialWorld>(revised)});
+    require(!app.reviewManagedWorld(path, newWriter, true) && app.lastError().find("entry") != std::string::npos
+                && app.snapshot().world == pending && app.dirty() && app.readOnly(),
+            "a conflict should identify the changed record and keep the draft intact");
+    revised.labels.erase("entry");
+    lumen::WorldProjectStore::save(path, {2, std::make_shared<const lumen::SpatialWorld>(revised)});
+    require(!app.reviewManagedWorld(path, newWriter, true) && app.snapshot().world == pending,
+            "concurrent delete and edit must require manual resolution");
+    revised = base;
+    revised.labels["elsewhere"] = "writer";
+    lumen::WorldProjectStore::save(path, {2, std::make_shared<const lumen::SpatialWorld>(revised)});
+    auto foreign = std::make_shared<lumen::EditorLiveRuntimeSnapshot>(*newWriter);
+    foreign->homeId = "home-2";
+    require(!app.reviewManagedWorld(path, foreign, false) && !app.reviewManagedWorld(path, writer, true)
+                && app.snapshot().world == pending, "foreign and stale bases cannot replace the draft");
+    require(!draftBuffer.expired(), "a rejected review must retain the pending draft");
+    require(app.reviewManagedWorld(path, newWriter, true) && !app.readOnly() && app.dirty()
+                && draftBuffer.expired()
+                && app.snapshot().world->labels.at("entry") == "edited"
+                && app.snapshot().world->labels.at("elsewhere") == "writer"
+                && app.snapshot().world->lightZones.contains(zone.id)
+                && app.snapshot().world->cameraDefinitions.size() == 1,
+            "non-overlapping changes must survive rebase without automatically publishing");
+    app.undo();
+    require(!app.dirty() && app.snapshot().world->labels.at("entry") == "original"
+                && app.snapshot().world->labels.at("elsewhere") == "writer"
+                && app.snapshot().world->lightZones.empty() && app.renderFrame().liveRuntime,
+            "undoing a rebase must return to the latest verified layout");
+    app.redo();
+    require(app.dirty() && app.reviewManagedWorld(path, newWriter, false) && !app.dirty()
+                && app.snapshot().world->lightZones.empty(), "explicit reload can replace a backed-up draft");
+    std::filesystem::remove_all(path);
 }
 
 void testManagedSchemaRecordsAreFirstClassEditorTransactions() {
@@ -928,10 +2482,15 @@ void testManagedSchemaRecordsAreFirstClassEditorTransactions() {
 }
 
 void testOpeningLegacyProjectImportsSeparateV3Copy() {
-    const auto root = std::filesystem::temp_directory_path();
-    const auto source = root / u8"lumen_editor_legacy_open-\u706f.lumenworld";
-    const auto expectedCopy = root / u8"lumen_editor_legacy_open-\u706f-v3.lumenworld";
-    const auto collisionCopy = root / u8"lumen_editor_legacy_open-\u706f-v3-2.lumenworld";
+    const std::filesystem::path source =
+        std::filesystem::temp_directory_path()
+        / u8"lumen_editor_legacy_open-\u706f.lumenworld";
+    const std::filesystem::path expectedCopy =
+        std::filesystem::temp_directory_path()
+        / u8"lumen_editor_legacy_open-\u706f-v3.lumenworld";
+    const std::filesystem::path collisionCopy =
+        std::filesystem::temp_directory_path()
+        / u8"lumen_editor_legacy_open-\u706f-v3-2.lumenworld";
     std::error_code ignored;
     std::filesystem::remove_all(source, ignored);
     std::filesystem::remove_all(expectedCopy, ignored);
@@ -999,20 +2558,50 @@ void testOpeningLegacyProjectImportsSeparateV3Copy() {
 
 int main() {
     try {
+        testVoxelFrameMatchesEditableBox();
+        testCompactVoxelsPreserveTheExpandedBatch();
+        testVoxelBatchFollowsPoseAndUndoBranches();
         testRenderFrameCachingAndCameraPrecision();
-        testDefaultCameraFramesTheHome();
-        testCutawayAffectsOnlyViewportGeometryAndPicking();
+        testClippedGridFollowsProjection();
+        testCameraClipChangesInvalidateFrame();
+        testSelectionModeChangesInvalidateFrame();
+        testConcaveEditedFacesPreserveArea();
+        testPaintingRejectsClippedVoxels();
+        testOffAxisPickingUsesCameraDepth();
+        testVoxelPickingPreservesPrecision();
+        testVoxelSelectionTracksTheExactAddress();
+        testPickCacheFollowsWorldIdentity();
         testDraftSchedule();
+        testSavingConflictsKeepBothLayouts();
         testSavedStateSurvivesUndoBranches();
+        testConcurrentDraftAndForegroundSaves();
+        testRenderingSurvivesUndoBranches();
+        testGeometryOnlyLightingTransitions();
+        testDefaultCameraFramesTheHome();
+        testRejectedBoundsOnlyExtrusionsLeaveHistoryIntact();
+        testSelectionFollowsHistoryAndObjectIdentity();
+        testCutawayAffectsOnlyViewportGeometryAndPicking();
+        testNewEmptyLayoutKeepsDemoOutOfRealProjects();
         testSampleWalkIsAnExplicitUndoableEdit();
         testEditingAndHiddenStateUseWorldTransactions();
+        testShowAllHiddenIsOneTransaction();
         testExplicitFixedPlaybackTime();
+        testPlaybackLightingIsIndependentOfDrawing();
+        testPathPlotMatchesPoseSampling();
+        testPathAppendRejectsTimeOverflow();
         testHiddenObjectsRemainTranslucentReferences();
         testComponentHighlightsAreDerivedFromSelectedVertices();
         testLightZonesAndDensityPathsAreExplicitlyVisualized();
         testUnicodeProjectRoundTrip();
         testManagedTargetRejectsSecretsAndIncompleteRouting();
+        testReceiptAcknowledgesOnlyThePublishedSnapshot();
+        testManagedZoneOverlayOrder();
+        testAccountChangeRetiresManagedStateWithoutLosingDraft();
         testLiveRuntimeIsImmutableAndDoesNotDirtyTheWorld();
+        testEditorVisibilityUsesTheAuthoredOutline();
+        testEvidenceExpiresWithoutEvents();
+        testLocalSightFollowsOnlyVerifiedGeometry();
+        testManagedGeometryAndDraftRecovery();
         testManagedSchemaRecordsAreFirstClassEditorTransactions();
         testOpeningLegacyProjectImportsSeparateV3Copy();
         std::cout << "editor app tests passed\n";

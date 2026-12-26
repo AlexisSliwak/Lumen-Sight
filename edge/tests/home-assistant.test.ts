@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {once} from 'node:events';
+import {EventEmitter, once} from 'node:events';
 import {
   mkdtempSync,
   readFileSync,
@@ -20,6 +20,7 @@ import {
   HomeAssistantAuthenticationError,
   HomeAssistantClient,
   type HaState,
+  type HaLightState,
 } from '../services/home-assistant.js';
 import {
   loadHomeAssistantConfiguration,
@@ -345,6 +346,51 @@ test('HA supervisor reconnects with exponential backoff and validates before enc
   }
 });
 
+test('HA authentication rejection remains fenced after the transport closes', async () => {
+  const server = await syntheticHomeAssistant({accepted_token: 'accepted-synthetic-token'});
+  const directory = mkdtempSync(join(tmpdir(), 'lumen-ha-auth-fence-'));
+  const supervisor = new HomeAssistantSupervisor({
+    secrets: new SecretStore(join(directory, 'secrets'), Buffer.alloc(32, 20).toString('base64')),
+    initialConfiguration: {baseUrl: server.baseUrl, accessToken: 'rejected-synthetic-token'},
+    reconnectMinimumMs: 5,
+    reconnectMaximumMs: 10,
+  });
+  supervisor.start();
+  try {
+    await waitFor(() => supervisor.status().state === 'auth_error');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(supervisor.status().state, 'auth_error');
+    assert.equal(supervisor.status().connected, false);
+    assert.equal(supervisor.status().reconnectAttempt, 0);
+    assert.equal(server.connections(), 1);
+  } finally {
+    supervisor.stop();
+    await server.close();
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
+test('malformed HA light-state events are ignored without crashing the transport', async () => {
+  const server = await syntheticHomeAssistant({
+    accepted_token: 'synthetic-token',
+    external_event: {data: {new_state: {entity_id: 'light.kitchen', state: 1}}},
+  });
+  const client = new HomeAssistantClient({baseUrl: server.baseUrl, accessToken: 'synthetic-token'});
+  const states: unknown[] = [];
+  client.on('light-state', (state: unknown) => states.push(state));
+  try {
+    await client.connect();
+    const diagnostic = once(client, 'diagnostic');
+    server.broadcastExternal();
+    assert.deepEqual(await diagnostic, ['Home Assistant returned malformed state data.']);
+    assert.deepEqual(states, []);
+    assert.deepEqual(await client.lightCandidates(), []);
+  } finally {
+    client.disconnect();
+    await server.close();
+  }
+});
+
 test('home-scoped local edge API validates HA stdin payloads and returns only redacted status', async () => {
   const recording = fixture<SessionFixture>('home-assistant-session.json');
   const homeAssistantServer = await syntheticHomeAssistant(recording);
@@ -436,5 +482,73 @@ test('home-scoped local edge API validates HA stdin payloads and returns only re
     store.close();
     await homeAssistantServer.close();
     rmSync(directory, {recursive: true, force: true});
+  }
+});
+
+test('Home Assistant entity removal reports unavailability to the runtime', async () => {
+  const server = await syntheticHomeAssistant({accepted_token: 'synthetic-token',
+    external_event: {data: {entity_id: 'light.kitchen', new_state: null}}});
+  const client = new HomeAssistantClient({baseUrl: server.baseUrl, accessToken: 'synthetic-token'});
+  try {
+    await client.connect();
+    const observation = once(client, 'light-state');
+    server.broadcastExternal();
+    const [state] = await observation as [HaLightState];
+    assert.equal(state.entityId, 'light.kitchen');
+    assert.equal(state.reportedState, 'unavailable');
+    assert.equal(state.connected, false);
+  } finally { client.disconnect(); await server.close(); }
+});
+
+test('HA configuration cannot install a candidate after stop or restart', async (t) => {
+  for (const phase of ['connect', 'candidates', 'persist'] as const) {
+    for (const restart of [false, true]) {
+      await t.test(`${phase}, restart=${restart}`, async (context) => {
+        const directory = mkdtempSync(join(tmpdir(), 'lumen-ha-stop-config-'));
+        const secrets = new SecretStore(join(directory, 'secrets'), Buffer.alloc(32, 9).toString('base64'));
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const pause = async (): Promise<void> => {entered.resolve(); await release.promise;};
+        class Candidate extends EventEmitter {
+          connected = false;
+          async connect(): Promise<void> {
+            if (phase === 'connect') await pause();
+            this.connected = true;
+          }
+          disconnect(): void {this.connected = false;}
+          async lightCandidates(): Promise<readonly HaLightState[]> {
+            if (phase === 'candidates') await pause();
+            return [];
+          }
+          async setLight(): Promise<void> {}
+        }
+        const candidate = new Candidate();
+        if (phase === 'persist') context.mock.method(secrets, 'set', pause);
+        const supervisor = new HomeAssistantSupervisor({secrets, clientFactory: () => candidate});
+        let connectedEvents = 0;
+        supervisor.on('connected', () => connectedEvents++);
+        supervisor.start();
+        const configured = supervisor.configure({baseUrl: 'http://127.0.0.1:8123', accessToken: 'synthetic-valid-token'});
+        const rejected = assert.rejects(configured, /interrupted by shutdown/u);
+        try {
+          await entered.promise;
+          supervisor.stop();
+          assert.equal(candidate.connected, false);
+          if (restart) supervisor.start();
+          release.resolve();
+          await rejected;
+          assert.equal(candidate.connected, false);
+          assert.equal(supervisor.connected, false);
+          assert.equal(connectedEvents, 0);
+          assert.equal(supervisor.status().state, 'unconfigured');
+          assert.equal(await loadHomeAssistantConfiguration({secrets}), undefined);
+        } finally {
+          release.resolve();
+          supervisor.stop();
+          await rejected;
+          rmSync(directory, {recursive: true, force: true});
+        }
+      });
+    }
   }
 });

@@ -1,3 +1,4 @@
+#include "detail/filesystem_path.hpp"
 #include "lumen/managed_world.hpp"
 
 #include <algorithm>
@@ -526,17 +527,40 @@ std::vector<std::byte> ManagedWorldBundle::packTar(
     }
     const std::filesystem::path root =
         std::filesystem::weakly_canonical(projectDirectory);
+    if (std::filesystem::exists(root / ".save-journal")) {
+        throw std::runtime_error(
+            "Managed world has an unfinished save; reopen it before packaging");
+    }
     if (!std::filesystem::is_directory(root)
         || !std::filesystem::is_regular_file(
             root / "manifest.json")) {
         throw std::runtime_error(
             "Managed world project requires a regular root manifest.json");
     }
+    const auto readManifest = [&]() {
+        std::ifstream stream(root / "manifest.json", std::ios::binary);
+        if (!stream) {
+            throw std::runtime_error("Could not read managed world manifest");
+        }
+        std::string result{
+            std::istreambuf_iterator<char>(stream),
+            std::istreambuf_iterator<char>(),
+        };
+        if (stream.bad()) {
+            throw std::runtime_error("Could not read managed world manifest");
+        }
+        return result;
+    };
+    const std::string originalManifest = readManifest();
 
     std::vector<std::pair<std::string, std::filesystem::path>> files;
     std::uint64_t expandedBytes{};
     for (const auto& entry :
          std::filesystem::recursive_directory_iterator(root)) {
+        if (std::filesystem::exists(root / ".save-journal")) {
+            throw std::runtime_error(
+                "Managed world changed while packaging");
+        }
         const std::filesystem::file_status status =
             entry.symlink_status();
         if (std::filesystem::is_symlink(status)) {
@@ -564,7 +588,8 @@ std::vector<std::byte> ManagedWorldBundle::packTar(
         }
         expandedBytes += fileSize;
         const std::string relative = validateArchivePath(
-            entry.path().lexically_relative(root).generic_string());
+            detail::utf8Bytes(
+                entry.path().lexically_relative(root).generic_u8string()));
         files.emplace_back(relative, entry.path());
     }
     if (files.empty() || files.size() > limits.maxEntries) {
@@ -593,7 +618,7 @@ std::vector<std::byte> ManagedWorldBundle::packTar(
         if (!input) {
             throw std::runtime_error(
                 "Could not read managed world project file: "
-                + path.string());
+                + detail::pathToUtf8(path));
         }
         std::uint64_t remaining = fileSize;
         while (remaining != 0) {
@@ -627,6 +652,10 @@ std::vector<std::byte> ManagedWorldBundle::packTar(
     }
     appendBytes(archive, padding, limits);
     appendBytes(archive, padding, limits);
+    if (std::filesystem::exists(root / ".save-journal")
+        || readManifest() != originalManifest) {
+        throw std::runtime_error("Managed world changed while packaging");
+    }
     static_cast<void>(inspectTar(archive, limits));
     return archive;
 }
@@ -647,16 +676,10 @@ void ManagedWorldBundle::extractTar(
         const std::filesystem::path root =
             std::filesystem::weakly_canonical(destination);
         for (const TarEntry& entry : entries) {
-            const std::filesystem::path output =
-                root / std::filesystem::path(entry.path);
-            if (output.lexically_normal().string().size()
-                    < root.string().size()
-                || output.lexically_normal()
-                    .generic_string()
-                    .compare(
-                        0, root.generic_string().size(),
-                        root.generic_string())
-                    != 0) {
+            const auto output = root / std::filesystem::path(
+                std::u8string(entry.path.begin(), entry.path.end()));
+            const auto relative = output.lexically_normal().lexically_relative(root);
+            if (relative.empty() || *relative.begin() == "..") {
                 throw std::runtime_error(
                     "World snapshot extraction escaped its cache root");
             }
@@ -670,7 +693,7 @@ void ManagedWorldBundle::extractTar(
             for (std::filesystem::path current =
                      output.parent_path();
                  current != root
-                 && current.string().size() >= root.string().size();
+                 && current.native().size() >= root.native().size();
                  current = current.parent_path()) {
                 protectDirectory(current);
             }

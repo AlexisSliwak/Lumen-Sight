@@ -1,0 +1,180 @@
+# Managed from LumenSight. Only loopback ports are published by the coordinator.
+# Secrets are generated per installation and supplied by the desktop in memory.
+services:
+  coordinator:
+    image: ghcr.io/alexissliwak/lumensight-server:${STUDIO_VERSION}
+    restart: unless-stopped
+    environment:
+      PUBLIC_URL: https://127.0.0.1:8789
+      LUMEN_SIGNING_SECRET: ${STUDIO_SIGNING}
+      LUMEN_INFERENCE_WORKER_SECRET: ${STUDIO_WORKER_SECRET}
+      DATABASE_URL: postgresql://lumen:${STUDIO_POSTGRES}@%2Fvar%2Frun%2Fpostgresql/lumen?sslmode=disable
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+      S3_REGION: us-east-1
+      S3_BUCKET: lumensight
+      S3_ACCESS_KEY_ID: lumen
+      S3_SECRET_ACCESS_KEY: ${STUDIO_OBJECTS}
+      S3_FORCE_PATH_STYLE: "true"
+    # This is a local Unix socket. PostgreSQL has no TCP listener in the private stack.
+    volumes: ["pg-socket:/var/run/postgresql:ro"]
+    ports: ["127.0.0.1:8787:8787"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      bucket: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      coordinator: {condition: service_healthy}
+    ports: ["127.0.0.1:8789:8789", "127.0.0.1:8790:8790"]
+    configs:
+      - source: routes
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - pki:/data
+      - trust:/trust
+    # The controller and inference worker only receive the public CA certificate.
+    healthcheck:
+      test: ["CMD-SHELL", "ca=/data/caddy/pki/authorities/local/root.crt; test -s $$ca && (cmp -s $$ca /trust/root.crt || (cp $$ca /trust/root.tmp && chmod 644 /trust/root.tmp && mv /trust/root.tmp /trust/root.crt))"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: lumen
+      POSTGRES_USER: lumen
+      POSTGRES_PASSWORD: ${STUDIO_POSTGRES}
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256
+    command: ["postgres", "-c", "listen_addresses="]
+    volumes: ["database:/var/lib/postgresql/data", "pg-socket:/var/run/postgresql"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "lumen"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "60", "1"]
+    volumes: ["cache:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  minio:
+    image: &silo pgsty/silo:RELEASE.2026-12-07T07-00-00Z@sha256:03a0c8c46c8d171499b7a7765aaea4e868b1efa6c2706b792f863ceffcf3a293
+    restart: unless-stopped
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: lumen
+      MINIO_ROOT_PASSWORD: ${STUDIO_OBJECTS}
+    volumes: ["objects:/data"]
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  bucket:
+    image: *silo
+    depends_on:
+      minio: {condition: service_healthy}
+    environment:
+      MC_HOST_local: http://lumen:${STUDIO_OBJECTS}@minio:9000
+    entrypoint: ["mc", "mb", "--ignore-existing", "local/lumensight"]
+
+  edge:
+    profiles: ["controller"]
+    image: ghcr.io/alexissliwak/lumensight-edge:${STUDIO_VERSION}
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      LUMEN_CONTROL_PLANE_URL: ${STUDIO_CONTROL:-https://127.0.0.1:8789}
+      LUMEN_EDGE_HOST: ${STUDIO_HOST:-127.0.0.1}
+      LUMEN_EDGE_PORT: "7341"
+      LUMEN_EDGE_SECRET_KEY: ${STUDIO_EDGE_KEY}
+      LUMEN_EDGE_LOCAL_TOKEN: ${STUDIO_EDGE_TOKEN}
+      LUMEN_EDGE_PAIRING_CODE: ${STUDIO_CODE:-}
+      LUMEN_EDGE_EXPECTED_HOME_ID: ${STUDIO_EXPECTED_HOME:-}
+      LUMEN_EDGE_TLS_CERT_PATH: /run/lumen/edge.crt
+      LUMEN_EDGE_TLS_KEY_PATH: /run/lumen/edge.key
+      NODE_EXTRA_CA_CERTS: ${STUDIO_CA:-}
+      LUMEN_CLOUD_INFERENCE_URL: ${STUDIO_INFERENCE_URL:-}
+      LUMEN_CLOUD_INFERENCE_PUBLIC_KEY: ${STUDIO_PUBLIC_KEY:-}
+    volumes:
+      - edge-data:/var/lib/lumensight
+      - trust:/trust:ro
+      - type: bind
+        source: ${STUDIO_CERT:-/dev/null}
+        target: /run/lumen/edge.crt
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${STUDIO_KEY:-/dev/null}
+        target: /run/lumen/edge.key
+        read_only: true
+        bind: {create_host_path: false}
+      - &model
+        type: bind
+        source: ${STUDIO_MODEL:-/dev/null}
+        target: /opt/lumensight/models/rtmo-s-body7-640.onnx
+        read_only: true
+        bind: {create_host_path: false}
+
+  worker:
+    profiles: ["inference"]
+    image: ghcr.io/alexissliwak/lumensight-worker:${STUDIO_VERSION}
+    restart: unless-stopped
+    depends_on:
+      gateway: {condition: service_healthy}
+    environment:
+      LUMEN_INFERENCE_WORKER_SECRET: ${STUDIO_WORKER_SECRET}
+      LUMEN_WORKER_X25519_PRIVATE_KEY: ${STUDIO_WORKER_KEY}
+      LUMEN_CONTROL_PLANE_AUTHORIZE_URL: https://gateway:8789/api/v2/internal/inference/authorize
+      NODE_EXTRA_CA_CERTS: /trust/root.crt
+    volumes:
+      - trust:/trust:ro
+      - *model
+
+configs:
+  routes:
+    content: |
+      {
+        auto_https disable_redirects
+        default_sni 127.0.0.1
+        skip_install_trust
+        admin off
+      }
+      https://127.0.0.1:8789, https://gateway:8789 {
+        tls internal
+        reverse_proxy coordinator:8787
+      }
+      https://127.0.0.1:8790 {
+        tls internal
+        reverse_proxy worker:8080
+      }
+
+volumes:
+  database:
+  pg-socket:
+  cache:
+  objects:
+  edge-data:
+    # Without a suffix this is the original Compose-managed installation volume.
+    name: ${COMPOSE_PROJECT_NAME}_edge-data${STUDIO_EDGE_SUFFIX:-}
+  pki:
+  trust:

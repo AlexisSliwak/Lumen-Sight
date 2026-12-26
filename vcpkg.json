@@ -8,6 +8,12 @@
   ],
   "dependencies": [
     {
+      "$comment": "SDL needs libdbus for IBus, not the optional dbus-daemon systemd console integration.",
+      "name": "dbus",
+      "platform": "linux",
+      "default-features": false
+    },
+    {
       "name": "curl",
       "features": [
         "websockets"

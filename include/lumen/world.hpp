@@ -5,12 +5,15 @@
 
 #include <array>
 #include <compare>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -82,6 +85,8 @@ struct VoxelKey {
     auto operator<=>(const VoxelKey&) const = default;
 };
 
+[[nodiscard]] std::string voxelObjectId(const VoxelKey& key);
+
 struct VoxelAddress {
     VoxelKey key;
     std::int32_t localX{};
@@ -98,10 +103,74 @@ struct VoxelCell {
     std::uint64_t lastObservedRevision{};
     Provenance provenance{Provenance::Reconstructed};
     bool locked{};
+
+    [[nodiscard]] bool operator==(const VoxelCell&) const = default;
+};
+
+// Ordered snapshots share unchanged pages. Only explicit writes can detach a
+// page, so no mutable cell or iterator can outlive a copy and change its past.
+// As with a sorted vector, writes invalidate iterators into the edited grid.
+class VoxelGrid {
+    struct Storage;
+
+public:
+    using key_type = VoxelKey;
+    using mapped_type = VoxelCell;
+    using Record = std::pair<VoxelKey, VoxelCell>;
+
+    class const_iterator {
+    public:
+        using iterator_category = std::forward_iterator_tag;
+        using value_type = Record;
+        using difference_type = std::ptrdiff_t;
+        using pointer = const Record*;
+        using reference = const Record&;
+
+        const_iterator() = default;
+        reference operator*() const;
+        pointer operator->() const { return &**this; }
+        const_iterator& operator++();
+        const_iterator operator++(int) {
+            auto previous = *this;
+            ++*this;
+            return previous;
+        }
+        bool operator==(const const_iterator&) const = default;
+
+    private:
+        friend class VoxelGrid;
+        const_iterator(const Storage* storage, std::size_t page, std::size_t offset)
+            : storage_(storage), page_(page), offset_(offset) {}
+        const Storage* storage_{};
+        std::size_t page_{};
+        std::size_t offset_{};
+    };
+
+    [[nodiscard]] std::size_t size() const;
+    [[nodiscard]] bool empty() const { return size() == 0; }
+    [[nodiscard]] const_iterator begin() const { return {storage_.get(), 0, 0}; }
+    [[nodiscard]] const_iterator end() const;
+    [[nodiscard]] const_iterator find(const VoxelKey& key) const;
+    [[nodiscard]] bool contains(const VoxelKey& key) const { return find(key) != end(); }
+    [[nodiscard]] const VoxelCell& at(const VoxelKey& key) const;
+    [[nodiscard]] bool sharesStorageWith(const VoxelGrid& other) const {
+        return storage_ == other.storage_;
+    }
+
+    std::pair<const_iterator, bool> emplace(VoxelKey key, VoxelCell value);
+    void set(VoxelKey key, VoxelCell value);
+    void erase(const VoxelKey& key);
+
+private:
+    [[nodiscard]] const_iterator lowerBound(const VoxelKey& key) const;
+    Storage& writable();
+    std::shared_ptr<Storage> storage_;
 };
 
 struct SurfacePrimitive {
     std::string id;
+    // Planar outline with finite nonzero signed area. Spatial queries use
+    // even-odd containment, including concave outlines and either winding.
     std::vector<Vec3> vertices;
     Vec3 normal;
     Material material{Material::Solid};
@@ -111,17 +180,23 @@ struct SurfacePrimitive {
     bool dynamic{};
     bool active{true};
     bool locked{};
+
+    [[nodiscard]] bool operator==(const SurfacePrimitive&) const = default;
 };
 
 struct PersonPathKeyframe {
     std::int64_t atNs{};
     Vec3 positionOffset;
     Vec3 gazeDirection{0.0, 0.0, 1.0};
+
+    [[nodiscard]] bool operator==(const PersonPathKeyframe&) const = default;
 };
 
 struct PersonPath {
     std::vector<PersonPathKeyframe> keyframes;
     bool loop{};
+
+    [[nodiscard]] bool operator==(const PersonPath&) const = default;
 };
 
 struct EvaluatedPersonPose {
@@ -148,6 +223,8 @@ struct SpatialEntity {
     std::optional<PersonPath> personPath{};
 
     [[nodiscard]] Aabb currentBounds() const;
+
+    [[nodiscard]] bool operator==(const SpatialEntity&) const = default;
 };
 
 [[nodiscard]] bool validatePersonPath(
@@ -189,8 +266,8 @@ private:
 
 struct SpatialWorld {
     std::string id{"untitled"};
-    double baseVoxelSizeM{kBaseVoxelSizeM};
-    std::map<VoxelKey, VoxelCell> voxels;
+    double baseVoxelSizeM{kBaseVoxelSizeM}; // The persisted grid must remain 0.05m.
+    VoxelGrid voxels;
     std::map<std::string, SurfacePrimitive> surfaces;
     std::map<std::string, SpatialEntity> entities;
     std::map<std::string, std::string> labels;
@@ -289,12 +366,7 @@ public:
     void reset(SpatialWorld world);
 
 private:
-    struct Entry {
-        WorldSnapshot snapshot;
-        WorldTransaction transaction;
-    };
-
-    std::vector<Entry> history_;
+    std::vector<WorldSnapshot> history_;
     std::size_t cursor_{};
 };
 
@@ -305,6 +377,8 @@ struct SpatialHit {
     std::string objectId;
     Material material{Material::Solid};
     bool dynamic{};
+    // Exact grid identity for voxel hits; absent for surfaces and entities.
+    std::optional<VoxelKey> voxelKey{};
 };
 
 class ISpatialQuery {
@@ -324,11 +398,15 @@ public:
         const Vec3& start, const Vec3& end,
         const std::vector<std::string>& ignoredObjects = {}) const override;
     [[nodiscard]] bool occupied(const Vec3& point) const override;
+    // Geometry-only query for adapters that evaluate entity poses separately.
+    [[nodiscard]] std::optional<SpatialHit> firstGeometryHit(
+        const Vec3& start, const Vec3& end,
+        const std::vector<std::string>& ignoredObjects = {}) const;
 
 private:
     struct CompiledVoxel {
         Aabb bounds;
-        std::string id;
+        VoxelKey key;
         Material material{Material::Solid};
     };
 
@@ -339,8 +417,18 @@ private:
         bool dynamic{};
     };
 
+    struct CompiledVoxelNode {
+        Aabb bounds;
+        std::size_t first{};
+        std::size_t count{};
+        std::size_t endNode{};
+    };
+
+    void compileVoxelRange(std::size_t first, std::size_t count);
+
     WorldSnapshot snapshot_;
     std::vector<CompiledVoxel> occupiedVoxels_;
+    std::vector<CompiledVoxelNode> voxelNodes_;
     std::vector<const SurfacePrimitive*> activeSurfaces_;
     std::vector<CompiledEntity> activeEntities_;
 };
@@ -348,19 +436,51 @@ private:
 [[nodiscard]] VoxelAddress addressFor(
     const Vec3& point, PrecisionLevel precision = PrecisionLevel::Base);
 [[nodiscard]] Aabb voxelBounds(const VoxelKey& key);
+// Compile once per snapshot. Adjacent occupied cells in a chunk row share an
+// obstacle only when their material matches; unobserved gaps remain clear.
+[[nodiscard]] std::vector<Obstacle> occupiedVoxelObstacles(const SpatialWorld& world);
+[[nodiscard]] Obstacle obstacleForSurface(const SurfacePrimitive& surface);
 [[nodiscard]] bool validateSurface(const SurfacePrimitive& surface, std::string& reason);
 [[nodiscard]] bool validateManagedConfiguration(
     const SpatialWorld& world, std::string& reason);
 [[nodiscard]] World runtimeWorldForManagedConfiguration(
     const SpatialWorld& world);
 
+// Optional scratch shared by saves for one layout. WorldProjectStore::save
+// serializes access and always compares against the file under lock.
+class WorldSaveBuffer {
+public:
+    WorldSaveBuffer() = default;
+    // A partially assigned buffer could associate an old encoding with a
+    // new grid. Writers may share a handle, never copy the scratch state.
+    WorldSaveBuffer(const WorldSaveBuffer&) = delete;
+    WorldSaveBuffer& operator=(const WorldSaveBuffer&) = delete;
+
+private:
+    friend class WorldProjectStore;
+    VoxelGrid source_;
+    std::string bytes_;
+    std::uint64_t checksum_{};
+};
+
+// An editor tracks the last validated commit record for its own open layout.
+// A new token permits an explicit Save As. Further writes with that token
+// must still match the saved manifest, even on equal-revision undo branches.
+class WorldProjectVersion {
+private:
+    friend class WorldProjectStore;
+    std::string manifest_;
+};
+
 class WorldProjectStore {
 public:
     [[nodiscard]] static std::uint32_t schemaVersion(
         const std::filesystem::path& projectDirectory);
     static void save(const std::filesystem::path& projectDirectory,
-                     const WorldSnapshot& snapshot);
-    [[nodiscard]] static SpatialWorld load(const std::filesystem::path& projectDirectory);
+                     const WorldSnapshot& snapshot, WorldSaveBuffer* buffer = nullptr,
+                     WorldProjectVersion* version = nullptr);
+    [[nodiscard]] static SpatialWorld load(const std::filesystem::path& projectDirectory,
+                                           WorldProjectVersion* version = nullptr);
     static void importAsV3(
         const std::filesystem::path& sourceProjectDirectory,
         const std::filesystem::path& destinationProjectDirectory);

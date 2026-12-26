@@ -2,11 +2,14 @@
 
 #include "lumen/protocol.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace lumen {
@@ -27,6 +30,11 @@ struct PatchAssessment {
 
 [[nodiscard]] PatchAssessment assessPatch(
     const WorldPatchPacket& patch, const PatchPolicy& policy = {});
+// A depth pass carries the same evidence as a generic patch, but all its
+// replacements are already available in sorted grid order.
+[[nodiscard]] PatchAssessment assessVoxelPatch(
+    const WorldPatchPacket& evidence, const VoxelGrid& cells,
+    const SpatialWorld& current, const PatchPolicy& policy = {});
 [[nodiscard]] bool reconstructionEditAllowed(
     const WorldEdit& edit,
     const SpatialWorld& current,
@@ -47,6 +55,7 @@ struct SyntheticFrame {
     std::uint32_t width{};
     std::uint32_t height{};
     std::vector<std::uint8_t> rgb;
+    // Euclidean range along each +Z-forward calibrated ray, in meters.
     std::vector<float> depthM;
 };
 
@@ -60,22 +69,47 @@ public:
         std::uint32_t sampleHeight = 90);
 };
 
+// Sampling is in calibrated image coordinates. The CLI converts only these
+// ranges, while synthetic callers can still supply a dense depth image.
+struct DepthSampleGrid {
+    std::uint32_t stepX{};
+    std::uint32_t stepY{};
+    std::uint32_t columns{};
+    std::uint32_t rows{};
+    [[nodiscard]] std::size_t size() const { return static_cast<std::size_t>(columns) * rows; }
+};
+[[nodiscard]] DepthSampleGrid depthSampleGrid(std::uint32_t width, std::uint32_t height);
+
 class SparseTsdfFusion {
 public:
     explicit SparseTsdfFusion(
         double truncationDistanceM = 0.10,
         PrecisionLevel precision = PrecisionLevel::Base);
 
-    void integrate(
+    // Returns the number of sampled, in-range depth rays integrated. Empty or
+    // invalid depth frames contribute no reconstruction evidence.
+    std::size_t integrate(
         const SyntheticFrame& frame,
         const Pose& camera,
         const CameraIntrinsics& intrinsics,
         std::uint64_t observedRevision);
+    // Row-major ranges at depthSampleGrid(intrinsics.width, intrinsics.height).
+    // Calibration and the original image dimensions are unchanged.
+    std::size_t integrateSamples(
+        std::span<const float> ranges,
+        const Pose& camera,
+        const CameraIntrinsics& intrinsics,
+        std::uint64_t observedRevision);
     void clear();
-    [[nodiscard]] std::map<VoxelKey, VoxelCell> voxels() const;
+    [[nodiscard]] VoxelGrid voxels() const;
     [[nodiscard]] std::vector<WorldEdit> edits() const;
 
 private:
+    enum class Layout { Dense, Sampled };
+    std::size_t integrateRanges(
+        std::span<const float> ranges, Layout layout, const Pose& camera,
+        const CameraIntrinsics& intrinsics, std::uint64_t observedRevision);
+
     struct Accumulator {
         double tsdfSum{};
         std::uint32_t samples{};
@@ -85,7 +119,22 @@ private:
 
     double truncationDistanceM_{};
     PrecisionLevel precision_{PrecisionLevel::Base};
-    std::map<VoxelKey, Accumulator> accumulators_;
+    struct VoxelHash {
+        std::size_t operator()(const VoxelKey& key) const noexcept {
+            std::size_t hash{};
+            const auto add = [&hash](std::size_t value) {
+                hash ^= value + 0x9e3779b9U + (hash << 6U) + (hash >> 2U);
+            };
+            add(std::hash<std::int64_t>{}(key.chunk.x));
+            add(std::hash<std::int64_t>{}(key.chunk.y));
+            add(std::hash<std::int64_t>{}(key.chunk.z));
+            add(static_cast<std::size_t>(key.chunk.precision));
+            add(key.localIndex);
+            return hash;
+        }
+    };
+    // Samples still accumulate in input order; voxels() publishes key order.
+    std::unordered_map<VoxelKey, Accumulator, VoxelHash> accumulators_;
 };
 
 class ReconstructionCoordinator {
@@ -102,7 +151,9 @@ private:
     IWorldStore& store_;
     PatchPolicy policy_;
     std::map<std::string, WorldPatchPacket> pending_;
-    std::vector<std::uint64_t> automaticRevisions_;
+    // The editor can undo, redo or branch independently of this coordinator.
+    // Check snapshot identity because different branches reuse revision numbers.
+    std::map<std::uint64_t, std::weak_ptr<const SpatialWorld>> automaticWorlds_;
 };
 
 class SimulatedReconstructionWorker final : public IReconstructionWorker {

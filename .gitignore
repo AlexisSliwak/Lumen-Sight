@@ -3,9 +3,13 @@
 /build-*/
 /vcpkg_installed/
 /work/
+/.runtime/
+/.vcpkg-cache/
+/.vcpkg/
 /.cache/
 /node_modules/
 /dist/
+/e2e-dist/
 **/node_modules/
 **/dist/
 *.trace.jsonl
@@ -27,9 +31,18 @@
 *.depth
 
 # Mobile build products
+# Ignore caches left by pre-migration checkouts as well.
 /mobile/.dart_tool/
-/mobile/build/
 /mobile/.flutter-plugins*
+/mobile/build/
+/mobile/coverage/
+/mobile/vendor/bundle/
+/mobile/ios/Pods/
+/mobile/ios/build/
+/mobile/android/.gradle/
+/mobile/android/build/
+/mobile/android/app/build/
+/mobile/android/local.properties
 
 # Editor and OS noise
 .DS_Store
@@ -46,3 +59,6 @@ Thumbs.db
 *.key
 credentials.json
 /e2e/rollout/.runtime/
+
+# Local codebase audit findings
+/.audits/

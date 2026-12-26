@@ -1,0 +1,648 @@
+import {Api, ApiError, ReceiptCleanupError, UnconfirmedChange, type AccountAction, type CommandKind} from './api';
+import {watch} from './live';
+import {Mapping} from './mapping';
+import type {PassSummary} from './spool';
+import {forgetPairing, pair, phoneFingerprint} from './pairing';
+import {credentialsFor, randomId, type Platform} from './platform';
+import {observeFreshness, type Home, type Runtime} from './models';
+import {coordinatorEndpoint, type Json} from './validation';
+export interface State {
+  session: 'loading' | 'signedOut' | 'totp' | 'ready';
+  homes: Home[];
+  homesLoaded: boolean;
+  home: Home | null;
+  runtime: Runtime | null;
+  busy: boolean;
+  signOutPending: boolean;
+  error: string | null;
+  commandStatus: string | null;
+  needsRefresh: boolean;
+  live: string;
+}
+export function propertyNeedsRefresh(state: State): boolean {
+  return state.needsRefresh || (!!state.runtime && state.live !== 'Live' && state.live !== 'Connecting');
+}
+export class Controller {
+  private state: State = {
+    session: 'loading',
+    homes: [],
+    homesLoaded: false,
+    home: null,
+    runtime: null,
+    busy: false,
+    signOutPending: false,
+    error: null,
+    commandStatus: null,
+    needsRefresh: false,
+    live: 'Stopped',
+  };
+  private listeners = new Set<() => void>();
+  private generation = 0;
+  private sessionGeneration = 0;
+  private accountEpoch = 0;
+  private operation = 0;
+  private signingOut?: Promise<void>;
+  private challenge: string | null = null;
+  private stopLive?: () => void;
+  private disposed = false;
+  private foreground = true;
+  private foregroundRefreshPending = false;
+  private freshnessTimer?: ReturnType<typeof setTimeout>;
+  private legacyOrigin: string;
+  api: Api;
+  mapping: Mapping;
+  constructor(
+    private native: Platform,
+    origin: string,
+  ) {
+    const credentials = credentialsFor(native);
+    this.api = new Api(origin, credentials, () => randomId(native), undefined, native);
+    this.legacyOrigin = this.api.origin;
+    this.mapping = new Mapping(native, credentials, () => this.publish({}));
+  }
+  private async useCoordinator(origin: string): Promise<void> {
+    const scope = origin === this.legacyOrigin ? undefined : origin;
+    if (origin === this.api.origin && scope === this.mapping.coordinator) return;
+    await this.mapping.dispose();
+    const credentials = this.api.credentials;
+    this.api = new Api(origin, credentials, () => randomId(this.native), undefined, this.native);
+    this.mapping = new Mapping(this.native, credentials, () => this.publish({}), undefined, scope, this.mapping.spool);
+  }
+  async changeCoordinator(address: string): Promise<boolean> {
+    let confirmed = false;
+    await this.run(async () => {
+      if (this.state.session !== 'signedOut' || await this.api.restore())
+        throw new Error('Sign out before switching coordinators.');
+      const origin = coordinatorEndpoint(address);
+      if (new URL(origin).hostname.endsWith('.invalid'))
+        throw new Error('Enter your own HTTPS coordinator address.');
+      if (origin !== this.api.origin) {
+        await this.api.credentials.write('lumen_coordinator', origin);
+        await this.useCoordinator(origin);
+        this.publish({homes: [], homesLoaded: false, home: null, runtime: null});
+      }
+      confirmed = true;
+    });
+    return confirmed;
+  }
+  getSnapshot = (): State => this.state;
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+  private publish(patch: Partial<State>): void {
+    if (this.disposed) return;
+    this.state = {...this.state, ...patch};
+    this.listeners.forEach((listener) => listener());
+  }
+  private async run(operation: () => Promise<void>): Promise<void> {
+    if (
+      this.state.busy || this.state.signOutPending || this.disposed || this.signingOut
+    ) return;
+    const generation = this.generation,
+      operationId = ++this.operation;
+    this.publish({busy: true, error: null});
+    try {
+      await operation();
+    } catch (error) {
+      if (generation === this.generation)
+        this.publish({
+          error: error instanceof Error ? error.message : 'Operation failed.',
+        });
+    } finally {
+      if (operationId === this.operation) {
+        this.publish({busy: false});
+        if (this.foregroundRefreshPending && this.foreground) {
+          this.foregroundRefreshPending = false;
+          void this.refresh();
+        }
+      }
+    }
+  }
+  async initialize(): Promise<void> {
+    const session = this.sessionGeneration;
+    await this.run(async () => {
+      const credentials = this.api.credentials;
+      const saved = await credentials.read('lumen_coordinator');
+      const original = await credentials.read('lumen_original_coordinator');
+      // Bind pre-upgrade home-only pairings and journals once. A later app
+      // update with a different default must never inherit those uploads.
+      const legacy = original ?? await credentials.read('lumen_session_endpoint') ?? this.api.origin;
+      if (session !== this.sessionGeneration || this.disposed) return;
+      this.legacyOrigin = coordinatorEndpoint(legacy);
+      if (!original) await credentials.write('lumen_original_coordinator', this.legacyOrigin);
+      if (session !== this.sessionGeneration || this.disposed) return;
+      await this.useCoordinator(saved ? coordinatorEndpoint(saved) : this.api.origin);
+      if (session !== this.sessionGeneration || this.disposed) return;
+      const restored = await this.api.restore();
+      if (session !== this.sessionGeneration || this.disposed) return;
+      if (restored) {
+        // Keep sign-out reachable when a coordinator is temporarily unavailable.
+        this.publish({session: 'ready'});
+        await this.loadHomes();
+      } else this.publish({session: 'signedOut'});
+    });
+    if (session === this.sessionGeneration && this.state.session === 'loading')
+      this.publish({session: 'signedOut'});
+  }
+  login(email: string, password: string): Promise<void> {
+    return this.run(async () => {
+      const session = this.sessionGeneration;
+      if (new URL(this.api.origin).hostname.endsWith('.invalid'))
+        throw new Error('Connect your HTTPS coordinator before signing in.');
+      const challenge = await this.api.login(email, password);
+      if (session !== this.sessionGeneration || this.disposed) return;
+      this.challenge = challenge;
+      if (challenge) this.publish({session: 'totp'});
+      else {
+        this.publish({session: 'ready'});
+        await this.loadHomes();
+      }
+    });
+  }
+  totp(code: string): Promise<void> {
+    return this.run(async () => {
+      const session = this.sessionGeneration,
+        challenge = this.challenge;
+      if (!challenge) return;
+      try {
+        await this.api.totp(challenge, code);
+      } catch (error) {
+        if (session !== this.sessionGeneration || this.disposed) return;
+        if (error instanceof ApiError && error.code === 'invalid_totp_challenge') {
+          this.challenge = null;
+          this.publish({session: 'signedOut'});
+        } else if (error instanceof ApiError && error.code === 'invalid_credentials') {
+          throw new Error('Check your authenticator or recovery code and try again.');
+        }
+        throw error;
+      }
+      if (session !== this.sessionGeneration || this.disposed) return;
+      this.challenge = null;
+      this.publish({session: 'ready'});
+      await this.loadHomes();
+    });
+  }
+  /** Only authenticated coordinator responses can invalidate the phone session. */
+  private async authenticated<T>(request: Promise<T>): Promise<T> {
+    const session = this.sessionGeneration;
+    try {
+      return await request;
+    } catch (error) {
+      if (session === this.sessionGeneration && error instanceof ApiError && error.sessionRejected)
+        await this.endSession(true, error.message);
+      throw error;
+    }
+  }
+  /** Keep private responses inside the session and foreground that requested them. */
+  accountAction<T>(operation: (api: Api, action: AccountAction) => Promise<T>, accept: (value: T) => void): Promise<void> {
+    return this.run(async () => {
+      if (this.state.session !== 'ready' || !this.foreground) return;
+      const session = this.sessionGeneration;
+      const epoch = this.accountEpoch;
+      const action: AccountAction = {
+        current: () => !this.disposed && this.foreground && epoch === this.accountEpoch && session === this.sessionGeneration,
+      };
+      try {
+        const value = await this.authenticated(operation(this.api, action));
+        if (!action.current()) return;
+        accept(value);
+        await action.delivered?.();
+      } catch (error) {
+        if (action.current()) throw error;
+      }
+    });
+  }
+  deleteAccount(review: string, email: string, password: string, code: string): Promise<void> {
+    return this.run(async () => {
+      if (this.state.session !== 'ready' || !this.foreground) return;
+      if (this.mapping.active) throw new Error('Finish or cancel the mapping pass before deleting your account.');
+      const session = this.sessionGeneration;
+      await this.authenticated(this.api.deleteAccount(review, email, password, code));
+      if (session === this.sessionGeneration) await this.endSession(true);
+    });
+  }
+  logout(): Promise<void> {
+    return this.endSession(false);
+  }
+  private endSession(alreadyRevoked: boolean, reason: string | null = null): Promise<void> {
+    if (this.signingOut) return this.signingOut;
+    if (this.disposed) return Promise.resolve();
+    ++this.generation;
+    ++this.sessionGeneration;
+    ++this.operation;
+    this.foregroundRefreshPending = false;
+    this.challenge = null;
+    this.stopLive?.();
+    this.stopLive = undefined;
+    clearTimeout(this.freshnessTimer);
+    this.publish({
+      session: 'signedOut',
+      busy: true,
+      signOutPending: true,
+      home: null,
+      runtime: null,
+      homes: [],
+      homesLoaded: false,
+      live: 'Stopped',
+      error: reason,
+      commandStatus: null,
+      needsRefresh: false,
+    });
+    this.signingOut = (async () => {
+      // Invalidate authentication immediately, even when native camera shutdown is pending.
+      const outcomes = await Promise.allSettled([
+        this.mapping.select(null),
+        this.api.logout(alreadyRevoked),
+      ]);
+      const pending = outcomes.some((outcome) => outcome.status === 'rejected');
+      this.publish({
+        signOutPending: pending,
+        error: pending
+          ? 'Sign-out cleanup is incomplete. Retry sign out before sharing this device.'
+          : outcomes[1].status === 'fulfilled' && !outcomes[1].value
+            ? 'Signed out on this device. Server sign-out could not be confirmed.'
+            : reason,
+      });
+    })().finally(() => {
+      this.signingOut = undefined;
+      this.publish({busy: false});
+    });
+    return this.signingOut;
+  }
+  async confirm(
+    ask: () => Promise<boolean>,
+    action: () => Promise<void>,
+    capture = false,
+    stillCurrent: (value: Runtime | null) => boolean = () => true,
+  ): Promise<void> {
+    if (this.disposed || this.signingOut || this.state.signOutPending) return;
+    const generation = this.generation,
+      epoch = this.accountEpoch,
+      captureId = this.mapping.active,
+      {home, runtime} = this.state;
+    if (!(await ask()) || generation !== this.generation || epoch !== this.accountEpoch || this.disposed ||
+        this.signingOut || this.state.signOutPending || !this.foreground) return;
+    const current = this.state.runtime;
+    if (capture && (!home || !this.mapping.capturing(home.id) || captureId !== this.mapping.active)) return;
+    if (home?.id !== this.state.home?.id || home?.role !== this.state.home?.role ||
+        (!capture && (runtime?.worldRevision !== current?.worldRevision ||
+          runtime?.configRevision !== current?.configRevision || !stillCurrent(current)))) {
+      this.publish({error: 'This property changed. Review the current settings and confirm again.'});
+      return;
+    }
+    await action();
+  }
+  private async loadHomes(): Promise<void> {
+    const generation = this.generation;
+    let homes: Home[];
+    try {
+      homes = await this.authenticated(this.api.homes());
+    } catch (error) {
+      if (generation === this.generation) this.publish({homesLoaded: false});
+      throw error;
+    }
+    if (generation !== this.generation) return;
+    this.publish({homes, homesLoaded: true});
+    const saved = await this.api.credentials.read('lumen_selected_home_id');
+    if (generation !== this.generation) return;
+    const home = homes.find((h) => h.id === saved);
+    if (home) await this.select(home);
+  }
+  async select(home: Home | null): Promise<void> {
+    if (this.disposed || this.signingOut || this.state.signOutPending) return;
+    const generation = ++this.generation;
+    this.stopLive?.();
+    this.stopLive = undefined;
+    clearTimeout(this.freshnessTimer);
+    const selection = this.mapping.select(home && home.role !== 'viewer' ? home.id : null);
+    this.publish({home, runtime: null, live: home ? 'Connecting' : 'Stopped', error: null,
+      commandStatus: null, needsRefresh: false});
+    try {
+      try {
+        await selection;
+      } catch {
+        if (generation === this.generation && !this.mapping.shutdownError)
+          this.mapping.detail = 'Mapping recovery is unavailable. Encrypted frames have been preserved.';
+      }
+      if (generation !== this.generation) return;
+      if (!home) {
+        await this.api.credentials.delete('lumen_selected_home_id');
+        return;
+      }
+      await this.api.credentials.write('lumen_selected_home_id', home.id);
+      if (generation !== this.generation) return;
+      await this.loadRuntime(home.id, generation);
+    } catch {
+      if (generation === this.generation)
+        this.publish({
+          error:
+            'Property could not be loaded. Check the connection and retry.',
+        });
+    }
+  }
+  private async removeProperty(home: string): Promise<void> {
+    ++this.accountEpoch;
+    const clearing = this.select(null);
+    this.publish({
+      homes: this.state.homes.filter(item => item.id !== home),
+      error: 'This property is no longer available. Refresh properties or check your access with the Owner.',
+    });
+    await clearing;
+  }
+  private async loadRuntime(home: string, generation: number): Promise<void> {
+    let runtime: Runtime;
+    try {
+      runtime = await this.authenticated(this.api.runtime(home));
+    } catch (error) {
+      if (generation === this.generation && !this.disposed && error instanceof ApiError && error.propertyRejected)
+        await this.removeProperty(home);
+      throw error;
+    }
+    if (generation !== this.generation || this.disposed) return;
+    this.apply(runtime);
+    if (this.foreground && propertyNeedsRefresh(this.state))
+      this.publish({needsRefresh: false, live: 'Connecting'});
+    // Live events can advance the displayed snapshot while the request is pending.
+    const latest = this.state.runtime;
+    if (!latest) return;
+    this.stopLive?.();
+    if (this.foreground) {
+      this.foregroundRefreshPending = false;
+      this.stopLive = watch(
+        this.api,
+        latest,
+        (value) => {
+          if (generation === this.generation && this.foreground)
+            this.apply(value);
+        },
+        (live) => {
+          if (generation !== this.generation || !this.foreground) return;
+          // A reconnect attempt alone does not restore a lost subscription.
+          if (live === 'Connecting' && propertyNeedsRefresh(this.state)) return;
+          this.publish({live});
+        },
+        (error) => {
+          if (generation !== this.generation || !this.foreground || this.disposed) return;
+          if (error.sessionRejected) void this.endSession(true, error.message);
+          else if (error.propertyRejected) void this.removeProperty(home);
+        },
+      );
+    }
+  }
+  private apply(runtime: Runtime): void {
+    const old = this.state.runtime;
+    if (this.state.home?.id !== runtime.homeId) return;
+    if (old && (runtime.eventSequence < old.eventSequence ||
+        runtime.worldRevision < old.worldRevision || runtime.configRevision < old.configRevision)) {
+      // A live frame can overtake the HTTP role check. Keep the newer observations
+      // but honor a restriction immediately. A stale response cannot raise access.
+      const rank = {viewer: 0, manager: 1, owner: 2};
+      if (!runtime.home || rank[runtime.home.role] >= rank[this.state.home.role]) return;
+      runtime = {...old, home: {...this.state.home, role: runtime.home.role}};
+    }
+    clearTimeout(this.freshnessTimer);
+    const now = Date.now();
+    const observed = observeFreshness(runtime, now);
+    if (this.foreground && observed.nextAt !== undefined) {
+      const generation = this.generation;
+      this.freshnessTimer = setTimeout(() => {
+        if (generation === this.generation && this.foreground && this.state.runtime && !this.disposed)
+          this.apply(this.state.runtime);
+      }, Math.max(1, observed.nextAt - now));
+    }
+    const summary = runtime.home;
+    if (summary && summary.role !== this.state.home.role) {
+      ++this.accountEpoch;
+      if (summary.role === 'viewer' || this.state.home.role === 'viewer') {
+        const generation = this.generation;
+        void this.mapping.select(summary.role === 'viewer' ? null : summary.id).catch(() => {
+          if (generation === this.generation && !this.mapping.shutdownError)
+            this.publish({error: 'Mapping could not change access. Check camera status and reopen the property.'});
+        });
+      }
+    }
+    this.publish({runtime: observed.runtime,
+      ...(summary && summary !== this.state.home
+        ? {home: summary, homes: this.state.homes.map(item => item.id === summary.id ? summary : item)}
+        : {}),
+    });
+  }
+  refresh(): Promise<void> {
+    return this.run(async () => {
+      const home = this.state.home;
+      if (home) await this.loadRuntime(home.id, this.generation);
+      else await this.loadHomes();
+    });
+  }
+  command(
+    kind: CommandKind,
+    id: string,
+    body: Json,
+  ): Promise<void> {
+    return this.run(async () => {
+      const {home, runtime} = this.state,
+        generation = this.generation;
+      if (!this.foreground || propertyNeedsRefresh(this.state))
+        throw new Error('Refresh this property before sending another request.');
+      this.publish({commandStatus: null});
+      if (
+        !home ||
+        !runtime ||
+        home.role === 'viewer' ||
+        ((kind === 'lifecycle' || kind === 'cloud') && home.role !== 'owner')
+      )
+        throw new Error('This operation is not permitted.');
+      if (
+        kind === 'classification' &&
+        body.inferred_occupancy_eligible === true &&
+        home.role !== 'owner'
+      )
+        throw new Error(
+          'Only the Owner can enable inferred outdoor occupancy.',
+        );
+      const section = kind === 'occupancy' ? runtime.sections.find(item => item.id === id) : undefined;
+      if (kind === 'occupancy' && (!section || typeof body.count !== 'number' ||
+          !Number.isSafeInteger(body.count) || body.count < 0 || body.count > 10_000))
+        throw new Error('Select a current section and enter a whole number from 0 to 10,000.');
+      let uncertain = false, cleanup = '';
+      try {
+        await this.authenticated(this.api.mutation(home.id, kind, id, kind === 'occupancy'
+          ? {count: body.count} : {...body, expected_config_revision: runtime.configRevision}));
+      } catch (error) {
+        if (error instanceof UnconfirmedChange) uncertain = true;
+        else if (error instanceof ReceiptCleanupError) cleanup = error.message;
+        else {
+          // Recheck stale configuration or reduced access without replaying the write.
+          if (generation === this.generation && error instanceof ApiError && (error.propertyRejected || error.status === 409)) {
+            try {
+              await this.loadRuntime(home.id, generation);
+            } catch {
+              if (generation === this.generation)
+                this.publish({needsRefresh: true, error: 'The request was rejected. Refresh this property to check access and configuration.'});
+              return;
+            }
+            if (error.code === 'revision_conflict')
+              throw new Error('This property changed. Review its latest configuration and confirm again.');
+          }
+          throw error;
+        }
+      }
+      if (generation !== this.generation || this.disposed) return;
+      if (!uncertain) this.publish({commandStatus: section
+        ? `Queued correction for ${section.name} to ${body.count}. Check the next controller report.`
+        : 'Request accepted. Check reported state for confirmation.', error: cleanup || null});
+      try {
+        await this.loadRuntime(home.id, generation);
+      } catch {
+        if (generation === this.generation)
+          this.publish({needsRefresh: true, error: (uncertain ? 'Could not confirm this change. ' : cleanup && cleanup + ' ') +
+            'The latest state is unavailable. Refresh this property before sending another request.'});
+        return;
+      }
+      if (uncertain && generation === this.generation && !this.disposed) {
+        const latest = this.state.runtime;
+        // A matching reading is useful evidence, never proof of this write or physical actuation.
+        const matches = latest && (
+          kind === 'occupancy' ? latest.sections.some(s => s.id === id && s.count === body.count) :
+          kind === 'lifecycle' ? latest.lifecycle === body.lifecycle :
+          kind === 'cloud' ? latest.cameras.some(c => c.id === id && c.cloudEnabled === body.enabled) :
+          latest.lights.some(light => light.id === id && (kind === 'mode' ? light.mode === body.mode :
+            light.classification === body.classification && light.inferred === body.inferred_occupancy_eligible))
+        );
+        this.publish(matches
+          ? {commandStatus: 'The latest reading matches your request. Its receipt is unconfirmed.'}
+          : {error: 'Could not confirm this change. The latest reading differs. Review it before trying again.'});
+      }
+    });
+  }
+  forgetPairing(): Promise<void> {
+    return this.run(async () => {
+      const {home} = this.state;
+      if (!home || home.role === 'viewer' || !this.foreground)
+        throw new Error('Select a property you can configure.');
+      await this.mapping.replacePairing(home.id, current => forgetPairing(
+        this.native, this.api.credentials, home.id, () => this.foreground && current(), this.mapping.coordinator,
+      ), 'forget');
+    });
+  }
+  phoneFingerprint(): Promise<string | null> {
+    return phoneFingerprint(this.native, this.api.credentials);
+  }
+  pair(
+    address: string,
+    code: string,
+    confirm: (fingerprint: string) => Promise<boolean>,
+  ): Promise<void> {
+    return this.run(async () => {
+      const home = this.state.home,
+        generation = this.generation;
+      if (!home || home.role === 'viewer')
+        throw new Error('Select a property you can configure.');
+      await this.mapping.replacePairing(home.id, current => pair(
+        this.native,
+        this.api.credentials,
+        home.id,
+        address,
+        code,
+        confirm,
+        () => generation === this.generation && !this.disposed && this.foreground && current(),
+        undefined,
+        this.mapping.coordinator,
+      ));
+    });
+  }
+  async retryCameraStop(): Promise<void> {
+    if (!this.mapping.shutdownError || this.disposed || this.state.signOutPending) return;
+    const generation = this.generation;
+    const {home} = this.state;
+    try {
+      // Allow cleanup even when the original home or role is no longer available.
+      await this.mapping.select(home && home.role !== 'viewer' ? home.id : null);
+    } catch {
+      if (generation === this.generation && !this.mapping.active)
+        this.publish({error: 'Camera stopped. Check storage and reopen the property to recover saved frames.'});
+    }
+  }
+  capture(action: 'start' | 'finish' | 'cancel' | 'sync'): Promise<void> {
+    if (this.disposed || this.signingOut) return Promise.resolve();
+    if (
+      action === 'cancel' &&
+      this.state.home &&
+      this.state.home.role !== 'viewer'
+    ) {
+      const generation = this.generation;
+      return this.mapping.cancel(this.state.home.id).catch(() => {
+        if (generation === this.generation)
+          this.publish({
+            error: this.mapping.active ? 'Capture cancellation failed. Retry to release the camera.'
+              : 'The pass was not deleted. Check storage and retry Discard saved pass.',
+          });
+      });
+    }
+    return this.run(async () => {
+      const home = this.state.home;
+      if (!home || home.role === 'viewer')
+        throw new Error('Select a property you can configure.');
+      if (action === 'start') {
+        if (!this.foreground)
+          throw new Error('Return to the app before starting capture.');
+        await this.mapping.start(home.id);
+      } else await this.mapping[action]();
+    });
+  }
+  mark(position: [number, number, number], revision: number): Promise<void> {
+    return this.run(async () => {
+      const {home} = this.state;
+      if (!home || home.role === 'viewer' || !this.foreground)
+        throw new Error('Return to an active mapping pass first.');
+      const latest = this.mapping.status?.worldRevision ?? this.state.runtime?.worldRevision;
+      if (latest !== revision) throw new Error('The base world changed. Review the survey coordinates.');
+      this.mapping.mark(home.id, {position_m: position, world_revision: revision});
+    });
+  }
+  discardSavedPass(pass: PassSummary, report: (detail: string) => void): Promise<void> {
+    return this.run(async () => {
+      const epoch = this.accountEpoch, mapping = this.mapping;
+      const current = () => !this.disposed && this.foreground && epoch === this.accountEpoch && this.mapping === mapping;
+      const detail = await mapping.discardSavedPass(pass, current);
+      if (current()) report(detail);
+    });
+  }
+  resolvePass(captureId: string, action: 'apply' | 'discard' | 'finish', digest?: string): Promise<void> {
+    return this.run(async () => {
+      const {home} = this.state;
+      if (!home || home.role === 'viewer' || !this.foreground)
+        throw new Error('Select a property you can configure.');
+      await this.mapping.resolvePass(home.id, captureId, action, digest);
+    });
+  }
+  async setForeground(active: boolean): Promise<void> {
+    if (this.disposed) return;
+    this.foreground = active;
+    if (active && this.state.runtime) this.apply(this.state.runtime);
+    if (!active) {
+      ++this.accountEpoch;
+      this.foregroundRefreshPending = false;
+      this.stopLive?.();
+      this.stopLive = undefined;
+      clearTimeout(this.freshnessTimer);
+      this.publish({live: 'Paused in background'});
+      await this.mapping.background();
+    } else if (this.state.session === 'ready' || this.state.home) {
+      if (this.state.busy) this.foregroundRefreshPending = true;
+      else await this.refresh();
+    }
+  }
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    this.foregroundRefreshPending = false;
+    ++this.generation;
+    ++this.sessionGeneration;
+    ++this.operation;
+    this.stopLive?.();
+    clearTimeout(this.freshnessTimer);
+    this.listeners.clear();
+    await this.mapping.dispose();
+  }
+}

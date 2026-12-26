@@ -38,16 +38,22 @@ project(lumen_sight
 
 # The package version stays numeric for native tools. The running app and its
 # update service share the complete release identity, including Nightly builds.
-set(LUMEN_RELEASE_VERSION "${PROJECT_VERSION}" CACHE STRING "Published desktop version")
-if(NOT LUMEN_RELEASE_VERSION STREQUAL PROJECT_VERSION)
-    string(REGEX REPLACE "-nightly[.][0-9]+[.][1-9][0-9]*$" "" LUMEN_BASE_VERSION "${LUMEN_RELEASE_VERSION}")
-    if(NOT LUMEN_BASE_VERSION STREQUAL PROJECT_VERSION)
+set(LUMEN_RELEASE_VERSION "" CACHE STRING "Published desktop version (defaults to package.json)")
+if(LUMEN_RELEASE_VERSION STREQUAL "")
+    set(LUMEN_RELEASE_VERSION "${PROJECT_VERSION}")
+elseif(NOT LUMEN_RELEASE_VERSION STREQUAL PROJECT_VERSION)
+    string(REGEX MATCH "^([0-9]+[.][0-9]+[.][0-9]+)-nightly[.]([0-9]+)[.][1-9][0-9]*$"
+        LUMEN_NIGHTLY_VERSION "${LUMEN_RELEASE_VERSION}")
+    string(LENGTH "${CMAKE_MATCH_2}" LUMEN_TIMESTAMP_LENGTH)
+    if(NOT LUMEN_NIGHTLY_VERSION OR NOT CMAKE_MATCH_1 STREQUAL PROJECT_VERSION
+       OR NOT LUMEN_TIMESTAMP_LENGTH EQUAL 12)
         message(FATAL_ERROR "The release identifier must match package.json, optionally with a Nightly suffix.")
     endif()
 endif()
 
 option(LUMEN_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(LUMEN_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+option(LUMEN_EDGE_TOOLS_ONLY "Configure only the controller image's native tools" OFF)
 option(
     LUMEN_BUILD_GRAPHICAL_EDITOR
     "Build the SDL3/Vulkan graphical editor when its dependencies are available"
@@ -84,6 +90,7 @@ function(lumen_target target)
     target_include_directories(${target} PUBLIC include)
     target_compile_features(${target} PUBLIC cxx_std_20)
     if(WIN32)
+        # Third-party headers (including curl) can include windows.h first.
         target_compile_definitions(${target} PRIVATE NOMINMAX)
     endif()
     if(MSVC)
@@ -122,7 +129,7 @@ endfunction()
 add_library(lumen_core src/engine.cpp)
 lumen_target(lumen_core)
 
-add_library(lumen_world src/world.cpp)
+add_library(lumen_world src/world.cpp src/voxel_grid.cpp)
 target_link_libraries(lumen_world PUBLIC lumen_core)
 lumen_target(lumen_world)
 
@@ -133,6 +140,26 @@ lumen_target(lumen_protocol)
 add_library(lumen_reconstruction src/reconstruction.cpp)
 target_link_libraries(lumen_reconstruction PUBLIC lumen_protocol)
 lumen_target(lumen_reconstruction)
+
+add_executable(lumen_edge_oracle src/edge_oracle_main.cpp)
+target_link_libraries(lumen_edge_oracle PRIVATE lumen_world lumen_core)
+lumen_target(lumen_edge_oracle)
+
+add_executable(lumen_reconstruct src/reconstruct_main.cpp)
+target_link_libraries(lumen_reconstruct PRIVATE lumen_reconstruction)
+lumen_target(lumen_reconstruct)
+
+# The controller image supplies only the sources of these two programs.
+# Never let its smaller source tree turn a full verification into a no-op.
+include(CTest)
+if(LUMEN_EDGE_TOOLS_ONLY)
+    if(BUILD_TESTING OR LUMEN_ENABLE_PACKAGING OR LUMEN_BUILD_GRAPHICAL_EDITOR
+       OR LUMEN_REQUIRE_GRAPHICAL_EDITOR OR LUMEN_REQUIRE_VULKAN_EDITOR)
+        message(FATAL_ERROR
+            "LUMEN_EDGE_TOOLS_ONLY requires testing, packaging and graphics to be disabled.")
+    endif()
+    return()
+endif()
 
 add_library(lumen_adapters src/adapters.cpp src/mobile_capture.cpp)
 target_link_libraries(lumen_adapters PUBLIC lumen_reconstruction)
@@ -168,16 +195,16 @@ target_link_libraries(lumen_visibility INTERFACE lumen_core lumen_world)
 add_library(lumen_sim_support src/scenario.cpp)
 target_link_libraries(lumen_sim_support PUBLIC
     lumen_visibility lumen_reconstruction lumen_adapters
-    lumen_editor_model lumen_editor_graphics)
+    lumen_editor_app lumen_editor_graphics)
 lumen_target(lumen_sim_support)
 
 add_executable(lumen_sim src/main.cpp)
 target_link_libraries(lumen_sim PRIVATE lumen_sim_support)
 lumen_target(lumen_sim)
 
-add_executable(lumen_edge_oracle src/edge_oracle_main.cpp)
-target_link_libraries(lumen_edge_oracle PRIVATE lumen_world lumen_core)
-lumen_target(lumen_edge_oracle)
+add_executable(lumen_editor src/editor_main.cpp)
+target_link_libraries(lumen_editor PRIVATE lumen_editor_model)
+lumen_target(lumen_editor)
 
 set(LUMEN_GRAPHICAL_EDITOR_AVAILABLE OFF)
 set(LUMEN_VULKAN_EDITOR_AVAILABLE OFF)
@@ -309,6 +336,9 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
             src/editor_sdl.cpp
             src/editor_widgets.cpp
             src/editor_workspace.cpp)
+        if(WIN32)
+            set_target_properties(lumen_editor_native PROPERTIES WIN32_EXECUTABLE TRUE)
+        endif()
         if(NOT LUMEN_ENABLE_PACKAGING)
             find_program(LUMEN_DESKTOP_DEV_NODE NAMES node node.exe)
             if(NOT LUMEN_DESKTOP_DEV_NODE)
@@ -317,19 +347,6 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
             target_compile_definitions(lumen_editor_native PRIVATE
                 LUMEN_DESKTOP_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
                 LUMEN_DESKTOP_DEV_NODE="${LUMEN_DESKTOP_DEV_NODE}")
-        endif()
-        if(WIN32)
-            set_target_properties(lumen_editor_native PROPERTIES WIN32_EXECUTABLE TRUE)
-            add_executable(lumen_session_dpapi src/session_dpapi_main.cpp)
-            target_link_libraries(lumen_session_dpapi PRIVATE crypt32)
-            lumen_target(lumen_session_dpapi)
-            add_dependencies(lumen_editor_native lumen_session_dpapi)
-        elseif(APPLE)
-            add_executable(lumen_session_keychain src/session_keychain_main.cpp)
-            target_link_libraries(lumen_session_keychain PRIVATE
-                "-framework Security" "-framework CoreFoundation")
-            lumen_target(lumen_session_keychain)
-            add_dependencies(lumen_editor_native lumen_session_keychain)
         endif()
         target_link_libraries(
             lumen_editor_native PRIVATE
@@ -427,10 +444,6 @@ if(LUMEN_BUILD_GRAPHICAL_EDITOR)
     endif()
 endif()
 
-add_executable(lumen_reconstruct src/reconstruct_main.cpp)
-target_link_libraries(lumen_reconstruct PRIVATE lumen_reconstruction)
-lumen_target(lumen_reconstruct)
-
 add_executable(lumen_mobile_sim src/mobile_sim_main.cpp)
 target_link_libraries(lumen_mobile_sim PRIVATE lumen_adapters)
 lumen_target(lumen_mobile_sim)
@@ -438,6 +451,7 @@ lumen_target(lumen_mobile_sim)
 add_custom_target(
     lumen_ready
     DEPENDS
+        lumen_editor
         lumen_mobile_sim
         lumen_reconstruct
         lumen_sim)
@@ -447,8 +461,24 @@ endif()
 if(TARGET lumen_editor_runtime_sync)
     add_dependencies(lumen_ready lumen_editor_runtime_sync)
 endif()
+if(WIN32)
+    add_executable(lumen_session_dpapi src/session_dpapi_main.cpp)
+    target_link_libraries(lumen_session_dpapi PRIVATE crypt32)
+    lumen_target(lumen_session_dpapi)
+    add_dependencies(lumen_ready lumen_session_dpapi)
+elseif(APPLE)
+    find_library(LUMEN_SECURITY_FRAMEWORK Security REQUIRED)
+    find_library(LUMEN_CORE_FOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
+    add_executable(lumen_session_keychain src/session_keychain_main.cpp)
+    target_link_libraries(lumen_session_keychain PRIVATE
+        "${LUMEN_SECURITY_FRAMEWORK}" "${LUMEN_CORE_FOUNDATION_FRAMEWORK}")
+    lumen_target(lumen_session_keychain)
+    add_dependencies(lumen_ready lumen_session_keychain)
+    if(TARGET lumen_editor_native)
+        add_dependencies(lumen_editor_native lumen_session_keychain)
+    endif()
+endif()
 
-include(CTest)
 if(BUILD_TESTING)
     set(LUMEN_TEST_CATALOG "")
 
@@ -489,6 +519,15 @@ if(BUILD_TESTING)
         DISPLAY "Core behavior"
         COMMAND lumen_unit_tests)
 
+    add_executable(lumen_scenario_parser_tests tests/scenario_parser_tests.cpp)
+    target_link_libraries(lumen_scenario_parser_tests PRIVATE lumen_sim_support)
+    lumen_target(lumen_scenario_parser_tests)
+    lumen_register_test(
+        NAME scenario_parser
+        SUITE unit
+        DISPLAY "Scenario input validation"
+        COMMAND lumen_scenario_parser_tests)
+
     add_executable(lumen_world_tests tests/world_tests.cpp)
     target_link_libraries(lumen_world_tests PRIVATE
         lumen_world lumen_reconstruction lumen_editor_model lumen_adapters)
@@ -498,6 +537,37 @@ if(BUILD_TESTING)
         SUITE world
         DISPLAY "World and editor behavior"
         COMMAND lumen_world_tests)
+
+    add_executable(lumen_world_exception_tests tests/world_exception_tests.cpp)
+    target_link_libraries(lumen_world_exception_tests PRIVATE
+        lumen_world lumen_editor_graphics)
+    if(MINGW)
+        # Intercept stream allocations too; a DLL-owned libstdc++ allocator
+        # would bypass the test executable's replacement operator new.
+        target_link_options(lumen_world_exception_tests PRIVATE
+            -static-libstdc++ -static-libgcc)
+    endif()
+    lumen_target(lumen_world_exception_tests)
+    lumen_register_test(
+        NAME world_exceptions
+        SUITE world
+        DISPLAY "World exception guarantees"
+        COMMAND lumen_world_exception_tests)
+
+    find_program(LUMEN_NODE_EXECUTABLE NAMES node node.exe)
+    if(LUMEN_NODE_EXECUTABLE)
+        add_executable(lumen_world_project_lock_probe tests/world_project_lock_probe.cpp)
+        target_link_libraries(lumen_world_project_lock_probe PRIVATE lumen_world)
+        lumen_target(lumen_world_project_lock_probe)
+        lumen_register_test(
+            NAME world_project_lock
+            SUITE world
+            DISPLAY "World project process exclusion and crash release"
+            COMMAND "${LUMEN_NODE_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/world_project_lock_integration.mjs"
+                "$<TARGET_FILE:lumen_world_project_lock_probe>")
+        set_tests_properties(world_project_lock PROPERTIES TIMEOUT 45)
+    endif()
 
     add_executable(
         lumen_reconstruct_cli_tests
@@ -513,17 +583,26 @@ if(BUILD_TESTING)
             lumen_reconstruct_cli_tests
             "$<TARGET_FILE:lumen_reconstruct>")
 
+    add_executable(lumen_edge_oracle_cli_tests tests/edge_oracle_cli_tests.cpp)
+    target_link_libraries(lumen_edge_oracle_cli_tests PRIVATE lumen_world)
+    lumen_target(lumen_edge_oracle_cli_tests)
+    lumen_register_test(
+        NAME edge_oracle_cli_smoke
+        SUITE smoke
+        DISPLAY "Real edge oracle readiness and lighting timing"
+        COMMAND lumen_edge_oracle_cli_tests "$<TARGET_FILE:lumen_edge_oracle>")
+
     add_executable(lumen_editor_startup_tests tests/editor_startup_tests.cpp)
     target_link_libraries(lumen_editor_startup_tests PRIVATE lumen_editor_app)
     lumen_target(lumen_editor_startup_tests)
     lumen_register_test(
-        NAME editor_smoke
+        NAME editor_startup
         SUITE smoke
         DISPLAY "Graphical editor startup and demo project"
         COMMAND lumen_editor_startup_tests)
 
     add_executable(lumen_editor_app_tests tests/editor_app_tests.cpp)
-    target_link_libraries(lumen_editor_app_tests PRIVATE lumen_editor_app)
+    target_link_libraries(lumen_editor_app_tests PRIVATE lumen_editor_app lumen_editor_renderer)
     lumen_target(lumen_editor_app_tests)
     lumen_register_test(
         NAME editor_app
@@ -564,6 +643,33 @@ if(BUILD_TESTING)
         DISPLAY "Renderer batching and unavailable-backend contract"
         COMMAND lumen_editor_renderer_tests)
 
+    if(TARGET SDL3::SDL3 AND TARGET lumen_editor_native)
+        add_executable(lumen_editor_process_tests tests/editor_process_tests.cpp)
+        target_link_libraries(lumen_editor_process_tests PRIVATE SDL3::SDL3)
+        lumen_target(lumen_editor_process_tests)
+        lumen_register_test(
+            NAME editor_process
+            SUITE editor
+            DISPLAY "Bounded native editor subprocess responses"
+            COMMAND lumen_editor_process_tests)
+        set_tests_properties(editor_process PROPERTIES TIMEOUT 30)
+    endif()
+
+    if(TARGET lumen_session_keychain)
+        find_program(LUMEN_NODE_EXECUTABLE NAMES node)
+        if(LUMEN_NODE_EXECUTABLE)
+            lumen_register_test(
+                NAME session_keychain
+                SUITE editor
+                DISPLAY "Binary macOS Keychain session round trip"
+                COMMAND
+                    "${LUMEN_NODE_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/session_keychain_integration.mjs"
+                    "$<TARGET_FILE:lumen_session_keychain>")
+            set_tests_properties(session_keychain PROPERTIES TIMEOUT 60)
+        endif()
+    endif()
+
     if(TARGET lumen_editor_live_transport)
         add_executable(
             lumen_editor_live_transport_tests
@@ -581,6 +687,15 @@ if(BUILD_TESTING)
             COMMAND lumen_editor_live_transport_tests)
         find_program(LUMEN_NODE_EXECUTABLE NAMES node node.exe)
         if(LUMEN_NODE_EXECUTABLE)
+            lumen_register_test(
+                NAME editor_session_lock
+                SUITE editor
+                DISPLAY "Native protected session lock recovery"
+                COMMAND
+                    "${LUMEN_NODE_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_session_lock_integration.mjs"
+                    "$<TARGET_FILE:lumen_editor_live_transport_tests>")
+            set_tests_properties(editor_session_lock PROPERTIES TIMEOUT 20)
             lumen_register_test(
                 NAME editor_live_websocket
                 SUITE editor
@@ -608,9 +723,10 @@ if(BUILD_TESTING)
                             "${LUMEN_NODE_EXECUTABLE}"
                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_editor_local_world_integration.mjs"
                             "$<TARGET_FILE:lumen_editor_native>"
-                            "$<TARGET_FILE:lumen_editor_startup_tests>"
+                            "$<TARGET_FILE:lumen_editor>"
                             "${LUMEN_OPENSSL_EXECUTABLE}"
-                            "${LUMEN_TAR_EXECUTABLE}")
+                            "${LUMEN_TAR_EXECUTABLE}"
+                            "$<TARGET_FILE:lumen_session_dpapi>")
                     set_tests_properties(
                         native_editor_local_world
                         PROPERTIES TIMEOUT 45)
@@ -619,6 +735,11 @@ if(BUILD_TESTING)
         endif()
     endif()
 
+    lumen_register_test(
+        NAME editor_smoke
+        SUITE smoke
+        DISPLAY "Portable editor startup"
+        COMMAND lumen_editor --snapshot)
     if(WIN32 AND TARGET lumen_editor_native)
         lumen_register_test(
             NAME native_editor_runtime_smoke
@@ -656,7 +777,13 @@ if(BUILD_TESTING)
         "13_blind_occupancy|Blind-section occupancy counting"
         "14_outdoor_property|Outdoor property lighting policy"
         "15_reconstruction_protection|Protected reconstruction edits"
-        "16_managed_editor_authoring|Managed editor schema authoring")
+        "16_managed_editor_authoring|Managed editor schema authoring"
+        "17_deadline_numeric_bounds|Deadline numeric bounds"
+        "18_fixture_mapping_union|Fixture mapping union"
+        "19_eye_visibility|Eye-origin reachability and direction"
+        "20_sight_apertures|Narrow openings and blocker evidence"
+        "21_sight_uncertainty|Uncertain sight and bounded hold"
+        "22_zone_posture|Delay policy for clear witnesses only")
     foreach(scenario_entry IN LISTS LUMEN_SCENARIOS)
         string(REPLACE "|" ";" scenario_fields "${scenario_entry}")
         list(GET scenario_fields 0 scenario)
@@ -680,8 +807,18 @@ if(BUILD_TESTING)
             lumen_editor_graphics_tests
             lumen_editor_renderer_tests
             lumen_reconstruct_cli_tests
+            lumen_edge_oracle
+            lumen_edge_oracle_cli_tests
             lumen_unit_tests
-            lumen_world_tests)
+            lumen_scenario_parser_tests
+            lumen_world_tests
+            lumen_world_exception_tests)
+    if(TARGET lumen_world_project_lock_probe)
+        add_dependencies(lumen_checks lumen_world_project_lock_probe)
+    endif()
+    if(TARGET lumen_editor_process_tests)
+        add_dependencies(lumen_checks lumen_editor_process_tests)
+    endif()
     if(TARGET lumen_editor_live_transport_tests)
         add_dependencies(
             lumen_checks lumen_editor_live_transport_tests)

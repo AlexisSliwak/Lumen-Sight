@@ -65,6 +65,8 @@ struct EditorPathPlot {
 };
 
 struct EditorCamera {
+    // Set through EditorSession: finite pose/FOV, 0 < near < far, and finite
+    // non-negative movement speed. FOV remains within [10, 170] degrees.
     // Start outside the authored home and frame its center. The previous
     // position sat on the right-wall boundary, so the first viewport was
     // dominated by a clipped wall instead of presenting the scene.
@@ -135,6 +137,7 @@ public:
         double degreesPerPixel = 0.25);
     void setCamera(EditorCamera camera);
     void setSelection(std::optional<std::string> id);
+    [[nodiscard]] bool hasObjectSelection() const;
     void setSelectedElement(std::optional<std::size_t> index);
     void setSelectionMode(EditorSelectionMode mode);
     void selectEntityElement(
@@ -176,7 +179,8 @@ public:
     void deleteSelection();
     void setComponentParameter(const std::string& id, double parameter);
     void setCameraFov(double horizontalFovDegrees);
-    void setObjectHidden(const std::string& id, bool hidden);
+    void setObjectHidden(std::string id, bool hidden);
+    void showAllHidden();
     void setObjectCollection(const std::string& id, const std::string& collection);
     void setPersonPath(const std::string& id, PersonPath path);
     void clearPersonPath(const std::string& id);
@@ -217,6 +221,7 @@ public:
         const std::string& collection,
         const std::string& replacement);
     void worldReloaded();
+    [[nodiscard]] std::string renderStatus() const;
 
 private:
     IWorldStore& store_;
@@ -230,7 +235,7 @@ private:
     };
     std::optional<StoredSnapSelection> storedSnapSelection_;
     TimelineTransport transport_;
-    mutable std::optional<std::uint64_t> pathMetadataRevision_;
+    mutable std::shared_ptr<const SpatialWorld> pathMetadataWorld_;
     mutable std::int64_t cachedPlaybackDurationNs_{};
     mutable bool cachedLoopingPersonPath_{};
 
@@ -273,9 +278,22 @@ private:
 [[nodiscard]] EditorMesh evaluatedEntityMesh(
     const SpatialEntity& entity,
     std::int64_t playbackTimeNs);
+// Preview meshes already contain evaluated positions and take precedence.
+[[nodiscard]] std::optional<Vec3> selectedEditorVertexPivot(
+    const SpatialWorld& world,
+    const std::set<EditorVertexRef>& selected,
+    std::int64_t playbackTimeNs,
+    const std::map<std::string, EditorMesh>& previewMeshes = {});
 [[nodiscard]] Aabb evaluatedEntityBounds(
     const SpatialEntity& entity,
     std::int64_t playbackTimeNs);
+
+// The geometry query must belong to this immutable world. Entity positions
+// are evaluated at the current playhead without copying or editing the world.
+[[nodiscard]] std::optional<SpatialHit> firstEditorSceneHit(
+    const SpatialQuery& geometry, const SpatialWorld& world,
+    const Vec3& start, const Vec3& end, std::int64_t playbackTimeNs,
+    const std::vector<std::string>& ignoredObjects = {});
 [[nodiscard]] EditorMesh primitiveMesh(EditorPrimitive primitive, const Aabb& bounds);
 [[nodiscard]] Aabb boundsForVertices(const std::vector<Vec3>& vertices);
 [[nodiscard]] SpatialWorld defaultEditorHome();

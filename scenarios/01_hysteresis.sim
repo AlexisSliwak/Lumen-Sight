@@ -17,3 +17,9 @@ at 1600 frame
 at 1600 expect light=kitchen:pending_off
 at 4600 expect light=kitchen:off command=kitchen:off
 
+# An observation after a deadline cannot retroactively cancel an elapsed off.
+at 5s observe camera=hall actor=alex pos=3,1.6,5 gaze=1,0,0 confidence=0.95 posture=standing
+at 5100ms frame
+at 8101ms observe camera=hall actor=alex pos=3,1.6,5 gaze=1,0,0 confidence=0.95 posture=standing
+at 8101ms expect light=kitchen:on command=kitchen:off
+at 8101ms expect command=kitchen:on

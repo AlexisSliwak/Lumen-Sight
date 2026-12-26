@@ -5,12 +5,47 @@ import { createServer } from "node:net";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import {archiveFormat, parseArchive, parseBuild, selectRelease} from "../guide-state.js";
+import {archiveFormat, parseArchive, parseBuild, searchGuide, searchText, selectRelease} from "../guide-state.js";
 
 const root = new URL("../", import.meta.url);
+const releaseVersion = process.env.LUMEN_RELEASE_VERSION || process.env.LUMEN_RELEASE_TAG?.slice(1);
+
+test("generated worker serves exact image bytes without decoding HEAD requests", async (t) => {
+  const worker = (await import("../dist/server/index.js")).default;
+  const original = await readFile(new URL("public/og-v2.png", root));
+  const decode = t.mock.method(globalThis, "atob");
+  const request = (path, method = "GET") => worker.fetch(
+    new Request(`https://guide.test${path}`, { method }),
+  );
+  for (const path of ["/apartment.webp", "/manrope.woff2", "/manrope-LICENSE.txt", "/three-LICENSE.txt", "/lumen.svg"]) {
+    const response = await request(path, "HEAD");
+    assert.equal(response.status, 200);
+    assert.equal(response.body, null);
+  }
+  const head = await request("/og-v2.png", "HEAD");
+  assert.equal(head.status, 200);
+  assert.equal((await head.arrayBuffer()).byteLength, 0);
+  assert.equal(decode.mock.callCount(), 0, "HEAD must not materialize the image");
+  for (const path of ["/", "/missing"]) {
+    const response = await request(path, "HEAD");
+    assert.equal(response.status, path === "/" ? 200 : 404);
+  }
+  assert.equal(decode.mock.callCount(), 0, "other routes must not decode the image");
+  // Preserve the worker's existing behavior for non-HEAD methods as well.
+  for (const method of ["GET", "GET", "POST"]) {
+    const response = await request("/og-v2.png", method);
+    assert.equal(response.status, 200);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), original);
+    assert.deepEqual([...response.headers], [...head.headers]);
+  }
+  assert.equal(head.headers.get("content-type"), "image/png");
+  assert.equal(head.headers.get("cache-control"), "public, max-age=86400");
+  assert.equal(head.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(head.headers.get("x-frame-options"), "DENY");
+});
 
 test("builds a complete static Light Engine walkthrough", async () => {
-  const [html, css, script, models, threeModule, packageText, appPackageText, edgeEnv] = await Promise.all([
+  const [html, css, script, models, threeModule, packageText, appPackageText, edgeEnv, ownerSetup] = await Promise.all([
     readFile(new URL("dist/index.html", root), "utf8"),
     readFile(new URL("dist/styles.css", root), "utf8"),
     readFile(new URL("dist/app.js", root), "utf8"),
@@ -19,12 +54,15 @@ test("builds a complete static Light Engine walkthrough", async () => {
     readFile(new URL("package.json", root), "utf8"),
     readFile(new URL("../package.json", root), "utf8"),
     readFile(new URL("../edge/.env.example", root), "utf8"),
+    readFile(new URL("../scripts/setup-owner.mjs", root), "utf8"),
   ]);
   const guideVersion = JSON.parse(packageText).version;
   const appPackage = JSON.parse(appPackageText);
   const packageVersion = appPackage.version;
   assert.equal(guideVersion, packageVersion, "guide version must match Lumen");
   assert.equal(appPackage.bin, undefined);
+  assert.equal(appPackage.scripts["owner:setup"], "node scripts/setup-owner.mjs");
+  assert.match(ownerSetup, /Owner created and TOTP verified/);
   assert.match(edgeEnv, /LUMEN_CONTROL_PLANE_URL=https:\/\/CHANGE_ME_/);
   assert.match(edgeEnv, /LUMEN_EDGE_HOST=0\.0\.0\.0/);
   assert.match(edgeEnv, /LUMEN_EDGE_TLS_CERT_PATH=\/CHANGE_ME\//);
@@ -36,14 +74,17 @@ test("builds a complete static Light Engine walkthrough", async () => {
   );
   assert.match(
     html,
-    new RegExp(`Light Engine <span></span> v${(process.env.LUMEN_RELEASE_VERSION || packageVersion).replaceAll(".", "\\.")}`),
+    new RegExp(`Light Engine <span></span> v${(releaseVersion || packageVersion).replaceAll(".", "\\.")}`),
   );
   assert.match(html, /A world without floors/);
   assert.match(html, /<h1>Operator<br>guide/);
   assert.match(html, /id="run-local"/);
   assert.match(html, /Choose your setup/);
   assert.doesNotMatch(html + script, /\bCLI\b|\bpnpm dev\b|\blumen (?:home|login|editor|edge|lights|cameras|occupancy|status|doctor)\b/i);
-  assert.match(html, /Home controls/);
+  assert.doesNotMatch(html + script, /\bFlutter\b|--dart-define|Home controls|protected stdin|--profile manual/i);
+  assert.match(html, /Electron workspace/);
+  assert.match(html, /React Native/i);
+  assert.match(html, /Mobile mapping/);
   assert.match(html, /pnpm@11\.5\.1/);
   assert.match(html, /docker compose -f server\/docker-compose\.yml up --build -d/);
   for (const action of ["Create owner account", "Finish authenticator enrollment", "Use browser",
@@ -52,13 +93,17 @@ test("builds a complete static Light Engine walkthrough", async () => {
   }
   assert.match(html, /trusted HTTPS\/WSS/);
   assert.match(html, /Open property model/);
-  assert.match(html, /flutter run --dart-define=LUMEN_API_ENDPOINT/);
+  assert.match(html, /mobile\/src\/config\.ts/);
+  assert.match(html, /lifecycle is <code>draft<\/code>/);
+  assert.match(html, /Home creation is intentionally empty/);
   const prep = html.indexOf('test -e edge/.env || (umask 077 &amp;&amp; set -C &amp;&amp; cat edge/.env.example &gt; edge/.env)');
   const start = html.indexOf('docker compose --env-file edge/.env');
   assert.ok(prep > 0 && prep < html.indexOf('Edit <code>edge/.env') && start > html.indexOf('Edit <code>edge/.env'));
   assert.doesNotMatch(html, /cp edge\/\.env\.example edge\/\.env/);
-  for (const name of ['Phone access', 'Revoke phone access', 'Save diagnostics JSON', 'Issues only',
-    'Check calibration', 'Reset local session', 'Finish and upload', 'Discard pass', 'Saved mapping passes', 'Discard from phone']) {
+  for (const name of ['Paired phones', 'Revoke access', 'Save diagnostics JSON', 'Issues only',
+    'Check calibration', 'Reset local session', 'Finish and upload', 'Discard saved pass',
+    'Saved mapping passes', 'Discard from phone', 'Cancel and delete pass', 'Show flagged only', 'Needs attention',
+    'Pause uploads', 'Resume uploads', 'Mark position A', 'Check controller']) {
     assert.ok(html.includes(name), name);
   }
   assert.match(html, /docker compose --env-file edge\/\.env -f edge\/compose\.yaml/);
@@ -75,7 +120,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.doesNotMatch(canonicalRunbook, /control\.example\.com|edge\.home\.arpa/);
   assert.match(html, /id="quickstart"/);
   for (const action of ["Release edge", "Connect Home Assistant", "Bind local edge", "Pair a phone",
-    "Bind authored camera", "Enable cloud inference", "Classify fixture", "Assign zones", "Force on",
+    "Bind authored camera", "Allow cloud inference", "Disable cloud inference", "Classify fixture", "Assign zones", "Force on",
     "Resume auto", "Clear count", "Open property model", "Activate automation", "Use shadow mode"]) {
     assert.ok(html.includes(action), action);
   }
@@ -104,24 +149,49 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /x64 or ARM64/);
   assert.match(html, /private Node runtime/);
   assert.match(html, /do not need pnpm, CMake, vcpkg, or a compiler/);
-  assert.match(html, /Settings → Diagnostics/);
+  assert.match(html, /Application → Installation diagnostics/);
+  assert.match(html, /eight release packages per channel/);
+  assert.match(html, /never builds the source tree/);
+  assert.match(html, /open LumenSight Editor from your applications menu/);
+  assert.match(html, /%ProgramData%\\LumenSight\\UpdateFeed/);
+  assert.match(html, /\/Library\/Application Support\/LumenSight\/UpdateFeed/);
+  assert.match(html, /\/var\/lib\/lumensight\/update-feed/);
+  assert.match(html, /single-update lock/);
+  assert.match(html, /Wrong-platform, wrong-architecture/);
+  assert.match(html, /path-traversing artifacts are rejected/);
+  assert.match(html, /signed\/notarized platform packages/);
+  assert.match(html, /Automatic installation is never enabled/);
+  assert.match(html, /Import keeps this computer’s permissions for checks and downloads/);
+  assert.doesNotMatch(html, /Check local updates|Open update installer|Importing or resetting preferences turns off/);
+  assert.match(html, /intentionally unsigned/);
   assert.match(html, /Operator guide/);
   assert.match(html, /127\.0\.0\.1/);
   assert.match(html, /Get local link/);
   assert.match(html, /Stop guide/);
   assert.match(html, /avoiding incompatible DLLs from <code>PATH<\/code>/);
-  for (const name of ["Check now", "Current release notes", "Updates and alerts", "Stable", "Nightly",
-    "at launch and daily", "mute alerts", "SHA-256", "Save status JSON", "File → Recover draft",
-    "Restore defaults", "Review the offered version", "Account details", "sign out another device"]) {
+  for (const name of ["Check now", "What’s new", "Check for updates", "Stable", "Nightly",
+    "at launch and daily", "Show update alerts", "SHA-256", "Save status JSON", "File → Recover draft",
+    "Restore defaults", "View update", "Account details", "sign out another device",
+    "Change server", "Verify enrollment", "Account → Sign in", "Restart authenticator enrollment",
+    "Light study", "Set up this computer", "Reconnect this computer", "Request Shadow", "Local Shadow",
+    "Pause locally", "Use this coordinator", "Keep current address", "Apply reviewed map", "Retry upload",
+    "SHA256SUMS", "Railway", "three raised points", "Verify a local release", "Download phone source",
+    "Active sessions", "Export personal data", "Download installer", "Automatic downloads", "Open installer",
+    "Later", "Cancel update", "Download Android installer", "Workspace → Settings → Check now", "Updates and alerts", "Replace authenticator",
+    "Prepare new authenticator", "Forget local pairing", "Return to Map", "Ctrl Shift S", "Ctrl Shift Z",
+    "Review account deletion", "Accept invitation", "Find Object", "Recent layouts", "Open operator guide",
+    "Cancel update task", "Download MSI installer", "Open MSI installer", "Review Latest and Reapply Draft", "Export Local Draft", "Publish Home"]) {
     assert.ok(html.includes(name), name);
   }
   assert.match(html, /Start mapping pass/);
   assert.match(html, /Finish this pass/);
-  assert.match(html, /Map → Pair local edge/);
+  assert.match(html, /Map → Local pairing → Pair local edge/);
   assert.match(html, /Retry upload/);
   assert.match(html, /FULL-QUALITY FRAMES ARE SAFE ON THIS DEVICE/);
-  assert.match(html, /flutter pub get/);
-  assert.match(html, /flutter run/);
+  assert.match(html, /pnpm install --frozen-lockfile/);
+  assert.match(html, /pnpm start/);
+  assert.match(html, /pnpm android/);
+  assert.match(html, /pnpm ios/);
   assert.match(html, /Current scope:/);
   assert.match(html, /Camera pixels, production pairing credentials/);
   assert.match(html, /lumen_editor_native/);
@@ -156,7 +226,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /7 KNIFE/);
   assert.match(html, /8 PATH/);
   assert.match(html, /Program and play a person path/);
-  assert.match(html, /\.\/build\/managed\/debug\/lumen_sim scenarios/);
+  assert.match(html, /mkdir -p work\s*\n\.\/build\/managed\/debug\/lumen_sim scenarios\/05_continuous_space\.sim --trace work\/sheet\.jsonl/);
   assert.match(html, /numbered person keyframes/i);
   assert.match(html, /closer, warmer marks mean slower movement/i);
   assert.match(html, /LIGHT ON.*LIGHT OFF/s);
@@ -252,11 +322,12 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(html, /409 active_edge_required/);
   assert.match(html, /local creative demo/);
   assert.match(html, /does not run a person model on camera pixels/);
-  assert.match(html, /no production person detector is installed/);
-  assert.match(html, /image-to-light bridge is complete/);
+  assert.match(html, /simulator uses synthetic observations/);
+  assert.match(html, /pinned RTMO-S pose model after verifying its hash/);
   assert.match(html, /File → Save/);
   assert.match(html, /Open Layout/);
   assert.match(html, /New Default Home/);
+  assert.match(html, /New Empty Layout/);
   assert.match(models, /new THREE\.Box3Helper/);
   assert.equal(models.match(/new THREE\.ArrowHelper\(new THREE\.Vector3/g).length, 3);
   assert.match(html, /data-editor-tour-copy/);
@@ -310,6 +381,7 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.match(models, /createStaticThreeScene/);
   assert.ok(threeModule.length > 300_000, "bundled Three.js module must be present");
   assert.doesNotMatch(html + css + script, /codex-preview|database|<input[^>]+type="password"/);
+  assert.doesNotMatch(html, /<form[^>]*action=[^>]*auth|type="password"/i);
 });
 
 test("contains only local static assets and no application backend", async () => {
@@ -339,7 +411,7 @@ test("serves the guide privately and reports its actual address", async () => {
 
   const child = spawn(
     process.execPath,
-    [fileURLToPath(new URL("scripts/serve.mjs", root)), "dist"],
+    [fileURLToPath(new URL("scripts/serve.mjs", root))],
     {
       cwd: fileURLToPath(root),
       env: {...process.env, PORT: String(occupiedAddress.port)},
@@ -396,6 +468,27 @@ test("serves the guide privately and reports its actual address", async () => {
     const response = await fetch(url);
     assert.equal(response.status, 200);
     assert.match(await response.text(), /Light Engine/);
+    assert.equal((await fetch(url + "/package.json")).status, 404, "serve only dist by default");
+    assert.equal(await (await fetch(url + "/?source=studio")).text(), await readFile(new URL("dist/index.html", root), "utf8"));
+    for (const [file, mime] of Object.entries({
+      "manrope.woff2": "font/woff2",
+      "lumen.svg": "image/svg+xml",
+      "apartment.webp": "image/webp",
+      "manrope-LICENSE.txt": "text/plain",
+      "three-LICENSE.txt": "text/plain",
+    })) {
+      const response = await fetch(url + "/" + file, {method: "HEAD"});
+      assert.equal(response.headers.get("content-type").split(";")[0], mime);
+      assert.equal(response.body, null);
+    }
+    const imageHead = await fetch(url + "/og-v2.png", {method: "HEAD"});
+    assert.equal(imageHead.status, 200);
+    assert.equal(imageHead.headers.get("content-type"), "image/png");
+    assert.equal((await imageHead.arrayBuffer()).byteLength, 0);
+    const imageGet = await fetch(url + "/og-v2.png");
+    assert.equal(imageGet.headers.get("content-type"), imageHead.headers.get("content-type"));
+    assert.deepEqual(Buffer.from(await imageGet.arrayBuffer()), await readFile(new URL("public/og-v2.png", root)));
+
     const threeModule = await fetch(`${url}/vendor/three.module.min.js`);
     const threeCore = await fetch(`${url}/vendor/three.core.min.js`);
     assert.equal(threeModule.status, 200);
@@ -438,8 +531,8 @@ test("setup routes link to real steps and separate actions from checks", async (
   for (const command of commands) {
     assert.doesNotMatch(command, /(?:^|\s)(?:lumen |pnpm dev|owner:setup|--token-stdin|--config-stdin|--source-stdin)/i);
   }
-  assert.match(html, /Overview → Activate automation/);
-  assert.match(html, /Overview → Use shadow mode/);
+  assert.match(html, /Overview → Activate/);
+  assert.match(html, /Overview → Request Shadow/);
   const chapters = [...html.matchAll(/<section class="[^"]*\bsection\b[^"]*" id="([^"]+)"/g)];
   assert.equal(chapters.length, 10);
   const library = html.slice(html.indexOf('id="library"'), html.indexOf('id="runbook"'));
@@ -454,6 +547,7 @@ test("the packaged worker serves original local assets with the right types", as
     "apartment.webp": "image/webp",
     "manrope.woff2": "font/woff2",
     "manrope-LICENSE.txt": "text/plain",
+    "three-LICENSE.txt": "text/plain",
     "models.js": "text/javascript",
     "guide-state.js": "text/javascript",
     "guide-settings.js": "text/javascript",
@@ -472,6 +566,40 @@ test("the packaged worker serves original local assets with the right types", as
   }
 });
 
+test("guide search accepts the shortcut spelling used on a keyboard", () => {
+  const index = [
+    {title: "Application", text: "ctrl k and shift drag", href: "#quickstart", kind: "Reference"},
+    {title: "Keyboard shortcuts", text: "ctrl shift s save as", href: "#commands", kind: "Reference"},
+  ];
+  for (const query of ["Ctrl+Shift+S", "Ctrl + Shift + S", "⌘⇧S", "Cmd+Shift+S", "Ctrl Shift S"]) {
+    assert.equal(searchText(query), "ctrl shift s");
+    assert.equal(searchGuide(index, query)[0]?.href, "#commands", query);
+  }
+});
+
+test("search keeps punctuation in build requirements and command flags", () => {
+  assert.equal(searchText("C++20 --frozen-lockfile"), "c++20 --frozen-lockfile");
+});
+
+test("step search stays on the current setup only when the matching instructions are visible", () => {
+  const index = [
+    {title: "Installation", text: "guide coordinator", href: "#quickstart", kind: "Reference"},
+    {title: "Start the backend", kind: "Step 04", variants: [
+      {route: "desktop", text: "coordinator private stack", href: "#setup-desktop-4", name: "Local desktop"},
+      {route: "property", text: "coordinator s3_secret_access_key", href: "#setup-property-4", name: "Full property"},
+    ]},
+  ];
+  const links = (query, route) => searchGuide(index, query, route).map(entry => entry.href);
+  assert.deepEqual(links("  ", "desktop"), ["#quickstart"]);
+  assert.deepEqual(links("backend", "desktop"), ["#setup-desktop-4"]);
+  assert.deepEqual(links("backend", "editor"), ["#setup-property-4"]);
+  assert.deepEqual(links("S3_SECRET_ACCESS_KEY", "desktop"), ["#setup-property-4"]);
+  assert.deepEqual(links("  STACK   backend  ", "property"), ["#setup-desktop-4"]);
+  assert.deepEqual(links("stack s3_secret_access_key", "property"), []);
+  assert.deepEqual(links("coordinator", "desktop"), ["#quickstart", "#setup-desktop-4"]);
+  assert.equal(searchGuide(index, "stack", "property")[0].kind, "Step 04 · Local desktop");
+});
+
 test("guide backups round-trip across every route and reject incompatible progress", async () => {
   const html = await readFile(new URL("dist/index.html", root), "utf8");
   const routes = [...html.matchAll(/data-route="(\w+)" data-steps="([\d ]+)"/g)]
@@ -488,8 +616,11 @@ test("guide backups round-trip across every route and reject incompatible progre
 
 test("offline guide bundles its modules and uses the exact release version", async () => {
   const page = await readFile(new URL("dist/standalone.html", root), "utf8");
-  const version = process.env.LUMEN_RELEASE_VERSION || JSON.parse(await readFile(new URL("package.json", root))).version;
+  const version = releaseVersion || JSON.parse(await readFile(new URL("package.json", root))).version;
   assert.ok(page.includes('<meta name="guide-version" content="' + version + '">'));
+  for (const file of ["public/manrope-LICENSE.txt", "node_modules/three/LICENSE"]) {
+    assert.ok(page.includes(await readFile(new URL(file, root), "utf8")), file);
+  }
   const {imports} = JSON.parse(page.match(/<script type="importmap">(.+?)<\/script>/)[1]);
   for (const name of ["guide-state", "guide-settings", "lumen-models", "lumen-three", "lumen-three-core"]) {
     assert.ok(imports[name].startsWith("data:text/javascript;base64,"));
@@ -509,10 +640,19 @@ test("guide release selection protects progress, constructs exact links and swit
   const offer = selectRelease(options, parseBuild(stable), "nightly");
   assert.equal(offer.version, latest);
   assert.equal(offer.notes, "New features");
+  assert.equal(offer.sha256, "a".repeat(64));
   assert.equal(offer.href, "https://github.com/AlexisSliwak/Lumen-Sight/releases/download/v" + latest + "/LumenSight-" + latest + "-guide.html");
   assert.equal(selectRelease(options, parseBuild(latest), "nightly"), null);
   assert.equal(selectRelease(make(stable), parseBuild(latest), "stable").version, stable);
   assert.throws(() => selectRelease({...make(stable), body: "unknown"}, parseBuild(first), "stable"), /support/);
-  assert.throws(() => selectRelease({...make(stable), assets: []}, parseBuild(first), "stable"), /missing/);
+  const release = make(stable);
+  const original = release.assets[0];
+  for (const changes of [
+    {assets: []}, {assets: [original, original]}, {target_commitish: [release.target_commitish]},
+    {assets: [{...original, digest: [original.digest]}]}, {assets: [{...original, digest: "sha256:short"}]},
+    {assets: [{...original, size: 0}]}, {assets: [{...original, state: "pending"}]},
+  ]) {
+    assert.throws(() => selectRelease({...release, ...changes}, parseBuild(first), "stable"), /missing/);
+  }
   assert.throws(() => selectRelease([{...make(first), tag_name: "v" + first + "/evil"}], parseBuild(stable), "nightly"), /published/);
 });

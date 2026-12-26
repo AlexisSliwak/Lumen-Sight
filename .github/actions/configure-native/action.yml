@@ -1,0 +1,42 @@
+name: Configure native dependencies
+description: Configure the pinned toolchain and retain completed dependency builds independently of app tests.
+inputs:
+  mode:
+    description: Configure the test or package build.
+    required: true
+  cache-prefix:
+    description: Isolate binaries by operating system, architecture and package family.
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      run: |
+        revision=$(bash scripts/vcpkg-revision.sh)
+        echo "revision=$revision" >> "$GITHUB_OUTPUT"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: microsoft/vcpkg
+        ref: ${{ steps.pin.outputs.revision }}
+        path: .vcpkg
+        persist-credentials: false
+    - id: dependencies
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .vcpkg-cache
+        key: ${{ inputs.cache-prefix }}-${{ hashFiles('vcpkg.json') }}
+        restore-keys: |
+          ${{ inputs.cache-prefix }}-
+          ${{ inputs.mode == 'package' && format('vcpkg-{0}-{1}-', runner.os, runner.arch) || '' }}
+    - shell: bash
+      env:
+        BUILD_MODE: ${{ inputs.mode }}
+      run: bash scripts/ci/configure-native.sh "$BUILD_MODE"
+    # Only a successful configure can populate the cache. Tests and packaging
+    # run afterwards and still have to pass on every build.
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: steps.dependencies.outputs.cache-hit != 'true'
+      with:
+        path: .vcpkg-cache
+        key: ${{ steps.dependencies.outputs.cache-primary-key }}

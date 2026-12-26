@@ -6,8 +6,9 @@ const root = new URL("../", import.meta.url);
 const dist = new URL("dist/", root);
 
 const metadata = JSON.parse(await readFile(new URL("package.json", root), "utf8"));
-const version = process.env.LUMEN_RELEASE_VERSION || metadata.version;
-if (!parseBuild(version) || version.split("-")[0] !== metadata.version) {
+const tag = process.env.LUMEN_RELEASE_TAG;
+const version = process.env.LUMEN_RELEASE_VERSION || tag?.slice(1) || metadata.version;
+if (!parseBuild(version) || version.split("-")[0] !== metadata.version || (tag && tag !== "v" + version)) {
   throw new Error("Guide version must match the running release.");
 }
 
@@ -59,8 +60,9 @@ const assetRoutes = await Promise.all([
   ["apartment.webp", "image/webp"],
   ["manrope.woff2", "font/woff2"],
   ["manrope-LICENSE.txt", "text/plain; charset=utf-8"],
-].map(async ([name, type]) => {
-  const file = await readFile(new URL("public/" + name, root));
+  ["three-LICENSE.txt", "text/plain; charset=utf-8", "node_modules/three/LICENSE"],
+].map(async ([name, type, source]) => {
+  const file = await readFile(new URL(source ?? "public/" + name, root));
   await writeFile(new URL(name, dist), file);
   return ["/" + name, [type, file.toString("base64")]];
 }));
@@ -85,10 +87,16 @@ export default {
     const asset = ASSET_ROUTES.get(pathname);
     if (asset) {
       const [type, base64] = asset;
-      const bytes = Uint8Array.from(atob(base64), (character) =>
-        character.charCodeAt(0),
-      );
-      return new Response(request.method === "HEAD" ? null : bytes, {
+      let bytes;
+      if (request.method !== "HEAD") {
+        const decoded = atob(base64);
+        bytes = new Uint8Array(decoded.length);
+        // Copy bytes directly, avoiding an iterable allocation for each asset.
+        for (let index = 0; index < decoded.length; index++) {
+          bytes[index] = decoded.charCodeAt(index);
+        }
+      }
+      return new Response(bytes, {
         headers: {
           ...securityHeaders,
           "Cache-Control": "public, max-age=86400",
@@ -96,7 +104,7 @@ export default {
         },
       });
     }
-    return new Response("Not found", {
+    return new Response(request.method === "HEAD" ? null : "Not found", {
       status: 404,
       headers: { ...securityHeaders, "Content-Type": "text/plain; charset=utf-8" },
     });
@@ -118,13 +126,15 @@ const imports = {
   "lumen-three-core": jsUrl(threeCore),
 };
 const app = script.replaceAll('"./models.js"', '"lumen-models"')
+  .replaceAll('"./guide-state.js"', '"guide-state"')
   .replaceAll('"./guide-settings.js"', '"guide-settings"');
 const files = new Map(assetRoutes);
 const dataUrl = path => {
   const [type, value] = files.get("/" + path);
   return "data:" + type + ";base64," + value;
 };
-const license = await readFile(new URL("public/manrope-LICENSE.txt", root), "utf8");
+const license = ["/manrope-LICENSE.txt", "/three-LICENSE.txt"]
+  .map(file => Buffer.from(files.get(file)[1], "base64").toString("utf8")).join("\n");
 const offline = html
   .replace(/    <link rel="preload"[^>]+>\n/, "")
   .replaceAll('"lumen.svg"', '"' + dataUrl("lumen.svg") + '"')

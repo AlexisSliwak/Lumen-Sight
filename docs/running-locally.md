@@ -1,27 +1,51 @@
 # Running LumenSight locally
 
-Use this guide for a LumenSight 0.9.0 source checkout. If you already
-installed the editor, launch **LumenSight Editor** and go to Step 5 once
-the control plane is ready. For an offline demo, try the sample walk in
-Step 2. Home and device actions live in **Home controls** in the editor.
+This is the executable source-checkout runbook for LumenSight 0.9.0. It
+covers the guide, durable control plane, desktop workspace and editor, Linux edge,
+React Native app, cameras, Home Assistant lights, lifecycle, tests, and shutdown.
+
+## Open the app
+
+Launch **LumenSight** after [installing Studio](releases.md#install-and-verify)
+or run `bash scripts/activate.sh`
+from a fresh source checkout. The helper builds and opens Electron. Select
+**Light study** for an isolated example or **Model editor** for an offline
+layout. The native editor installer can also launch **LumenSight Editor**
+directly. Its **Workspace** uses the same private account and property services.
 
 ## Choose a route
 
 | Goal | Steps | Requirements |
 | --- | --- | --- |
-| Hardware-free proof | 1–3 | Node 24, pnpm 11.5.1, Docker Compose |
-| Desktop with a local backend | 1, 2, 4–6, 10 | Editor build and bundled loopback HTTP backend |
-| Standalone editor demo | 1–2 | Node 24, pnpm, Git, CMake 3.22+, C++20, graphics dependencies |
-| Real property | 1–10 | Trusted HTTPS control plane, Linux edge, RTMO, TLS, cameras and Home Assistant |
-| Android or iOS | Add the phone in Step 8 | [Flutter and platform tools](../mobile/README.md#build-and-test) |
+| Hardware-free proof | 1, root install in 2, 3 | Node 24, pnpm 11.5.1, Docker |
+| Desktop backend and app | 1, 2, 4, 5, 6, 10 | Docker Compose and OS keyring |
+| Standalone editor demo | Steps 1-2, then **Model editor** | Git, CMake 3.22+, C++20, graphics dependencies |
+| Managed editor | Real-property Steps 1-8 | Trusted control plane and bound property edge |
+| Real property | All ten | Trusted HTTPS control plane, Linux edge, RTMO, edge TLS, cameras, HA |
+| Android/iOS | Add mobile in 8 | React Native 0.87.1 and platform toolchain |
 
-> The production edge and physical phone cannot use the bundled HTTP control
-> plane. Both require a reachable, trusted HTTPS/WSS origin. Use Railway or an
-> equivalent correctly trusted TLS deployment for a real property.
+The desktop stack serves the Linux controller through a dedicated HTTPS
+gateway. Use a trusted HTTPS/WSS deployment for a phone or separate host.
+The standalone development Compose stack exposes only loopback HTTP.
 
 ## 1. Check prerequisites
 
-Check the tools for your route from the repository root.
+Use Bash from the repository root. On Windows, use WSL for Linux builds with
+Linux tools and a graphical session. For a native Windows build, use Git Bash
+with CMake and the Visual Studio C++ desktop workload. The launcher detects
+x64 and ARM64. On x64 it uses MinGW if both `mingw32-make` and `g++` are
+on the path. Node 24, pnpm 11.5.1 and Git are required for a source build.
+
+Linux sign-in requires `secret-tool` and an unlocked Secret
+Service collection. The Electron sandbox requires a supported desktop session.
+Linux verification uses GTK 3, NSS, OpenSSL, `unzip`, `secret-tool`, `dbus-run-session`,
+`gnome-keyring-daemon` and Xvfb for a headless run. The account test creates
+a disposable keyring. Check tools in the environment running the build.
+
+On macOS, use Xcode 26 or later for the native editor. Its live connections
+and subprocesses use C++20 `std::jthread` and `std::stop_token`. The Intel
+and Apple silicon installer jobs select Xcode 26.3. Check the active toolchain
+with `xcodebuild -version`.
 
 ```bash
 node --version
@@ -29,49 +53,95 @@ pnpm --version
 docker compose version
 git --version
 cmake --version
-flutter --version
 ```
 
 Only check tools needed by your route. Choose `http://127.0.0.1:8787` for
 desktop-only work, or a trusted `https://...` origin for a property.
 
-On Linux, sign-in requires `secret-tool` and an unlocked Secret Service.
-You can edit a local project without signing in.
+**Gate:** each required tool prints a version and the origin is chosen.
 
-## 2. Restore dependencies and start the editor
-
-For source development, install the dependencies of the components you
-will use. The hardware-free proof needs the JavaScript workspaces.
+## 2. Restore and prove the source runner
 
 ```bash
 corepack enable
 corepack prepare pnpm@11.5.1 --activate
 pnpm install --frozen-lockfile
+pnpm --dir desktop install --frozen-lockfile
 pnpm --dir edge install --frozen-lockfile
 pnpm --dir cloud-worker install --frozen-lockfile
 pnpm --dir guide-site install --frozen-lockfile
+pnpm --dir mobile install --frozen-lockfile
+pnpm run typecheck
 ```
 
-On Linux and macOS the source helper builds the editor, companion service
-and guide, then opens the editor. Review the dependency download prompts.
-Use `--build-only` to skip the launch.
+For rollout alone, the frozen root install and Docker suffice. Go to Step 3.
+For interactive work, build the editor, desktop services, Electron and guide together. The
+helper prompts before installing missing build tools. Use `--accept-downloads`
+for unattended setup on a prepared build machine.
 
 ```bash
-bash ./scripts/activate.sh
+bash scripts/activate.sh
 ```
 
-In the untouched demo, select **Timeline → Add sample walk** and press
-**Play**. Scrub to 12 seconds to see the light off and 16 seconds to see it
-back on. Hold Shift while dragging to bypass keyframe snapping. Undo removes
-the sample. This route needs no backend or physical devices.
+Keep the app open for Step 5. To build without opening it, add `--build-only`
+and start it later from the repository root with `pnpm start`. During UI
+development `pnpm dev` rebuilds the services and Electron before launching.
+For a native-only iteration, `bash scripts/activate.sh --native-only` builds
+the tools and model editor without installing or building the desktop services,
+Electron or the guide. The full verification script uses this path, then runs
+each package's frozen install and builds the applications in their test suites.
 
-**Home controls → Settings → Operator guide** opens the local guide. To
-work on the guide separately, run the following command and open the exact
-URL printed after `LUMEN_GUIDE_READY`.
+On Linux, a fresh graphical build uses Autoconf, Automake, Autoconf Archive
+and the libtool development macros to build the pinned dependencies. Activation
+offers to install these through the system package manager when needed.
+
+On Linux and macOS, some dependency builds misread paths with spaces. For
+those checkouts, activation keeps the project in place and prints a separate
+native dependency workspace for each build configuration. It prefers
+`XDG_CACHE_HOME`, then `~/.cache`, then a temporary directory. If you clear
+that workspace, running activation again restores the dependencies. The
+application build still lives in `build/managed/`.
+
+If the checkout was moved, activation preserves the old native build under
+`build/managed/*.relocated.*`, then
+configures a fresh build using the new source path.
+
+Run renderer diagnostics with the built `lumen_editor_native` executable.
+Diagnostics and smoke tests report errors to stderr without waiting for a
+dialog. The `--graphics-info` flag reports the device. Using
+`--smoke-test --renderer=portable`
+or `--smoke-test --renderer=vulkan` exercises presentation. Both smoke modes
+check software triangle coverage for transparent shared edges. Vulkan requires
+a presentation-capable driver. The Linux build enables X11 and Wayland
+surfaces, and Linux CI exercises X11 on a virtual display. Smoke tests use the
+default docking layout and leave the operator's saved layout intact.
+The desktop test launcher removes each temporary profile once Electron exits,
+when Chromium has released its cache files.
+
+For Vulkan failure cleanup, run a fresh smoke process with
+`LUMEN_VULKAN_SMOKE_FAILURE` set to each of `reset-pool`, `reset-fence`,
+`record-end`, `submit`, `present`, and `present-suboptimal`. These smoke-only injections verify that
+failed frame resources cannot be reused and submitted work drains before
+cleanup. Use a process-scoped variable after a Linux Debug build.
+
+```bash
+LUMEN_VULKAN_SMOKE_FAILURE=submit \
+  ./build/managed/debug/lumen_editor_native --smoke-test --renderer=vulkan
+```
+
+Linux CI runs all six cases. They do not simulate a physical GPU disconnect
+or replace validation on other adapters.
+
+Open the packaged guide in **Application**. For guide development, start the separate guide server in a new terminal.
 
 ```bash
 pnpm --dir guide-site dev
 ```
+
+Use its exact `LUMEN_GUIDE_READY` URL. Later commands run in new root
+terminals.
+
+**Gate:** the desktop workspace and guide open.
 
 ## 3. Optional hardware-free proof
 
@@ -83,12 +153,30 @@ This owns its Docker stack. It creates two homes, drives simulated camera/HA
 events, checks blind occupancy and protocol-client parity, interrupts cloud,
 restarts the simulated property adapter, and verifies recovery.
 
-It does not launch Flutter, the native editor executable, the production edge
+It does not launch React Native, the native editor executable, the production edge
 image, RTMO, or physical devices.
 
 **Gate:** exit 0 and `LumenSight rollout E2E passed`.
 
 ## 4. Start the chosen control plane
+
+### Private desktop stack
+
+Choose **Services → This computer → Private stack → Start**. This uses
+Docker Compose with the matching GHCR images and encrypted per-installation
+settings. Sign Docker in to GHCR with package read access for private packages.
+Use one coordinator on port 8787 at a time. Confirm five running services
+and a healthy gateway. The local endpoint is `http://127.0.0.1:8787`.
+The Linux controller reaches a separate HTTPS loopback gateway. The optional
+inference worker stays stopped until you start it explicitly. A phone or
+separate host needs its own trusted HTTPS path to the same coordinator.
+
+For an existing Railway deployment use **Services → Railway** with a token
+scoped to the intended project and environment. The token lives in memory
+until disconnect or quit. This controls deployments independently of your
+LumenSight account. Enter the public coordinator URL under **Account**.
+See [Deployment](deployment.md) for operator-managed hosting and recovery.
+
 
 ### Desktop-only local backend
 
@@ -98,7 +186,9 @@ docker compose -f server/docker-compose.yml ps
 ```
 
 No variables are required. Compose starts Fastify, PostgreSQL 17, Redis 8,
-MinIO, bucket creation, and migrations. Check:
+Silo object storage, bucket creation, and migrations. For an existing
+MinIO volume, follow the [backup and upgrade steps](deployment.md) first.
+Check these endpoints once the stack is ready.
 
 - `http://127.0.0.1:8787/healthz`
 - `http://127.0.0.1:8787/readyz`
@@ -117,60 +207,58 @@ TLS. Set final HTTPS `PUBLIC_URL` before account creation. Production requires
 `S3_FORCE_PATH_STYLE` when required. See [Deployment](deployment.md). Verify
 `PUBLIC_URL/readyz` from the workstation, phone network, and Linux edge host.
 
+For a reverse proxy, also set `LUMEN_TRUSTED_PROXIES` to its actual IP addresses
+or CIDR ranges so authentication limits distinguish clients. Leave it unset
+for direct local access; see the deployment reference for proxy requirements.
+
 **Gate:** the exact client origin returns 200 from `/readyz`.
 
-## 5. Create the first Owner or sign in
+## 5. Create the first Owner
 
-In **Home controls → Account → Change server**, set the same origin you
-verified in Step 4. A fresh profile can also take its initial server from
-`LUMEN_CONTROL_URL`.
+In **Account → Change server**, enter the verified control-plane address, including any path prefix. Choose **Create owner account** and enter an email, household name, and password of at least 12 characters. Add the setup key to your authenticator, save the recovery codes offline, and select **Verify enrollment**. If interrupted after saving the key, choose **Finish authenticator enrollment**.
 
-- For a new account, select **Create owner account**. Enter the email and
-  password, set up the authenticator, save the recovery codes privately
-  offline and verify the first code. If setup was interrupted, check the
-  account state before registering again.
-- For an existing account, sign in with a password and authenticator or
-  recovery code. Alternatively, choose **Use browser** and approve the code
-  shown by the editor on your trusted server.
+If the key or recovery codes never arrived, choose **Restart authenticator
+enrollment**. Enter the original email and password and confirm replacement.
+Keep only the new key and recovery codes. This works only before verification
+and preserves your original household. If verification already succeeded,
+choose **Sign in** instead. For the interactive bootstrap equivalent, use
+`pnpm run owner:setup --restart-enrollment` and review the replacement prompt.
 
-Open **Account details** to verify your email, sessions and household roles.
-Keep recovery codes and pairing challenges out of screenshots.
-If you sign out offline, use **Active sessions** on another signed-in
-device to check and revoke the old session.
+## 6. Sign in and create a property
 
-If the editor cannot read your saved sign-in, unlock the system credential
-store and reopen **Account**. If the saved item is gone, **Reset local
-session** removes this computer’s login and local edge bindings after
-confirmation. Sign in again, revoke the old session and rebind the edge.
+Choose **Sign in** for an existing account. Alternatively, choose **Account →
+Use browser**, enter the displayed code on your server, then return and choose
+**Finish sign-in**. Never authorize a code supplied by someone else.
+**Account details** shows your household memberships. In **Properties**, open an authorized property or choose **Create property**. Supply a household ID if you own several households. A new property starts as an empty draft. Choose **Generate edge code** for Step 7.
 
-## 6. Choose a property
+To replace a verified authenticator, sign in and use **Account details →
+Replace authenticator**. You need your password, a current code or unused
+recovery code, and a code from the new authenticator. Follow the
+[session and recovery steps](deployment.md#sessions-ownership-and-deletion)
+before retiring the original device.
 
-Open **Properties** and select the intended home. Use **Create property**
-only for a new site. Enter its name and, if you have more than one
-household, the household ID from **Account details**. A new home starts in
-Draft with an empty schema-v3 world at revision 0. If interrupted, check the
-list and retry with the same name and household to recover a pending request.
+## 7. Claim edge, bind HA, select initial lights
 
-For the desktop-only route, review the draft in **Overview** and skip to
-Step 10. For a new physical edge, an Owner chooses **Property edge →
-Generate edge code** just before the claim in Step 7. Check the expiry.
-Leave a working edge paired. For a replacement, follow the
-[release procedure](deployment.md#claim-and-start) while the old edge is
-still reachable.
+In **Controller**, use **Set up this computer** on the host running the
+private stack, or on a Docker host with a trusted remote coordinator. Select
+the pinned model and matching trusted TLS files. Host networking must be
+available. A LAN address makes the API listen on all IPv4 interfaces.
+Limit access to your trusted network. Use **Bind local edge** for an existing
+controller. After signing back in choose **Reconnect this computer** to
+restore a paired controller’s local binding. Grant UID 1200 read access
+to the mounted files without exposing the private key to other accounts.
 
-## 7. Claim the edge, bind Home Assistant and select lights
-
-On the Linux host, prepare a private file. This keeps an existing file
-intact. Preserve the original secret key when upgrading.
+For a separate Linux edge, run the following from the checkout on the edge.
+Create the environment once and keep existing settings when updating.
 
 ```bash
-test -e edge/.env || (umask 077 && set -C && cat edge/.env.example > edge/.env)
+if [[ ! -e edge/.env ]]; then
+  (umask 077; set -o noclobber; cat edge/.env.example > edge/.env)
+fi
 chmod 600 edge/.env
 ```
 
-Edit the file now. Replace every `CHANGE_ME`, path and hostname using
-the [edge variables](deployment.md#edge-variables).
-
+Replace every `CHANGE_ME` and every site-specific path or hostname. Core variables:
 
 | Variable | Meaning |
 | --- | --- |
@@ -178,9 +266,10 @@ the [edge variables](deployment.md#edge-variables).
 | `LUMEN_EDGE_LOCAL_TOKEN` | High-entropy local-admin bearer token |
 | `LUMEN_CONTROL_PLANE_URL` | Trusted HTTPS origin as seen from the edge |
 | `LUMEN_EDGE_PAIRING_CODE` | One-time code from Step 6 |
+| `LUMEN_EDGE_EXPECTED_HOME_ID` | Guard for the selected property ID |
 | `LUMEN_RTMO_MODEL_PATH` | Host model path mounted by Compose |
-| `LUMEN_EDGE_HOST` / `PORT` | LAN bind and API port, normally `0.0.0.0:7341` |
-| `LUMEN_EDGE_TLS_CERT_PATH` / `KEY_PATH` | Trusted TLS pair for exact hostname |
+| `LUMEN_EDGE_HOST` / `LUMEN_EDGE_PORT` | LAN bind and API port, normally `0.0.0.0:7341` |
+| `LUMEN_EDGE_TLS_CERT_PATH` / `LUMEN_EDGE_TLS_KEY_PATH` | Trusted TLS pair for exact hostname |
 
 Verify RTMO:
 
@@ -196,53 +285,46 @@ docker compose --env-file edge/.env -f edge/compose.yaml up --build -d --wait
 docker compose --env-file edge/.env -f edge/compose.yaml logs --tail 50 edge
 ```
 
-On the workstation, wait for **Property edge** to show the edge online.
-After a successful claim, remove the pairing code from the file and
-recreate the container while preserving the data volume.
+In **Controller**, check the lease state. After a successful claim, remove the pairing code from the edge environment and recreate the container with its persistent volume.
 
-1. In **Property edge → Bind local edge**, enter the trusted local HTTPS
-   origin and the administrator token from the edge. Verify the home and
-   hostname before proceeding.
-2. In **Connect Home Assistant**, supply its address and access token. The
-   editor sends the credentials directly to the bound edge.
-3. In **Lights → Choose Home Assistant lights**, check the reported state
-   and use **Add fixture** for each selected entity. Record the light IDs
-   for authoring. New fixtures are unmanaged and unassigned.
-4. Choose **Overview → Use shadow mode** for commissioning. Inspect the
-   decisions while physical automation remains disabled.
+Choose **Bind local edge** and enter the trusted HTTPS address and local administrator token. Then **Connect Home Assistant** validates the HA URL and access token at the edge. In **Lights → Choose Home Assistant lights**, select each required entity with **Add fixture**. Record the fixture IDs for authoring. Choose **Overview → Request Shadow**.
 
 ## 8. Map and author
 
-Use the same trusted control plane and property on the phone and desktop.
-To run from source, replace the placeholder with a hostname trusted by the
-phone. Start a separate shell at the repository root.
+This step uses the claimed and bound edge from Step 7. For standalone layouts, choose **Model editor**.
+
+Run the phone app and choose the same trusted HTTPS control origin at sign-in.
 
 ```bash
 cd mobile
-flutter pub get
-flutter analyze
-flutter test
-flutter run --dart-define=LUMEN_API_ENDPOINT=https://CHANGE_ME_CONTROL_PLANE_HOST
+pnpm install --frozen-lockfile
+pnpm run typecheck
+pnpm run lint
+pnpm test
+pnpm start
 ```
 
-`LUMEN_API_ENDPOINT` is a non-secret, build-time setting. A physical phone
-cannot reach the workstation at the phone's loopback address.
+Keep Metro running. In a second `mobile/` terminal, use `pnpm android` to install
+on a connected Android device/emulator. For iOS on macOS, install pods and run
+`pnpm ios` as described in [Mobile](mobile.md). The configured HTTPS origin must
+be reachable and trusted by the phone; host localhost is wrong.
 
-In the editor, use **Property edge → Pair a phone**. In the app, sign in,
-choose the same home and open **Map → Pair local edge**. Enter the trusted
-endpoint and one-time code, then compare the fingerprint. Complete the
-[guided pass](mobile.md#guided-mapping-pass) and wait for acknowledgements.
-After an interruption, review the saved frames before finishing or discarding.
+Choose **Controller → Pair a phone** on the desktop. Keep the local address, code, and fingerprint in view.
 
-Choose **Overview → Open property model** in the editor. Open the managed
-home schema in the Inspector and confirm the records in this order.
+In the app, log in/select home, choose **Map -> Pair Local Edge**, enter the
+trusted edge endpoint/code, compare fingerprint, finish the guided pass, and
+wait for exact acknowledgements.
 
-1. Property boundary and vertical range
-2. Indoor and bounded outdoor sections
-3. Directed portals, including exits from the property
-4. Camera definitions and expected portal coverage
-5. Fixtures using the light IDs and entity bindings from Step 7
-6. Zones with matching two-way fixture mappings
+Open **Overview → Open property model** in the desktop workspace.
+
+Author/confirm in order:
+
+1. property boundary and vertical range;
+2. indoor and bounded outdoor-property sections;
+3. directed portals, including property exits;
+4. camera definitions and expected portal coverage;
+5. fixtures using Step 7 light IDs/entity bindings;
+6. zones with matching two-way fixture mappings.
 
 Save and confirm `world_revision` advances. Capture proposes structural
 surfaces only; it never creates fixtures/zones. Cloud-only fallback is
@@ -250,68 +332,177 @@ read-only.
 
 **Gate:** capture complete, records confirmed, mappings agree, revision saved.
 
+For a local demo, **File → New Default Home** opens a furnished room.
+Choose **Add sample walk** before editing it, then **Play** or drag the
+timeline to inspect the light delay. Undo removes the walk. **Cutaway**
+hides the near walls for editing while preserving their effect on sight.
+For a blank project, choose **File → New Empty Layout**. See the
+[interface tour](interfaces.md) for the guide, editor and phone.
+
+### Find a light or sensor
+
+Open **Go to** with `Ctrl+K` or `⌘K`. Search properties from the property
+list. Once inside a property, type a name, ID or Home Assistant entity ID.
+Use the arrow keys and Enter to inspect a match. Search uses the selected
+property's last loaded data. Fixture and zone results open the room even
+while reconnecting. Camera and section results refresh from the coordinator.
+Selecting a search result never changes a light.
+
+For help without a GitHub account, open **Application → Get help from your
+Owner**. Copy the template into a message to your operator. It includes
+only the running version, client type and questions for you to answer.
+
+Open **Live status** in Studio or the editor’s property workspace. **Issues
+only** filters the received data locally. Select an item to review a fresh
+list before making changes. When disconnected, readings remain visible as
+last known. **Save status JSON** includes private fixture and occupancy data.
+For a support request, **Installation diagnostics → Save diagnostics JSON**
+omits paths, property details and credentials.
+
+### Reopen a layout or recover an interruption
+
+In the local model editor, **File → Recent layouts** lists up to ten local
+projects. Clearing the list preserves the projects. Use **View → Find Object**
+(`Ctrl+F` or `⌘F`) to search the entire layout by object ID, type or collection.
+Press Enter to focus the first match. A surface result frames its bounds.
+A boundary, section, portal, camera, fixture or zone opens its Inspector.
+Live camera permission belongs in **Cameras** and live overrides in **Lights**.
+**View → Reset Workspace** restores the panels. **Restore graphics defaults**
+resets display preferences, including the frame-rate overlay. A renderer,
+GPU or scale change may require reopening the editor.
+
+After a crash, choose **Open local editor → File → Recover draft**. An
+automatic copy can lag recent edits. Save the recovered layout under a
+new name and review it before any manual transfer. An automatic copy
+does not publish a managed revision. Use **Export Local Draft** in a
+managed editor or **Save As** locally and keep the complete `.lumenworld`
+folder. Reopen it with **Open Layout**. Save outside the private Recovery
+and editor cache folders of both release channels. **Save As** asks before
+replacing an existing layout. **Export Local Draft** requires a new name.
+Keep a separate backup before changing a property.
+
+Use `Ctrl+Shift+S` or `⌘⇧S` for **Save As** or **Export Local Draft**.
+`Ctrl+Shift+Z` or `⌘⇧Z` redoes the last undone edit. If another window
+has saved the project or its manifest disappeared, a normal save stops.
+Keep the unsaved edits with **Save As** in a new location, then reopen the
+original to compare. Recovery and draft exports never publish a layout.
+
+**File → Publish Home** sends the current snapshot to the bound writer.
+You can keep editing while it saves. Publish again to include later edits.
+Closing during publication waits for confirmation and keeps the editor
+open if more edits remain. Choose **Keep open** to cancel the pending close.
+If the receipt is missing, the writer may already have accepted the layout.
+Choose **File → Review Latest and Reapply Draft** before publishing again,
+or **Export Local Draft** to preserve a separate copy.
+
 ## 9. Commission cameras and finalize lights
-1. Select **Cameras → Discover cameras** to check the local inventory.
-   Select **Bind authored camera** and enter the authored ID, ONVIF or
-   RTSP address, optional credentials and the matching profile. Use
-   `manual` for an RTSP source.
-2. Choose **Calibrate**. Enter at least four real correspondences, one
-   `imageX,imageY,worldX,worldZ` row per marker, the floor height in metres
-   and the camera's forward vector. Select **Check calibration** after the
-   edge has processed the request. Verify online state and portal coverage.
-   If the configuration changed during review, reopen **Cameras** or
-   **Property edge** and check the current values before submitting again.
-3. In **Lights → Manage fixture**, choose **Classify fixture** and **Assign
-   zones**. Enable management only after confirming both sides of each
-   mapping. An Owner must explicitly enable inferred occupancy on eligible
-   outdoor fixtures. Verify actual readings and timestamps.
 
-## 10. Review, activate and stop
+In **Cameras**, use **Discover cameras** and **Bind authored camera**. Supply the authored ID, real ONVIF or RTSP address, and required credentials. Choose the profile or allow automatic selection. ONVIF requests have a 10-second deadline and a 4 MiB response limit. If the catalog and controller revisions differ, refresh the property and check the camera ID before retrying the binding.
 
-Leave unpaired desktop homes in Draft. Open **Live status** to check the
-connection and last known state. For real properties, stay in Shadow while
-walking across a confirmed portal. Check revisions, occupancy, cameras and
-reported fixture state on desktop and phone. **Issues only** isolates faults.
-See [the illustrated status check](interfaces.md#review-a-property-in-the-editor)
-for an example of a light mismatch in Shadow.
-Save a status snapshot only to a location suitable for private home data.
+Use **Calibrate** to request a local 640 × 640 still. Enter at least four floor correspondences and three measured points above the floor for eye-height calibration. Each row contains image X Y in pixels, world X Z in metres and the optional elevation Y. Supply floor height and the camera forward vector. Choose **reachable** for unobstructed eye-to-zone paths or **in_view** to also require measured viewing direction. Reopen **Cameras** to check reported health and calibration.
 
-Once commissioning passes, the Owner can choose **Overview → Activate
-automation**. Use **Use shadow mode** to stop automation. Use **Resume auto**
-to undo a forced light override. Confirm the room is clear before clearing
-an uncertain occupancy count.
+In **Lights → Manage fixture**, confirm indoor or outdoor classification and use **Assign zones** to select published zones. Enable management explicitly. Outdoor inferred occupancy and per-camera cloud inference require separate Owner consent.
 
-For local development, check the affected workspaces. The hardware-free
-proof in Step 3 runs separately. The native suite uses the build directory
-printed by the source helper.
+## 10. Review, activate, operate, verify, stop
+
+In **Overview**, select a fixture and activation zone. The sightline panel
+shows the estimated eye height and error bound when available. An empty
+frame means no observer was seen. An uncertain path can mean that a source
+or eye estimate is missing. Check camera health before drawing conclusions
+about an empty room.
+
+A desktop-only property can stay in draft. For a real property, review cameras, reported and desired light states, occupancy, and the published world in shadow. An Owner selects **Overview → Activate** when readiness checks pass. **Request Shadow** queues a pause. Use **Force on**, **Force off**, or **Resume auto** for a specific light.
+Confirm the fixture and check the reported state afterward. If refreshing
+fails after the request was accepted, retry the read first. A queued change
+is not evidence that the lamp switched.
+
+If the coordinator is unavailable, choose **Pause locally** from the bound Owner desktop. If the controller reports a newer configuration, review that number and
+confirm the pause again. Wait for **Local Shadow** and the confirmed configuration number. Fixture readings show the last report while the coordinator catches up. A pause stops automation and does not guarantee that a lamp is off. After reconnection, verify **Shadow** and the reported light state before reviewing activation again.
+
+Before full verification, follow the [mobile build setup](mobile.md#build-and-launch)
+to prepare JDK 17 and install the Android SDK packages. Run both commands from
+the repository root.
 
 ```bash
-pnpm run typecheck
-pnpm test
-pnpm --dir guide-site test
-ctest --test-dir "${BUILD_DIR:?Set BUILD_DIR to the native build directory}" --output-on-failure
+pnpm run test:e2e:rollout
+bash scripts/verify.sh
 ```
 
-Stop only the development stacks you started. Run each command on its own
-host. Stopping an edge interrupts local automation. These commands preserve
-the data volumes.
+`verify.sh` does not include rollout. It may skip Docker, builds iOS only on
+macOS, and skips real RTMO golden inference unless
+`LUMEN_RTMO_GOLDEN_MODEL_PATH` points to the verified model.
+
+Stop while preserving volumes:
 
 ```bash
 docker compose -f server/docker-compose.yml down
 docker compose --env-file edge/.env -f edge/compose.yaml down
 ```
 
-## Troubleshooting
+Add `--volumes` only for an intentional destructive reset.
 
-1. Verify `/readyz` and the exact server in **Account**. Confirm the signed-in
-   email, home and role. Refresh the affected page before retrying an
-   interrupted change.
-2. Check the edge heartbeat and local binding separately. Test cameras and
-   Home Assistant from the Linux edge. Wait for calibration to complete.
-3. Use reported state and the observation time to check what happened at
-   the fixture. Return to Shadow before changing topology or devices.
-4. Choose **Settings → Diagnostics → Save diagnostics JSON** for a redacted
-   report. Remove identifiers and private home details from any other
-   attachments before sharing.
-5. For service variables, optional cloud inference, backups or recovery,
-   see [Deployment](deployment.md).
+## Environment summary
+
+### Clients
+
+| Variable | Secret? | Meaning |
+| --- | --- | --- |
+| `LUMEN_UPDATE_SOURCE` | No | Trusted standalone editor release directory containing `manifest.json` |
+| `LUMEN_CONTROL_URL` | No | Default desktop control-plane address |
+| `LUMEN_EDGE_LOCAL_TOKEN` | Yes | Local-edge administrator secret used for **Bind local edge** |
+| Mobile sign-in server | No | Trusted HTTPS coordinator URL, chosen while signed out |
+| `LUMEN_NATIVE_ROOT` / `LUMEN_GUIDE_ROOT` | No | Activation source overrides |
+
+### Services
+
+Production control plane needs HTTPS `PUBLIC_URL`, signing secret, PostgreSQL,
+Redis, and complete S3 credentials. Edge values are in `edge/.env.example`.
+Camera URLs/passwords and HA tokens use private desktop fields and edge secret storage,
+never argv, project files, logs, traces, or crash reports.
+
+Optional cloud inference needs verified RTMO, X25519 private key, the full
+control-plane authorization URL, and matching internal secret. Production edge
+accepts only HTTPS worker; the local HTTP worker profile needs TLS termination.
+
+## Troubleshooting order
+
+1. Check exact control-plane `/readyz`.
+2. Check the address shown in **Account**.
+3. Open **Account details** and the selected property’s **Overview**.
+4. Check cloud edge status, then trusted local binding.
+5. Test camera/HA reachability from Linux edge, not workstation.
+6. Poll calibration; submission is not completion.
+7. Treat reported state/timestamp as physical truth, not Desired.
+8. Return to shadow before changing live topology/devices.
+9. Open **Application → Installation diagnostics**.
+
+CLI and mobile HTTP requests time out after 30 seconds across headers and body.
+Retry after checking the endpoint and connectivity; a timeout does not prove a
+mutation failed. Capture retries retain the capture ID; other mutation retries
+must reuse the original idempotency key when that operation supports one.
+
+For an unreadable sign-in, unlock the operating system’s credential store
+and retry. **Reset local session** appears when the protected login cannot
+be read. It rechecks the stored session and tests the provider before
+replacing the local login and controller bindings. Sign in again, revoke
+the old server session under **Account details → Active sessions** and
+rebind the controller. A network outage alone does not require a reset.
+
+For Studio updates, check the running version and the selected channel
+under **Application**. [Release operations](releases.md#update-from-the-app)
+covers private repositories, offline verification and switching back to
+Stable. Automatic downloads need a separate choice. **Later** keeps a verified
+package available in **Application**. Preferences export and restore preserve
+accounts and property data. Import keeps
+this device’s check and download permissions, including an unanswered prompt.
+
+To retire a phone, sign it out under **Account details → Active sessions**.
+From each affected property, an Owner with the local controller bound can
+open **Controller → Paired phones**, compare the full fingerprint under
+**Map → Local pairing** and confirm **Revoke access** on every matching
+active session. See [phone pairing](mobile.md#pair-the-phone-to-the-local-edge).
+
+If the native installer updater reports a leftover lock, it prints the exact path and whether
+the recorded owner process still exists. Stop all Lumen updaters before manually
+removing that file, then retry. Automatic stale-lock deletion is deliberately
+avoided because concurrent recovery can remove another updater's live lock.

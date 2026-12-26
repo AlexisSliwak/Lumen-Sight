@@ -36,10 +36,9 @@ export function prepareRtmoInput(
   return result;
 }
 
+/** The pinned SDK emits input-image pixels; never infer units from a value. */
 export function decodeRtmoOutputs(
   outputs: Readonly<Record<string, OnnxValue>>,
-  width: number,
-  height: number,
 ): Detection[] {
   const tensors = Object.values(outputs).filter(
     (value): value is Tensor => value instanceof Tensor,
@@ -55,8 +54,9 @@ export function decodeRtmoOutputs(
   if (!boxes || !keypoints) {
     throw new Error('Unsupported RTMO output layout.');
   }
-  const boxData = Array.from(boxes.data as ArrayLike<number>, Number);
-  const pointData = Array.from(keypoints.data as ArrayLike<number>, Number);
+  // Filter scores before materializing keypoints; keep tensor buffers in place.
+  const boxData = boxes.data;
+  const pointData = keypoints.data;
   const boxStride = boxes.dims.at(-1) ?? 0;
   const count = Math.floor(boxData.length / boxStride);
   const pointStride = count > 0
@@ -69,30 +69,26 @@ export function decodeRtmoOutputs(
   for (let row = 0; row < count; row += 1) {
     const boxOffset = row * boxStride;
     const pointOffset = row * pointStride;
-    const score = boxData[boxOffset + 4] ?? 0;
+    const score = Number(boxData[boxOffset + 4]);
     if (!Number.isFinite(score) || score < RTMO_SCORE_THRESHOLD) continue;
     const points: Detection['keypoints'][number][] = [];
     for (let index = 0; index + 2 < pointStride; index += 3) {
       points.push({
-        x: scale(pointData[pointOffset + index] ?? 0, width),
-        y: scale(pointData[pointOffset + index + 1] ?? 0, height),
-        confidence: pointData[pointOffset + index + 2] ?? 0,
+        x: Number(pointData[pointOffset + index]),
+        y: Number(pointData[pointOffset + index + 1]),
+        confidence: Number(pointData[pointOffset + index + 2]),
       });
     }
     detections.push({
       score,
       bounds: [
-        scale(boxData[boxOffset] ?? 0, width),
-        scale(boxData[boxOffset + 1] ?? 0, height),
-        scale(boxData[boxOffset + 2] ?? 0, width),
-        scale(boxData[boxOffset + 3] ?? 0, height),
+        Number(boxData[boxOffset]),
+        Number(boxData[boxOffset + 1]),
+        Number(boxData[boxOffset + 2]),
+        Number(boxData[boxOffset + 3]),
       ],
       keypoints: points,
     });
   }
   return detections;
-}
-
-function scale(value: number, extent: number): number {
-  return value >= 0 && value <= 1 ? value * extent : value;
 }

@@ -266,6 +266,182 @@ void testLargeValidRenderFrameValidation() {
         "validation must inspect the full large batch");
 }
 
+void testVoxelInstanceValidationAndAccounting() {
+    auto frame = validRenderFrame();
+    const auto count = frame.vertexCount();
+    const auto bytes = frame.uploadBytes();
+    frame.batchVersion = 27;
+    auto instances = std::make_shared<std::vector<lumen::EditorVoxelInstance>>(513);
+    frame.voxelInstances = instances;
+    frame.gridVertices = frame.lines.size();
+    require(frame.valid() && frame.vertexCount() == count + 8U * instances->size()
+                && frame.uploadBytes() == bytes + 120U + instances->size() * sizeof(lumen::EditorVoxelInstance),
+            "instance uploads must account for actual corners and packed bytes");
+    lumen::editor_renderer_detail::UploadedBatch slot;
+    slot.submitted(frame);
+    require(slot.matches(frame), "an unchanged instance batch is reusable");
+    frame.gridVertices = 1;
+    require(!slot.matches(frame) && !slot.valid(frame), "the grid may not split a line");
+    frame.gridVertices = frame.lines.size() + 2;
+    require(!slot.valid(frame), "the grid split cannot exceed the number of vertices");
+    frame.gridVertices = frame.lines.size();
+    auto other = std::make_shared<std::vector<lumen::EditorVoxelInstance>>(*instances);
+    frame.voxelInstances = other;
+    require(!slot.matches(frame) && slot.valid(frame), "replacement instance storage must be checked");
+    other->back().corners.back()[2] = std::numeric_limits<float>::quiet_NaN();
+    require(!slot.valid(frame), "all corners in the last instance must be finite");
+    frame.voxelInstances.reset();
+    frame.gridVertices = 0;
+    require(frame.valid() && !slot.matches(frame) && frame.uploadBytes() == bytes,
+            "returning to ordinary vertices must invalidate cached instance data");
+}
+
+void testIndependentVoxelLifetime() {
+    auto frame = validRenderFrame();
+    auto instances = std::make_shared<std::vector<lumen::EditorVoxelInstance>>(2);
+    frame.voxelInstances = instances;
+    frame.batchVersion = 1;
+    lumen::editor_renderer_detail::UploadedBatch slot;
+    slot.submitted(frame);
+    ++frame.batchVersion;
+    require(slot.retainedVoxelBytes(frame) == 0, "an unversioned map requires a full upload");
+    frame.voxelBatchVersion = 4;
+    slot.submitted(frame);
+    const auto prefix = frame.voxelBytes();
+    require(prefix == 120U + sizeof(lumen::EditorVoxelInstance) * 2, "one shared index table per map");
+    ++frame.batchVersion;
+    require(!slot.matches(frame) && slot.retainedVoxelBytes(frame) == prefix && slot.valid(frame),
+            "a changed scene can retain the immutable map in one submitted slot");
+    frame.lines.back().x = std::numeric_limits<float>::infinity();
+    require(!slot.valid(frame), "retaining the map cannot hide an invalid overlay");
+    frame.lines.back().x = 0.0F;
+    frame.batchVersion = 0;
+    require(slot.retainedVoxelBytes(frame) == 0, "zero frame version must force a complete transfer");
+    frame.batchVersion = 3;
+    frame.voxelInstances = std::make_shared<const std::vector<lumen::EditorVoxelInstance>>(*instances);
+    require(!slot.retainedVoxelBytes(frame), "equal-sized independent maps may not reuse an allocation");
+    frame.voxelInstances = instances;
+    frame.triangles.clear();
+    frame.lines.clear();
+    require(frame.uploadBytes() == slot.retainedVoxelBytes(frame) && slot.valid(frame),
+            "retaining a map-only frame leaves no buffer copy to submit");
+    ++frame.voxelBatchVersion;
+    instances->back().corners.back()[2] = std::numeric_limits<float>::infinity();
+    require(!slot.retainedVoxelBytes(frame) && !slot.valid(frame),
+            "a new map generation requires full validation even at the same address");
+    instances->back().corners.back()[2] = 0.0F;
+    slot.submitted(frame);
+    const std::weak_ptr<const std::vector<lumen::EditorVoxelInstance>> lifetime = instances;
+    frame.voxelInstances.reset();
+    instances.reset();
+    require(lifetime.expired() && !slot.retainedVoxelBytes(frame),
+            "submitted frames cannot retain the previous world's map");
+}
+
+void testUploadedBatchReuse() {
+    auto frame = validRenderFrame();
+    frame.triangles.reserve(6);
+    frame.translucentTriangles = frame.triangles;
+    frame.batchVersion = 7;
+    lumen::editor_renderer_detail::UploadedBatch slot;
+    lumen::editor_renderer_detail::UploadedBatch other;
+    require(slot.valid(frame) && !slot.matches(frame),
+            "validation alone must not publish an unsubmitted upload");
+    slot.submitted(frame);
+    require(slot.matches(frame) && slot.valid(frame) && !other.matches(frame),
+            "only the slot with a successful upload may reuse the batch");
+
+    frame.viewport.width = 720;
+    frame.horizontalTangent = 0.8F;
+    require(slot.matches(frame) && slot.valid(frame),
+            "a viewport or projection change can reuse unchanged vertices");
+    frame.viewport.width = 0;
+    require(!slot.valid(frame), "cached geometry cannot mask an empty viewport");
+    frame.viewport.width = 720;
+    frame.verticalTangent = std::numeric_limits<float>::infinity();
+    require(!slot.valid(frame), "cached geometry cannot mask invalid projection");
+    frame.verticalTangent = 0.7F;
+    frame.clearGreen = -0.01F;
+    require(!slot.valid(frame), "cached geometry cannot mask invalid clear color");
+    frame.clearGreen = 0.5F;
+    frame.farM = frame.nearM;
+    require(!slot.valid(frame), "cached geometry cannot mask invalid clipping");
+    frame.farM = 500.0F;
+
+    auto replacement = frame;
+    replacement.lines.back().alpha = std::numeric_limits<float>::quiet_NaN();
+    require(!slot.matches(replacement) && !slot.valid(replacement),
+            "a new buffer with the same version and counts needs full validation");
+    const auto count = frame.vertexCount();
+    frame.triangles.resize(6);
+    frame.translucentTriangles.clear();
+    frame.triangles.back().red = 2.0F;
+    require(frame.vertexCount() == count && !slot.matches(frame) && !slot.valid(frame),
+            "moving a triangle between partitions must invalidate the upload");
+    frame.triangles.pop_back();
+    require(!slot.valid(frame), "an incomplete triangle must be rejected");
+    frame.triangles.push_back(validVertex(0.0F, 0.0F, 1.0F));
+    require(slot.valid(frame) && !slot.matches(frame),
+            "a valid retry still needs submission");
+    slot.submitted(frame);
+    ++frame.batchVersion;
+    frame.lines.back().z = std::numeric_limits<float>::infinity();
+    require(!slot.matches(frame) && !slot.valid(frame) && !frame.valid(),
+            "a changed version must validate every vertex, including the final line");
+    frame.lines.back().z = 1.0F;
+    frame.batchVersion = 0;
+    require(slot.valid(frame), "unversioned frames remain renderable");
+    slot.submitted(frame);
+    frame.lines.back().green = -1.0F;
+    require(!slot.matches(frame) && !slot.valid(frame),
+            "version zero must always scan the full batch");
+    frame.batchVersion = 7;
+    require(!slot.matches(frame) && !slot.valid(frame),
+            "an unversioned upload replaces the previous version in the slot");
+}
+
+void testWorldImageReuse() {
+    auto frame = validRenderFrame();
+    frame.batchVersion = 19;
+    lumen::editor_renderer_detail::RenderedWorld first;
+    lumen::editor_renderer_detail::RenderedWorld second;
+    const auto reusable = [&] { return first.matches(frame, 640, 360); };
+    require(!reusable(), "an image without a completed submission cannot be sampled");
+    first.submitted(frame, 640, 360);
+    require(reusable() && !second.matches(frame, 640, 360),
+            "each acquired image has an independent rendered result");
+    frame.viewport.x += 50;
+    frame.viewport.y -= 10;
+    require(reusable(), "moving the composite should preserve offscreen pixels");
+    require(!first.matches(frame, 1280, 360) && !first.matches(frame, 640, 720),
+            "either target dimension invalidates the stored image");
+    for (auto* value : {&frame.horizontalTangent, &frame.verticalTangent,
+                        &frame.nearM, &frame.farM, &frame.clearRed, &frame.clearGreen,
+                        &frame.clearBlue, &frame.clearAlpha}) {
+        const float saved = *value;
+        *value *= 0.5F;
+        require(!reusable(), "projection and clear changes must redraw the world");
+        *value = saved;
+        require(reusable(), "a rejected candidate must not change the stored image");
+    }
+    const auto copy = frame;
+    require(!first.matches(copy, 640, 360), "new vertex storage must be redrawn");
+    second.submitted(frame, 640, 360);
+    frame.lines.clear();
+    require(!reusable() && !second.matches(frame, 640, 360),
+            "changed partition lengths invalidate all prior images");
+    first.submitted(frame, 640, 360);
+    ++frame.batchVersion;
+    require(!reusable(), "in-place edits advance the vertex batch");
+    first.submitted(frame, 640, 360);
+    require(reusable(), "a submitted new generation may be reused");
+    first = {};
+    require(!reusable(), "replacement attachments start empty");
+    frame.batchVersion = 0;
+    first.submitted(frame, 640, 360);
+    require(!reusable(), "version zero always redraws, even on the same attachment");
+}
+
 void testUnavailableRendererContract() {
     lumen::GraphicsPreferences preferences;
     preferences.backend = lumen::GraphicsBackend::Vulkan;
@@ -344,13 +520,17 @@ void testOffscreenTargetPlanning() {
 
 int main() {
     try {
-        testRenderFrameValidation();
         testLineClippingForViewportGrid();
+        testRenderFrameValidation();
         testRenderFrameRejectsInvalidViewportAndProjection();
         testRenderFrameRejectsInvalidClearColors();
         testRenderFrameRejectsIncompleteTopology();
         testRenderFrameRejectsInvalidVertices();
         testLargeValidRenderFrameValidation();
+        testVoxelInstanceValidationAndAccounting();
+        testIndependentVoxelLifetime();
+        testUploadedBatchReuse();
+        testWorldImageReuse();
         testUnavailableRendererContract();
         testOffscreenTargetPlanning();
         std::cout << "editor renderer tests passed\n";

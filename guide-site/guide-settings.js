@@ -64,6 +64,7 @@ export function mountSettings(routes, progress) {
     if (offered) {
       $("[data-offer-title]").textContent = "What’s new in " + name(channel) + " v" + offered.version;
       $("[data-offer-notes]").textContent = offered.notes;
+      $("[data-guide-digest]").textContent = offered.sha256;
       $("[data-download]").href = offered.href;
     } else {
       $("[data-download]").removeAttribute("href");

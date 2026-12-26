@@ -1,52 +1,42 @@
-import {readFile} from 'node:fs/promises';
+import {lstat, readFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 
-const MAX_MANAGED_RECORDS = 100_000;
+import {
+  MAX_MANAGED_RECORDS,
+  type PlanPoint,
+  fnv1a64,
+  parseBoolean,
+  requiredToken,
+  requireLength,
+  tokenize,
+  unique,
+  variableValues,
+  type ActiveWorldSection,
+  type ActiveWorldPortal,
+  type ActiveWorldCamera,
+  type ActiveWorldZone,
+  type ActiveWorldFixture,
+  type ActiveWorldConfiguration,
+} from '../managed-records.js';
 
-export interface ActiveWorldSection {
-  readonly id: string;
-  readonly coverage: string;
-  readonly occupancyPolicy: string;
-  readonly confirmed: boolean;
+export type {
+  ActiveWorldSection,
+  ActiveWorldPortal,
+  ActiveWorldCamera,
+  ActiveWorldZone,
+  ActiveWorldFixture,
+  ActiveWorldConfiguration,
+};
+
+function coordinate(tokens: readonly string[], index: number): number {
+  const raw = requiredToken(tokens, index);
+  const value = Number(raw);
+  if (!raw.trim() || !Number.isFinite(value)) throw new Error('Expected a finite measurement.');
+  return value;
 }
 
-export interface ActiveWorldPortal {
-  readonly id: string;
-  readonly fromSectionId: string;
-  readonly toSectionId: string;
-  readonly confirmed: boolean;
-  readonly expectedCameraIds: readonly string[];
-}
-
-export interface ActiveWorldCamera {
-  readonly id: string;
-  readonly sourceBindingId: string;
-  readonly calibration: string;
-}
-
-export interface ActiveWorldZone {
-  readonly id: string;
-  readonly sectionId: string;
-  readonly confirmed: boolean;
-  readonly fixtureIds: readonly string[];
-}
-
-export interface ActiveWorldFixture {
-  readonly id: string;
-  readonly entityBindingId: string;
-  readonly location: string;
-  readonly managed: boolean;
-  readonly zoneIds: readonly string[];
-}
-
-export interface ActiveWorldConfiguration {
-  readonly schemaVersion: 3;
-  readonly propertyBoundaryConfirmed: boolean;
-  readonly sections: readonly ActiveWorldSection[];
-  readonly portals: readonly ActiveWorldPortal[];
-  readonly cameras: readonly ActiveWorldCamera[];
-  readonly zones: readonly ActiveWorldZone[];
-  readonly fixtures: readonly ActiveWorldFixture[];
+function point(tokens: readonly string[], index: number): PlanPoint {
+  return [coordinate(tokens, index), coordinate(tokens, index + 1), coordinate(tokens, index + 2)];
 }
 
 /**
@@ -56,6 +46,12 @@ export interface ActiveWorldConfiguration {
 export async function loadActiveWorldConfiguration(
   directory: string,
 ): Promise<ActiveWorldConfiguration> {
+  try {
+    await lstat(resolve(directory, '.save-journal'));
+    throw new Error('The active world has an unfinished save journal; recover it with the native loader.');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   const [manifestText, managed] = await Promise.all([
     readFile(resolve(directory, 'manifest.json'), 'utf8'),
     readFile(resolve(directory, 'managed.lmc')),
@@ -123,8 +119,11 @@ function parseManagedRecords(text: string): ActiveWorldConfiguration {
         requireLength(tokens, 12);
         const id = requiredToken(tokens, 1);
         unique(ids.section, id, 'section');
-        variableValues(tokens, 11, 3);
+        const polygon = variableValues(tokens, 11, 3);
         sections.push({
+          name: requiredToken(tokens, 2),
+          floorId: requiredToken(tokens, 8),
+          polygon: Array.from({length: polygon.length / 3}, (_, i) => point(polygon, i * 3)),
           id,
           coverage: requiredToken(tokens, 6),
           occupancyPolicy: requiredToken(tokens, 7),
@@ -151,6 +150,7 @@ function parseManagedRecords(text: string): ActiveWorldConfiguration {
         unique(ids.camera, id, 'camera');
         variableValues(tokens, 23, 1);
         cameras.push({
+          position: point(tokens, 2),
           id,
           sourceBindingId: requiredToken(tokens, 14),
           calibration: requiredToken(tokens, 15),
@@ -162,6 +162,10 @@ function parseManagedRecords(text: string): ActiveWorldConfiguration {
         const id = requiredToken(tokens, 1);
         unique(ids.zone, id, 'zone');
         zones.push({
+          min: point(tokens, 2),
+          max: point(tokens, 5),
+          onDelayMs: coordinate(tokens, 9),
+          offDelayMs: coordinate(tokens, 10),
           id,
           sectionId: requiredToken(tokens, 11),
           confirmed: parseBoolean(tokens[12]),
@@ -204,93 +208,4 @@ function parseManagedRecords(text: string): ActiveWorldConfiguration {
     zones,
     fixtures,
   };
-}
-
-function tokenize(line: string): string[] {
-  const tokens: string[] = [];
-  let current = '';
-  let quoted = false;
-  let escaped = false;
-  let active = false;
-  for (const character of line) {
-    if (quoted) {
-      active = true;
-      if (escaped) {
-        current += character;
-        escaped = false;
-      } else if (character === '\\') {
-        escaped = true;
-      } else if (character === '"') {
-        quoted = false;
-      } else {
-        current += character;
-      }
-    } else if (character === '"') {
-      quoted = true;
-      active = true;
-    } else if (/\s/u.test(character)) {
-      if (active) {
-        tokens.push(current);
-        current = '';
-        active = false;
-      }
-    } else {
-      current += character;
-      active = true;
-    }
-  }
-  if (quoted || escaped) throw new Error('Unterminated quoted field.');
-  if (active) tokens.push(current);
-  return tokens;
-}
-
-function parseBoolean(value: string | undefined): boolean {
-  if (value === '1' || value === 'true') return true;
-  if (value === '0' || value === 'false') return false;
-  throw new Error('Invalid boolean field.');
-}
-
-function variableValues(
-  tokens: readonly string[],
-  countIndex: number,
-  width: number,
-): string[] {
-  const countText = tokens[countIndex];
-  if (!countText || !/^\d+$/u.test(countText)) {
-    throw new Error('Invalid record count.');
-  }
-  const count = Number(countText);
-  if (
-    !Number.isSafeInteger(count) ||
-    count < 0 ||
-    count > MAX_MANAGED_RECORDS ||
-    tokens.length !== countIndex + 1 + count * width
-  ) {
-    throw new Error('Managed record count does not match its values.');
-  }
-  return tokens.slice(countIndex + 1);
-}
-
-function requireLength(tokens: readonly string[], minimum: number): void {
-  if (tokens.length < minimum) throw new Error('Truncated managed record.');
-}
-
-function requiredToken(tokens: readonly string[], index: number): string {
-  const value = tokens[index];
-  if (value === undefined) throw new Error('Truncated managed record.');
-  return value;
-}
-
-function unique(values: Set<string>, id: string, kind: string): void {
-  if (values.has(id)) throw new Error(`Duplicate ${kind} record.`);
-  values.add(id);
-}
-
-function fnv1a64(value: Uint8Array): string {
-  let hash = 0xcbf29ce484222325n;
-  for (const byte of value) {
-    hash ^= BigInt(byte);
-    hash = BigInt.asUintN(64, hash * 0x100000001b3n);
-  }
-  return hash.toString(16).padStart(16, '0');
 }

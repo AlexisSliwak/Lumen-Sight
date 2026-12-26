@@ -2,48 +2,59 @@ name: Light Engine CI
 
 on:
   push:
+    branches: ["**"]
   pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
 
 env:
   PNPM_VERSION: 11.5.1
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   control-plane:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
-      - name: Verify the desktop, server and edge protocol bindings
-        run: |
-          pnpm run protocol:generate
-          git diff --exit-code -- shared/generated/lumen_v2.ts edge/generated/lumen_v2.ts
-      - run: pnpm test
+      - run: pnpm run typecheck
+      - run: bash scripts/ci/test-control-plane.sh
+      - run: pnpm --dir mobile install --frozen-lockfile
+      - run: pnpm --dir mobile run test:account
       - run: pnpm audit --audit-level high
 
   edge-adapter:
     runs-on: ubuntu-latest
     defaults:
       run:
+        shell: bash
         working-directory: edge
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: pnpm
           cache-dependency-path: edge/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      - run: pnpm run typecheck
       - run: pnpm test
       - run: pnpm audit --audit-level high
 
@@ -51,30 +62,63 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
+        shell: bash
         working-directory: cloud-worker
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: pnpm
           cache-dependency-path: cloud-worker/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      - run: pnpm run typecheck
       - run: pnpm test
       - run: pnpm audit --audit-level high
+
+  desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            desktop/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+      - run: pnpm --dir desktop install --frozen-lockfile
+      - run: pnpm --dir desktop run typecheck
+      - run: pnpm --dir desktop audit --audit-level high
+      - run: bash scripts/ci/check-shell.sh
+      - run: shellcheck scripts/*.sh scripts/ci/*.sh
+      - run: node --test scripts/tests/*.test.mjs
+      - run: bash scripts/ci/test-activation.sh
+      - run: bash scripts/ci/test-releases.sh
+      - run: bash scripts/ci/check-compose.sh
+      - name: Install desktop and disposable keyring dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libsecret-tools gnome-keyring dbus-x11 libgtk-3-0t64 libnss3 libasound2t64 libgbm1 xvfb
+      - run: bash scripts/ci/test-electron.sh
 
   rollout-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - run: pnpm run test:e2e:rollout
@@ -89,17 +133,19 @@ jobs:
       VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
       VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-cache,readwrite
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Check source activation with the macOS system shell
+        if: runner.os == 'macOS'
+        run: PATH="/bin:$PATH" bash scripts/ci/test-activation.sh
       - name: Install Linux window-system dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --yes \
-            autoconf \
-            autoconf-archive \
-            automake \
-            libtool \
-            libltdl-dev \
+            autoconf autoconf-archive automake libtool libltdl-dev \
             libasound2-dev \
             libdbus-1-dev \
             libdecor-0-dev \
@@ -123,99 +169,72 @@ jobs:
             libxtst-dev \
             mesa-vulkan-drivers \
             xvfb
-      - name: Check out the pinned vcpkg toolchain
-        uses: actions/checkout@v4
+      - name: Configure native and graphical tests
+        uses: ./.github/actions/configure-native
         with:
-          repository: microsoft/vcpkg
-          ref: 0878b5224d4a4968940ee296a2e7fae2d3b62983
-          path: .vcpkg
-      - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
-        with:
-          path: .vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json') }}
-          restore-keys: |
-            vcpkg-${{ runner.os }}-${{ runner.arch }}-
-      - name: Prepare vcpkg binary cache
-        shell: pwsh
-        run: New-Item -ItemType Directory -Force .vcpkg-cache
-      - name: Bootstrap vcpkg
-        shell: pwsh
-        run: |
-          if ($IsWindows) {
-            & "$env:VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics
-          } else {
-            & "$env:VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
-          }
-      - name: Configure
-        shell: pwsh
-        run: |
-          $commonArguments = @(
-            "-S", ".",
-            "-B", "build",
-            "-DCMAKE_BUILD_TYPE=Debug",
-            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake",
-            "-DLUMEN_BUILD_GRAPHICAL_EDITOR=ON",
-            "-DLUMEN_REQUIRE_GRAPHICAL_EDITOR=ON",
-            "-DLUMEN_REQUIRE_VULKAN_EDITOR=ON",
-            "-DLUMEN_WARNINGS_AS_ERRORS=ON"
-          )
-          if ($IsWindows) {
-            cmake @commonArguments -A x64
-          } else {
-            cmake @commonArguments -G Ninja
-          }
+          mode: test
+          cache-prefix: vcpkg-${{ runner.os }}-${{ runner.arch }}
       - name: Build
         run: cmake --build build --config Debug --parallel 4
       - name: Test
         run: ctest --test-dir build -C Debug --output-on-failure
-      - name: Smoke test Vulkan editor renderer
-        if: runner.os == 'Linux'
-        run: xvfb-run -a ./build/lumen_editor_native --smoke-test --renderer=vulkan
-      - name: Smoke test portable editor renderer
-        shell: pwsh
-        run: |
-          $env:LUMEN_FORCE_SOFTWARE_RENDERER = "1"
-          if ($IsLinux) {
-            xvfb-run -a ./build/lumen_editor_native --smoke-test --renderer=portable
-          } elseif ($IsMacOS) {
-            $env:SDL_VIDEODRIVER = "dummy"
-            $env:SDL_RENDER_DRIVER = "software"
-            ./build/lumen_editor_native --smoke-test --renderer=portable
-          } else {
-            ./build/Debug/lumen_editor_native.exe --smoke-test --renderer=portable
-          }
-      - uses: pnpm/action-setup@v4
-        if: runner.os == 'Windows'
+      - name: Run the guide examples against the native simulators
+        env:
+          LUMEN_NATIVE_ROOT: ${{ github.workspace }}/build
+          LUMEN_CONFIGURATION: Debug
+        run: node --test guide-site/tests/operators.test.mjs
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: runner.os != 'Linux'
         with:
           version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v4
+      - name: Check desktop services with the system credential provider
+        if: runner.os != 'Linux'
+        timeout-minutes: 8
+        env:
+          LUMEN_NATIVE_ROOT: ${{ github.workspace }}/build
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+      - name: Smoke test Vulkan editor renderer
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a ./build/lumen_editor_native --smoke-test --renderer=vulkan
+          for failure in reset-pool reset-fence record-end submit present present-suboptimal; do
+            LUMEN_VULKAN_SMOKE_FAILURE="$failure" xvfb-run -a ./build/lumen_editor_native --smoke-test --renderer=vulkan
+          done
+      - name: Smoke test portable editor renderer
+        env:
+          LUMEN_FORCE_SOFTWARE_RENDERER: "1"
+        run: |
+          case "$RUNNER_OS" in
+            Linux) xvfb-run -a ./build/lumen_editor_native --smoke-test --renderer=portable ;;
+            macOS) SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software ./build/lumen_editor_native --smoke-test --renderer=portable ;;
+            Windows) ./build/Debug/lumen_editor_native.exe --smoke-test --renderer=portable ;;
+          esac
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: runner.os == 'Windows'
         with:
           node-version: 24.17.0
       - name: Remember the older private runtime
         if: runner.os == 'Windows'
-        shell: bash
         run: echo "LUMEN_OLDER_NODE=$(node -p 'process.execPath')" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: runner.os == 'Windows'
         with:
           node-version: 24.18.0
-      - name: Install, switch channels and remove the Windows package
+      - name: Install, switch channels and remove the Windows editor
         if: runner.os == 'Windows'
-        shell: bash
         run: |
           choco install wixtoolset --no-progress --yes
-          pnpm install --frozen-lockfile
-          pnpm run build
           pnpm --dir guide-site install --frozen-lockfile
           pnpm --dir guide-site run build
+          pnpm run stage:desktop
           node scripts/check-windows-upgrade.mjs
 
   sanitized:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Configure with sanitizers
         run: >-
           cmake -S . -B build
@@ -231,13 +250,14 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
+        shell: bash
         working-directory: guide-site
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: pnpm

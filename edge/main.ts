@@ -1,6 +1,7 @@
 import {mkdirSync} from 'node:fs';
 import {readFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
+import {createSecureContext} from 'node:tls';
 import {CaptureSpool} from './services/capture.js';
 import {CloudLink} from './services/cloud.js';
 import {DeviceIdentity} from './services/device-identity.js';
@@ -10,8 +11,9 @@ import {EdgeStore} from './services/store.js';
 import {EdgeRuntime} from './runtime.js';
 import {EdgeApi} from './server.js';
 import {
-  verifyPinnedDepthAnything,
-  verifyPinnedRtmo,
+  PINNED_DEPTH_ANYTHING_MODEL_ID,
+  PINNED_RTMO_MODEL_ID,
+  readPinnedModelSha256,
 } from './model.js';
 import {RtmoInference, type PoseInference} from './services/inference.js';
 import {NativeCoreOracle} from './services/core-oracle.js';
@@ -20,6 +22,7 @@ import {CloudInferenceClient} from './services/cloud-inference.js';
 import {EdgeCommandRouter} from './services/edge-command-router.js';
 import {AuthoredWorldService} from './services/authored-world.js';
 import {WorldCache} from './services/world-cache.js';
+import {pruneInterruptedWorldWrites} from './services/world-recovery.js';
 import {resolveEdgeCloudConfiguration} from './services/pairing.js';
 import {MobilePairingAuthority} from './services/mobile-pairing.js';
 import {assertSecureLocalApiBinding} from './services/local-api-security.js';
@@ -30,7 +33,7 @@ import {
   FfmpegJpegDecoder,
   RgbOnlyDepthFallback,
 } from './services/depth-anything.js';
-import {materializeActiveWorld} from './services/active-world.js';
+import {prepareActiveWorld, type PreparedWorldActivation} from './services/active-world.js';
 import {loadActiveWorldConfiguration} from './services/world-configuration.js';
 
 function requiredEnvironment(name: string): string {
@@ -50,6 +53,25 @@ function optionalPositiveIntegerEnvironment(name: string): number | undefined {
 }
 
 async function main(): Promise<void> {
+  const cleanup: Array<() => void | Promise<void>> = [];
+  const quiesce: Array<() => void> = [];
+  let stopping: Promise<void> | undefined;
+  const stop = (): Promise<void> => {
+    stopping ??= (async () => {
+      const failures: unknown[] = [];
+      // Stop producers before waiting for API requests to drain; their stores
+      // remain open until request shutdown and all resource cleanup complete.
+      for (const halt of quiesce.reverse()) {
+        try { halt(); } catch (error) { failures.push(error); }
+      }
+      for (const dispose of cleanup.reverse()) {
+        try { await dispose(); } catch (error) { failures.push(error); }
+      }
+      if (failures.length > 0) throw new AggregateError(failures, 'Edge shutdown failed.');
+    })();
+    return stopping;
+  };
+  try {
   const dataDirectory = resolve(process.env.LUMEN_EDGE_DATA_DIR ?? './data');
   const modelManifest =
     process.env.LUMEN_MODEL_MANIFEST ??
@@ -58,37 +80,46 @@ async function main(): Promise<void> {
   let inference: PoseInference | undefined;
   if (process.env.LUMEN_EDGE_SIMULATION !== 'true') {
     const modelPath = requiredEnvironment('LUMEN_RTMO_MODEL_PATH');
-    const verifiedHash = await verifyPinnedRtmo(
-      modelPath,
-      modelManifest,
-    );
     inference = await RtmoInference.create({
       modelPath,
-      expectedSha256: verifiedHash,
+      expectedSha256: await readPinnedModelSha256(modelManifest, PINNED_RTMO_MODEL_ID),
     });
   }
   let rgbDepthFallback: RgbOnlyDepthFallback | undefined;
   const depthAnythingModelPath = process.env.LUMEN_DEPTH_ANYTHING_MODEL_PATH;
   if (depthAnythingModelPath) {
-    const verifiedHash = await verifyPinnedDepthAnything(
-      depthAnythingModelPath,
-      modelManifest,
-    );
     const depthInference = await DepthAnythingV2SmallInference.create(
       depthAnythingModelPath,
-      verifiedHash,
+      await readPinnedModelSha256(modelManifest, PINNED_DEPTH_ANYTHING_MODEL_ID),
     );
     rgbDepthFallback = new RgbOnlyDepthFallback(
       new FfmpegJpegDecoder(process.env.LUMEN_FFMPEG_PATH ?? 'ffmpeg'),
       depthInference,
     );
   }
+  // Check the mounted files as the container user before consuming a code.
+  const tls = await localApiTls();
+  if (tls) {
+    try { createSecureContext(tls); }
+    catch { throw new Error('Check the controller TLS certificate and private key.'); }
+  }
+  const localApiHost = process.env.LUMEN_EDGE_HOST ?? '127.0.0.1';
+  assertSecureLocalApiBinding(localApiHost, tls !== undefined);
+  const bearerToken = requiredEnvironment('LUMEN_EDGE_LOCAL_TOKEN');
   const secrets = new SecretStore(
     resolve(dataDirectory, 'secrets'),
     requiredEnvironment('LUMEN_EDGE_SECRET_KEY'),
   );
   const identity = await DeviceIdentity.loadOrCreate(secrets);
+  const store = new EdgeStore(resolve(dataDirectory, 'edge.sqlite'));
+  cleanup.push(() => store.close());
+  const expectedHomeId = process.env.LUMEN_EDGE_EXPECTED_HOME_ID;
+  if (expectedHomeId && store.listHomes().some(home => home.id !== expectedHomeId)) {
+    throw new Error('The selected property needs a separate local edge data directory.');
+  }
+  const releasedEdgeId = store.releasedEdgeId();
   const cloudConfiguration = await resolveEdgeCloudConfiguration({
+    ...(releasedEdgeId ? {releasedEdgeId} : {}),
     secrets,
     identity,
     ...(process.env.LUMEN_CONTROL_PLANE_URL
@@ -97,6 +128,7 @@ async function main(): Promise<void> {
     ...(process.env.LUMEN_CLOUD_EDGE_URL
       ? {eventsEndpoint: process.env.LUMEN_CLOUD_EDGE_URL}
       : {}),
+    ...(expectedHomeId ? {expectedHomeId} : {}),
     ...(process.env.LUMEN_EDGE_PAIRING_CODE
       ? {pairingCode: process.env.LUMEN_EDGE_PAIRING_CODE}
       : {}),
@@ -109,7 +141,13 @@ async function main(): Promise<void> {
     cloudConfiguration?.edgeId ??
     process.env.LUMEN_EDGE_ID ??
     `local-${identity.fingerprint()}`;
-  const store = new EdgeStore(resolve(dataDirectory, 'edge.sqlite'));
+  if (cloudConfiguration?.homeId) {
+    for (const reference of store.acceptPairing(edgeId, cloudConfiguration.homeId)) {
+      if (reference.startsWith('camera-')) await secrets.remove(reference).catch(() => {
+        console.warn('A detached camera credential could not be removed from the local secret store.');
+      });
+    }
+  }
   const mobilePairing = new MobilePairingAuthority(store, identity);
   const captureMaxBytes = optionalPositiveIntegerEnvironment(
     'LUMEN_CAPTURE_MAX_BYTES',
@@ -149,6 +187,7 @@ async function main(): Promise<void> {
       ...(captureRetentionMs !== undefined ? {retentionMs: captureRetentionMs} : {}),
     },
   );
+  cleanup.push(() => captures.close());
   captures.prune();
   const capturePruneTimer = setInterval(() => {
     try {
@@ -162,6 +201,7 @@ async function main(): Promise<void> {
     }
   }, 15 * 60 * 1000);
   capturePruneTimer.unref();
+  quiesce.push(() => clearInterval(capturePruneTimer));
   const homeAssistantConfiguration = await loadHomeAssistantConfiguration({
     secrets,
     ...(process.env.LUMEN_HOME_ASSISTANT_URL
@@ -186,11 +226,14 @@ async function main(): Promise<void> {
     : undefined;
   const runtime = new EdgeRuntime({
     edgeId,
+    ...(cloudConfiguration?.homeId ? {pairedHomeId: cloudConfiguration.homeId} : {}),
     store,
     secrets,
+    ...(process.env.LUMEN_FFMPEG_PATH ? {ffmpegPath: process.env.LUMEN_FFMPEG_PATH} : {}),
     ...(homeAssistant ? {homeAssistant} : {}),
     ...(cloud ? {cloud} : {}),
   });
+  quiesce.push(() => runtime.stop());
   if (
     process.env.LUMEN_EDGE_ACTIVE_LEASE === 'true' &&
     process.env.LUMEN_EDGE_SIMULATION !== 'true'
@@ -207,6 +250,7 @@ async function main(): Promise<void> {
 
   let oracle: NativeCoreOracle | undefined;
   let cameraSupervisor: CameraSupervisor | undefined;
+  quiesce.push(() => { cameraSupervisor?.stop(); oracle?.stop(); });
   let reconstruction: MappingReconstructionService;
   const cloudInference =
     process.env.LUMEN_CLOUD_INFERENCE_URL &&
@@ -219,45 +263,67 @@ async function main(): Promise<void> {
           edgeId,
         })
       : undefined;
-  const activateWorld = async (homeId: string, path: string): Promise<void> => {
-    cameraSupervisor?.stop();
-    oracle?.stop();
-    const activePath = await materializeActiveWorld(
-      dataDirectory,
-      homeId,
-      path,
-    );
-    oracle = new NativeCoreOracle({
+  const prepareWorldActivation = async (homeId: string, path: string): Promise<PreparedWorldActivation> => {
+    // Validate the candidate while the previous world continues serving.
+    const configuration = await loadActiveWorldConfiguration(path);
+    const prepared = await prepareActiveWorld(dataDirectory, homeId, path);
+    const candidate = new NativeCoreOracle({
       homeId,
       executable: process.env.LUMEN_EDGE_ORACLE_PATH ?? 'lumen_edge_oracle',
-      worldPath: activePath,
+      worldPath: prepared.path,
       store,
       runtime,
     });
-    await oracle.start();
-    runtime.setWorldConfiguration(
-      homeId,
-      await loadActiveWorldConfiguration(activePath),
-    );
-    runtime.attachCore(oracle);
-    reconstruction.setWorld(homeId, activePath);
-    if (inference) {
-      cameraSupervisor = new CameraSupervisor({
-        runtime,
-        secrets,
-        inference,
-        calibrations: {
-          calibration: async (homeId, cameraId) =>
-            runtime.calibration(homeId, cameraId),
+    try {
+      await candidate.start();
+      return {
+        configuration,
+        rollback: async () => {
+          candidate.stop();
+          await prepared.rollback();
         },
-        sink: oracle,
-        ...(cloudInference ? {cloudInference} : {}),
-        ...(process.env.LUMEN_FFMPEG_PATH
-          ? {ffmpegPath: process.env.LUMEN_FFMPEG_PATH}
-          : {}),
-      });
-      cameraSupervisor.start();
+        commit: async () => {
+          cameraSupervisor?.stop();
+          oracle?.stop();
+          oracle = candidate;
+          runtime.setWorldConfiguration(homeId, configuration);
+          runtime.attachCore(oracle);
+          reconstruction.setWorld(homeId, prepared.path);
+          if (inference) {
+            cameraSupervisor = new CameraSupervisor({
+              homeId,
+              runtime,
+              secrets,
+              inference,
+              calibrations: {
+                calibration: async (homeId, cameraId) => runtime.calibration(homeId, cameraId),
+              },
+              sink: oracle,
+              ...(cloudInference ? {cloudInference} : {}),
+              ...(process.env.LUMEN_FFMPEG_PATH ? {ffmpegPath: process.env.LUMEN_FFMPEG_PATH} : {}),
+            });
+            cameraSupervisor.start();
+          }
+          await prepared.commit();
+        },
+      };
+    } catch (error) {
+      candidate.stop();
+      await prepared.rollback();
+      throw error;
     }
+  };
+  const activateWorld = async (homeId: string, path: string): Promise<void> => {
+    const prepared = await prepareWorldActivation(homeId, path);
+    try {
+      if (prepared.configuration) store.pruneWorldRuntime(homeId,
+        prepared.configuration.zones.map((zone) => zone.id),
+        prepared.configuration.sections.map((section) => section.id));
+    } catch (error) {
+      await prepared.rollback();
+      throw error;
+    }
+    await prepared.commit();
   };
   const managedHomeId = process.env.LUMEN_EDGE_HOME_ID;
   const worldPath = process.env.LUMEN_WORLD_PATH;
@@ -281,6 +347,8 @@ async function main(): Promise<void> {
         : {}),
     },
   );
+  store.manageWorldCache(worldCache);
+  await store.maintainWorldCache();
   reconstruction = new MappingReconstructionService({
     executable:
       process.env.LUMEN_RECONSTRUCT_PATH ?? 'lumen_reconstruct',
@@ -290,9 +358,11 @@ async function main(): Promise<void> {
     worldCache,
     ...(rgbDepthFallback ? {rgbDepthFallback} : {}),
     ...(cloud ? {cloud} : {}),
-    onWorldUpdated: async (homeId, path, revision) => {
-      await activateWorld(homeId, path);
-      runtime.syncWorldRevision(homeId, revision);
+    onWorldUpdated: async (homeId, path) => {
+      const candidate = await prepareWorldActivation(homeId, path);
+      // The reconstruction service calls this once inside the publication
+      // transaction. Authored edits and coordinator sync have their own gates.
+      return {...candidate, validate: () => runtime.assertWorldPublication(homeId, candidate.configuration)};
     },
     onResult: (homeId, captureId, result) => {
       runtime.publishReconstruction(homeId, captureId, {
@@ -315,6 +385,9 @@ async function main(): Promise<void> {
       const cached = digest ? await worldCache.cached(digest) : undefined;
       if (cached) {
         await activateWorld(home.id, cached);
+        await pruneInterruptedWorldWrites(dataDirectory, home.id, store, worldCache).catch(() => {
+          console.warn('Interrupted world cleanup will retry at the next restart.');
+        });
         break;
       }
     }
@@ -323,17 +396,7 @@ async function main(): Promise<void> {
     // The router owns leases, sequence resync, cloud commands, and atomic worlds.
     new EdgeCommandRouter(cloud, runtime, store, {
       worldCache,
-      onWorldInstalled: activateWorld,
-    });
-  }
-  runtime.start();
-  if (cloud) {
-    void reconstruction.flushPending().catch((error: unknown) => {
-      process.stderr.write(
-        `[reconstruction] ${
-          error instanceof Error ? error.message : 'world sync failed'
-        }\n`,
-      );
+      onWorldInstalled: prepareWorldActivation,
     });
   }
 
@@ -343,17 +406,13 @@ async function main(): Promise<void> {
   cloud?.on('diagnostic', (message: string) => {
     process.stderr.write(`[cloud] ${message}\n`);
   });
-  homeAssistant.start();
 
-  const tls = await localApiTls();
-  const localApiHost = process.env.LUMEN_EDGE_HOST ?? '127.0.0.1';
-  assertSecureLocalApiBinding(localApiHost, tls !== undefined);
   const authoredWorlds = new AuthoredWorldService({
     root: resolve(dataDirectory, 'world-outbox', 'authored'),
     runtime,
     store,
     cache: worldCache,
-    onWorldInstalled: activateWorld,
+    onWorldInstalled: prepareWorldActivation,
     flushPending: () => reconstruction.flushPending(),
   });
   const api = new EdgeApi({
@@ -364,30 +423,45 @@ async function main(): Promise<void> {
     pairing: mobilePairing,
     worlds: authoredWorlds,
     homeAssistant,
-    bearerToken: requiredEnvironment('LUMEN_EDGE_LOCAL_TOKEN'),
+    bearerToken,
     host: localApiHost,
     port: Number(process.env.LUMEN_EDGE_PORT ?? 7341),
     ...(tls ? {tls} : {}),
   });
+  cleanup.push(() => api.close());
   const address = await api.listen();
+  // Do not launch reconnect or world-sync work until startup can serve requests.
+  runtime.start();
+  if (cloud && !runtime.authorityReleased) {
+    void reconstruction.flushPending().catch((error: unknown) => {
+      process.stderr.write(
+        `[reconstruction] ${
+          error instanceof Error ? error.message : 'world sync failed'
+        }\n`,
+      );
+    });
+  }
+
+  homeAssistant.start();
   process.stdout.write(
     `LumenSight edge ${edgeId} listening on ${tls ? 'https' : 'http'}://${address.host}:${address.port} (device ${identity.fingerprint()}).\n`,
   );
 
-  let stopping = false;
-  const stop = async (): Promise<void> => {
-    if (stopping) return;
-    stopping = true;
-    cameraSupervisor?.stop();
-    oracle?.stop();
-    clearInterval(capturePruneTimer);
-    runtime.stop();
-    await api.close();
-    captures.close();
-    store.close();
+  const shutdown = (): void => {
+    void stop().then(() => process.exit(0), (error: unknown) => {
+      process.stderr.write(`LumenSight edge shutdown failed: ${String(error)}\n`);
+      process.exit(1);
+    });
   };
-  process.once('SIGINT', () => void stop().then(() => process.exit(0)));
-  process.once('SIGTERM', () => void stop().then(() => process.exit(0)));
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+  } catch (error) {
+    try { await stop(); } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError],
+        error instanceof Error ? error.message : 'Edge startup failed.');
+    }
+    throw error;
+  }
 }
 
 async function localApiTls(): Promise<
