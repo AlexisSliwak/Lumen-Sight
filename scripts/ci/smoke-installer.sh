@@ -30,10 +30,17 @@ case "$kind" in
       bash "$(dirname -- "$0")/stage-legacy-macos.sh" "$work/previous"
       pkgbuild --root "$work/previous" --identifier io.lumensight.lumen --version 0.8.0 \
         --install-location / "$work/previous.pkg"
+      # Keep Installer from discovering the staging copy as another app to upgrade.
+      mv "$work/previous$bundle/Contents/Info.plist" "$work/previous-info.plist"
       sudo installer -pkg "$work/previous.pkg" -target /
       [[ -x /usr/local/bin/lumen && -x "$bundle/Contents/MacOS/LumenSight Editor" ]]
     fi
-    sudo installer -pkg "$installer" -target /
+    if ! sudo installer -pkg "$installer" -target /; then
+      if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+        sudo grep -Ei 'lumensight|postinstall' /var/log/install.log | tail -n 30 >&2 || true
+      fi
+      exit 1
+    fi
     pkgutil --pkg-info io.lumensight.lumen.Runtime
     if [[ ${VERIFY_UPGRADES:-} == true ]]; then
       [[ ! -e /usr/local/bin/lumen && ! -e "$bundle/Contents/MacOS/LumenSight Editor" ]]

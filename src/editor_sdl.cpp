@@ -10501,10 +10501,15 @@ private:
             && !ImGui::IsAnyMouseDown() && !ImGui::IsAnyItemActive()) {
             // Recompose a paused scene only for input or periodic status changes.
             // Leave the wake event queued and do not count idle time as movement.
-            static_cast<void>(SDL_WaitEventTimeout(nullptr, idleTimeoutMs()));
+            // A busy live stream can wake this loop faster than the display.
+            if (SDL_WaitEventTimeout(nullptr, idleTimeoutMs())) waitForFrameCap();
             lastFrameTicks_ = SDL_GetTicksNS();
             return;
         }
+        waitForFrameCap();
+    }
+
+    void waitForFrameCap() const {
         const std::optional<std::uint32_t> frameCap =
             lumen::resolveFrameCap(
                 preferences_, displayRefreshRate_);
@@ -10988,6 +10993,16 @@ private:
             publishRuntimeError(probe, "reconnecting");
         });
         notifier.join();
+        // With headroom to draw faster, queued wakes must still obey a user cap.
+        preferences_.frameCap = lumen::GraphicsFrameCap::Fps30;
+        activeUntilMs_ = 0;
+        const auto frameStart = SDL_GetTicksNS();
+        lastFrameTicks_ = frameStart;
+        throttleFrameRate();
+        if (SDL_GetTicksNS() - frameStart < 1'000'000'000ULL / 30) {
+            std::fputs("A runtime wake bypassed the frame limit\n", stderr);
+            return false;
+        }
         int notices{};
         SDL_Event notice{};
         while (SDL_PeepEvents(&notice, 1, SDL_GETEVENT, SDL_EVENT_USER, SDL_EVENT_USER) == 1) {

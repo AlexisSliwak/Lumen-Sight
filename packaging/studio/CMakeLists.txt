@@ -74,6 +74,8 @@ if(WIN32)
     set(CPACK_PACKAGE_INSTALL_DIRECTORY "LumenSight/${title} Studio ${LUMEN_ARCH}")
     set(CPACK_WIX_INSTALL_SCOPE perMachine)
     set(CPACK_WIX_ARCHITECTURE "${LUMEN_ARCH}")
+    # LANGUAGES NONE leaves CPack without a target pointer size. Both CPUs are 64-bit.
+    set(CPACK_WIX_ROOT_FOLDER_ID ProgramFiles64Folder)
     set(CPACK_WIX_PRODUCT_GUID "*")
     set(CPACK_WIX_PROGRAM_MENU_FOLDER "LumenSight")
     set(stable_x64 "F5EAB8C0-E5D8-4A95-8B10-BFCCB4FCA85E")

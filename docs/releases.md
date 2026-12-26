@@ -171,7 +171,9 @@ then verifies the new receipt, removal of the original launchers and retention
 of files owned by the previous package. It also compares the installed Keychain
 helper with the tested binary and exercises the login keychain with disposable
 data while keeping the application profile isolated.
+Each installed Studio bundle must pass a separate Keychain round trip.
 Windows jobs expose the WiX 3 compiler and linker to CPack after installation.
+Both Windows architectures install Studio under 64-bit Program Files.
 The Windows job in **Light Engine CI** also exercises changes of the standalone
 editor’s bundled Node runtime. Keep installation tests off operator machines.
 

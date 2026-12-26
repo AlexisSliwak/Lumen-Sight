@@ -7,8 +7,10 @@ case "${3:-}" in /*) ;; *) exit 1 ;; esac
 volume=$(cd -P "$3" && pwd -P)
 volume=${volume%/}
 bundle="$volume/Applications/LumenSight Editor.app/Contents"
-test -x "$bundle/MacOS/lumen_editor_native"
-test -f "$bundle/Resources/app/dist/cli/desktop-service.js"
+if [ ! -x "$bundle/MacOS/lumen_editor_native" ] || [ ! -f "$bundle/Resources/app/dist/cli/desktop-service.js" ]; then
+    echo "LumenSight Editor is incomplete in Applications. Keeping the previous launchers." >&2
+    exit 1
+fi
 
 # An unrelated tool can own /usr/local/bin/lumen. Only unlink the exact
 # wrappers from the previous package, never links or redirected directories.

@@ -226,8 +226,9 @@ async function deviceFixture(t: TestContext) {
   t.after(() => app.close());
   const owner = await registerOwner(app);
   const endpoint = await app.listen({host: '127.0.0.1', port: 0});
-  const local = {offline: false, storageUnavailable: false, revokeOffline: false};
-  const sessionStore = new SessionStore(join(dir, 'session.json'), {
+  const local = {offline: false, storageUnavailable: false, revokeOffline: false, afterIssue: () => Promise.resolve()};
+  const sessionPath = join(dir, 'session.json');
+  const sessionStore = new SessionStore(sessionPath, {
     protection: 'windows-dpapi-current-user', protect: async (_, data) => {
       if (local.storageUnavailable) throw new Error('Unlock the login keychain and retry.');
       return Buffer.from(data).toString('base64');
@@ -244,28 +245,59 @@ async function deviceFixture(t: TestContext) {
           local.offline = false;
           throw new TypeError('Offline');
         }
-        return fetch(String(url).replace(publicUrl, endpoint), options);
+        const response = await fetch(String(url).replace(publicUrl, endpoint), options);
+        if (response.ok && String(url).endsWith('/auth/device/token')) await local.afterIssue();
+        return response;
       }}),
     browse: url => links.push(url), guide: async () => '', stopGuide: async () => {},
     diagnostics: async () => ({description: '', healthy: true}), settings: async () => ({title: 'Settings'}),
     openModel: async () => {}, saveSnapshot: async () => '', alerts: () => ({connectionNotifications: true, automationNotifications: true}),
   });
   t.after(() => workspace.close());
-  return {workspace, app, sessionStore, publicUrl, owner, links, local, repository};
+  const approve = async () => {
+    const device = await workspace.request('device', '', '', {});
+    const code = device.description?.split(' ')[1];
+    assert.ok(code);
+    const response = await app.inject({url: '/api/v2/auth/device/approve', method: 'POST',
+      headers: {authorization: 'Bearer ' + owner.accessToken}, payload: {user_code: code}});
+    assert.equal(response.statusCode, 200);
+  };
+  const active = () => repository.read(s => s.refreshSessions.filter(session => !session.revokedAt).length);
+  return {workspace, app, sessionStore, sessionPath, publicUrl, owner, links, local, approve, active};
+}
+
+for (const change of ['account', 'server', 'corrupt'] as const) {
+  for (const revokeOffline of [false, true]) {
+    test(`approved login protects a concurrent ${change} change (offline cleanup: ${revokeOffline})`, async t => {
+      const {workspace, sessionStore, sessionPath, publicUrl, local, approve, active} = await deviceFixture(t);
+      const starting = active();
+      await approve();
+      const newer = {endpoint: change === 'server' ? 'https://other.test' : publicUrl, authGeneration: 'other-window',
+        tokens: {accessToken: 'other', refreshToken: 'other-refresh', accessTokenExpiresAt: '2099-01-01T00:00:00Z',
+          refreshTokenExpiresAt: '2099-01-01T00:00:00Z'}};
+      local.afterIssue = () => change === 'corrupt' ? writeFile(sessionPath, '{') : sessionStore.save(newer);
+      local.revokeOffline = revokeOffline;
+      const error = await workspace.request('deviceComplete', '', '', {}).catch((cause: unknown) => cause);
+      if (change === 'corrupt') {
+        assert.ok(error instanceof UnreadableSessionError);
+        await assert.rejects(sessionStore.load(publicUrl), UnreadableSessionError);
+      } else {
+        assert.ok(error instanceof ControlPlaneError && error.code === 'signed_out');
+        assert.deepEqual(await sessionStore.load(publicUrl), newer);
+      }
+      const page = workspace.failure(error, {key: 'deviceComplete', home: '', target: ''});
+      assert.equal(page.title, change === 'corrupt' ? 'Check local session' : 'Session ended');
+      assert.equal(page.description?.includes('Active sessions'), revokeOffline);
+      assert.equal(page.retry, undefined);
+      assert.equal(active(), starting + Number(revokeOffline));
+      await assert.rejects(workspace.request('deviceComplete', '', '', {}), /fresh sign-in/);
+    });
+  }
 }
 
 for (const revokeOffline of [false, true]) {
   test(`approved login stops offering a consumed code after a failed local save (offline cleanup: ${revokeOffline})`, async t => {
-    const {workspace, app, sessionStore, publicUrl, owner, local, repository} = await deviceFixture(t);
-    const approve = async () => {
-      const device = await workspace.request('device', '', '', {});
-      const code = device.description?.split(' ')[1];
-      assert.ok(code);
-      const response = await app.inject({url: '/api/v2/auth/device/approve', method: 'POST',
-        headers: {authorization: 'Bearer ' + owner.accessToken}, payload: {user_code: code}});
-      assert.equal(response.statusCode, 200);
-    };
-    const active = () => repository.read(s => s.refreshSessions.filter(session => !session.revokedAt).length);
+    const {workspace, sessionStore, publicUrl, local, approve, active} = await deviceFixture(t);
     const starting = active();
     await approve();
     local.storageUnavailable = true;

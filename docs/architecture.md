@@ -907,8 +907,8 @@ client reads anonymous zone evidence directly from the bound controller.
 Sight expires within five seconds and must match the displayed model.
 Overlay refreshes leave the project revision and dirty flag unchanged.
 A paused editor wakes on input and managed updates. A burst queues one wake
-event. The wait also ends when a lease, a camera observation or local sight
-expires, even when the stream is quiet.
+event and redraws respect the configured frame cap. The wait also ends when a
+lease, a camera observation or local sight expires, even on a quiet stream.
 
 One publication worker serializes an immutable snapshot, checks the local
 HEAD digest and revision immediately before PUT and validates the receipt.

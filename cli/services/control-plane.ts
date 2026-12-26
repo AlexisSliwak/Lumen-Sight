@@ -42,6 +42,19 @@ const API_PREFIX = '/api/v2';
 
 type SignedInSession = CliSession & {readonly tokens: AuthTokens};
 
+// Compare the actual profile under the file lock, even if another window
+// changed servers. Pending approvals must never retain its credentials.
+function loginIdentity({endpoint, authGeneration, tokens}: CliSession) {
+  return {endpoint, authGeneration, signedIn: !!tokens};
+}
+
+type LoginIdentity = ReturnType<typeof loginIdentity>;
+
+function sameLogin(current: LoginIdentity, expected: LoginIdentity) {
+  return current.endpoint === expected.endpoint && current.authGeneration === expected.authGeneration &&
+    current.signedIn === expected.signedIn;
+}
+
 function assertSessionIdentity(current: CliSession, expected: CliSession): asserts current is SignedInSession {
   if (current.endpoint !== expected.endpoint || current.authGeneration !== expected.authGeneration || !current.tokens || !expected.tokens) {
     throw new ControlPlaneError(401, 'session_changed', 'The session changed while the request was pending.');
@@ -393,7 +406,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   } | undefined;
   #sessionChanges: Promise<void> = Promise.resolve();
   #authGeneration = 0;
-  readonly #deviceRequests = new WeakMap<DeviceAuthorization, {authGeneration: string | undefined}>();
+  readonly #deviceRequests = new WeakMap<DeviceAuthorization, LoginIdentity>();
   #replacement: {id: string; authGeneration: string | undefined} | undefined;
   #deletedSession: Pick<CliSession, 'endpoint' | 'authGeneration'> | undefined;
 
@@ -425,9 +438,12 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     }
   }
 
-  async #session(): Promise<CliSession> {
+  async #storedSession(): Promise<CliSession> {
     await this.#clearDeletedSession();
-    const session = await this.#sessions.load(this.endpoint);
+    return this.#sessions.load(this.endpoint);
+  }
+
+  #forEndpoint(session: CliSession): CliSession {
     try {
       if (normalizedEndpoint(session.endpoint) === this.endpoint) return session;
     } catch {
@@ -436,19 +452,17 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     return {endpoint: this.endpoint};
   }
 
-  #updateSession(
-    update: (session: CliSession) => CliSession,
-    resetCorruptMetadata = false,
-  ): Promise<CliSession> {
-    const result = this.#sessionChanges.then(async () => {
-      return this.#sessions.update(this.endpoint, (saved) => {
-        let session: CliSession = {endpoint: this.endpoint};
-        try {
-          if (normalizedEndpoint(saved.endpoint) === this.endpoint) session = saved;
-        } catch { /* Invalid endpoint cannot authorize this client. */ }
-        return update(session);
-      }, {resetCorruptMetadata});
-    });
+  async #session(): Promise<CliSession> {
+    return this.#forEndpoint(await this.#storedSession());
+  }
+
+  #updateSession(update: (session: CliSession) => CliSession, resetCorruptMetadata = false) {
+    return this.#updateStoredSession(saved => update(this.#forEndpoint(saved)), resetCorruptMetadata);
+  }
+
+  #updateStoredSession(update: (saved: CliSession) => CliSession, resetCorruptMetadata = false) {
+    const result = this.#sessionChanges.then(() =>
+      this.#sessions.update(this.endpoint, update, {resetCorruptMetadata}));
     this.#sessionChanges = result.then(() => undefined, () => undefined);
     return result;
   }
@@ -873,25 +887,29 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     }
   }
 
+  async #desktopLoginIdentity() {
+    const stored = await this.#storedSession();
+    if (this.#forEndpoint(stored).tokens) throw new Error('Sign out before signing in to another account.');
+    await this.#sessions.verifyProtection();
+    return loginIdentity(stored);
+  }
+
   async signInFromDesktop(email: string, password: string, code: string, enroll: boolean): Promise<void> {
     const generation = ++this.#authGeneration;
-    const starting = await this.#session();
-    if (starting.tokens) throw new Error('Sign out before signing in to another account.');
-    await this.#sessions.verifyProtection();
+    const starting = await this.#desktopLoginIdentity();
     const tokens = await this.#request<AuthTokens>(enroll ? '/auth/totp/verify' : '/auth/login', {
       method: 'POST', authenticated: false, body: {email, password, client: 'desktop', ...(enroll ? {code} : {totpCode: code})},
     });
     await this.#saveLogin(tokens, starting, generation, 'password');
   }
 
-  async #saveLogin(tokens: AuthTokens, starting: CliSession, generation: number, method: 'device' | 'password') {
+  async #saveLogin(tokens: AuthTokens, starting: LoginIdentity, generation: number, method: 'device' | 'password') {
     if (!tokens?.accessToken || !tokens.refreshToken) {
       throw new ControlPlaneError(0, 'invalid_response', 'Sign-in did not return a session.');
     }
     try {
-      await this.#updateSession(current => {
-        if (generation !== this.#authGeneration || current.authGeneration !== starting.authGeneration ||
-            (current.tokens && !starting.tokens)) {
+      await this.#updateStoredSession(current => {
+        if (generation !== this.#authGeneration || !sameLogin(loginIdentity(current), starting)) {
           throw new ControlPlaneError(401, 'signed_out', 'The sign-in request is no longer active. Refresh the account.');
         }
         // Local controller capabilities and pending actions belong to the original sign-in.
@@ -900,10 +918,11 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     } catch (error) {
       // The server has already consumed the browser code or second factor.
       const revoked = await this.#revokeToken(tokens.accessToken).then(result => result.confirmed, () => false);
-      if (isAccessLoss(error) || error instanceof UnreadableSessionError) throw error;
+      const warning = revoked ? '' : ' Server sign-out was not confirmed. Check Active sessions in Account details.';
+      if (isAccessLoss(error)) throw new ControlPlaneError(error.statusCode, error.code, error.message + warning);
+      if (error instanceof UnreadableSessionError) throw new UnreadableSessionError(error.message + warning, {cause: error});
       const detail = error instanceof Error ? error.message : 'Could not save the protected session.';
       const retry = method === 'device' ? 'Request a fresh sign-in code.' : 'Sign in again.';
-      const warning = revoked ? '' : ' Server sign-out was not confirmed. Check Active sessions in Account details.';
       throw new ControlPlaneError(0, 'session_save_failed', `${detail} ${retry}${warning}`);
     }
   }
@@ -922,12 +941,10 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   }
 
   async beginDesktopLogin(): Promise<DeviceAuthorization> {
-    const {authGeneration, tokens} = await this.#session();
-    if (tokens) throw new Error('Sign out before switching accounts.');
-    await this.#sessions.verifyProtection();
+    const identity = await this.#desktopLoginIdentity();
     const authorization = await this.beginDeviceLogin();
     // The user may leave the browser open while another window signs in or out.
-    this.#deviceRequests.set(authorization, {authGeneration});
+    this.#deviceRequests.set(authorization, identity);
     return authorization;
   }
 
@@ -936,9 +953,9 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     timeoutSeconds = authorization.expiresIn,
   ): Promise<void> {
     const generation = ++this.#authGeneration;
-    const startingSession = await this.#session();
+    const startingSession = loginIdentity(await this.#storedSession());
     const request = this.#deviceRequests.get(authorization);
-    if (request && request.authGeneration !== startingSession.authGeneration) {
+    if (request && !sameLogin(startingSession, request)) {
       throw new ControlPlaneError(401, 'session_changed', 'The session changed. Request a fresh sign-in code.');
     }
     const deadline = Date.now() + timeoutSeconds * 1000;

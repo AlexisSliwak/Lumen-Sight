@@ -159,8 +159,8 @@ mkdir -p packaging 'outputs/desktop/LumenSight Nightly/resources/app'
 cp -r "$root/packaging/studio" packaging/
 export LUMEN_RELEASE_TAG=$RELEASE_TAG
 stage() {
-  printf '{"productName":"LumenSight Nightly","version":"%s","arch":"x64","platform":"%s"}\n' \
-    "${RELEASE_TAG#v}" "$1" > 'outputs/desktop/LumenSight Nightly/resources/app/package.json'
+  printf '{"productName":"LumenSight Nightly","version":"%s","arch":"%s","platform":"%s"}\n' \
+    "${RELEASE_TAG#v}" "${2:-x64}" "$1" > 'outputs/desktop/LumenSight Nightly/resources/app/package.json'
 }
 stage linux
 cmake -S packaging/studio -B match -DLUMEN_ARCH=x64 > configure.log
@@ -175,6 +175,13 @@ if cmake -S packaging/studio -B wrong-os -DLUMEN_ARCH=x64 > rejected-os.log 2>&1
 fi
 grep -q 'Staged studio' rejected-arch.log
 grep -q 'Staged studio' rejected-os.log
+# Both supported Windows architectures must install under 64-bit Program Files.
+for arch in x64 arm64; do
+  stage win32 "$arch"
+  cmake -S packaging/studio -B "win-$arch" -DLUMEN_ARCH="$arch" -DCMAKE_SYSTEM_NAME=Windows \
+    > "configure-win-$arch.log"
+  grep -Fxq 'set(CPACK_WIX_ROOT_FOLDER_ID "ProgramFiles64Folder")' "win-$arch/CPackConfig.cmake"
+done
 # Productbuild needs a named component to reference in the distribution.
 stage darwin
 bundle='LumenSight Nightly.app/Contents/Resources/app'
@@ -196,6 +203,11 @@ touch "$app/Resources/app/dist/cli/desktop-service.js" "$app/MacOS/lumen_editor_
 chmod +x "$app/MacOS/lumen_editor_native"
 cp "$cli" "$volume/original"
 upgrade="$root/packaging/macos/finish-upgrade.sh"
+mv "$app/MacOS/lumen_editor_native" "$volume/incomplete"
+if sh "$upgrade" package / "$volume" 2> "$volume/diagnostic"; then exit 1; fi
+grep -q 'Keeping the previous launchers' "$volume/diagnostic"
+[[ -x $cli && -x $launcher ]]
+mv "$volume/incomplete" "$app/MacOS/lumen_editor_native"
 sh "$upgrade" package / "$volume"
 [[ ! -e $cli && ! -e $launcher ]]
 ln -s "$volume/original" "$cli"

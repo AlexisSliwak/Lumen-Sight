@@ -77,6 +77,7 @@ verify_package() {
     pkg)
       codesign --verify --deep --strict "$root"
       pkgutil --pkg-info "$identifier.Runtime"
+      "$node" tests/session_keychain_integration.mjs "$engine/native/lumen_session_keychain"
       [[ $(plutil -extract CFBundleIdentifier raw "$root/Contents/Info.plist") == "$identifier" ]]
       ;;
     deb|rpm)
