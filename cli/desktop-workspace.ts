@@ -678,9 +678,13 @@ export class DesktopWorkspace {
         if (snapshot.home.role === 'owner') controls.push(action('classify', 'Classify fixture', {target, fields: [
           choice('kind', 'Location', ['indoor', 'outdoor_property'], l.classification),
           choice('blind', 'Allow inferred outdoor occupancy', ['No', 'Yes'], l.inferredOccupancyEligible ? 'Yes' : 'No')]}));
-        if (snapshot.zones.length || l.managed || l.zoneIds.length) controls.push(action('assign', 'Assign zones', {target, fields: [
-          ...snapshot.zones.map(zone => field('zone/' + zone.id, zone.name + ' · ' + zone.id, {kind: 'toggle', initial: l.zoneIds.includes(zone.id) ? 'Yes' : 'No'})),
-          choice('managed', 'Enable management', ['No', 'Yes'], l.managed ? 'Yes' : 'No')]}));
+        if (snapshot.zones.length || l.managed || l.zoneIds.length) {
+          const assigned = new Set(l.zoneIds);
+          controls.push(action('assign', 'Assign zones', {target, fields: [
+            ...snapshot.zones.map(zone => field('zone/' + zone.id, zone.name + ' · ' + zone.id,
+              {kind: 'toggle', initial: assigned.has(zone.id) ? 'Yes' : 'No'})),
+            choice('managed', 'Enable management', ['No', 'Yes'], l.managed ? 'Yes' : 'No')]}));
+        }
         return view(l.displayName, lightDetail(l) + (paused
           ? '\nLocal Shadow is awaiting sync. Check the controller receipt before changing overrides.' : ''), controls);
       }

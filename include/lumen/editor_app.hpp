@@ -422,6 +422,10 @@ private:
     std::uint64_t nextFrameVersion_{1};
     std::optional<EditorSceneFrame> cachedFrame_;
     std::shared_ptr<const SpatialWorld> renderedWorld_;
+    // Map keys in the immutable world distinguish surfaces and entities
+    // even when their textual IDs coincide.
+    using Triangles = std::vector<std::array<std::uint16_t, 3>>;
+    std::map<const std::string*, std::map<std::size_t, Triangles>> faceTriangles_;
     bool voxelInstancing_{};
     std::size_t gridAndVoxelLines_{};
     std::size_t voxelTriangles_{};
@@ -434,6 +438,7 @@ private:
     EditorSelectionMode cachedSelectionMode_{EditorSelectionMode::Object};
     std::unique_ptr<SpatialEngine> lightingEngine_;
     std::shared_ptr<const SpatialWorld> lightingWorld_;
+    bool simulateLighting_{};
     std::int64_t lightingTimeNs_{-1};
     std::optional<EditorManagedTarget> managedTarget_;
     std::shared_ptr<const EditorLiveRuntimeSnapshot> liveRuntime_;
@@ -457,6 +462,10 @@ private:
     void newLocalLayout(bool demo);
     void resetLighting();
     void refreshLighting(const WorldSnapshot& current);
+    void appendMesh(EditorSceneFrame& frame, const EditorMesh& mesh,
+                    const std::string* staticKey, EditorRgba color, bool objectSelected,
+                    bool fillDerivedFaces, const std::vector<std::uint16_t>& selectedVertices,
+                    const SpatialEntity* material = nullptr);
     void rebuildRenderFrame(const WorldSnapshot& current, bool projectionOnly);
 };
 

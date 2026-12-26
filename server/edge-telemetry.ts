@@ -87,20 +87,54 @@ function lightObservation(light: LightRuntimeState, payload: Observation): Light
   };
 }
 
+// Only immutable catalogs can be shared with the next edge transaction.
+// Check legacy duplicate IDs once, preserving Map's first-order, last-value rule.
+const uniqueRows = new WeakSet<readonly unknown[]>();
+
+class Inventory<Row> {
+  #index: Map<string, Row> | undefined;
+
+  constructor(private readonly source: readonly Row[], private readonly key: (row: Row) => string) {
+    if (!Object.isFrozen(source)) this.#index = this.build();
+  }
+
+  private build() {
+    const index = new Map<string, Row>();
+    for (const row of this.source) index.set(this.key(row), row);
+    return index;
+  }
+
+  get byId(): Map<string, Row> {
+    return this.#index ??= this.build();
+  }
+
+  rows(): readonly Row[] {
+    if (!this.#index) {
+      if (uniqueRows.has(this.source)) return this.source;
+      const index = this.byId;
+      if (index.size === this.source.length && this.source.every(row => Object.isFrozen(row))) {
+        uniqueRows.add(this.source);
+        return this.source;
+      }
+    }
+    return [...this.byId.values()];
+  }
+}
+
 /** Merge a batch in linear time. Only the operator owns the camera and lamp catalogs. */
 export class EdgeTelemetry {
-  readonly #cameras: Map<string, CameraStatus>;
-  readonly #lights: Map<string, LightRuntimeState>;
-  readonly #sections: Map<string, SectionOccupancy>;
-  readonly #zones: Map<string, ZoneRuntimeState>;
+  readonly #cameras: Inventory<CameraStatus>;
+  readonly #lights: Inventory<LightRuntimeState>;
+  readonly #sections: Inventory<SectionOccupancy>;
+  readonly #zones: Inventory<ZoneRuntimeState>;
   readonly #homeId: string;
 
   constructor(home: RuntimeHomeRecord) {
     this.#homeId = home.summary.id;
-    this.#cameras = new Map(home.cameras.map((row) => [row.id, row]));
-    this.#lights = new Map(home.lights.map((row) => [row.id, row]));
-    this.#sections = new Map(home.occupancy.map((row) => [row.sectionId, row]));
-    this.#zones = new Map(home.zones.map((row) => [row.id, row]));
+    this.#cameras = new Inventory(home.cameras, row => row.id);
+    this.#lights = new Inventory(home.lights, row => row.id);
+    this.#sections = new Inventory(home.occupancy, row => row.sectionId);
+    this.#zones = new Inventory(home.zones, row => row.id);
   }
 
   observe(kind: string, payload: unknown): string | undefined {
@@ -114,22 +148,22 @@ export class EdgeTelemetry {
       case 'camera_state':
       case 'camera_connected':
       case 'camera_calibrated': {
-        const camera = this.#cameras.get(id);
-        if (camera) this.#cameras.set(id, cameraObservation(camera, payload, kind));
+        const camera = this.#cameras.byId.get(id);
+        if (camera) this.#cameras.byId.set(id, cameraObservation(camera, payload, kind));
         break;
       }
       case 'light_runtime':
       case 'light_configuration': {
-        const light = this.#lights.get(id);
-        if (light) this.#lights.set(id, lightObservation(light, payload));
+        const light = this.#lights.byId.get(id);
+        if (light) this.#lights.byId.set(id, lightObservation(light, payload));
         break;
       }
       case 'zone_runtime': {
         const transition = payload.transition;
         if (transition !== 'off' && transition !== 'turning_on' &&
             transition !== 'on' && transition !== 'pending_off') return;
-        const previous = this.#zones.get(id);
-        this.#zones.set(id, {
+        const previous = this.#zones.byId.get(id);
+        this.#zones.byId.set(id, {
           id, homeId: this.#homeId, name: previous?.name ?? id,
           sectionId: previous?.sectionId ?? null, transition,
           active: transition === 'on' || transition === 'pending_off',
@@ -142,9 +176,9 @@ export class EdgeTelemetry {
         const {count, confidence} = payload;
         if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 ||
             (confidence !== 'confirmed' && confidence !== 'uncertain')) return;
-        const previous = this.#sections.get(id);
+        const previous = this.#sections.byId.get(id);
         const classification = payload.outdoor === true ? 'outdoor_property' : 'indoor';
-        this.#sections.set(id, {
+        this.#sections.byId.set(id, {
           sectionId: id, homeId: this.#homeId,
           name: typeof payload.name === 'string' ? payload.name : previous?.name ?? id,
           kind: classification, classification, count, confidence,
@@ -167,8 +201,8 @@ export class EdgeTelemetry {
       const {id, state} = update;
       if (typeof id !== 'string' || (state !== 'discovering' && state !== 'connecting' &&
           state !== 'online' && state !== 'degraded' && state !== 'offline' && state !== 'auth_error')) continue;
-      const camera = this.#cameras.get(id);
-      if (camera) this.#cameras.set(id, cameraObservation(camera, {
+      const camera = this.#cameras.byId.get(id);
+      if (camera) this.#cameras.byId.set(id, cameraObservation(camera, {
         state, lastFrameAt: update.lastFrameAt, observedAt: update.observedAt, lastHealthAt: update.lastHealthAt,
         cloudInferenceActive: update.cloudInferenceActive ?? update.cloudFallbackActive,
       }, 'camera_state'));
@@ -179,8 +213,8 @@ export class EdgeTelemetry {
       const {id, reportedState} = update;
       if (typeof id !== 'string' || (reportedState !== 'on' && reportedState !== 'off' &&
           reportedState !== 'unknown' && reportedState !== 'unavailable')) continue;
-      const light = this.#lights.get(id);
-      if (light) this.#lights.set(id, lightObservation(light, {
+      const light = this.#lights.byId.get(id);
+      if (light) this.#lights.byId.set(id, lightObservation(light, {
         ...update,
         connected: update.connected === undefined ? reportedState !== 'unavailable' : update.connected === true,
         observedAt: update.observedAt ?? now,
@@ -192,10 +226,10 @@ export class EdgeTelemetry {
       if (typeof sectionId !== 'string' || !sectionId || typeof count !== 'number' ||
           !Number.isSafeInteger(count) || count < 0 || (kind !== 'indoor' && kind !== 'outdoor_property') ||
           (confidence !== 'confirmed' && confidence !== 'uncertain')) continue;
-      this.#sections.set(sectionId, {
+      this.#sections.byId.set(sectionId, {
         sectionId, homeId: this.#homeId, name: typeof update.name === 'string' ? update.name : sectionId,
         kind, classification: kind, count, confidence,
-        ...occupancyDetails(update, count, confidence === 'confirmed', this.#sections.get(sectionId)),
+        ...occupancyDetails(update, count, confidence === 'confirmed', this.#sections.byId.get(sectionId)),
         updatedAt: timestamp(update.updatedAt) ?? now,
       });
     }
@@ -222,24 +256,24 @@ export class EdgeTelemetry {
     const lights = inventory(snapshot.lights, 'light_runtime');
     const sections = inventory(snapshot.occupancy, 'section_occupancy');
     const zones = inventory(snapshot.zones, 'zone_runtime');
-    if (sections) for (const id of this.#sections.keys()) if (!sections.has(id)) this.#sections.delete(id);
-    if (zones) for (const id of this.#zones.keys()) if (!zones.has(id)) this.#zones.delete(id);
-    if (cameras) for (const [id, camera] of this.#cameras) {
-      if (!cameras.has(id)) this.#cameras.set(id, {...camera, state: 'offline',
+    if (sections) for (const id of this.#sections.byId.keys()) if (!sections.has(id)) this.#sections.byId.delete(id);
+    if (zones) for (const id of this.#zones.byId.keys()) if (!zones.has(id)) this.#zones.byId.delete(id);
+    if (cameras) for (const [id, camera] of this.#cameras.byId) {
+      if (!cameras.has(id)) this.#cameras.byId.set(id, {...camera, state: 'offline',
         calibrated: false, eyeCalibrated: false, reprojectionError: null, cloudInferenceActive: null});
     }
-    if (lights) for (const [id, light] of this.#lights) {
-      if (!lights.has(id)) this.#lights.set(id, {...light, connected: false, reportedState: 'unknown'});
+    if (lights) for (const [id, light] of this.#lights.byId) {
+      if (!lights.has(id)) this.#lights.byId.set(id, {...light, connected: false, reportedState: 'unknown'});
     }
     return this.catalog();
   }
 
   catalog(): Catalog {
     return {
-      cameras: [...this.#cameras.values()],
-      lights: [...this.#lights.values()],
-      occupancy: [...this.#sections.values()],
-      zones: [...this.#zones.values()],
+      cameras: this.#cameras.rows(),
+      lights: this.#lights.rows(),
+      occupancy: this.#sections.rows(),
+      zones: this.#zones.rows(),
     };
   }
 }

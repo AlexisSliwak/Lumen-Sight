@@ -497,6 +497,7 @@ export interface EdgeDispatchSnapshot {
   readonly homeId: string;
   readonly edge: EdgeStatus;
   readonly commands: readonly EdgeCommandRecord[];
+  readonly awaitingReceipt?: true;
 }
 
 /** Data needed to authenticate a user and read one property's runtime. */
@@ -704,10 +705,14 @@ export class ControlRepository {
   }
 
   /** Limit each projection to what its socket can dispatch in this turn. */
-  edgeDispatch(edgeIds: readonly string[], limitPerEdge = Infinity): Map<string, EdgeDispatchSnapshot> {
+  edgeDispatch(
+    edgeIds: readonly string[],
+    limitPerEdge = Infinity,
+    sent?: ReadonlyMap<string, string>,
+  ): Map<string, EdgeDispatchSnapshot> {
     const requested = new Set(edgeIds);
     const snapshots = new Map<string, {
-      homeId: string; edge: EdgeStatus; commands: EdgeCommandRecord[];
+      homeId: string; edge: EdgeStatus; commands: EdgeCommandRecord[]; awaitingReceipt?: true;
     }>();
     if (requested.size === 0) return snapshots;
     for (const home of this.#state.homes) {
@@ -716,12 +721,21 @@ export class ControlRepository {
         snapshots.set(edgeId, {homeId: home.summary.id, edge: home.edge, commands: []});
       }
     }
+    let remaining = snapshots.size;
+    if (!remaining || !(limitPerEdge > 0)) return structuredClone(snapshots);
     for (const command of this.#state.edgeCommands) {
       if (command.completedAt !== null) continue;
       const snapshot = snapshots.get(command.edgeId);
-      if (snapshot && command.homeId === snapshot.homeId && snapshot.commands.length < limitPerEdge) {
+      if (!snapshot || snapshot.awaitingReceipt || command.homeId !== snapshot.homeId ||
+          snapshot.commands.length >= limitPerEdge) continue;
+      // A sent head still blocks every later revision. Return its lease but
+      // leave the potentially complete home.sync payload in the repository.
+      if (!snapshot.commands.length && sent?.get(command.edgeId) === command.idempotencyKey) {
+        snapshot.awaitingReceipt = true;
+      } else {
         snapshot.commands.push(command);
       }
+      if ((snapshot.awaitingReceipt || snapshot.commands.length >= limitPerEdge) && --remaining === 0) break;
     }
     return structuredClone(snapshots);
   }

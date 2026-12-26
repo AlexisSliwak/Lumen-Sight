@@ -302,7 +302,8 @@ private:
 [[nodiscard]] std::string editorObjectCollection(
     const SpatialWorld& world, const std::string& id);
 [[nodiscard]] std::set<std::string> editorCollections(const SpatialWorld& world);
-[[nodiscard]] World visibilityWorldForSpatial(const SpatialWorld& world);
+[[nodiscard]] World visibilityWorldForSpatial(
+    const SpatialWorld& world, bool includeVoxels = true);
 [[nodiscard]] std::vector<Observation> detectedPersonObservations(
     const SpatialWorld& spatial,
     const World& visibilityWorld,

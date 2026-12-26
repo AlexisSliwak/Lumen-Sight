@@ -243,6 +243,156 @@ test('Home Assistant disconnect and missing bootstrap entities invalidate cached
   assert.equal(light.overrideMode, 'auto');
 });
 
+function forcedLights(t: TestContext, count: number) {
+  const f = fixture(t);
+  const first = f.store.light('home-1', 'fixture-1');
+  assert.ok(first);
+  f.candidates.length = 0;
+  f.store.transaction(() => {
+    for (let i = 1; i <= count; i++) {
+      const entityId = 'light.lamp_' + i;
+      f.candidates.push({entityId, name: entityId, reportedState: 'off', connected: true, observedAt: 2});
+      f.store.upsertLight({...first, entityId, id: 'fixture-' + i, overrideMode: 'forced_on', desiredOn: true});
+    }
+  });
+  return f;
+}
+
+test('a lease granted during reconnect restores forced modes but still gates automatic demand', async t => {
+  const {runtime, store, ha, candidates} = forcedLights(t, 2);
+  const automatic = store.light('home-1', 'fixture-2');
+  assert.ok(automatic);
+  store.upsertLight({...automatic, overrideMode: 'auto', lastReason: 'direct_visibility'});
+  runtime.setActiveLease(false);
+  const catalog = deferred<HaLightState[]>();
+  ha.lightCandidates = () => catalog.promise;
+  const sent: string[] = [];
+  ha.setLight = async id => {sent.push(id);};
+  const pending = runtime.reconcileLights();
+  runtime.setActiveLease(true);
+  catalog.resolve(candidates);
+  await pending;
+  assert.deepEqual(sent, ['light.lamp_1']);
+  runtime.applyCoreFrame('home-1', [], [{zoneId: 'zone-1', active: true, reason: 'direct_visibility'}], {});
+  assert.deepEqual(sent, ['light.lamp_1', 'light.lamp_2']);
+});
+
+test('reconnect makes bounded progress past a stalled fixture and waits for its receipt', async t => {
+  const {runtime, ha, candidates, store} = forcedLights(t, 40);
+  const first = deferred<void>();
+  const rest = deferred<void>();
+  const sent: string[] = [];
+  ha.setLight = async (id, on) => {
+    assert.equal(on, true);
+    sent.push(id);
+    await (sent.length === 1 ? first : rest).promise;
+  };
+  let done = false;
+  const pending = runtime.reconcileLights().then(() => {done = true;});
+  try {
+    await turn();
+    assert.ok(sent.length > 1 && sent.length <= 16, 'independent requests must be concurrent and bounded');
+    rest.resolve();
+    await turn();
+    assert.deepEqual([...sent].sort(), candidates.map(c => c.entityId).sort());
+    assert.equal(done, false);
+    assert.ok(store.lights('home-1').every(l => l.reportedState === 'off'), 'receipts are not observations');
+  } finally {
+    rest.resolve();
+    first.resolve();
+    await pending;
+  }
+  assert.equal(done, true);
+});
+
+for (const interrupt of ['stop', 'lease-loss', 'new-lease', 'disconnect'] as const) {
+  test(`reconnect claims no new lights after ${interrupt}`, async t => {
+    const {runtime, ha} = forcedLights(t, 40);
+    const hold = deferred<void>();
+    const sent: string[] = [];
+    ha.setLight = async id => {sent.push(id); await hold.promise;};
+    const pending = runtime.reconcileLights();
+    await turn();
+    const started = sent.length;
+    if (interrupt === 'stop') runtime.stop();
+    else if (interrupt === 'disconnect') ha.emit('disconnected');
+    else {
+      runtime.setActiveLease(false);
+      if (interrupt === 'new-lease') runtime.setActiveLease(true);
+    }
+    hold.resolve();
+    await pending;
+    await turn();
+    assert.ok(started > 0 && started <= 16);
+    assert.equal(sent.length, started);
+  });
+}
+
+for (const source of ['fresh', 'missing'] as const) {
+  test(`stable ${source} frames reuse prior staging and notice independent durable writes`, t => {
+    const {runtime, store, directory} = fixture(t);
+    const section = {homeId: 'home-1', sectionId: 'hall', name: 'Hall', count: 0,
+      confidence: 'uncertain' as const, outdoor: false, lastEvidenceMonotonicMs: 0};
+    const demand = {zoneId: 'zone-1', active: false, reason: 'none' as const};
+    const session = Symbol();
+    const frame = (at: number, state: 'uncertain' | 'blocked' = 'uncertain') =>
+      runtime.applyCoreFrame('home-1', [section], [{...demand, sight: {zoneId: demand.zoneId, state}}],
+        {captured_at_ms: at, tokens: []}, source, session);
+    frame(1);
+    frame(2);
+    frame(3);
+    const readZones = t.mock.method(store, 'zones');
+    const readLights = t.mock.method(store, 'lights');
+    const readOccupancy = t.mock.method(store, 'occupancyBySection');
+    for (let i = 4; i <= 10; ++i) frame(i, 'blocked');
+    assert.equal(readZones.mock.callCount() + readLights.mock.callCount() + readOccupancy.mock.callCount(),
+      0, 'unchanged frames should not decode the catalog again');
+    assert.equal(runtime.latestSight('home-1').zones[0]?.state, 'blocked');
+    assert.deepEqual(store.coreCheckpoint('home-1')?.value, {captured_at_ms: source === 'fresh' ? 10 : 1, tokens: []});
+    const lamp = store.light('home-1', 'fixture-1');
+    assert.ok(lamp);
+    store.upsertLight({...lamp, desiredOn: true});
+    frame(11);
+    assert.equal(store.light('home-1', lamp.id)?.desiredOn, false, 'direct writes need no event to invalidate');
+    frame(12);
+    frame(13);
+    const other = new DatabaseSync(join(directory, 'edge.sqlite'));
+    try {
+      other.exec("DELETE FROM zones WHERE home_id='home-1'; DELETE FROM occupancy WHERE home_id='home-1'");
+      frame(14);
+      assert.equal(store.zones('home-1')[0]?.id, demand.zoneId);
+      assert.deepEqual(store.sectionOccupancy('home-1', 'hall'), section);
+    } finally { other.close(); }
+    frame(15);
+    section.count = -1;
+    assert.throws(() => frame(16), /non-negative/);
+    section.count = 1;
+    frame(17);
+    assert.equal(store.sectionOccupancy('home-1', 'hall')?.count, 1);
+    frame(18);
+    assert.throws(() => store.transaction(() => {
+      store.clearOccupancy('home-1');
+      frame(19);
+      throw new Error('abort outer frame');
+    }), /abort outer frame/);
+    frame(20);
+    assert.equal(store.sectionOccupancy('home-1', 'hall')?.count, 1);
+  });
+}
+
+test('identical batches with duplicate transitions replay each change in order', t => {
+  const {runtime, store} = fixture(t, false);
+  const off = {zoneId: 'z', active: false, reason: 'none' as const};
+  const on = {...off, active: true, reason: 'direct_visibility' as const};
+  const section = {homeId: 'home-1', sectionId: 'hall', name: 'Hall', count: 0,
+    confidence: 'uncertain' as const, outdoor: false, lastEvidenceMonotonicMs: 0};
+  for (let i = 0; i < 4; i++) {
+    runtime.applyCoreFrame('home-1', [section, {...section, count: 1}], [off, on], {});
+  }
+  assert.deepEqual(store.pendingEvents().map(event => event.kind),
+    Array(4).fill(['section_occupancy', 'section_occupancy', 'zone_runtime', 'zone_runtime']).flat());
+});
+
 test('unchanged missing frames leave SQLite untouched but refresh live sight', t => {
   const {runtime, store, directory} = fixture(t, false);
   const reader = new DatabaseSync(join(directory, 'edge.sqlite'), {readOnly: true});

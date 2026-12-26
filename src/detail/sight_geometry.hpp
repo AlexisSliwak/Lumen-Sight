@@ -16,21 +16,12 @@ namespace lumen::detail {
     return {box.min - pad, box.max + pad};
 }
 
-inline void include(Aabb& bounds, const Vec3& point) {
-    bounds.min = {std::min(bounds.min.x, point.x),
-                  std::min(bounds.min.y, point.y),
-                  std::min(bounds.min.z, point.z)};
-    bounds.max = {std::max(bounds.max.x, point.x),
-                  std::max(bounds.max.y, point.y),
-                  std::max(bounds.max.z, point.z)};
-}
-
 [[nodiscard]] inline bool containsPoint(const Obstacle& obstacle, const Vec3& point) {
     if (!obstacle.bounds.contains(point, 1e-6)) return false;
     if (!obstacle.outline) return obstacle.bounds.contains(point);
-    const auto& [vertices, normal, convex] = *obstacle.outline;
-    return std::abs(dot(normal, point - vertices.front())) <= 1e-6
-        && pointInSurfacePolygon(point, vertices, normal);
+    const auto& sheet = *obstacle.outline;
+    return std::abs(dot(sheet.normal, point - sheet.vertices.front())) <= 1e-6
+        && pointInSurfacePolygon(point, sheet.vertices, sheet.normal, sheet.edgeBounds);
 }
 
 [[nodiscard]] inline bool supportsContact(
@@ -47,8 +38,8 @@ inline void include(Aabb& bounds, const Vec3& point) {
 [[nodiscard]] inline std::optional<double> obstacleHit(
     const Obstacle& obstacle, const Vec3& start, const Vec3& end) {
     if (!obstacle.outline) return segmentAabbHit(start, end, obstacle.bounds);
-    return segmentSurfaceParameter(
-        start, end, obstacle.outline->vertices, obstacle.outline->normal);
+    const auto& sheet = *obstacle.outline;
+    return segmentSurfaceParameter(start, end, sheet.vertices, sheet.normal, sheet.edgeBounds);
 }
 
 struct RayInterval {
@@ -104,11 +95,21 @@ struct RayInterval {
         if (i == 0) slice = {hit, hit};
         else include(slice, hit);
     }
-    slice = expanded(slice, 1e-9);
+    slice = expanded(slice, kOutlineTolerance);
     const auto& vertices = outline.vertices;
-    for (std::size_t i = 0; i < vertices.size(); ++i) {
-        if (segmentAabbHit(vertices[i], vertices[(i + 1) % vertices.size()], slice)) {
-            return true;
+    for (std::size_t begin = 0; begin < vertices.size(); begin += kEdgesPerGroup) {
+        const auto group = begin / kEdgesPerGroup;
+        if (group < outline.edgeBounds.size()) {
+            const auto& box = outline.edgeBounds[group];
+            if (box.max.x < slice.min.x || box.min.x > slice.max.x ||
+                box.max.y < slice.min.y || box.min.y > slice.max.y ||
+                box.max.z < slice.min.z || box.min.z > slice.max.z) continue;
+        }
+        const auto limit = std::min(begin + kEdgesPerGroup, vertices.size());
+        for (std::size_t i = begin; i < limit; ++i) {
+            if (segmentAabbHit(vertices[i], vertices[i + 1 == vertices.size() ? 0 : i + 1], slice)) {
+                return true;
+            }
         }
     }
     return false;

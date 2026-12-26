@@ -6,7 +6,9 @@ import {join} from 'node:path';
 import test, {type TestContext} from 'node:test';
 import WebSocket, {WebSocketServer} from 'ws';
 import {EdgeEnvelope} from '../generated/lumen_v2.js';
+import {EdgeRuntime} from '../runtime.js';
 import {CloudLink} from '../services/cloud.js';
+import {SecretStore} from '../services/secret-store.js';
 import {EdgeStore} from '../services/store.js';
 
 async function waitFor(predicate: () => boolean): Promise<void> {
@@ -63,10 +65,41 @@ async function fixture(t: TestContext, transport: 'json' | 'protobuf', timeout =
     await new Promise<void>(resolve => server.close(() => resolve()));
     store.close(); rmSync(directory, {recursive: true, force: true});
   });
-  return {store, server, link, received, append, ack, enableAcks: () => {acknowledge = true;}};
+  return {directory, store, server, link, received, append, ack, enableAcks: () => {acknowledge = true;}};
 }
 
 for (const transport of ['protobuf', 'json'] as const) {
+  test(`${transport} scans a stalled window once per committed burst without dropping events`, async t => {
+    const f = await fixture(t, transport, 30_000);
+    const runtime = new EdgeRuntime({edgeId: 'edge', store: f.store, cloud: f.link,
+      secrets: new SecretStore(join(f.directory, 'secrets'), Buffer.alloc(32, 7).toString('base64'))});
+    try {
+      f.append(8);
+      runtime.start();
+      await waitFor(() => f.received.length === 8);
+      const read = t.mock.method(f.store, 'pendingEvents');
+      const zones = Array.from({length: 48}, (_, i) => ({zoneId: 'z' + i, active: false, reason: 'none' as const}));
+      runtime.applyCoreFrame('first', [], zones, {});
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(read.mock.callCount(), 1);
+      assert.equal(f.received.length, 8);
+      assert.throws(() => f.store.transaction(() => {
+        runtime.checkpointOccupancy({homeId: 'first', sectionId: 'rollback', name: 'Room',
+          count: 1, confidence: 'confirmed', outdoor: false, lastEvidenceMonotonicMs: 1});
+        throw new Error('rollback');
+      }), /rollback/);
+      runtime.applyCoreFrame('first', [], [{zoneId: 'final', active: true, reason: 'direct_visibility'}], {});
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(read.mock.callCount(), 2);
+      const expected = f.store.pendingEvents(100).map(event => event.id);
+      assert.equal(expected.length, 57);
+      f.enableAcks();
+      for (const socket of f.server.clients) f.ack(socket, [...f.received]);
+      await waitFor(() => f.store.pendingEvents().length === 0);
+      assert.deepEqual(f.received, expected);
+    } finally { runtime.stop(); }
+  });
+
   test(`${transport} sends each pending ID once until acknowledged across homes`, async t => {
     const f = await fixture(t, transport);
     f.append(24); f.link.start();

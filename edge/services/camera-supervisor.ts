@@ -117,7 +117,7 @@ export class CameraSupervisor {
     const key = `${camera.homeId}:${camera.id}`;
     if (this.#controllers.has(key)) {
       const run = this.#runs.get(key);
-      if (run && this.#currentRun(run) && sameSource(run.camera, camera)) return;
+      if (run && this.#currentCamera(run) && sameSource(run.camera, camera)) return;
       this.stopCamera(camera.homeId, camera.id);
     }
     const controller = new AbortController();
@@ -157,7 +157,7 @@ export class CameraSupervisor {
       lastDecodedMs: this.#now(), lastHealthMs: 0};
     this.#runs.set(`${camera.homeId}:${camera.id}`, run);
     try {
-      if (!this.#currentRun(run)) return;
+      if (!this.#currentCamera(run)) return;
       await this.#options.runtime.updateCameraState(
         camera.homeId,
         camera.id,
@@ -169,10 +169,10 @@ export class CameraSupervisor {
         camera.homeId,
         camera.id,
       );
-      if (!this.#currentRun(run)) return;
+      if (!this.#currentCamera(run)) return;
       if (!calibration) throw new Error('Camera has no confirmed world calibration.');
       const streamUri = await cameraStreamUri(camera, this.#options.secrets, signal);
-      if (!this.#currentRun(run)) return;
+      if (!this.#currentCamera(run)) return;
       const createDecoder = this.#options.decoderFactory ??
         ((id: string, uri: string, options: DecoderOptions) => new FfmpegDecoder(id, uri, options));
       const decoder = createDecoder(camera.id, streamUri, {
@@ -183,9 +183,8 @@ export class CameraSupervisor {
         queueCapacity: 3,
       });
       for await (const frame of decoder.frames(signal)) {
-        if (!this.#currentRun(run)) return;
-        const currentCamera = this.#options.runtime.camera(camera.homeId, camera.id);
-        if (!currentCamera?.calibrated) return;
+        const currentCamera = this.#currentCamera(run);
+        if (!currentCamera) return;
         if (this.#rejectLate(run, frame)) continue;
         run.lastDecodedMs = Number(frame.capturedAtMonotonicNs / 1_000_000n);
         this.#options.runtime.noteDecodedFrame(currentCamera,
@@ -194,12 +193,11 @@ export class CameraSupervisor {
         let detections: readonly PoseDetection[];
         try {
           detections = await this.#options.inference.infer(frame);
-          if (!this.#currentRun(run)) return;
         } catch (localError) {
-          if (!this.#currentRun(run)) return;
-          const current = this.#options.runtime.camera(camera.homeId, camera.id);
+          const current = this.#currentCamera(run);
+          if (!current) return;
           const inference = this.#options.cloudInference;
-          if (!inference || !current || !this.#options.runtime.fallbackCurrent(current)) throw localError;
+          if (!inference || !this.#options.runtime.fallbackCurrent(current)) throw localError;
           cloud = current;
           if (!current.cloudFallbackActive || this.#now() - run.lastHealthMs >= 10_000) {
             run.failedRevision = ++run.revision;
@@ -212,27 +210,26 @@ export class CameraSupervisor {
               true,
             );
           }
-          if (!this.#currentRun(run)) return;
+          if (!this.#currentCamera(run)) return;
           try {
             detections = await this.#options.runtime.withCloudConsent(current, signal,
               active => inference.infer(camera.homeId, camera.id, frame, active));
           } catch (error) {
-            if (!this.#currentRun(run)) return;
+            if (!this.#currentCamera(run)) return;
             if (!this.#options.runtime.fallbackCurrent(current)) continue;
             throw error;
           }
         }
-        if (!this.#currentRun(run)) return;
-        const current = this.#options.runtime.camera(camera.homeId, camera.id);
-        if (!current?.calibrated) return;
+        if (!this.#currentCamera(run)) return;
         const latestCalibration = await this.#options.calibrations.calibration(camera.homeId, camera.id);
-        if (!this.#currentRun(run)) return;
+        const current = this.#currentCamera(run);
+        if (!current) return;
         if (!latestCalibration) throw new Error('Camera has no confirmed world calibration.');
         if (cloud && !this.#options.runtime.fallbackCurrent(cloud)) continue;
         this.#enqueue(current, frame, detections, latestCalibration, run, cloud);
       }
     } catch (error) {
-      if (!this.#currentRun(run)) return;
+      if (!this.#currentCamera(run)) return;
       run.failedRevision = ++run.revision;
       await this.#options.runtime.updateCameraState(
         camera.homeId,
@@ -346,9 +343,9 @@ export class CameraSupervisor {
           }, currentFrame);
           if (generation !== this.#generation) return;
           for (const {run, revision, cloud} of accepted) {
-            if (cloud || !this.#currentRun(run) || revision <= run.failedRevision) continue;
-            const current = this.#options.runtime.camera(run.camera.homeId, run.camera.id);
-            if (!current?.calibrated || (current.state === 'online' && !current.cloudFallbackActive &&
+            if (cloud || revision <= run.failedRevision) continue;
+            const current = this.#currentCamera(run);
+            if (!current || (current.state === 'online' && !current.cloudFallbackActive &&
                 this.#now() - run.lastHealthMs < 10_000)) continue;
             run.lastHealthMs = this.#now();
             await this.#options.runtime.updateCameraState(run.camera.homeId, run.camera.id,
@@ -367,22 +364,22 @@ export class CameraSupervisor {
 
   async #degrade(entry: EpochEntry, diagnostic: string): Promise<void> {
     await Promise.allSettled([...entry.runs.values()].map(({run, revision}) => {
-      if (!this.#currentRun(run) || revision < run.failedRevision) return;
+      if (!this.#currentCamera(run) || revision < run.failedRevision) return;
       run.failedRevision = revision;
       return this.#options.runtime.updateCameraState(entry.homeId, run.camera.id, 'degraded', diagnostic);
     }));
   }
 
   #currentContribution(value: Contribution): boolean {
-    return this.#currentRun(value.run) &&
+    return this.#currentCamera(value.run) !== undefined &&
       (!value.cloud || this.#options.runtime.fallbackCurrent(value.cloud));
   }
 
-  #currentRun(run: CameraRun): boolean {
+  #currentCamera(run: CameraRun): EdgeCamera | undefined {
     if (run.signal.aborted ||
-        this.#runs.get(`${run.camera.homeId}:${run.camera.id}`) !== run) return false;
+        this.#runs.get(`${run.camera.homeId}:${run.camera.id}`) !== run) return;
     const current = this.#options.runtime.camera(run.camera.homeId, run.camera.id);
-    return current?.calibrated === true && sameSource(run.camera, current);
+    return current?.calibrated === true && sameSource(run.camera, current) ? current : undefined;
   }
 
   #rejectLate(run: CameraRun, frame: RawVideoFrame): boolean {
@@ -404,7 +401,7 @@ export class CameraSupervisor {
     for (const run of this.#runs.values()) {
       const {camera} = run;
       if (now - run.lastDecodedMs < Math.max(3_000, 3_000 / camera.sampleFps) ||
-          !this.#currentRun(run)) continue;
+          !this.#currentCamera(run)) continue;
       // A decoder may remain open forever without producing another frame.
       this.stopCamera(camera.homeId, camera.id);
       void this.#options.runtime.updateCameraState(camera.homeId, camera.id, 'offline',

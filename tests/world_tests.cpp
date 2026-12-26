@@ -5,6 +5,7 @@
 #include "lumen/reconstruction.hpp"
 #include "lumen/world.hpp"
 #include "../src/detail/json.hpp"
+#include "../src/detail/surface_intersection.hpp"
 
 #include <cmath>
 #include <algorithm>
@@ -365,6 +366,114 @@ void testSurfaceGeometryValidation() {
             "concave surfaces must include both arms and edges while excluding the notch");
     }
     std::filesystem::remove_all(path);
+}
+
+void testComplexSurfaceQueries() {
+    // Subdivide a concave outline, including its closing edge. Collinear
+    // vertices must not change either parity or the boundary tolerance.
+    for (int axis = 0; axis < 3; ++axis) {
+        const auto point = [axis](double u, double v, double w = 0.0) {
+            if (axis == 0) return lumen::Vec3{w, u, v};
+            if (axis == 1) return lumen::Vec3{u, w, v};
+            return lumen::Vec3{u, v, w};
+        };
+        const std::array corners{point(0, 0), point(3, 0), point(3, 1),
+                                 point(1, 1), point(1, 3), point(0, 3)};
+        for (int steps : {1, 10, 11, 32}) {
+            lumen::SurfacePrimitive sheet;
+            sheet.id = "panel";
+            sheet.normal = point(0, 0, 2);
+            for (std::size_t i = 0; i < corners.size(); ++i) {
+                const auto edge = corners[(i + 1) % corners.size()] - corners[i];
+                for (int j = 0; j < steps; ++j) {
+                    sheet.vertices.push_back(corners[i] + edge * (static_cast<double>(j) / steps));
+                }
+            }
+            for (int winding = 0; winding < 2; ++winding) {
+                std::reverse(sheet.vertices.begin(), sheet.vertices.end());
+                lumen::SpatialWorld world;
+                world.surfaces.emplace(sheet.id, sheet);
+                const lumen::SpatialQuery query(lumen::InMemoryWorldStore(std::move(world)).snapshot());
+                for (double u : {-2e-9, -0.5e-9, 0.0, 0.5, 1.0, 1.5, 3.0, 3.5}) {
+                    for (double v : {-2e-9, -0.5e-9, 0.0, 0.75, 1.0, 2.0, 3.0, 3.5}) {
+                        const bool inside = u >= -1e-9 && v >= -1e-9
+                            && u <= 3 && v <= 3 && (u <= 1 || v <= 1);
+                        const auto hit = query.firstHit(point(u, v, 1), point(u, v, -1));
+                        require(query.occupied(point(u, v)) == inside
+                                    && hit.has_value() == inside
+                                    && (!hit || hit->segmentT == 0.5),
+                                "complex sheet hits must preserve concavity and shared edges");
+                    }
+                }
+                const auto parallel = query.firstHit(point(2, 2), point(0, 2));
+                require(parallel && std::abs(parallel->segmentT - 0.5) < 1e-12,
+                        "a coplanar ray entering the notch must hit its first edge");
+            }
+        }
+    }
+}
+
+void testGroupedApertureSight() {
+    lumen::SurfacePrimitive sheet;
+    sheet.id = "notch";
+    sheet.normal = {0, 0, 1};
+    const std::array<lumen::Vec3, 6> corners{{
+        {0, 0, 0}, {3, 0, 0}, {3, 1, 0}, {1, 1, 0}, {1, 3, 0}, {0, 3, 0},
+    }};
+    for (std::size_t i = 0; i < corners.size(); ++i) {
+        const auto edge = corners[(i + 1) % corners.size()] - corners[i];
+        for (int j = 0; j < 17; ++j) sheet.vertices.push_back(corners[i] + edge * (j / 17.0));
+    }
+    const auto sight = [&](double x, double error, bool indexed) {
+        lumen::World world;
+        world.bounds = {{-1, -1, -2}, {4, 4, 2}};
+        world.cameras.emplace("eye", lumen::Camera{"eye", {x, 2, -1.5}});
+        world.zones.emplace("task", lumen::Zone{"task", {{x, 1.6, 1}, {x + 0.01, 1.61, 1.01}},
+                                               lumen::ZoneCategory::Task, 0, 0, {}, {}, false});
+        auto panel = lumen::obstacleForSurface(sheet);
+        if (!indexed) {
+            panel.outline = std::make_shared<const lumen::SurfaceOutline>(
+                lumen::SurfaceOutline{sheet.vertices, sheet.normal, false});
+        }
+        world.obstacles.emplace(sheet.id, std::move(panel));
+        lumen::SpatialEngine engine(std::move(world));
+        const auto frame = engine.processFrame(0, {{
+            "eye", "person", {x, 0, -1}, {0, 0, 1}, 1, lumen::Posture::Standing,
+            {lumen::SightPolicy::Reachable, {x, 1.6, -1}, error},
+        }});
+        require(frame.tracks.size() == 1, "the camera must retain the test observation");
+        return engine.sight("task");
+    };
+    std::set<lumen::SightState> outcomes;
+    for (double x : {0.5, 1.0, 1.01, 1.05, 1.125, 1.5}) {
+        for (double error : {0.0, 0.01, 0.1, 0.25}) {
+            const auto expected = sight(x, error, false);
+            const auto actual = sight(x, error, true);
+            outcomes.insert(actual.state);
+            require(actual.state == expected.state && actual.target == expected.target
+                        && actual.blockerId == expected.blockerId,
+                    "edge pruning must preserve the exact witness, blocker and uncertainty");
+        }
+    }
+    require(outcomes.contains(lumen::SightState::Clear) && outcomes.contains(lumen::SightState::Uncertain),
+            "the dense aperture must test both clear and uncertain rays");
+}
+
+void testShortEdgeParity() {
+    // The determinant of the first crossing can round to zero. The exact
+    // side test is authoritative even when endpoint parity would disagree.
+    lumen::SurfacePrimitive panel;
+    panel.id = "short";
+    panel.normal = {0, 0, 1};
+    panel.vertices = {{0.1, 0, 0}, {0.1, std::numeric_limits<double>::denorm_min(), 0}};
+    for (int i = 1; i <= 64; ++i) panel.vertices.push_back({0.1, i / 64.0, 0});
+    panel.vertices.insert(panel.vertices.end(), {{-1, 1, 0}, {-1, -1, 0}, {0.1, -1, 0}});
+    lumen::SpatialWorld world;
+    world.surfaces.emplace(panel.id, panel);
+    const lumen::SpatialQuery query(lumen::InMemoryWorldStore(std::move(world)).snapshot());
+    const lumen::Vec3 sample{0.05, 0, 0};
+    require(query.occupied(sample) == lumen::detail::pointInSurfacePolygon(sample, panel.vertices, panel.normal),
+            "subnormal crossing products must agree with an ungrouped outline");
 }
 
 void testProjectRoundTrip() {
@@ -2078,6 +2187,131 @@ void testDenseSpatialHierarchyParity() {
     }
 }
 
+void testSpatialEntityRangeParity() {
+    for (const int count : {23, 24, 25, 64, 257}) {
+        lumen::SpatialWorld world;
+        for (int index = 0; index < count; ++index) {
+            // Key order differs from both front-to-back and spatial order.
+            const int cell = index * 37 % count;
+            // A distant outlier makes a midpoint split badly unbalanced.
+            const double x = index == count - 1 ? 1'000.0 : (cell % 7 - 3) * 0.25;
+            const double z = (cell / 7 - 4) * 0.125;
+            lumen::SpatialEntity entity;
+            entity.id = "part-" + std::to_string(index);
+            entity.closedBounds = {{x, -0.25, z}, {x + 0.25, 0.25, z + 0.125}};
+            entity.kind = index % 3 == 0 ? lumen::EntityKind::Mirror : lumen::EntityKind::HingedDoor;
+            entity.dynamic = index % 5 == 0;
+            entity.parameter = entity.dynamic ? 0.5 : 0.0;
+            entity.openRotationDegrees = {0, 60, 0};
+            world.entities.emplace(entity.id, entity);
+        }
+        const auto snapshot = lumen::InMemoryWorldStore(std::move(world)).snapshot();
+        const lumen::SpatialQuery query(snapshot);
+        for (int ray = 0; ray < 60; ++ray) {
+            const double x = (ray % 15 - 7) * 0.125;
+            lumen::Vec3 start{x, 0, -2}, end{x, 0, 6};
+            if (ray % 2) std::swap(start, end);
+            if (ray % 5 == 0) start = end = {x, 0, 0};
+            std::vector<std::string> ignored;
+            for (int layer = 0; layer < 4; ++layer) {
+                std::optional<lumen::SpatialHit> expected;
+                for (const auto& [id, entity] : snapshot.world->entities) {
+                    if (std::find(ignored.begin(), ignored.end(), id) != ignored.end()) continue;
+                    const auto hit = lumen::segmentAabbHit(start, end, entity.currentBounds());
+                    if (!hit || (expected && *hit >= expected->segmentT)) continue;
+                    expected = lumen::SpatialHit{*hit, start + (end - start) * *hit, {}, id,
+                        entity.kind == lumen::EntityKind::Mirror ? lumen::Material::Mirror
+                                                                 : lumen::Material::Solid,
+                        entity.dynamic};
+                }
+                const auto check = [&](const std::optional<lumen::SpatialHit>& hit) {
+                    require(hit.has_value() == expected.has_value(),
+                            "compiled entities must preserve misses and point queries");
+                    if (!hit) return;
+                    require(hit->objectId == expected->objectId && hit->segmentT == expected->segmentT
+                                && hit->point == expected->point && hit->material == expected->material
+                                && hit->dynamic == expected->dynamic && !hit->voxelKey,
+                            "entity hits must keep exact values and original map order on boundaries");
+                };
+                check(query.firstHit(start, end, ignored));
+                check(lumen::firstEditorSceneHit(query, *snapshot.world, start, end, 0, ignored));
+                if (!expected) break;
+                ignored.push_back(expected->objectId);
+            }
+        }
+    }
+}
+
+void testRetainedEntityIds() {
+    auto copy = [] {
+        lumen::SpatialWorld world;
+        for (int i = 0; i < 40; ++i) {
+            lumen::SpatialEntity entity;
+            entity.id = "coincident-fixture-" + std::to_string(i);
+            entity.closedBounds = {{-1, -1, 2}, {1, 1, 3}};
+            world.entities.emplace(entity.id, entity);
+        }
+        auto& person = world.entities["actor-at-the-same-distance"];
+        person.id = "actor-at-the-same-distance";
+        person.kind = lumen::EntityKind::Person;
+        person.closedBounds = {{-1, -1, 2}, {1, 1, 3}};
+        const lumen::SpatialQuery original(lumen::InMemoryWorldStore(std::move(world)).snapshot());
+        return lumen::SpatialQuery(original);
+    }();
+    const auto retained = std::move(copy);
+    const auto first = retained.firstHit({}, {0, 0, 4});
+    require(first && first->objectId == "actor-at-the-same-distance",
+            "a copied query must retain person keys after the source snapshot is gone");
+    std::vector<std::string> ignored{first->objectId};
+    for (int i = 0; i < 39; ++i) ignored.push_back("coincident-fixture-" + std::to_string(i));
+    const auto last = retained.firstHit({}, {0, 0, 4}, ignored);
+    require(last && last->objectId == "coincident-fixture-39" && last->segmentT == 0.5,
+            "a moved query must retain keys and filtering in a coincident group");
+    ignored.push_back(last->objectId);
+    require(!retained.firstHit({}, {0, 0, 4}, ignored), "all retained objects can be hidden");
+}
+
+void testFilteredLayerPicking() {
+    lumen::SpatialWorld world;
+    std::vector<std::string> hidden;
+    for (int layer = 0; layer < 512; ++layer) {
+        const auto key = lumen::addressFor({0.025, 0.025, layer * 0.05 + 0.025}).key;
+        lumen::VoxelCell cell;
+        cell.occupancy = 1.0F;
+        world.voxels.emplace(key, cell);
+        hidden.push_back(lumen::voxelObjectId(key));
+    }
+    for (int index = 0; index < 100; ++index) {
+        lumen::SpatialEntity entity;
+        entity.id = "fixture-" + std::to_string(index);
+        entity.closedBounds = {{0, 0, -1}, {1, 1, -0.5}};
+        world.entities.emplace(entity.id, entity);
+        if (index != 2 && index != 12) hidden.push_back(entity.id);
+    }
+    const auto snapshot = lumen::InMemoryWorldStore(std::move(world)).snapshot();
+    const lumen::SpatialQuery query(snapshot);
+    const lumen::Vec3 start{0.025, 0.025, 26};
+    const lumen::Vec3 end{0.025, 0.025, -2};
+    for (std::size_t count : {0U, 1U, 16U, 17U, 30U, 31U, 239U, 511U}) {
+        std::vector<std::string> ignored(hidden.begin() + 512 - count, hidden.begin() + 512);
+        ignored.push_back("absent");
+        ignored.push_back("absent");
+        const auto hit = query.firstHit(start, end, ignored);
+        require(hit && hit->objectId == hidden[511 - count],
+                "reverse traversal must find the nearest non-ignored layer");
+    }
+    for (const std::string expected : {"fixture-12", "fixture-2"}) {
+        const auto hit = query.firstHit(start, end, hidden);
+        const auto pick = lumen::firstEditorSceneHit(query, *snapshot.world, start, end, 0, hidden);
+        require(hit && pick && hit->objectId == expected && pick->objectId == expected,
+                "tied visible entities must retain map order after filtering");
+        hidden.push_back(expected);
+    }
+    require(!query.firstHit(start, end, hidden)
+                && !lumen::firstEditorSceneHit(query, *snapshot.world, start, end, 0, hidden),
+            "fully hidden scenes must not select a hidden object");
+}
+
 void testEditorScenePickingAtPlayhead() {
     lumen::SpatialWorld world;
     lumen::SpatialEntity person;
@@ -2128,6 +2362,47 @@ void testEditorScenePickingAtPlayhead() {
     const auto restored = store.undo();
     require(restored.world == current.world && pick(4, 1'000'000'000LL),
             "undo must restore the original reusable scene query");
+
+    // A static object and a person can meet at exactly the same distance.
+    auto mixed = *current.world;
+    auto& panel = mixed.entities["panel"];
+    panel.id = "panel";
+    panel.kind = lumen::EntityKind::Mirror;
+    panel.closedBounds = {{3.75, 0, -0.25}, {4.25, 1.8, 0.25}};
+    // The walker sorts between two coincident panels, both in a large scene.
+    auto& later = mixed.entities["z-panel"];
+    later = panel;
+    later.id = "z-panel";
+    for (int index = 0; index < 48; ++index) {
+        auto fixture = panel;
+        fixture.id = "other-" + std::to_string(index);
+        fixture.closedBounds = {{index + 6.0, 0, -1}, {index + 6.5, 1, 1}};
+        mixed.entities.emplace(fixture.id, fixture);
+    }
+    const auto scene = lumen::InMemoryWorldStore(mixed).snapshot();
+    const lumen::SpatialQuery mixedQuery(scene);
+    const lumen::Vec3 start{4, 1, -2}, end{4, 1, 2};
+    const auto tie = lumen::firstEditorSceneHit(
+        mixedQuery, *scene.world, start, end, 1'000'000'000LL);
+    require(tie && tie->objectId == "panel" && tie->material == lumen::Material::Mirror,
+            "a compiled panel must keep map order in a tie with a moved person");
+    const auto next = lumen::firstEditorSceneHit(
+        mixedQuery, *scene.world, start, end, 1'000'000'000LL, {"panel"});
+    require(next && next->objectId == "walker" && next->segmentT == tie->segmentT,
+            "cycling past a panel must reveal the person at the playhead");
+    const auto last = lumen::firstEditorSceneHit(
+        mixedQuery, *scene.world, start, end, 1'000'000'000LL, {"panel", "walker"});
+    require(last && last->objectId == "z-panel" && last->segmentT == tie->segmentT,
+            "the second tied panel must remain selectable after the moving person");
+    mixed.entities.at("walker").personPath->keyframes[1].atNs = 0;
+    const auto invalid = lumen::InMemoryWorldStore(std::move(mixed)).snapshot();
+    const lumen::SpatialQuery invalidQuery(invalid);
+    const auto hidden = lumen::firstEditorSceneHit(invalidQuery, *invalid.world, start, end, 0, {"walker"});
+    require(hidden && hidden->objectId == "panel", "hidden person paths must not be evaluated");
+    try {
+        static_cast<void>(lumen::firstEditorSceneHit(invalidQuery, *invalid.world, start, end, 0));
+        require(false, "visible invalid person paths must still be rejected");
+    } catch (const std::invalid_argument&) {}
 }
 
 void testLargeMeshSelectionTransformPreservesTopology() {
@@ -3706,6 +3981,9 @@ int main() {
         {"editor_path_metadata_tracks_branch_identity", testEditorPathMetadataTracksBranchIdentity},
         {"thin_surface", testThinSurface},
         {"surface_geometry_validation", testSurfaceGeometryValidation},
+        {"complex_surface_queries", testComplexSurfaceQueries},
+        {"grouped_aperture_sight", testGroupedApertureSight},
+        {"short_edge_parity", testShortEdgeParity},
         {"world_history", testWorldHistory},
         {"paged_voxel_history", testPagedVoxelHistory},
         {"project_round_trip", testProjectRoundTrip},
@@ -3740,6 +4018,9 @@ int main() {
          testSpatialVoxelIdentityAndSnapshotParity},
         {"spatial_chunk_broad_phase_parity", testSpatialChunkBroadPhaseParity},
         {"dense_spatial_hierarchy_parity", testDenseSpatialHierarchyParity},
+        {"spatial_entity_range_parity", testSpatialEntityRangeParity},
+        {"retained_entity_ids", testRetainedEntityIds},
+        {"filtered_layer_picking", testFilteredLayerPicking},
         {"editor_scene_picking_at_playhead", testEditorScenePickingAtPlayhead},
         {"large_mesh_selection_transform_preserves_topology",
          testLargeMeshSelectionTransformPreservesTopology},

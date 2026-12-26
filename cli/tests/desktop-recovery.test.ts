@@ -112,7 +112,7 @@ test('a replaced session cannot publish an earlier account’s delayed invitatio
   await result;
 });
 
-async function openProperty(context: TestContext) {
+async function openProperty(context: TestContext, zones: {id: string; name: string}[] = []) {
   const home = {id: 'north', role: 'owner', configRevision: 7, eventSequence: 9, name: 'Studio',
     appliedLifecycle: 'active', appliedConfigRevision: 7};
   const light = {id: 'lamp', homeId: home.id, displayName: 'Desk lamp', zoneIds: ['zone'], managed: true};
@@ -129,7 +129,7 @@ async function openProperty(context: TestContext) {
     if (path.endsWith('/homes/north')) return Response.json(home);
     if (path.endsWith('/runtime') && pending) await pending();
     if (path.endsWith('/runtime')) return Response.json({homeId: home.id, home, configRevision: home.configRevision,
-      edge: {id: 'controller', homeId: home.id}, lights: [light], cameras: [camera], zones: [], occupancy: []});
+      edge: {id: 'controller', homeId: home.id}, lights: [light], cameras: [camera], zones, occupancy: []});
     if (path.endsWith('/cameras')) return Response.json({cameras: [camera]});
     if (path.endsWith('/lights')) return Response.json({lights: [light]});
     const body: unknown = JSON.parse(String(init?.body));
@@ -176,6 +176,18 @@ test('Bind authored camera retains the configuration reviewed on the Cameras pag
   home.configRevision++;
   await assert.rejects(request('connect', '', {camera: 'wall', source: 'rtsp://camera.invalid/live',
     profile: 'manual', reviewedRevision: String(page.revision)}), {statusCode: 409, code: 'revision_conflict'});
+});
+
+test('fixture assignments show each zone in catalog order and preselect only linked IDs', async context => {
+  const {request, home} = await openProperty(context, [
+    {id: 'west', name: 'Hall'}, {id: 'zone', name: 'Hall'}, {id: 'east', name: 'Hall'},
+  ]);
+  const actions = (await request('fixture', 'lamp')).actions;
+  assert.deepEqual(actions?.find(a => a.key === 'assign')?.fields?.map(f => [f.key, f.initial]), [
+    ['zone/west', 'No'], ['zone/zone', 'Yes'], ['zone/east', 'No'], ['managed', 'Yes'],
+  ]);
+  home.role = 'viewer';
+  assert.ok(!(await request('fixture', 'lamp')).actions?.some(a => a.key === 'assign'));
 });
 
 test('fixture controls require review, stay blocked through Local Shadow and return after sync', async context => {

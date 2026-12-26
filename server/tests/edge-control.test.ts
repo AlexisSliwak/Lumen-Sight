@@ -10,8 +10,13 @@ import {
   CameraConnectionState, EdgeEnvelope, HomeLifecycle, LightOverrideMode, ReportedLightState,
   type EdgeCommand,
 } from '../../shared/generated/lumen_v2.js';
-import {decodeLiveEnvelope, EDGE_PROTOBUF_SUBPROTOCOL, LIVE_PROTOBUF_SUBPROTOCOL} from '../../shared/protocol-v2.js';
+import {decodeLiveEnvelope, EDGE_PROTOBUF_SUBPROTOCOL, LIVE_PROTOBUF_SUBPROTOCOL,
+  encodeLiveRuntimeEvent, encodeLiveSnapshot} from '../../shared/protocol-v2.js';
+import type {RuntimeEvent, RuntimeSnapshot} from '../../shared/contracts.js';
 import {createControlPlane} from '../app.js';
+import {activationReadiness, lightTopologyBlockers} from '../activation.js';
+import {EdgeTelemetry} from '../edge-telemetry.js';
+import {LiveFrames} from '../live-frames.js';
 import {
   EDGE_MESSAGE_BYTES, EdgeSnapshotAssembler, SNAPSHOT_CHUNK_BYTES, SNAPSHOT_LIMIT_BYTES, SNAPSHOT_TIMEOUT_MS,
 } from '../edge-snapshot.js';
@@ -741,6 +746,120 @@ test('the ordinary binary size boundary and transfers larger than the socket wor
   assert.equal(ack.value.eventSequence, 2);
 });
 
+test('partial telemetry shares untouched immutable rows without changing catalog semantics', async t => {
+  const f = await property(t);
+  f.repository.project(f.homeId, state => {
+    const home = state.homes[0];
+    const lamp = home?.lights[0];
+    assert.ok(home && lamp);
+    const telemetry = new EdgeTelemetry(home);
+    telemetry.observe('camera_state', {id: 'camera-1', state: 'offline'});
+    const reported = telemetry.catalog();
+    assert.equal(reported.cameras[0]?.state, 'offline');
+    assert.equal(home.cameras[0]?.state, 'online');
+    assert.equal(reported.lights, home.lights);
+    const next = new EdgeTelemetry({...home, ...reported});
+    next.observe('zone_runtime', {id: 'zone', transition: 'on'});
+    assert.equal(next.catalog().lights, home.lights);
+    assert.equal(next.replace({}).zones[0]?.active, true, 'omission retains the existing zone');
+    const cleared = next.replace({zones: [], lights: []});
+    assert.deepEqual(cleared.zones, []);
+    assert.equal(cleared.lights[0]?.reportedState, 'unknown');
+    assert.equal(home.lights[0]?.reportedState, 'on', 'a replacement must leave the previous state untouched');
+    const replacement = Object.freeze({...lamp, displayName: 'Latest'});
+    const duplicate = new EdgeTelemetry({...home, lights: Object.freeze([lamp, replacement])});
+    assert.deepEqual(duplicate.catalog().lights, [replacement], 'legacy repeated IDs use the last value');
+    const mutable = [lamp];
+    const batch = new EdgeTelemetry({...home, lights: mutable});
+    mutable.length = 0;
+    assert.deepEqual(batch.catalog().lights, [lamp], 'a mutable source must be detached on entry');
+    assert.throws(() => batch.observe('camera_state', {homeId: 'foreign', id: 'camera-1'}), /different home/);
+    assert.throws(() => batch.replace({zones: [{id: 'z', transition: 'on'}, {id: 'z', transition: 'off'}]}),
+      /duplicate/);
+  });
+});
+
+test('one live notification respects each cursor, lease, camera reading and replacement home', async t => {
+  const f = await property(t);
+  const frames = new LiveFrames();
+  f.repository.project(f.homeId, state => {
+    const home = state.homes[0];
+    const camera = home?.cameras[0];
+    assert.ok(home && camera);
+    const {eventSequence, worldRevision, configRevision, lifecycle} = home.summary;
+    const event: RuntimeEvent = {homeId: f.homeId, sequence: eventSequence, kind: 'camera.changed',
+      worldRevision, configRevision, occurredAt: new Date().toISOString(), payload: {}};
+    const snapshot: RuntimeSnapshot = {homeId: f.homeId, lifecycle, eventSequence, worldRevision,
+      configRevision, home: home.summary, edge: home.edge, occupancy: home.occupancy, zones: home.zones,
+      lights: home.lights, cameras: [{...camera, cloudInferenceActive: true}]};
+    const cursor = eventSequence - 1;
+    const first = frames.encode(home, event, snapshot, cursor);
+    assert.deepEqual(first.payload, encodeLiveRuntimeEvent(event, snapshot));
+    assert.equal(frames.encode(home, event, {...snapshot}, cursor).payload, first.payload);
+    const viewer: RuntimeSnapshot = {...snapshot, home: {...snapshot.home, role: 'viewer'}};
+    assert.deepEqual(encodeLiveRuntimeEvent(event, viewer), first.payload);
+    assert.equal(frames.encode(home, event, viewer, cursor).payload, first.payload);
+    const behind = frames.encode(home, event, snapshot, cursor - 1);
+    assert.equal(behind.resync, 'event_sequence_gap');
+    assert.deepEqual(behind.payload, encodeLiveSnapshot(snapshot));
+    assert.equal(frames.encode(home, event, snapshot, cursor).payload, first.payload);
+    assert.equal(frames.encode(home, event, viewer, cursor - 1).payload, behind.payload);
+    for (const ahead of [
+      {...snapshot, eventSequence: event.sequence + 1},
+      {...snapshot, configRevision: configRevision + 1},
+      {...snapshot, worldRevision: worldRevision + 1},
+    ]) {
+      const replacement = frames.encode(home, event, ahead, cursor);
+      assert.equal(replacement.resync, 'event_snapshot_mismatch');
+      assert.equal(replacement.sequence, ahead.eventSequence);
+      assert.deepEqual(replacement.payload, encodeLiveSnapshot(ahead));
+    }
+    for (const active of [true, null, false, true]) {
+      const fresh: RuntimeSnapshot = {...snapshot, cameras: [{...camera, cloudInferenceActive: active}]};
+      assert.deepEqual(frames.encode(home, event, fresh, cursor).payload, encodeLiveRuntimeEvent(event, fresh));
+    }
+    const expired: RuntimeSnapshot = {...snapshot, edge: {...home.edge, state: 'offline'}};
+    assert.deepEqual(frames.encode(home, event, expired, cursor).payload, encodeLiveRuntimeEvent(event, expired));
+    const updated = Object.freeze({...home, lights: []});
+    const different = {...snapshot, lights: updated.lights};
+    assert.deepEqual(frames.encode(updated, event, different, cursor).payload, encodeLiveRuntimeEvent(event, different));
+  });
+});
+
+test('concurrent binary and JSON viewers receive the same committed fixture observation', async t => {
+  const f = await property(t);
+  const edge = await connect(t, f.app, f.homeId);
+  const cursor = (await f.read()).event_sequence;
+  const url = `${edge.url}/homes/${f.homeId}/events?after_sequence=${cursor}`;
+  const viewers = await Promise.all([true, true, false].map(async binary => {
+    const socket = new WebSocket(url, binary ? LIVE_PROTOBUF_SUBPROTOCOL : [],
+      {headers: authenticated(f.accessToken)});
+    t.after(() => socket.terminate());
+    await once(socket, binary ? 'message' : 'open', {signal: AbortSignal.timeout(2_000)});
+    return socket;
+  }));
+  const updates = Promise.all(viewers.map(async socket => {
+    const [data] = await once(socket, 'message', {signal: AbortSignal.timeout(2_000)});
+    assert.ok(Buffer.isBuffer(data));
+    return data;
+  }));
+  edge.send(runtimeMessage(f.homeId, 1, 1));
+  const [first, second, json] = await updates;
+  assert.ok(first && second && json);
+  assert.deepEqual(first, second);
+  const {payload, sequence} = decodeLiveEnvelope(first);
+  assert.equal(sequence, cursor + 1);
+  assert.ok(payload?.$case === 'runtimeEvent' && payload.value.payload?.$case === 'snapshot');
+  const light = payload.value.payload.value.lights[0];
+  assert.equal(light?.lightId, 'selected-light');
+  assert.equal(light?.reported, ReportedLightState.REPORTED_LIGHT_STATE_OFF);
+  const document: unknown = JSON.parse(json.toString());
+  assert.partialDeepStrictEqual(document, {snapshot: {event_sequence: sequence, lights: [
+    {id: 'selected-light', light_id: 'selected-light', reported: 'off', reported_state: 'off'},
+  ]}});
+  assert.equal((await edge.next()).payload?.$case, 'runtimeSnapshotAck');
+});
+
 test('camera activity, accepted frames, light causes and lease freshness survive HTTP and live projections', async (t) => {
   const f = await property(t);
   const edge = await connect(t, f.app, f.homeId);
@@ -819,6 +938,45 @@ test('camera activity, accepted frames, light causes and lease freshness survive
     assert.equal(next.wire.lights[0]?.managed, true);
     assert.equal(next.wire.lights[0]?.entityId, 'light.entry');
   }
+});
+
+test('shared-zone readiness and individual assignments require the same reciprocal link', async t => {
+  const f = await property(t);
+  const home = f.repository.activationAccess(f.homeId).homes[0];
+  const world = home?.worldConfiguration;
+  const light = home?.lights[0];
+  const fixture = world?.fixtures[0];
+  const zone = world?.zones[0];
+  assert.ok(home && world && light && fixture && zone);
+  const fixtures = Array.from({length: 512}, (_, i) =>
+    ({...fixture, id: 'fixture-' + i, entityBindingId: 'light.entry_' + i}));
+  const lights = fixtures.map((item, i) => ({...light, id: 'catalog-' + i, entityId: item.entityBindingId}));
+  const ids = fixtures.map(item => item.id);
+  const shared = {...world, fixtures, zones: [{...zone, fixtureIds: ids}]};
+  const readiness = () => activationReadiness({...home, lights, worldConfiguration: shared}, true);
+  assert.deepEqual(readiness().blockers, []);
+  const last = lights.at(-1);
+  assert.ok(last);
+  assert.deepEqual(lightTopologyBlockers(shared, last), []);
+  ids.pop();
+  ids.push(fixture.id);
+  assert.deepEqual(readiness().blockers, ['fixture_zone_mapping_mismatch']);
+  assert.deepEqual(lightTopologyBlockers(shared, last), readiness().blockers);
+  ids.pop();
+  ids.push('fixture-511');
+  assert.equal(readiness().canActivate, true, 'the previous review cannot outlive an edit');
+
+  const duplicate = [zone.id, zone.id];
+  const check = (authored: string[], selected: string[]) => lightTopologyBlockers({
+    ...world, fixtures: [{...fixture, zoneIds: authored}],
+    zones: [zone, {...zone, id: 'also'}],
+  }, {...light, zoneIds: selected});
+  assert.deepEqual(check(duplicate, [zone.id]), []);
+  assert.deepEqual(check([zone.id], duplicate), []);
+  assert.deepEqual(check(['also', zone.id], [...duplicate, 'also']), []);
+  assert.deepEqual(check(['also', zone.id], duplicate), ['fixture_zone_mapping_mismatch']);
+  assert.deepEqual(check(['also'], [zone.id]), ['fixture_zone_mapping_mismatch']);
+  assert.deepEqual(check([], [zone.id]), ['fixture_zone_mapping_mismatch']);
 });
 
 test('readiness is scoped, role-gated and reports the same evidence as the activation transaction', async (t) => {

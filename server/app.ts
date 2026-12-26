@@ -32,7 +32,6 @@ import {
   encodeEdgeServerControl,
   encodeLiveReady,
   encodeLiveResyncRequired,
-  encodeLiveRuntimeEvent,
   encodeLiveSnapshot,
 } from '../shared/protocol-v2.js';
 import {deletionBlocked, sessionClient, type SessionClient} from '../shared/account.js';
@@ -41,6 +40,7 @@ import {fromWire, toWire} from '../shared/wire.js';
 import {EdgeEnvelope} from '../shared/generated/lumen_v2.js';
 import {EDGE_MESSAGE_BYTES, EdgeSnapshotAssembler} from './edge-snapshot.js';
 import {EdgeTelemetry} from './edge-telemetry.js';
+import {LiveFrames} from './live-frames.js';
 import {parseCalibrationOptions} from '../edge/calibration-options.js';
 import {commandRevision, publicReceipt, requestedMode} from './edge-receipts.js';
 import {activationReadiness, lightTopologyBlockers} from './activation.js';
@@ -494,7 +494,7 @@ function eventfulHome(
   };
 }
 
-function runtimeSnapshot(
+function liveSnapshot(
   home: RuntimeHomeRecord,
   role: HouseholdRole = home.summary.role,
 ): RuntimeSnapshot {
@@ -522,11 +522,15 @@ function runtimeSnapshot(
     cameras: cameraReports(home),
     occupancy: home.occupancy,
     zones: home.zones,
-    lights: home.lights.map((light) => ({
-      ...light,
-      lightId: light.id,
-      reported: light.reportedState,
-    })),
+    lights: home.lights,
+  };
+}
+
+function runtimeSnapshot(home: RuntimeHomeRecord, role: HouseholdRole = home.summary.role): RuntimeSnapshot {
+  // The JSON contract also includes the original lightId and reported aliases.
+  return {
+    ...liveSnapshot(home, role),
+    lights: home.lights.map(light => ({...light, lightId: light.id, reported: light.reportedState})),
   };
 }
 
@@ -1641,7 +1645,13 @@ export async function createControlPlane(
     }
   };
   const flushEdgeCommands = (edgeIds: readonly string[]) => {
-    const snapshots = repository.edgeDispatch(edgeIds, 1);
+    const sent = new Map<string, string>();
+    for (const edgeId of edgeIds) {
+      const socket = edgeSockets.get(edgeId);
+      const key = socket && dispatchedCommand.get(socket);
+      if (key !== undefined) sent.set(edgeId, key);
+    }
+    const snapshots = repository.edgeDispatch(edgeIds, 1, sent);
     for (const edgeId of edgeIds) {
       const socket = edgeSockets.get(edgeId);
       if (
@@ -1657,7 +1667,7 @@ export async function createControlPlane(
         continue;
       }
       // A still-authenticated connection can renew its lease via heartbeat.
-      if (!hasActiveEdgeLease(snapshot, edgeId)) continue;
+      if (!hasActiveEdgeLease(snapshot, edgeId) || snapshot.awaitingReceipt) continue;
       // Commands consume configuration revisions in order. Awaiting the first
       // receipt also lets a rejected revision be repaired before the next edit.
       const command = snapshot.commands[0];
@@ -1665,7 +1675,6 @@ export async function createControlPlane(
         dispatchedCommand.delete(socket);
         continue;
       }
-      if (dispatchedCommand.get(socket) === command.idempotencyKey) continue;
       if (command.dispatchStarted === false) {
         if (preparingMode.has(edgeId)) continue;
         preparingMode.add(edgeId);
@@ -1868,7 +1877,7 @@ export async function createControlPlane(
           );
           let lastSequence =
             state.edgeSequences[sequenceIndex]?.lastSequence ?? 0;
-          const telemetry = new EdgeTelemetry(original);
+          let telemetry: EdgeTelemetry | undefined;
           let working = original;
           const acknowledged: number[] = [];
           let accepted = 0;
@@ -1900,6 +1909,7 @@ export async function createControlPlane(
               typeof edgeEvent.eventType === 'string'
                 ? edgeEvent.eventType
                 : 'unknown';
+            telemetry ??= new EdgeTelemetry(original);
             telemetry.observe(kind, edgeEvent.payload);
             const lifecycle = kind === 'home_lifecycle' ? recordValue(edgeEvent.payload) : undefined;
             if (lifecycle?.origin === 'local' && lifecycle.lifecycle === 'shadow') {
@@ -1910,7 +1920,7 @@ export async function createControlPlane(
             accepted += 1;
           }
           let event: RuntimeEvent | undefined;
-          if (accepted > 0) {
+          if (telemetry) {
             const sequenceRecord = {edgeId, homeId: original.summary.id, lastSequence};
             if (sequenceIndex >= 0) state.edgeSequences[sequenceIndex] = sequenceRecord;
             else state.edgeSequences.push(sequenceRecord);
@@ -4563,6 +4573,7 @@ export async function createControlPlane(
     return Buffer.from(content.buffer, content.byteOffset, content.byteLength);
   });
 
+  const liveFrames = new LiveFrames();
   app.get(
     `${API_PREFIX}/homes/:homeId/events`,
     {websocket: true},
@@ -4587,7 +4598,10 @@ export async function createControlPlane(
           const expiredAtCursor = sequence === afterSequence && home.edge.id !== null &&
             effectiveEdge(home.edge).state === 'offline';
           const send = expiredAtCursor || (protobuf ? sequence !== afterSequence : sequence > afterSequence);
-          return {sequence, snapshot: send ? runtimeSnapshot(home, role) : undefined, sessionId};
+          const snapshot = !send ? undefined : protobuf
+            ? encodeLiveSnapshot(liveSnapshot(home, role))
+            : JSON.stringify(toWire({snapshot: runtimeSnapshot(home, role)}));
+          return {sequence, snapshot, sessionId};
         });
         trackSession(sessionId, socket);
         if (protobuf) {
@@ -4606,12 +4620,13 @@ export async function createControlPlane(
               {binary: true},
             );
           }
-          if (initial) {
-            sendSocketPayload(socket, encodeLiveSnapshot(initial), {binary: true});
+        }
+        if (initial !== undefined) {
+          if (typeof initial === 'string') sendSocketPayload(socket, initial);
+          else {
+            sendSocketPayload(socket, initial, {binary: true});
             streamSequence = sequence;
           }
-        } else if (initial) {
-          sendSocketPayload(socket, JSON.stringify(toWire({snapshot: initial})));
         }
         void eventBus
           .subscribe((event) => {
@@ -4626,34 +4641,23 @@ export async function createControlPlane(
               await repository.refresh();
               if (closed || socket.readyState !== socket.OPEN) return;
               // Reauthorize even a duplicate, but don't materialize an unused snapshot.
-              const snapshot = readViewerHome(request, (home, role) =>
-                protobuf && event.sequence <= streamSequence ? undefined : runtimeSnapshot(home, role));
-              if (!snapshot) return;
-              if (protobuf) {
-                const sequenceGap = event.sequence !== streamSequence + 1;
-                if (sequenceGap || snapshot.eventSequence !== event.sequence ||
-                    snapshot.worldRevision !== event.worldRevision ||
-                    snapshot.configRevision !== event.configRevision) {
-                  sendSocketPayload(socket,
-                    encodeLiveResyncRequired(
-                      homeId,
-                      streamSequence + 1,
-                      snapshot.eventSequence,
-                      sequenceGap ? 'event_sequence_gap' : 'event_snapshot_mismatch',
-                    ),
-                    {binary: true},
-                  );
-                  sendSocketPayload(socket, encodeLiveSnapshot(snapshot), {binary: true});
-                  streamSequence = snapshot.eventSequence;
-                  return;
-                }
-                sendSocketPayload(socket, encodeLiveRuntimeEvent(event, snapshot), {
-                  binary: true,
-                });
-                streamSequence = event.sequence;
-              } else {
-                sendSocketPayload(socket, JSON.stringify(toWire({snapshot})));
+              const update = readViewerHome(request, (home, role) => {
+                if (!protobuf) return JSON.stringify(toWire({snapshot: runtimeSnapshot(home, role)}));
+                if (event.sequence <= streamSequence) return undefined;
+                return liveFrames.encode(home, event, liveSnapshot(home, role), streamSequence);
+              });
+              if (update === undefined) return;
+              if (typeof update === 'string') {
+                sendSocketPayload(socket, update);
+                return;
               }
+              if (update.resync) {
+                sendSocketPayload(socket, encodeLiveResyncRequired(
+                  homeId, streamSequence + 1, update.sequence, update.resync,
+                ), {binary: true});
+              }
+              sendSocketPayload(socket, update.payload, {binary: true});
+              streamSequence = update.sequence;
             });
           })
           .then((stop) => {

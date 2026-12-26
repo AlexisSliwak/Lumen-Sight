@@ -73,6 +73,11 @@ export interface HomeCatalogCheckpoint {
   readonly calibrations: ReadonlyArray<{readonly cameraId: string; readonly value: CameraCalibration}>;
 }
 
+export interface FrameVersion {
+  readonly writes: number;
+  readonly external: number;
+}
+
 function bool(value: unknown): boolean {
   return Number(value) !== 0;
 }
@@ -87,6 +92,7 @@ function integer(value: unknown): number {
 
 export class EdgeStore {
   readonly #database: DatabaseSync;
+  readonly #frameVersion;
   readonly #worldOperations = new Map<string, Promise<void>>();
   readonly #inFlightCommands = new Map<
     string, {readonly requestDigest: string; readonly result: Promise<unknown>}
@@ -102,6 +108,8 @@ export class EdgeStore {
     this.#database = new DatabaseSync(absolute);
     this.#database.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
     this.#migrate();
+    this.#frameVersion = this.#database.prepare(
+      'SELECT total_changes() AS writes, data_version AS external FROM pragma_data_version');
     this.transaction(() => {
       for (const home of this.listHomes()) this.#pruneRuntimeEvents(home.id, home.eventSequence);
     });
@@ -317,6 +325,16 @@ export class EdgeStore {
     } finally {
       this.#transactionDepth -= 1;
     }
+  }
+
+  // Only compare on this connection under BEGIN IMMEDIATE. total_changes()
+  // includes our writes, data_version covers other writers. A savepoint can
+  // still be rolled back by its caller, so it cannot establish a reusable frame.
+  frameVersion(): FrameVersion | undefined {
+    if (this.#transactionDepth !== 1) return;
+    const row = this.#frameVersion.get();
+    if (typeof row?.writes !== 'number' || typeof row.external !== 'number') return;
+    return {writes: row.writes, external: row.external};
   }
 
   upsertHome(home: EdgeHome): void {

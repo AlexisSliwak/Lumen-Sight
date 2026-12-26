@@ -1,5 +1,6 @@
 #include "detail/filesystem_path.hpp"
 #include "detail/box_topology.hpp"
+#include "detail/person_playback.hpp"
 #include "lumen/editor_app.hpp"
 
 #include <algorithm>
@@ -779,14 +780,17 @@ std::vector<std::array<std::uint16_t, 3>> triangulateFace(
     return triangles;
 }
 
-void appendMesh(
+} // namespace
+
+void EditorApplication::appendMesh(
     EditorSceneFrame& frame,
     const EditorMesh& mesh,
+    const std::string* staticKey,
     EditorRgba color,
     bool objectSelected,
     bool fillDerivedFaces,
     const std::vector<std::uint16_t>& selectedVertices,
-    const SpatialEntity* material = nullptr) {
+    const SpatialEntity* material) {
     const bool wall = material && isWall(*material);
     const bool zone = material && material->kind == EntityKind::LightZone;
     const EditorDerivedSelection derived =
@@ -850,6 +854,15 @@ void appendMesh(
             for (std::size_t index = 1; index + 1 < face.size(); ++index) {
                 appendTriangle({face[0], face[index], face[index + 1]});
             }
+        } else if (staticKey) {
+            // Only ear clipping is expensive. Always re-evaluate geometry,
+            // camera-relative positions, selection and shading for this frame.
+            auto& faces = faceTriangles_[staticKey];
+            auto found = faces.find(faceIndex);
+            if (found == faces.end()) {
+                found = faces.emplace(faceIndex, triangulateFace(mesh, face)).first;
+            }
+            for (const auto& triangle : found->second) appendTriangle(triangle);
         } else {
             for (const auto& triangle : triangulateFace(mesh, face)) appendTriangle(triangle);
         }
@@ -880,6 +893,8 @@ void appendMesh(
         }});
     }
 }
+
+namespace {
 
 SpatialEntity componentAt(
     const std::string& id,
@@ -2118,12 +2133,12 @@ void EditorApplication::invalidateRenderFrame() {
 void EditorApplication::resetLighting() {
     lightingEngine_.reset();
     lightingWorld_.reset();
+    simulateLighting_ = false;
     lightingTimeNs_ = -1;
 }
 
 void EditorApplication::refreshLighting(const WorldSnapshot& current) {
-    // Only synthetic entities participate in local playback. Keep the full
-    // conversion for authored surfaces too, as it validates their outlines.
+    // Surface and person-path validation still runs in a partially built scene.
     if (current.world->entities.empty() && current.world->surfaces.empty()) {
         resetLighting();
         return;
@@ -2131,27 +2146,45 @@ void EditorApplication::refreshLighting(const WorldSnapshot& current) {
     const std::int64_t playbackTimeNs =
         std::max<std::int64_t>(
             0, editor_.status().playbackTimeNs);
+    // Labels and managed configuration can change without changing any
+    // input to the synthetic preview. Keep its history across those edits.
+    if (lightingWorld_ && lightingWorld_ != current.world && playbackTimeNs >= lightingTimeNs_
+        && lightingWorld_->voxels.sharesStorageWith(current.world->voxels)
+        && lightingWorld_->entities == current.world->entities
+        && lightingWorld_->surfaces == current.world->surfaces) {
+        lightingWorld_ = current.world;
+    }
     const bool rebuild =
         !lightingEngine_
         || lightingWorld_ != current.world
         || playbackTimeNs < lightingTimeNs_;
     if (rebuild) {
+        bool person = false;
+        bool zone = false;
+        for (const auto& [id, entity] : current.world->entities) {
+            if (!entity.active) continue;
+            person |= entity.kind == EntityKind::Person;
+            zone |= entity.kind == EntityKind::LightZone;
+            if (person && zone) break;
+        }
+        // With no observer or no target, occluders cannot affect a preview.
+        // The initial off states still belong to the current synthetic zones.
+        const bool simulate = person && zone;
         lightingEngine_ = std::make_unique<SpatialEngine>(
-            visibilityWorldForSpatial(*current.world));
+            visibilityWorldForSpatial(*current.world, simulate));
+        simulateLighting_ = simulate;
         lightingWorld_ = current.world;
         lightingTimeNs_ = -1;
     }
-    if (lightingTimeNs_ == playbackTimeNs) return;
+    if (!simulateLighting_ || lightingTimeNs_ == playbackTimeNs) return;
 
+    const detail::PlaybackPeople people(*current.world);
     const auto process = [&](std::int64_t ns) {
         const Millis at = static_cast<Millis>(ns / 1'000'000LL);
-        if (lightingTimeNs_ >= 0) {
-            static_cast<void>(lightingEngine_->advanceBefore(at));
-        }
+        // processFrame advances earlier deadlines and settles this timestamp
+        // after incorporating the new observations.
         static_cast<void>(lightingEngine_->processFrame(
-            at, detectedPersonObservations(
-                *current.world, lightingEngine_->world(), ns)));
-        static_cast<void>(lightingEngine_->settleAt(at));
+            at, people.observations(lightingEngine_->world(), ns)));
         lightingTimeNs_ = ns;
     };
 
@@ -2195,6 +2228,7 @@ void EditorApplication::rebuildRenderFrame(
         && (!frame.voxelInstances || sameRotation);
     const bool staticBatch = reuseGrid && sameRotation
         && frame.triangles.size() == voxelTriangles_ && frame.lines.size() == gridAndVoxelLines_;
+    if (renderedWorld_ != current.world) faceTriangles_.clear();
     renderedWorld_.reset(); // Never reuse a partially rebuilt frame after an exception.
     frame.version = nextFrameVersion_++;
     frame.worldRevision = current.revision;
@@ -2274,7 +2308,7 @@ void EditorApplication::rebuildRenderFrame(
             !hidden && selection && *selection == id
             && selectedForSurface.empty();
         appendMesh(
-            frame, mesh,
+            frame, mesh, &id,
             hidden
                 ? hiddenReferenceColor(
                     semanticColor(surface.semantic))
@@ -2309,6 +2343,7 @@ void EditorApplication::rebuildRenderFrame(
             frame,
             evaluatedEntityMesh(
                 entity, editor_.status().playbackTimeNs),
+            entity.kind == EntityKind::Person ? nullptr : &id,
             hidden
                 ? hiddenReferenceColor(baseColor)
                 : baseColor,

@@ -390,6 +390,8 @@ public:
     [[nodiscard]] virtual bool occupied(const Vec3& point) const = 0;
 };
 
+namespace detail { class SpatialRay; }
+
 class SpatialQuery final : public ISpatialQuery {
 public:
     explicit SpatialQuery(WorldSnapshot snapshot);
@@ -404,6 +406,8 @@ public:
         const std::vector<std::string>& ignoredObjects = {}) const;
 
 private:
+    friend class detail::SpatialRay;
+
     struct CompiledVoxel {
         Aabb bounds;
         VoxelKey key;
@@ -412,25 +416,36 @@ private:
 
     struct CompiledEntity {
         Aabb bounds;
-        std::string id;
+        const std::string* id; // Map key retained by snapshot_.
+        std::size_t order;
         Material material{Material::Solid};
         bool dynamic{};
     };
 
-    struct CompiledVoxelNode {
+    struct CompiledSurface {
+        const SurfacePrimitive* surface;
+        Vec3 normal;
+        std::vector<Aabb> edgeBounds;
+    };
+
+    struct RangeNode {
         Aabb bounds;
         std::size_t first{};
         std::size_t count{};
         std::size_t endNode{};
     };
 
-    void compileVoxelRange(std::size_t first, std::size_t count);
+    template<class Item>
+    static void compileRange(std::vector<Item>& items, std::vector<RangeNode>& nodes,
+                             std::size_t first, std::size_t count);
 
     WorldSnapshot snapshot_;
     std::vector<CompiledVoxel> occupiedVoxels_;
-    std::vector<CompiledVoxelNode> voxelNodes_;
-    std::vector<const SurfacePrimitive*> activeSurfaces_;
-    std::vector<CompiledEntity> activeEntities_;
+    std::vector<RangeNode> voxelNodes_;
+    std::vector<CompiledSurface> activeSurfaces_;
+    std::vector<CompiledEntity> fixedEntities_;
+    std::vector<RangeNode> entityNodes_;
+    std::vector<CompiledEntity> people_;
 };
 
 [[nodiscard]] VoxelAddress addressFor(

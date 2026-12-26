@@ -31,7 +31,7 @@ import {cameraCredentialsAvailable, cameraSecret, cameraStreamUri, currentCalibr
 import {FfmpegDecoder} from './services/rtsp.js';
 import {WorldBindings} from './services/world-bindings.js';
 import type {SecretStore} from './services/secret-store.js';
-import type {EdgeStore} from './services/store.js';
+import type {EdgeStore, FrameVersion} from './services/store.js';
 import type {CoreControlPort} from './services/core-oracle.js';
 import type {
   ActiveWorldConfiguration,
@@ -114,6 +114,8 @@ export interface ZoneDemand {
 
 export type CoreFrameSource = 'fresh' | 'missing' | 'reconcile';
 
+const MAX_RECONNECT_COMMANDS = 16;
+
 interface IdleCheckpoint {
   readonly home: EdgeHome;
   readonly authority: number;
@@ -121,6 +123,35 @@ interface IdleCheckpoint {
   readonly capturedAtMs: number;
   readonly savedAtUnixMs: number;
   readonly body: string;
+}
+
+interface StableFrame {
+  readonly homeId: string;
+  readonly source: CoreFrameSource;
+  readonly session: symbol | undefined;
+  readonly authority: number;
+  readonly awaiting: boolean;
+  readonly version: FrameVersion;
+  readonly occupancy: readonly EdgeOccupancy[];
+  readonly demands: readonly ZoneDemand[];
+  readonly heldOnly: ReadonlySet<string>;
+}
+
+function sameOccupancy(value: EdgeOccupancy, previous: EdgeOccupancy | undefined): boolean {
+  return previous !== undefined && previous.sectionId === value.sectionId &&
+    previous.name === value.name && previous.count === value.count &&
+    previous.uncertainCount === value.uncertainCount &&
+    previous.coverageUncertain === value.coverageUncertain && previous.coverage === value.coverage &&
+    previous.inferredOccupancyEnabled === value.inferredOccupancyEnabled &&
+    previous.confidence === value.confidence && previous.outdoor === value.outdoor &&
+    previous.lastEvidenceMonotonicMs === value.lastEvidenceMonotonicMs &&
+    previous.expiresMonotonicMs === value.expiresMonotonicMs;
+}
+
+function sameDemand(value: ZoneDemand, previous: ZoneDemand | undefined): boolean {
+  return previous !== undefined && previous.zoneId === value.zoneId && previous.active === value.active &&
+    previous.reason === value.reason && previous.transition === value.transition &&
+    previous.outdoorOccupancy === value.outdoorOccupancy;
 }
 
 // Unknown checkpoint extensions may carry restore state even without tokens.
@@ -189,6 +220,7 @@ export class EdgeRuntime {
   readonly #cloudRequests = new Map<string, {camera: EdgeCamera; controller: AbortController}>();
   readonly #awaitingDemand = new Set<string>();
   readonly #idleCheckpoints = new Map<string, IdleCheckpoint>();
+  #stableFrame: StableFrame | undefined;
   // A pending-off zone can sustain a lamp, but cannot initiate a physical ON.
   readonly #heldOnly = new Map<string, ReadonlySet<string>>();
   readonly #commandAttempts = new Map<string, number>();
@@ -204,6 +236,7 @@ export class EdgeRuntime {
   #haBatch: {readonly touched: Set<string>} | undefined;
   readonly #liveObservations = new Map<string, symbol>();
   #cloudConnected = false;
+  #outboxWakePending = false;
   #activeLease = false;
   #core: CoreControlPort | undefined;
   #stopped = false;
@@ -256,6 +289,7 @@ export class EdgeRuntime {
     this.#preview?.abort();
     this.#latestSight.clear();
     this.#idleCheckpoints.clear();
+    this.#stableFrame = undefined;
     this.#cameraFrames.clear();
     this.#cancelFallbacks();
     this.#haGeneration += 1;
@@ -291,6 +325,7 @@ export class EdgeRuntime {
     this.#store.releaseAuthority(this.#edgeId);
     this.#activeLease = false;
     this.#idleCheckpoints.clear();
+    this.#stableFrame = undefined;
     this.#cancelFallbacks();
     this.#preview?.abort();
     this.#cancelLightCommands();
@@ -379,6 +414,7 @@ export class EdgeRuntime {
     this.#requiredHome(homeId);
     this.#bindings.set(homeId, new WorldBindings(configuration));
     this.#idleCheckpoints.delete(homeId);
+    this.#stableFrame = undefined;
     this.#awaitingDemand.add(homeId);
     this.#cancelLightCommands();
     this.#latestSight.clear();
@@ -387,6 +423,7 @@ export class EdgeRuntime {
   homeSynchronized(homeId: string): void {
     this.#requiredHome(homeId);
     this.#idleCheckpoints.delete(homeId);
+    this.#stableFrame = undefined;
     this.#awaitingDemand.add(homeId);
     this.#latestSight.delete(homeId);
     this.#cancelLightCommands();
@@ -1223,45 +1260,74 @@ export class EdgeRuntime {
       throw new Error('Native occupancy frame contains another home.');
     }
     const freshEvidence = source === 'fresh';
-    const dispatch = freshEvidence || !this.#awaitingDemand.has(homeId);
+    const awaiting = this.#awaitingDemand.has(homeId);
+    const dispatch = freshEvidence || !awaiting;
     const prior = this.#idleCheckpoints.get(homeId);
-    // Only a successful commit can establish a new run of empty missing frames.
+    const last = this.#stableFrame;
+    // Only a successful commit can establish either form of reuse.
     if (prior) this.#idleCheckpoints.delete(homeId);
-    const {updated, idle} = this.#store.transaction(() => {
-      this.#requiredHome(homeId);
-      if (occupancy.length > 0) {
+    this.#stableFrame = undefined;
+    const {updated, idle, stable, worldRevision} = this.#store.transaction(() => {
+      const {worldRevision} = this.#requiredHome(homeId);
+      const authority = this.authorityGeneration;
+      const before = this.#store.frameVersion();
+      const reuse = last && before && last.homeId === homeId && last.session === session &&
+        last.authority === authority && last.source === source && last.awaiting === awaiting &&
+        last.version.external === before.external && last.version.writes === before.writes &&
+        (!dispatch || last.heldOnly === this.#heldOnly.get(homeId)) &&
+        occupancy.length === last.occupancy.length && demands.length === last.demands.length &&
+        last.occupancy.every((section, i) => sameOccupancy(section, occupancy[i])) &&
+        last.demands.every((demand, i) => sameDemand(demand, demands[i]));
+      if (!reuse && occupancy.length > 0) {
         const previous = this.#store.occupancyBySection(homeId, occupancy.map((section) => section.sectionId));
         for (const section of occupancy) {
           this.#stageOccupancy(section, previous.get(section.sectionId));
           previous.set(section.sectionId, section);
         }
       }
-      const updated = this.#stageZoneDemand(homeId, demands, freshEvidence);
+      const updated = reuse ? {lights: [], heldOnly: last.heldOnly}
+        : this.#stageZoneDemand(homeId, demands, freshEvidence);
       const capturedAtMs = source === 'missing' ? emptyCheckpointTime(checkpoint) : undefined;
+      let idle: IdleCheckpoint | undefined;
       if (capturedAtMs === undefined) {
         this.#store.saveCoreCheckpoint(homeId, checkpoint);
-        return {updated};
+      } else {
+        // Staging publishes an event for each occupancy, zone or light change.
+        // Recheck the durable row in case a writer replaced it.
+        const home = this.#requiredHome(homeId);
+        if (prior && prior.authority === authority && prior.session === session &&
+            prior.home.eventSequence === home.eventSequence && prior.home.lifecycle === home.lifecycle &&
+            prior.home.worldRevision === home.worldRevision && prior.home.configRevision === home.configRevision &&
+            capturedAtMs >= prior.capturedAtMs && (!dispatch || !updated.lights.length) &&
+            this.#store.matchesCoreCheckpoint(homeId, prior.body, prior.savedAtUnixMs)) {
+          idle = prior;
+        } else {
+          const savedAtUnixMs = Date.now();
+          const body = this.#store.saveCoreCheckpoint(homeId, checkpoint, savedAtUnixMs);
+          idle = {home, authority, session, capturedAtMs, savedAtUnixMs, body};
+        }
       }
-      // Staging publishes an event for each occupancy, zone or light change.
-      // Recheck the durable row inside this transaction in case a writer replaced it.
-      const home = this.#requiredHome(homeId);
-      const authority = this.authorityGeneration;
-      if (prior && prior.authority === authority && prior.session === session &&
-          prior.home.eventSequence === home.eventSequence && prior.home.lifecycle === home.lifecycle &&
-          prior.home.worldRevision === home.worldRevision && prior.home.configRevision === home.configRevision &&
-          capturedAtMs >= prior.capturedAtMs && (!dispatch || !updated.lights.length) &&
-          this.#store.matchesCoreCheckpoint(homeId, prior.body, prior.savedAtUnixMs)) {
-        return {updated, idle: prior};
+      // A no-op stage can be repeated only if the single checkpoint upsert
+      // (when needed) was the entire write set. This excludes duplicate rows
+      // that changed state during a batch, even if the final values agree.
+      const version = this.#store.frameVersion();
+      const writes = idle && idle === prior ? 0 : 1;
+      let stable: StableFrame | undefined;
+      if (before && version && version.writes === before.writes + writes &&
+          (!dispatch || !updated.lights.length) && !this.#stopped) {
+        stable = reuse ? {...last, version} : {
+          homeId, source, session, authority, awaiting, version, heldOnly: updated.heldOnly,
+          occupancy: occupancy.map(section => ({...section})),
+          demands: demands.map(({sight: _sight, ...demand}) => demand),
+        };
       }
-      const savedAtUnixMs = Date.now();
-      const body = this.#store.saveCoreCheckpoint(homeId, checkpoint, savedAtUnixMs);
-      return {updated, idle: {home, authority, session, capturedAtMs, savedAtUnixMs, body}};
+      return {updated, idle, stable, worldRevision};
     });
+    this.#stableFrame = stable;
     if (idle) this.#idleCheckpoints.set(homeId, idle);
     const sights = demands.flatMap(demand => demand.sight ? [demand.sight] : []);
     if (!this.#stopped && sights.length > 0) {
-      this.#latestSight.set(homeId, {worldRevision: this.#requiredHome(homeId).worldRevision,
-        at: monotonicMs(), zones: sights});
+      this.#latestSight.set(homeId, {worldRevision, at: monotonicMs(), zones: sights});
     } else {
       this.#latestSight.delete(homeId);
     }
@@ -1380,13 +1446,7 @@ export class EdgeRuntime {
         (value.confidence === 'confirmed' && (value.uncertainCount || value.coverageUncertain))) {
       throw new Error('Inconsistent section coverage or uncertainty.');
     }
-    if (previous && previous.name === value.name && previous.count === value.count &&
-        previous.uncertainCount === value.uncertainCount &&
-        previous.coverageUncertain === value.coverageUncertain && previous.coverage === value.coverage &&
-        previous.inferredOccupancyEnabled === value.inferredOccupancyEnabled &&
-        previous.confidence === value.confidence && previous.outdoor === value.outdoor &&
-        previous.lastEvidenceMonotonicMs === value.lastEvidenceMonotonicMs &&
-        previous.expiresMonotonicMs === value.expiresMonotonicMs) return previous;
+    if (previous && sameOccupancy(value, previous)) return previous;
     this.#store.upsertOccupancy(value);
     this.#event(value.homeId, 'section_occupancy', value);
     return value;
@@ -1509,15 +1569,26 @@ export class EdgeRuntime {
         await this.#applyLightState(state, () => current() && !batch.touched.has(state.entityId));
       }
       await this.#markMissingLights(new Set(states.map(state => state.entityId)), batch);
+      // Initial pairing may grant authority during the read. Bind the
+      // command batch to the lease in force when dispatch actually starts.
+      const authority = this.authorityGeneration;
       for (const home of this.listHomes()) {
-        if (!current()) return;
+        if (!current() || authority !== this.authorityGeneration) return;
         if (home.lifecycle !== 'active' || !this.#activeLease) continue;
-        for (const light of this.#store.lights(home.id)) {
-          if (!current()) return;
-          if (light.managed && light.overrideMode !== 'external_override') {
-            await this.#sendDesiredIfActive(home.id, light.id);
+        // Apply catalog observations in order above. Independent receipts may
+        // overlap, but every claim must still belong to this connection.
+        const lights = this.#store.lights(home.id);
+        let next = 0;
+        const send = async () => {
+          while (current() && this.#activeLease && authority === this.authorityGeneration) {
+            const light = lights[next++];
+            if (!light) return;
+            if (light.managed && light.overrideMode !== 'external_override') {
+              await this.#sendDesiredIfActive(home.id, light.id);
+            }
           }
-        }
+        };
+        await Promise.all(Array.from({length: Math.min(lights.length, MAX_RECONNECT_COMMANDS)}, send));
       }
     } finally {
       if (this.#haBatch === batch) this.#haBatch = undefined;
@@ -1690,8 +1761,13 @@ export class EdgeRuntime {
 
   #event(homeId: string, kind: string, value: unknown): void {
     this.#store.appendEvent(homeId, kind, value);
-    // Any enclosing synchronous transaction must settle before its events leave.
-    queueMicrotask(() => this.#cloud?.notifyOutbox());
+    // One wake reads the committed window for the entire synchronous burst.
+    if (!this.#cloud || this.#outboxWakePending) return;
+    this.#outboxWakePending = true;
+    queueMicrotask(() => {
+      this.#outboxWakePending = false;
+      this.#cloud?.notifyOutbox();
+    });
   }
 
   async #sendDesiredIfActive(homeId: string, lightId: string): Promise<void> {

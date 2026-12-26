@@ -1,8 +1,10 @@
 #include "detail/filesystem_path.hpp"
 #include "lumen/world.hpp"
 #include "detail/json.hpp"
+#include "detail/person_playback.hpp"
 #include "detail/project_file_lock.hpp"
 #include "detail/read_file.hpp"
+#include "detail/spatial_ray.hpp"
 #include "detail/surface_intersection.hpp"
 
 #include <algorithm>
@@ -164,19 +166,11 @@ template <typename Value>
     return {1, 1};
 }
 
-[[nodiscard]] bool ignored(
-    const std::string& id, const std::vector<std::string>& ignoredObjects) {
-    return std::find(ignoredObjects.begin(), ignoredObjects.end(), id)
-        != ignoredObjects.end();
-}
-
 [[nodiscard]] std::optional<SpatialHit> segmentSurfaceHit(
-    const Vec3& start, const Vec3& end, const SurfacePrimitive& surface) {
-    if (!surface.active || surface.vertices.size() < 3) {
-        return std::nullopt;
-    }
+    const Vec3& start, const Vec3& end, const SurfacePrimitive& surface,
+    const Vec3& normal, std::span<const Aabb> edgeBounds) {
     const auto hit = detail::segmentSurfaceParameter(
-        start, end, surface.vertices, normalized(surface.normal));
+        start, end, surface.vertices, normal, edgeBounds);
     if (!hit) return std::nullopt;
     const double parameter = *hit;
     const Vec3 delta = end - start;
@@ -658,16 +652,24 @@ std::int64_t personPathDuration(const PersonPath& path) {
 
 EvaluatedPersonPose evaluatePersonPose(
     const SpatialEntity& entity, std::int64_t atNs) {
-    const Vec3 anchor = personAnchor(entity);
-    const Vec3 fallbackGaze =
-        finite(entity.gazeDirection) && lengthSquared(entity.gazeDirection) > 1e-12
-        ? normalized(entity.gazeDirection) : Vec3{0.0, 0.0, 1.0};
-    if (!entity.personPath) {
-        return {anchor, fallbackGaze};
-    }
+    return detail::PersonMotion(entity).at(atNs);
+}
+
+detail::PersonMotion::PersonMotion(const SpatialEntity& entity) : entity_(entity) {
     std::string reason;
-    if (!validatePersonPath(*entity.personPath, reason)) {
+    if (entity.personPath && !validatePersonPath(*entity.personPath, reason)) {
         throw std::invalid_argument("Invalid person path: " + reason);
+    }
+}
+
+EvaluatedPersonPose detail::PersonMotion::at(std::int64_t atNs) const {
+    const auto& entity = entity_;
+    const Vec3 anchor = personAnchor(entity);
+    if (!entity.personPath) {
+        const Vec3 fallbackGaze =
+            finite(entity.gazeDirection) && lengthSquared(entity.gazeDirection) > 1e-12
+            ? normalized(entity.gazeDirection) : Vec3{0.0, 0.0, 1.0};
+        return {anchor, fallbackGaze};
     }
     const PersonPath& path = *entity.personPath;
     const std::int64_t duration = personPathDuration(path);
@@ -1034,7 +1036,7 @@ Obstacle obstacleForSurface(const SurfacePrimitive& surface) {
     }
     return {surface.id, bounds, surface.material, surface.dynamic, surface.active,
             std::make_shared<const SurfaceOutline>(
-                SurfaceOutline{vertices, normal, convex})};
+                SurfaceOutline{vertices, normal, convex, detail::surfaceEdgeBounds(vertices)})};
 }
 
 bool validateManagedConfiguration(
@@ -1403,54 +1405,92 @@ SpatialQuery::SpatialQuery(WorldSnapshot snapshot)
     // One ordered hierarchy lets a miss skip entire ranges of chunks as
     // well as cells inside dense chunks. Leaves retain the original map order.
     if (!occupiedVoxels_.empty()) {
-        compileVoxelRange(0, occupiedVoxels_.size());
+        compileRange(occupiedVoxels_, voxelNodes_, 0, occupiedVoxels_.size());
     }
     activeSurfaces_.reserve(snapshot_.world->surfaces.size());
     for (const auto& [id, surface] : snapshot_.world->surfaces) {
         static_cast<void>(id);
         if (surface.active && surface.vertices.size() >= 3) {
-            activeSurfaces_.push_back(&surface);
+            activeSurfaces_.push_back({&surface, normalized(surface.normal),
+                                      detail::surfaceEdgeBounds(surface.vertices)});
         }
     }
-    activeEntities_.reserve(snapshot_.world->entities.size());
+    fixedEntities_.reserve(snapshot_.world->entities.size());
     for (const auto& [id, entity] : snapshot_.world->entities) {
         if (!entity.active) continue;
-        activeEntities_.push_back({
+        // Only a person's bounds can change while this snapshot is current.
+        auto& items = entity.kind == EntityKind::Person ? people_ : fixedEntities_;
+        items.push_back({
             entity.currentBounds(),
-            id,
-            entity.kind == EntityKind::Mirror
-                ? Material::Mirror : Material::Solid,
+            &id,
+            fixedEntities_.size() + people_.size(),
+            entity.kind == EntityKind::Mirror ? Material::Mirror : Material::Solid,
             entity.dynamic,
         });
     }
+    // Small scenes use the direct scan. Only finite coordinates can define
+    // the ordering used to partition the index.
+    if (fixedEntities_.size() >= 24 && std::all_of(fixedEntities_.begin(), fixedEntities_.end(),
+        [](const auto& e) { return finite(e.bounds.min) && finite(e.bounds.max); })) {
+        compileRange(fixedEntities_, entityNodes_, 0, fixedEntities_.size());
+    }
 }
 
-void SpatialQuery::compileVoxelRange(std::size_t first, std::size_t count) {
-    const std::size_t nodeIndex = voxelNodes_.size();
-    voxelNodes_.push_back({occupiedVoxels_[first].bounds, first, count, 0});
-    const auto includeBounds = [&](const Aabb& bounds) {
-        Aabb& target = voxelNodes_[nodeIndex].bounds;
-        target.min = {std::min(target.min.x, bounds.min.x),
-                      std::min(target.min.y, bounds.min.y),
-                      std::min(target.min.z, bounds.min.z)};
-        target.max = {std::max(target.max.x, bounds.max.x),
-                      std::max(target.max.y, bounds.max.y),
-                      std::max(target.max.z, bounds.max.z)};
+template<class Item>
+void SpatialQuery::compileRange(std::vector<Item>& items, std::vector<RangeNode>& nodes,
+                                std::size_t first, std::size_t count) {
+    const std::size_t index = nodes.size();
+    nodes.push_back({items[first].bounds, first, count, 0});
+    const auto extend = [&](const Aabb& box) {
+        detail::include(nodes[index].bounds, box.min);
+        detail::include(nodes[index].bounds, box.max);
     };
-    if (count <= 16) {
-        for (std::size_t index = first + 1; index < first + count; ++index) {
-            includeBounds(occupiedVoxels_[index].bounds);
+    // Voxel map order already groups cells by chunk. Object IDs carry no
+    // spatial information, so split where the centers are most spread out.
+    constexpr bool entities = std::is_same_v<Item, CompiledEntity>;
+    constexpr std::size_t leafSize = entities ? 8 : 16;
+    std::size_t leftCount = count / 2;
+    bool split = count > leafSize;
+    if constexpr (entities) {
+        const Vec3 center = items[first].bounds.center();
+        Aabb centers{center, center};
+        for (std::size_t i = first + 1; i < first + count; ++i) {
+            extend(items[i].bounds);
+            detail::include(centers, items[i].bounds.center());
         }
-    } else {
-        const std::size_t leftCount = count / 2;
-        compileVoxelRange(first, leftCount);
-        const std::size_t rightIndex = voxelNodes_.size();
-        compileVoxelRange(first + leftCount, count - leftCount);
-        includeBounds(voxelNodes_[nodeIndex + 1].bounds);
-        includeBounds(voxelNodes_[rightIndex].bounds);
-        voxelNodes_[nodeIndex].count = 0;
+        // No partition by position can separate coincident centers.
+        split = split && centers.min != centers.max;
+        if (split) {
+            const Vec3 span = centers.max - centers.min;
+            const auto axis = span.x >= span.y && span.x >= span.z ? &Vec3::x
+                            : span.y >= span.z ? &Vec3::y : &Vec3::z;
+            auto* begin = items.data() + first;
+            const double middle = centers.center().*axis;
+            auto* pivot = std::partition(begin, begin + count, [axis, middle](const auto& item) {
+                return item.bounds.center().*axis < middle;
+            });
+            leftCount = static_cast<std::size_t>(pivot - begin);
+            // Keep the tree shallow even with one distant outlier.
+            if (std::min(leftCount, count - leftCount) < count / 4) {
+                leftCount = count / 2;
+                std::nth_element(begin, begin + leftCount, begin + count, [axis](const auto& a, const auto& b) {
+                    return a.bounds.center().*axis < b.bounds.center().*axis;
+                });
+            }
+        }
+    } else if (!split) {
+        for (std::size_t i = first + 1; i < first + count; ++i) extend(items[i].bounds);
     }
-    voxelNodes_[nodeIndex].endNode = voxelNodes_.size();
+    if (split) {
+        compileRange(items, nodes, first, leftCount);
+        compileRange(items, nodes, first + leftCount, count - leftCount);
+        if constexpr (!entities) {
+            extend(nodes[index + 1].bounds);
+            extend(nodes[nodes[index + 1].endNode].bounds);
+        }
+        nodes[index].count = 0;
+    }
+    nodes[index].endNode = nodes.size();
 }
 
 std::optional<SpatialHit> SpatialQuery::firstGeometryHit(
@@ -1459,43 +1499,31 @@ std::optional<SpatialHit> SpatialQuery::firstGeometryHit(
     if (!finite(start) || !finite(end)) {
         return std::nullopt;
     }
-    std::optional<SpatialHit> closest;
-    const Vec3 span = end - start;
-    const auto consider = [&](SpatialHit candidate) {
-        if (!closest || candidate.segmentT < closest->segmentT) {
-            closest = std::move(candidate);
-        }
-    };
+    return detail::SpatialRay(start, end, ignoredObjects).firstGeometryHit(*this);
+}
 
-    for (std::size_t nodeIndex = 0; nodeIndex < voxelNodes_.size();) {
-        const CompiledVoxelNode& node = voxelNodes_[nodeIndex];
-        if (!segmentAabbHit(start, end, node.bounds)) {
-            nodeIndex = node.endNode;
-            continue;
-        }
-        ++nodeIndex;
-        // Traversal stays in original map order. Bounds only reject misses,
-        // preserving exact ties, ignored objects and boundary rounding.
-        for (std::size_t index = node.first;
-             index < node.first + node.count; ++index) {
-            const CompiledVoxel& voxel = occupiedVoxels_[index];
-            const std::optional<double> hit =
-                segmentAabbHit(start, end, voxel.bounds);
-            if (hit && (!closest || *hit < closest->segmentT)) {
-                const std::string id = voxelObjectId(voxel.key);
-                if (ignored(id, ignoredObjects)) continue;
-                consider({
-                    *hit, start + span * *hit, {}, id,
-                    voxel.material, false, voxel.key,
-                });
-            }
-        }
+std::optional<SpatialHit> detail::SpatialRay::firstGeometryHit(const SpatialQuery& geometry) {
+    const auto& voxels = geometry.occupiedVoxels_;
+    std::size_t best = voxels.size();
+    double nearest = std::numeric_limits<double>::infinity();
+    visit(geometry.voxelNodes_, voxels.size(), nearest, [&](std::size_t i) {
+        const auto& voxel = voxels[i];
+        const auto hit = segmentAabbHit(start_, end_, voxel.bounds);
+        if (!hit || *hit > nearest || (*hit == nearest && i >= best)) return;
+        if (!ids_.empty() && ignores(voxelObjectId(voxel.key))) return;
+        nearest = *hit;
+        best = i;
+    });
+    std::optional<SpatialHit> closest;
+    if (best < voxels.size()) {
+        const auto& voxel = voxels[best];
+        closest = SpatialHit{nearest, start_ + (end_ - start_) * nearest, {},
+                             voxelObjectId(voxel.key), voxel.material, false, voxel.key};
     }
-    for (const SurfacePrimitive* surface : activeSurfaces_) {
-        if (ignored(surface->id, ignoredObjects)) continue;
-        if (const auto hit = segmentSurfaceHit(start, end, *surface)) {
-            consider(*hit);
-        }
+    for (const auto& [surface, normal, edgeBounds] : geometry.activeSurfaces_) {
+        if (ignores(surface->id)) continue;
+        auto hit = segmentSurfaceHit(start_, end_, *surface, normal, edgeBounds);
+        if (hit && (!closest || hit->segmentT < closest->segmentT)) closest = std::move(hit);
     }
     return closest;
 }
@@ -1504,20 +1532,8 @@ std::optional<SpatialHit> SpatialQuery::firstHit(
     const Vec3& start, const Vec3& end,
     const std::vector<std::string>& ignoredObjects) const {
     if (!finite(start) || !finite(end)) return std::nullopt;
-    auto closest = firstGeometryHit(start, end, ignoredObjects);
-    const Vec3 span = end - start;
-    for (const CompiledEntity& entity : activeEntities_) {
-        if (ignored(entity.id, ignoredObjects)) continue;
-        const std::optional<double> hit =
-            segmentAabbHit(start, end, entity.bounds);
-        if (hit && (!closest || *hit < closest->segmentT)) {
-            closest = SpatialHit{
-                *hit, start + span * *hit, {}, entity.id,
-                entity.material, entity.dynamic,
-            };
-        }
-    }
-    return closest;
+    detail::SpatialRay ray(start, end, ignoredObjects);
+    return ray.firstHit(*this, [](const CompiledEntity& entity) -> const Aabb& { return entity.bounds; });
 }
 
 bool SpatialQuery::occupied(const Vec3& point) const {
@@ -1533,13 +1549,10 @@ bool SpatialQuery::occupied(const Vec3& point) const {
         static_cast<void>(id);
         if (entity.active && entity.currentBounds().contains(point)) return true;
     }
-    for (const auto& [id, surface] : snapshot_.world->surfaces) {
-        static_cast<void>(id);
-        if (!surface.active || surface.vertices.size() < 3) continue;
-        const double planeDistance =
-            std::abs(dot(normalized(surface.normal), point - surface.vertices.front()));
+    for (const auto& [surface, normal, edgeBounds] : activeSurfaces_) {
+        const double planeDistance = std::abs(dot(normal, point - surface->vertices.front()));
         if (planeDistance <= 1e-6 && detail::pointInSurfacePolygon(
-                point, surface.vertices, surface.normal)) {
+                point, surface->vertices, surface->normal, edgeBounds)) {
             return true;
         }
     }

@@ -36,6 +36,14 @@ test('dispatch projections isolate pending commands by current edge and home acr
   const heads = repository.edgeDispatch(['edge-a', 'edge-b'], 1);
   assert.deepEqual(heads.get('edge-a')?.commands.map((command) => command.idempotencyKey), ['first']);
   assert.deepEqual(heads.get('edge-b')?.commands.map((command) => command.idempotencyKey), ['other']);
+  const sent = new Map([['edge-a', 'first'], ['edge-b', 'first']]);
+  const blocked = repository.edgeDispatch(['edge-a', 'edge-b'], 1, sent);
+  assert.equal(blocked.get('edge-a')?.awaitingReceipt, true);
+  assert.deepEqual(blocked.get('edge-a')?.commands, [], 'a sent head must not expose later revisions');
+  assert.deepEqual(blocked.get('edge-a')?.edge, heads.get('edge-a')?.edge, 'still validate the lease');
+  assert.deepEqual(blocked.get('edge-b'), heads.get('edge-b'), 'a different head is ready for delivery');
+  assert.deepEqual(repository.edgeDispatch(['edge-a'], 1).get('edge-a'), heads.get('edge-a'),
+    'a replacement connection must receive the original pending command');
   const first = batch.get('edge-a');
   assert.ok(first);
   assert.deepEqual(first.commands.map((command) => command.idempotencyKey), ['first', 'last']);
@@ -59,6 +67,13 @@ test('dispatch projections isolate pending commands by current edge and home acr
   await reopened.refresh();
   assert.equal(reopened.edgeDispatch(['edge-b']).size, 0);
   assert.deepEqual(reopened.edgeDispatch(['edge-a']).get('edge-a')?.commands.map((command) => command.idempotencyKey), ['last']);
+  const replacement = reopened.edgeDispatch(['edge-a'], 1, sent).get('edge-a');
+  assert.equal(replacement?.awaitingReceipt, undefined);
+  assert.equal(replacement?.commands[0]?.idempotencyKey, 'last');
+  await reopened.mutate(state => { state.edgeCommands = []; });
+  const empty = reopened.edgeDispatch(['edge-a'], 1, sent).get('edge-a');
+  assert.deepEqual(empty?.commands, []);
+  assert.equal(empty?.awaitingReceipt, undefined, 'a withdrawn head must clear socket state');
   assert.deepEqual(expected.commands.map((command) => command.idempotencyKey), ['first', 'last']);
 });
 

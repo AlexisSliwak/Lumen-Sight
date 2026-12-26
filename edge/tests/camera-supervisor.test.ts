@@ -80,6 +80,37 @@ function fixture(cameras: readonly EdgeCamera[] = [camera]) {
   return {states, runtime, secrets, calibrations: {calibration: async () => calibration}};
 }
 
+test('a decoded camera row is reused only until the next asynchronous boundary', async t => {
+  const cameras = [{...camera}];
+  const input = fixture(cameras);
+  const reads = t.mock.method(input.runtime, 'camera');
+  const decoded = t.mock.method(input.runtime, 'noteDecodedFrame');
+  const submitted: CoreObservationFrame[] = [];
+  let initial = 0;
+  let atInference = 0;
+  const supervisor = new CameraSupervisor({...input,
+    inference: {infer: async () => {
+      atInference = reads.mock.callCount();
+      cameras[0] = {...camera, secretRef: 'another-source'};
+      return [];
+    }},
+    decoderFactory: id => ({frames: async function* () {
+      initial = reads.mock.callCount();
+      yield frame(id);
+    }}),
+    sink: {submit: async value => {submitted.push(value);}},
+  });
+  try {
+    supervisor.startCamera(camera);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(decoded.mock.callCount(), 1);
+    assert.equal(atInference - initial, 1, 'one source check should also supply the decoded camera');
+    assert.ok(reads.mock.callCount() > atInference, 'inference must be followed by another source check');
+    assert.deepEqual(submitted, []);
+    assert.deepEqual(input.states, ['connecting']);
+  } finally { supervisor.stop(); }
+});
+
 test('stopping a camera fences inference already in flight and discards pending epochs', async () => {
   const input = fixture();
   const entered = deferred<void>();

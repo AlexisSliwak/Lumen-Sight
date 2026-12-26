@@ -521,6 +521,51 @@ void testConcaveEditedFacesPreserveArea() {
             "an entirely collinear face must not emit degenerate triangles");
 }
 
+void testConcaveRedrawsAndBranches() {
+    lumen::SpatialWorld world;
+    auto& surface = world.surfaces["panel"];
+    surface.id = "panel";
+    surface.normal = {0, 0, 1};
+    surface.vertices = {{0, 0, 1}, {3, 0, 1}, {3, 1, 1},
+                        {1, 1, 1}, {1, 3, 1}, {0, 3, 1}};
+    auto& entity = world.entities["panel"];
+    entity.id = surface.id;
+    entity.closedBounds = {{0, 0, 2}, {3, 3, 2}};
+    entity.controlVertices = {{0, 0, 2}, {3, 0, 2}, {3, 3, 2}, {2, 3, 2},
+                              {2, 1, 2}, {1, 1, 2}, {1, 3, 2}, {0, 3, 2}};
+    entity.controlFaces = {{0, 1, 2, 3, 4, 5, 6, 7}};
+    lumen::EditorApplication app(world);
+    const auto checkRedraw = [&](std::size_t expected) {
+        auto camera = app.session().camera();
+        camera.position.x += 0.5;
+        app.session().setCamera(camera);
+        const auto& changed = app.renderFrame();
+        lumen::EditorApplication fresh(*app.snapshot().world);
+        fresh.session().setCamera(camera);
+        const auto& reference = fresh.renderFrame();
+        require(changed.triangles.size() == expected && reference.triangles.size() == expected,
+                "a surface and entity sharing a name must retain distinct triangulations");
+        for (std::size_t i = 0; i < expected; ++i) {
+            for (std::size_t j = 0; j < 3; ++j) {
+                const auto& a = changed.triangles[i].vertices[j];
+                const auto& b = reference.triangles[i].vertices[j];
+                require(a.x == b.x && a.y == b.y && a.z == b.z && a.color == b.color,
+                        "a camera redraw must match a fresh triangulation of this snapshot");
+            }
+        }
+    };
+    checkRedraw(10);
+    checkRedraw(10);
+    std::reverse(surface.vertices.begin(), surface.vertices.end());
+    app.store().apply({"reverse", "test", 0, {lumen::SetSurfaceEdit{surface.id, surface}}});
+    checkRedraw(10);
+    app.undo();
+    entity.controlFaces = {{0, 1, 2, 5, 7}};
+    app.store().apply({"branch", "test", 0, {lumen::SetEntityEdit{entity.id, entity}}});
+    checkRedraw(7);
+    checkRedraw(7);
+}
+
 void testVoxelPickingPreservesPrecision() {
     lumen::SpatialWorld world;
     const lumen::VoxelKey fine{{0, 0, 0, lumen::PrecisionLevel::Fine}, 32};
@@ -966,6 +1011,38 @@ void testGeometryOnlyLightingTransitions() {
     checkDraft();
 }
 
+void testPreviewStartsAndStopsWithAnObserver() {
+    lumen::SpatialWorld world;
+    auto& zone = world.entities["target"];
+    zone.id = "target";
+    zone.kind = lumen::EntityKind::LightZone;
+    zone.closedBounds = {{0.02, 1.62, 1.0}, {0.03, 1.63, 1.1}};
+    auto& person = world.entities["observer"];
+    person.id = "observer";
+    person.kind = lumen::EntityKind::Person;
+    person.closedBounds = {{0, 0, 0}, {0.05, 1.75, 0.1}};
+    person.active = false;
+    const auto key = lumen::addressFor({0.025, 1.625, 0.625}).key;
+    lumen::VoxelCell cell;
+    cell.occupancy = 1.0F;
+    world.voxels.emplace(key, cell);
+    lumen::EditorApplication app(world);
+    const auto state = [&] { return app.renderFrame().lightZoneStates.at(zone.id); };
+    require(state() == lumen::LightState::Off, "inactive people cannot activate a preview");
+    person.active = true;
+    app.store().apply({"start", "test", 0, {lumen::SetEntityEdit{person.id, person}}});
+    require(state() == lumen::LightState::Off, "the first active observer must see voxel occlusion");
+    app.store().apply({"clear", "test", 0, {lumen::SetVoxelEdit{key, std::nullopt}}});
+    require(state() == lumen::LightState::On, "clearing the sightline must light the preview");
+    person.active = false;
+    app.store().apply({"stop", "test", 0, {lumen::SetEntityEdit{person.id, person}}});
+    require(state() == lumen::LightState::Off, "removing the last observer must reset the preview");
+    app.undo();
+    require(state() == lumen::LightState::On, "undo must restore the lit preview");
+    app.undo();
+    require(state() == lumen::LightState::Off, "undo must also restore voxel occlusion");
+}
+
 void testShowAllHiddenIsOneTransaction() {
     lumen::SpatialWorld world;
     for (const std::string id : {"shared", "entity", "visible"}) {
@@ -1354,6 +1431,50 @@ void testPlaybackLightingIsIndependentOfDrawing() {
           360, lumen::LightState::Off, lumen::LightState::PendingOff);
     check({{{0, {}, toward}, {500'000'000, {}, away}, {12'000'000'000LL, {}, away}}, false},
           1200, lumen::LightState::On, lumen::LightState::Off);
+}
+
+void testReplayAfterPathEdits() {
+    const auto toward = lumen::normalized({1.0, 0.0, 0.15});
+    const auto away = lumen::normalized({-1.0, 0.0, 0.15});
+    for (const bool loop : {false, true}) {
+        lumen::EditorApplication app;
+        lumen::PersonPath path{{{0, {}, toward}, {500'000'000, {}, away},
+                                {12'000'000'000LL, {}, away}}, loop};
+        app.session().setPersonPath("detected-person", path);
+        const auto zone = [&] { return app.renderFrame().lightZoneStates.at("living-light-zone"); };
+        require(zone() == lumen::LightState::On, "the starting gaze must be visible");
+        app.session().playSimulation();
+        for (int i = 0; i < 240; ++i) app.fixedUpdate(1.0 / 120.0);
+        app.session().pauseSimulation();
+        const auto time = app.session().status().playbackTimeNs;
+        const auto stepped = zone();
+        require(stepped == lumen::LightState::PendingOff, "the zone must retain its off deadline");
+        app.store().apply({"note", "test", 0, {lumen::SetLabelEdit{"note", "held"}}});
+        require(zone() == stepped, "a label must leave the current cooldown intact");
+        app.session().seekSimulation(12'000'000'000LL);
+        require(zone() == (loop ? lumen::LightState::On : lumen::LightState::Off),
+                "only looping playback must return to the first gaze at the endpoint");
+        app.session().seekSimulation(time);
+        require(zone() == stepped, "a backward seek must reproduce fixed-step lighting");
+        for (auto& key : path.keyframes) key.gazeDirection = away;
+        app.session().setPersonPath("detected-person", path);
+        require(zone() == lumen::LightState::Off, "a replacement path must discard previous sightings");
+        app.undo();
+        require(zone() == stepped, "undo must recover the original path and its deadline");
+
+        auto invalid = *app.snapshot().world;
+        auto& person = invalid.entities.at("detected-person");
+        person.personPath->keyframes[1].atNs = 0;
+        try {
+            static_cast<void>(lumen::evaluatePersonPose(person, time));
+            require(false, "standalone pose queries must still validate the path");
+        } catch (const std::invalid_argument&) {}
+        app.store().reset(std::move(invalid));
+        try {
+            static_cast<void>(app.renderFrame());
+            require(false, "an invalid replacement must not reuse validated playback");
+        } catch (const std::invalid_argument&) {}
+    }
 }
 
 void testPathPlotMatchesPoseSampling() {
@@ -2566,6 +2687,7 @@ int main() {
         testCameraClipChangesInvalidateFrame();
         testSelectionModeChangesInvalidateFrame();
         testConcaveEditedFacesPreserveArea();
+        testConcaveRedrawsAndBranches();
         testPaintingRejectsClippedVoxels();
         testOffAxisPickingUsesCameraDepth();
         testVoxelPickingPreservesPrecision();
@@ -2577,6 +2699,7 @@ int main() {
         testConcurrentDraftAndForegroundSaves();
         testRenderingSurvivesUndoBranches();
         testGeometryOnlyLightingTransitions();
+        testPreviewStartsAndStopsWithAnObserver();
         testDefaultCameraFramesTheHome();
         testRejectedBoundsOnlyExtrusionsLeaveHistoryIntact();
         testSelectionFollowsHistoryAndObjectIdentity();
@@ -2587,6 +2710,7 @@ int main() {
         testShowAllHiddenIsOneTransaction();
         testExplicitFixedPlaybackTime();
         testPlaybackLightingIsIndependentOfDrawing();
+        testReplayAfterPathEdits();
         testPathPlotMatchesPoseSampling();
         testPathAppendRejectsTimeOverflow();
         testHiddenObjectsRemainTranslucentReferences();

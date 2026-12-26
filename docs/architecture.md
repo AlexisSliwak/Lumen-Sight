@@ -512,19 +512,26 @@ During long cloud outages, replaceable runtime telemetry retains the latest
 persisted snapshots; configuration events and world commits retain their journals.
 Cloud replay tracks a bounded window of outstanding event IDs per connection
 (up to 32 protobuf messages, or 128 events in a JSON batch by default).
+Events appended in one synchronous burst wake delivery once, after the
+transaction settles. Each event keeps its own sequence and acknowledgement.
 Routine notifications and acknowledgements send only new
-rows in that window; unacknowledged rows retry after five seconds. Reconnection
+rows in that window. Unacknowledged rows retry after five seconds. Reconnection
 and an accepted recovery snapshot allow retained rows to replay, and only exact
 event acknowledgements remove them from the durable outbox. The edge groups
 receipts for sent IDs arriving in the same event-loop turn into SQLite
 transactions of at most 128 IDs. Disconnect and shutdown commit any receipts
 already received; rows from a failed transaction remain available for replay.
-Native frames read prior occupancy for all included sections in one home-scoped query.
-Individual checkpoints still read their section directly. Zone demand batches
-read the existing zones once and persist only changed values, preserving
-transition order even when a batch mentions the same zone more than once.
-Camera processing reads the current home-scoped camera row and calibration
-directly; it does not construct a full runtime snapshot to inspect one device.
+Native frames normally read occupancy for all included sections in one
+home-scoped query and load zones and fixtures once. Staging preserves the
+order of repeated changes to a section or zone. After a committed frame with
+no state changes or pending dispatch, the next identical input can reuse that
+work. The controller checks the home, source, session, authority and demand
+gates under the SQLite write lock. Connection write counts and the database
+data version detect intervening edits. Nested transactions disable reuse.
+Sight and restart checkpoints follow their own rules on every frame.
+Camera processing reuses a verified home-scoped camera row only during
+synchronous work. It rechecks source and calibration after asynchronous work
+before accepting an observation.
 
 ### Blind-section occupancy
 
@@ -603,6 +610,10 @@ fresh eligible demand can initiate automatic output on a previously off lamp
 after promotion, lease replacement, world replacement or Resume Auto.
 Home Assistant observations look up the current light through a home/entity
 index, avoiding a full catalog parse for every light during reconnection.
+Reconnect applies observations in order before sending up to 16 independent
+commands at a time. Dispatch uses the lease held after the catalog read and
+stops claiming work on a connection or lease change. A service receipt still
+requires physical confirmation.
 Credential replacements serialize validation, encrypted persistence, and
 transport installation so the live connection agrees with the saved credential.
 If the validated connection drops during credential persistence, installation
@@ -617,6 +628,8 @@ visits only each fixture's mapped zones. The first evaluation initializes all
 fixtures. A later individual report or mode change updates that fixture alone.
 Frames and deadlines still evaluate all fixtures, including shared-zone demand.
 The edge builds section, portal and zone lookups for each readiness check.
+The server indexes shared fixture assignments for the duration of a multi-light
+check. The desktop editor also checks zone membership once per assignment batch.
 Managed activation still requires confirmed reciprocal assignments at the
 server and edge boundaries.
 
@@ -767,16 +780,26 @@ Capture files are preserved. Each project remains a single-writer workspace;
 packaging and edge/cloud readers reject unfinished
 save journals. The voxel grid uses a fixed 0.05 m base cell size; incompatible
 manifest scales are rejected instead of silently reinterpreting geometry.
-Planar surfaces require finite, nonzero-area outlines; spatial queries support
-concave polygons and either winding.
+Planar surfaces require finite, nonzero-area outlines. Spatial queries support
+concave polygons and either winding. For large outlines, bounds on consecutive
+edges exclude groups outside the sightline or its uncertainty envelope.
+When a chain lies wholly to the right of the projected sample, its endpoints
+determine whether it contributes an odd number of crossings.
 Compiled spatial queries retain voxel keys and format object IDs only for
 competitive ray hits. Hits carry the original voxel key back to editor picking,
 avoiding a second voxel scan while preserving ignored-object and equal-hit order.
 A hierarchy of occupied voxel ranges spans chunk boundaries, allowing ray
-queries to skip whole groups of chunks. The hierarchy is compiled per immutable
-snapshot and retains map order, exact hit tests, ignored-object handling, and
-equal-hit priority. Its extra bounds use memory proportional to occupied cells
-and add snapshot construction work to reduce repeated ray-query work.
+queries to skip whole groups of chunks. Large sets of stationary objects
+use the same traversal, partitioned by position because object IDs need not
+reflect proximity. The editor and synthetic depth renderer reuse these bounds
+for the lifetime of an immutable snapshot. Index storage grows linearly
+with cell and object counts. The voxel index builds in linear time. Splitting
+a set of n objects by position takes O(n log n) time on average and can add
+work to the first pick after an edit. Small object sets use a direct scan.
+Queries visit the nearer range first and use the original map order to
+break ties. Large exclusion lists are indexed only for repeated lookups
+within a query. People are evaluated separately so editor picks follow the
+playhead. Hidden people are excluded before sampling.
 Edge authored edits, reconstruction, and cloud world updates
 share a per-home mutation queue, and validate a staged native candidate before
 committing the active revision, digest, and offline outbox. Serving switches
@@ -830,9 +853,11 @@ previous digest as a new checked revision while automation is paused.
 ## Live state and editor consistency
 
 Editor path-density plots validate the authored path once and interpolate only
-positions for their bounded samples. Pose and gaze evaluation remains the
-validated public path for simulation; plotting preserves its position and loop
-endpoint semantics without rescanning every keyframe for every marker.
+positions for their bounded samples. A preview seek validates each active
+person's path once and evaluates pose and gaze at every required fixed tick.
+Standalone pose queries validate their input independently. Until a preview
+contains both an active person and a light zone, zones stay off and the editor
+skips voxel occluder construction and lighting replay.
 
 Runtime WebSocket clients resume after an `event_sequence`. The server closes
 connections at 12 minutes to enforce the same reconnect policy on all hosts. A gap or stale resume point forces a complete runtime snapshot.
@@ -846,11 +871,19 @@ revisions also trigger a fresh snapshot before reconnecting.
 Command dispatch takes one repository-owned projection of the requested edges'
 lease data and matching pending commands. It preserves command order and checks
 the current lease before sending, without cloning unrelated property histories.
+An already dispatched command holds its place until receipt without another
+copy of its payload. Partial telemetry updates share unchanged immutable
+catalogs. Explicit empty inventories still reconcile missing devices.
 General repository reads retain their isolated snapshot contract.
 Each notification refreshes persisted state and rechecks authorization before
 sending. An authorized duplicate Protobuf event can be dropped without
 constructing a new runtime snapshot. A lease that expired at the client's
-cursor still requires an updated snapshot.
+cursor still requires an updated snapshot. The server checks each viewer's
+access and cursor independently. Protobuf omits viewer-specific home metadata,
+so authorized viewers of one event and immutable home can share an encoding
+when revisions, lease and camera freshness agree. Full replacement snapshots
+and ordinary events use separate encodings. Each socket receives detached
+bytes. JSON snapshots retain the original light aliases.
 Concurrent refresh requests waiting on the same local write share a database
 query until it starts. Requests arriving after that point issue a new query so
 they can observe later remote commits.
@@ -926,12 +959,17 @@ dirty snapshots after three quiet seconds or after 30 seconds of continuous
 editing, with at most one write in flight. Recovery opens a separate unsaved
 local copy and never publishes it. Undo and redo stay in the running editor.
 
-Dirty state and rendering/lighting caches compare immutable world snapshots,
-not revision numbers that can recur after undo and branching. A saved snapshot
+Dirty state and rendering caches compare immutable world snapshots because
+revision numbers can recur after undo and branching. Metadata edits preserve
+preview history only when voxel storage, entities and surfaces are unchanged.
+Backward seeks replay the required ticks. A saved snapshot
 becomes clean again when restored. Zone output is active only in On or
 Pending Off; Pending On can carry a reason without an active output.
 Selection-mode changes also invalidate scene geometry, so inspector controls
 update selected-face highlighting without requiring camera movement.
+While the immutable world is unchanged, static concave faces reuse triangle
+indices across camera moves. Positions, shading and selection are evaluated
+for the current view. Animated people use their current geometry.
 Undo history shares sorted, immutable voxel pages between snapshots. An edit
 detaches the page directory and only the pages it changes. A label-only edit
 shares the entire grid. Local saves, automatic drafts and managed publication

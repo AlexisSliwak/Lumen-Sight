@@ -583,7 +583,8 @@ A synthetic scenario never dispatches a hardware command.
 - `scenarios/08_person_zone_visibility.sim` checks legacy volume samples
   and multi-person union. `scenarios/19_eye_visibility.sim` compares ground
   and eye origins, posture fields, uncertainty and conflicting cameras.
-- `scenarios/20_sight_apertures.sim` tests a concave wall and a 50 mm slot.
+- `scenarios/20_sight_apertures.sim` tests a concave wall, a 50 mm slot and
+  an adjustable 64-edge screen that blocks and restores the sightline.
   `scenarios/21_sight_uncertainty.sim` checks sensor loss, recovery and
   exact off deadlines. `scenarios/22_zone_posture.sim` checks the timers
   for several people with clear, blocked and uncertain sightlines.

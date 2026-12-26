@@ -1,4 +1,6 @@
 #include "detail/box_topology.hpp"
+#include "detail/person_playback.hpp"
+#include "detail/spatial_ray.hpp"
 #include "lumen/editor.hpp"
 
 #include <algorithm>
@@ -718,7 +720,7 @@ SpatialWorld defaultEditorHome() {
     return world;
 }
 
-World visibilityWorldForSpatial(const SpatialWorld& spatial) {
+World visibilityWorldForSpatial(const SpatialWorld& spatial, bool includeVoxels) {
     World world;
     bool hasBounds = false;
     const auto includeBounds = [&](const Aabb& bounds) {
@@ -738,9 +740,11 @@ World visibilityWorldForSpatial(const SpatialWorld& spatial) {
             std::max(world.bounds.max.z, bounds.max.z),
         };
     };
-    for (const Obstacle& obstacle : occupiedVoxelObstacles(spatial)) {
-        includeBounds(obstacle.bounds);
-        world.obstacles.emplace(obstacle.id, obstacle);
+    if (includeVoxels) {
+        for (auto& obstacle : occupiedVoxelObstacles(spatial)) {
+            includeBounds(obstacle.bounds);
+            world.obstacles.emplace(obstacle.id, std::move(obstacle));
+        }
     }
     for (const auto& [id, entity] : spatial.entities) {
         if (!entity.active) continue;
@@ -795,12 +799,22 @@ std::vector<Observation> detectedPersonObservations(
     const SpatialWorld& spatial,
     const World& visibilityWorld,
     std::int64_t playbackTimeNs) {
-    std::vector<Observation> observations;
+    return detail::PlaybackPeople(spatial).observations(visibilityWorld, playbackTimeNs);
+}
+
+detail::PlaybackPeople::PlaybackPeople(const SpatialWorld& spatial) {
     for (const auto& [id, entity] : spatial.entities) {
         if (!entity.active || entity.kind != EntityKind::Person) continue;
-        const Aabb baseBounds = entity.currentBounds();
-        const EvaluatedPersonPose pose =
-            evaluatePersonPose(entity, playbackTimeNs);
+        people_.push_back({id, PersonMotion(entity), entity.currentBounds(),
+                           std::clamp(entity.confidence, 0.0, 1.0)});
+    }
+}
+
+std::vector<Observation> detail::PlaybackPeople::observations(
+    const World& visibilityWorld, std::int64_t playbackTimeNs) const {
+    std::vector<Observation> observations;
+    for (const auto& [id, motion, baseBounds, confidence] : people_) {
+        const EvaluatedPersonPose pose = motion.at(playbackTimeNs);
         const Vec3 baseAnchor{
             baseBounds.center().x,
             baseBounds.min.y,
@@ -825,7 +839,7 @@ std::vector<Observation> detectedPersonObservations(
                 id,
                 head,
                 gaze,
-                std::clamp(entity.confidence, 0.0, 1.0),
+                confidence,
                 Posture::Standing,
             });
         }
@@ -1242,22 +1256,10 @@ std::optional<SpatialHit> firstEditorSceneHit(
     const Vec3& start, const Vec3& end, std::int64_t playbackTimeNs,
     const std::vector<std::string>& ignoredObjects) {
     if (!finite(start) || !finite(end)) return std::nullopt;
-    auto closest = geometry.firstGeometryHit(start, end, ignoredObjects);
-    for (const auto& [id, entity] : world.entities) {
-        if (!entity.active
-            || std::find(ignoredObjects.begin(), ignoredObjects.end(), id)
-                != ignoredObjects.end()) continue;
-        const auto hit = segmentAabbHit(
-            start, end, evaluatedEntityBounds(entity, playbackTimeNs));
-        if (hit && (!closest || *hit < closest->segmentT)) {
-            closest = SpatialHit{
-                *hit, start + (end - start) * *hit, {}, id,
-                entity.kind == EntityKind::Mirror ? Material::Mirror : Material::Solid,
-                entity.dynamic,
-            };
-        }
-    }
-    return closest;
+    detail::SpatialRay ray(start, end, ignoredObjects);
+    return ray.firstHit(geometry, [&](const auto& person) {
+        return evaluatedEntityBounds(world.entities.at(*person.id), playbackTimeNs);
+    });
 }
 
 EditorCameraBasis cameraBasis(const EditorCamera& camera) {

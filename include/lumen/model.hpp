@@ -164,6 +164,8 @@ struct SurfaceOutline {
     std::vector<Vec3> vertices;
     Vec3 normal;
     bool convex{};
+    // Optional bounds of consecutive edges, including the closing edge.
+    std::vector<Aabb> edgeBounds{};
 };
 
 struct Obstacle {

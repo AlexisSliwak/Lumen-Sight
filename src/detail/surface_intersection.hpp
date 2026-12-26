@@ -2,36 +2,93 @@
 
 #include "lumen/math.hpp"
 
-#include <array>
 #include <span>
+#include <vector>
 
 namespace lumen::detail {
 
+inline void include(Aabb& bounds, const Vec3& point) {
+    bounds.min = {std::min(bounds.min.x, point.x),
+                  std::min(bounds.min.y, point.y),
+                  std::min(bounds.min.z, point.z)};
+    bounds.max = {std::max(bounds.max.x, point.x),
+                  std::max(bounds.max.y, point.y),
+                  std::max(bounds.max.z, point.z)};
+}
+
+inline constexpr std::size_t kEdgesPerGroup = 16;
+inline constexpr double kOutlineTolerance = 1e-9;
+
+[[nodiscard]] inline std::vector<Aabb> surfaceEdgeBounds(std::span<const Vec3> vertices) {
+    if (vertices.size() < 64) return {};
+    const auto tiny = [](double a, double b) {
+        return a != b && std::abs(a - b) < std::numeric_limits<double>::min() / kOutlineTolerance;
+    };
+    std::vector<Aabb> groups;
+    groups.reserve((vertices.size() + kEdgesPerGroup - 1) / kEdgesPerGroup);
+    for (std::size_t i = 0; i < vertices.size(); i += kEdgesPerGroup) {
+        auto& bounds = groups.emplace_back(vertices[i], vertices[i]);
+        const auto end = std::min(i + kEdgesPerGroup, vertices.size());
+        for (std::size_t j = i + 1; j <= end; ++j) {
+            const auto& a = vertices[j - 1];
+            const auto& b = vertices[j == vertices.size() ? 0 : j];
+            // The projected vertical axis is Y or Z. If its side product
+            // could underflow, keep the original per-edge comparison.
+            if (tiny(a.y, b.y) || tiny(a.z, b.z)) return {};
+            include(bounds, b);
+        }
+        // Leave exact edge tests in charge near boundaries, including slab
+        // endpoints that can round to t = 1 at large world coordinates.
+        const auto padding = [](double low, double high) {
+            return kOutlineTolerance + 16 * std::numeric_limits<double>::epsilon()
+                * std::max(std::abs(low), std::abs(high));
+        };
+        const Vec3 pad{padding(bounds.min.x, bounds.max.x),
+                       padding(bounds.min.y, bounds.max.y),
+                       padding(bounds.min.z, bounds.max.z)};
+        bounds = {bounds.min - pad, bounds.max + pad};
+    }
+    return groups;
+}
+
 [[nodiscard]] inline bool pointInSurfacePolygon(
-    const Vec3& point, std::span<const Vec3> vertices, const Vec3& normal) {
+    const Vec3& point, std::span<const Vec3> vertices, const Vec3& normal,
+    std::span<const Aabb> edgeBounds = {}) {
     // Project along the dominant normal axis. Even-odd containment supports
     // concave outlines and either winding without triangulating every query.
-    const auto project = [&](const Vec3& value) -> std::array<double, 2> {
-        if (std::abs(normal.x) >= std::abs(normal.y)
-            && std::abs(normal.x) >= std::abs(normal.z)) return {value.y, value.z};
-        if (std::abs(normal.y) >= std::abs(normal.z)) return {value.x, value.z};
-        return {value.x, value.y};
-    };
-    const auto sample = project(point);
+    const bool dropX = std::abs(normal.x) >= std::abs(normal.y)
+        && std::abs(normal.x) >= std::abs(normal.z);
+    const bool dropZ = !dropX && std::abs(normal.y) < std::abs(normal.z);
+    const auto u = [dropX](const Vec3& p) { return dropX ? p.y : p.x; };
+    const auto v = [dropZ](const Vec3& p) { return dropZ ? p.y : p.z; };
+    const double x = u(point);
+    const double y = v(point);
+    constexpr double tolerance = kOutlineTolerance;
     bool inside{};
-    for (std::size_t index = 0; index < vertices.size(); ++index) {
-        const auto first = project(vertices[index]);
-        const auto second = project(vertices[(index + 1) % vertices.size()]);
-        const double side = (second[0] - first[0]) * (sample[1] - first[1])
-            - (second[1] - first[1]) * (sample[0] - first[0]);
-        if (std::abs(side) <= 1e-8
-            && sample[0] >= std::min(first[0], second[0]) - 1e-9
-            && sample[0] <= std::max(first[0], second[0]) + 1e-9
-            && sample[1] >= std::min(first[1], second[1]) - 1e-9
-            && sample[1] <= std::max(first[1], second[1]) + 1e-9) return true;
-        if ((first[1] > sample[1]) != (second[1] > sample[1])
-            && ((side > 0.0) == (second[1] > first[1]))) {
-            inside = !inside;
+    for (std::size_t begin = 0; begin < vertices.size(); begin += kEdgesPerGroup) {
+        const auto end = std::min(begin + kEdgesPerGroup, vertices.size());
+        const auto group = begin / kEdgesPerGroup;
+        if (group < edgeBounds.size()) {
+            const Aabb& bounds = edgeBounds[group];
+            if (y < v(bounds.min) || y > v(bounds.max) || x > u(bounds.max)) continue;
+            if (x < u(bounds.min)) {
+                // The whole chain is to the right. Each crossing toggles
+                // sides, so only the two endpoints determine its parity.
+                const Vec3& last = vertices[end == vertices.size() ? 0 : end];
+                if ((v(vertices[begin]) > y) != (v(last) > y)) inside = !inside;
+                continue;
+            }
+        }
+        for (std::size_t i = begin; i < end; ++i) {
+            const Vec3& a = vertices[i];
+            const Vec3& b = vertices[i + 1 == vertices.size() ? 0 : i + 1];
+            const double ay = v(a), by = v(b);
+            if (y < std::min(ay, by) - tolerance || y > std::max(ay, by) + tolerance) continue;
+            const double ax = u(a), bx = u(b);
+            const double side = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+            if (std::abs(side) <= 1e-8 && x >= std::min(ax, bx) - tolerance
+                && x <= std::max(ax, bx) + tolerance) return true;
+            if ((ay > y) != (by > y) && ((side > 0.0) == (by > ay))) inside = !inside;
         }
     }
     return inside;
@@ -39,7 +96,8 @@ namespace lumen::detail {
 
 [[nodiscard]] inline std::optional<double> segmentSurfaceParameter(
     const Vec3& start, const Vec3& end,
-    std::span<const Vec3> vertices, const Vec3& normal) {
+    std::span<const Vec3> vertices, const Vec3& normal,
+    std::span<const Aabb> edgeBounds = {}) {
     if (vertices.size() < 3) return std::nullopt;
     const Vec3 delta = end - start;
     const double denominator = dot(normal, delta);
@@ -49,7 +107,7 @@ namespace lumen::detail {
         }
         // A coplanar ray can enter a sheet from the side, including along a
         // boundary. The earliest projected edge crossing is its first hit.
-        if (pointInSurfacePolygon(start, vertices, normal)) return 0.0;
+        if (pointInSurfacePolygon(start, vertices, normal, edgeBounds)) return 0.0;
         const double span = lengthSquared(delta);
         if (span <= 1e-24) return std::nullopt;
         const auto cross2 = [&](const Vec3& a, const Vec3& b) {
@@ -80,7 +138,7 @@ namespace lumen::detail {
     }
     const double t = dot(normal, vertices.front() - start) / denominator;
     if (t < 0.0 || t > 1.0
-        || !pointInSurfacePolygon(start + delta * t, vertices, normal)) {
+        || !pointInSurfacePolygon(start + delta * t, vertices, normal, edgeBounds)) {
         return std::nullopt;
     }
     return t;
