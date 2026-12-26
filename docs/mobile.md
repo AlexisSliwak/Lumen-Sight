@@ -260,8 +260,15 @@ For each fixture:
 - **Desired** is LumenSight demand.
 - **Force On** and **Force Off** persist.
 - **Resume Auto** returns the fixture to zone demand.
-- A physical or third-party Home Assistant change appears as an external
-  override rather than being immediately reversed.
+- In Auto, a change at the wall switch or from another Home Assistant
+  automation can put the fixture into external override.
+
+Suppose Home Assistant accepts a request to turn a light on, never confirms
+it and then refuses a request to turn it off. If you switch the light on
+yourself, the controller can mistake that change for a delayed response and
+turn it off again. To keep your choice, select **Force On** or **Force Off**
+and check **Reported** and **Last observed**. Select **Resume Auto** when
+you want automation to take over again.
 
 Classifying a light as outside reveals a separate inferred-occupancy switch:
 

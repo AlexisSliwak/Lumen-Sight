@@ -620,17 +620,24 @@ rebinding a fixture cannot transfer the previous entity's reported state.
 
 Activation reasons are `direct_visibility`, `blind_occupancy`, and
 `manual_override`. Manual modes are `auto`, `forced_on`, `forced_off`, and
-`external_override`. Forced modes persist until Resume Auto. A Home Assistant
-change not caused by LumenSight creates `external_override`, preventing a
-control fight.
+`external_override`. Forced modes persist until Resume Auto. In Auto, a
+managed light enters `external_override` when it changes between known on
+and off states against demand and no pending request explains the change.
 
 A command request does not confirm a physical change. The adapter waits for a
 matching observation and uses a shared state read before retrying with bounded
 backoff. During a reversal a delayed report matching the older request cannot
-cancel the newer intent. Once confirmed, an unrelated state change can create
-an external override. A pending-off hold may sustain an already-on lamp. Only
-fresh eligible demand can initiate automatic output on a previously off lamp
-after promotion, lease replacement, world replacement or Resume Auto.
+cancel the newer intent.
+
+The adapter receives state reports without a command ID. Suppose Home
+Assistant accepts an on request without reporting it, refuses the next off
+request and still reports off on reconnect. If someone switches the lamp on
+now, the controller can mistake that change for the delayed on report and
+retry the off request. Force On and Force Off set explicit overrides.
+
+A pending-off hold may sustain an already-on lamp. Only fresh eligible demand
+can initiate automatic output on a previously off lamp after promotion, lease
+replacement, world replacement or Resume Auto.
 Home Assistant observations look up the current light through a home/entity
 index, avoiding a full catalog parse for every light during reconnection.
 Reconnect applies observations in order before sending up to 16 independent
