@@ -277,10 +277,12 @@ if(APPLE)
     # Productbuild emits the installer's package reference from this component.
     set(CPACK_COMPONENTS_ALL Runtime)
     set(CPACK_COMPONENT_RUNTIME_REQUIRED ON)
+    # Keep the Keychain client byte-for-byte identical to the tested executable.
+    set(CPACK_STRIP_FILES OFF)
 else()
     set(CPACK_MONOLITHIC_INSTALL ON)
+    set(CPACK_STRIP_FILES ON)
 endif()
-set(CPACK_STRIP_FILES ON)
 
 if(WIN32)
     set(CPACK_GENERATOR "WIX")

@@ -168,7 +168,9 @@ the graphical Studio checks. The Fedora container checks the installed
 runtime, linked libraries and native editor. On macOS, both installers use one
 required Runtime component. The unsigned check installs a legacy editor fixture,
 then verifies the new receipt, removal of the original launchers and retention
-of files owned by the previous package.
+of files owned by the previous package. It also compares the installed Keychain
+helper with the tested binary and exercises the login keychain with disposable
+data while keeping the application profile isolated.
 Windows jobs expose the WiX 3 compiler and linker to CPack after installation.
 The Windows job in **Light Engine CI** also exercises changes of the standalone
 editor’s bundled Node runtime. Keep installation tests off operator machines.

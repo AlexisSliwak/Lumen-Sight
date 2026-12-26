@@ -267,6 +267,12 @@ jobs:
       - name: Build disposable Nightly upgrade fixtures
         if: env.VERIFY_UPGRADES == 'true'
         run: bash scripts/ci/build-studio-upgrades.sh "${{ matrix.kind }}" "${{ matrix.arch }}"
+      - name: Show WiX build errors
+        if: failure() && runner.os == 'Windows'
+        run: |
+          if [[ -d outputs ]]; then
+            find outputs -type f -name wix.log -print -exec tail -n 50 {} \;
+          fi
       - name: Install, launch and remove the full studio
         run: bash scripts/ci/smoke-studio-installer.sh "${{ matrix.kind }}" "${{ env.VERIFY_UPGRADES == 'true' && '--upgrade' || '' }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

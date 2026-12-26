@@ -3230,6 +3230,16 @@ struct RuntimeMailbox {
     std::optional<LocalSightSample> sight;
     bool authenticatedStreamOpened{};
     std::optional<std::string> sessionChanged;
+    bool wakeQueued{};
+
+    // Call with mutex held. One queued event covers every update until the UI drains it.
+    void wakeEditor() {
+        if (wakeQueued) return;
+        SDL_Event wake{};
+        wake.user.type = SDL_EVENT_USER;
+        wake.user.data1 = this;
+        wakeQueued = SDL_PushEvent(&wake);
+    }
 };
 
 void publishRuntimeSnapshot(
@@ -3248,6 +3258,7 @@ void publishRuntimeSnapshot(
     });
     mailbox.snapshots.push_back(std::move(snapshot));
     mailbox.error.reset();
+    mailbox.wakeEditor();
 }
 
 void publishRuntimeError(
@@ -3258,6 +3269,7 @@ void publishRuntimeError(
     mailbox.connectivity = RuntimeMailbox::Connectivity{
         false, localEdgeReachable};
     mailbox.error = std::move(error);
+    mailbox.wakeEditor();
 }
 
 class ManagedRuntimeClient {
@@ -3323,6 +3335,7 @@ private:
                 } catch (const SessionChanged& error) {
                     std::lock_guard lock(mailbox_.mutex);
                     mailbox_.sessionChanged = error.what();
+                    mailbox_.wakeEditor();
                     return;
                 } catch (const std::exception&) {
                     // Missing, inactive and unreachable writers are read-only.
@@ -3334,6 +3347,7 @@ private:
                     std::lock_guard lock(mailbox_.mutex);
                     mailbox_.localWriterReachable = currentWriter;
                     if (proof) mailbox_.writerVersion = std::move(proof);
+                    mailbox_.wakeEditor();
                 }
                 checkAt = Clock::now() + std::chrono::seconds(5);
             }
@@ -3363,6 +3377,7 @@ private:
                 if (generation == mailbox_.sightGeneration) {
                     mailbox_.sight = std::move(sample);
                     mailbox_.sightUpdated = true;
+                    mailbox_.wakeEditor();
                 }
             }
             sightAt = Clock::now() + std::chrono::seconds(1);
@@ -3399,6 +3414,7 @@ private:
                         // Only the version probe may restore write access after disconnect.
                         std::lock_guard lock(mailbox_.mutex);
                         mailbox_.localWriterReachable = false;
+                        mailbox_.wakeEditor();
                     }
                     if (snapshot->source == lumen::EditorRuntimeSource::LocalEdge) {
                         publishRuntimeSnapshot(mailbox_, snapshot, localEdgeReachable);
@@ -3435,6 +3451,7 @@ private:
                     mailbox_.authenticatedStreamOpened = true;
                     mailbox_.connectivity = RuntimeMailbox::Connectivity{
                         true, localEdgeReachable ? std::optional{true} : std::nullopt};
+                    mailbox_.wakeEditor();
                 }
                 bool resyncRequired{};
                 lumen::EditorLiveReceiveDisposition terminal =
@@ -3492,6 +3509,7 @@ private:
             } catch (const SessionChanged& error) {
                 std::lock_guard lock(mailbox_.mutex);
                 mailbox_.sessionChanged = error.what();
+                mailbox_.wakeEditor();
                 return;
             } catch (const std::exception& error) {
                 if (stop.stop_requested()) break;
@@ -4283,8 +4301,13 @@ private:
         pollRuntimeMailbox();
         pollWorldReview();
         pollPublication();
+        bool runtimeWake{};
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_EVENT_USER && event.user.data1 == &runtimeMailbox_) {
+                runtimeWake = true;
+                continue;
+            }
             activeUntilMs_ = SDL_GetTicks() + 500;
             ImGui_ImplSDL3_ProcessEvent(&event);
             if (event.type == SDL_EVENT_QUIT
@@ -4309,6 +4332,8 @@ private:
                 handleShortcut(event.key.key, event.key.mod);
             }
         }
+        // A worker may have published after the pre-input check.
+        if (runtimeWake) pollRuntimeMailbox(true);
         pollDialog();
         if (requestClose_) {
             requestClose_ = false;
@@ -4340,7 +4365,7 @@ private:
         notification_ = reason;
     }
 
-    void pollRuntimeMailbox() {
+    void pollRuntimeMailbox(bool acknowledgeWake = false) {
         if (!managedWorld_ || application_.managedAccessRejected()) return;
         const auto now = std::chrono::steady_clock::now();
         const auto flags = SDL_GetWindowFlags(window_);
@@ -4362,6 +4387,7 @@ private:
         std::optional<bool> localWriterReachable;
         {
             std::lock_guard lock(runtimeMailbox_.mutex);
+            if (acknowledgeWake) runtimeMailbox_.wakeQueued = false;
             sessionChanged = std::move(runtimeMailbox_.sessionChanged);
             if (runtimeMailbox_.monitorSight != monitor) {
                 runtimeMailbox_.monitorSight = monitor;
@@ -10453,16 +10479,29 @@ private:
         }
     }
 
+    [[nodiscard]] int idleTimeoutMs() const {
+        if (showWorkspace_) return 150;
+        if (!managedWorld_ || application_.managedAccessRejected()) return 500;
+        using namespace std::chrono;
+        // Publication and review futures have no SDL wake. Keep their responsiveness.
+        milliseconds delay{publishing_ || reviewing_.valid() ? 50 : 500};
+        if (application_.dirty()) delay = std::min(delay, milliseconds{250});
+        const auto wallNow = duration_cast<milliseconds>(system_clock::now().time_since_epoch());
+        delay = std::min(delay, milliseconds{nextRuntimeDeadline_} - wallNow);
+        if (application_.localSight()) {
+            delay = std::min(delay, ceil<milliseconds>(sightDeadline_ - steady_clock::now()));
+        }
+        return static_cast<int>(std::max(delay, milliseconds::zero()).count());
+    }
+
     void throttleFrameRate() {
         const bool animating = !showWorkspace_ && (movingCamera_ || middleLook_
-            || application_.session().status().simulationPlaying
-            || (showSight_ && showLiveState_));
+            || application_.session().status().simulationPlaying);
         if (!animating && SDL_GetTicks() >= activeUntilMs_
             && !ImGui::IsAnyMouseDown() && !ImGui::IsAnyItemActive()) {
             // Recompose a paused scene only for input or periodic status changes.
             // Leave the wake event queued and do not count idle time as movement.
-            const int timeout = application_.managed() ? 50 : showWorkspace_ ? 150 : 500;
-            static_cast<void>(SDL_WaitEventTimeout(nullptr, timeout));
+            static_cast<void>(SDL_WaitEventTimeout(nullptr, idleTimeoutMs()));
             lastFrameTicks_ = SDL_GetTicksNS();
             return;
         }
@@ -10508,6 +10547,19 @@ private:
                 && (!commandLine_.sightSmokeTest || application_.localSight())) {
                 if (commandLine_.sightSmokeTest) {
                     if (!presentSmokeUi(false) || !application_.localSight()) return false;
+                    // Check each expiry independently without depending on scheduler timing.
+                    nextRuntimeDeadline_ = std::numeric_limits<std::int64_t>::max();
+                    sightDeadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+                    if (idleTimeoutMs() > 20) {
+                        std::fputs("Idle wait extends past sight expiry\n", stderr);
+                        return false;
+                    }
+                    sightDeadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                    nextRuntimeDeadline_ = 0;
+                    if (idleTimeoutMs() != 0) {
+                        std::fputs("Idle wait ignores an expired runtime observation\n", stderr);
+                        return false;
+                    }
                     const auto* evidence = application_.localSight();
                     const bool hasRay = std::any_of(evidence->zones.begin(), evidence->zones.end(),
                         [](const auto& zone) {
@@ -10929,6 +10981,22 @@ private:
             return false;
         }
         pumpEvents();
+        // A burst of background updates needs one wake, even without user input.
+        RuntimeMailbox probe;
+        std::jthread notifier([&probe] {
+            publishRuntimeError(probe, "disconnected");
+            publishRuntimeError(probe, "reconnecting");
+        });
+        notifier.join();
+        int notices{};
+        SDL_Event notice{};
+        while (SDL_PeepEvents(&notice, 1, SDL_GETEVENT, SDL_EVENT_USER, SDL_EVENT_USER) == 1) {
+            if (notice.user.data1 == &probe) ++notices;
+        }
+        if (notices != 1 || probe.error != "reconnecting") {
+            std::fputs("Managed updates lost or duplicated their idle wake event\n", stderr);
+            return false;
+        }
         preferences_.frameCap = cap;
         // Wayland only lets the compositor restore minimized windows.
         // Exercise the equivalent hide/show transition there.

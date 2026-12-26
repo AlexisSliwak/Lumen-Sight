@@ -906,6 +906,9 @@ transports live person identities or trajectories. An Owner can opt in to
 client reads anonymous zone evidence directly from the bound controller.
 Sight expires within five seconds and must match the displayed model.
 Overlay refreshes leave the project revision and dirty flag unchanged.
+A paused editor wakes on input and managed updates. A burst queues one wake
+event. The wait also ends when a lease, a camera observation or local sight
+expires, even when the stream is quiet.
 
 One publication worker serializes an immutable snapshot, checks the local
 HEAD digest and revision immediately before PUT and validates the receipt.

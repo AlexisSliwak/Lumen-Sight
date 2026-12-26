@@ -43,6 +43,10 @@ case "$kind" in
     fi
     export SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software
     root="$bundle/Contents/Resources"
+    helper="$bundle/Contents/MacOS/lumen_session_keychain"
+    test -x "$helper"
+    cmp build-package/lumen_session_keychain "$helper"
+    "$root/runtime/bin/node" tests/session_keychain_integration.mjs "$helper"
     "$root/runtime/bin/node" "$checker" "$root" "$version"
     editor="$root/../MacOS/lumen_editor_native"
     "$editor" --workspace-smoke-test --renderer=portable

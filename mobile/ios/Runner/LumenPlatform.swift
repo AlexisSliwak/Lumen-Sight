@@ -145,12 +145,17 @@ import UIKit
     case "crypto.signEd25519":
       let key = try Curve25519.Signing.PrivateKey(rawRepresentation: bytes("private_key"))
       return try key.signature(for: bytes("input")).base64EncodedString()
-    case "filesystem.sealedDigest":
-      do { return try sealedDigest(fileURL(string("path"))) }
-      catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
-    case "filesystem.read":
-      do { return try Data(contentsOf: fileURL(string("path"))).base64EncodedString() }
-      catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+    case "filesystem.sealedDigest", "filesystem.read":
+      let url = try fileURL(string("path"))
+      do {
+        if operation == "filesystem.sealedDigest" { return try sealedDigest(url) }
+        return try Data(contentsOf: url).base64EncodedString()
+      } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+        // FileHandle and Data can report different codes for an absent file.
+        return nil
+      } catch let error as POSIXError where error.code == .ENOENT {
+        return nil
+      }
     case "filesystem.exists": return FileManager.default.fileExists(atPath: try fileURL(string("path")).path)
     case "filesystem.mkdir": try FileManager.default.createDirectory(at: fileURL(string("path")), withIntermediateDirectories: true); return nil
     case "filesystem.write":

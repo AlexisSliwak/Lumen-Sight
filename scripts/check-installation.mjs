@@ -36,6 +36,7 @@ try {
   }
   // Force discovery of the packaged service, helper and guide, even in a source checkout.
   for (const name of ['LUMEN_NATIVE_ROOT', 'LUMEN_GUIDE_ROOT', 'LUMEN_APP_ROOT', 'LUMEN_STUDIO_VERSION']) delete process.env[name];
+  const loginHome = process.env.HOME;
   Object.assign(process.env, {
     LUMEN_RELEASE_CHANNEL: version.includes('-nightly.') ? 'nightly' : 'stable',
     APPDATA: profile, LOCALAPPDATA: profile, HOME: profile, USERPROFILE: profile,
@@ -45,6 +46,14 @@ try {
   const {createDesktopRuntime} = await import(pathToFileURL(join(app, 'dist', 'cli', 'desktop-service.js')));
   const runtime = await createDesktopRuntime(editor);
   try {
+    if (process.platform === 'darwin') {
+      // App paths are now fixed to the disposable profile. The native Keychain
+      // client needs the login user's home to locate their unlocked keychain.
+      assert.ok(loginHome);
+      assert.equal(runtime.paths.config, join(profile, 'Library', 'Application Support', 'io.lumensight.lumen',
+        ...(version.includes('-nightly.') ? ['nightly'] : [])));
+      process.env.HOME = loginHome;
+    }
     const request = key => runtime.request({key, home: '', target: '', fields: {}});
     const launch = await request('launch');
     assert.equal(launch.settings.ask, true);
