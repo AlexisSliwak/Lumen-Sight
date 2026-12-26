@@ -145,6 +145,9 @@ import UIKit
     case "crypto.signEd25519":
       let key = try Curve25519.Signing.PrivateKey(rawRepresentation: bytes("private_key"))
       return try key.signature(for: bytes("input")).base64EncodedString()
+    case "filesystem.sealedDigest":
+      do { return try sealedDigest(fileURL(string("path"))) }
+      catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
     case "filesystem.read":
       do { return try Data(contentsOf: fileURL(string("path"))).base64EncodedString() }
       catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
@@ -187,6 +190,20 @@ import UIKit
   private func synchronizeDirectory(_ directory: URL) {
     let descriptor = Darwin.open(directory.path, O_RDONLY)
     if descriptor >= 0 { _ = Darwin.fsync(descriptor); _ = Darwin.close(descriptor) }
+  }
+
+  private func sealedDigest(_ url: URL) throws -> String? {
+    let file = try FileHandle(forReadingFrom: url)
+    defer { try? file.close() }
+    var digest = SHA256()
+    var total = 0
+    while let block = try file.read(upToCount: 64 * 1024), !block.isEmpty {
+      total += block.count
+      guard total <= 32 * 1024 * 1024 else { throw BridgeError.storage("Capture chunk too large.") }
+      digest.update(data: block)
+    }
+    guard total > 0 else { return nil }
+    return digest.finalize().map { String(format: "%02x", $0) }.joined()
   }
 
   private func fileURL(_ path: String) throws -> URL {

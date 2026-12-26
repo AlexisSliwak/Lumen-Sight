@@ -176,6 +176,46 @@ test('unreadable protected data offers confirmed local recovery and a server ses
   }
 });
 
+test('browser approval keeps one live request through early polls and outages, but retires it on denial or expiry', async t => {
+  const {client, endpoint, workspace, links} = await workspaceFixture(t);
+  const authorization = {userCode: 'TEST-CODE', deviceCode: 'private-device-token',
+    verificationUri: endpoint + '/device', expiresIn: 60, interval: 5};
+  client.beginDesktopLogin = async () => authorization;
+  const request = {key: 'deviceComplete', home: '', target: ''};
+  const finish = () => workspace.request(request.key, '', '', {});
+  t.mock.timers.enable({apis: ['Date'], now: Date.now()});
+  let polls = 0;
+  let failure: Error | undefined;
+  client.pollDeviceLogin = async (active, seconds) => {
+    assert.equal(active, authorization);
+    assert.equal(seconds, polls < 2 ? 10 : 2);
+    ++polls;
+    if (failure) throw failure;
+  };
+  const start = await workspace.request('device', '', '', {});
+  assert.match(start.description ?? '', /TEST-CODE/);
+  for (failure of [new ControlPlaneError(408, 'device_login_timeout', 'Pending'), new Error('Offline')]) {
+    const error = await finish().catch((cause: unknown) => cause);
+    assert.equal(error, failure);
+    const page = workspace.failure(error, request);
+    assert.ok('failed' in page && page.failed);
+    assert.equal(page.retry?.key, 'deviceComplete');
+    assert.doesNotMatch(JSON.stringify(page), /private-device-token/);
+    assert.equal(page.signedIn, false);
+  }
+  assert.equal(links.length, 1);
+  t.mock.timers.tick(58_000);
+  failure = new ControlPlaneError(403, 'access_denied', 'Denied');
+  const denied = await finish().catch((cause: unknown) => cause);
+  assert.equal(denied, failure);
+  assert.equal(workspace.failure(denied, request).retry, undefined);
+  await assert.rejects(finish(), /fresh sign-in/);
+  await workspace.request('device', '', '', {});
+  t.mock.timers.tick(60_000);
+  await assert.rejects(finish(), /fresh sign-in/);
+  assert.equal(polls, 3);
+});
+
 test('browser authorization passes only the user code to the display and restores a desktop session', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'lumen-device-'));
   t.after(() => rm(dir, {force: true, recursive: true}));
@@ -190,10 +230,17 @@ test('browser authorization passes only the user code to the display and restore
     unprotect: async (_, data) => Buffer.from(data ?? '', 'base64').toString(),
   });
   const links: string[] = [];
+  let disconnected = true;
   const workspace = new DesktopWorkspace(publicUrl, {
     saveDiagnostics: async () => 'diagnostics.json',
     connect: address => new HttpControlPlaneClient({endpoint: address, sessionStore,
-      fetchImplementation: (url, options) => fetch(String(url).replace(publicUrl, endpoint), options)}),
+      fetchImplementation: async (url, options) => {
+        if (disconnected && String(url).endsWith('/auth/device/token')) {
+          disconnected = false;
+          throw new TypeError('Offline');
+        }
+        return fetch(String(url).replace(publicUrl, endpoint), options);
+      }}),
     browse: url => links.push(url), guide: async () => '', stopGuide: async () => {},
     diagnostics: async () => ({description: '', healthy: true}), settings: async () => ({title: 'Settings'}),
     openModel: async () => {}, saveSnapshot: async () => '', alerts: () => ({connectionNotifications: true, automationNotifications: true}),
@@ -208,10 +255,14 @@ test('browser authorization passes only the user code to the display and restore
   const code = device.description?.split(' ')[1];
   assert.ok(code);
   assert.doesNotMatch(JSON.stringify(device), /deviceCode|device_code|accessToken/);
+  const error = await workspace.request('deviceComplete', '', '', {}).catch((cause: unknown) => cause);
+  const interrupted = workspace.failure(error, {key: 'deviceComplete', home: '', target: ''});
+  assert.equal(interrupted.retry?.key, 'deviceComplete');
+  assert.equal(links.length, 1);
   const approved = await app.inject({url: '/api/v2/auth/device/approve', method: 'POST',
     headers: {authorization: 'Bearer ' + owner.accessToken}, payload: {user_code: code}});
   assert.equal(approved.statusCode, 200);
-  assert.equal((await workspace.request('deviceComplete', '', '', {})).signedIn, true);
+  assert.equal((await workspace.request(interrupted.retry.key, '', '', {})).signedIn, true);
   assert.ok((await workspace.request('sessions', '', '', {})).rows?.some(row => row.title === 'This device · desktop'));
   await workspace.request('logout', '', '', {});
   await assert.rejects(workspace.request('deviceComplete', '', '', {}), /fresh sign-in/);

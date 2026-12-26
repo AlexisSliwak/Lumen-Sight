@@ -111,6 +111,7 @@ class LumenPlatformModule(private val context: ReactApplicationContext) : Native
         "crypto.signEd25519" -> PairingCrypto.sign(bytes(args, "private_key"), bytes(args, "input"))
         "filesystem.exists" -> storage.resolve(args.getString("path")).exists()
         "filesystem.read" -> storage.read(args.getString("path"))
+        "filesystem.sealedDigest" -> storage.sealedDigest(args.getString("path"))
         "filesystem.write" -> { storage.write(args.getString("path"), bytes(args, "data")); null }
         "filesystem.delete" -> { storage.delete(args.getString("path")); null }
         "filesystem.rename" -> { storage.rename(args.getString("path"), args.getString("destination")); null }

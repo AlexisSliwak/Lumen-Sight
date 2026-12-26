@@ -36,6 +36,12 @@ with CMake and the Visual Studio C++ desktop workload. The launcher detects
 x64 and ARM64. On x64 it uses MinGW if both `mingw32-make` and `g++` are
 on the path. Node 24, pnpm 11.5.1 and Git are required for a source build.
 
+For native Windows ARM64 protocol generation and root tests, also install an
+x64 copy of Node 24 and set `LUMEN_TS_PROTO_NODE` to its absolute `node.exe`
+path. Only the `ts-proto` plugin needs it because its formatter ships a Windows
+x64 binding. Keep ARM64 Node on the path for pnpm, Buf and the app build.
+The installer workflow configures both runtimes automatically.
+
 Linux sign-in requires `secret-tool` and an unlocked Secret
 Service collection. The Electron sandbox requires a supported desktop session.
 Linux verification uses GTK 3, NSS, OpenSSL, `unzip`, `secret-tool`, `dbus-run-session`,

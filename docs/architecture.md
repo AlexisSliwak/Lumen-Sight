@@ -720,7 +720,11 @@ pass while preserving committed frames. A spool failure interrupts capture
 without advancing the durable sequence past the failed frame.
 Malformed journals stop recovery before cleanup, preserving encrypted frames for
 repair. Successful recovery removes abandoned native atomic-write staging files
-after validating all journal references and committed ciphertext.
+after validating all journal references and committed ciphertext. On the phone,
+Android and iOS hash each nonempty sealed chunk locally in 64 KiB blocks and
+return only the digest to JavaScript. Recovery writes the manifest only to
+initialize or migrate it, restore a backup, or mark an active pass interrupted.
+Upload still verifies the sealed and decrypted bytes before transmission.
 Mobile HTTP operations have a 30-second deadline covering headers and
 body, so stalled pairing or control requests cannot hold a lifecycle indefinitely.
 

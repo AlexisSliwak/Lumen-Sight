@@ -102,9 +102,22 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: ${{ env.PNPM_VERSION }}
+      # ts-proto's formatter ships a Windows x64 binding only. Keep the build native.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.platform == 'win32' && matrix.arch == 'arm64'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          architecture: x64
+          package-manager-cache: false
+      - name: Select x64 Node for the protocol plugin
+        if: matrix.platform == 'win32' && matrix.arch == 'arm64'
+        run: |
+          node -e 'if (process.arch !== "x64") process.exit(1)'
+          node -p '"LUMEN_TS_PROTO_NODE=" + process.execPath' >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
+          architecture: ${{ matrix.arch }}
           cache: pnpm
           cache-dependency-path: |
             pnpm-lock.yaml

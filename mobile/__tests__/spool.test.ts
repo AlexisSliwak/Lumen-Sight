@@ -24,6 +24,64 @@ test.each([0, -1, 0.5, NaN, Infinity])(
     expect(() => new Spool(nativeFixture().native, 10, size)).toThrow();
   },
 );
+test('opening a finished pass checks each sealed file locally without transferring or rewriting it', async () => {
+  const f = await fixture(), original = f.native.invoke;
+  await f.spool.append(f.pass.capture_id, 'frame', 0, payload, {});
+  await f.spool.finish(f.pass.capture_id);
+  const checked: string[] = [];
+  const before = new Map(f.files);
+  f.native.invoke = async (op, args) => {
+    if (op === 'filesystem.write') throw new Error('read-only storage');
+    if (op === 'filesystem.read' && String(args?.path).endsWith('.sealed'))
+      throw new Error('sealed bytes crossed the bridge');
+    if (op === 'filesystem.sealedDigest') checked.push(String(args?.path));
+    return original(op, args);
+  };
+  const recovered = new Spool(f.native);
+  await Promise.all([recovered.open(), recovered.open()]);
+  expect(checked).toEqual([...before.keys()].filter(path => path.endsWith('.sealed')));
+  expect(recovered.summaries).toMatchObject([{state: 'finished', pending_frames: 1}]);
+  expect(f.files).toEqual(before);
+});
+
+test.each([null, '', true, 'f'.repeat(64)])('an invalid native sealed digest %p preserves recovery data for retry', async value => {
+  const f = await fixture(), original = f.native.invoke;
+  await f.spool.append(f.pass.capture_id, 'frame', 0, payload, {});
+  f.files.set('capture-spool/orphan.tmp', 'AA==');
+  const before = new Map(f.files);
+  f.native.invoke = (op, args) =>
+    op === 'filesystem.sealedDigest' ? Promise.resolve(value) : original(op, args);
+  const recovered = new Spool(f.native);
+  await expect(recovered.open()).rejects.toThrow('missing or corrupt');
+  expect(f.files).toEqual(before);
+  expect(recovered.pending).toBe(0);
+  f.native.invoke = original;
+  await recovered.open();
+  expect(recovered.summaries).toMatchObject([{state: 'interrupted', pending_frames: 1}]);
+  expect(f.files.has('capture-spool/orphan.tmp')).toBe(false);
+});
+
+test('active state and a backup-only root are committed once before cleanup', async () => {
+  const f = await fixture(), original = f.native.invoke;
+  await f.spool.append(f.pass.capture_id, 'frame', 0, payload, {});
+  const writes: string[] = [];
+  f.native.invoke = async (op, args) => {
+    if (op === 'filesystem.write') writes.push(String(args?.path));
+    return original(op, args);
+  };
+  await new Spool(f.native).open();
+  expect(writes).toEqual([manifestPath]);
+  const interrupted = f.files.get(manifestPath);
+  if (!interrupted) throw new Error('missing interrupted manifest');
+  f.files.set(manifestPath + '.bak', interrupted);
+  f.files.delete(manifestPath);
+  await new Spool(f.native).open();
+  expect(f.files.get(manifestPath)).toEqual(interrupted);
+  expect(f.files.has(manifestPath + '.bak')).toBe(false);
+  await new Spool(f.native).open();
+  expect(writes).toEqual([manifestPath, manifestPath]);
+});
+
 test('round trips chunks across restart and preserves next sequence', async () => {
   const f = await fixture();
   await f.spool.append(f.pass.capture_id, 'frame', 0, payload, {real: true});

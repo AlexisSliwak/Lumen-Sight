@@ -14,6 +14,8 @@ const temporary = await mkdtemp(join(tmpdir(), 'lumen-protocol-'));
 try {
   const compiler = join(root, 'node_modules', '@bufbuild', 'buf', 'bin', 'buf');
   const plugin = join(root, 'node_modules', 'ts-proto', 'protoc-gen-ts_proto');
+  // Only the plugin needs x64 Node on Windows ARM64. Buf runs natively.
+  const pluginNode = process.env.LUMEN_TS_PROTO_NODE || process.execPath;
   const options = ['oneof=unions-value', 'useExactTypes=false'];
   const targets = [
     {out: 'edge/generated', opt: options},
@@ -22,7 +24,7 @@ try {
   ];
   const template = {
     version: 'v2',
-    plugins: targets.map(target => ({local: [process.execPath, plugin], ...target})),
+    plugins: targets.map(target => ({local: [pluginNode, plugin], ...target})),
   };
   const generated = spawnSync(process.execPath, [
     compiler, 'generate', 'lumen_v2.proto', '--timeout', '55s',

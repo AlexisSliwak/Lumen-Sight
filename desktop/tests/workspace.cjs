@@ -92,6 +92,13 @@ function installProbe() {
     async request({key, fields}) {
       log.push(key);
       if (key === 'start') return {...initial, page: {...signed, signedIn: false, actions: [login], navigation: []}};
+      if (key === 'account') return {...initial, page: {...signed, title: 'Account', signedIn: false,
+        actions: [login, {key: 'device', label: 'Use browser'}], navigation: []}};
+      if (key === 'device') return {...initial, page: {...signed, title: 'Approve this computer', signedIn: false,
+        description: 'Enter EXAMPLE-CODE at https://studio.invalid/device', navigation: [],
+        actions: [{key: 'deviceComplete', label: 'Finish sign-in'}]}};
+      if (key === 'deviceComplete') return {...initial, page: {...signed, failed: true, signedIn: false,
+        description: 'Still waiting for approval.', retry: {key: 'deviceComplete', label: 'Try again'}}};
       if (key === 'login') return {...initial, page: signed};
       if (key === 'homes') {
         if (!reads++) return {...initial, page: {...signed, title: 'Action needs attention', failed: true,
@@ -162,6 +169,18 @@ module.exports = async function workspace(probes) {
   const text = () => evaluate('document.querySelector(".scroll").innerText');
   const submit = () => click('dialog [type=submit]');
   const reviewed = () => visible('dialog[aria-label="Force off"]');
+  await visible('.login-row .plain');
+  await nav('Account');
+  await action('device');
+  await action('deviceComplete');
+  await visible('.banner [data-action=deviceComplete]');
+  assert.match(await text(), /Still waiting for approval/);
+  assert.match(await evaluate('document.querySelector(".sensitive").textContent'), /EXAMPLE-CODE/);
+  await click('.banner [data-action=deviceComplete]');
+  await until(async () => await count('deviceComplete') === 2, 'retry the original browser request');
+  assert.equal(await count('device'), 1);
+  assert.equal(await count('homes'), 0);
+  await nav('Workspace');
   await click('.login-row .plain');
   await visible('dialog form');
   await evaluate('document.querySelector("dialog [name=password]").value="fixture"');

@@ -616,6 +616,20 @@ function PeopleList({sections, focus, controller, readOnly, disabled}: {
 }) {
   // FlatList may unmount a filtered or offscreen row. Keep drafts with the property.
   const [drafts, updateDrafts] = useState(() => new Map<string, string>());
+  useEffect(() => {
+    // Once a reading matches an edit, follow later readings even if that row is hidden.
+    updateDrafts(previous => {
+      if (!previous.size) return previous;
+      let next: Map<string, string> | undefined;
+      for (const {id, count} of sections) {
+        const draft = previous.get(id);
+        if (!draft || !/^\d+$/.test(draft) || Number(draft) !== count) continue;
+        next ??= new Map(previous);
+        next.delete(id);
+      }
+      return next ?? previous;
+    });
+  }, [sections]);
   return <DeviceList entries={sections} focus={focus} flag={sectionFlag} search="Search sections"
     empty="No occupancy sections in this snapshot."
     renderItem={({item}) => <Occupancy

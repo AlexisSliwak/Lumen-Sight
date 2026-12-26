@@ -138,7 +138,7 @@ export class DesktopWorkspace {
   #accessLoss: ControlPlaneError | undefined;
   #restored = false;
   #snapshot: RuntimeSnapshot | undefined;
-  #device: DeviceAuthorization | undefined;
+  #device: {authorization: DeviceAuthorization; expiresAt: number} | undefined;
   #subscription: HomeLiveSubscription | undefined;
   #connection: HomeLiveConnectionState = 'stopped';
   #alert = '';
@@ -323,6 +323,19 @@ export class DesktopWorkspace {
         action('resetSession', 'Reset local session', {confirm:
           'Remove the unreadable login and local controller bindings on this computer? This cannot sign out the old session on the server.'})]});
     }
+    if (request?.key === 'deviceComplete' && this.#device) {
+      const temporary = !(error instanceof ControlPlaneError) || error.statusCode >= 500 ||
+        error.statusCode === 408 || error.statusCode === 429;
+      if (temporary && Date.now() < this.#device.expiresAt) {
+        // A retry keeps the original approval screen and never requests a second code.
+        const retry = action('deviceComplete', 'Try again');
+        const hint = error instanceof ControlPlaneError && error.code === 'device_login_timeout'
+          ? 'Still waiting for approval. Finish in your browser, then try again.'
+          : 'Could not confirm approval. Check your connection and try again with the same code.';
+        return {...this.#response({...view('Approval pending', hint, [retry, accountNav]), retry}), failed: true};
+      }
+      this.#device = undefined;
+    }
     const remoteLogout = error instanceof ControlPlaneError && error.code === 'logout_failed';
     const denied = error instanceof ControlPlaneError && [401, 403, 404].includes(error.statusCode);
     const retry = !denied && request && request.home === (this.#home?.id ?? '') && readOnly.has(request.key)
@@ -358,15 +371,19 @@ export class DesktopWorkspace {
             url.href.includes(authorization.deviceCode)) {
           throw new Error('The sign-in link points to another server. Check your server address.');
         }
-        this.#device = authorization;
+        this.#device = {authorization, expiresAt: Date.now() + authorization.expiresIn * 1000};
         (this.services.browse ?? openBrowser)(url.href);
         return view('Approve this computer', 'Enter ' + authorization.userCode + ' at ' + url.href +
           '. Only approve a request you started. Return here when the browser confirms.', [
           action('deviceComplete', 'Finish sign-in'), accountNav]);
       }
       case 'deviceComplete': {
-        if (!this.#device) throw new Error('Return to Account and request a fresh sign-in code.');
-        await client.pollDeviceLogin(this.#device, Math.min(10, this.#device.expiresIn));
+        const seconds = this.#device ? (this.#device.expiresAt - Date.now()) / 1000 : 0;
+        if (!this.#device || seconds <= 0) {
+          this.#device = undefined;
+          throw new Error('Return to Account and request a fresh sign-in code.');
+        }
+        await client.pollDeviceLogin(this.#device.authorization, Math.min(10, seconds));
         this.#device = undefined;
         this.#pauses.clear();
         this.#signedIn = true;

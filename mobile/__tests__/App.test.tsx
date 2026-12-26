@@ -786,6 +786,13 @@ test('reviewed occupancy is bounded, preserves the draft and rechecks the select
     await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
     expect(write).toHaveBeenCalledWith('a', 'occupancy', 'room', {count: 8});
     expect(text()).toContain('Queued correction for Study');
+    for (const count of [8, 9]) {
+      await act(async () => {
+        jest.mocked(watch).mock.lastCall?.[2]({...runtime, eventSequence: count, sections: [{...room, count}]});
+      });
+      expect(renderer.root.findByType(TextInput).props.value).toBe(String(count));
+    }
+    expect(write).toHaveBeenCalledTimes(1);
   } finally {
     dialog.mockRestore();
     await act(async () => { renderer.unmount(); });
@@ -1636,6 +1643,14 @@ test('a count draft belongs to the original section when filtering and sorting b
     await press('Show all');
     expect(field().props.value).toBe('7');
     expect(renderer.root.findByProps({accessibilityLabel:'Correct count for Bedroom'}).props.value).toBe('2');
+    await act(async () => { field().props.onChangeText('07'); });
+    await press('Show flagged only');
+    for (const count of [7, 8]) {
+      await act(async () => { jest.mocked(watch).mock.lastCall?.[2]({...runtime, eventSequence:count,
+        sections:[{...room, count}]}); });
+    }
+    await press('Show all');
+    expect(field().props.value).toBe('8');
     expect(write).not.toHaveBeenCalled();
   } finally { await act(async () => { renderer.unmount(); }); }
 });

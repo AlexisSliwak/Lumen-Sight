@@ -7,7 +7,7 @@ import {pipeline} from 'node:stream/promises';
 import {promisify} from 'node:util';
 import type {Channel} from '../../shared/preferences.js';
 import {
-  assetUrl, dataFormats, desktopPackageName, formatMarker, incompatibleBuild, latestRelease, releaseFailure,
+  assetUrl, dataFormats, desktopPackageName, formatMarker, incompatibleBuild, installerDownloadTimeoutMs, latestRelease, releaseFailure,
   releaseFrom, releaseHeaders, requireAsset, runningChannel, updateInfo,
   type Release, type ReleaseAsset, type UpdateInfo,
 } from '../../shared/releases.js';
@@ -246,7 +246,7 @@ async function checkedMetadata(offer: DesktopOffer, asset: ReleaseAsset, signal:
 
 async function download(release: Release, asset: ReleaseAsset, path: string, signal: AbortSignal,
   progress: (percent: number) => void, http: typeof fetch) {
-  const timeout = AbortSignal.any([signal, AbortSignal.timeout(15 * 60_000)]);
+  const timeout = AbortSignal.any([signal, AbortSignal.timeout(installerDownloadTimeoutMs)]);
   await pipeline(verifiedBytes(release, asset, timeout, http, progress),
     createWriteStream(path, {flags: 'wx', mode: 0o600}), {signal: timeout});
   signal.throwIfAborted();

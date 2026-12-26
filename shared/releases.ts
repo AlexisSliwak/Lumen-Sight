@@ -4,6 +4,7 @@ export const projectUrl = 'https://github.com/AlexisSliwak/Lumen-Sight';
 const api = 'https://api.github.com/repos/AlexisSliwak/Lumen-Sight/releases';
 export const releaseHeaders = {Accept: 'application/vnd.github+json', 'User-Agent': 'LumenSight-Updates'};
 export const releasesUrl = projectUrl + '/releases';
+export const installerDownloadTimeoutMs = 15 * 60_000;
 
 // Ship the highlights with the clients so reading them never needs network consent.
 export const notesVersion = '0.9.0';

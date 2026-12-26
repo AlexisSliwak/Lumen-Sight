@@ -58,6 +58,13 @@ export function nativeFixture() {
             .subarray(7)
             .toString('base64');
         if (operation === 'filesystem.mkdir') return null;
+        if (operation === 'filesystem.sealedDigest') {
+          const encoded = files.get(String(args.path));
+          if (!encoded) return null;
+          const raw = Buffer.from(encoded, 'base64');
+          if (raw.toString('base64') !== encoded) throw new Error('Invalid binary encoding.');
+          return createHash('sha256').update(raw).digest('hex');
+        }
         if (operation === 'filesystem.read')
           return files.get(String(args.path)) ?? null;
         if (operation === 'filesystem.write') {

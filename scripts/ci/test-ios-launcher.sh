@@ -38,10 +38,12 @@ pair=$(xcrun simctl list devices available --json | node -e '
 read -r model runtime <<< "$pair"
 device=$(xcrun simctl create LumenSight-Launcher "$model" "$runtime")
 trap 'xcrun simctl delete "$device"' EXIT
-xcodebuild -quiet -workspace ios/Runner.xcworkspace -scheme Runner \
-  -configuration Debug -sdk iphonesimulator -destination "platform=iOS Simulator,id=$device" \
-  -derivedDataPath ios/build CODE_SIGNING_ALLOWED=NO build
-bundle=ios/build/Build/Products/Debug-iphonesimulator/Runner.app
+# Give CocoaPods a fresh set of framework intermediates for the simulator SDK.
+derived=ios/build/launcher-simulator
+xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner \
+  -configuration Debug -destination "platform=iOS Simulator,id=$device" \
+  -derivedDataPath "$derived" ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO build
+bundle="$derived/Build/Products/Debug-iphonesimulator/Runner.app"
 xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$bundle"
 installed=$(xcrun simctl get_app_container "$device" dev.lumensight.mobile app)

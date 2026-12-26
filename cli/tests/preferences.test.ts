@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {mkdtemp, readFile, readdir, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, readFile, readdir, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test, type TestContext} from 'node:test';
@@ -170,8 +170,10 @@ test('both release channels deliver a verified installer for every supported des
   const dir = await folder(t);
   for (const channel of ['stable', 'nightly'] as const) {
     const version = channel === 'stable' ? stable : nightly;
-    for (const platform of ['win32', 'linux', 'darwin'] as const) for (const arch of ['x64', 'arm64'] as const) {
-      const kind = platform === 'win32' ? 'msi' : platform === 'linux' ? 'deb' : 'pkg';
+    const packages = [
+      ['win32', 'msi'], ['darwin', 'pkg'], ['linux', 'deb', 'ID=debian'], ['linux', 'rpm', 'ID=fedora'],
+    ] as const;
+    for (const [platform, kind, osRelease] of packages) for (const arch of ['x64', 'arm64'] as const) {
       const name = `LumenSight-${version}-${platform}-${arch}.${kind}`;
       const release = {tag_name: 'v' + version, draft: false, prerelease: channel === 'nightly',
         body: '<!-- lumensight-data desktop=1 mobile=3 -->\n\n## Changes\n\nRelease details',
@@ -185,9 +187,10 @@ test('both release channels deliver a verified installer for every supported des
         }
         assert.equal(String(url), 'https://github.com/AlexisSliwak/Lumen-Sight/releases/download/v' + version + '/' + name);
         return new Response(damage ? 'bad' : bytes);
-      });
+      }, osRelease);
       const offer = await source.check(channel === 'stable' ? nightly : stable, platform, arch);
       assert.ok(offer);
+      assert.equal(offer.artifact.kind, kind);
       assert.equal(offer.notes, 'Release details');
       assert.deepEqual(await readFile(await source.stage(offer, dir)), bytes);
       damage = true;
@@ -196,7 +199,38 @@ test('both release channels deliver a verified installer for every supported des
       await assert.rejects(source.check(channel === 'stable' ? nightly : stable, platform, arch), /saved data and drafts/);
     }
   }
-  assert.equal((await readdir(dir, {recursive: true})).filter(path => /\.(deb|rpm|pkg|msi)$/u.test(path)).length, 12);
+  assert.equal((await readdir(dir, {recursive: true})).filter(path => /\.(deb|rpm|pkg|msi)$/u.test(path)).length, 16);
+});
+
+test('a slow editor installer can make progress past four minutes but a stalled transfer still expires', async t => {
+  const dir = await folder(t);
+  const name = `LumenSight-${stable}-win32-x64.msi`;
+  let delay = 5 * 60_000;
+  const source = new GitHubUpdateSource('stable', async (url, options) => {
+    if (String(url).startsWith('https://api.github.com/')) {
+      return Response.json({tag_name: 'v' + stable, draft: false, prerelease: false,
+        body: '<!-- lumensight-data desktop=1 mobile=3 -->', target_commitish: 'a'.repeat(40),
+        assets: [{name, state: 'uploaded', digest: 'sha256:' + sha256, size: bytes.length}]});
+    }
+    return new Response(new ReadableStream({
+      start(controller) { controller.enqueue(bytes.subarray(0, 3)); },
+      pull(controller) {
+        t.mock.timers.tick(delay);
+        options?.signal?.throwIfAborted();
+        controller.enqueue(bytes.subarray(3));
+        controller.close();
+      },
+    }));
+  });
+  const offer = await source.check('0.9.0', 'win32', 'x64');
+  assert.ok(offer);
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const path = await source.stage(offer, dir);
+  assert.deepEqual(await readFile(path), bytes);
+  delay = 15 * 60_000;
+  await assert.rejects(source.stage(offer, dir), /verified/);
+  assert.deepEqual(await readdir(join(dir, stable)), [name]);
+  assert.deepEqual(await readFile(path), bytes);
 });
 
 test('a replaced release needs a new review before staging or handoff', async t => {
@@ -259,7 +293,7 @@ test('background downloads need their own permission, survive restart and never 
   assert.equal(opened.length, 0);
   await again.install(stable, true);
   await idle(again);
-  assert.deepEqual(opened, [cached]);
+  assert.deepEqual(opened, [await realpath(cached)]);
   await again.reset();
   assert.equal(again.downloads, false);
 });

@@ -22,6 +22,23 @@ class DurableStorageTest {
         storage.delete("capture-spool/next.enc")
         assertTrue(storage.list("capture-spool").isEmpty())
     }
+    @Test fun sealedDigestCoversPartialBlocksAndRejectsMissingEmptyOversizedOrEscapedFiles() {
+        val storage = DurableStorage(temporary.newFolder("storage"))
+        val path = "capture-spool/chunk.sealed"
+        assertNull(storage.sealedDigest(path))
+        storage.write(path, byteArrayOf())
+        assertNull(storage.sealedDigest(path))
+        for (size in listOf(1, 65536, 2 * 65536 + 9)) {
+            val bytes = ByteArray(size) { it.toByte() }
+            storage.write(path, bytes)
+            val expected = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+            assertEquals(expected.joinToString("") { "%02x".format(it) }, storage.sealedDigest(path))
+            assertArrayEquals(bytes, storage.read(path))
+        }
+        java.io.RandomAccessFile(storage.resolve(path), "rw").use { it.setLength(32L * 1024 * 1024 + 1) }
+        assertThrows(IllegalArgumentException::class.java) { storage.sealedDigest(path) }
+        assertThrows(IllegalArgumentException::class.java) { storage.sealedDigest("../outside") }
+    }
     @Test fun rejectsTraversalRootMutationAndAbsoluteSibling() {
         val root = temporary.newFolder("storage")
         val storage = DurableStorage(root)

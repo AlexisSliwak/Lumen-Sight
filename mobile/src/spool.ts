@@ -367,8 +367,9 @@ export class Spool {
     for (const p of records)
       for (const f of p.frames)
         for (const c of f.chunks) {
-          const sealed = await this.readEncoded(ROOT + c.file);
-          if (!sealed || (await hashEncoded(this.native, sealed)) !== c.sealed_sha256)
+          // Recovery only needs the digest. Leave ciphertext off the JS bridge.
+          const actual = await this.native.invoke('filesystem.sealedDigest', {path: ROOT + c.file});
+          if (actual !== c.sealed_sha256)
             throw new Error('Capture chunk missing or corrupt; recovery stopped.');
         }
     const names = list(
@@ -389,7 +390,10 @@ export class Spool {
       ...p, state: p.state === 'active' ? 'interrupted' : p.state,
     }));
     this.segments = loaded;
-    await this.persist();
+    if (root.schema === 2 || backup !== null || records.some(p => p.state === 'active'))
+      await this.persist();
+    if (root.schema === 3 && names.includes('spool.json.bak'))
+      await this.remove(MANIFEST + '.bak');
     const referenced = new Set([
       ...records.flatMap((p) => p.frames.flatMap((f) => f.chunks.map((c) => c.file))),
       ...[...this.segments.values()].map((segment) => segment.file),

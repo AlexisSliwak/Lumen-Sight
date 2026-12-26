@@ -2,7 +2,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {open, rename, rm} from 'node:fs/promises';
 import type {Channel} from '../../shared/preferences.js';
 import {
-  assetUrl, latestRelease, releaseFailure, releaseHeaders, requireAsset, updateInfo,
+  assetUrl, installerDownloadTimeoutMs, latestRelease, releaseFailure, releaseHeaders, requireAsset, updateInfo,
 } from '../../shared/releases.js';
 import {fetchBoundedBytes} from './bounded-http.js';
 import {preferredInstallerKinds, type SupportedArch, type SupportedPlatform} from './platform-paths.js';
@@ -12,11 +12,13 @@ import {prepareDestination, type StageProgress, type UpdateCandidate, type Updat
 export class GitHubUpdateSource implements UpdateSource {
   readonly #channel: Channel;
   readonly #http: typeof fetch;
+  readonly #osRelease: string | undefined;
   #offer: UpdateCandidate | undefined;
 
-  constructor(channel: Channel, http = fetch) {
+  constructor(channel: Channel, http = fetch, osRelease?: string) {
     this.#channel = channel;
     this.#http = http;
+    this.#osRelease = osRelease;
   }
 
   async check(installed: string, platform: SupportedPlatform, arch: SupportedArch, signal?: AbortSignal) {
@@ -29,7 +31,7 @@ export class GitHubUpdateSource implements UpdateSource {
       try { return JSON.parse(bytes.toString('utf8')) as unknown; }
       catch { throw new Error('The release list is incomplete. Try again later.'); }
     });
-    const kind = preferredInstallerKinds(platform)[0];
+    const kind = preferredInstallerKinds(platform, this.#osRelease)[0];
     if (!kind) throw new Error('No supported package manager. Check Releases for your system.');
     const name = `LumenSight-${release.version}-${platform}-${arch}.${kind}`;
     const asset = requireAsset(release, name);
@@ -48,7 +50,7 @@ export class GitHubUpdateSource implements UpdateSource {
     const installer = await prepareDestination(destination, candidate);
     const temporary = installer + '.' + randomUUID() + '.partial';
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), 240_000);
+    const timer = setTimeout(() => abort.abort(), installerDownloadTimeoutMs);
     try {
       const response = await this.#http(candidate.sourcePath, {
         signal: signal ? AbortSignal.any([signal, abort.signal]) : abort.signal, credentials: 'omit', headers: {'User-Agent': 'LumenSight-Updates'},

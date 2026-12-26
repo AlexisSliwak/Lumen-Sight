@@ -4,9 +4,11 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 
 /** Restricts callers to application data and acknowledges writes only after a synced atomic replacement. */
 internal class DurableStorage(root: File) {
+    private val maxFileBytes = 32 * 1024 * 1024
     private val root = root.canonicalFile.apply { check(isDirectory || mkdirs()) }
     fun resolve(path: String): File {
         val requested = File(path)
@@ -15,10 +17,28 @@ internal class DurableStorage(root: File) {
         return resolved
     }
     fun read(path: String): ByteArray? = resolve(path).let {
-        if (!it.exists()) null else { require(it.length() <= 32L * 1024 * 1024); it.readBytes() }
+        if (!it.exists()) null else { require(it.length() <= maxFileBytes); it.readBytes() }
+    }
+    fun sealedDigest(path: String): String? {
+        val file = resolve(path)
+        if (!file.exists()) return null
+        val digest = MessageDigest.getInstance("SHA-256")
+        val block = ByteArray(64 * 1024)
+        var total = 0
+        file.inputStream().use { input ->
+            while (true) {
+                val size = input.read(block)
+                if (size < 0) break
+                total += size
+                require(total <= maxFileBytes)
+                digest.update(block, 0, size)
+            }
+        }
+        if (total == 0) return null
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
     fun write(path: String, data: ByteArray) {
-        require(data.size <= 32 * 1024 * 1024)
+        require(data.size <= maxFileBytes)
         val target = resolve(path)
         val parent = requireNotNull(target.parentFile)
         check(parent.isDirectory || parent.mkdirs())
