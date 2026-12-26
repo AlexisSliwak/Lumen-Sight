@@ -17,6 +17,7 @@ import {ConstantRelativeDepth, FixtureDecoder, proceduralRgb} from './depth-fixt
 import {materializeActiveWorld, prepareActiveWorld} from '../services/active-world.js';
 import {CaptureSpool} from '../services/capture.js';
 import {
+  type RgbFallbackFrame,
   RgbOnlyDepthFallback,
 } from '../services/depth-anything.js';
 import {MappingReconstructionService} from '../services/reconstruction.js';
@@ -470,7 +471,8 @@ test(`a reconstruction ${failureStage} failure preserves the serving world, file
 });
 }
 
-test('scaled RGB fallback depth is the only monocular output handed to native reconstruction', async () => {
+for (const layout of ['original', 'offset view', 'truncated', 'wrong type']) {
+test(`scaled RGB fallback depth handed to native reconstruction (${layout})`, async t => {
   const directory = mkdtempSync(join(tmpdir(), 'lumen-reconstruction-'));
   const captures = new CaptureSpool(
     join(directory, 'captures.sqlite'),
@@ -518,6 +520,20 @@ test('scaled RGB fallback depth is the only monocular output handed to native re
       ], width, height),
       new ConstantRelativeDepth(width, height),
     );
+    if (layout !== 'original') {
+      const generate = fallback.reconstruct.bind(fallback);
+      t.mock.method(fallback, 'reconstruct', async (input: readonly RgbFallbackFrame[]) => {
+        const result = await generate(input);
+        return {...result, frames: result.frames.map(frame => {
+          const padded = new Float32Array(frame.depthMeters.length + 2).fill(-99);
+          const depthMeters = padded.subarray(1, -1);
+          depthMeters.set(frame.depthMeters);
+          depthMeters.set([1.25, -0, Number.NaN]);
+          if (layout === 'wrong type') return {...frame, depthMeters: new Float64Array(depthMeters)};
+          return {...frame, depthMeters: layout === 'truncated' ? depthMeters.subarray(1) : depthMeters};
+        })};
+      });
+    }
     const adapter = join(directory, 'fake-rgb-reconstruct.mjs');
     writeFileSync(
       adapter,
@@ -525,6 +541,13 @@ test('scaled RGB fallback depth is the only monocular output handed to native re
       const index = process.argv.indexOf("--frames");
       const manifest = readFileSync(process.argv[index + 1], "utf8");
       if (!manifest.includes(" 1 64 48 256 64 48 ")) process.exit(9);
+      if (${layout === 'offset view'}) {
+        for (const line of manifest.trim().split("\\n")) {
+          const bytes = readFileSync(JSON.parse(line.slice(line.indexOf('"'))));
+          if (bytes.length !== 64 * 48 * 4 || bytes.readFloatLE(0) !== 1.25 ||
+              !Object.is(bytes.readFloatLE(4), -0) || !Number.isNaN(bytes.readFloatLE(8))) process.exit(10);
+        }
+      }
       process.stdout.write(JSON.stringify({
         decision: "commit",
         world_revision: 3,
@@ -550,6 +573,12 @@ test('scaled RGB fallback depth is the only monocular output handed to native re
       'home-rgb-scaled',
       join(directory, 'home.lumenworld'),
     );
+    if (layout === 'truncated' || layout === 'wrong type') {
+      await assert.rejects(service.finish('home-rgb-scaled', 'capture-rgb-scaled'),
+        layout === 'truncated' ? /depth sample count/u : /Float32Array/u);
+      assert.equal(store.home('home-rgb-scaled')?.worldRevision, 2);
+      return;
+    }
     const result = await service.finish(
       'home-rgb-scaled',
       'capture-rgb-scaled',
@@ -563,6 +592,7 @@ test('scaled RGB fallback depth is the only monocular output handed to native re
     rmSync(directory, {recursive: true, force: true});
   }
 });
+}
 
 function rgbPayload(rgb: Buffer): Buffer {
   const payload = Buffer.alloc(8 + rgb.length);

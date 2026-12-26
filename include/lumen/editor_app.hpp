@@ -298,6 +298,7 @@ class EditorApplication {
 public:
     EditorApplication();
     explicit EditorApplication(SpatialWorld initialWorld);
+    ~EditorApplication();
 
     [[nodiscard]] EditorSession& session();
     [[nodiscard]] const EditorSession& session() const;
@@ -436,10 +437,8 @@ private:
     std::optional<std::size_t> cachedSelectedElement_;
     std::size_t cachedSelectedVertexCount_{};
     EditorSelectionMode cachedSelectionMode_{EditorSelectionMode::Object};
-    std::unique_ptr<SpatialEngine> lightingEngine_;
-    std::shared_ptr<const SpatialWorld> lightingWorld_;
-    bool simulateLighting_{};
-    std::int64_t lightingTimeNs_{-1};
+    struct LightingPreview;
+    std::unique_ptr<LightingPreview> lighting_;
     std::optional<EditorManagedTarget> managedTarget_;
     std::shared_ptr<const EditorLiveRuntimeSnapshot> liveRuntime_;
     std::optional<std::uint64_t> cloudSequence_;

@@ -621,5 +621,5 @@ A synthetic scenario never dispatches a hardware command.
   camera/fixture/section references, and undo the result deterministically.
 - Fixture mapping union: `scenarios/18_fixture_mapping_union.sim` preserves
   portable-engine compatibility for mappings declared from either side, OR
-  demand, and pending-off behavior when static relationships are compiled.
+  demand, reason changes without a command, and recovery at the off deadline.
   Managed activation continues to require reciprocal confirmed assignments.

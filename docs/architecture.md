@@ -66,9 +66,11 @@ World downloads select the snapshot digest after checking household access
 or the edge's credential, home binding and lease. Detail reads omit unrelated
 accounts, discovery results, retained history and authored worlds.
 Legacy replay copies only events newer than the supplied cursor.
-Shared wire conversion reuses field-name conversions within each message,
-with a 256-key cap. Arbitrary dictionary keys cannot accumulate across requests;
-output key ordering and collision behavior remain unchanged.
+The server converts response objects before JSON serialization. OpenAPI keeps
+its schema spelling and binary responses pass through unchanged. The edge
+and coordinator use the same JSON key converter. Within each message it
+remembers at most 256 field names while preserving output key order and
+collision behavior.
 
 ### Property edge
 
@@ -487,6 +489,13 @@ it sends `FRAME_PARTIAL` to a native oracle advertising `partial_frames`.
 Clear sight from a working camera still wins. Otherwise a missing camera,
 staggered sampling or a failed projection leaves sight uncertain.
 
+On each startup the edge checks the oracle's `PING` reply for
+`compact_frames: true`. With that capability it appends `COMPACT` after the
+observation count on `FRAME`, `FRAME_PARTIAL` and `FRAME_UNKNOWN`. The reply
+keeps the timestamp, occupancy, zones with sight, and checkpoint. The engine
+still processes every transition. Requests without the option also receive
+tracks, rejected observations, fixture states and commands.
+
 Unknown sight cannot start a lamp. A zone previously lit by sight waits for
 the longer of its off delay and a six-second uncertainty hold measured from
 the first loss. Repeated losses cannot extend that hold. A confirmed empty
@@ -507,6 +516,17 @@ session. The durable row, authority, lifecycle, revisions and event sequence
 must still match. Timing and sight evaluation continue on every tick.
 Fresh evidence, reconciliation and the transition to an empty checkpoint
 still persist. A failed write rolls back the frame before actuation.
+A Home Assistant report and its outbox event commit together. The edge
+settles pending command attribution only after that commit succeeds.
+A failed send schedules a retry before recording the unavailable status.
+If demand reversed, a late report of the earlier command still belongs to
+the controller, even when that status transaction failed. Returning to
+the previous target after a refused reversal restores any outstanding
+request for that target, even if the resend fails. A reconnect snapshot
+matching a refused command cannot cancel the retry while an earlier
+command may still arrive. Once the last outstanding report arrives,
+reconcile against the observed state and let the next manual change
+establish an external override.
 During long cloud outages, replaceable runtime telemetry retains the latest
 4,096 event-sequence window per home. Older telemetry recovers through current
 persisted snapshots; configuration events and world commits retain their journals.
@@ -521,13 +541,16 @@ event acknowledgements remove them from the durable outbox. The edge groups
 receipts for sent IDs arriving in the same event-loop turn into SQLite
 transactions of at most 128 IDs. Disconnect and shutdown commit any receipts
 already received; rows from a failed transaction remain available for replay.
-Native frames normally read occupancy for all included sections in one
-home-scoped query and load zones and fixtures once. Staging preserves the
-order of repeated changes to a section or zone. After a committed frame with
-no state changes or pending dispatch, the next identical input can reuse that
-work. The controller checks the home, source, session, authority and demand
-gates under the SQLite write lock. Connection write counts and the database
-data version detect intervening edits. Nested transactions disable reuse.
+Native frames read occupancy for the included sections in one home-scoped
+query and preserve the order of repeated changes to a section or zone.
+The edge reuses prepared statements on each SQLite connection. When only
+occupancy evidence advances, the edge can persist it and its events without
+reloading unchanged zones and fixtures. Reuse requires a committed frame,
+matching demand, home, source, session, authority and dispatch gates.
+Under the write lock the edge checks the database version and connection
+write count, accounting only for direct occupancy, event, acknowledgement
+and pruning writes. Trigger effects remain visible. A changed lighting row
+invalidates reuse even during occupancy staging. Nested transactions disable reuse.
 Sight and restart checkpoints follow their own rules on every frame.
 Camera processing reuses a verified home-scoped camera row only during
 synchronous work. It rechecks source and calibration after asynchronous work
@@ -626,7 +649,9 @@ The portable engine compiles fixture-zone relationships once for its immutable
 world, preserving deterministic zone order and OR demand. Runtime evaluation
 visits only each fixture's mapped zones. The first evaluation initializes all
 fixtures. A later individual report or mode change updates that fixture alone.
-Frames and deadlines still evaluate all fixtures, including shared-zone demand.
+Each frame evaluates every zone before settling deadlines at that timestamp.
+A transition or change of reason recomputes fixture demand, including shared
+zones. An unchanged active set and reasons need no fixture pass.
 The edge builds section, portal and zone lookups for each readiness check.
 The server indexes shared fixture assignments for the duration of a multi-light
 check. The desktop editor also checks zone membership once per assignment batch.
@@ -680,6 +705,9 @@ retains the pose or inference failure reason.
 Each prepared frame computes its texture statistic only when needed and caches
 it across pair comparisons, preserving Float32 values and accumulation order.
 Only decoded dimensions remain after preparation; unused RGB buffers are released.
+The adapter checks the sample count against the scaled depth dimensions
+before writing the exact Float32 range in little-endian order. On little-endian
+hosts it writes a view into the inference result, including any byte offset.
 
 The phone writes each frame to an encrypted durable spool before upload.
 `capture_id` identifies the pass, while every frame has a unique `frame_id` and
@@ -872,8 +900,20 @@ Command dispatch takes one repository-owned projection of the requested edges'
 lease data and matching pending commands. It preserves command order and checks
 the current lease before sending, without cloning unrelated property histories.
 An already dispatched command holds its place until receipt without another
-copy of its payload. Partial telemetry updates share unchanged immutable
-catalogs. Explicit empty inventories still reconcile missing devices.
+copy of its payload. For immutable journals and private loads from the
+current store, dispatch remembers pending commands as it scans. An idle
+edge can then skip previously scanned history. Other adapters may retain
+mutable references and require a fresh scan. The current home, connection
+and lease are checked each time. Partial telemetry updates share unchanged
+immutable catalogs. Explicit empty inventories still reconcile missing devices.
+The in-memory store can retain verified immutable commits and skips
+unchanged loads by version. Commands and replica refreshes reuse verified
+rows across history and catalog updates. At startup the built-in PostgreSQL
+reader freezes its private snapshot by collection and by home. Later
+refreshes parse and freeze only changed JSON records before sharing them.
+Public loads remain independent writable copies. Session and
+authenticator replacement deadlines are rechecked before an unchanged
+authorization list can be reused.
 General repository reads retain their isolated snapshot contract.
 Each notification refreshes persisted state and rechecks authorization before
 sending. An authorized duplicate Protobuf event can be dropped without
@@ -962,7 +1002,9 @@ local copy and never publishes it. Undo and redo stay in the running editor.
 Dirty state and rendering caches compare immutable world snapshots because
 revision numbers can recur after undo and branching. Metadata edits preserve
 preview history only when voxel storage, entities and surfaces are unchanged.
-Backward seeks replay the required ticks. A saved snapshot
+Playback retains validated paths with their immutable source. Backward seeks
+discard prior observations and deadlines, reuse the unchanged visibility
+geometry and obstacle index, and replay the required ticks. A saved snapshot
 becomes clean again when restored. Zone output is active only in On or
 Pending Off; Pending On can carry a reason without an active output.
 Selection-mode changes also invalidate scene geometry, so inspector controls
@@ -978,14 +1020,18 @@ The storage lock protects the encoding and each save checks the destination
 on disk. Switching layouts releases the buffer once any in-flight save finishes.
 Voxel geometry shares the editable cube topology and a fixed palette of
 face and edge colors. An empty component selection skips mesh traversal.
+Read-only selection and snapping borrow authored topology or use implicit
+box corners. Transforms still edit independent geometry.
 Live zone matching merges sorted ID views with the authored map while
 preserving the order of the live labels. The simulation advances in fixed
 steps independently of presentation. A hidden editor still processes events,
 checkpoints and playback while avoiding continuous rendering.
 Showing all hidden objects removes their visibility labels in one transaction,
 so one undo restores the hidden set and only one world snapshot is retained.
-Selection pivot calculation evaluates each entity mesh once per call, preserving
-preview geometry, playback poses, and the original vertex summation order.
+Selection pivot calculation evaluates only requested vertices, once per
+entity pose, preserving preview overrides and the vertex summation order.
+Each picking or overlay pass computes its camera basis and focal length
+once for the current viewport.
 
 Scene picking evaluates animated entities at the current playback time while
 retaining immutable voxel and surface queries, including during paused seeks.
@@ -998,9 +1044,11 @@ mesh topology or entity metadata; arithmetic, convergence checks, and final
 target verification remain unchanged.
 Both renderer backends consume camera-relative scene geometry. Edited simple
 concave mesh faces are triangulated within their authored contour, and shared
-triangle edges contribute opacity once in the portable rasterizer. Picking and
-ground placement use the same camera-space near/far planes as rendering,
-including oblique rays; clip-plane changes invalidate the scene cache.
+triangle edges contribute opacity once in the portable rasterizer. The
+rasterizer tests depth before shading, reuses flat colors and writes opaque
+pixels directly. Picking and ground placement use the same camera-space
+near/far planes as rendering, including oblique rays. Clip-plane changes
+invalidate the scene cache.
 Vulkan draws solid voxels and outlines from eight camera-space corners and
 packed colors per cell, with one shared index table. Transparent faces stay
 in the globally sorted draw. An entirely transparent grid uses the ordinary

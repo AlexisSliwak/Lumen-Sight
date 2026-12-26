@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {ActivationReadinessError, LightTopologyError, type EdgeRuntime} from '../runtime.js';
+import {toWire} from '../generated/wire.js';
 import {parseCalibrationOptions} from '../calibration-options.js';
 import type {DiscoveredCamera, EdgeHome} from '../types.js';
 import type {PreparedWorldActivation} from './active-world.js';
@@ -528,18 +529,4 @@ function enumValue<const T extends string>(
   const result = stringValue(value, key);
   if (!allowed.includes(result as T)) throw new Error(`${key} is invalid.`);
   return result as T;
-}
-
-function snakeKey(value: string): string {
-  return value.replace(/[A-Z]/gu, (letter) => `_${letter.toLowerCase()}`);
-}
-
-function toWire(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(toWire);
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, child]) => [snakeKey(key), toWire(child)]),
-    );
-  }
-  return value;
 }

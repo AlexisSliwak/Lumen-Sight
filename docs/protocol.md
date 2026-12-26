@@ -14,8 +14,10 @@ The authoritative interfaces are:
 Protocol transport is an adapter concern. Protobuf, Fastify, WebSocket, Redis,
 and network libraries are not dependencies of `lumen_core`.
 
-After changing `protocol/lumen_v2.proto`, run `pnpm run protocol:generate` from
-the repository root. The script runs the lockfile-pinned Buf CLI with the local
+After changing `protocol/lumen_v2.proto` or `shared/wire.ts`, run
+`pnpm run protocol:generate` from the repository root. The script copies the
+shared JSON converter to `edge/generated/wire.ts` for standalone edge builds.
+It runs the lockfile-pinned Buf CLI with the local
 `ts-proto` plugin and `oneof=unions-value,useExactTypes=false`. It updates
 `edge/generated/lumen_v2.ts` and `mobile/src/generated/lumen_v2.ts`. The shared
 Node entry point re-exports the edge binding so standalone edge builds and

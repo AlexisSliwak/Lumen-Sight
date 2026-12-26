@@ -35,14 +35,19 @@ public:
         activationReasons() const;
 
 private:
+    friend class SpatialEngine;
     struct ZoneState {
+        Millis onDelayMs;
+        Millis offDelayMs;
         LightState state{LightState::Off};
         Millis deadlineMs{};
         Millis ordinaryOffMs{};
         ActivationReason reason{ActivationReason::None};
+
+        void observe(Millis timeMs, std::optional<ActivationReason> demand,
+                     double offDelayMultiplier, std::optional<Millis> uncertainHold);
     };
 
-    std::map<std::string, Zone> zones_;
     std::map<std::string, ZoneState> state_;
 
     [[nodiscard]] std::vector<LightCommand> advance(Millis timeMs, bool inclusive);
@@ -52,7 +57,15 @@ class SpatialEngine {
 public:
     SpatialEngine(World world, EngineConfig config = {});
 
+    // Start a new timeline in the current world, including its active obstacles.
+    // Discard prior evidence, overrides, reports and deadlines.
+    void resetTimeline();
     [[nodiscard]] FrameResult processFrame(
+        Millis timeMs, const std::vector<Observation>& observations,
+        FrameCoverage coverage = FrameCoverage::Complete);
+    // Apply all decisions and return the occupancy used to evaluate them.
+    // Callers can read the live state without copying full frame diagnostics.
+    std::map<std::string, SectionOccupancy> processFrameInPlace(
         Millis timeMs, const std::vector<Observation>& observations,
         FrameCoverage coverage = FrameCoverage::Complete);
     [[nodiscard]] FrameResult reevaluate(Millis timeMs);
@@ -86,7 +99,7 @@ public:
     [[nodiscard]] const std::vector<VisibilityCorridor>& corridors() const { return corridors_; }
     [[nodiscard]] const std::set<std::string>& visibleZones() const { return visibleZones_; }
     [[nodiscard]] const ZoneSight& sight(const std::string& zoneId) const {
-        return zoneSight_.at(zoneId);
+        return zoneViews_.at(zoneId).sight;
     }
     [[nodiscard]] const std::set<std::string>& occupiedZones() const {
         return occupiedZones_;
@@ -121,10 +134,13 @@ private:
     std::vector<Track> tracks_;
     std::vector<VisibilityCorridor> corridors_;
     std::set<std::string> visibleZones_;
-    std::map<std::string, ZoneSight> zoneSight_;
+    struct ZoneView {
+        ZoneSight sight;
+        double lastOffMultiplier{1.0};
+    };
+    std::map<std::string, ZoneView> zoneViews_;
     FrameCoverage coverage_{FrameCoverage::Complete};
     std::set<std::string> occupiedZones_;
-    std::map<std::string, double> lastOffMultipliers_;
     std::map<std::string, FixtureRuntimeState> fixtureStates_;
     bool fixtureRuntimeInitialized_{};
     // Topology is immutable for this engine. Preserve mappings declared on
@@ -187,7 +203,7 @@ private:
         std::array<VisibilityCorridor, 2>& corridors) const;
     [[nodiscard]] std::vector<Track> fuse(
         const std::vector<Observation>& observations,
-        std::vector<RejectedObservation>& rejected);
+        std::vector<RejectedObservation>* rejected);
     [[nodiscard]] std::vector<TrackTransition> associateTemporally(
         Millis timeMs, std::vector<Track>& tracks);
     [[nodiscard]] std::string sectionAt(const Vec3& point) const;
@@ -198,6 +214,7 @@ private:
         const TrackTransition& transition,
         const Portal& portal);
     void ageOccupancy(Millis timeMs);
+    void initializeFixtures();
     void updateFixtureRuntime(FixtureRuntimeState* changed = nullptr);
     void applyFixtureDemand(const LightFixture& fixture, FixtureRuntimeState& runtime) const;
     [[nodiscard]] ZoneSight zoneSightFrom(
@@ -208,7 +225,12 @@ private:
         const Vec3& start, const Vec3& end, double errorM,
         bool legacy, const Obstacle* ignored = nullptr) const;
     [[nodiscard]] bool withinGaze(const Track& track, const Vec3& target) const;
-    [[nodiscard]] FrameResult evaluate(Millis timeMs);
+    [[nodiscard]] std::map<std::string, SectionOccupancy> applyFrame(
+        Millis timeMs, const std::vector<Observation>& observations,
+        FrameCoverage coverage, FrameResult* result);
+    [[nodiscard]] std::map<std::string, SectionOccupancy> evaluate(
+        Millis timeMs, std::vector<LightCommand> elapsed, FrameResult* result);
+    void snapshotFrame(Millis timeMs, FrameResult& result) const;
 };
 
 [[nodiscard]] std::string renderAscii(

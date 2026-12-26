@@ -45,6 +45,12 @@ try {
     const target = `${out}/lumen_v2.ts`;
     return {target, output: await readFile(join(temporary, target), 'utf8')};
   }));
+  // The standalone edge image builds only its own TypeScript root.
+  outputs.push({
+    target: 'edge/generated/wire.ts',
+    output: '// Generated from shared/wire.ts by pnpm run protocol:generate.\n' +
+      await readFile(join(root, 'shared/wire.ts'), 'utf8'),
+  });
   const stale = [];
   for (const {target, output} of outputs) {
     const path = join(root, target);

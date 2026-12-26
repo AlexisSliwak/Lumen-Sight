@@ -238,6 +238,39 @@ async function applicationWithRepository(
   return {app, repository};
 }
 
+test('HTTP conversion preserves nested JSON data, errors and non-JSON responses', async () => {
+  const app = await application();
+  const record: unknown = JSON.parse(
+    '{"someKey":1,"some_key":2,"__proto__":{"homeId":"h"},"constructor":3}',
+  );
+  const bytes = Buffer.from([0, 255, 128, 1]);
+  app.get('/test-json', async () => ({
+    relatedLights: [record, record], absentValue: undefined, observedAt: new Date(0),
+    lastState: {lightId: 7, light_id: undefined, zoneId: undefined, homeId: 9, zone_id: 1},
+  }));
+  app.get('/test-raw', async (_request, reply) => {
+    reply.type('application/octet-stream');
+    return bytes;
+  });
+  app.get('/test-html', async (_request, reply) => {
+    reply.type('text/html');
+    return '<p>homeId</p>';
+  });
+
+  const response = await app.inject({url: '/test-json'});
+  assert.equal(response.statusCode, 200);
+  const expected: unknown = JSON.parse('{"some_key":2,"__proto__":{"home_id":"h"},"constructor":3}');
+  assert.equal(response.body, JSON.stringify({
+    related_lights: [expected, expected], observed_at: '1970-01-01T00:00:00.000Z',
+    last_state: {light_id: 7, home_id: 9, zone_id: 1},
+  }));
+  assert.deepEqual((await app.inject({url: '/test-raw'})).rawPayload, bytes);
+  assert.equal((await app.inject({url: '/test-html'})).body, '<p>homeId</p>');
+  const rejected = await app.inject({url: '/api/v2/homes/foreign/runtime'});
+  assert.equal(rejected.statusCode, 401);
+  assert.equal(typeof rejected.json<{error: {request_id: string}}>().error.request_id, 'string');
+});
+
 test('malformed, oversized and unsupported request bodies retain their client error status', async () => {
   const app = await application();
   for (const [contentType, payload, expected] of [

@@ -132,7 +132,7 @@ interface StableFrame {
   readonly authority: number;
   readonly awaiting: boolean;
   readonly version: FrameVersion;
-  readonly occupancy: readonly EdgeOccupancy[];
+  readonly occupancy: readonly EdgeOccupancy[] | undefined;
   readonly demands: readonly ZoneDemand[];
   readonly heldOnly: ReadonlySet<string>;
 }
@@ -167,6 +167,8 @@ interface PendingLightCommand {
   readonly desiredOn: boolean;
   superseded: number;
   retryDue: boolean;
+  // At least one send for this target may still produce a physical report.
+  awaitingReport: boolean;
 }
 
 function lightTopology(bindings: WorldBindings | undefined) {
@@ -1271,21 +1273,27 @@ export class EdgeRuntime {
       const {worldRevision} = this.#requiredHome(homeId);
       const authority = this.authorityGeneration;
       const before = this.#store.frameVersion();
-      const reuse = last && before && last.homeId === homeId && last.session === session &&
+      const sameContext = last && before && last.homeId === homeId && last.session === session &&
         last.authority === authority && last.source === source && last.awaiting === awaiting &&
-        last.version.external === before.external && last.version.writes === before.writes &&
-        (!dispatch || last.heldOnly === this.#heldOnly.get(homeId)) &&
-        occupancy.length === last.occupancy.length && demands.length === last.demands.length &&
-        last.occupancy.every((section, i) => sameOccupancy(section, occupancy[i])) &&
-        last.demands.every((demand, i) => sameDemand(demand, demands[i]));
-      if (!reuse && occupancy.length > 0) {
+        last.version.external === before.external && last.version.demandWrites === before.demandWrites &&
+        (!dispatch || last.heldOnly === this.#heldOnly.get(homeId));
+      const reuseOccupancy = sameContext && last.version.writes === before.writes &&
+        occupancy.length === last.occupancy?.length &&
+        last.occupancy.every((section, i) => sameOccupancy(section, occupancy[i]));
+      const stageOccupancy = !reuseOccupancy && occupancy.length > 0;
+      if (stageOccupancy) {
         const previous = this.#store.occupancyBySection(homeId, occupancy.map((section) => section.sectionId));
         for (const section of occupancy) {
           this.#stageOccupancy(section, previous.get(section.sectionId));
           previous.set(section.sectionId, section);
         }
       }
-      const updated = reuse ? {lights: [], heldOnly: last.heldOnly}
+      // A new evidence time writes occupancy and its event, but a trigger
+      // might also have changed a zone or fixture during those writes.
+      const reuseDemand = sameContext && demands.length === last.demands.length &&
+        last.demands.every((demand, i) => sameDemand(demand, demands[i])) &&
+        (!stageOccupancy || this.#store.frameVersion()?.demandWrites === before.demandWrites);
+      const updated = reuseDemand ? {lights: [], heldOnly: last.heldOnly}
         : this.#stageZoneDemand(homeId, demands, freshEvidence);
       const capturedAtMs = source === 'missing' ? emptyCheckpointTime(checkpoint) : undefined;
       let idle: IdleCheckpoint | undefined;
@@ -1307,18 +1315,18 @@ export class EdgeRuntime {
           idle = {home, authority, session, capturedAtMs, savedAtUnixMs, body};
         }
       }
-      // A no-op stage can be repeated only if the single checkpoint upsert
-      // (when needed) was the entire write set. This excludes duplicate rows
-      // that changed state during a batch, even if the final values agree.
+      // Remember only stages with no changes of their own. Repeated IDs can
+      // transition twice in one batch even when the final values agree.
       const version = this.#store.frameVersion();
       const writes = idle && idle === prior ? 0 : 1;
       let stable: StableFrame | undefined;
-      if (before && version && version.writes === before.writes + writes &&
+      if (before && version && version.demandWrites === before.demandWrites + writes &&
           (!dispatch || !updated.lights.length) && !this.#stopped) {
-        stable = reuse ? {...last, version} : {
+        stable = {
           homeId, source, session, authority, awaiting, version, heldOnly: updated.heldOnly,
-          occupancy: occupancy.map(section => ({...section})),
-          demands: demands.map(({sight: _sight, ...demand}) => demand),
+          occupancy: version.writes !== before.writes + writes ? undefined :
+            reuseOccupancy ? last.occupancy : occupancy.map(section => ({...section})),
+          demands: reuseDemand ? last.demands : demands.map(({sight: _sight, ...demand}) => demand),
         };
       }
       return {updated, idle, stable, worldRevision};
@@ -1339,7 +1347,7 @@ export class EdgeRuntime {
     demands: readonly ZoneDemand[],
   ): Promise<readonly EdgeLight[]> {
     this.#requiredHome(homeId);
-    const frame = this.#stageZoneDemand(homeId, demands, true);
+    const frame = this.#store.transaction(() => this.#stageZoneDemand(homeId, demands, true));
     this.#dispatchZoneDemand(homeId, frame);
     return frame.lights;
   }
@@ -1431,7 +1439,8 @@ export class EdgeRuntime {
 
   checkpointOccupancy(value: EdgeOccupancy): EdgeOccupancy {
     this.#requiredHome(value.homeId);
-    return this.#stageOccupancy(value, this.#store.sectionOccupancy(value.homeId, value.sectionId));
+    return this.#store.transaction(() =>
+      this.#stageOccupancy(value, this.#store.sectionOccupancy(value.homeId, value.sectionId)));
   }
 
   #stageOccupancy(value: EdgeOccupancy, previous: EdgeOccupancy | undefined): EdgeOccupancy {
@@ -1508,19 +1517,12 @@ export class EdgeRuntime {
       const pending = this.#pendingCommands.get(state.entityId);
       const actualOn = state.reportedState === 'on';
       const known = state.connected && (state.reportedState === 'on' || state.reportedState === 'off');
-      const commanded = pending !== undefined && known &&
-        (actualOn === pending.desiredOn || pending.superseded > 0);
-      if (commanded) {
-        // ON/OFF/ON can all precede the first ON event. Count superseded
-        // transitions without queuing reports. An authoritative readback can
-        // settle the target even when HA coalesced the intervening events.
-        if (actualOn === pending.desiredOn && (readback || pending.superseded < 2)) {
-          this.#clearRetry(state.entityId);
-        } else {
-          pending.superseded -= 1;
-        }
-      }
-
+      const atTarget = actualOn === pending?.desiredOn;
+      // A refused reversal leaves only older requests. The most recent one
+      // is for the opposite state, so a stale target value proves nothing.
+      const commanded = pending !== undefined && known && (atTarget
+        ? pending.awaitingReport || pending.superseded >= 2
+        : pending.superseded > 0);
       const external =
         light.managed &&
         light.overrideMode === 'auto' &&
@@ -1542,9 +1544,21 @@ export class EdgeRuntime {
           : {}),
         observedAt: state.observedAt,
       };
-      if (external) this.#clearRetry(state.entityId);
-      this.#store.upsertLight(updated);
-      this.#event(home.id, 'light_runtime', updated);
+      this.#persistLightReport(updated);
+      if (commanded) {
+        // ON/OFF/ON can all precede the first ON event. Count superseded
+        // transitions without queuing reports. An authoritative readback can
+        // settle the target even when HA coalesced the intervening events.
+        if (atTarget && pending.awaitingReport && (readback || pending.superseded < 2)) {
+          this.#clearRetry(state.entityId);
+        } else {
+          pending.superseded -= 1;
+          // The refused target still needs its retry, but owns no report.
+          if (!pending.awaitingReport && !pending.superseded) this.#pendingCommands.delete(state.entityId);
+        }
+      } else if (external) {
+        this.#clearRetry(state.entityId);
+      }
       if (updated.managed) {
         await this.#core?.reported(
           this.#authoredFixtureId(updated),
@@ -1554,6 +1568,14 @@ export class EdgeRuntime {
         );
       }
     }
+  }
+
+  #persistLightReport(light: EdgeLight): void {
+    // Settle pending commands only after both the observation and its event commit.
+    this.#store.transaction(() => {
+      this.#store.upsertLight(light);
+      this.#event(light.homeId, 'light_runtime', light);
+    });
   }
 
   async reconcileLights(): Promise<void> {
@@ -1792,15 +1814,30 @@ export class EdgeRuntime {
       (light.reportedState === 'on' && light.desiredOn) ||
       (light.reportedState === 'off' && !light.desiredOn)
     )) {
+      if (this.#commandAttempts.has(light.entityId)) this.#clearRetry(light.entityId);
       return;
     }
     if (!this.#homeAssistant?.connected) return;
     if (pending && !reversed && !pending.retryDue) return;
-    if (reversed) this.#clearRetry(light.entityId);
-    const command = {
+    let superseded = pending?.superseded ?? 0;
+    let earlierRequest = pending?.awaitingReport ?? false;
+    if (reversed) {
+      this.#clearRetry(light.entityId);
+      // Returning after a refused reversal restores the previous request.
+      // A failed resend must not erase its outstanding physical report.
+      earlierRequest = !pending.awaitingReport && superseded > 0;
+      superseded = pending.awaitingReport ? superseded + 1 : Math.max(0, superseded - 1);
+    } else if (this.#retryTimers.has(light.entityId)) {
+      // A reconnect can resend before the old backoff expires. Retire its
+      // deadline before awaiting HA so it cannot start another send.
+      clearTimeout(this.#retryTimers.get(light.entityId));
+      this.#retryTimers.delete(light.entityId);
+    }
+    const command: PendingLightCommand = {
       desiredOn: light.desiredOn,
-      superseded: (pending?.superseded ?? 0) + Number(reversed),
+      superseded,
       retryDue: false,
+      awaitingReport: true,
     };
     this.#pendingCommands.set(light.entityId, command);
     try {
@@ -1811,18 +1848,24 @@ export class EdgeRuntime {
       this.#retryLight(light, true);
     } catch (error) {
       if (this.#pendingCommands.get(light.entityId) !== command) return;
-      this.#pendingCommands.delete(light.entityId);
       const current = this.#store.light(homeId, lightId);
       if (!current || current.entityId !== light.entityId ||
-          current.desiredOn !== light.desiredOn || current.overrideMode === 'external_override') return;
+          current.desiredOn !== light.desiredOn || current.overrideMode === 'external_override') {
+        this.#clearRetry(light.entityId);
+        return;
+      }
+      // An earlier command may still take effect. Its pre-reversal report
+      // cannot confirm this target, even if the unavailable write rolls back.
+      command.awaitingReport = earlierRequest;
+      if (!earlierRequest && !command.superseded) this.#pendingCommands.delete(light.entityId);
       const unavailable: EdgeLight = {
         ...current,
         connected: false,
         reportedState: 'unavailable',
       };
-      this.#store.upsertLight(unavailable);
-      this.#event(light.homeId, 'light_runtime', unavailable);
+      // Schedule the retry before the fallible status transaction.
       this.#retryLight(light, false);
+      this.#persistLightReport(unavailable);
     }
   }
 

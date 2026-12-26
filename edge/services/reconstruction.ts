@@ -10,6 +10,7 @@ import {
   rm,
   writeFile,
 } from 'node:fs/promises';
+import {endianness} from 'node:os';
 import {relative, resolve, sep} from 'node:path';
 import {create as createTar} from 'tar';
 import {RevisionConflictError} from '../runtime.js';
@@ -585,13 +586,19 @@ export class MappingReconstructionService implements CaptureProcessor {
       fallbackInput,
     );
     for (const frame of fallback.frames) {
-      const depthStride = frame.depthWidth * 4;
-      const depthBytes = Buffer.allocUnsafe(
-        depthStride * frame.depthHeight,
-      );
-      for (let index = 0; index < frame.depthMeters.length; index += 1) {
-        depthBytes.writeFloatLE(frame.depthMeters[index]!, index * 4);
+      const width = positiveInteger(frame.depthWidth, 'depth_width');
+      const height = positiveInteger(frame.depthHeight, 'depth_height');
+      const samples = frame.depthMeters;
+      if (!(samples instanceof Float32Array)) {
+        throw new Error('Fallback depth samples must be a Float32Array.');
       }
+      if (samples.length !== width * height) {
+        throw new Error('Fallback depth sample count does not match its dimensions.');
+      }
+      // The fallback owns each Float32Array until the awaited write completes.
+      // Only a big-endian host needs a copy to convert to the native file format.
+      const view = Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength);
+      const depthBytes = endianness() === 'LE' ? view : Buffer.from(view).swap32();
       const depthPath = resolve(
         directory,
         `${String(frame.frameSequence).padStart(8, '0')}-${frame.frameId}.depth`,
@@ -600,9 +607,9 @@ export class MappingReconstructionService implements CaptureProcessor {
       records.push(frameRecord({
         timestamp: frame.timestampNs,
         confidence: frame.poseConfidence,
-        depthWidth: frame.depthWidth,
-        depthHeight: frame.depthHeight,
-        depthStride,
+        depthWidth: width,
+        depthHeight: height,
+        depthStride: width * Float32Array.BYTES_PER_ELEMENT,
         rgbWidth: frame.rgbWidth,
         rgbHeight: frame.rgbHeight,
         cameraIntrinsics: frame.intrinsicsColumnMajor,

@@ -52,6 +52,7 @@ interface CoreReply {
   readonly message?: string;
   readonly eye_observation_version?: number;
   readonly partial_frames?: boolean;
+  readonly compact_frames?: boolean;
 }
 
 type Pending = {
@@ -94,6 +95,7 @@ export class NativeCoreOracle implements CoreObservationSink, CoreControlPort {
   #hasStarted = false;
   #eyeObservations = false;
   #partialFrames = false;
+  #compactFrames = false;
   #restartAttempts = 0;
   #restartAfterMs = 0;
 
@@ -173,6 +175,7 @@ export class NativeCoreOracle implements CoreObservationSink, CoreControlPort {
       if (ready.type !== 'ok') throw new Error('Native core did not acknowledge readiness.');
       this.#eyeObservations = ready.eye_observation_version === 1;
       this.#partialFrames = ready.partial_frames === true;
+      this.#compactFrames = ready.compact_frames === true;
       await this.#restore();
       if (this.#process !== child || this.#stopped) throw new Error('Native core stopped during startup.');
     } catch (error) {
@@ -216,7 +219,8 @@ export class NativeCoreOracle implements CoreObservationSink, CoreControlPort {
     if (frame.coverage === 'partial' && !frame.observations.length) throw new Error('Partial frames require observations.');
     const command = frame.coverage === 'missing' ? 'FRAME_UNKNOWN' :
       frame.coverage === 'partial' ? 'FRAME_PARTIAL' : 'FRAME';
-    const lines = [`${command} ${frame.monotonicMs} ${frame.observations.length}`];
+    const format = this.#compactFrames ? ' COMPACT' : '';
+    const lines = [`${command} ${frame.monotonicMs} ${frame.observations.length}${format}`];
     for (const observation of frame.observations) {
       const sight = observation.sight;
       lines.push([

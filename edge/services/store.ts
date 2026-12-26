@@ -75,6 +75,7 @@ export interface HomeCatalogCheckpoint {
 
 export interface FrameVersion {
   readonly writes: number;
+  readonly demandWrites: number;
   readonly external: number;
 }
 
@@ -90,9 +91,67 @@ function integer(value: unknown): number {
   return Number(value ?? 0);
 }
 
+function prepareRuntimeStatements(db: DatabaseSync) {
+  const catalog = (table: 'cameras' | 'lights' | 'zones') => ({
+    put: db.prepare(`
+      INSERT INTO ${table}(home_id, id, body) VALUES (?, ?, ?)
+      ON CONFLICT(home_id, id) DO UPDATE SET body=excluded.body
+    `),
+    one: db.prepare(`SELECT body FROM ${table} WHERE home_id=? AND id=?`),
+    list: db.prepare(`SELECT body FROM ${table} WHERE home_id=? ORDER BY id`),
+  });
+  return {
+    cameras: catalog('cameras'),
+    lights: catalog('lights'),
+    zones: catalog('zones'),
+    home: db.prepare(`
+      SELECT id, name, lifecycle, world_revision, config_revision, event_sequence
+      FROM homes WHERE id=?
+    `),
+    homes: db.prepare(`
+      SELECT id, name, lifecycle, world_revision, config_revision, event_sequence
+      FROM homes ORDER BY name COLLATE NOCASE, id
+    `),
+    lightByEntity: db.prepare(`
+      SELECT body FROM lights
+      WHERE home_id=? AND json_extract(body, '$.entityId')=?
+      ORDER BY id LIMIT 1
+    `),
+    version: db.prepare(
+      'SELECT total_changes() AS writes, data_version AS external FROM pragma_data_version'),
+    checkpoint: db.prepare(`
+      INSERT INTO core_checkpoints(home_id, body, saved_at_unix_ms)
+      VALUES (?, ?, ?)
+      ON CONFLICT(home_id) DO UPDATE SET
+        body=excluded.body, saved_at_unix_ms=excluded.saved_at_unix_ms
+    `),
+    matchesCheckpoint: db.prepare(
+      'SELECT 1 FROM core_checkpoints WHERE home_id=? AND body=? AND saved_at_unix_ms=?'),
+    occupancy: db.prepare(`
+      INSERT INTO occupancy(home_id, section_id, body) VALUES (?, ?, ?)
+      ON CONFLICT(home_id, section_id) DO UPDATE SET body=excluded.body
+    `),
+    sections: db.prepare(`
+      SELECT body FROM occupancy WHERE home_id=? AND section_id IN (SELECT value FROM json_each(?))
+    `),
+    nextEvent: db.prepare(
+      'UPDATE homes SET event_sequence=event_sequence+1 WHERE id=? RETURNING event_sequence'),
+    append: db.prepare(`
+      INSERT INTO outbox(home_id, sequence, kind, payload, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `),
+    prune: db.prepare(`DELETE FROM outbox
+      WHERE home_id=? AND sequence<=? AND ${runtimeOutboxPredicate}
+    `),
+    acknowledge: db.prepare('DELETE FROM outbox WHERE id=?'),
+  };
+}
+
 export class EdgeStore {
   readonly #database: DatabaseSync;
-  readonly #frameVersion;
+  readonly #runtime;
+  #outboxWrites = 0;
+  #occupancyWrites = 0;
   readonly #worldOperations = new Map<string, Promise<void>>();
   readonly #inFlightCommands = new Map<
     string, {readonly requestDigest: string; readonly result: Promise<unknown>}
@@ -108,8 +167,7 @@ export class EdgeStore {
     this.#database = new DatabaseSync(absolute);
     this.#database.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
     this.#migrate();
-    this.#frameVersion = this.#database.prepare(
-      'SELECT total_changes() AS writes, data_version AS external FROM pragma_data_version');
+    this.#runtime = prepareRuntimeStatements(this.#database);
     this.transaction(() => {
       for (const home of this.listHomes()) this.#pruneRuntimeEvents(home.id, home.eventSequence);
     });
@@ -332,9 +390,13 @@ export class EdgeStore {
   // still be rolled back by its caller, so it cannot establish a reusable frame.
   frameVersion(): FrameVersion | undefined {
     if (this.#transactionDepth !== 1) return;
-    const row = this.#frameVersion.get();
+    const row = this.#runtime.version.get();
     if (typeof row?.writes !== 'number' || typeof row.external !== 'number') return;
-    return {writes: row.writes, external: row.external};
+    // Subtract only direct event/sequence writes and (for lighting) occupancy
+    // upserts. Trigger effects remain visible. Like total_changes(), the
+    // counters include completed statements even when later rolled back.
+    const writes = row.writes - this.#outboxWrites;
+    return {writes, demandWrites: writes - this.#occupancyWrites, external: row.external};
   }
 
   upsertHome(home: EdgeHome): void {
@@ -358,10 +420,7 @@ export class EdgeStore {
   }
 
   listHomes(): EdgeHome[] {
-    return this.#database.prepare(`
-      SELECT id, name, lifecycle, world_revision, config_revision, event_sequence
-      FROM homes ORDER BY name COLLATE NOCASE, id
-    `).all().map((row) => ({
+    return this.#runtime.homes.all().map((row) => ({
       id: text(row.id),
       name: text(row.name),
       lifecycle: text(row.lifecycle) as EdgeHome['lifecycle'],
@@ -372,10 +431,7 @@ export class EdgeStore {
   }
 
   home(homeId: string): EdgeHome | undefined {
-    const row = this.#database.prepare(`
-      SELECT id, name, lifecycle, world_revision, config_revision, event_sequence
-      FROM homes WHERE id=?
-    `).get(homeId);
+    const row = this.#runtime.home.get(homeId);
     return row
       ? {
           id: text(row.id),
@@ -437,20 +493,13 @@ export class EdgeStore {
     savedAtUnixMs = Date.now(),
   ): string {
     const body = JSON.stringify(checkpoint);
-    this.#database.prepare(`
-      INSERT INTO core_checkpoints(home_id, body, saved_at_unix_ms)
-      VALUES (?, ?, ?)
-      ON CONFLICT(home_id) DO UPDATE SET
-        body=excluded.body,
-        saved_at_unix_ms=excluded.saved_at_unix_ms
-    `).run(homeId, body, savedAtUnixMs);
+    const saved = this.#runtime.checkpoint.run(homeId, body, savedAtUnixMs);
+    if (Number(saved.changes) !== 1) throw new Error('Native checkpoint was not persisted.');
     return body;
   }
 
   matchesCoreCheckpoint(homeId: string, body: string, savedAtUnixMs: number): boolean {
-    return this.#database.prepare(`
-      SELECT 1 FROM core_checkpoints WHERE home_id=? AND body=? AND saved_at_unix_ms=?
-    `).get(homeId, body, savedAtUnixMs) !== undefined;
+    return this.#runtime.matchesCheckpoint.get(homeId, body, savedAtUnixMs) !== undefined;
   }
 
   coreCheckpoint(homeId: string): {
@@ -481,11 +530,7 @@ export class EdgeStore {
   }
 
   lightByEntity(homeId: string, entityId: string): EdgeLight | undefined {
-    const row = this.#database.prepare(`
-      SELECT body FROM lights
-      WHERE home_id=? AND json_extract(body, '$.entityId')=?
-      ORDER BY id LIMIT 1
-    `).get(homeId, entityId);
+    const row = this.#runtime.lightByEntity.get(homeId, entityId);
     return row ? JSON.parse(text(row.body)) as EdgeLight : undefined;
   }
 
@@ -496,14 +541,10 @@ export class EdgeStore {
   }
 
   upsertOccupancy(occupancy: EdgeOccupancy): void {
-    this.#database.prepare(`
-      INSERT INTO occupancy(home_id, section_id, body) VALUES (?, ?, ?)
-      ON CONFLICT(home_id, section_id) DO UPDATE SET body=excluded.body
-    `).run(
-      occupancy.homeId,
-      occupancy.sectionId,
-      JSON.stringify(occupancy),
-    );
+    const result = this.#runtime.occupancy.run(
+      occupancy.homeId, occupancy.sectionId, JSON.stringify(occupancy));
+    if (Number(result.changes) !== 1) throw new Error('Section occupancy was not persisted.');
+    this.#occupancyWrites += 1;
   }
 
   occupancy(homeId: string): EdgeOccupancy[] {
@@ -513,9 +554,7 @@ export class EdgeStore {
   }
 
   occupancyBySection(homeId: string, sectionIds: readonly string[]): Map<string, EdgeOccupancy> {
-    const rows = this.#database.prepare(`
-      SELECT body FROM occupancy WHERE home_id=? AND section_id IN (SELECT value FROM json_each(?))
-    `).all(homeId, JSON.stringify(sectionIds));
+    const rows = this.#runtime.sections.all(homeId, JSON.stringify(sectionIds));
     const result = new Map<string, EdgeOccupancy>();
     for (const row of rows) {
       const section = JSON.parse(text(row.body)) as EdgeOccupancy;
@@ -562,17 +601,14 @@ export class EdgeStore {
 
   appendEvent(homeId: string, kind: string, value: unknown, now = Date.now()): OutboxEvent {
     return this.transaction(() => {
-      const home = this.home(homeId);
-      if (!home) throw new Error(`Unknown home: ${homeId}`);
-      const sequence = home.eventSequence + 1;
-      this.#database.prepare(
-        'UPDATE homes SET event_sequence=? WHERE id=?',
-      ).run(sequence, homeId);
+      const row = this.#runtime.nextEvent.get(homeId);
+      if (!row) throw new Error(`Unknown home: ${homeId}`);
+      this.#outboxWrites += 1;
+      const sequence = integer(row.event_sequence);
       const payload = JSON.stringify(value);
-      const inserted = this.#database.prepare(`
-        INSERT INTO outbox(home_id, sequence, kind, payload, created_at)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(homeId, sequence, kind, payload, now);
+      const inserted = this.#runtime.append.run(homeId, sequence, kind, payload, now);
+      if (Number(inserted.changes) !== 1) throw new Error('Outbox event was not persisted.');
+      this.#outboxWrites += 1;
       this.#pruneRuntimeEvents(homeId, sequence);
       return {
         id: Number(inserted.lastInsertRowid),
@@ -603,16 +639,16 @@ export class EdgeStore {
     if (sequence <= runtimeOutboxWindow) return;
     // Keep sequence gaps: the existing cloud protocol requests a complete
     // snapshot instead of mistaking compacted telemetry for contiguous history.
-    this.#database.prepare(`DELETE FROM outbox
-      WHERE home_id=? AND sequence<=? AND ${runtimeOutboxPredicate}
-    `).run(homeId, sequence - runtimeOutboxWindow);
+    const removed = this.#runtime.prune.run(homeId, sequence - runtimeOutboxWindow);
+    this.#outboxWrites += Number(removed.changes);
   }
 
   acknowledgeEvents(ids: readonly number[]): void {
     if (ids.length === 0) return;
-    const remove = this.#database.prepare('DELETE FROM outbox WHERE id=?');
     this.transaction(() => {
-      for (const id of ids) remove.run(id);
+      for (const id of ids) {
+        this.#outboxWrites += Number(this.#runtime.acknowledge.run(id).changes);
+      }
     });
   }
 
@@ -1094,10 +1130,8 @@ export class EdgeStore {
     id: string,
     value: unknown,
   ): void {
-    this.#database.prepare(`
-      INSERT INTO ${table}(home_id, id, body) VALUES (?, ?, ?)
-      ON CONFLICT(home_id, id) DO UPDATE SET body=excluded.body
-    `).run(homeId, id, JSON.stringify(value));
+    const saved = this.#runtime[table].put.run(homeId, id, JSON.stringify(value));
+    if (Number(saved.changes) !== 1) throw new Error(`Row in ${table} was not persisted.`);
   }
 
   #jsonRow<T>(
@@ -1105,9 +1139,7 @@ export class EdgeStore {
     homeId: string,
     id: string,
   ): T | undefined {
-    const row = this.#database.prepare(
-      `SELECT body FROM ${table} WHERE home_id=? AND id=?`,
-    ).get(homeId, id);
+    const row = this.#runtime[table].one.get(homeId, id);
     return row ? JSON.parse(text(row.body)) as T : undefined;
   }
 
@@ -1115,9 +1147,7 @@ export class EdgeStore {
     table: 'cameras' | 'lights' | 'zones',
     homeId: string,
   ): T[] {
-    return this.#database.prepare(
-      `SELECT body FROM ${table} WHERE home_id=? ORDER BY id`,
-    ).all(homeId).map((row) => JSON.parse(text(row.body)) as T);
+    return this.#runtime[table].list.all(homeId).map((row) => JSON.parse(text(row.body)) as T);
   }
 }
 

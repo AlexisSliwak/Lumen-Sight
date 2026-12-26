@@ -95,15 +95,58 @@ Aabb boundsForVertices(const std::vector<Vec3>& vertices) {
     return {minimum, maximum};
 }
 
+namespace {
+
+[[nodiscard]] Vec3 boxCorner(const Aabb& bounds, std::size_t corner) {
+    return {
+        (corner & 1) != 0 ? bounds.max.x : bounds.min.x,
+        (corner & 2) != 0 ? bounds.max.y : bounds.min.y,
+        (corner & 4) != 0 ? bounds.max.z : bounds.min.z,
+    };
+}
+
+[[nodiscard]] EditorDerivedSelection deriveSelection(
+    std::size_t vertexCount, const auto& edges, const auto& faces,
+    const std::vector<std::uint16_t>& selectedVertices) {
+    if (selectedVertices.empty()) return {};
+    std::vector<bool> selected(vertexCount, false);
+    for (const std::uint16_t vertex : selectedVertices) {
+        if (vertex < selected.size()) selected[vertex] = true;
+    }
+
+    EditorDerivedSelection result;
+    if (selectedVertices.size() == vertexCount) result.edges.reserve(edges.size());
+    for (std::size_t index = 0; index < edges.size(); ++index) {
+        const auto& edge = edges[index];
+        if (edge[0] < selected.size()
+            && edge[1] < selected.size()
+            && selected[edge[0]]
+            && selected[edge[1]]) {
+            result.edges.push_back(index);
+        }
+    }
+
+    if (selectedVertices.size() == vertexCount) result.faces.reserve(faces.size());
+    for (std::size_t index = 0; index < faces.size(); ++index) {
+        const auto& face = faces[index];
+        if (face.size() < 3) continue;
+        const bool boundarySelected = std::all_of(
+            face.begin(), face.end(),
+            [&](std::uint16_t vertex) {
+                return vertex < selected.size() && selected[vertex];
+            });
+        if (boundarySelected) result.faces.push_back(index);
+    }
+    return result;
+}
+
+} // namespace
+
 EditorMesh boxMesh(const Aabb& bounds) {
     EditorMesh mesh;
     mesh.vertices.reserve(8);
-    for (int corner = 0; corner < 8; ++corner) {
-        mesh.vertices.push_back({
-            (corner & 1) != 0 ? bounds.max.x : bounds.min.x,
-            (corner & 2) != 0 ? bounds.max.y : bounds.min.y,
-            (corner & 4) != 0 ? bounds.max.z : bounds.min.z,
-        });
+    for (std::size_t corner = 0; corner < 8; ++corner) {
+        mesh.vertices.push_back(boxCorner(bounds, corner));
     }
     mesh.edges.assign(detail::boxEdges.begin(), detail::boxEdges.end());
     mesh.faces.reserve(detail::boxFaces.size());
@@ -116,36 +159,7 @@ EditorMesh boxMesh(const Aabb& bounds) {
 EditorDerivedSelection deriveMeshSelection(
     const EditorMesh& mesh,
     const std::vector<std::uint16_t>& selectedVertices) {
-    if (selectedVertices.empty()) return {};
-    std::vector<bool> selected(mesh.vertices.size(), false);
-    for (const std::uint16_t vertex : selectedVertices) {
-        if (vertex < selected.size()) selected[vertex] = true;
-    }
-
-    EditorDerivedSelection result;
-    result.edges.reserve(mesh.edges.size());
-    for (std::size_t index = 0; index < mesh.edges.size(); ++index) {
-        const auto& edge = mesh.edges[index];
-        if (edge[0] < selected.size()
-            && edge[1] < selected.size()
-            && selected[edge[0]]
-            && selected[edge[1]]) {
-            result.edges.push_back(index);
-        }
-    }
-
-    result.faces.reserve(mesh.faces.size());
-    for (std::size_t index = 0; index < mesh.faces.size(); ++index) {
-        const std::vector<std::uint16_t>& face = mesh.faces[index];
-        if (face.size() < 3) continue;
-        const bool boundarySelected = std::all_of(
-            face.begin(), face.end(),
-            [&](std::uint16_t vertex) {
-                return vertex < selected.size() && selected[vertex];
-            });
-        if (boundarySelected) result.faces.push_back(index);
-    }
-    return result;
+    return deriveSelection(mesh.vertices.size(), mesh.edges, mesh.faces, selectedVertices);
 }
 
 EditorPathPlot buildEditorPathPlot(
@@ -886,40 +900,44 @@ namespace {
     return entity.controlVertices.empty() ? 8U : entity.controlVertices.size();
 }
 
+[[nodiscard]] Vec3 editableVertex(const SpatialEntity& entity, std::size_t index) {
+    return entity.controlVertices.empty()
+        ? boxCorner(entity.closedBounds, index) : entity.controlVertices[index];
+}
+
 [[nodiscard]] std::vector<std::uint16_t> verticesForElement(
     const SpatialEntity& entity,
     EditorSelectionMode mode,
     std::size_t elementIndex) {
-    const EditorMesh mesh = editableMesh(entity);
+    const auto count = editableVertexCount(entity);
     std::vector<std::uint16_t> vertices;
+    const auto copyElement = [&](const auto& elements, const char* message) {
+        if (elementIndex >= elements.size()) throw std::out_of_range(message);
+        const auto& element = elements[elementIndex];
+        vertices.assign(element.begin(), element.end());
+    };
     if (mode == EditorSelectionMode::Object) {
-        if (mesh.vertices.size()
+        if (count
             > static_cast<std::size_t>(
                 std::numeric_limits<std::uint16_t>::max()) + 1U) {
             throw std::length_error("Editable mesh vertex limit reached");
         }
-        vertices.reserve(mesh.vertices.size());
-        for (std::size_t index = 0;
-             index < mesh.vertices.size(); ++index) {
+        vertices.reserve(count);
+        for (std::size_t index = 0; index < count; ++index) {
             vertices.push_back(static_cast<std::uint16_t>(index));
         }
+        return vertices;
     } else if (mode == EditorSelectionMode::Vertex) {
-        if (elementIndex >= mesh.vertices.size()) {
+        if (elementIndex >= count) {
             throw std::out_of_range("Unknown editable vertex");
         }
-        vertices.push_back(static_cast<std::uint16_t>(elementIndex));
+        return {static_cast<std::uint16_t>(elementIndex)};
     } else if (mode == EditorSelectionMode::Edge) {
-        if (elementIndex >= mesh.edges.size()) {
-            throw std::out_of_range("Unknown editable edge");
-        }
-        vertices.assign(
-            mesh.edges[elementIndex].begin(),
-            mesh.edges[elementIndex].end());
+        if (entity.controlVertices.empty()) copyElement(detail::boxEdges, "Unknown editable edge");
+        else copyElement(entity.controlEdges, "Unknown editable edge");
     } else {
-        if (elementIndex >= mesh.faces.size()) {
-            throw std::out_of_range("Unknown editable face");
-        }
-        vertices = mesh.faces[elementIndex];
+        if (entity.controlVertices.empty()) copyElement(detail::boxFaces, "Unknown editable face");
+        else copyElement(entity.controlFaces, "Unknown editable face");
     }
     std::sort(vertices.begin(), vertices.end());
     vertices.erase(std::unique(vertices.begin(), vertices.end()), vertices.end());
@@ -1172,30 +1190,49 @@ struct CurrentEntityTransform {
     return result;
 }
 
+// One pose per entity. Sparse selections can evaluate just the requested corners.
+struct EvaluatedVertices {
+    const SpatialEntity& entity;
+    CurrentEntityTransform transform;
+    std::optional<Vec3> translation;
+
+    EvaluatedVertices(const SpatialEntity& source, std::int64_t playbackTimeNs)
+        : entity(source), transform(currentEntityTransform(source)) {
+        if (entity.kind == EntityKind::Person) {
+            const Aabb current = entity.currentBounds();
+            const Vec3 anchor{current.center().x, current.min.y, current.center().z};
+            translation = evaluatePersonPose(entity, playbackTimeNs).position - anchor;
+        }
+    }
+
+    [[nodiscard]] Vec3 operator[](std::size_t index) const {
+        const auto point = entityPointToCurrent(transform, editableVertex(entity, index));
+        return translation ? point + *translation : point;
+    }
+};
+
 } // namespace
+
+std::vector<Vec3> evaluatedEntityVertices(
+    const SpatialEntity& entity,
+    std::int64_t playbackTimeNs) {
+    const EvaluatedVertices evaluated(entity, playbackTimeNs);
+    const auto count = editableVertexCount(entity);
+    std::vector<Vec3> vertices;
+    vertices.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        vertices.push_back(evaluated[index]);
+    }
+    return vertices;
+}
 
 EditorMesh evaluatedEntityMesh(
     const SpatialEntity& entity,
     std::int64_t playbackTimeNs) {
     EditorMesh mesh = editableMesh(entity);
-    const CurrentEntityTransform transform =
-        currentEntityTransform(entity);
-    for (Vec3& vertex : mesh.vertices) {
-        vertex = entityPointToCurrent(transform, vertex);
-    }
-    if (entity.kind == EntityKind::Person) {
-        const Aabb current = entity.currentBounds();
-        const Vec3 baseAnchor{
-            current.center().x,
-            current.min.y,
-            current.center().z,
-        };
-        const Vec3 translation =
-            evaluatePersonPose(entity, playbackTimeNs).position
-            - baseAnchor;
-        for (Vec3& vertex : mesh.vertices) {
-            vertex = vertex + translation;
-        }
+    const EvaluatedVertices evaluated(entity, playbackTimeNs);
+    for (std::size_t index = 0; index < mesh.vertices.size(); ++index) {
+        mesh.vertices[index] = evaluated[index];
     }
     return mesh;
 }
@@ -1207,27 +1244,32 @@ std::optional<Vec3> selectedEditorVertexPivot(
     const std::map<std::string, EditorMesh>& previewMeshes) {
     Vec3 total{};
     std::size_t count{};
-    EditorMesh evaluated;
-    const EditorMesh* mesh = nullptr;
+    std::optional<EvaluatedVertices> evaluated;
+    const EditorMesh* preview = nullptr;
     const std::string* previousId = nullptr;
-    // The set orders by entity ID, so only one evaluated mesh is needed.
+    // The set groups references by entity and fixes the summation order.
     for (const EditorVertexRef& reference : selected) {
         if (!previousId || *previousId != reference.entityId) {
             previousId = &reference.entityId;
-            mesh = nullptr;
-            if (const auto preview = previewMeshes.find(reference.entityId);
-                preview != previewMeshes.end()) {
-                mesh = &preview->second;
+            evaluated.reset();
+            preview = nullptr;
+            if (const auto found = previewMeshes.find(reference.entityId);
+                found != previewMeshes.end()) {
+                preview = &found->second;
             } else if (const auto entity = world.entities.find(reference.entityId);
                        entity != world.entities.end()) {
-                evaluated = evaluatedEntityMesh(entity->second, playbackTimeNs);
-                mesh = &evaluated;
+                evaluated.emplace(entity->second, playbackTimeNs);
             }
         }
-        if (mesh && reference.vertexIndex < mesh->vertices.size()) {
-            total = total + mesh->vertices[reference.vertexIndex];
-            ++count;
+        const auto index = reference.vertexIndex;
+        if (preview && index < preview->vertices.size()) {
+            total = total + preview->vertices[index];
+        } else if (evaluated && index < editableVertexCount(evaluated->entity)) {
+            total = total + (*evaluated)[index];
+        } else {
+            continue;
         }
+        ++count;
     }
     return count == 0 ? std::nullopt
                       : std::optional<Vec3>{total / static_cast<double>(count)};
@@ -1618,7 +1660,7 @@ void EditorSession::reconcileSelection() {
     status_.selectedVertices.clear();
     status_.selectedEdges.clear();
     status_.selectedFaces.clear();
-    if (status_.selection) {
+    if (status_.selection && !status_.selectedVertexRefs.empty()) {
         for (const EditorVertexRef& reference : status_.selectedVertexRefs) {
             if (reference.entityId == *status_.selection) {
                 status_.selectedVertices.push_back(reference.vertexIndex);
@@ -1627,9 +1669,11 @@ void EditorSession::reconcileSelection() {
         const auto selectedEntity =
             snapshot.world->entities.find(*status_.selection);
         if (selectedEntity != snapshot.world->entities.end()) {
-            EditorDerivedSelection derived = deriveMeshSelection(
-                editableMesh(selectedEntity->second),
-                status_.selectedVertices);
+            const auto& entity = selectedEntity->second;
+            auto derived = entity.controlVertices.empty()
+                ? deriveSelection(8, detail::boxEdges, detail::boxFaces, status_.selectedVertices)
+                : deriveSelection(entity.controlVertices.size(), entity.controlEdges,
+                                  entity.controlFaces, status_.selectedVertices);
             status_.selectedEdges = std::move(derived.edges);
             status_.selectedFaces = std::move(derived.faces);
         }
@@ -1735,9 +1779,7 @@ void EditorSession::applyCurrentSpaceTransform(
     for (const EditorVertexRef& reference : vertices) {
         const SpatialEntity& entity =
             snapshot.world->entities.at(reference.entityId);
-        const Vec3 vertex = entity.controlVertices.empty()
-            ? boxMesh(entity.closedBounds).vertices.at(reference.vertexIndex)
-            : entity.controlVertices.at(reference.vertexIndex);
+        const Vec3 vertex = editableVertex(entity, reference.vertexIndex);
         targetsByEntity[reference.entityId][reference.vertexIndex] =
             transform(entityPointToCurrent(
                 entity, vertex));
@@ -2156,19 +2198,17 @@ void EditorSession::snapStoredSelection(
     if (to == snapshot.world->entities.end()) {
         throw std::out_of_range("Unknown snap target vertex");
     }
-    const EditorMesh fromMesh = editableMesh(from->second);
-    const EditorMesh toMesh = editableMesh(to->second);
-    if (fromVertexIndex >= fromMesh.vertices.size()) {
+    if (fromVertexIndex >= editableVertexCount(from->second)) {
         throw std::out_of_range("Unknown snap source vertex");
     }
-    if (toVertexIndex >= toMesh.vertices.size()) {
+    if (toVertexIndex >= editableVertexCount(to->second)) {
         throw std::out_of_range("Unknown snap target vertex");
     }
     Vec3 translation =
         entityPointToCurrent(
-            to->second, toMesh.vertices[toVertexIndex])
+            to->second, editableVertex(to->second, toVertexIndex))
         - entityPointToCurrent(
-            from->second, fromMesh.vertices[fromVertexIndex]);
+            from->second, editableVertex(from->second, fromVertexIndex));
     if (!status_.snapAxes[0]) translation.x = 0.0;
     if (!status_.snapAxes[1]) translation.y = 0.0;
     if (!status_.snapAxes[2]) translation.z = 0.0;

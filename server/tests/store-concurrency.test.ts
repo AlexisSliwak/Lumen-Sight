@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type {LightRuntimeState, ZoneRuntimeState} from '../../shared/contracts.js';
 import {
   ControlRepository,
   MemoryStatePersistence,
@@ -87,6 +88,469 @@ test('full repository reads still isolate callback changes and returned referenc
   });
   result.length = 0;
   assert.equal(repository.read((state) => state.households.length), 1);
+});
+
+test('retained command drafts and shallow-frozen input cannot modify committed memory snapshots', async () => {
+  const persistence = new MemoryStatePersistence();
+  const repository = new ControlRepository(persistence);
+  await repository.initialize();
+  const nested = {name: 'committed'};
+  const retained = await repository.mutateCommand(undefined, state => {
+    state.audit.push({id: 'entry', actorId: 'actor', householdId: null, homeId: null,
+      action: 'test', occurredAt: '', metadata: Object.freeze({nested})});
+    return state.audit;
+  });
+  assert.throws(() => retained.pop(), TypeError);
+  assert.throws(() => { nested.name = 'outside'; }, TypeError);
+  await assert.rejects(repository.mutateCommand(undefined, state => {
+    state.audit.length = 0;
+    throw new Error('cancel');
+  }), /cancel/u);
+  const saved = await persistence.load();
+  assert.ok(saved);
+  assert.deepEqual(saved.state.audit[0]?.metadata, {nested: {name: 'committed'}});
+  saved.state.audit.pop();
+  assert.equal(repository.read(state => state.audit.length), 1);
+  assert.equal((await persistence.load())?.state.audit.length, 1);
+
+  const direct = emptyControlState();
+  const mutable = {id: 'direct', name: 'Original', createdAt: ''};
+  direct.households.push(mutable);
+  Object.freeze(direct);
+  await persistence.save(direct, saved.version);
+  mutable.name = 'Changed';
+  direct.households.length = 0;
+  await repository.refresh();
+  assert.equal(repository.read(state => state.households[0]?.name), 'Original');
+});
+
+test('memory snapshots exclude hidden and symbol-keyed aliases like structuredClone', async () => {
+  const repository = new ControlRepository();
+  await repository.initialize();
+  const hidden = {name: 'private'};
+  const key = Symbol('extra');
+  const metadata = Object.defineProperty({label: 'visible', [key]: hidden}, 'extra', {value: hidden});
+  await repository.mutate(state => {
+    state.audit.push({id: 'event', actorId: 'actor', householdId: null, homeId: null,
+      action: 'test', occurredAt: '', metadata});
+  });
+  hidden.name = 'changed';
+  const check = (value: unknown) => {
+    assert.ok(value && typeof value === 'object');
+    assert.deepEqual(Reflect.ownKeys(value), ['label']);
+  };
+  repository.project(undefined, state => check(state.audit[0]?.metadata));
+  await repository.mutateCommand(undefined, state => check(state.audit[0]?.metadata));
+  assert.deepEqual(repository.read(state => state.audit[0]?.metadata), {label: 'visible'});
+});
+
+async function checkSnapshotIsolation(persistence: StatePersistence) {
+  const repository = new ControlRepository(persistence);
+  await repository.initialize();
+  const recorded = new Date('2026-01-01T00:00:00Z');
+  const bytes = new Uint8Array([1, 2]);
+  const expected = structuredClone({recorded, bytes});
+  await repository.mutate(state => {
+    state.audit.push({id: 'event', actorId: 'actor', householdId: null, homeId: null,
+      action: 'test', occurredAt: '', metadata: {recorded, bytes}});
+  });
+  recorded.setUTCFullYear(2030);
+  bytes.fill(255);
+  const change = (metadata: unknown) => {
+    assert.ok(metadata && typeof metadata === 'object' && 'recorded' in metadata &&
+      metadata.recorded instanceof Date && 'bytes' in metadata && metadata.bytes instanceof Uint8Array);
+    metadata.recorded.setUTCFullYear(2031);
+    metadata.bytes.fill(0);
+  };
+  repository.project(undefined, state => change(state.audit[0]?.metadata));
+  const replica = new ControlRepository(persistence);
+  await replica.initialize();
+  replica.project(undefined, state => change(state.audit[0]?.metadata));
+  assert.deepEqual(replica.read(state => state.audit[0]?.metadata), expected);
+  await assert.rejects(repository.mutateCommand(undefined, state => {
+    change(state.audit[0]?.metadata);
+    throw new Error('abort');
+  }), /abort/u);
+  assert.deepEqual(repository.read(state => state.audit[0]?.metadata), expected);
+  await repository.mutateCommand(undefined, state => { state.households.push({id: 'h', name: 'H', createdAt: ''}); });
+  assert.deepEqual((await persistence.load())?.state.audit[0]?.metadata, expected);
+  await repository.close();
+}
+
+test('memory commits detach mutable built-ins from callbacks and later operations', () =>
+  checkSnapshotIsolation(new MemoryStatePersistence()));
+
+test('incremental stores also detach mutable built-ins from the committed refresh base', () => {
+  const backing = new MemoryStatePersistence();
+  return checkSnapshotIsolation({
+    initialize: () => backing.initialize(),
+    load: version => backing.load(version),
+    changes: version => backing.changes(version),
+    save: (state, version) => backing.save(state, version),
+    ready: () => backing.ready(),
+    close: () => backing.close(),
+  });
+});
+
+test('warm refresh isolates new journal rows from a frozen incremental snapshot', async () => {
+  const recorded = new Date('2026-01-01T00:00:00Z');
+  const metadata = Object.defineProperty({recorded, [Symbol('extra')]: 1}, 'hidden', {value: 'private'});
+  const row = {id: 'entry', actorId: 'actor', householdId: null, homeId: null,
+    action: 'test', occurredAt: '', metadata};
+  const repository = new ControlRepository({
+    async initialize() {},
+    async load() { return undefined; },
+    async changes(version, base) {
+      if (version > 0) return undefined;
+      const audit = [...base.audit, row];
+      Object.freeze(audit);
+      return {state: Object.freeze({...base, audit}), version: 1};
+    },
+    async save() { throw new Error('read only'); },
+    async ready() { return true; },
+    async close() {},
+  });
+  await repository.initialize();
+  assert.equal(repository.project(undefined, state => state.audit.length), 0);
+  await repository.refresh();
+  repository.project(undefined, state => {
+    const value = state.audit[0]?.metadata;
+    assert.ok(value && typeof value === 'object' && 'recorded' in value && value.recorded instanceof Date);
+    assert.deepEqual(Reflect.ownKeys(value), ['recorded']);
+    value.recorded.setUTCFullYear(2031);
+  });
+  assert.equal(recorded.getUTCFullYear(), 2026);
+  assert.deepEqual(repository.read(state => state.audit[0]?.metadata), {recorded});
+  await repository.close();
+});
+
+test('consecutive replica refreshes isolate each appended row across scoped reads', async () => {
+  const entries = ['first', 'second'].map(id => ({id, actorId: 'actor', householdId: null,
+    homeId: null, action: id, occurredAt: '', metadata: null}));
+  const repository = new ControlRepository({
+    async initialize() {},
+    async load() { return undefined; },
+    async changes(version, base) {
+      const row = entries[version];
+      return row ? {state: {...base, audit: [...base.audit, row]}, version: version + 1} : undefined;
+    },
+    async save() { throw new Error('read only'); },
+    async ready() { return true; },
+    async close() {},
+  });
+  await repository.initialize();
+  assert.equal(repository.project(undefined, state => state.audit.length), 0);
+  for (const row of entries) {
+    await repository.refresh();
+    assert.equal(repository.readHomeRuntime('missing', state => state.homes.length), 0);
+    Reflect.set(row, 'action', 'changed after refresh');
+  }
+  assert.deepEqual(repository.read(state => state.audit.map(row => row.action)), ['first', 'second']);
+  await repository.close();
+});
+
+test('memory snapshots preserve cycles and shared children without trusting shallow freezes', async () => {
+  const repository = new ControlRepository();
+  await repository.initialize();
+  const value = {label: 'original'};
+  const shared = Object.freeze({value});
+  const cycle: {shared: typeof shared; next?: unknown} = {shared};
+  cycle.next = cycle;
+  await repository.mutateCommand(undefined, draft => {
+    draft.audit.push({id: 'entry', actorId: 'actor', householdId: null, homeId: null,
+      action: 'test', occurredAt: '', metadata: {cycle, shared}});
+  });
+  assert.throws(() => { value.label = 'edited'; }, TypeError);
+  const copy = repository.project(undefined, state => state.audit[0]?.metadata);
+  assert.ok(copy && typeof copy === 'object' && 'cycle' in copy && 'shared' in copy);
+  const node = copy.cycle;
+  assert.ok(node && typeof node === 'object' && 'next' in node && 'shared' in node);
+  assert.equal(node.next, node);
+  assert.equal(node.shared, copy.shared);
+  assert.deepEqual(copy.shared, {value: {label: 'original'}});
+  await repository.close();
+});
+
+function queuedCommand() {
+  const state = emptyControlState();
+  state.homes.push({
+    summary: {id: 'h', householdId: 'hh', name: 'Home', role: 'owner', lifecycle: 'shadow',
+      worldRevision: 0, configRevision: 1, eventSequence: 0, createdAt: '', updatedAt: ''},
+    edge: {id: 'e', homeId: 'h', state: 'online', lastSeenAt: null, leaseExpiresAt: null,
+      version: null, architecture: null},
+    snapshotDigest: null, cameras: [], occupancy: [], zones: [], lights: [], discoveries: [], events: [],
+  });
+  const head = {edgeId: 'e', homeId: 'h', idempotencyKey: 'first', expectedConfigRevision: 1,
+    command: {action: 'home.sync', payload: {}}, createdAt: '', completedAt: null, result: null};
+  return {state, head};
+}
+
+for (const source of ['same', 'other'] as const) {
+  test(`a public load returned by a replacement loader on the ${source} store stays mutable`, async () => {
+    const {state, head} = queuedCommand();
+    state.edgeCommands.push({...head, completedAt: 'done'});
+    const backing = new MemoryStatePersistence();
+    await backing.save(state, 0);
+    const loaded = await backing.load();
+    assert.ok(loaded);
+    const adapter = source === 'same' ? backing : new MemoryStatePersistence();
+    adapter.load = async () => loaded;
+    const repository = new ControlRepository(adapter);
+    await repository.initialize();
+    assert.deepEqual(repository.edgeDispatch(['e'], 1).get('e')?.commands, []);
+    loaded.state.edgeCommands[0] = head;
+    assert.deepEqual(repository.edgeDispatch(['e'], 1).get('e')?.commands, [head]);
+  });
+}
+
+test('a persistence subclass may retain a public load without inheriting a stale dispatch index', async () => {
+  class RetainingStore extends MemoryStatePersistence {
+    retained?: ReturnType<typeof emptyControlState>;
+
+    override async load(version?: number) {
+      const loaded = await super.load(version);
+      if (loaded) this.retained = loaded.state;
+      return loaded;
+    }
+  }
+  const {state, head} = queuedCommand();
+  state.edgeCommands.push({...head, completedAt: 'done'});
+  const persistence = new RetainingStore();
+  await persistence.save(state, 0);
+  const repository = new ControlRepository(persistence);
+  await repository.initialize();
+  assert.deepEqual(repository.edgeDispatch(['e'], 1).get('e')?.commands, []);
+  assert.ok(persistence.retained);
+  persistence.retained.edgeCommands[0] = head;
+  assert.deepEqual(repository.edgeDispatch(['e'], 1).get('e')?.commands, [head]);
+});
+
+test('partial catalog writes preserve reordering, nested edits and explicit removal across refresh', async () => {
+  const persistence = new MemoryStatePersistence();
+  const writer = new ControlRepository(persistence);
+  const reader = new ControlRepository(persistence);
+  await writer.initialize();
+  const home = queuedCommand().state.homes[0];
+  assert.ok(home);
+  const lights = ['a', 'b', 'c'].map((id): LightRuntimeState => ({
+    id, homeId: 'h', displayName: id, entityId: 'light.' + id, classification: 'indoor',
+    zoneIds: [id], inferredOccupancyEligible: false, managed: true, desiredOn: false,
+    reportedState: 'off', connected: true, overrideMode: 'auto', lastReason: null, observedAt: null,
+  }));
+  const zones = lights.map(({id}): ZoneRuntimeState => ({
+    id, homeId: 'h', name: id, sectionId: null, transition: 'off', active: false, reasons: [],
+  }));
+  await writer.mutate(draft => { draft.homes.push({...home, lights, zones}); });
+  await reader.initialize();
+  const catalog = () => reader.project('h', state => {
+    const current = state.homes[0];
+    assert.ok(current);
+    return {lights: current.lights, zones: current.zones};
+  });
+  const original = catalog();
+  const zoneIds = ['c', 'b'];
+  await writer.mutateEdge('e', draft => {
+    const current = draft.homes[0];
+    assert.ok(current);
+    const [a, b, c] = current.lights;
+    const [first, second, third] = current.zones;
+    assert.ok(a && b && c && first && second && third);
+    draft.homes[0] = {...current, lights: [b, {...c, zoneIds, desiredOn: true}, a],
+      zones: [second, {...third, active: true, transition: 'on', reasons: ['direct_visibility']}, first]};
+  });
+  assert.throws(() => zoneIds.pop(), TypeError);
+  assert.deepEqual(catalog(), original);
+  await reader.refresh();
+  assert.deepEqual(catalog(), {
+    lights: [lights[1], {...lights[2], zoneIds: ['c', 'b'], desiredOn: true}, lights[0]],
+    zones: [zones[1], {...zones[2], active: true, transition: 'on', reasons: ['direct_visibility']}, zones[0]],
+  });
+  await writer.mutateEdge('e', draft => {
+    const current = draft.homes[0];
+    assert.ok(current);
+    draft.homes[0] = {...current, lights: [], zones: []};
+  });
+  await reader.refresh();
+  assert.deepEqual(catalog(), {lights: [], zones: []});
+  await Promise.all([reader.close(), writer.close()]);
+});
+
+test('event eviction preserves changed payloads and isolates the retained snapshot', async () => {
+  const repository = new ControlRepository();
+  await repository.initialize();
+  const {state} = queuedCommand();
+  const event = (sequence: number, payload: unknown) => ({
+    homeId: 'h', sequence, kind: 'edge.changed' as const, worldRevision: 0, configRevision: 1,
+    occurredAt: '', payload,
+  });
+  const home = state.homes[0];
+  assert.ok(home);
+  await repository.mutate(draft => {
+    draft.homes = [{...home, events: [event(1, 'old'), event(2, 'retained'), event(3, 'replaced')]}];
+  });
+  const bytes = new Uint8Array([1, 2]);
+  await repository.mutateEdge('e', draft => {
+    const current = draft.homes[0];
+    const retained = current?.events[1];
+    assert.ok(current && retained);
+    draft.homes[0] = Object.freeze({...current, events: Object.freeze([
+      retained, event(3, bytes), event(4, {note: 'new'}),
+    ])});
+  });
+  bytes.fill(9);
+  const expected = [event(2, 'retained'), event(3, new Uint8Array([1, 2])), event(4, {note: 'new'})];
+  await assert.rejects(repository.mutateEdge('e', draft => {
+    const payload = draft.homes[0]?.events[1]?.payload;
+    assert.ok(payload instanceof Uint8Array);
+    payload.fill(0);
+    throw new Error('cancel');
+  }), /cancel/u);
+  assert.deepEqual(repository.project('h', draft => draft.homes[0]?.events), expected);
+  await repository.close();
+});
+
+test('command pruning ignores stale deadlines on shallow-frozen adapter lists', async t => {
+  const now = Date.parse('2026-09-13T12:00:00Z');
+  t.mock.method(Date, 'now', () => now);
+  const expiresAt = new Date(now + 100).toISOString();
+  const session = {id: 's', userId: 'user', refreshHash: 'hash', revokedAt: null, createdAt: '', expiresAt};
+  const pairing = {id: 'p', homeId: 'h', codeHash: 'hash', consumedAt: null, expiresAt};
+  const state = emptyControlState();
+  state.refreshSessions.push(session);
+  state.edgePairings.push(pairing);
+  Object.freeze(state.refreshSessions);
+  Object.freeze(state.edgePairings);
+  pruneExpiredAuthorizations(state, now);
+  session.expiresAt = pairing.expiresAt = new Date(now).toISOString();
+  const repository = new ControlRepository({
+    async initialize() {},
+    async load() { return {state, version: 1}; },
+    async changes() { return undefined; },
+    async save() { return 2; },
+    async ready() { return true; },
+    async close() {},
+  });
+  await repository.initialize();
+  await repository.mutateCommand(undefined, draft => {
+    assert.deepEqual(draft.refreshSessions, []);
+    assert.deepEqual(draft.edgePairings, []);
+  });
+  await repository.close();
+});
+
+test('unchanged session lists recheck replacement and session expiries at the deadline', async t => {
+  const repository = new ControlRepository();
+  await repository.initialize();
+  const epoch = Date.parse('2026-09-13T12:00:00Z');
+  let now = epoch;
+  t.mock.method(Date, 'now', () => now);
+  await repository.mutateCommand(undefined, draft => {
+    draft.refreshSessions.push({id: 's', userId: 'user', refreshHash: 'hash', revokedAt: null,
+      createdAt: '', expiresAt: new Date(epoch + 20).toISOString(), authenticatorReplacement: {
+        id: 'replacement', currentFactorHash: 'current', totpSecretCiphertext: 'sealed',
+        recoveryCodeHashes: [], expiresAt: new Date(epoch + 10).toISOString(),
+      }});
+  });
+  const session = () => repository.mutateCommand(undefined, draft => draft.refreshSessions[0]);
+  assert.equal((await session())?.authenticatorReplacement?.id, 'replacement');
+  now = epoch + 9;
+  assert.equal((await session())?.authenticatorReplacement?.id, 'replacement');
+  now = epoch + 10;
+  const updated = await session();
+  assert.equal(updated?.id, 's');
+  assert.equal(updated?.authenticatorReplacement, undefined);
+  now = epoch + 19;
+  assert.equal((await session())?.id, 's');
+  now = epoch + 20;
+  assert.equal(await session(), undefined);
+  await repository.close();
+});
+
+test('a cold dispatch stops at the requested head and never visits unrelated payloads', async () => {
+  const {state, head} = queuedCommand();
+  state.edgeCommands.push(head, {...head, idempotencyKey: 'second',
+    command: {action: 'home.sync', get payload(): never { throw new Error('unrelated payload'); }}});
+  const persistence = new MemoryStatePersistence();
+  persistence.load = async () => ({state, version: 1});
+  const repository = new ControlRepository(persistence);
+  await repository.initialize();
+  const first = repository.edgeDispatch(['e'], 1).get('e');
+  assert.deepEqual(first?.commands, [head]);
+  assert.equal(repository.edgeDispatch(['e'], 1, new Map([['e', 'first']])).get('e')?.awaitingReceipt, true);
+});
+
+test('dispatch rechecks the current writer and delivery order across telemetry, retry and completion', async t => {
+  const persistence = new MemoryStatePersistence();
+  const repository = new ControlRepository(persistence);
+  const writer = new ControlRepository(persistence);
+  await Promise.all([repository.initialize(), writer.initialize()]);
+  await repository.mutate(state => {
+    state.homes.push({
+      summary: {id: 'h', householdId: 'hh', name: 'Home', role: 'owner', lifecycle: 'shadow',
+        worldRevision: 0, configRevision: 0, eventSequence: 0, createdAt: '', updatedAt: ''},
+      edge: {id: 'e', homeId: 'h', state: 'online', lastSeenAt: null, leaseExpiresAt: null,
+        version: null, architecture: null},
+      snapshotDigest: null, cameras: [], occupancy: [], zones: [], lights: [], discoveries: [], events: [],
+    });
+    for (let i = 0; i < 500; i++) {
+      state.edgeCommands.push({edgeId: 'e', homeId: 'h', idempotencyKey: String(i),
+        expectedConfigRevision: 0, command: {action: 'home.sync', payload: {index: i}},
+        createdAt: '', completedAt: i === 20 || i === 499 ? null : 'done', result: null});
+    }
+  });
+  // Instrument the built-in method. A per-instance replacement owns the
+  // result and must stay on the uncached path tested above.
+  const load = MemoryStatePersistence.prototype.load;
+  let visits = 0;
+  t.mock.method(MemoryStatePersistence.prototype, 'load', async function (
+    this: MemoryStatePersistence, afterVersion?: number,
+  ) {
+    const snapshot = await load.call(this, afterVersion);
+    const record = snapshot?.state.edgeCommands[0];
+    if (record) {
+      const completedAt = record.completedAt;
+      Object.defineProperty(record, 'completedAt', {get() { visits++; return completedAt; }});
+    }
+    return snapshot;
+  });
+  const reader = new ControlRepository(persistence);
+  await reader.initialize();
+  const checkDispatch = (key: string) => {
+    visits = 0;
+    const first = reader.edgeDispatch(['e'], 1).get('e');
+    assert.equal(first?.commands[0]?.idempotencyKey, key);
+    assert.ok(visits > 0);
+    visits = 0;
+    assert.deepEqual(reader.edgeDispatch(['e'], 1).get('e'), first);
+    assert.equal(visits, 0, 'a second dispatch must not revisit completed history');
+  };
+  checkDispatch('20');
+  const head = () => repository.edgeDispatch(['e'], 1).get('e');
+  assert.equal(head()?.commands[0]?.idempotencyKey, '20');
+  assert.deepEqual(repository.edgeDispatch(['e']).get('e')?.commands.map(c => c.idempotencyKey), ['20', '499']);
+  await repository.mutateEdge('e', draft => {
+    const home = draft.homes[0];
+    assert.ok(home);
+    draft.homes[0] = {...home, edge: {...home.edge, state: 'offline'}};
+  });
+  assert.equal(head()?.edge.state, 'offline');
+  assert.equal(repository.edgeDispatch(['e'], 1, new Map([['e', '20']])).get('e')?.awaitingReceipt, true);
+  await writer.mutateEdge('e', draft => {
+    const command = draft.edgeCommands[20];
+    assert.ok(command);
+    draft.edgeCommands[20] = {...command, completedAt: 'done'};
+  });
+  await repository.refresh();
+  await reader.refresh();
+  checkDispatch('499');
+  assert.equal(head()?.commands[0]?.idempotencyKey, '499');
+  await repository.mutateCommand('h', draft => {
+    const home = draft.homes[0];
+    assert.ok(home);
+    draft.homes[0] = {...home, edge: {...home.edge, id: 'another'}};
+  });
+  assert.equal(head(), undefined);
+  assert.deepEqual(repository.edgeDispatch(['another']).get('another')?.commands, []);
 });
 
 test('projections scope homes, protect nested records and detach the selected result', async () => {

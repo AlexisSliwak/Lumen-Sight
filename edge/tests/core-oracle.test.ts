@@ -10,7 +10,7 @@ import {NativeCoreOracle} from '../services/core-oracle.js';
 import {EdgeStore} from '../services/store.js';
 import type {CoreObservationFrame} from '../services/camera-supervisor.js';
 
-test('the edge sends partial evidence only to an oracle that understands it', async () => {
+test('the edge negotiates partial and compact frames independently on each startup', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'lumen-coverage-'));
   const store = new EdgeStore(join(directory, 'edge.sqlite'));
   const adapter = join(directory, 'oracle.mjs');
@@ -25,13 +25,15 @@ test('the edge sends partial evidence only to an oracle that understands it', as
   const oracle = new NativeCoreOracle({homeId: 'home', executable: process.execPath,
     executableArguments: [adapter], worldPath: directory, store, runtime, requestTimeoutMs: 2000});
   try {
-    for (const supported of [false, true]) {
+    for (const [supported, compact] of [[false, false], [true, true], [true, false]]) {
+      writeFileSync(trace, '');
       writeFileSync(adapter, `
         import {appendFileSync} from 'node:fs';
         import {createInterface} from 'node:readline';
         createInterface({input: process.stdin}).on('line', line => {
           if (line === 'PING' || line.startsWith('RESTORE ')) {
-            console.log(JSON.stringify({type: 'ok', eye_observation_version: 1, partial_frames: ${supported}}));
+            console.log(JSON.stringify({type: 'ok', eye_observation_version: 1,
+              partial_frames: ${supported}, compact_frames: ${compact ? 'true' : 'undefined'}}));
             return;
           }
           appendFileSync(${JSON.stringify(trace)}, line + '\\n');
@@ -52,11 +54,15 @@ test('the edge sends partial evidence only to an oracle that understands it', as
       await assert.rejects(oracle.submit({...partial, observations: []}), /require observations/u);
       await oracle.submit(partial);
       await oracle.submit({homeId: 'home', coverage: 'missing', monotonicMs: 3, observations: []});
+      await oracle.submit({homeId: 'home', monotonicMs: 4, observations: []});
+      const suffix = compact ? ' COMPACT' : '';
       assert.deepEqual(readFileSync(trace, 'utf8').trim().split('\n'), [
-        'FRAME_PARTIAL 2 1',
+        `FRAME_PARTIAL 2 1${suffix}`,
         'OBS2 "camera" "track" 2 0 1 0 0 0 0.9 standing reachable 2 1.5 1 0.05',
-        'FRAME_UNKNOWN 3 0',
+        `FRAME_UNKNOWN 3 0${suffix}`,
+        `FRAME 4 0${suffix}`,
       ]);
+      oracle.stop();
     }
   } finally {
     oracle.stop(); runtime.stop(); store.close(); rmSync(directory, {recursive: true, force: true});

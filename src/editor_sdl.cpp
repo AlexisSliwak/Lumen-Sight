@@ -18,6 +18,7 @@ int main() {
 
 #else
 
+#include "detail/box_topology.hpp"
 #include "detail/editor_batch.hpp"
 #include "detail/editor_process.hpp"
 #include "detail/environment.hpp"
@@ -320,6 +321,20 @@ public:
                 }
             }
         }
+        // An invisible foreground line must not hide an opaque triangle.
+        // Both a farther line and a farther translucent triangle must be occluded.
+        const lumen::EditorRgba clear{255, 0, 0, 0};
+        const lumen::EditorRgba green{0, 255, 0, 255};
+        renderer.rasterizeLine({1, 2, 1, clear, true}, {6, 2, 1, clear, true}, true);
+        renderer.rasterizeTriangle({{
+            {1, 1, 2, green, true}, {7, 1, 2, green, true}, {7, 7, 2, green, true},
+        }}, true);
+        renderer.rasterizeLine({1, 2, 3, color, true}, {6, 2, 3, color, true}, false);
+        renderer.rasterizeTriangle({{
+            {1, 1, 3, color, true}, {7, 1, 3, color, true}, {7, 7, 3, color, true},
+        }}, false);
+        if (renderer.pixels_[2 * 8 + 4] != lumen::packEditorRgba(green)) return false;
+
         // Non-integer projected coordinates must also assign a shared sample
         // once: computing reversed edges from different origins can round both
         // edge values positive.
@@ -742,6 +757,8 @@ private:
     void rasterizeTriangle(
         const std::array<ProjectedVertex, 3>& triangle,
         bool writeDepth) {
+        if (triangle[0].color.a == 0 && triangle[1].color.a == 0
+            && triangle[2].color.a == 0) return;
         const auto makeEdge = [](
             const ProjectedVertex& first,
             const ProjectedVertex& second) {
@@ -818,6 +835,8 @@ private:
             std::clamp(rawMinimumY, 0.0F, viewportMaximumY)));
         const int maximumY = static_cast<int>(std::ceil(
             std::clamp(rawMaximumY, 0.0F, viewportMaximumY)));
+        const bool flat = triangle[0].color == triangle[1].color
+            && triangle[0].color == triangle[2].color;
         const double inverseArea = 1.0 / area;
         for (int y = minimumY; y <= maximumY; ++y) {
             for (int x = minimumX; x <= maximumX; ++x) {
@@ -845,10 +864,11 @@ private:
                     + weights[2] / triangle[2].depth;
                 if (reciprocalDepth <= 0.0F) continue;
                 writePixel(
-                    x, y, 1.0F / reciprocalDepth,
-                    perspectiveColor(
-                        triangle, weights, reciprocalDepth),
-                    writeDepth);
+                    x, y, 1.0F / reciprocalDepth, writeDepth,
+                    [&] {
+                        return flat ? triangle[0].color
+                            : perspectiveColor(triangle, weights, reciprocalDepth);
+                    });
             }
         }
     }
@@ -857,6 +877,7 @@ private:
         const ProjectedVertex& first,
         const ProjectedVertex& second,
         bool writeDepth) {
+        if (first.color.a == 0 && second.color.a == 0) return;
         const float spanX = second.x - first.x;
         const float spanY = second.y - first.y;
         if (!std::isfinite(spanX) || !std::isfinite(spanY)) return;
@@ -887,6 +908,7 @@ private:
         }
         startAmount = std::clamp(startAmount, 0.0F, 1.0F);
         endAmount = std::clamp(endAmount, startAmount, 1.0F);
+        const bool flat = first.color == second.color;
         const float visibleFraction = endAmount - startAmount;
         const int steps = std::max(
             1, static_cast<int>(std::ceil(
@@ -908,10 +930,11 @@ private:
                 + amount / second.depth;
             if (reciprocalDepth <= 0.0F) continue;
             writePixel(
-                x, y, 1.0F / reciprocalDepth - 0.0005F,
-                perspectiveColor(
-                    first, second, amount, reciprocalDepth),
-                writeDepth);
+                x, y, 1.0F / reciprocalDepth - 0.0005F, writeDepth,
+                [&] {
+                    return flat ? first.color
+                        : perspectiveColor(first, second, amount, reciprocalDepth);
+                });
         }
     }
 
@@ -919,8 +942,8 @@ private:
         int x,
         int y,
         float depth,
-        lumen::EditorRgba color,
-        bool writeDepth) {
+        bool writeDepth,
+        auto shade) {
         if (x < 0 || y < 0
             || x >= renderedWidth_ || y >= renderedHeight_) {
             return;
@@ -929,8 +952,14 @@ private:
             static_cast<std::size_t>(y)
                 * static_cast<std::size_t>(renderedWidth_)
             + static_cast<std::size_t>(x);
-        if (depth >= depth_[index] || color.a == 0) return;
+        if (depth >= depth_[index]) return;
+        const lumen::EditorRgba color = shade();
+        if (color.a == 0) return;
         if (writeDepth) depth_[index] = depth;
+        if (color.a == 255) {
+            pixels_[index] = lumen::packEditorRgba(color);
+            return;
+        }
         const std::uint32_t packed = pixels_[index];
         const lumen::EditorRgba destination{
             static_cast<std::uint8_t>(packed & 0xffU),
@@ -5476,37 +5505,50 @@ private:
         };
     }
 
-    [[nodiscard]] std::optional<ProjectedVertex> projectWorld(
-        const lumen::Vec3& point) const {
-        const lumen::EditorCamera& camera =
-            application_.session().camera();
-        const lumen::EditorCameraBasis basis =
-            lumen::cameraBasis(camera);
-        const lumen::Vec3 relative = point - camera.position;
-        const double depth = lumen::dot(relative, basis.forward);
-        if (depth <= camera.nearM || depth >= camera.farM) {
-            return std::nullopt;
+    // A pick or overlay pass uses one camera and viewport, even for dense meshes.
+    struct WorldProjection {
+        lumen::EditorCamera camera;
+        double width;
+        double height;
+        lumen::EditorCameraBasis basis = lumen::cameraBasis(camera);
+        double focal = lumen::cameraFocalLengthPixels(camera, width);
+
+        [[nodiscard]] std::optional<ProjectedVertex> operator()(
+            const lumen::Vec3& point) const {
+            const lumen::Vec3 relative = point - camera.position;
+            const double depth = lumen::dot(relative, basis.forward);
+            if (depth <= camera.nearM || depth >= camera.farM) return std::nullopt;
+            const double x =
+                width * 0.5 + lumen::dot(relative, basis.right) * focal / depth;
+            const double y =
+                height * 0.5 - lumen::dot(relative, basis.up) * focal / depth;
+            if (!std::isfinite(x) || !std::isfinite(y)) return std::nullopt;
+            return ProjectedVertex{
+                static_cast<float>(x),
+                static_cast<float>(y),
+                static_cast<float>(depth),
+                {},
+                true,
+            };
         }
-        const double width =
-            static_cast<double>(std::max(1, application_.viewportWidth()));
-        const double height =
-            static_cast<double>(std::max(1, application_.viewportHeight()));
-        const double focal =
-            lumen::cameraFocalLengthPixels(camera, width);
-        const double x =
-            width * 0.5 + lumen::dot(relative, basis.right) * focal / depth;
-        const double y =
-            height * 0.5 - lumen::dot(relative, basis.up) * focal / depth;
-        if (!std::isfinite(x) || !std::isfinite(y)) {
-            return std::nullopt;
+
+        [[nodiscard]] double gizmoWorldSize(const ProjectedVertex& pivot) const {
+            return std::clamp(92.0 * static_cast<double>(pivot.depth) / focal, 0.18, 5.0);
         }
-        return ProjectedVertex{
-            static_cast<float>(x),
-            static_cast<float>(y),
-            static_cast<float>(depth),
-            {},
-            true,
+    };
+
+    [[nodiscard]] WorldProjection worldProjector() const {
+        return {
+            application_.session().camera(),
+            static_cast<double>(std::max(1, application_.viewportWidth())),
+            static_cast<double>(std::max(1, application_.viewportHeight())),
         };
+    }
+
+    [[nodiscard]] static std::span<const std::array<std::uint16_t, 2>> meshEdges(
+        const lumen::SpatialEntity& entity) {
+        if (entity.controlVertices.empty()) return lumen::detail::boxEdges;
+        return entity.controlEdges;
     }
 
     [[nodiscard]] static float screenSegmentDistance(
@@ -5568,25 +5610,13 @@ private:
             transformPreviewMeshes_);
     }
 
-    [[nodiscard]] double gizmoWorldSize(
-        const lumen::Vec3& pivot) const {
-        const auto projected = projectWorld(pivot);
-        if (!projected) return 0.8;
-        const double focal = lumen::cameraFocalLengthPixels(
-            application_.session().camera(),
-            static_cast<double>(
-                std::max(1, application_.viewportWidth())));
-        return std::clamp(
-            92.0 * static_cast<double>(projected->depth) / focal,
-            0.18, 5.0);
-    }
-
     [[nodiscard]] std::optional<GizmoAxis> pickGizmo(
         lumen::EditorPoint mouse,
         const lumen::Vec3& pivot) const {
+        const auto projectWorld = worldProjector();
         const auto pivotScreen = projectWorld(pivot);
         if (!pivotScreen) return std::nullopt;
-        const double size = gizmoWorldSize(pivot);
+        const double size = projectWorld.gizmoWorldSize(*pivotScreen);
         float best =
             transformMode_ == TransformMode::Rotate
             ? 9.0F : 11.0F;
@@ -5647,17 +5677,18 @@ private:
         lumen::EditorPoint mouse,
         float maximumPixels = 16.0F) const {
         const lumen::WorldSnapshot current = application_.snapshot();
+        const auto projectWorld = worldProjector();
         std::optional<VertexHit> closest;
         const auto cutaway = application_.cutawayObjects();
         for (const auto& [id, entity] : current.world->entities) {
             if (cutaway.contains(id)
                 || lumen::editorObjectHidden(*current.world, id)) continue;
-            const lumen::EditorMesh mesh = lumen::evaluatedEntityMesh(
+            const auto vertices = lumen::evaluatedEntityVertices(
                 entity,
                 application_.session().status().playbackTimeNs);
             for (std::size_t index = 0;
-                 index < mesh.vertices.size(); ++index) {
-                const auto projected = projectWorld(mesh.vertices[index]);
+                 index < vertices.size(); ++index) {
+                const auto projected = projectWorld(vertices[index]);
                 if (!projected) continue;
                 const float dx = projected->x - mouse.x;
                 const float dy = projected->y - mouse.y;
@@ -5668,7 +5699,7 @@ private:
                     || (std::abs(pixels - closest->screenDistance) <= 0.5F
                         && projected->depth < closest->depth)) {
                     closest = VertexHit{
-                        id, index, mesh.vertices[index],
+                        id, index, vertices[index],
                         pixels, projected->depth,
                     };
                 }
@@ -5786,6 +5817,7 @@ private:
     [[nodiscard]] std::optional<SceneHit> pickZoneOutline(
         lumen::EditorPoint mouse) const {
         const lumen::WorldSnapshot current = application_.snapshot();
+        const auto projectWorld = worldProjector();
         std::optional<SceneHit> closest;
         float closestPixels = 11.0F;
         for (const auto& [id, entity] : current.world->entities) {
@@ -5793,19 +5825,17 @@ private:
                 || lumen::editorObjectHidden(*current.world, id)) {
                 continue;
             }
-            const lumen::EditorMesh mesh =
-                lumen::evaluatedEntityMesh(
-                    entity,
-                    application_.session().status().playbackTimeNs);
-            for (const auto& edge : mesh.edges) {
-                if (edge[0] >= mesh.vertices.size()
-                    || edge[1] >= mesh.vertices.size()) {
+            const auto vertices = lumen::evaluatedEntityVertices(
+                entity, application_.session().status().playbackTimeNs);
+            for (const auto& edge : meshEdges(entity)) {
+                if (edge[0] >= vertices.size()
+                    || edge[1] >= vertices.size()) {
                     continue;
                 }
                 const auto first =
-                    projectWorld(mesh.vertices[edge[0]]);
+                    projectWorld(vertices[edge[0]]);
                 const auto second =
-                    projectWorld(mesh.vertices[edge[1]]);
+                    projectWorld(vertices[edge[1]]);
                 if (!first || !second) continue;
                 const float pixels = screenSegmentDistance(
                     mouse,
@@ -5831,16 +5861,17 @@ private:
         const lumen::SpatialEntity& entity,
         lumen::EditorSelectionMode mode,
         lumen::EditorPoint mouse) const {
-        const lumen::EditorMesh mesh = lumen::evaluatedEntityMesh(
+        if (mode == lumen::EditorSelectionMode::Object) return 0;
+        const auto projectWorld = worldProjector();
+        const auto vertices = lumen::evaluatedEntityVertices(
             entity,
             application_.session().status().playbackTimeNs);
-        if (mode == lumen::EditorSelectionMode::Object) return 0;
         float best = std::numeric_limits<float>::infinity();
         std::optional<std::size_t> result;
         if (mode == lumen::EditorSelectionMode::Vertex) {
             for (std::size_t index = 0;
-                 index < mesh.vertices.size(); ++index) {
-                const auto point = projectWorld(mesh.vertices[index]);
+                 index < vertices.size(); ++index) {
+                const auto point = projectWorld(vertices[index]);
                 if (!point) continue;
                 const float dx = point->x - mouse.x;
                 const float dy = point->y - mouse.y;
@@ -5851,15 +5882,15 @@ private:
                 }
             }
         } else if (mode == lumen::EditorSelectionMode::Edge) {
-            for (std::size_t index = 0;
-                 index < mesh.edges.size(); ++index) {
-                const auto& edge = mesh.edges[index];
-                if (edge[0] >= mesh.vertices.size()
-                    || edge[1] >= mesh.vertices.size()) {
+            const auto edges = meshEdges(entity);
+            for (std::size_t index = 0; index < edges.size(); ++index) {
+                const auto& edge = edges[index];
+                if (edge[0] >= vertices.size()
+                    || edge[1] >= vertices.size()) {
                     continue;
                 }
-                const auto first = projectWorld(mesh.vertices[edge[0]]);
-                const auto second = projectWorld(mesh.vertices[edge[1]]);
+                const auto first = projectWorld(vertices[edge[0]]);
+                const auto second = projectWorld(vertices[edge[1]]);
                 if (!first || !second) continue;
                 const float pixels = screenSegmentDistance(
                     mouse, {first->x, first->y}, {second->x, second->y});
@@ -5869,21 +5900,25 @@ private:
                 }
             }
         } else if (mode == lumen::EditorSelectionMode::Face) {
-            for (std::size_t index = 0;
-                 index < mesh.faces.size(); ++index) {
-                const auto& face = mesh.faces[index];
+            const bool box = entity.controlVertices.empty();
+            const auto count = box ? lumen::detail::boxFaces.size() : entity.controlFaces.size();
+            std::vector<lumen::EditorPoint> polygon;
+            for (std::size_t index = 0; index < count; ++index) {
+                const auto face = box
+                    ? std::span<const std::uint16_t>(lumen::detail::boxFaces[index])
+                    : std::span<const std::uint16_t>(entity.controlFaces[index]);
                 if (face.size() < 3) continue;
-                std::vector<lumen::EditorPoint> polygon;
+                polygon.clear();
                 polygon.reserve(face.size());
                 float depth{};
                 bool valid = true;
                 for (const std::uint16_t vertexIndex : face) {
-                    if (vertexIndex >= mesh.vertices.size()) {
+                    if (vertexIndex >= vertices.size()) {
                         valid = false;
                         break;
                     }
                     const auto point =
-                        projectWorld(mesh.vertices[vertexIndex]);
+                        projectWorld(vertices[vertexIndex]);
                     if (!point) {
                         valid = false;
                         break;
@@ -6133,7 +6168,9 @@ private:
 
     void updateGizmoPreview(lumen::EditorPoint mouse) {
         if (!activeGizmoAxis_) return;
-        transformPreviewMeshes_ = transformOriginalMeshes_;
+        for (auto& [id, preview] : transformPreviewMeshes_) {
+            preview.vertices = transformOriginalMeshes_.at(id).vertices;
+        }
         gizmoTranslation_ = {};
         gizmoRotationRadians_ = 0.0;
         gizmoScaleFactors_ = {1.0, 1.0, 1.0};
@@ -6144,11 +6181,13 @@ private:
             return;
         }
         const GizmoAxis axis = *activeGizmoAxis_;
-        const double size = gizmoWorldSize(gizmoPivot_);
+        const auto projectWorld = worldProjector();
         const auto pivot = projectWorld(gizmoPivot_);
+        if (!pivot) return;
+        const double size = projectWorld.gizmoWorldSize(*pivot);
         const auto endpoint =
             projectWorld(gizmoPivot_ + axisVector(axis) * size);
-        if (!pivot || !endpoint) return;
+        if (!endpoint) return;
         const double precision = ImGui::GetIO().KeyShift ? 0.1 : 1.0;
         if (transformMode_ == TransformMode::Rotate) {
             const double startAngle = std::atan2(
@@ -6522,18 +6561,20 @@ private:
         const lumen::WorldSnapshot current = application_.snapshot();
         const auto found = current.world->entities.find(*selection);
         if (found == current.world->entities.end()) return;
-        const lumen::EditorMesh mesh = lumen::evaluatedEntityMesh(
+        const auto vertices = lumen::evaluatedEntityVertices(
             found->second,
             application_.session().status().playbackTimeNs);
+        const auto edges = meshEdges(found->second);
+        const auto projectWorld = worldProjector();
         std::vector<lumen::EditorEdgeSplit> splits;
-        for (std::size_t index = 0; index < mesh.edges.size(); ++index) {
-            const auto& edge = mesh.edges[index];
-            if (edge[0] >= mesh.vertices.size()
-                || edge[1] >= mesh.vertices.size()) {
+        for (std::size_t index = 0; index < edges.size(); ++index) {
+            const auto& edge = edges[index];
+            if (edge[0] >= vertices.size()
+                || edge[1] >= vertices.size()) {
                 continue;
             }
-            const auto first = projectWorld(mesh.vertices[edge[0]]);
-            const auto second = projectWorld(mesh.vertices[edge[1]]);
+            const auto first = projectWorld(vertices[edge[0]]);
+            const auto second = projectWorld(vertices[edge[1]]);
             if (!first || !second) continue;
             const auto amount = screenSegmentIntersectionAmount(
                 {first->x, first->y},
@@ -6768,6 +6809,7 @@ private:
     }
 
     void drawInteractionOverlays(ImVec2 origin, ImVec2 available) {
+        const auto projectWorld = worldProjector();
         ImDrawList* draw = ImGui::GetWindowDrawList();
         draw->PushClipRect(
             origin,
@@ -6832,7 +6874,7 @@ private:
             if (const auto pivot = selectedPivot()) {
                 const auto center = projectWorld(*pivot);
                 if (center) {
-                    const double size = gizmoWorldSize(*pivot);
+                    const double size = projectWorld.gizmoWorldSize(*center);
                     for (const GizmoAxis axis :
                          {GizmoAxis::X, GizmoAxis::Y, GizmoAxis::Z}) {
                         const bool active =
@@ -6940,12 +6982,12 @@ private:
             for (const auto& [id, entity] : current.world->entities) {
                 if (cutaway.contains(id)
                     || lumen::editorObjectHidden(*current.world, id)) continue;
-                const lumen::EditorMesh mesh = lumen::evaluatedEntityMesh(
+                const auto vertices = lumen::evaluatedEntityVertices(
                     entity,
                     application_.session().status().playbackTimeNs);
                 for (std::size_t index = 0;
-                     index < mesh.vertices.size(); ++index) {
-                    const auto point = projectWorld(mesh.vertices[index]);
+                     index < vertices.size(); ++index) {
+                    const auto point = projectWorld(vertices[index]);
                     if (!point) continue;
                     const bool source = snapFrom_
                         && snapFrom_->first == id

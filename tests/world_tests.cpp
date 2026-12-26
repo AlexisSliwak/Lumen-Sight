@@ -2413,6 +2413,60 @@ void testEditorScenePickingAtPlayhead() {
     } catch (const std::invalid_argument&) {}
 }
 
+void testSelectionAndSnapAcrossBoxRepresentations() {
+    lumen::SpatialWorld world;
+    lumen::SpatialEntity box;
+    box.id = "box";
+    box.kind = lumen::EntityKind::Furniture;
+    box.closedBounds = {{1, 2, 3}, {4, 5, 6}};
+    world.entities.emplace(box.id, box);
+    const auto mesh = lumen::boxMesh(box.closedBounds);
+    box.id = "mesh";
+    box.controlVertices = mesh.vertices;
+    box.controlEdges = mesh.edges;
+    box.controlFaces = mesh.faces;
+    world.entities.emplace(box.id, box);
+    lumen::InMemoryWorldStore store(std::move(world));
+    lumen::EditorSession editor(store);
+    const auto before = store.snapshot();
+    for (const auto& [mode, count] : {
+            std::pair{lumen::EditorSelectionMode::Vertex, mesh.vertices.size()},
+            std::pair{lumen::EditorSelectionMode::Edge, mesh.edges.size()},
+            std::pair{lumen::EditorSelectionMode::Face, mesh.faces.size()}}) {
+        for (std::size_t index = 0; index < count; ++index) {
+            editor.selectEntityElement("box", mode, index);
+            const auto implicit = editor.status();
+            editor.selectEntityElement("mesh", mode, index);
+            require(implicit.selectedVertices == editor.status().selectedVertices
+                        && implicit.selectedEdges == editor.status().selectedEdges
+                        && implicit.selectedFaces == editor.status().selectedFaces,
+                    "implicit and authored box elements must select identical boundaries");
+        }
+        for (const auto* id : {"box", "mesh"}) {
+            try {
+                editor.selectEntityElement(id, mode, count);
+                require(false, "one-past-the-end element must be rejected");
+            } catch (const std::out_of_range&) {}
+            editor.setSelection(id);
+            require(editor.status().selectedEdges.empty()
+                        && editor.status().selectedFaces.empty()
+                        && editor.status().selectedVertices.empty(),
+                    "object-only selection must clear the previous derived selection");
+        }
+    }
+    for (std::size_t index = 0; index < mesh.vertices.size(); ++index) {
+        editor.selectEntityElement("box", lumen::EditorSelectionMode::Vertex, index);
+        editor.storeSnapSelection();
+        try {
+            editor.snapStoredSelection("box", mesh.vertices.size(), "mesh", index);
+            require(false, "invalid snap vertices must be rejected");
+        } catch (const std::out_of_range&) {}
+        editor.snapStoredSelection("box", index, "mesh", index);
+        require(store.snapshot().world == before.world && !editor.status().snapSelectionStored,
+                "matching corners must consume a stored snap without editing the world");
+    }
+}
+
 void testLargeMeshSelectionTransformPreservesTopology() {
     lumen::SpatialWorld world;
     lumen::SpatialEntity detailed;
@@ -2520,7 +2574,10 @@ void testSelectedVertexPivot() {
     for (const std::int64_t time : {0, 50, 100, 0}) {
         lumen::Vec3 expected{};
         for (const auto& id : {"door", "person"}) {
-            const auto mesh = lumen::evaluatedEntityMesh(world.entities.at(id), time);
+            const auto& entity = world.entities.at(id);
+            const auto mesh = lumen::evaluatedEntityMesh(entity, time);
+            require(lumen::evaluatedEntityVertices(entity, time) == mesh.vertices,
+                    "position queries must follow animated and articulated box geometry");
             expected = expected + mesh.vertices[0] + mesh.vertices[7];
         }
         const auto actual = lumen::selectedEditorVertexPivot(world, selected, time);
@@ -2546,6 +2603,8 @@ void testSelectedVertexPivot() {
     std::set<lumen::EditorVertexRef> all;
     lumen::Vec3 total{};
     const auto evaluated = lumen::evaluatedEntityMesh(door, 0);
+    require(lumen::evaluatedEntityVertices(door, 0) == evaluated.vertices,
+            "position queries must retain authored vertex order and articulation");
     for (std::size_t index = 0; index < detailed.vertices.size(); ++index) {
         all.insert({door.id, static_cast<std::uint16_t>(index)});
         total = total + evaluated.vertices[index];
@@ -4030,6 +4089,7 @@ int main() {
         {"retained_entity_ids", testRetainedEntityIds},
         {"filtered_layer_picking", testFilteredLayerPicking},
         {"editor_scene_picking_at_playhead", testEditorScenePickingAtPlayhead},
+        {"selection_and_snap_box_parity", testSelectionAndSnapAcrossBoxRepresentations},
         {"large_mesh_selection_transform_preserves_topology",
          testLargeMeshSelectionTransformPreservesTopology},
         {"simulated_worker_uses_bounded_frame_state",

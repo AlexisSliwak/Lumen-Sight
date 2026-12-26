@@ -275,6 +275,9 @@ private:
 [[nodiscard]] EditorMesh cylinderMesh(const Aabb& bounds, std::size_t segments = 16);
 [[nodiscard]] EditorMesh coneMesh(const Aabb& bounds, std::size_t segments = 16);
 [[nodiscard]] EditorMesh personMesh(const Aabb& bounds);
+[[nodiscard]] std::vector<Vec3> evaluatedEntityVertices(
+    const SpatialEntity& entity,
+    std::int64_t playbackTimeNs);
 [[nodiscard]] EditorMesh evaluatedEntityMesh(
     const SpatialEntity& entity,
     std::int64_t playbackTimeNs);

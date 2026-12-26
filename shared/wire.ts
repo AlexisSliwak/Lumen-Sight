@@ -8,38 +8,52 @@ function camelCase(key: string): string {
   );
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null &&
+    !(value instanceof Uint8Array) && !(value instanceof Date);
+}
+
 function transformKeys(
   value: unknown,
   transform: (key: string) => string,
+  jsonResponse = false,
   convertedKeys = new Map<string, string>(),
 ): unknown {
   if (Array.isArray(value)) {
-    return value.map((entry) => transformKeys(entry, transform, convertedKeys));
+    return value.map((entry) => transformKeys(entry, transform, jsonResponse, convertedKeys));
   }
-  if (
-    typeof value !== 'object' ||
-    value === null ||
-    value instanceof Uint8Array ||
-    value instanceof Date
-  ) {
-    return value;
+  if (!isRecord(value)) return value;
+  const result: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    const item = value[key];
+    // Omitted JSON fields must not overwrite an earlier spelling or reserve
+    // its output position before a later collision.
+    if (jsonResponse && (item === undefined || typeof item === 'function' || typeof item === 'symbol')) continue;
+    let converted = convertedKeys.get(key);
+    if (converted === undefined) {
+      converted = transform(key);
+      // Bound arbitrary dictionary keys while reusing repeated record fields.
+      if (convertedKeys.size < 256) convertedKeys.set(key, converted);
+    }
+    const child = transformKeys(item, transform, jsonResponse, convertedKeys);
+    if (converted === '__proto__') {
+      // Preserve an own data field without invoking the inherited setter.
+      Object.defineProperty(result, converted, {
+        value: child, enumerable: true, writable: true, configurable: true,
+      });
+    } else {
+      result[converted] = child;
+    }
   }
-  return Object.fromEntries(
-    Object.entries(value).map(([key, entry]) => {
-      let converted = convertedKeys.get(key);
-      if (converted === undefined) {
-        converted = transform(key);
-        // Repeated records share field names; arbitrary dictionary keys must
-        // not turn this message-local optimization into an unbounded cache.
-        if (convertedKeys.size < 256) convertedKeys.set(key, converted);
-      }
-      return [converted, transformKeys(entry, transform, convertedKeys)];
-    }),
-  );
+  return result;
 }
 
 export function toWire(value: unknown): unknown {
   return transformKeys(value, snakeCase);
+}
+
+export function toWireJson(value: unknown): unknown {
+  return transformKeys(value, snakeCase, true);
 }
 
 export function fromWire(value: unknown): unknown {

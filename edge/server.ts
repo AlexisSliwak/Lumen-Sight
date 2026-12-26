@@ -1,4 +1,5 @@
 import {timingSafeEqual} from 'node:crypto';
+import {toWire} from './generated/wire.js';
 import {parseCalibrationOptions} from './calibration-options.js';
 import {parseHomeLifecycle, parseManualLightMode} from './types.js';
 import {
@@ -1144,18 +1145,4 @@ function idempotencyKey(request: IncomingMessage): string {
 
 function expectedRevision(request: IncomingMessage): number {
   return integerHeader(request, 'if-config-revision');
-}
-
-function snakeKey(value: string): string {
-  return value.replace(/[A-Z]/gu, (letter) => `_${letter.toLowerCase()}`);
-}
-
-function toWire(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(toWire);
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, nested]) => [snakeKey(key), toWire(nested)]),
-    );
-  }
-  return value;
 }

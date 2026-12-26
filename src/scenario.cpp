@@ -2,6 +2,7 @@
 #include "lumen/editor_app.hpp"
 #include "lumen/editor_graphics.hpp"
 #include "lumen/reconstruction.hpp"
+#include "detail/person_playback.hpp"
 #include "detail/sight_json.hpp"
 
 #include <algorithm>
@@ -1033,15 +1034,9 @@ ScenarioRunResult runScenario(
     std::int64_t nextPathTickNs = TimelineTransport::kStepNs;
     Millis previousScenarioTimeMs{};
 
-    const auto processPathFrame = [&](
-        std::int64_t sampleAtNs,
-        std::vector<LightCommand>& commands,
-        FrameResult& frame) {
-        std::vector<Observation> observations =
-            detectedPersonObservations(
-                scenario.pathWorld,
-                scenario.world,
-                sampleAtNs);
+    const detail::PlaybackPeople people(scenario.pathWorld);
+    const auto samplePeople = [&](std::int64_t sampleAtNs) {
+        auto observations = people.observations(scenario.world, sampleAtNs);
         for (Observation& observation : observations) {
             const auto found =
                 scenario.personPostures.find(observation.actorHint);
@@ -1049,13 +1044,14 @@ ScenarioRunResult runScenario(
                 observation.posture = found->second;
             }
         }
-        const Millis engineTimeMs =
-            static_cast<Millis>(sampleAtNs / 1'000'000LL);
-        std::vector<LightCommand> advanced =
-            engine.advanceBefore(engineTimeMs);
-        commands.insert(
-            commands.end(), advanced.begin(), advanced.end());
-        frame = engine.processFrame(engineTimeMs, observations);
+        return observations;
+    };
+    const auto processPathFrame = [&](
+        std::int64_t sampleAtNs,
+        std::vector<LightCommand>& commands,
+        FrameResult& frame) {
+        frame = engine.processFrame(
+            static_cast<Millis>(sampleAtNs / 1'000'000LL), samplePeople(sampleAtNs));
         commands.insert(
             commands.end(), frame.commands.begin(), frame.commands.end());
     };
@@ -1656,18 +1652,7 @@ ScenarioRunResult runScenario(
             : timeMs;
         if (hasFrame) {
             if (hasPersonPaths) {
-                std::vector<Observation> pathObservations =
-                    detectedPersonObservations(
-                        scenario.pathWorld,
-                        scenario.world,
-                        transport.playheadNs());
-                for (Observation& observation : pathObservations) {
-                    const auto found = scenario.personPostures.find(
-                        observation.actorHint);
-                    if (found != scenario.personPostures.end()) {
-                        observation.posture = found->second;
-                    }
-                }
+                const auto pathObservations = samplePeople(transport.playheadNs());
                 observations.insert(
                     observations.end(),
                     pathObservations.begin(),

@@ -227,7 +227,7 @@ export function applyRecords(base: ControlState, rows: readonly PersistedRow[]):
       throw new Error('Invalid persisted state position.');
     }
     if (!copied.has(collection)) {
-      Object.assign(result, {[collection]: base[collection].slice()});
+      Object.assign(result, {[collection]: [...base[collection]]});
       copied.add(collection);
     }
     const list: unknown[] = result[collection];
@@ -247,7 +247,12 @@ export function applyRecords(base: ControlState, rows: readonly PersistedRow[]):
       if (keep < 0 || keep > previous.length) throw new Error('Incomplete persisted journal.');
       if (appended.length || keep !== previous.length) {
         appended.sort((a, b) => Number(a.ordinal) - Number(b.ordinal));
-        Object.assign(result, {[name]: [...previous.slice(previous.length - keep), ...appended.map(r => r.body)]});
+        // Copy the retained suffix and new rows directly into their final slots.
+        const next = new Array<unknown>(length);
+        const start = previous.length - keep;
+        for (let i = 0; i < keep; ++i) next[i] = previous[start + i];
+        for (const [i, row] of appended.entries()) next[keep + i] = row.body;
+        Object.assign(result, {[name]: next});
       }
       continue;
     }

@@ -241,15 +241,16 @@ export function emptyControlState(): ControlState {
   };
 }
 
+interface StoredState {
+  readonly state: ControlState;
+  readonly version: number;
+}
+
 export interface StatePersistence {
   initialize(): Promise<void>;
   /** Omit unchanged snapshots when refreshing. */
-  changes?(version: number, base: ControlState): Promise<
-    {readonly state: ControlState; readonly version: number} | undefined
-  >;
-  load(afterVersion?: number): Promise<
-    {readonly state: ControlState; readonly version: number} | undefined
-  >;
+  changes?(version: number, base: ControlState): Promise<StoredState | undefined>;
+  load(afterVersion?: number): Promise<StoredState | undefined>;
   save(state: ControlState, expectedVersion: number, prior?: ControlState, edgeId?: string): Promise<number>;
   ready(): Promise<boolean>;
   close(): Promise<void>;
@@ -261,9 +262,11 @@ export class MemoryStatePersistence implements StatePersistence {
 
   async initialize(): Promise<void> {}
 
-  async load(afterVersion?: number): Promise<
-    {readonly state: ControlState; readonly version: number} | undefined
-  > {
+  changes(version: number) {
+    return this.load(version);
+  }
+
+  async load(afterVersion?: number): Promise<StoredState | undefined> {
     return this.#state && (afterVersion === undefined || this.#version > afterVersion)
       ? {state: structuredClone(this.#state), version: this.#version}
       : undefined;
@@ -273,7 +276,9 @@ export class MemoryStatePersistence implements StatePersistence {
     if (expectedVersion !== this.#version) {
       throw new StateVersionConflict();
     }
-    this.#state = structuredClone(state);
+    // Repository commits are immutable before save. Direct persistence
+    // callers can still pass mutable or only shallow-frozen snapshots.
+    this.#state = frozenRecords.get(state) ? state : structuredClone(state);
     this.#version += 1;
     return this.#version;
   }
@@ -284,6 +289,9 @@ export class MemoryStatePersistence implements StatePersistence {
 
   async close(): Promise<void> {}
 }
+
+// Only a direct repository read owns its snapshot. Public loads stay writable.
+const initialSnapshot = Symbol('initialSnapshot');
 
 export class PostgresStatePersistence implements StatePersistence {
   readonly #pool: Pool;
@@ -312,11 +320,24 @@ export class PostgresStatePersistence implements StatePersistence {
     return this.#read(afterVersion, undefined);
   }
 
+  async [initialSnapshot]() {
+    const loaded = await this.#read(undefined, undefined);
+    if (loaded) {
+      // Retain whole journals and the fields of each home. Registering every
+      // historical row separately costs more than reading the history once.
+      const {homes, ...collections} = loaded.state;
+      for (const rows of Object.values(collections)) freezeParsedRecord(rows, 1);
+      for (const home of homes) freezeParsedRecord(home);
+      freezeRecord(loaded.state);
+    }
+    return loaded;
+  }
+
   changes(version: number, base: ControlState) {
     return this.#read(version, base);
   }
 
-  async #read(afterVersion: number | undefined, base: ControlState | undefined) {
+  async #read(afterVersion: number | undefined, base: ControlState | undefined): Promise<StoredState | undefined> {
     // One statement snapshot covers both the clock and its changed rows. A
     // replica that missed intermediate commits needs only the latest values.
     const result = await this.#pool.query<PersistedRow>(
@@ -324,9 +345,9 @@ export class PostgresStatePersistence implements StatePersistence {
          SELECT version, sizes FROM control_state WHERE singleton
        )
        SELECT version AS revision, 'sizes' AS collection, '' AS owner, 0 AS ordinal,
-              CASE WHEN version > $1 THEN sizes::json END AS body FROM head
+              CASE WHEN version > $1 THEN sizes::text END AS body FROM head
        UNION ALL
-       SELECT revision, collection, owner, ordinal, body
+       SELECT revision, collection, owner, ordinal, body::text
        FROM control_records WHERE revision > $2 AND EXISTS (SELECT FROM head WHERE version > $1)`,
       [afterVersion ?? -1, base ? afterVersion : -1],
     );
@@ -336,7 +357,16 @@ export class PostgresStatePersistence implements StatePersistence {
       if (base && version < afterVersion) throw new Error('Repository version regressed.');
       return undefined;
     }
-    return {state: applyRecords(base ?? emptyControlState(), result.rows), version};
+    // Parse once here so only fresh JSON gets the fast freeze. A driver or
+    // custom adapter can otherwise supply accessors or mutable built-ins.
+    const warm = base && frozenRecords.get(base);
+    const rows = result.rows.map(row => {
+      if (typeof row.body !== 'string') throw new Error('Missing persisted record body.');
+      const body: unknown = JSON.parse(row.body);
+      if (warm && body && typeof body === 'object') freezeParsedRecord(body);
+      return {...row, body};
+    });
+    return {state: applyRecords(base ?? emptyControlState(), rows), version};
   }
 
   async save(state: ControlState, expectedVersion: number, prior?: ControlState, edgeId?: string): Promise<number> {
@@ -424,7 +454,7 @@ function unexpired<T extends {readonly expiresAt: string}>(records: T[], now: nu
     return true;
   });
   if (remaining.length !== records.length) return remaining;
-  if (Object.isFrozen(records)) expiry.set(records, first);
+  if (frozenRecords.get(records)) expiry.set(records, first);
   return records;
 }
 
@@ -451,7 +481,7 @@ function unexpiredSessions(records: RefreshSessionRecord[], now: number) {
     }
   }
   if (updated) expiry.delete(live);
-  else if (Object.isFrozen(live)) expiry.set(live, first);
+  else if (frozenRecords.get(live)) expiry.set(live, first);
   return updated ?? live;
 }
 
@@ -471,13 +501,34 @@ export function edgeCommandPayloadDigest(payload: unknown): string {
 }
 
 const compacted = new WeakSet<readonly EdgeCommandRecord[]>();
+const dispatchQueues = new WeakMap<readonly EdgeCommandRecord[], {
+  pending: EdgeCommandRecord[];
+  scanned: number;
+}>();
+
+// Stop scanning at a ready head. Leases, ownership and sent heads stay live.
+function* pendingCommands(commands: readonly EdgeCommandRecord[]) {
+  let queue = dispatchQueues.get(commands);
+  if (!queue) {
+    queue = {pending: [], scanned: 0};
+    dispatchQueues.set(commands, queue);
+  }
+  yield* queue.pending;
+  while (queue.scanned < commands.length) {
+    const command = commands[queue.scanned++];
+    if (command?.completedAt === null) {
+      queue.pending.push(command);
+      yield command;
+    }
+  }
+}
 
 /** Keep permanent retry identities without copying completed catalog snapshots. */
 export function compactCompletedEdgeCommands(state: ControlState): void {
   const commands = state.edgeCommands;
   if (compacted.has(commands)) return;
   if (!commands.some(record => record.completedAt !== null && record.payloadDigest === undefined)) {
-    if (Object.isFrozen(commands)) compacted.add(commands);
+    if (frozenRecords.get(commands)) compacted.add(commands);
     return;
   }
   state.edgeCommands = commands.map((record) => {
@@ -520,20 +571,125 @@ function worldHeader({summary, edge, snapshotDigest}: HomeRecord): WorldHome {
 export type EdgeDraft = Pick<ControlState, 'homes' | 'audit' | 'idempotency'> &
   Readonly<Pick<ControlState, 'edgeCredentials' | 'edgeCommands' | 'edgeSequences'>>;
 
-function freezeRecord(value: unknown): void {
-  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return;
+// Only verified plain data can be shared. A shallow freeze does not
+// protect accessors, typed arrays or objects with mutable internal slots.
+const frozenRecords = new WeakMap<object, boolean>();
+
+// A private JSON.parse result is an acyclic tree of ordinary data slots.
+// Hydrating a home replaces its envelope to attach events. Remember the
+// row and its direct fields, including the authored world and catalogs.
+function freezeParsedRecord(value: object, depth = 0): void {
+  const children: readonly unknown[] = Array.isArray(value) ? value : Object.values(value);
+  for (const child of children) {
+    if (child && typeof child === 'object') freezeParsedRecord(child, depth + 1);
+  }
   Object.freeze(value);
-  const children: unknown[] = Array.isArray(value) ? value : Object.values(value);
-  for (const child of children) freezeRecord(child);
+  if (depth <= 1) frozenRecords.set(value, true);
+}
+
+function freezeRecord(value: unknown, root = true): boolean {
+  if (value === null || typeof value !== 'object') {
+    return typeof value !== 'function' && typeof value !== 'symbol';
+  }
+  const known = frozenRecords.get(value);
+  if (known !== undefined) return known;
+  const array = Array.isArray(value);
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) {
+    return false;
+  }
+  // Cache roots, lists and revisited objects. Fresh nested records need no
+  // permanent entry. A cycle returns to an already frozen object, so mark
+  // that visit incomplete until all its children have been verified.
+  const remember = root || array || Object.isFrozen(value);
+  Object.freeze(value);
+  if (remember) frozenRecords.set(value, false);
+  let immutable = true;
+  for (const key of Reflect.ownKeys(value)) {
+    if (array && key === 'length') continue;
+    const property = Object.getOwnPropertyDescriptor(value, key);
+    if (typeof key !== 'string' || !property?.enumerable ||
+        !('value' in property) || !freezeRecord(property.value, false)) {
+      immutable = false;
+    }
+  }
+  if (remember && immutable) frozenRecords.set(value, true);
+  return immutable;
+}
+
+// Normalize changed lists to data slots. Rows shared with a verified list
+// need no further descriptor checks, even after a history evicts its head.
+function freezeRows<T>(rows: T[], prior: T[], prepare?: (row: T, previous: T) => T): T[];
+function freezeRows<T>(rows: readonly T[], prior: readonly T[]): readonly T[];
+function freezeRows<T>(
+  rows: readonly T[], prior: readonly T[], prepare?: (row: T, previous: T) => T,
+): readonly T[] {
+  if (rows === prior || frozenRecords.get(rows) || !frozenRecords.get(prior)) return rows;
+  Object.freeze(rows);
+  const next = [...rows];
+  const offset = next[0] !== prior[0] && next[0] === prior[1] ? 1 : 0;
+  let identical = offset === 0 && next.length === prior.length;
+  let immutable = true;
+  for (let i = 0; i < next.length; ++i) {
+    const row = next[i];
+    const previous = prior[i + offset];
+    if (row === previous) continue;
+    identical = false;
+    if (prepare && row && previous) next[i] = prepare(row, previous);
+    if (!freezeRecord(next[i], false)) immutable = false;
+  }
+  if (identical) return prior;
+  Object.freeze(next);
+  frozenRecords.set(next, immutable);
+  return next;
+}
+
+function freezeCollections(next: ControlState, prior: ControlState): void {
+  next.homes = freezeRows(next.homes, prior.homes, (home, previous) => {
+    if (home.summary.id !== previous.summary.id) return home;
+    // Partial telemetry rebuilds a catalog but retains the unchanged rows.
+    return {
+      ...home,
+      cameras: freezeRows(home.cameras, previous.cameras),
+      lights: freezeRows(home.lights, previous.lights),
+      occupancy: freezeRows(home.occupancy, previous.occupancy),
+      zones: freezeRows(home.zones, previous.zones),
+      events: freezeRows(home.events, previous.events),
+    };
+  });
+  next.users = freezeRows(next.users, prior.users);
+  next.households = freezeRows(next.households, prior.households);
+  next.memberships = freezeRows(next.memberships, prior.memberships);
+  next.invitations = freezeRows(next.invitations, prior.invitations);
+  next.refreshSessions = freezeRows(next.refreshSessions, prior.refreshSessions);
+  next.deviceAuthorizations = freezeRows(next.deviceAuthorizations, prior.deviceAuthorizations);
+  next.totpChallenges = freezeRows(next.totpChallenges, prior.totpChallenges);
+  next.edgePairings = freezeRows(next.edgePairings, prior.edgePairings);
+  next.edgeCredentials = freezeRows(next.edgeCredentials, prior.edgeCredentials);
+  next.edgeSequences = freezeRows(next.edgeSequences, prior.edgeSequences);
+  next.edgeCommands = freezeRows(next.edgeCommands, prior.edgeCommands);
+  next.audit = freezeRows(next.audit, prior.audit);
+  next.idempotency = freezeRows(next.idempotency, prior.idempotency);
+}
+
+function protectedSnapshot(state: ControlState): ControlState {
+  if (freezeRecord(state)) return state;
+  // Structured cloning drops accessors and hidden properties. Mutable values
+  // such as Date and binary views must stay private to this caller.
+  const copy = structuredClone(state);
+  freezeRecord(copy);
+  return copy;
 }
 
 /** Commands replace immutable records. Retain unrelated histories by reference
  * even during actor reauthorization and replay. */
-function commandDraft(base: ControlState, homeId: string | undefined): ControlState {
-  freezeRecord(base);
+function commandDraft(base: ControlState, homeId: string | undefined, now: number): ControlState {
   const draft = {...base};
-  for (const [name, records] of Object.entries(base)) {
-    Object.assign(draft, {[name]: records.slice()});
+  // Prune by replacement before copying so unchanged lists keep their expiry cache.
+  pruneExpiredAuthorizations(draft, now);
+  for (const [name, records] of Object.entries(draft)) {
+    if (name === 'homes' && homeId !== undefined) continue;
+    Object.assign(draft, {[name]: [...records]});
   }
   if (homeId !== undefined) draft.homes = base.homes.filter(home => home.summary.id === homeId);
   return draft;
@@ -564,7 +720,6 @@ function edgeRows<T extends EdgeCommandRecord | EdgeSequenceRecord>(base: T[], m
 async function updateEdge<T>(
   base: ControlState, edgeId: string, operation: (draft: EdgeDraft) => T | Promise<T>,
 ) {
-  freezeRecord(base);
   const selected = base.homes.find(candidate => candidate.edge.id === edgeId);
   // Ordinary sensor traffic touches neither the command log nor the account
   // journals. Materialize these lists only when an operation actually needs them.
@@ -578,9 +733,9 @@ async function updateEdge<T>(
     homes: selected ? [selected] : [],
     edgeCredentials: base.edgeCredentials.filter(matches),
     get edgeSequences() { return sequences.records; },
-    get audit() { return audit ??= base.audit.slice(); },
+    get audit() { return audit ??= [...base.audit]; },
     set audit(records) { audit = records; },
-    get idempotency() { return idempotency ??= base.idempotency.slice(); },
+    get idempotency() { return idempotency ??= [...base.idempotency]; },
     set idempotency(records) { idempotency = records; },
     get edgeCommands() { return commands.records; },
   };
@@ -598,10 +753,18 @@ async function updateEdge<T>(
   return {draft, result, edgeId};
 }
 
+// Overriding loaders can retain mutable aliases, even when they call super.
+function usesBuiltinReader(store: StatePersistence) {
+  const prototype: unknown = Object.getPrototypeOf(store);
+  return (prototype === MemoryStatePersistence.prototype || prototype === PostgresStatePersistence.prototype) &&
+    !Object.hasOwn(store, 'load') && !Object.hasOwn(store, 'changes');
+}
+
 export class ControlRepository {
   readonly #persistence: StatePersistence;
   #state: ControlState = emptyControlState();
   #version = 0;
+  #privateJournal: readonly EdgeCommandRecord[] | undefined;
   #tail: Promise<void> = Promise.resolve();
   #pendingRefresh: {tail: Promise<void>; work: Promise<void>} | undefined;
 
@@ -610,10 +773,17 @@ export class ControlRepository {
   }
 
   async initialize(): Promise<void> {
-    await this.#persistence.initialize();
-    const loaded = await this.#persistence.load();
-    this.#state = loaded?.state ?? emptyControlState();
-    this.#version = loaded?.version ?? 0;
+    const store = this.#persistence;
+    await store.initialize();
+    const loaded = store instanceof PostgresStatePersistence && usesBuiltinReader(store)
+      ? await store[initialSnapshot]() : await store.load();
+    this.#adopt(loaded?.state ?? emptyControlState(), loaded?.version ?? 0);
+  }
+
+  #adopt(state: ControlState, version: number): void {
+    this.#state = state;
+    this.#version = version;
+    this.#privateJournal = usesBuiltinReader(this.#persistence) ? state.edgeCommands : undefined;
   }
 
   read<T>(operation: (state: ControlState) => T): T {
@@ -623,10 +793,10 @@ export class ControlRepository {
   /** Authorize and select synchronously against immutable records. Only the
    * result is detached. Scoped callers never see another property's home. */
   project<T>(homeId: string | undefined, operation: (state: ControlState) => T): T {
-    freezeRecord(this.#state);
-    const homes = homeId === undefined ? this.#state.homes
-      : this.#state.homes.filter(home => home.summary.id === homeId);
-    return structuredClone(operation({...this.#state, homes}));
+    const snapshot = protectedSnapshot(this.#state);
+    const homes = homeId === undefined ? snapshot.homes
+      : snapshot.homes.filter(home => home.summary.id === homeId);
+    return structuredClone(operation({...snapshot, homes}));
   }
 
   userByEmail(email: string): UserRecord | undefined {
@@ -723,7 +893,11 @@ export class ControlRepository {
     }
     let remaining = snapshots.size;
     if (!remaining || !(limitPerEdge > 0)) return structuredClone(snapshots);
-    for (const command of this.#state.edgeCommands) {
+    // Avoid traversing or freezing unrelated payloads on a cold load.
+    const journal = this.#state.edgeCommands;
+    const candidates = frozenRecords.get(journal) || journal === this.#privateJournal
+      ? pendingCommands(journal) : journal;
+    for (const command of candidates) {
       if (command.completedAt !== null) continue;
       const snapshot = snapshots.get(command.edgeId);
       if (!snapshot || snapshot.awaitingReceipt || command.homeId !== snapshot.homeId ||
@@ -743,13 +917,13 @@ export class ControlRepository {
   /** Re-resolve the edge on each attempt. The operation must authenticate its
    * credential and verify lease and revision before accepting any update. */
   mutateEdge<T>(edgeId: string, operation: (draft: EdgeDraft) => T | Promise<T>): Promise<T> {
-    return this.#write(base => updateEdge(base, edgeId, operation));
+    return this.#write(base => updateEdge(protectedSnapshot(base), edgeId, operation));
   }
 
   mutateCommand<T>(homeId: string | undefined, operation: (draft: ControlState) => T | Promise<T>): Promise<T> {
-    return this.#write(async base => {
-      const draft = commandDraft(base, homeId);
-      pruneExpiredAuthorizations(draft, Date.now());
+    return this.#write(async state => {
+      const base = protectedSnapshot(state);
+      const draft = commandDraft(base, homeId, Date.now());
       const result = await operation(draft);
       if (homeId !== undefined) {
         const home = draft.homes[0];
@@ -771,6 +945,18 @@ export class ControlRepository {
     });
   }
 
+  async #changes(version: number, base: ControlState): Promise<StoredState | undefined> {
+    const loaded = await this.#persistence.changes?.(version, base);
+    if (!loaded || !frozenRecords.get(base)) return loaded;
+    // A replica can append one row to a long, already verified history.
+    // Keep the loader's outer snapshot intact, even when it is frozen.
+    const state = {...loaded.state};
+    freezeCollections(state, base);
+    // Another refresh can follow without an intervening projection.
+    freezeRecord(state);
+    return {state, version: loaded.version};
+  }
+
   async #write<T>(
     operation: (base: ControlState) => Promise<{draft: ControlState; result: T; edgeId?: string}>,
   ): Promise<T> {
@@ -782,25 +968,25 @@ export class ControlRepository {
       for (let attempt = 0; attempt < 8; ++attempt) {
         const cached = {state: this.#state, version: this.#version};
         const loaded = this.#persistence.changes
-          ? await this.#persistence.changes(cached.version, cached.state) ?? cached
+          ? await this.#changes(cached.version, cached.state) ?? cached
           : await this.#persistence.load() ?? {state: emptyControlState(), version: 0};
         const {draft, result, edgeId} = await operation(loaded.state);
         compactCompletedEdgeCommands(draft);
-        // A returned value or retained callback argument can alias the draft.
-        // Protect the incremental refresh base before any asynchronous I/O.
-        if (this.#persistence.changes) freezeRecord(draft);
+        freezeCollections(draft, loaded.state);
+        // A callback can retain its draft. Protect the refresh base before I/O.
+        const committed = protectedSnapshot(draft);
+        if (frozenRecords.get(committed.edgeCommands)) compacted.add(committed.edgeCommands);
         try {
-          const saved = await this.#persistence.save(draft, loaded.version, loaded.state, edgeId);
+          const saved = await this.#persistence.save(committed, loaded.version, loaded.state, edgeId);
           // A runtime-only write may commit after unrelated homes advanced.
           // Never mark a cache current until it includes those commits too.
           const merged = saved > loaded.version + 1
-            ? await this.#persistence.changes?.(loaded.version, loaded.state) : undefined;
+            ? await this.#changes(loaded.version, loaded.state) : undefined;
           if (saved > loaded.version + 1 && (!merged || merged.version < saved)) {
             throw new Error('A concurrent commit could not be refreshed.');
           }
           if ((merged?.version ?? saved) > this.#version) {
-            this.#state = merged?.state ?? draft;
-            this.#version = merged?.version ?? saved;
+            this.#adopt(merged?.state ?? committed, merged?.version ?? saved);
           }
           return result;
         } catch (error) {
@@ -821,11 +1007,10 @@ export class ControlRepository {
       // a later request may need to observe a newly committed remote change.
       if (this.#pendingRefresh?.work === work) this.#pendingRefresh = undefined;
       const loaded = this.#persistence.changes
-        ? await this.#persistence.changes(this.#version, this.#state)
+        ? await this.#changes(this.#version, this.#state)
         : await this.#persistence.load(this.#version);
       if (loaded && loaded.version > this.#version) {
-        this.#state = loaded.state;
-        this.#version = loaded.version;
+        this.#adopt(loaded.state, loaded.version);
       }
     });
     this.#pendingRefresh = {tail, work};

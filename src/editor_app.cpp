@@ -1065,6 +1065,21 @@ std::uint32_t packEditorRgba(EditorRgba color) {
         | (static_cast<std::uint32_t>(color.a) << 24U);
 }
 
+struct EditorApplication::LightingPreview {
+    // The sampled paths borrow entities and IDs from this snapshot.
+    std::shared_ptr<const SpatialWorld> world;
+    std::optional<detail::PlaybackPeople> people;
+    SpatialEngine engine;
+    std::int64_t timeNs{-1};
+
+    LightingPreview(std::shared_ptr<const SpatialWorld> source, bool simulate)
+        : world(std::move(source)), engine(visibilityWorldForSpatial(*world, simulate)) {
+        if (simulate) people.emplace(*world);
+    }
+};
+
+EditorApplication::~EditorApplication() = default;
+
 EditorApplication::EditorApplication()
     : EditorApplication(defaultEditorHome()) {
     demoWorld_ = store_.snapshot().world;
@@ -2131,10 +2146,7 @@ void EditorApplication::invalidateRenderFrame() {
 }
 
 void EditorApplication::resetLighting() {
-    lightingEngine_.reset();
-    lightingWorld_.reset();
-    simulateLighting_ = false;
-    lightingTimeNs_ = -1;
+    lighting_.reset();
 }
 
 void EditorApplication::refreshLighting(const WorldSnapshot& current) {
@@ -2148,17 +2160,14 @@ void EditorApplication::refreshLighting(const WorldSnapshot& current) {
             0, editor_.status().playbackTimeNs);
     // Labels and managed configuration can change without changing any
     // input to the synthetic preview. Keep its history across those edits.
-    if (lightingWorld_ && lightingWorld_ != current.world && playbackTimeNs >= lightingTimeNs_
-        && lightingWorld_->voxels.sharesStorageWith(current.world->voxels)
-        && lightingWorld_->entities == current.world->entities
-        && lightingWorld_->surfaces == current.world->surfaces) {
-        lightingWorld_ = current.world;
+    if (lighting_ && lighting_->world != current.world
+        && lighting_->world->voxels.sharesStorageWith(current.world->voxels)
+        && lighting_->world->entities == current.world->entities
+        && lighting_->world->surfaces == current.world->surfaces) {
+        if (lighting_->people) lighting_->people = detail::PlaybackPeople(*current.world);
+        lighting_->world = current.world;
     }
-    const bool rebuild =
-        !lightingEngine_
-        || lightingWorld_ != current.world
-        || playbackTimeNs < lightingTimeNs_;
-    if (rebuild) {
+    if (!lighting_ || lighting_->world != current.world) {
         bool person = false;
         bool zone = false;
         for (const auto& [id, entity] : current.world->entities) {
@@ -2169,23 +2178,20 @@ void EditorApplication::refreshLighting(const WorldSnapshot& current) {
         }
         // With no observer or no target, occluders cannot affect a preview.
         // The initial off states still belong to the current synthetic zones.
-        const bool simulate = person && zone;
-        lightingEngine_ = std::make_unique<SpatialEngine>(
-            visibilityWorldForSpatial(*current.world, simulate));
-        simulateLighting_ = simulate;
-        lightingWorld_ = current.world;
-        lightingTimeNs_ = -1;
+        lighting_ = std::make_unique<LightingPreview>(current.world, person && zone);
+    } else if (playbackTimeNs < lighting_->timeNs) {
+        lighting_->engine.resetTimeline();
+        lighting_->timeNs = -1;
     }
-    if (!simulateLighting_ || lightingTimeNs_ == playbackTimeNs) return;
+    if (!lighting_->people || lighting_->timeNs == playbackTimeNs) return;
 
-    const detail::PlaybackPeople people(*current.world);
+    auto& engine = lighting_->engine;
     const auto process = [&](std::int64_t ns) {
         const Millis at = static_cast<Millis>(ns / 1'000'000LL);
         // processFrame advances earlier deadlines and settles this timestamp
         // after incorporating the new observations.
-        static_cast<void>(lightingEngine_->processFrame(
-            at, people.observations(lightingEngine_->world(), ns)));
-        lightingTimeNs_ = ns;
+        engine.processFrameInPlace(at, lighting_->people->observations(engine.world(), ns));
+        lighting_->timeNs = ns;
     };
 
     // A seek may cross the last sighting of a zone. Replay the same fixed
@@ -2194,15 +2200,15 @@ void EditorApplication::refreshLighting(const WorldSnapshot& current) {
     // so only the longest off delay plus its preceding tick can affect now.
     constexpr auto step = TimelineTransport::kStepNs;
     if (editor_.status().playbackDurationNs > 0
-        && (lightingTimeNs_ < 0 || playbackTimeNs - lightingTimeNs_ > step)) {
+        && (lighting_->timeNs < 0 || playbackTimeNs - lighting_->timeNs > step)) {
         Millis delay = 0;
-        for (const auto& [id, zone] : lightingEngine_->world().zones) {
+        for (const auto& [id, zone] : engine.world().zones) {
             delay = std::max(delay, zone.offDelayMs);
         }
         const std::int64_t earliest = std::max<std::int64_t>(
             0, playbackTimeNs - delay * 1'000'000LL - step);
         const auto firstTick = std::max(
-            earliest / step, lightingTimeNs_ < 0 ? 0 : lightingTimeNs_ / step + 1);
+            earliest / step, lighting_->timeNs < 0 ? 0 : lighting_->timeNs / step + 1);
         const auto targetMs = playbackTimeNs / 1'000'000LL;
         for (auto tick = firstTick; tick <= playbackTimeNs / step; ++tick) {
             const std::int64_t ns = tick * step;
@@ -2249,7 +2255,7 @@ void EditorApplication::rebuildRenderFrame(
         gridAndVoxelLines_ = frame.lines.size();
     }
     frame.overlays.clear();
-    if (lightingEngine_) frame.lightZoneStates = lightingEngine_->lightStates();
+    if (lighting_) frame.lightZoneStates = lighting_->engine.lightStates();
     else frame.lightZoneStates.clear();
     // An event can advance the live configuration before the operator has
     // reviewed the new geometry. Never map those coordinates onto old walls.

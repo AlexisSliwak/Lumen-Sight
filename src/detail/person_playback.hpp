@@ -4,8 +4,8 @@
 
 namespace lumen::detail {
 
-// Borrows a single immutable snapshot for the duration of a seek. Each
-// path is validated once, before any of its intermediate ticks are sampled.
+// Borrows a single immutable snapshot. Validate each path once before
+// sampling it across ticks and seeks.
 class PersonMotion {
 public:
     explicit PersonMotion(const SpatialEntity& entity);

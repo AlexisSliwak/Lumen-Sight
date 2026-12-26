@@ -723,13 +723,12 @@ bool validateLightFixture(
     return true;
 }
 
-StateController::StateController(const std::map<std::string, Zone>& zones)
-    : zones_(zones) {
+StateController::StateController(const std::map<std::string, Zone>& zones) {
     for (const auto& [id, zone] : zones) {
         if (zone.onDelayMs < 0 || zone.offDelayMs < 0) {
             throw std::invalid_argument("Zone delays must be non-negative");
         }
-        state_.emplace(id, ZoneState{});
+        state_.emplace_hint(state_.end(), id, ZoneState{zone.onDelayMs, zone.offDelayMs});
     }
 }
 
@@ -768,12 +767,7 @@ std::vector<LightCommand> StateController::observe(
     Millis timeMs,
     const std::set<std::string>& visibleZones,
     const std::map<std::string, double>& offDelayMultipliers) {
-    std::map<std::string, ActivationReason> reasons;
-    for (const std::string& id : visibleZones) {
-        reasons.emplace(id, ActivationReason::DirectVisibility);
-    }
-    return observe(
-        timeMs, visibleZones, offDelayMultipliers, reasons);
+    return observe(timeMs, visibleZones, offDelayMultipliers, {});
 }
 
 std::vector<LightCommand> StateController::observe(
@@ -789,56 +783,49 @@ std::vector<LightCommand> StateController::observe(
             throw std::invalid_argument("Off-delay multipliers must be finite and non-negative");
         }
     }
-    std::vector<LightCommand> commands;
-    for (const auto& [id, zone] : zones_) {
-        ZoneState& zoneState = state_.at(id);
-        const bool demanded = demandedZones.contains(id);
-
-        if (demanded) {
+    for (auto& [id, zone] : state_) {
+        std::optional<ActivationReason> demand;
+        if (demandedZones.contains(id)) {
             const auto reason = reasons.find(id);
-            zoneState.reason = reason == reasons.end()
-                ? ActivationReason::DirectVisibility
-                : reason->second;
-            if (zoneState.state == LightState::Off) {
-                zoneState.state = LightState::PendingOn;
-                zoneState.deadlineMs = deadlineAfter(timeMs, zone.onDelayMs);
-            } else if (zoneState.state == LightState::PendingOff) {
-                zoneState.state = LightState::On;
-                zoneState.deadlineMs = 0;
-            }
-            continue;
+            demand = reason == reasons.end() ? ActivationReason::DirectVisibility : reason->second;
         }
-
-        if (zoneState.state == LightState::PendingOn) {
-            zoneState.state = LightState::Off;
-            zoneState.deadlineMs = 0;
-            zoneState.reason = ActivationReason::None;
-        } else if (zoneState.state == LightState::On) {
-            const auto multiplierIt = offDelayMultipliers.find(id);
-            const double multiplier = multiplierIt == offDelayMultipliers.end()
-                ? 1.0 : multiplierIt->second;
-            zoneState.state = LightState::PendingOff;
-            zoneState.ordinaryOffMs = deadlineAfter(
-                timeMs, scaledDelay(zone.offDelayMs, multiplier));
-            zoneState.deadlineMs = zoneState.ordinaryOffMs;
-            const auto hold = uncertainHolds.find(id);
-            if (zoneState.reason == ActivationReason::DirectVisibility
-                && hold != uncertainHolds.end() && hold->second > 0) {
-                zoneState.deadlineMs = std::max(
-                    zoneState.deadlineMs, deadlineAfter(timeMs, hold->second));
-            }
-        } else if (zoneState.state == LightState::PendingOff
-                   && zoneState.deadlineMs > zoneState.ordinaryOffMs
-                   && !uncertainHolds.contains(id)) {
-            // Confirmed absence ends a loss hold. Never backdate an off event
-            // to a time when the room was still unobserved.
-            zoneState.deadlineMs = std::max(timeMs, zoneState.ordinaryOffMs);
-        }
+        const auto multiplier = offDelayMultipliers.find(id);
+        const auto hold = uncertainHolds.find(id);
+        zone.observe(timeMs, demand,
+                     multiplier == offDelayMultipliers.end() ? 1.0 : multiplier->second,
+                     hold == uncertainHolds.end() ? std::nullopt : std::optional{hold->second});
     }
+    return settleAt(timeMs);
+}
 
-    std::vector<LightCommand> settled = settleAt(timeMs);
-    commands.insert(commands.end(), settled.begin(), settled.end());
-    return commands;
+void StateController::ZoneState::observe(
+    Millis timeMs, std::optional<ActivationReason> demand,
+    double offDelayMultiplier, std::optional<Millis> uncertainHold) {
+    if (demand) {
+        reason = *demand;
+        if (state == LightState::Off) {
+            state = LightState::PendingOn;
+            deadlineMs = deadlineAfter(timeMs, onDelayMs);
+        } else if (state == LightState::PendingOff) {
+            state = LightState::On;
+            deadlineMs = 0;
+        }
+    } else if (state == LightState::PendingOn) {
+        state = LightState::Off;
+        deadlineMs = 0;
+        reason = ActivationReason::None;
+    } else if (state == LightState::On) {
+        state = LightState::PendingOff;
+        ordinaryOffMs = deadlineAfter(timeMs, scaledDelay(offDelayMs, offDelayMultiplier));
+        deadlineMs = ordinaryOffMs;
+        if (reason == ActivationReason::DirectVisibility && uncertainHold && *uncertainHold > 0) {
+            deadlineMs = std::max(deadlineMs, deadlineAfter(timeMs, *uncertainHold));
+        }
+    } else if (state == LightState::PendingOff && deadlineMs > ordinaryOffMs && !uncertainHold) {
+        // Confirmed absence ends a loss hold. Never backdate an off event
+        // to a time when the room was still unobserved.
+        deadlineMs = std::max(timeMs, ordinaryOffMs);
+    }
 }
 
 LightState StateController::state(const std::string& zoneId) const {
@@ -861,7 +848,7 @@ ActivationReason StateController::activationReason(
 std::map<std::string, LightState> StateController::states() const {
     std::map<std::string, LightState> result;
     for (const auto& [id, zoneState] : state_) {
-        result.emplace(id, zoneState.state);
+        result.emplace_hint(result.end(), id, zoneState.state);
     }
     return result;
 }
@@ -870,7 +857,7 @@ std::map<std::string, ActivationReason>
 StateController::activationReasons() const {
     std::map<std::string, ActivationReason> result;
     for (const auto& [id, zoneState] : state_) {
-        result.emplace(id, zoneState.reason);
+        result.emplace_hint(result.end(), id, zoneState.reason);
     }
     return result;
 }
@@ -922,7 +909,7 @@ SpatialEngine::SpatialEngine(World world, EngineConfig config)
         }
     }
     for (const auto& [id, zone] : world_.zones) {
-        zoneSight_.try_emplace(id);
+        zoneViews_.try_emplace(id);
         std::string reason;
         if (id != zone.id || !validateZone(zone, world_, reason)) {
             throw std::invalid_argument(
@@ -938,16 +925,8 @@ SpatialEngine::SpatialEngine(World world, EngineConfig config)
                 "Invalid light fixture '" + id + "': "
                 + (id != fixture.id ? "id_mismatch" : reason));
         }
-        fixtureStates_.emplace(id, FixtureRuntimeState{
-            id,
-            false,
-            ReportedLightState::Unknown,
-            false,
-            fixture.automationMode,
-            ActivationReason::None,
-            0,
-        });
     }
+    initializeFixtures();
     indexObstacles();
     for (const auto& [id, fixture] : world_.fixtures) {
         fixtureZoneIds_.emplace(id, fixture.zoneIds);
@@ -975,17 +954,45 @@ SpatialEngine::SpatialEngine(World world, EngineConfig config)
     };
 }
 
+void SpatialEngine::initializeFixtures() {
+    fixtureRuntimeInitialized_ = false;
+    fixtureStates_.clear();
+    for (const auto& [id, fixture] : world_.fixtures) {
+        fixtureStates_.emplace_hint(fixtureStates_.end(), id, FixtureRuntimeState{
+            id, false, ReportedLightState::Unknown, false, fixture.automationMode,
+            ActivationReason::None, 0,
+        });
+    }
+}
+
+void SpatialEngine::resetTimeline() {
+    controller_ = StateController(world_.zones);
+    lastFrameTimeMs_.reset();
+    coverage_ = FrameCoverage::Complete;
+    tracks_.clear();
+    corridors_.clear();
+    temporalTracks_.clear();
+    nextTrackId_ = 1;
+    occupancyTokens_.clear();
+    uncertainSections_.clear();
+    nextOccupancyTokenId_ = 1;
+    visibleZones_.clear();
+    occupiedZones_.clear();
+    for (auto& [id, view] : zoneViews_) view = {};
+    initializeFixtures();
+}
+
 std::vector<LightCommand> SpatialEngine::advanceBefore(Millis timeMs) {
     std::vector<LightCommand> commands =
         controller_.advanceBefore(timeMs);
-    updateFixtureRuntime();
+    if (!fixtureRuntimeInitialized_ || !commands.empty()) updateFixtureRuntime();
     return commands;
 }
 
 std::vector<LightCommand> SpatialEngine::settleAt(Millis timeMs) {
     std::vector<LightCommand> commands =
         controller_.settleAt(timeMs);
-    updateFixtureRuntime();
+    if (!fixtureRuntimeInitialized_ || !commands.empty()) updateFixtureRuntime();
     return commands;
 }
 
@@ -1379,7 +1386,7 @@ bool SpatialEngine::isObservationValid(
 
 std::vector<Track> SpatialEngine::fuse(
     const std::vector<Observation>& observations,
-    std::vector<RejectedObservation>& rejected) {
+    std::vector<RejectedObservation>* rejected) {
     struct Candidate {
         const Observation* observation{};
         std::array<VisibilityCorridor, 2> corridors{};
@@ -1390,7 +1397,9 @@ std::vector<Track> SpatialEngine::fuse(
         std::string reason;
         std::array<VisibilityCorridor, 2> corridors{};
         if (!isObservationValid(observation, reason, corridors)) {
-            rejected.push_back({observation.cameraId, observation.actorHint, reason});
+            if (rejected) {
+                rejected->push_back({observation.cameraId, observation.actorHint, std::move(reason)});
+            }
             continue;
         }
         candidates.push_back({&observation, corridors});
@@ -1517,15 +1526,12 @@ SpatialEngine::associateTemporally(
     const double radiusSquared =
         config_.temporalAssociationRadiusM
         * config_.temporalAssociationRadiusM;
-    for (std::size_t index = 0; index < tracks.size(); ++index) {
-        for (const auto& [trackId, previous] : temporalTracks_) {
-            const Millis elapsed = timeMs - previous.lastSeenAtMs;
-            if (elapsed < 0
-                || elapsed > config_.temporalAssociationGapMs) {
-                continue;
-            }
-            const Vec3 predicted = previous.position
-                + previous.velocity * static_cast<double>(elapsed);
+    for (const auto& [trackId, previous] : temporalTracks_) {
+        const Millis elapsed = timeMs - previous.lastSeenAtMs;
+        if (elapsed < 0 || elapsed > config_.temporalAssociationGapMs) continue;
+        const Vec3 predicted = previous.position
+            + previous.velocity * static_cast<double>(elapsed);
+        for (std::size_t index = 0; index < tracks.size(); ++index) {
             const double separation = std::min(
                 lengthSquared(predicted - tracks[index].position),
                 lengthSquared(
@@ -1571,6 +1577,12 @@ SpatialEngine::associateTemporally(
         }
         track.id = *assignments[index];
         const std::string currentSection = sectionAt(track.position);
+        for (auto& [tokenId, token] : occupancyTokens_) {
+            if (token.trackId == track.id && token.sectionId == currentSection) {
+                token.lastObservedAtMs = timeMs;
+                token.uncertain = false;
+            }
+        }
         const auto previous = temporalTracks_.find(track.id);
         if (previous == temporalTracks_.end()) {
             temporalTracks_[track.id] = {
@@ -1619,17 +1631,6 @@ SpatialEngine::associateTemporally(
                 > config_.temporalAssociationGapMs;
         });
 
-    for (const Track& track : tracks) {
-        const std::string currentSection = sectionAt(track.position);
-        for (auto& [tokenId, token] : occupancyTokens_) {
-            static_cast<void>(tokenId);
-            if (token.trackId == track.id
-                && token.sectionId == currentSection) {
-                token.lastObservedAtMs = timeMs;
-                token.uncertain = false;
-            }
-        }
-    }
     return transitions;
 }
 
@@ -1771,7 +1772,7 @@ SpatialEngine::sectionOccupancy() const {
     for (const auto& [id, section] : world_.sections) {
         static_cast<void>(section);
         const bool coverageUncertain = uncertainSections_.contains(id);
-        result.emplace(id, SectionOccupancy{
+        result.emplace_hint(result.end(), id, SectionOccupancy{
             .sectionId = id,
             .uncertain = coverageUncertain,
             .coverageUncertain = coverageUncertain,
@@ -1995,8 +1996,13 @@ ZoneSight SpatialEngine::zoneSightFrom(
             if (probe(zone.bounds.closestPoint(eye + ray * *hit))) return sight;
         }
     }
-    for (const Vec3& target : zoneVisibilityTargets(zone.bounds, eye)) {
-        if (probe(target)) break;
+    // Most clear rays end at the nearest point. Build and de-duplicate the
+    // remaining samples only when the first probe was inconclusive.
+    if (!probe(zone.bounds.closestPoint(eye))) {
+        const auto targets = zoneVisibilityTargets(zone.bounds, eye);
+        for (std::size_t i = 1; i < targets.count; ++i) {
+            if (probe(targets.values[i])) break;
+        }
     }
     if (sight.state == SightState::Clear) return sight;
     if (legacy) {
@@ -2072,20 +2078,20 @@ void SpatialEngine::applyFixtureDemand(
             || reason == ActivationReason::DirectVisibility) {
             selectedReason = reason;
         }
+        if (selectedReason == ActivationReason::DirectVisibility) break;
     }
     runtime.desiredOn = desired;
     runtime.lastReason = desired
         ? selectedReason : ActivationReason::None;
 }
 
-FrameResult SpatialEngine::evaluate(Millis timeMs) {
+std::map<std::string, SectionOccupancy> SpatialEngine::evaluate(
+    Millis timeMs, std::vector<LightCommand> elapsed, FrameResult* result) {
     ageOccupancy(timeMs);
     visibleZones_.clear();
     occupiedZones_.clear();
-    std::map<std::string, double> multipliers;
-    std::map<std::string, ActivationReason> reasons;
-    const std::map<std::string, SectionOccupancy> occupancy =
-        sectionOccupancy();
+    auto occupancy = sectionOccupancy();
+    bool reasonChanged = false;
     for (const auto& [id, zone] : world_.zones) {
         const auto section = world_.sections.find(zone.sectionId);
         const auto sectionCount = occupancy.find(zone.sectionId);
@@ -2101,14 +2107,10 @@ FrameResult SpatialEngine::evaluate(Millis timeMs) {
                 == SectionKind::OutdoorProperty) {
             occupied = outdoorEligibleZoneIds_.contains(id);
         }
-        if (occupied) {
-            occupiedZones_.insert(id);
-            reasons[id] = ActivationReason::BlindOccupancy;
-        }
-    }
-    std::map<std::string, Millis> uncertainHolds;
-    for (const auto& [id, zone] : world_.zones) {
-        ZoneSight& sight = zoneSight_.at(id);
+        if (occupied) occupiedZones_.insert(occupiedZones_.end(), id);
+
+        auto& view = zoneViews_.at(id);
+        ZoneSight& sight = view.sight;
         sight = {};
         if (coverage_ == FrameCoverage::Incomplete) sight.state = SightState::Uncertain;
         double longestMultiplier = 1.0;
@@ -2135,69 +2137,82 @@ FrameResult SpatialEngine::evaluate(Millis timeMs) {
                 sight = std::move(candidate);
             }
         }
-        if (sight.state == SightState::Uncertain && sight.policy != SightPolicy::Legacy) {
-            uncertainHolds.emplace(id, config_.uncertainSightHoldMs);
-        }
+        std::optional<ActivationReason> demand;
         if (sight.state == SightState::Clear) {
-            visibleZones_.insert(id);
-            reasons[id] = ActivationReason::DirectVisibility;
-            lastOffMultipliers_[id] = longestMultiplier;
+            visibleZones_.insert(visibleZones_.end(), id);
+            demand = ActivationReason::DirectVisibility;
+            view.lastOffMultiplier = longestMultiplier;
+        } else if (occupied) {
+            demand = ActivationReason::BlindOccupancy;
         }
-        const auto remembered = lastOffMultipliers_.find(id);
-        multipliers[id] = remembered == lastOffMultipliers_.end()
-            ? 1.0 : remembered->second;
+        std::optional<Millis> hold;
+        if (sight.state == SightState::Uncertain && sight.policy != SightPolicy::Legacy) {
+            hold = config_.uncertainSightHoldMs;
+        }
+        auto& state = controller_.state_.at(id);
+        const auto previousReason = state.reason;
+        state.observe(timeMs, demand, view.lastOffMultiplier, hold);
+        reasonChanged |= state.reason != previousReason;
     }
 
-    std::set<std::string> demandedZones = visibleZones_;
-    demandedZones.insert(
-        occupiedZones_.begin(), occupiedZones_.end());
-    FrameResult result;
+    // An off deadline at this timestamp is settled only after all observations.
+    // Pending-off remains active. Only commands and changes of reason can
+    // change fixture demand between reports or manual mode updates.
+    auto settled = controller_.settleAt(timeMs);
+    if (!fixtureRuntimeInitialized_ || reasonChanged || !elapsed.empty() || !settled.empty()) {
+        updateFixtureRuntime();
+    }
+    if (result) {
+        result->commands = std::move(elapsed);
+        result->commands.insert(result->commands.end(), settled.begin(), settled.end());
+        snapshotFrame(timeMs, *result);
+    }
+    return occupancy;
+}
+
+void SpatialEngine::snapshotFrame(Millis timeMs, FrameResult& result) const {
     result.atMs = timeMs;
     result.tracks = tracks_;
     result.visibleZones.assign(visibleZones_.begin(), visibleZones_.end());
-    result.occupiedZones.assign(
-        occupiedZones_.begin(), occupiedZones_.end());
-    result.commands = controller_.observe(
-        timeMs, demandedZones, multipliers, reasons, uncertainHolds);
+    result.occupiedZones.assign(occupiedZones_.begin(), occupiedZones_.end());
     result.activationReasons = controller_.activationReasons();
-    result.sectionOccupancy = occupancy;
-    updateFixtureRuntime();
     result.fixtureStates = fixtureStates_;
-    return result;
 }
 
 FrameResult SpatialEngine::processFrame(
     Millis timeMs, const std::vector<Observation>& observations,
     FrameCoverage coverage) {
+    FrameResult result;
+    result.sectionOccupancy = applyFrame(timeMs, observations, coverage, &result);
+    return result;
+}
+
+std::map<std::string, SectionOccupancy> SpatialEngine::processFrameInPlace(
+    Millis timeMs, const std::vector<Observation>& observations,
+    FrameCoverage coverage) {
+    return applyFrame(timeMs, observations, coverage, nullptr);
+}
+
+std::map<std::string, SectionOccupancy> SpatialEngine::applyFrame(
+    Millis timeMs, const std::vector<Observation>& observations,
+    FrameCoverage coverage, FrameResult* result) {
     if (timeMs < 0) throw std::invalid_argument("Time must be non-negative");
     if (lastFrameTimeMs_ && timeMs < *lastFrameTimeMs_) {
-        FrameResult result;
-        result.atMs = timeMs;
-        result.tracks = tracks_;
-        result.visibleZones.assign(
-            visibleZones_.begin(), visibleZones_.end());
-        result.occupiedZones.assign(
-            occupiedZones_.begin(), occupiedZones_.end());
-        result.sectionOccupancy = sectionOccupancy();
-        result.fixtureStates = fixtureStates_;
-        result.activationReasons =
-            controller_.activationReasons();
-        for (const Observation& observation : observations) {
-            result.rejected.push_back({
-                observation.cameraId,
-                observation.actorHint,
-                "late_frame",
-            });
+        if (result) {
+            snapshotFrame(timeMs, *result);
+            for (const Observation& observation : observations) {
+                result->rejected.push_back({
+                    observation.cameraId, observation.actorHint, "late_frame",
+                });
+            }
         }
-        return result;
+        return sectionOccupancy();
     }
     lastFrameTimeMs_ = timeMs;
     std::vector<LightCommand> elapsedCommands =
         controller_.advanceBefore(timeMs);
     corridors_.clear();
-    std::vector<RejectedObservation> rejected;
-    rejected.reserve(observations.size());
-    tracks_ = fuse(observations, rejected);
+    tracks_ = fuse(observations, result ? &result->rejected : nullptr);
     coverage_ = coverage;
     if (tracks_.empty() && std::any_of(
             observations.begin(), observations.end(), [](const Observation& observation) {
@@ -2212,12 +2227,7 @@ FrameResult SpatialEngine::processFrame(
             applyPortalTransition(timeMs, transition, *portal);
         }
     }
-    FrameResult result = evaluate(timeMs);
-    result.commands.insert(
-        result.commands.begin(),
-        elapsedCommands.begin(), elapsedCommands.end());
-    result.rejected = std::move(rejected);
-    return result;
+    return evaluate(timeMs, std::move(elapsedCommands), result);
 }
 
 FrameResult SpatialEngine::reevaluate(Millis timeMs) {
@@ -2230,10 +2240,8 @@ FrameResult SpatialEngine::reevaluate(Millis timeMs) {
     std::vector<LightCommand> elapsedCommands =
         controller_.advanceBefore(timeMs);
     corridors_.clear();
-    FrameResult result = evaluate(timeMs);
-    result.commands.insert(
-        result.commands.begin(),
-        elapsedCommands.begin(), elapsedCommands.end());
+    FrameResult result;
+    result.sectionOccupancy = evaluate(timeMs, std::move(elapsedCommands), &result);
     return result;
 }
 

@@ -728,6 +728,44 @@ lumen::World blindSectionWorld(
     return world;
 }
 
+void testTimelineReset() {
+    auto world = blindSectionWorld();
+    world.obstacles.emplace("door", lumen::Obstacle{
+        "door", {{5.4, 0, 0}, {5.6, 3, 4}}, lumen::Material::Solid, false, true,
+    });
+    lumen::SpatialEngine engine(world);
+    engine.setObstacleActive("door", false);
+    const std::vector<lumen::Observation> person{{
+        "cam-a", "walker", {5, 1.6, 2}, {1, 0, 0}, 0.9, lumen::Posture::Standing,
+    }};
+    const auto first = engine.processFrame(500, person);
+    require(first.tracks.size() == 1 && !first.visibleZones.empty(),
+            "the open door must allow the initial sighting");
+    engine.reconcileOccupancy("room", 1, 500);
+    engine.setFixtureReportedState("fixture", lumen::ReportedLightState::On, 500, false);
+    static_cast<void>(engine.processFrame(600, {}, lumen::FrameCoverage::Incomplete));
+
+    engine.resetTimeline();
+    const auto& light = engine.fixtureStates().at("fixture");
+    require(!light.desiredOn && !light.connected && light.observedAtMs == 0
+                && light.reported == lumen::ReportedLightState::Unknown
+                && light.automationMode == lumen::AutomationMode::Auto
+                && engine.tracks().empty() && engine.corridors().empty()
+                && engine.visibleZones().empty() && engine.occupiedZones().empty()
+                && engine.occupancyTokens().empty()
+                && engine.sight("blind-zone").state == lumen::SightState::Empty
+                && engine.lightState("blind-zone") == lumen::LightState::Off,
+            "a new timeline must not inherit reports, overrides, sight or demand");
+    require(engine.processFrame(0, {}).commands.empty(),
+            "a rewind must discard future occupancy and deadlines");
+    const auto replay = engine.processFrame(1, person);
+    require(replay.tracks.size() == 1 && replay.tracks[0].id == first.tracks[0].id
+                && replay.visibleZones == first.visibleZones
+                && replay.commands.size() == 1 && replay.commands[0].on
+                && replay.commands[0].atMs == 1,
+            "replay must start with fresh IDs and the current obstacle activation");
+}
+
 void testRestoreAcrossMonotonicOrigins() {
     const lumen::OccupancyCheckpoint checkpoint{
         9000, {{"before-reboot", "room", "old-person", 8000, 8200, 0, false}},
@@ -1311,6 +1349,7 @@ int main() {
         {"occupancy_cancels_off_deadline_and_fixture_telemetry",
          testOccupancyCancelsOffDeadlineAndFixtureTelemetry},
         {"fixture_report_isolation", testFixtureReportIsolation},
+        {"timeline_reset", testTimelineReset},
         {"fixture_mapping_union_and_modes", testFixtureMappingUnionAndModes},
         {"fixture_mapping_or_and_reason_priority", testFixtureMappingOrAndReasonPriority},
         {"rejected_ghost_cannot_increment_occupancy",

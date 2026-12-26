@@ -194,7 +194,14 @@ int main(int argc, char** argv) {
                      << "FRAME_PARTIAL 9700 1\n" << eye
                      << "FRAME_PARTIAL 9800 1\n"
                      << "OBS2 cam body 2 0 0.5 -1 0 0 0.9 standing in_view 2 1.5 0.5 0.05\n"
-                     << "FRAME_UNKNOWN 10800 0\nFRAME_UNKNOWN 15800 0\n";
+                     << "FRAME_UNKNOWN 10800 0\nFRAME_UNKNOWN 15800 0\n"
+                     << "FRAME 15900 1 COMPACT\n" << eye
+                     << "FRAME_PARTIAL 16000 1 COMPACT\n" << eye
+                     << "FRAME_UNKNOWN 16100 0 COMPACT\n"
+                     << "FRAME_UNKNOWN 16100 0\n"
+                     << "FRAME 16101 0 COMPACT extra\nFRAME 16102 0 compact\n"
+                     << "FRAME 16103 0COMPACT\nFRAME 16104+0 COMPACT\n"
+                     << "FRAME_UNKNOWN 16100\t0\tCOMPACT  \nPING\n";
             commands.close();
             require(static_cast<bool>(commands), "Could not write oracle commands");
         }
@@ -203,9 +210,9 @@ int main(int argc, char** argv) {
         std::ifstream output(outputPath);
         std::vector<std::string> replies;
         for (std::string line; std::getline(output, line);) replies.push_back(line);
-        require(replies.size() == 32
-                && replies[0] == R"({"type":"ok","eye_observation_version":1,"partial_frames":true})",
-            "PING must acknowledge readiness, eye observations and partial frame support");
+        require(replies.size() == 42
+                && replies[0] == R"({"type":"ok","eye_observation_version":1,"partial_frames":true,"compact_frames":true})",
+            "PING must advertise eye observations, partial and compact frames");
         for (const std::size_t index : {1U, 2U, 5U}) {
             require(replies[index].find(
                 "\"zone_id\":\"zone\",\"active\":false,\"outdoor_occupancy\":false,\"reason\":\"direct_visibility\",\"transition\":\"pending_on\"")
@@ -269,6 +276,35 @@ int main(int argc, char** argv) {
                 && replies[30].find(R"("transition":"pending_off")") != std::string::npos
                 && replies[31].find(R"("desired_on":false)") != std::string::npos,
             "partial coverage admits a clear ray but cannot end or renew the uncertainty hold");
+        for (const auto index : {32U, 33U, 34U}) {
+            const auto& compact = replies[index];
+            require(compact.find(R"("occupancy":[)") != std::string::npos
+                        && compact.find(R"("zones":[)") != std::string::npos
+                        && compact.find(R"("sight":{)") != std::string::npos
+                        && compact.find(R"("checkpoint":{)") != std::string::npos
+                        && compact.find(R"("tracks":)") == std::string::npos
+                        && compact.find(R"("rejected":)") == std::string::npos
+                        && compact.find(R"("commands":)") == std::string::npos
+                        && compact.find(R"("fixtures":)") == std::string::npos,
+                    "compact frames must retain every controller input and omit diagnostic arrays");
+        }
+        require(replies[32].find(R"("transition":"pending_on")") != std::string::npos
+                    && replies[33].find(R"("transition":"on")") != std::string::npos
+                    && replies[34].find(R"("transition":"pending_off")") != std::string::npos
+                    && replies[35].find(R"("desired_on":true)") != std::string::npos,
+                "compact frames must drive the same timers and fixture state as full frames");
+        auto projected = replies[35];
+        projected.erase(projected.find(R"(,"tracks":)"),
+                        projected.find(R"(,"occupancy":)") - projected.find(R"(,"tracks":)"));
+        projected.erase(projected.find(R"(,"fixtures":)"),
+                        projected.find(R"(,"checkpoint":)") - projected.find(R"(,"fixtures":)"));
+        require(projected == replies[34], "a repeated loss frame must have the same controller data");
+        for (const std::size_t index : {36U, 37U, 38U, 39U}) {
+            require(replies[index].find(R"("type":"error")") != std::string::npos,
+                    "frame options must be supported, separate fields");
+        }
+        require(replies[40] == replies[34] && replies[41] == replies[0],
+                "malformed frames must not affect later requests or advance the timeline");
         output.close();
         verifyAuthoredSurfaces(argv[1], temporary.path, world);
         require(runOracle(argv[1], temporary.path / "missing-world", commandsPath,

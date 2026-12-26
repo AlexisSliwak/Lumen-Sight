@@ -223,6 +223,79 @@ test('replicas preserve disjoint updates, serialize same-home writes and reautho
   assert.equal((await pool.query("SELECT FROM control_records WHERE owner = 'A'")).rowCount, 0);
 }));
 
+test('PostgreSQL startup respects replacement loaders and their writable snapshots', {
+  skip: !databaseUrl,
+}, () => isolated(async (pool, peer) => {
+  const assigned = initial();
+  const inherited = initial();
+  const storage = new PostgresStatePersistence('postgresql://unused', {pool});
+  storage.load = async () => ({state: assigned, version: 1});
+  class CustomStorage extends PostgresStatePersistence {
+    override async load() { return {state: inherited, version: 1}; }
+  }
+  const custom = new CustomStorage('postgresql://unused', {pool: peer});
+  for (const [source, state] of [[storage, assigned], [custom, inherited]] as const) {
+    const reader = new ControlRepository(source);
+    await reader.initialize();
+    assert.deepEqual(reader.read(snapshot => snapshot), state);
+    const head = () => reader.edgeDispatch(['edge-A']).get('edge-A')?.commands[0]?.idempotencyKey;
+    assert.equal(head(), 'command-0');
+    state.edgeCommands.shift();
+    assert.equal(head(), 'command-2');
+  }
+}));
+
+test('startup and replica updates protect nested JSON while direct loads remain detached and writable', {
+  skip: !databaseUrl,
+}, () => isolated(async (pool, peer) => {
+  const writer = new ControlRepository(new PostgresStatePersistence('postgresql://unused', {pool}));
+  const storage = new PostgresStatePersistence('postgresql://unused', {pool: peer});
+  const reader = new ControlRepository(storage);
+  await writer.initialize();
+  await writer.mutate(state => Object.assign(state, initial()));
+  await reader.initialize();
+  assert.deepEqual(reader.project('A', state => state.homes[0]?.zones), []);
+  for (const active of [true, false]) {
+    await writer.mutateEdge('edge-A', draft => {
+      const current = draft.homes[0];
+      assert.ok(current);
+      draft.homes[0] = {
+        ...current,
+        worldConfiguration: {
+          schemaVersion: 3, propertyBoundaryConfirmed: true, cameras: [], portals: [],
+          sections: [{id: 's', coverage: 'covered', occupancyPolicy: 'direct', confirmed: true}],
+          zones: [{id: 'z', sectionId: 's', confirmed: true, fixtureIds: ['lamp']}],
+          fixtures: [{id: 'lamp', entityBindingId: 'light.porch', location: 'indoor',
+            managed: true, zoneIds: ['z']}],
+        },
+        zones: [{
+          id: 'z', homeId: 'A', name: 'Porch', sectionId: 's', transition: active ? 'on' : 'off',
+          active, reasons: active ? ['direct_visibility'] : [],
+        }],
+      };
+    });
+    await reader.refresh();
+    const loaded = await storage.load();
+    const zone = loaded?.state.homes[0]?.zones[0];
+    assert.ok(zone);
+    assert.equal(Reflect.set(zone.reasons, 0, 'manual_override'), true);
+    const restarted = new ControlRepository(storage);
+    await restarted.initialize();
+    for (const repository of [reader, restarted]) {
+      repository.project('A', state => {
+        const current = state.homes[0]?.zones[0];
+        const fixture = state.homes[0]?.worldConfiguration?.fixtures[0];
+        assert.ok(current && fixture);
+        assert.equal(Reflect.set(fixture.zoneIds, 0, 'other'), false);
+        assert.equal(Reflect.set(current.reasons, 0, 'manual_override'), false);
+        assert.deepEqual(current.reasons, active ? ['direct_visibility'] : []);
+        assert.equal(current.active, active);
+      });
+      assert.deepEqual(repository.read(state => state), writer.read(state => state));
+    }
+  }
+}));
+
 test('a disjoint commit merges once and refreshes both home cursors before the next read', {
   skip: !databaseUrl,
 }, () => isolated(async (pool, peer) => {

@@ -36,7 +36,7 @@ import {
 } from '../shared/protocol-v2.js';
 import {deletionBlocked, sessionClient, type SessionClient} from '../shared/account.js';
 import {accountOverview, activityPage, removeAccount} from './account.js';
-import {fromWire, toWire} from '../shared/wire.js';
+import {fromWire, toWire, toWireJson} from '../shared/wire.js';
 import {EdgeEnvelope} from '../shared/generated/lumen_v2.js';
 import {EDGE_MESSAGE_BYTES, EdgeSnapshotAssembler} from './edge-snapshot.js';
 import {EdgeTelemetry} from './edge-telemetry.js';
@@ -2210,20 +2210,10 @@ export async function createControlPlane(
     if (request.url === '/healthz' || request.url === '/readyz') return;
     await repository.refresh();
   });
-  app.addHook('onSend', async (request, reply, payload) => {
-    if (request.url.startsWith(`${API_PREFIX}/openapi.json`)) return payload;
-    if (
-      typeof payload === 'string' &&
-      reply.getHeader('content-type')?.toString().includes('application/json')
-    ) {
-      try {
-        return JSON.stringify(toWire(JSON.parse(payload) as unknown));
-      } catch {
-        return payload;
-      }
-    }
-    return payload;
-  });
+  // Fastify passes JSON objects here before encoding. Strings, buffers and
+  // streams bypass this hook, and OpenAPI must retain its schema keys.
+  app.addHook('preSerialization', async (request, _reply, payload) =>
+    request.url.startsWith(`${API_PREFIX}/openapi.json`) ? payload : toWireJson(payload));
   app.setErrorHandler((error, request, reply) => {
     const known = error instanceof HttpError;
     const reportedStatus = error instanceof Error && 'statusCode' in error

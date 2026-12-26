@@ -3,12 +3,14 @@
 #include "detail/sight_json.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -151,10 +153,7 @@ void writeCheckpoint(
     output << "]}";
 }
 
-void writeFrame(
-    const SpatialEngine& engine,
-    const lumen::FrameResult& frame) {
-    std::cout << "{\"type\":\"runtime\",\"at_ms\":" << frame.atMs;
+void writeObservations(const lumen::FrameResult& frame) {
     std::cout << ",\"tracks\":[";
     bool first = true;
     for (const lumen::Track& track : frame.tracks) {
@@ -183,9 +182,15 @@ void writeFrame(
                   << ",\"reason\":" << quoteJsonString(rejected.reason)
                   << '}';
     }
-    std::cout << "],\"occupancy\":[";
-    first = true;
-    for (const auto& [sectionId, occupancy] : frame.sectionOccupancy) {
+    std::cout << ']';
+}
+
+void writeOccupancy(
+    const SpatialEngine& engine,
+    const std::map<std::string, lumen::SectionOccupancy>& sections) {
+    std::cout << ",\"occupancy\":[";
+    bool first = true;
+    for (const auto& [sectionId, occupancy] : sections) {
         if (!first) std::cout << ',';
         first = false;
         const auto section = engine.world().sections.find(sectionId);
@@ -217,15 +222,19 @@ void writeFrame(
                   << ",\"expires_at_ms\":" << occupancy.expiresAtMs
                   << '}';
     }
-    std::cout << "],\"zones\":[";
-    first = true;
-    for (const auto& [zoneId, reason] : frame.activationReasons) {
+    std::cout << ']';
+}
+
+void writeZones(const SpatialEngine& engine) {
+    std::cout << ",\"zones\":[";
+    bool first = true;
+    for (const auto& [zoneId, zone] : engine.world().zones) {
         if (!first) std::cout << ',';
         first = false;
         const lumen::LightState state = engine.lightState(zoneId);
         const bool active = state == lumen::LightState::On
             || state == lumen::LightState::PendingOff;
-        const auto& zone = engine.world().zones.at(zoneId);
+        const auto reason = engine.activationReason(zoneId);
         const auto section = engine.world().sections.find(zone.sectionId);
         const bool outdoorOccupancy = reason == lumen::ActivationReason::BlindOccupancy
             && section != engine.world().sections.end()
@@ -242,8 +251,12 @@ void writeFrame(
         lumen::detail::writeSight(std::cout, engine.sight(zoneId));
         std::cout << '}';
     }
-    std::cout << "],\"fixtures\":[";
-    first = true;
+    std::cout << ']';
+}
+
+void writeFixturesAndCommands(const lumen::FrameResult& frame) {
+    std::cout << ",\"fixtures\":[";
+    bool first = true;
     for (const auto& [fixtureId, fixture] : frame.fixtureStates) {
         if (!first) std::cout << ',';
         first = false;
@@ -272,9 +285,20 @@ void writeFrame(
                   << ",\"reason\":" << quoteJsonString(lumen::toString(command.reason))
                   << '}';
     }
-    std::cout << "],\"checkpoint\":";
-    writeCheckpoint(
-        std::cout, engine.occupancyCheckpoint(frame.atMs));
+    std::cout << ']';
+}
+
+void writeFrame(
+    const SpatialEngine& engine, lumen::Millis timeMs,
+    const std::map<std::string, lumen::SectionOccupancy>& occupancy,
+    const lumen::FrameResult* details = nullptr) {
+    std::cout << "{\"type\":\"runtime\",\"at_ms\":" << timeMs;
+    if (details) writeObservations(*details);
+    writeOccupancy(engine, occupancy);
+    writeZones(engine);
+    if (details) writeFixturesAndCommands(*details);
+    std::cout << ",\"checkpoint\":";
+    writeCheckpoint(std::cout, engine.occupancyCheckpoint(timeMs));
     std::cout << "}\n" << std::flush;
 }
 
@@ -338,7 +362,7 @@ int run(const std::filesystem::path& project) {
         bool consumed = false;
         try {
             if (command == "PING") {
-                std::cout << R"({"type":"ok","eye_observation_version":1,"partial_frames":true})"
+                std::cout << R"({"type":"ok","eye_observation_version":1,"partial_frames":true,"compact_frames":true})"
                           << '\n' << std::flush;
             } else if (command == "FRAME" || command == "FRAME_UNKNOWN"
                        || command == "FRAME_PARTIAL") {
@@ -348,9 +372,14 @@ int run(const std::filesystem::path& project) {
                 std::getline(std::cin, line);
                 consumed = true;
                 std::istringstream header(std::move(line));
+                std::string option;
                 std::string extra;
-                if (!(header >> timeMs >> size) || !std::in_range<std::size_t>(size)
-                    || (header >> extra)) {
+                // Numeric extraction stops at the first non-digit. Require a
+                // separator so a suffix such as "0COMPACT" cannot opt in.
+                if (!(header >> timeMs) || !std::isspace(header.peek())
+                    || !(header >> size) || !std::in_range<std::size_t>(size)
+                    || (!header.eof() && !std::isspace(header.peek()))
+                    || ((header >> option) && (option != "COMPACT" || (header >> extra)))) {
                     throw std::runtime_error("Malformed FRAME header");
                 }
                 const auto count = static_cast<std::size_t>(size);
@@ -376,7 +405,13 @@ int run(const std::filesystem::path& project) {
                 }
                 const auto coverage = command == "FRAME"
                     ? lumen::FrameCoverage::Complete : lumen::FrameCoverage::Incomplete;
-                writeFrame(engine, engine.processFrame(timeMs, observations, coverage));
+                if (option == "COMPACT") {
+                    const auto occupancy = engine.processFrameInPlace(timeMs, observations, coverage);
+                    writeFrame(engine, timeMs, occupancy);
+                } else {
+                    const auto frame = engine.processFrame(timeMs, observations, coverage);
+                    writeFrame(engine, frame.atMs, frame.sectionOccupancy, &frame);
+                }
             } else if (command == "REPORTED") {
                 std::string fixtureId;
                 std::string state;
@@ -417,7 +452,8 @@ int run(const std::filesystem::path& project) {
                 }
                 engine.reconcileOccupancy(
                     sectionId, count, observedAtMs);
-                writeFrame(engine, engine.reevaluate(observedAtMs));
+                const auto frame = engine.reevaluate(observedAtMs);
+                writeFrame(engine, frame.atMs, frame.sectionOccupancy, &frame);
             } else if (command == "RESTORE") {
                 OccupancyCheckpoint checkpoint;
                 lumen::Millis elapsedMs{};
@@ -464,6 +500,8 @@ int run(const std::filesystem::path& project) {
 } // namespace
 
 int main(int argc, char** argv) {
+    std::ios_base::sync_with_stdio(false);
+    std::cin.tie(nullptr);
     try {
         if (argc != 3 || std::string(argv[1]) != "--world") {
             std::cerr << "usage: lumen_edge_oracle --world <project-directory>\n";

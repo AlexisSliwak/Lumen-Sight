@@ -50,6 +50,302 @@ function fixture(t: TestContext, withLight = true) {
   return {runtime, store, ha, candidates, directory};
 }
 
+test('a failed report preserves the last committed state and pending attribution until retry', async t => {
+  const {runtime, store, directory} = fixture(t);
+  const attribution: boolean[] = [];
+  runtime.attachCore({...core, reported: async (_id, _state, _at, commanded) => {
+    attribution.push(commanded);
+  }});
+  await runtime.setManualMode('home-1', 'fixture-1', 'forced_on', 'switch-on');
+  using db = new DatabaseSync(join(directory, 'edge.sqlite'));
+  const before = store.lights('home-1');
+  const events = store.pendingEvents();
+  const sequence = store.home('home-1')?.eventSequence;
+  const report: HaLightState = {entityId: 'light.first', name: 'First', reportedState: 'on',
+    connected: true, observedAt: 50};
+  db.exec(`CREATE TRIGGER reject_report BEFORE INSERT ON outbox
+    BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END`);
+  await assert.rejects(runtime.observeLightState(report), /outbox unavailable/u);
+  assert.deepEqual(store.lights('home-1'), before);
+  assert.deepEqual(store.pendingEvents(), events);
+  assert.equal(store.home('home-1')?.eventSequence, sequence);
+  assert.deepEqual(attribution, []);
+  db.exec('DROP TRIGGER reject_report');
+  await runtime.observeLightState(report);
+  assert.deepEqual(attribution, [true]);
+  assert.equal(store.light('home-1', 'fixture-1')?.reportedState, 'on');
+  assert.equal(store.pendingEvents().length, events.length + 1);
+  assert.equal(store.pendingEvents().at(-1)?.payload, JSON.stringify(store.lights('home-1')[0]));
+});
+
+test('a transport failure keeps its retry when the unavailable report rolls back', async t => {
+  const {runtime, store, directory, ha} = fixture(t);
+  t.mock.timers.enable({apis: ['setTimeout']});
+  using db = new DatabaseSync(join(directory, 'edge.sqlite'));
+  const requests: boolean[] = [];
+  ha.setLight = async (_id, on) => {
+    requests.push(on);
+    if (requests.length === 1) {
+      db.exec(`CREATE TRIGGER reject_report BEFORE INSERT ON outbox
+        BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END`);
+      throw new Error('transport failure');
+    }
+  };
+  await assert.rejects(runtime.setManualMode('home-1', 'fixture-1', 'forced_on', 'switch-on'),
+    /outbox unavailable/u);
+  assert.equal(store.light('home-1', 'fixture-1')?.desiredOn, true);
+  assert.equal(store.light('home-1', 'fixture-1')?.reportedState, 'off');
+  db.exec('DROP TRIGGER reject_report');
+  t.mock.timers.tick(1_000);
+  await turn();
+  assert.deepEqual(requests, [true, true]);
+  await runtime.observeLightState({entityId: 'light.first', name: 'First', reportedState: 'on',
+    connected: true, observedAt: 51});
+  t.mock.timers.tick(30_000);
+  await turn();
+  assert.deepEqual(requests, [true, true]);
+});
+
+for (const rollback of [false, true]) {
+  test(`a failed reversal keeps its retry and attributes the late command (rollback: ${rollback})`, async t => {
+    const {runtime, store, directory, ha} = fixture(t);
+    t.mock.timers.enable({apis: ['setTimeout']});
+    using db = new DatabaseSync(join(directory, 'edge.sqlite'));
+    const requests: boolean[] = [];
+    const attribution: boolean[] = [];
+    runtime.attachCore({...core, reported: async (_id, _state, _at, commanded) => {
+      attribution.push(commanded);
+    }});
+    ha.setLight = async (_id, on) => {
+      requests.push(on);
+      if (requests.length === 2) {
+        if (rollback) db.exec(`CREATE TRIGGER reject_report BEFORE INSERT ON outbox
+          BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END`);
+        throw new Error('transport failure');
+      }
+    };
+    await runtime.applyZoneDemand('home-1', [
+      {zoneId: 'zone-1', active: true, reason: 'direct_visibility'},
+    ]);
+    await runtime.applyZoneDemand('home-1', []);
+    await turn();
+    const failed = store.light('home-1', 'fixture-1');
+    assert.equal(failed?.desiredOn, false);
+    assert.equal(failed?.reportedState, rollback ? 'off' : 'unavailable');
+    if (rollback) db.exec('DROP TRIGGER reject_report');
+    t.mock.timers.tick(999);
+    assert.deepEqual(requests, [true, false]);
+    t.mock.timers.tick(1);
+    await turn();
+    assert.deepEqual(requests, [true, false, false]);
+    const report = {entityId: 'light.first', name: 'First', connected: true};
+    await runtime.observeLightState({...report, reportedState: 'on', observedAt: 50});
+    assert.equal(store.light('home-1', 'fixture-1')?.overrideMode, 'auto');
+    await runtime.observeLightState({...report, reportedState: 'off', observedAt: 51});
+    t.mock.timers.tick(30_000);
+    await turn();
+    assert.deepEqual(requests, [true, false, false]);
+    await runtime.observeLightState({...report, reportedState: 'on', observedAt: 52});
+    assert.deepEqual(attribution, [true, true, false]);
+    assert.equal(store.light('home-1', 'fixture-1')?.overrideMode, 'external_override');
+  });
+
+  test(`two refused reversals retain the original request until its report (rollback: ${rollback})`, async t => {
+    const {runtime, store, directory, ha} = fixture(t);
+    t.mock.timers.enable({apis: ['setTimeout']});
+    using db = new DatabaseSync(join(directory, 'edge.sqlite'));
+    const requests: boolean[] = [];
+    const attribution: boolean[] = [];
+    runtime.attachCore({...core, reported: async (_id, _state, _at, commanded) => {
+      attribution.push(commanded);
+    }});
+    ha.setLight = async (_id, on) => {
+      requests.push(on);
+      if (requests.length === 2 || requests.length === 3) {
+        if (rollback) db.exec(`CREATE TRIGGER reject_report BEFORE INSERT ON outbox
+          BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END`);
+        throw new Error('refused');
+      }
+    };
+    for (const active of [true, false, true, false]) {
+      await runtime.applyZoneDemand('home-1', [{zoneId: 'zone-1', active, reason: 'direct_visibility'}]);
+      await turn();
+      if (rollback) db.exec('DROP TRIGGER IF EXISTS reject_report');
+    }
+    assert.deepEqual(requests, [true, false, true, false]);
+    const report = {entityId: 'light.first', name: 'First', connected: true};
+    await runtime.observeLightState({...report, reportedState: 'on', observedAt: 50});
+    assert.equal(store.light('home-1', 'fixture-1')?.overrideMode, 'auto');
+    await runtime.observeLightState({...report, reportedState: 'off', observedAt: 51});
+    assert.deepEqual(attribution, [true, true]);
+    await runtime.observeLightState({...report, reportedState: 'on', observedAt: 52});
+    assert.deepEqual(attribution, [true, true, false]);
+    assert.equal(store.light('home-1', 'fixture-1')?.overrideMode, 'external_override');
+    t.mock.timers.tick(31_000);
+    await turn();
+    assert.deepEqual(requests, [true, false, true, false]);
+  });
+}
+
+for (const failures of [1, 4]) {
+  test(`manual changes win after ${failures} failed automatic reversals`, async t => {
+    const {runtime, store, ha} = fixture(t);
+    t.mock.timers.enable({apis: ['setTimeout']});
+    const requests: boolean[] = [];
+    const attribution: boolean[] = [];
+    runtime.attachCore({...core, reported: async (_id, _state, _at, commanded) => {
+      attribution.push(commanded);
+    }});
+    ha.setLight = async (_id, on) => {
+      requests.push(on);
+      if (requests.length > 1 && requests.length <= failures + 1) throw new Error('refused');
+    };
+    const targets = Array.from({length: failures + 2}, (_, index) => index % 2 === 0);
+    for (const active of targets) {
+      await runtime.applyZoneDemand('home-1', [{zoneId: 'zone-1', active, reason: 'direct_visibility'}]);
+      await turn();
+    }
+    assert.deepEqual(requests, targets);
+    const on = targets.at(-1);
+    const report = {entityId: 'light.first', name: 'First', connected: true};
+    await runtime.observeLightState({...report, reportedState: on ? 'on' : 'off', observedAt: 50});
+    await runtime.observeLightState({...report, reportedState: on ? 'off' : 'on', observedAt: 51});
+    t.mock.timers.tick(31_000);
+    await turn();
+    assert.deepEqual(attribution, [true, false]);
+    assert.equal(store.light('home-1', 'fixture-1')?.overrideMode, 'external_override');
+    assert.deepEqual(requests, targets);
+  });
+}
+
+async function refusedTarget(t: TestContext, targets: boolean[]) {
+  const {runtime, store, ha} = fixture(t);
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const requests: boolean[] = [];
+  const attribution: boolean[] = [];
+  runtime.attachCore({...core, reported: async (_id, _state, _at, commanded) => {
+    attribution.push(commanded);
+  }});
+  ha.setLight = async (_id, on) => {
+    requests.push(on);
+    if (requests.length === targets.length) throw new Error('refused');
+  };
+  const demand = (active: boolean) => runtime.applyZoneDemand('home-1', [
+    {zoneId: 'zone-1', active, reason: 'direct_visibility'},
+  ]);
+  for (const target of targets) {
+    await demand(target);
+    await turn();
+  }
+  assert.deepEqual(requests, targets);
+  const state = (on: boolean, observedAt: number): HaLightState => ({
+    entityId: 'light.first', name: 'First', connected: true, observedAt, reportedState: on ? 'on' : 'off',
+  });
+  return {runtime, store, ha, requests, attribution, demand, state};
+}
+
+for (const target of [false, true]) {
+  test(`a reconnect cannot confirm a refused target of ${target ? 'on' : 'off'}`, async t => {
+    const targets = target ? [true, false, true] : [true, false];
+    const {runtime, store, ha, requests, attribution, state} = await refusedTarget(t, targets);
+    if (target) await runtime.observeLightState(state(true, 50));
+    ha.lightCandidates = async () => [state(target, 51)];
+    await runtime.reconcileLights();
+    await runtime.observeLightState(state(!target, 52));
+    assert.equal(store.light('home-1', 'fixture-1')?.overrideMode, 'auto');
+    assert.deepEqual(attribution, target ? [true, false, true] : [false, true]);
+    t.mock.timers.tick(1_000);
+    await turn();
+    assert.deepEqual(requests, [...targets, target]);
+    await runtime.observeLightState(state(target, 53));
+    await runtime.observeLightState(state(!target, 54));
+    assert.deepEqual(attribution.slice(-2), [true, false]);
+    assert.equal(store.light('home-1', 'fixture-1')?.overrideMode, 'external_override');
+  });
+}
+
+test('reconnecting after the last late report retries a refused target just once', async t => {
+  const {runtime, ha, requests, attribution, state} = await refusedTarget(t, [true, false]);
+  const receipt = deferred<void>();
+  ha.lightCandidates = async () => [state(true, 50)];
+  ha.setLight = async (_id, on) => {
+    requests.push(on);
+    await receipt.promise;
+  };
+  const reconnect = runtime.reconcileLights();
+  await turn();
+  assert.deepEqual(requests, [true, false, false]);
+  t.mock.timers.tick(1_000);
+  await turn();
+  receipt.resolve();
+  await reconnect;
+  await runtime.observeLightState(state(false, 51));
+  assert.deepEqual(attribution, [true, true]);
+  t.mock.timers.tick(31_000);
+  await turn();
+  assert.deepEqual(requests, [true, false, false]);
+});
+
+test('returning to the reported state after a refused target needs no command', async t => {
+  const {runtime, store, requests, attribution, demand, state} = await refusedTarget(t, [true, false]);
+  await runtime.observeLightState(state(true, 50));
+  await demand(true);
+  t.mock.timers.tick(31_000);
+  await turn();
+  assert.deepEqual(requests, [true, false]);
+  await runtime.observeLightState(state(false, 51));
+  assert.deepEqual(attribution, [true, false]);
+  assert.equal(store.light('home-1', 'fixture-1')?.overrideMode, 'external_override');
+});
+
+test('a refused retry does not erase an earlier accepted reversal', async t => {
+  const {runtime, store, ha} = fixture(t);
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const requests: boolean[] = [];
+  ha.lightCandidates = async () => [];
+  ha.setLight = async (_id, on) => {
+    requests.push(on);
+    if (requests.length === 3) throw new Error('refused');
+  };
+  const demand = [{zoneId: 'zone-1', active: true, reason: 'direct_visibility' as const}];
+  await runtime.applyZoneDemand('home-1', demand);
+  await runtime.applyZoneDemand('home-1', []);
+  t.mock.timers.tick(5_000);
+  await turn();
+  await runtime.applyZoneDemand('home-1', demand);
+  assert.deepEqual(requests, [true, false, false, true]);
+  const report = {entityId: 'light.first', name: 'First', connected: true};
+  await runtime.observeLightState({...report, reportedState: 'on', observedAt: 50});
+  await runtime.observeLightState({...report, reportedState: 'off', observedAt: 51});
+  await runtime.observeLightState({...report, reportedState: 'on', observedAt: 52});
+  assert.equal(store.light('home-1', 'fixture-1')?.overrideMode, 'auto');
+  await runtime.observeLightState({...report, reportedState: 'off', observedAt: 53});
+  assert.equal(store.light('home-1', 'fixture-1')?.overrideMode, 'external_override');
+});
+
+test('ignored writes cannot confirm a frame or advance its event sequence', t => {
+  const {runtime, store, directory} = fixture(t, false);
+  using db = new DatabaseSync(join(directory, 'edge.sqlite'));
+  const occupancy = [{homeId: 'home-1', sectionId: 'hall', name: 'Hall', count: 1,
+    confidence: 'confirmed' as const, outdoor: false, lastEvidenceMonotonicMs: 10}];
+  const apply = () => runtime.applyCoreFrame('home-1', occupancy,
+    [{zoneId: 'z', active: true, reason: 'direct_visibility'}], {captured_at_ms: 10, tokens: []});
+  assert.throws(() => store.appendEvent('other-home', 'test', {}), /Unknown home/u);
+  for (const table of ['occupancy', 'zones', 'outbox', 'core_checkpoints']) {
+    db.exec(`CREATE TRIGGER skip_write BEFORE INSERT ON ${table} BEGIN SELECT RAISE(IGNORE); END`);
+    assert.throws(apply, /not persisted/u, table);
+    db.exec('DROP TRIGGER skip_write');
+    assert.deepEqual(store.occupancy('home-1'), []);
+    assert.deepEqual(store.zones('home-1'), []);
+    assert.deepEqual(store.pendingEvents(), []);
+    assert.equal(store.home('home-1')?.eventSequence, 0);
+    assert.equal(store.coreCheckpoint('home-1'), undefined);
+  }
+  apply();
+  assert.deepEqual(store.pendingEvents().map(event => event.sequence), [1, 2]);
+  assert.deepEqual(store.occupancy('home-1'), occupancy);
+});
+
 test('a late Home Assistant failure cannot restore a superseded mode or retry it', async (t) => {
   const {runtime, ha} = fixture(t);
   const requests: Array<ReturnType<typeof deferred<void>> & {on: boolean}> = [];
@@ -379,6 +675,80 @@ for (const source of ['fresh', 'missing'] as const) {
     assert.equal(store.sectionOccupancy('home-1', 'hall')?.count, 1);
   });
 }
+
+test('advancing evidence, pruning and acknowledgements do not reload unchanged lighting', t => {
+  const {runtime, store} = fixture(t);
+  store.transaction(() => {
+    for (let i = 0; i < 4096; i++) store.appendEvent('home-1', 'camera_state', {i});
+  });
+  const session = Symbol();
+  const frame = (at: number) => runtime.applyCoreFrame('home-1', [
+    {homeId: 'home-1', sectionId: 'room', name: 'Room', count: 1, confidence: 'confirmed',
+      outdoor: false, lastEvidenceMonotonicMs: at},
+  ], [{zoneId: 'zone-1', active: false, reason: 'none',
+    sight: {zoneId: 'zone-1', state: at % 2 ? 'uncertain' : 'blocked'}}],
+  {captured_at_ms: at, tokens: [{section_id: 'room', last_observed_at_ms: at}]}, 'fresh', session);
+  frame(1);
+  frame(2);
+  frame(3);
+  const zones = t.mock.method(store, 'zones');
+  const lights = t.mock.method(store, 'lights');
+  const sequence = store.home('home-1')?.eventSequence;
+  assert.ok(sequence);
+  frame(4);
+  frame(5);
+  const pending = store.pendingEvents(5000);
+  assert.equal(pending.length, 4096);
+  const latest = pending.at(-1);
+  assert.ok(latest);
+  store.acknowledgeEvents([latest.id, latest.id]);
+  frame(6);
+  assert.equal(zones.mock.callCount() + lights.mock.callCount(), 0);
+  assert.equal(store.home('home-1')?.eventSequence, sequence + 3);
+  assert.equal(store.sectionOccupancy('home-1', 'room')?.lastEvidenceMonotonicMs, 6);
+  assert.equal(runtime.latestSight('home-1').zones[0]?.state, 'blocked');
+  assert.deepEqual(store.coreCheckpoint('home-1')?.value,
+    {captured_at_ms: 6, tokens: [{section_id: 'room', last_observed_at_ms: 6}]});
+  assert.deepEqual(store.pendingEvents(5000).slice(-2).map(event => event.sequence),
+    [sequence + 1, sequence + 3]);
+  const lamp = store.light('home-1', 'fixture-1');
+  assert.ok(lamp);
+  store.upsertLight({...lamp, desiredOn: true});
+  frame(7);
+  assert.equal(store.light('home-1', lamp.id)?.desiredOn, false);
+});
+
+test('trigger writes while staging occupancy invalidate demand in the same frame', t => {
+  const {runtime, store, directory} = fixture(t);
+  using other = new DatabaseSync(join(directory, 'edge.sqlite'));
+  other.exec(`CREATE TRIGGER touch_zone AFTER UPDATE ON occupancy
+    WHEN json_extract(new.body, '$.lastEvidenceMonotonicMs')=4
+    BEGIN DELETE FROM zones WHERE home_id=new.home_id; END`);
+  const section = {homeId: 'home-1', sectionId: 'hall', name: 'Hall', count: 1,
+    confidence: 'confirmed' as const, outdoor: false, lastEvidenceMonotonicMs: 0};
+  const frame = (at: number) => runtime.applyCoreFrame('home-1',
+    [{...section, lastEvidenceMonotonicMs: at}],
+    [{zoneId: 'zone-1', active: false, reason: 'none'}], {captured_at_ms: at, tokens: []});
+  for (let at = 1; at <= 4; at++) frame(at);
+  assert.equal(store.zones('home-1')[0]?.id, 'zone-1');
+  assert.deepEqual(store.pendingEvents().slice(-2).map(event => event.kind),
+    ['section_occupancy', 'zone_runtime']);
+  frame(5);
+  store.upsertOccupancy({...section, count: 0, lastEvidenceMonotonicMs: 5});
+  frame(5);
+  assert.equal(store.sectionOccupancy('home-1', 'hall')?.count, 1);
+});
+
+test('duplicate occupancy updates replay even when the zone demand is stable', t => {
+  const {runtime, store} = fixture(t, false);
+  const section = {homeId: 'home-1', sectionId: 'hall', name: 'Hall', count: 0,
+    confidence: 'uncertain' as const, outdoor: false, lastEvidenceMonotonicMs: 0};
+  for (let i = 0; i < 4; i++) {
+    runtime.applyCoreFrame('home-1', [section, {...section, count: 1}], [], {});
+  }
+  assert.equal(store.pendingEvents().length, 8);
+  assert.equal(store.sectionOccupancy('home-1', 'hall')?.count, 1);
+});
 
 test('identical batches with duplicate transitions replay each change in order', t => {
   const {runtime, store} = fixture(t, false);
