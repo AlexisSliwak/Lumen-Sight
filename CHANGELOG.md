@@ -7,6 +7,14 @@
 - Use the new Electron workspace to set up a property, study an example
   sightline without an account and open the model editor. Search for views,
   properties, fixtures, zones, cameras and occupancy sections with Ctrl+K or ⌘K.
+- Press Ctrl+F or ⌘F to filter lists. Find manual and external overrides,
+  review hidden zone selections, and open a camera or light from a failed
+  readiness check. Session history identifies which lights changed.
+- Drag the observer in Light study, pin a comparison and undo experiments.
+  Frame a selection or a collection in the editor, return to the previous
+  view and step between keyframes. Bookmark an exact topic in the guide.
+- Find settings by keyboard. Switch between service checks while they run,
+  filter services that need attention and review recent operations.
 - Choose Live status to filter problem readings and save a private snapshot.
   Sign in through your own browser or recover a damaged local login. Ending
   a session also closes its open views on the coordinator.
@@ -64,6 +72,9 @@
 
 ### Lighting and mapping
 
+- Check the reviewed world before activation and the reported count before
+  a correction. Removing a zone or section retires its readings without
+  changing fixture assignments. Missing eye-height evidence stays unconfirmed.
 - Reduce memory use during depth reconstruction, idle database writes when
   cameras are unavailable and work per light report during reconnection.
 - Calibrate in the camera's normalized image space using surveyed floor
@@ -96,6 +107,12 @@
 
 ### Services and mobile
 
+- Search the phone's property and device lists. Inspect each assigned zone,
+  adjust occupancy drafts and check activation requirements from Home.
+  Find interrupted passes by property, coordinator or pass ID.
+- Approve a sign-in in a narrow browser window and check the original app
+  after an uncertain response. The terminal dashboard can filter issues
+  and overrides and rechecks reviewed actions before sending.
 - Use the React Native companion for sign-in, device pairing, guided mapping
   and property controls. Encrypted capture journals preserve separate passes
   across interruptions and resume from acknowledged progress.

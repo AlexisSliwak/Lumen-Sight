@@ -33,6 +33,7 @@ interface CloudMessage {
   readonly outbox_ids?: number[];
   readonly command?: unknown;
   readonly home_id?: string;
+  readonly event_sequence?: number;
   readonly expected_sequence?: number;
   readonly homes?: ReadonlyArray<{
     readonly home_id: string;
@@ -373,7 +374,7 @@ export class CloudLink extends EventEmitter {
         this.#commitAcknowledgements(delivery);
         delivery.pending.clear();
         delivery.replay += 1;
-        this.emit('runtime-snapshot-ack', message.home_id);
+        this.emit('runtime-snapshot-ack', message.home_id, message.event_sequence);
         // The snapshot covers a compacted sequence gap. Replay the retained
         // rows now so exact-ID acknowledgements can drain them even when idle.
         void this.#flush();

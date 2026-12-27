@@ -24,6 +24,8 @@ export interface CliSession {
   readonly authGeneration?: string;
   readonly pendingHomeCreations?: Readonly<Record<string, string>>;
   readonly pendingMutations?: Readonly<Record<string, string>>;
+  // Older builds validate the exact digest length of pendingMutations.
+  readonly pendingCountReviews?: Readonly<Record<string, string>>;
   readonly tokens?: AuthTokens;
   readonly selectedHomeId?: string;
   readonly localEdges?: Readonly<Record<string, LocalEdgeSessionBinding>>;
@@ -82,11 +84,12 @@ function isTokens(value: unknown): value is AuthTokens {
   );
 }
 
-function validPendingRequests(pending: unknown): boolean {
+function validPendingRequests(pending: unknown, scoped = false): boolean {
+  const pattern = scoped ? /^[a-f0-9]{128}$/u : /^[a-f0-9]{64}$/u;
   return pending === undefined || (pending !== null && typeof pending === 'object' &&
     !Array.isArray(pending) && Object.keys(pending).length <= 32 &&
     Object.entries(pending).every(([digest, id]) =>
-      /^[a-f0-9]{64}$/u.test(digest) && typeof id === 'string' && /^[a-f0-9-]{36}$/u.test(id)));
+      pattern.test(digest) && typeof id === 'string' && /^[a-f0-9-]{36}$/u.test(id)));
 }
 
 function isSession(value: unknown): value is CliSession {
@@ -96,6 +99,7 @@ function isSession(value: unknown): value is CliSession {
   return (
     typeof record.endpoint === 'string' &&
     validPendingRequests(record.pendingHomeCreations) && validPendingRequests(record.pendingMutations) &&
+    validPendingRequests(record.pendingCountReviews, true) &&
     (record.authGeneration === undefined || typeof record.authGeneration === 'string') &&
     (record.tokens === undefined || isTokens(record.tokens)) &&
     (record.selectedHomeId === undefined ||

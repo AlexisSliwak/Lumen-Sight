@@ -14,6 +14,17 @@ import {
 } from '../../dist/cli/services/studio-updates.js';
 import type {SettingsState} from './contracts';
 
+function preferencePreview(value: Preferences) {
+  const on = (enabled: boolean) => enabled ? 'On' : 'Off';
+  return [
+    'Update alerts · ' + on(value.updateNotifications),
+    'Connection alerts · ' + on(value.connectionNotifications),
+    'Automation alerts · ' + on(value.automationNotifications),
+    'Compact sidebar · ' + on(value.collapsedSidebar),
+    'Room view · ' + (value.elevation ? 'Elevation' : 'Plan'),
+  ].join('\n');
+}
+
 export class SettingsDesk {
   readonly #win: BrowserWindow;
   readonly #directory: string;
@@ -308,7 +319,8 @@ export class SettingsDesk {
       }
       case 'reset':
         if (await this.#confirm('Restore default preferences?',
-          'Reset the release channel, automatic checks and downloads, notifications and window layout. Your accounts, properties, files and services stay as they are.', 'Restore defaults')) {
+          channelName(defaults.channel) + ' · Turn off automatic checks and downloads and reset window positions. ' +
+          'Your accounts, properties, files and services stay as they are.\n\n' + preferencePreview(defaults), 'Restore defaults')) {
           await this.#edit(() => ({value: defaults, askForUpdates: false, automaticDownloads: false}));
           this.#resetLayout();
         }
@@ -325,7 +337,7 @@ export class SettingsDesk {
         try { imported = importPreferences(readSmallFile(file)); }
         catch { throw new Error('Choose a valid LumenSight preferences export. Your current settings are unchanged.'); }
         if (await this.#confirm('Replace your preferences?', channelName(imported.channel) +
-          ' · Restore notification and layout choices. This computer keeps its automatic check and download permissions.', 'Import')) {
+          ' · This computer keeps its automatic check and download permissions.\n\n' + preferencePreview(imported), 'Import')) {
           await this.#edit(saved => ({...saved, value: {...imported, automaticChecks: saved.value.automaticChecks}}));
         }
         break;

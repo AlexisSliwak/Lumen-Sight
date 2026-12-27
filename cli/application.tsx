@@ -1103,12 +1103,13 @@ export function createProgram(
     .option('--home <id>', 'home id')
     .option('--json', 'emit machine-readable JSON')
     .action(async (sectionId: string, options: ManagedOptions) => {
-      const receipt = await controlPlane(dependencies).clearOccupancy(
+      const {cleanupWarning, ...receipt} = await controlPlane(dependencies).clearOccupancy(
         sectionId,
         options.home,
       );
       if (options.json) writeJson(dependencies.stdout, receipt);
       else writeLine(dependencies.stdout, `Occupancy reconciliation queued for ${receipt.sectionId} (${receipt.requestId}).`);
+      if (cleanupWarning) writeLine(dependencies.stderr, cleanupWarning);
     });
 
   program

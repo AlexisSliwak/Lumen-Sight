@@ -6,10 +6,28 @@ import type {
   SectionOccupancy,
   ZoneRuntimeState,
 } from '../shared/contracts.js';
-import type {RuntimeHomeRecord} from './store.js';
+import type {HomeRecord, RuntimeHomeRecord} from './store.js';
+import type {AuthoredWorldConfiguration} from './world-configuration.js';
 
 type Observation = Record<string, unknown>;
 type Catalog = Pick<RuntimeHomeRecord, 'cameras' | 'lights' | 'occupancy' | 'zones'>;
+
+function worldIds(world: AuthoredWorldConfiguration) {
+  return {
+    zones: new Set(world.zones.map(zone => zone.id)),
+    sections: new Set(world.sections.map(section => section.id)),
+  };
+}
+
+/** Match the controller's pruning in the same transaction as the new world. */
+export function retainedReadings(home: RuntimeHomeRecord, world: AuthoredWorldConfiguration | null) {
+  if (!world) return {};
+  const ids = worldIds(world);
+  return {
+    zones: home.zones.filter(zone => ids.zones.has(zone.id)),
+    occupancy: home.occupancy.filter(section => ids.sections.has(section.sectionId)),
+  };
+}
 
 function observation(value: unknown): value is Observation {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -128,13 +146,24 @@ export class EdgeTelemetry {
   readonly #sections: Inventory<SectionOccupancy>;
   readonly #zones: Inventory<ZoneRuntimeState>;
   readonly #homeId: string;
+  readonly #world: HomeRecord['worldConfiguration'];
+  #ids?: ReturnType<typeof worldIds>;
 
-  constructor(home: RuntimeHomeRecord) {
+  constructor(home: RuntimeHomeRecord & Pick<HomeRecord, 'worldConfiguration'>) {
     this.#homeId = home.summary.id;
+    this.#world = home.summary.worldRevision > 0 ? home.worldConfiguration : null;
     this.#cameras = new Inventory(home.cameras, row => row.id);
     this.#lights = new Inventory(home.lights, row => row.id);
     this.#sections = new Inventory(home.occupancy, row => row.sectionId);
     this.#zones = new Inventory(home.zones, row => row.id);
+  }
+
+  // Only a newly observed ID needs a lookup. Late batches can still describe
+  // removed rooms, and legacy archives have no authoritative inventory.
+  #accepts(group: 'zones' | 'sections', id: string) {
+    if (!this.#world) return true;
+    this.#ids ??= worldIds(this.#world);
+    return this.#ids[group].has(id);
   }
 
   observe(kind: string, payload: unknown): string | undefined {
@@ -163,6 +192,7 @@ export class EdgeTelemetry {
         if (transition !== 'off' && transition !== 'turning_on' &&
             transition !== 'on' && transition !== 'pending_off') return;
         const previous = this.#zones.byId.get(id);
+        if (!previous && !this.#accepts('zones', id)) break;
         this.#zones.byId.set(id, {
           id, homeId: this.#homeId, name: previous?.name ?? id,
           sectionId: previous?.sectionId ?? null, transition,
@@ -177,6 +207,7 @@ export class EdgeTelemetry {
         if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 ||
             (confidence !== 'confirmed' && confidence !== 'uncertain')) return;
         const previous = this.#sections.byId.get(id);
+        if (!previous && !this.#accepts('sections', id)) break;
         const classification = payload.outdoor === true ? 'outdoor_property' : 'indoor';
         this.#sections.byId.set(id, {
           sectionId: id, homeId: this.#homeId,
@@ -226,6 +257,7 @@ export class EdgeTelemetry {
       if (typeof sectionId !== 'string' || !sectionId || typeof count !== 'number' ||
           !Number.isSafeInteger(count) || count < 0 || (kind !== 'indoor' && kind !== 'outdoor_property') ||
           (confidence !== 'confirmed' && confidence !== 'uncertain')) continue;
+      if (!this.#sections.byId.has(sectionId) && !this.#accepts('sections', sectionId)) continue;
       this.#sections.byId.set(sectionId, {
         sectionId, homeId: this.#homeId, name: typeof update.name === 'string' ? update.name : sectionId,
         kind, classification: kind, count, confidence,

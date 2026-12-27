@@ -1,4 +1,5 @@
 import type {ActiveWorldCamera, ActiveWorldConfiguration, ActiveWorldFixture} from '../managed-records.js';
+import type {ActivationIssues} from './activation-issues.js';
 
 interface CatalogLight {
   readonly id: string;
@@ -38,24 +39,27 @@ export class WorldBindings {
     return byId ?? byEntity;
   }
 
-  conflicts(cameras: readonly {readonly id: string}[], lights: readonly CatalogLight[]): string[] {
-    const conflicts = new Set<string>();
+  checkCatalog(cameras: readonly {readonly id: string}[], lights: readonly CatalogLight[], issues: ActivationIssues): void {
+    if (!cameras.length) issues.add('camera_calibration_incomplete');
     const seenCameras = new Set<string>();
     for (const camera of cameras) {
       const definition = this.camera(camera.id);
       if (definition === null || (definition && seenCameras.has(definition.id))) {
-        conflicts.add('camera_binding_ambiguous');
+        issues.add('camera_binding_ambiguous', 'camera', camera.id);
       }
       if (definition) seenCameras.add(definition.id);
+    }
+    // A bound camera with no fit already appears under its actionable catalog ID.
+    for (const camera of this.configuration.cameras) {
+      if (!seenCameras.has(camera.id)) issues.add('camera_calibration_incomplete', 'model_camera', camera.id);
     }
     const seenFixtures = new Set<string>();
     for (const light of lights) {
       const fixture = this.fixture(light);
       if (fixture === null || (fixture && seenFixtures.has(fixture.id))) {
-        conflicts.add('fixture_binding_ambiguous');
+        issues.add('fixture_binding_ambiguous', 'light', light.id);
       }
       if (fixture) seenFixtures.add(fixture.id);
     }
-    return [...conflicts];
   }
 }

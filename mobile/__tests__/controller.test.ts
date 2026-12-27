@@ -126,7 +126,9 @@ test('a queued correction leaves reported occupancy alone and never includes a c
   expect(submit).not.toHaveBeenCalled();
   for (const count of [0, 10000]) {
     await c.command('occupancy', section.id, {count});
-    expect(submit).toHaveBeenLastCalledWith(home.id, 'occupancy', section.id, {count});
+    expect(submit).toHaveBeenLastCalledWith(home.id, 'occupancy', section.id, {
+      count, expected_count: 3, expected_world_revision: 3,
+    });
     expect(c.getSnapshot().commandStatus).toContain('Queued');
     expect(c.getSnapshot().commandStatus).toContain('Room');
     expect(c.getSnapshot().commandStatus).toContain(String(count));
@@ -136,6 +138,20 @@ test('a queued correction leaves reported occupancy alone and never includes a c
   await c.command('occupancy', section.id, {count: 1});
   expect(c.getSnapshot().commandStatus).toBeNull();
   expect(c.getSnapshot().error).toMatch(/confirm/);
+});
+
+test('only activation binds both the reviewed world and configuration, including world zero', async () => {
+  const c = setup();
+  const submit = jest.spyOn(c.api, 'mutation').mockResolvedValue({});
+  jest.mocked(c.api.runtime).mockResolvedValue({...runtime, worldRevision: 0});
+  await c.select(home);
+  await c.command('lifecycle', '', {lifecycle: 'active'});
+  expect(submit).toHaveBeenLastCalledWith(home.id, 'lifecycle', '', {
+    lifecycle: 'active', expected_config_revision: 7, expected_world_revision: 0,
+  });
+  await c.command('lifecycle', '', {lifecycle: 'shadow'});
+  expect(submit).toHaveBeenLastCalledWith(home.id, 'lifecycle', '', {lifecycle: 'shadow', expected_config_revision: 7});
+  await c.dispose();
 });
 
 test('a late reply never places an accepted command on another property', async () => {
@@ -180,6 +196,124 @@ test('the last validated view survives a temporary outage and generic proxy deni
     expect(c.getSnapshot()).toMatchObject({home, runtime});
     expect(c.mapping.select).toHaveBeenLastCalledWith(home.id);
   }
+});
+
+async function recordingManager() {
+  const f = nativeFixture(), store = memoryCredentials();
+  const manager: Home = {...home, role: 'manager'};
+  const keys = await edgeKeys(f.native, manager.id);
+  await store.write(keys.endpoint, 'https://edge.test');
+  await store.write(keys.token, 'phone-grant');
+  const c = new Controller({
+    ...f.native,
+    async invoke(operation, args) {
+      if (operation === 'credentials.read') return store.read(String(args?.key));
+      if (operation === 'credentials.write') return store.write(String(args?.key), String(args?.value));
+      if (operation === 'credentials.delete') return store.delete(String(args?.key));
+      return f.native.invoke(operation, args);
+    },
+  }, 'https://example.test');
+  jest.spyOn(c.api, 'login').mockResolvedValue(null);
+  jest.spyOn(c.api, 'homes').mockResolvedValue([manager]);
+  const read = jest.spyOn(c.api, 'runtime').mockResolvedValue({...runtime, home: manager});
+  await c.login('user', 'test');
+  await c.select(manager);
+  await c.mapping.setUploadsPaused(manager.id, true);
+  await c.capture('start');
+  const id = c.mapping.active;
+  if (!id) throw new Error('Missing pass');
+  const frame = (sequence: number) => f.emit({type: 'frame', capture_id: id, frame_id: 'f' + sequence,
+    sequence, rgb_bytes: 'YQ==', timestamp_ns: sequence + 1, metadata: {}});
+  frame(0);
+  await flush();
+  await flush();
+  expect(c.mapping.spool.pending).toBe(1);
+  return {c, manager, read, frame, id};
+}
+
+test('a missing property at readiness closes the view without relying on another read', async () => {
+  const {c, read, id} = await recordingManager();
+  const show = jest.fn();
+  jest.spyOn(c.api, 'readiness').mockRejectedValueOnce(ApiError.response(404, '{"error":{"code":"home_not_found"}}'));
+  read.mockRejectedValueOnce(new Error('Timeout'));
+  try {
+    await c.checkReadiness(show);
+    expect(c.getSnapshot()).toMatchObject({session: 'ready', home: null, runtime: null, homes: []});
+    expect(await c.api.credentials.read('lumen_selected_home_id')).toBeNull();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(show).not.toHaveBeenCalled();
+    expect(c.mapping.available).toBe(false);
+    expect(c.mapping.active).toBeNull();
+    expect(c.mapping.savedPasses).toMatchObject([{capture_id: id, state: 'interrupted', pending_frames: 1}]);
+    expect(await c.mapping.access(home.id)).toEqual({origin: 'https://edge.test', token: 'phone-grant'});
+  } finally { await c.dispose(); }
+});
+
+test('a readiness role denial fences capture immediately and a timeout cannot restore cached Manager access', async () => {
+  const {c, read, manager, frame, id} = await recordingManager();
+  const pending = deferred<Runtime>(), show = jest.fn();
+  const previous = jest.mocked(watch).mock.lastCall;
+  jest.spyOn(c.api, 'readiness').mockRejectedValueOnce(ApiError.response(403, '{"error":{"code":"forbidden"}}'));
+  read.mockReturnValueOnce(pending.promise);
+  try {
+    const checking = c.checkReadiness(show);
+    await flush();
+    const capturing = c.mapping.capturing(manager.id);
+    previous?.[2]({...runtime, home: manager, eventSequence: 12});
+    frame(1);
+    pending.reject(new Error('Timeout'));
+    await checking;
+    await flush();
+    expect(capturing).toBe(false);
+    expect(show).not.toHaveBeenCalled();
+    expect(c.getSnapshot()).toMatchObject({
+      session: 'ready', home: {role: 'unverified'}, homes: [{role: 'unverified'}], needsRefresh: true,
+    });
+    expect(c.getSnapshot().error).toContain('Refresh');
+    expect(c.mapping.active).toBeNull();
+    expect(c.mapping.available).toBe(false);
+    expect(c.mapping.savedPasses).toMatchObject([{capture_id: id, state: 'interrupted', pending_frames: 1}]);
+    await c.capture('start');
+    expect(c.mapping.active).toBeNull();
+    expect(await c.mapping.access(manager.id)).toEqual({origin: 'https://edge.test', token: 'phone-grant'});
+
+    // A snapshot without viewer-specific role information cannot restore mapping.
+    read.mockResolvedValueOnce({...runtime, eventSequence: 12});
+    await c.setForeground(false);
+    await c.setForeground(true);
+    expect(c.mapping.available).toBe(false);
+    await c.refresh(); // The older snapshot still contains a Manager role.
+    expect(c.mapping.available).toBe(false);
+    await c.select(null);
+    read.mockRejectedValueOnce(new Error('Offline'));
+    await c.select(manager); // A stale property row still holds its old role.
+    expect(c.mapping.available).toBe(false);
+    await c.refresh();
+    await flush();
+    expect(c.mapping.available).toBe(true);
+    expect(c.getSnapshot().home?.role).toBe('manager');
+    expect(c.mapping.savedPasses).toMatchObject([{capture_id: id, pending_frames: 1}]);
+  } finally { await c.dispose(); }
+});
+
+test('a coordinator outage or unrecognized readiness route leaves offline capture available', async () => {
+  const {c, read, manager, frame} = await recordingManager();
+  const check = jest.spyOn(c.api, 'readiness');
+  try {
+    for (const error of [new Error('Offline'), new ApiError(503), new ApiError(403), new ApiError(404)]) {
+      check.mockRejectedValueOnce(error);
+      await c.checkReadiness(jest.fn());
+      expect(c.mapping.capturing(manager.id)).toBe(true);
+    }
+    expect(read).toHaveBeenCalledTimes(1);
+    frame(1);
+    await c.mapping.finish(false);
+    expect(c.mapping.savedPasses).toMatchObject([{state: 'finished', pending_frames: 2}]);
+    read.mockRejectedValueOnce(new Error('Timeout'));
+    await c.refresh();
+    await c.capture('start');
+    expect(c.mapping.capturing(manager.id)).toBe(true);
+  } finally { await c.dispose(); }
 });
 
 test.each(['homes', 'account', 'runtime', 'mutation', 'live'] as const)('a revoked session during %s clears private views and stops capture', async via => {
@@ -801,6 +935,38 @@ async function accountController(fetcher: Requester) {
   expect(c.getSnapshot().session).toBe('ready');
   return c;
 }
+
+test('only a retry of the same reviewed world and count reuses an unconfirmed request ID', async () => {
+  const keys: string[] = [];
+  const c = await accountController(async (_url, init) => {
+    keys.push(String(init.headers?.['idempotency-key']));
+    throw new Error('Timeout');
+  });
+  const section = {id: 'room', name: 'Hall', count: 0, uncertain: false, outdoor: false};
+  let latest = {...runtime, sections: [section]};
+  jest.spyOn(c.api, 'runtime').mockImplementation(async () => latest);
+  const accepted = jest.fn();
+  const correct = () => c.command('occupancy', section.id, {count: 5}, accepted);
+  const activate = () => c.command('lifecycle', '', {lifecycle: 'active'}, accepted);
+  try {
+    await c.select(home);
+    await correct();
+    await correct();
+    latest = {...latest, eventSequence: 12, sections: [{...section, count: 2}]};
+    await c.refresh();
+    await correct();
+    await activate();
+    await activate();
+    latest = {...latest, eventSequence: 13, worldRevision: 4};
+    await c.refresh();
+    await activate();
+    await correct();
+    expect(keys).toEqual(['request-1', 'request-1', 'request-2', 'request-3', 'request-3', 'request-4', 'request-5']);
+    expect(accepted).not.toHaveBeenCalled();
+    expect(c.getSnapshot().commandStatus).toBeNull();
+    expect(c.getSnapshot().error).toMatch(/confirm/);
+  } finally { await c.dispose(); }
+});
 
 test.each(['issue', 'accept'] as const)('an undisplayed invitation %s receipt is recovered on deliberate retry only', async action => {
   const pending = deferred<Response>();

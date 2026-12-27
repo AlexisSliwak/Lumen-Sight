@@ -838,6 +838,7 @@ export class EdgeStore {
       this.#database.prepare("UPDATE homes SET lifecycle='shadow', event_sequence=0 WHERE id=?").run(homeId);
       this.setLocalPauseRevision(homeId, undefined);
       this.#database.prepare('DELETE FROM edge_metadata WHERE key=?').run(`calibration_rejected:${homeId}`);
+      this.#database.prepare('DELETE FROM edge_metadata WHERE key=?').run(`world_snapshot_pending:${homeId}`);
       const secrets = this.cameras(homeId).map(camera => camera.secretRef).filter(Boolean);
       for (const table of ['outbox', 'command_ledger', 'calibrations', 'cameras', 'lights',
         'core_checkpoints', 'occupancy', 'zones', 'mobile_sessions', 'mobile_pairings']) {
@@ -969,6 +970,23 @@ export class EdgeStore {
     this.#database.prepare(
       'DELETE FROM world_commit_outbox WHERE id=?',
     ).run(id);
+  }
+
+  markWorldSnapshotPending(homeId: string, revision: number): void {
+    this.#database.prepare(`
+      INSERT INTO edge_metadata(key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).run(`world_snapshot_pending:${homeId}`, String(revision));
+  }
+
+  worldSnapshotPending(homeId: string, revision: number): boolean {
+    return this.#database.prepare('SELECT 1 FROM edge_metadata WHERE key=? AND value=?')
+      .get(`world_snapshot_pending:${homeId}`, String(revision)) !== undefined;
+  }
+
+  acknowledgeWorldSnapshot(homeId: string, revision: number): void {
+    this.#database.prepare('DELETE FROM edge_metadata WHERE key=? AND value=?')
+      .run(`world_snapshot_pending:${homeId}`, String(revision));
   }
 
   createMobilePairing(value: StoredMobilePairing): void {

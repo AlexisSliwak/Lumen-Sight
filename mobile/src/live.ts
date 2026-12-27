@@ -19,7 +19,7 @@ function binarySocket(url: string, token: string, home: string): BinarySocket {
     },
   }) as BinarySocket;
 }
-export function fromProto(v: RuntimeSnapshot, home: string): Runtime {
+export function fromProto(v: RuntimeSnapshot, home: string, current?: Runtime): Runtime {
   if (
     v.homeId !== home ||
     !v.edge ||
@@ -38,6 +38,9 @@ export function fromProto(v: RuntimeSnapshot, home: string): Runtime {
   const lifecycles = ['invalid', 'draft', 'shadow', 'active', 'degraded'];
   if (v.appliedLifecycle !== undefined && !lifecycles[v.appliedLifecycle])
     throw new Error('Invalid applied lifecycle.');
+  // Binary reports omit zone names. Only reuse HTTP labels at the exact property revisions.
+  const names = current?.homeId === home && current.worldRevision === v.worldRevision &&
+    current.configRevision === v.configRevision ? current.zoneNames : undefined;
   return parseRuntime({
     home_id: home,
     lifecycle: lifecycles[v.lifecycle],
@@ -75,6 +78,11 @@ export function fromProto(v: RuntimeSnapshot, home: string): Runtime {
       cloud_inference_enabled: c.cloudInferenceEnabled,
       cloud_inference_active: c.cloudInferenceActive,
     })),
+    zones: v.zones.map(z => ({
+      id: z.zoneId,
+      transition: ['invalid', 'off', 'turning_on', 'on', 'pending_off'][z.transition],
+      reasons: z.activationReasons,
+    })),
     lights: v.lights.map((l) => ({
       id: l.lightId,
       name: l.name,
@@ -103,7 +111,7 @@ export function fromProto(v: RuntimeSnapshot, home: string): Runtime {
       uncertain: s.confidence !== 1,
       outdoor: s.classification === 2,
     })),
-  });
+  }, names);
 }
 export function acceptFrame(data: unknown, current: Runtime): Runtime | null {
   if (!(data instanceof ArrayBuffer) && !(data instanceof Uint8Array))
@@ -142,7 +150,7 @@ export function acceptFrame(data: unknown, current: Runtime): Runtime | null {
         ? event.payload.value
         : undefined;
   if (!wire) throw new Error('Snapshot required.');
-  const snapshot = fromProto(wire, current.homeId);
+  const snapshot = fromProto(wire, current.homeId, current);
   if (
     snapshot.eventSequence !== envelope.sequence ||
     snapshot.worldRevision < current.worldRevision ||

@@ -146,8 +146,32 @@ test("older or missing telemetry does not invent negative cloud processing or al
   expect(snapshot.sections[0]?.coverage).toBeUndefined();
 });
 
-test.each(["cameras","lights","occupancy"])("REST rejects %s crossing property boundaries", field => {
+test.each(["cameras","lights","occupancy","zones"])("REST rejects %s crossing property boundaries", field => {
   expect(() => parseRuntime(runtimeWire({[field]:[{home_id:"other"}]}))).toThrow("another property");
+});
+
+test("fixture zone readings follow explicit IDs, including absent readings and similarly named zones", () => {
+  const fixture = {id:"desk", name:"Desk lamp", mode:"auto", connected:true, desired_on:true,
+    reported:"off", inferred_occupancy_eligible:false};
+  const runtime = parseRuntime(runtimeWire({
+    lights:[{...fixture, zone_ids:["second","first","waiting"]}, {...fixture,id:"other",zone_names:["first"]}],
+    zones:[
+      {id:"first",name:"Desk",transition:"turning_on",reasons:["direct_visibility"]},
+      {id:"second",name:"Desk",transition:"pending_off",reasons:["blind_occupancy"]},
+    ],
+  }));
+  expect(runtime.lights[0]?.zones).toEqual([
+    {id:"second",name:"Desk",transition:"pending_off",reasons:["blind_occupancy"]},
+    {id:"first",name:"Desk",transition:"turning_on",reasons:["direct_visibility"]},
+    {id:"waiting",name:"waiting"},
+  ]);
+  expect(runtime.lights[1]?.zones).toEqual([{name:"first"}]);
+});
+
+test("ambiguous or invalid zone reports cannot turn into a demand claim", () => {
+  const zone = {id:"work",transition:"on",reasons:["direct_visibility"]};
+  for (const zones of [[zone,zone], [{...zone,transition:"invalid"}], [{...zone,reasons:[false]}]])
+    expect(() => parseRuntime(runtimeWire({zones}))).toThrow();
 });
 test.each([{uncertain_count:4},{uncertain_count:-1},{coverage:"unknown"},{coverage_uncertain:1}])(
   "rejects inconsistent occupancy telemetry %p", fields => {

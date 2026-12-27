@@ -81,6 +81,21 @@ Configuration mutations supply `expected_config_revision`; world writes supply
 the expected world revision. A mismatch returns conflict rather than applying
 over stale state.
 
+Interactive clients send `expected_world_revision` alongside
+`expected_config_revision` when activating. For an occupancy `clear` or
+`reconcile`, they send `expected_world_revision` and `expected_count`
+from the review. The latter is the count the operator saw, distinct from
+the new `count` requested by `reconcile`. These additional fields are
+optional for older clients. Each supplied value must be a nonnegative
+safe integer. The coordinator rejects malformed evidence with 400 and
+changed evidence with `409 revision_conflict` before queuing any action.
+It forwards the supplied evidence in the edge command. Before first
+application the controller compares the installed world and, for a count
+correction, the latest local section reading. A missing reading cannot
+confirm a reviewed zero. A conflict at delivery leaves the action unapplied.
+An authorized retry of an accepted request with the same key and body still
+returns the original receipt. Only a controller report confirms the outcome.
+
 Manual light commands (`POST …/set`, `POST …/resume-auto` and `PATCH …/mode`)
 also accept `expected_config_revision`. Clients that ask an operator to review
 a fixture send the revision shown at confirmation. An invalid revision returns
@@ -125,6 +140,12 @@ protected session storage before sending. The pending set holds up to 32
 entries indexed by a digest of the operation, scope and normalized input.
 A lost or malformed response keeps the ID available across restarts. Retry
 with the same details in the same session to recover the original receipt.
+The reviewed world revision and previous count are part of a correction's
+identity. Confirmation retires earlier pending reviews for that section
+without discarding newer requests or corrections for other sections.
+If local cleanup fails after acceptance, clients show a separate warning.
+The source CLI keeps the receipt on stdout and writes that warning to stderr.
+When the active account cannot be verified, no property details are shown.
 On the phone, a new choice for the same target supersedes an earlier one.
 For example, On → Off → On needs a fresh ID for the final On, even if
 both prior replies were lost. Other targets and invitations remain independent.
@@ -273,7 +294,10 @@ The desktop app signs in with email, password and a second factor at
    verification URI, expiry, and polling interval.
 2. The browser sends `user_code`, `email`, `password` and `totp_code`
    (authenticator or recovery code) to `POST /auth/device/authorize`.
-   The approval creates no browser session. Existing authenticated clients
+   The browser clears submitted credentials and prevents duplicate submissions.
+   A lost response leaves the outcome uncertain. Check the original desktop
+   or terminal before trying another factor. The approval creates no browser
+   session. Existing authenticated clients
    may use `POST /auth/device/approve`.
 3. **Finish sign-in** sends `device_code`, `client: "desktop"` and
    `confirm_delivery: true` to `POST /auth/device/token`. Only the short user
@@ -342,8 +366,25 @@ bypass this fence. Replaying the successful claim returns its original receipt.
 The coordinator and controller both expose
 `GET /api/v2/homes/{home_id}/readiness`. Check the lease, world and
 configuration revisions and blockers before requesting activation. The
-controller also exposes the following local administrator endpoints under
-the same home prefix.
+coordinator requires Manager or Owner access. The controller requires a local
+administrator. A phone capture grant cannot read controller readiness.
+
+When specific records need attention, the response can include an optional
+`affected` array. Each entry has a blocker `code`, a `kind` and an `id`
+within the requested property. For example,
+`{"code":"managed_fixture_unavailable","kind":"light","id":"desk"}`
+identifies a selected light. The kinds `light` and `camera` use catalog IDs.
+For `eye_calibration_required`, a camera example points to a floor-calibrated
+source where the operator can add elevated markers.
+`model_fixture`, `model_camera` and `section` use authored IDs. Examples omit
+source addresses and binding fields. Expect at most three examples per code
+and 72 per response. Clients can use these hints for navigation only. Match
+the home and both revisions before linking to a current record. Missing
+examples convey no evidence of readiness. The server and controller recheck
+the full requirements at activation.
+
+The controller also exposes the following local administrator endpoints
+under the same home prefix.
 
 - `GET /plan` returns the installed world revision, sections, camera
   positions, zones and available previous digest, without stream URLs.
@@ -527,6 +568,13 @@ Snapshot acknowledgement resumes exact-ID replay to drain retained rows even
 when the property becomes idle. A stale snapshot cannot rewind the server's
 state; replacing a local database negotiates a single sequence reset during
 the authenticated edge handshake.
+
+Readings for new sections or zones can arrive before the world that defines
+them. Publication preserves the event cursor but invalidates the previous
+snapshot digest for that writer and home. After the latest upload succeeds,
+the edge sends a new runtime snapshot, even if those readings are unchanged.
+It records the pending refresh durably and retries on reconnect until a
+snapshot for that publication is acknowledged at the expected sequence.
 
 `resync_required` asks the edge to send its current runtime snapshot. Explicit
 occupancy and zone arrays replace those runtime inventories, including when

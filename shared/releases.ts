@@ -9,8 +9,9 @@ export const installerDownloadTimeoutMs = 15 * 60_000;
 // Ship the highlights with the clients so reading them never needs network consent.
 export const notesVersion = '0.9.0';
 export const runningNotes = [
-  'Explore a room without hardware, then connect your own cameras and Home Assistant lights.',
-  'Recover interrupted layouts and phone mapping passes. Review light overrides and see when the controller last heard from each device.',
+  'Explore a room without hardware. Pin a sightline in Light study, compare changes and undo an experiment.',
+  'Find a device, review light overrides and see which cameras or lights need attention before activation.',
+  'Recover interrupted layouts and phone mapping passes. Step through keyframes and return to a previous view in the editor.',
   'Replace a lost authenticator using a spare recovery code, review sessions and retire paired phones.',
   'Review Stable or Nightly releases in the app. Studio can save a verified installer for later.',
 ].join('\n\n');

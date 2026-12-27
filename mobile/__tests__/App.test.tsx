@@ -18,12 +18,12 @@ import { watch } from "../src/live";
 import { mobileVersion } from "../src/preferences";
 import { DISTRIBUTION } from "../src/config";
 import { encode, platform, utf8 } from "../src/platform";
-import type { Runtime, Home } from "../src/models";
+import { parseRuntime, type Runtime, type Home } from "../src/models";
 import { Application } from "../src/App";
 import { Controller } from "../src/controller";
 import { Spool } from "../src/spool";
 import type { Platform as PhonePlatform } from "../src/platform";
-import { deferred, nativeFixture } from "./helpers";
+import { deferred, flush, nativeFixture, runtimeWire } from "./helpers";
 test.each(["empty", "unavailable"])("one session progress indicator while storage is %s", async (outcome) => {
   const reading = deferred<null>();
   const controller = new Controller({
@@ -726,6 +726,243 @@ async function propertyFixture() {
   return {...fixture, write, light, runtime, room, tab};
 }
 
+test('property search disambiguates names and handles a shrinking or unavailable catalog', async () => {
+  const {controller: c, renderer, press, text} = await settingsFixture();
+  const first: Home = {id:'north', name:'Main house', role:'owner', lifecycle:'shadow', edgeOnline:true};
+  const second = {...first, id:'south', edgeOnline:false};
+  jest.spyOn(c.api,'login').mockResolvedValue(null);
+  jest.spyOn(c.api,'homes').mockResolvedValueOnce([first, second])
+    .mockResolvedValueOnce([first]).mockRejectedValueOnce(new Error('Offline'));
+  const select = jest.spyOn(c,'select').mockResolvedValue();
+  try {
+    await act(async () => { await c.login('user','password'); });
+    const field = () => renderer.root.findByProps({accessibilityLabel:'Search properties'});
+    await act(async () => { field().props.onChangeText(' SOUTH '); });
+    expect(text()).toContain('1 of 2 properties');
+    expect(text()).not.toContain('north');
+    await press('Main house · owner · last check offline · south');
+    expect(select).toHaveBeenCalledWith(second);
+    await press('Refresh properties');
+    expect(text()).toContain('No matching properties.');
+    await press('Clear search');
+    expect(text()).toContain('north');
+    expect(text()).not.toContain('south');
+    await press('Refresh properties');
+    expect(text()).toContain('Last known properties');
+    expect(text()).toContain('north');
+    expect(text()).not.toContain('No properties are available');
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('Home finds fixtures by entity, assigned zone or ID and opens the exact camera or section', async () => {
+  const {renderer, runtime, light, room, press, tab, text, write} = await propertyFixture();
+  const camera: Runtime['cameras'][number] = {id:'cam-2',name:'Desk',state:'online',calibrated:true,
+    observedAt:Date.now(),cloudEnabled:false,cloudActive:null};
+  const zoneLight: Runtime['lights'][number] = {...light, zones:[
+    {id:'zone-a',name:'Writing nook',transition:'turning_on',reasons:['direct_visibility']},
+    {id:'zone-b',name:'Coffee',transition:'pending_off',reasons:[]},
+    {id:'zone-c',name:'zone-c'},
+  ]};
+  const updated = {...runtime, eventSequence:2, cameras:[camera], sections:[{...room,name:'Desk'}],
+    lights:[{...light,id:'other',entity:'light.other',connected:false},zoneLight]};
+  try {
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2](updated); });
+    const search = async (term:string) => act(async () => {
+      renderer.root.findByProps({accessibilityLabel:'Search this property'}).props.onChangeText(term);
+    });
+    await search('no match');
+    expect(text()).toContain('No matching results.');
+    expect(text()).not.toContain('Desk lamp · Disconnected');
+    await press('Clear search');
+    expect(text()).toContain('Desk lamp · Disconnected');
+    for (const query of ['LIGHT.Desk',' zone-B ', 'writing NOOK']) {
+      await search(query);
+      expect(text()).toContain('Light · Desk lamp · light.desk');
+      expect(text()).not.toContain('light.other');
+    }
+    await press('Light · Desk lamp · light.desk');
+    expect(text().indexOf('light.desk')).toBeLessThan(text().indexOf('light.other'));
+    expect(text()).toContain('Writing nook · zone-a · Turning on · direct visibility');
+    expect(text()).toContain('Coffee · zone-b · Pending off');
+    expect(text()).toContain('zone-c · No reading');
+    await tab('Home');
+    await search('desk');
+    await press('Camera · Desk · cam-2');
+    expect(text()).toContain('Last report');
+    await tab('Home');
+    await search('ROOM');
+    await press('Section · Desk · room');
+    expect(text()).toContain('Reconcile Desk');
+    expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('override shortcut isolates explicit and external overrides and follows live changes', async () => {
+  const {renderer, runtime, light, press, tab, text, write} = await propertyFixture();
+  const lights = (['auto','forced_on','forced_off','external_override','auto'] as const).map((mode,index) => ({
+    ...light, id:'f'+index, entity:'light.'+index, name:'Fixture '+index, mode, connected:index !== 4,
+    zones: [{id:'z'+index,name:'Zone '+index}],
+  }));
+  try {
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2]({...runtime,eventSequence:2,lights}); });
+    await press('Light overrides · 3');
+    expect(text()).toContain('3 of 5');
+    expect(text()).toContain('Fixture 1');
+    expect(text()).toContain('Fixture 2');
+    expect(text()).toContain('Fixture 3');
+    expect(text()).not.toContain('Fixture 0');
+    expect(text()).not.toContain('Fixture 4');
+    await act(async () => { renderer.root.findByProps({accessibilityLabel:'Search lights'}).props.onChangeText('ZONE 2'); });
+    expect(text()).toContain('Fixture 2');
+    expect(text()).not.toContain('Fixture 1');
+    await press('Clear search');
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2]({...runtime,eventSequence:3,lights:[light]}); });
+    expect(text()).toContain('No light overrides.');
+    await press('Show all');
+    expect(text()).toContain('Desk lamp');
+    await tab('Home');
+    expect(text()).not.toContain('Light overrides');
+    expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('count adjustments can be reset to the latest report without issuing a correction', async () => {
+  const {renderer, runtime, room, press, tab, text, write} = await propertyFixture();
+  try {
+    await tab('People');
+    const field = () => renderer.root.findByProps({accessibilityLabel:'Correct count for Study'});
+    const disabled = (accessibilityLabel:string) =>
+      renderer.root.findByProps({accessibilityLabel,accessibilityRole:'button'}).props.disabled;
+    await press('Add one to Study');
+    expect(field().props.value).toBe('3');
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2]({...runtime,eventSequence:2,sections:[{...room,count:0}]}); });
+    expect(field().props.value).toBe('3');
+    await press('Reset Study to reported count');
+    expect(field().props.value).toBe('0');
+    expect(disabled('Subtract one from Study')).toBe(true);
+    await act(async () => { field().props.onChangeText('10000'); });
+    expect(disabled('Add one to Study')).toBe(true);
+    await press('Subtract one from Study');
+    expect(field().props.value).toBe('9999');
+    await act(async () => { field().props.onChangeText('wrong'); });
+    expect(disabled('Add one to Study')).toBe(true);
+    expect(disabled('Subtract one from Study')).toBe(true);
+    expect(text()).toContain('10,000');
+    await press('Reset Study to reported count');
+    expect(field().props.value).toBe('0');
+    expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('readiness stays read-only, opens the affected light and retires stale results', async () => {
+  const {controller:c, renderer, press, runtime, light, text, tab, write} = await propertyFixture();
+  const ready = {homeId:'a', worldRevision:2, configRevision:7, issues:[]};
+  const check = jest.spyOn(c.api,'readiness').mockResolvedValueOnce({...ready,issues:[
+    {step:'Check the fixture assignment.',affected:[{kind:'light',id:light.id},{kind:'camera',id:'missing'}]},
+    {step:'Verify the controller.',affected:[]},
+  ]}).mockResolvedValue(ready);
+  const changed = {...runtime,eventSequence:3,lights:[{...light,id:'other',name:'Porch',entity:'light.porch',connected:false},light]};
+  try {
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2](changed); });
+    expect(check).not.toHaveBeenCalled();
+    await press('Check readiness');
+    expect(check).toHaveBeenCalledWith('a');
+    expect(text()).toContain('Check the fixture assignment.');
+    expect(text()).toContain('Verify the controller.');
+    expect(text()).not.toContain('missing');
+    await press('Light · Desk lamp · light.desk');
+    expect(text().indexOf('light.desk')).toBeLessThan(text().indexOf('light.porch'));
+    await tab('Home');
+    await press('Check readiness');
+    expect(text()).toContain('No blockers reported');
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2]({...changed,eventSequence:4,configRevision:8}); });
+    expect(text()).not.toContain('No blockers reported');
+    await press('Check readiness');
+    expect(text()).toContain('Refresh this property');
+    expect(text()).not.toContain('No blockers reported');
+    expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('a failed readiness check clears the previous result and can be retried or hidden', async () => {
+  const {controller:c, renderer, press, text, write} = await propertyFixture();
+  const ready = {homeId:'a',worldRevision:2,configRevision:7,issues:[]};
+  const check = jest.spyOn(c.api,'readiness').mockResolvedValueOnce(ready)
+    .mockRejectedValueOnce(new Error('network details stay private')).mockResolvedValueOnce(ready);
+  try {
+    await press('Check readiness');
+    expect(text()).toContain('No blockers reported');
+    await press('Check readiness');
+    expect(text()).not.toContain('No blockers reported');
+    expect(text()).toContain('Could not verify activation readiness');
+    expect(text()).not.toContain('network details');
+    await press('Check readiness');
+    expect(text()).toContain('No blockers reported');
+    await press('Hide checks');
+    expect(text()).not.toContain('No blockers reported');
+    expect(check).toHaveBeenCalledTimes(3);
+    expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('Managers can check readiness and a permission change hides the report without losing Viewer access', async () => {
+  const {controller:c, renderer, press, runtime, text, write} = await propertyFixture();
+  const manager: Home = {id:'a',name:'Main house',role:'manager',lifecycle:'shadow',edgeOnline:true};
+  const check = jest.spyOn(c.api,'readiness').mockResolvedValueOnce({
+    homeId:'a',worldRevision:2,configRevision:7,issues:[],
+  }).mockRejectedValueOnce(ApiError.response(403,'{"error":{"code":"forbidden"}}'));
+  try {
+    await act(async () => { await c.select(manager); });
+    expect(text()).not.toContain('Enable automation');
+    await press('Check readiness');
+    expect(text()).toContain('No blockers reported');
+    jest.mocked(c.api.runtime).mockResolvedValueOnce({...runtime,home:{...manager,role:'viewer'}});
+    await press('Check readiness');
+    expect(text()).not.toContain('Check readiness');
+    expect(text()).not.toContain('No blockers reported');
+    expect(c.getSnapshot().home?.role).toBe('viewer');
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('Map withholds pairing and capture after a readiness denial until a refresh verifies access', async () => {
+  const {controller:c, renderer, press, runtime, text, tab} = await propertyFixture();
+  const manager:Home = {id:'a', name:'Main house', role:'manager', lifecycle:'shadow', edgeOnline:true};
+  jest.spyOn(c.api,'readiness').mockRejectedValueOnce(ApiError.response(403, '{"error":{"code":"forbidden"}}'));
+  jest.mocked(c.api.runtime).mockRejectedValueOnce(new Error('Timeout')).mockResolvedValueOnce({...runtime,home:manager});
+  try {
+    await press('Check readiness');
+    expect(text()).toContain('Refresh this property to check your access');
+    await tab('Map');
+    expect(text()).not.toMatch(/Pair local edge|Start mapping pass|Retry upload|Forget local pairing/);
+    await press('Refresh property state');
+    expect(text()).toContain('Start mapping pass');
+    expect(text()).toContain('Pair local edge');
+    expect(text()).not.toContain('Refresh property state');
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test.each(['switch','background','revision'] as const)('a late readiness response cannot cross a %s boundary', async boundary => {
+  const {controller:c, renderer, press, runtime, text, write} = await propertyFixture();
+  const ready = {homeId:'a',worldRevision:2,configRevision:7,issues:[]};
+  const pending = deferred<typeof ready>();
+  jest.spyOn(c.api,'readiness').mockReturnValueOnce(pending.promise);
+  try {
+    await press('Check readiness');
+    await act(async () => {
+      if (boundary === 'switch') {
+        jest.mocked(c.api.runtime).mockResolvedValueOnce({...runtime,homeId:'other'});
+        await c.select({id:'other',name:'Cabin',role:'owner',lifecycle:'shadow',edgeOnline:true});
+      } else if (boundary === 'background') await c.setForeground(false);
+      else jest.mocked(watch).mock.lastCall?.[2]({...runtime,worldRevision:3,eventSequence:2});
+      pending.resolve(ready);
+    });
+    expect(text()).not.toContain('No blockers reported');
+    expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
 test('manual light control requires a matching fixture and a deliberate confirmation', async () => {
   const {press, renderer, write, runtime, light, text, tab} = await propertyFixture();
   await tab('Lights');
@@ -807,7 +1044,9 @@ test('reviewed occupancy is bounded, preserves the draft and rechecks the select
     expect(renderer.root.findByType(TextInput).props.value).toBe('8');
     await press('Reconcile Study');
     await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
-    expect(write).toHaveBeenCalledWith('a', 'occupancy', 'room', {count: 8});
+    expect(write).toHaveBeenCalledWith('a', 'occupancy', 'room', {
+      count: 8, expected_count: 4, expected_world_revision: 2,
+    });
     expect(text()).toContain('Queued correction for Study');
     for (const count of [8, 9]) {
       await act(async () => {
@@ -816,6 +1055,59 @@ test('reviewed occupancy is bounded, preserves the draft and rechecks the select
       expect(renderer.root.findByType(TextInput).props.value).toBe(String(count));
     }
     expect(write).toHaveBeenCalledTimes(1);
+  } finally {
+    dialog.mockRestore();
+    await act(async () => { renderer.unmount(); });
+  }
+});
+
+test.each(['activation', 'correction'])('a live world update before redraw cannot change the reviewed %s', async action => {
+  const {tab, renderer, press, write, runtime, text} = await propertyFixture();
+  const dialog = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  try {
+    if (action === 'correction') {
+      await tab('People');
+      await press('Add one to Study');
+    } else if (text().includes('Property controls')) await press('Property controls');
+    const label = action === 'correction' ? 'Reconcile Study' : 'Enable automation';
+    const open = renderer.root.findByProps({accessibilityRole:'button', accessibilityLabel:label}).props.onPress;
+    await act(async () => {
+      jest.mocked(watch).mock.lastCall?.[2]({...runtime, eventSequence:2, worldRevision:3});
+      open();
+    });
+    await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(write).not.toHaveBeenCalled();
+    expect(text()).toContain('confirm again');
+  } finally {
+    dialog.mockRestore();
+    await act(async () => { renderer.unmount(); });
+  }
+});
+
+test('a count conflict refreshes the report, preserves the correction and requires another approval', async () => {
+  const {tab, renderer, press, write, runtime, room, controller:c, text} = await propertyFixture();
+  const dialog = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  const approve = () => act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+  try {
+    await tab('People');
+    const input = () => renderer.root.findByProps({accessibilityLabel:'Correct count for Study'});
+    await act(async () => { input().props.onChangeText('7'); });
+    await press('Reconcile Study');
+    write.mockRejectedValueOnce(ApiError.response(409, '{"error":{"code":"revision_conflict"}}'));
+    jest.mocked(c.api.runtime).mockResolvedValue({...runtime,worldRevision:3,eventSequence:4,sections:[{...room,count:0}]});
+    await approve();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(text()).toMatch(/confirm again/i);
+    expect(text()).not.toContain('Queued correction');
+    expect(input().props.value).toBe('7');
+    await press('Reconcile Study');
+    expect(dialog.mock.lastCall?.[1]).toContain('last reported count is 0');
+    expect(write).toHaveBeenCalledTimes(1);
+    await approve();
+    expect(write).toHaveBeenLastCalledWith('a', 'occupancy', 'room', {
+      count:7, expected_count:0, expected_world_revision:3,
+    });
+    expect(text()).toContain('Queued correction for Study');
   } finally {
     dialog.mockRestore();
     await act(async () => { renderer.unmount(); });
@@ -1029,6 +1321,10 @@ test('signed-out Settings shows the running build, restores portable choices wit
     await act(async () => paste().props.onChangeText(imported));
     await press('Review import');
     expect(dialog.mock.calls[0]?.[1]).toMatch(/checks.*unchanged/i);
+    expect(dialog.mock.calls[0]?.[1]).toContain('Nightly → Stable');
+    expect(dialog.mock.calls[0]?.[1]).toContain('New versions · On → Off');
+    expect(dialog.mock.calls[0]?.[1]).toContain('Controller connection · On');
+    expect(dialog.mock.calls[0]?.[1]).toContain('Automation changes · On');
     const localImport = exportPreferences({...defaults, updateNotifications:false});
     expect(saved.get('lumen_preferences_v1')).toBe(localImport);
     expect(saved.get('lumen_update_question_pending')).toBe('1');
@@ -1098,11 +1394,64 @@ test('account review shows the current session and blocks deletion for a paired 
     await press('Review account deletion');
     expect(text()).toContain('Release each paired controller');
     expect(text()).not.toContain('Delete account permanently');
+    await press('Invite Owner to Home');
+    expect(text()).toContain('New Owner email');
+    expect(text()).not.toContain('Delete account permanently');
+    await press('Back to account');
     expect(remove).not.toHaveBeenCalled();
   } finally {
     await act(async () => { renderer.unmount(); });
     jest.restoreAllMocks();
   }
+});
+
+test('a blocked transfer goes straight to the right household and duplicate sessions have distinct controls', async () => {
+  const {controller:c, renderer, press, text} = await settingsFixture();
+  const early = '2026-12-12T00:00:00.000Z', late = '2026-12-14T00:00:00.000Z';
+  const account: AccountOverview = {
+    id:'user',email:'owner@example.test',createdAt:early,review:'review',
+    sessions:[
+      {id:'this-phone',current:true,client:'mobile',createdAt:late,expiresAt:late},
+      {id:'old-desktop',current:false,client:'desktop',createdAt:early,expiresAt:late},
+      {id:'new-desktop',current:false,client:'desktop',createdAt:late,expiresAt:late},
+    ],
+    households:[
+      {id:'home',name:'Flat',role:'owner',outcome:'remove',properties:[]},
+      {id:'family',name:'Cottage',role:'owner',outcome:'transfer',properties:[]},
+      {id:'work',name:'Studio',role:'viewer',outcome:'leave',properties:[]},
+    ],
+  };
+  jest.spyOn(c.api,'login').mockResolvedValue(null);
+  jest.spyOn(c.api,'homes').mockResolvedValue([]);
+  jest.spyOn(c.api,'account').mockResolvedValue(account);
+  const invite = jest.spyOn(c.api,'inviteOwner').mockResolvedValue('single-use-code');
+  const revoke = jest.spyOn(c.api,'revokeSession').mockResolvedValue();
+  const dialog = jest.spyOn(Alert,'alert').mockImplementation(() => {});
+  try {
+    await act(async () => { await c.login('user','test'); });
+    await press('Settings');
+    await press('Load account details');
+    await press('Active sessions (3)');
+    expect(text()).toContain('Sign out desktop session · ' + new Date(early).toLocaleString());
+    expect(text()).not.toContain('new-desktop');
+    await press('Sign out desktop session · ' + new Date(late).toLocaleString());
+    expect(dialog.mock.lastCall?.[1]).toContain(new Date(late).toLocaleString());
+    expect(revoke).not.toHaveBeenCalled();
+    await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(revoke).toHaveBeenCalledWith('new-desktop');
+    await press('Back to account');
+    await press('Review account deletion');
+    expect(text()).not.toContain('Invite Owner to Flat');
+    expect(text()).not.toContain('Invite Owner to Studio');
+    await press('Invite Owner to Cottage');
+    expect(invite).not.toHaveBeenCalled();
+    await act(async () => { renderer.root.findByProps({accessibilityLabel:'New Owner email'}).props.onChangeText('next@example.test'); });
+    await press('Create Owner invitation');
+    expect(dialog.mock.lastCall?.[1]).toContain('Cottage');
+    expect(invite).not.toHaveBeenCalled();
+    await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(invite).toHaveBeenCalledWith('family','next@example.test',expect.anything());
+  } finally { dialog.mockRestore(); await act(async () => { renderer.unmount(); }); }
 });
 
 test.each(['invitation', 'session'] as const)('confirmed %s is acknowledged if the account reload fails', async action => {
@@ -1522,6 +1871,38 @@ test('signed-out Settings reviews every coordinator with no camera and confirms 
   }
 });
 
+test('saved pass search and interruption filter work offline and never select another coordinator for upload', async () => {
+  const f = await savedPhone();
+  const {renderer,press,text,controller:c} = await settingsFixture(undefined,f.native);
+  try {
+    await press('Settings');
+    await press('Saved mapping passes');
+    const passes = c.mapping.savedPasses;
+    const pass = passes.find(p => p.home_id === 'second');
+    if (!pass) throw new Error('Missing saved pass');
+    const search = async (term:string) => act(async () => {
+      renderer.root.findByProps({accessibilityLabel:'Search saved passes'}).props.onChangeText(term);
+    });
+    expect(text()).toContain('2 of 2 passes · 2 pending frames');
+    await search(' TENANT ');
+    expect(text()).toContain('1 of 2 passes · 1 pending frame');
+    expect(text()).not.toContain('first');
+    await press('Show interrupted only');
+    expect(text()).toContain('No matching saved passes.');
+    expect(text()).not.toContain('Discard from phone');
+    await press('Clear search');
+    expect(text()).toContain('first');
+    expect(text()).not.toContain('second.test');
+    await press('Show all passes');
+    await search(pass.capture_id);
+    expect(text()).toContain('second.test');
+    expect(text()).not.toContain('first');
+    expect(c.mapping.savedPasses).toEqual(passes);
+    expect(jest.mocked(f.native.invoke).mock.calls.every(([op]) =>
+      !op.startsWith('capture.') && op !== 'crypto.decrypt' && op !== 'http.request')).toBe(true);
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
 test.each([false,true])('deletion reviews saved passes and warns when storage cannot be checked, unavailable %s', async unavailable => {
   const f = await savedPhone();
   if (unavailable) f.files.set('capture-spool/spool.json','!');
@@ -1598,6 +1979,36 @@ test('Home opens the flagged device first, isolates filters and reflects new rea
     await press('Study · Uncertain count');
     expect(text()).toContain('Reconcile Study');
     expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('Home and flagged cameras distinguish queued, unconfirmed and failed calibration from a confirmed fit', async () => {
+  const {renderer, runtime, text, press, tab} = await propertyFixture();
+  const camera = {state:'online', last_frame_at:Date.now(), calibrated:true, cloud_inference_enabled:false};
+  const {cameras} = parseRuntime(runtimeWire({cameras:[
+    {...camera, id:'ok', name:'Porch', eye_calibrated:true, calibration_status:'applied'},
+    {...camera, id:'queued', name:'Gate', eye_calibrated:true, calibration_status:'queued'},
+    {...camera, id:'unknown', name:'Garage', eye_calibrated:null},
+    {...camera, id:'omitted', name:'Shed'},
+    {...camera, id:'floor', name:'Hallway', eye_calibrated:false},
+    {...camera, id:'failed', name:'Stairs', eye_calibrated:true, calibration_status:'rejected'},
+    {...camera, id:'unseen', name:'Loft', last_frame_at:null, calibration_status:'queued'},
+  ]}));
+  try {
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2]({...runtime, eventSequence:2, cameras}); });
+    expect(text()).toContain('Gate · Awaiting calibration');
+    expect(text()).toContain('Garage · Eye height unconfirmed');
+    expect(text()).toContain('Shed · Eye height unconfirmed');
+    expect(text()).toContain('Hallway · Calibration needed');
+    expect(text()).toContain('Stairs · Calibration needed');
+    expect(text()).toContain('Loft · No frame reported');
+    expect(text()).not.toContain('Porch');
+    await tab('Cameras');
+    await press('Show flagged only');
+    expect(text()).toContain('6 of 7');
+    expect(text()).toContain('Gate');
+    expect(text()).toContain('Garage');
+    expect(text()).not.toContain('Porch');
   } finally { await act(async () => { renderer.unmount(); }); }
 });
 
@@ -1722,6 +2133,9 @@ test('automation confirmation identifies the property and revisions and a failed
     jest.mocked(c.api.runtime).mockRejectedValueOnce(new Error('Connection lost'));
     await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
     expect(write).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith('a', 'lifecycle', '', {
+      lifecycle:'active', expected_config_revision:7, expected_world_revision:2,
+    });
     expect(text()).toContain('Request accepted');
     expect(c.getSnapshot().needsRefresh).toBe(true);
     expect(renderer.root.findByProps({accessibilityRole:'button',accessibilityLabel:'Enable automation'}).props.disabled).toBe(true);
@@ -1731,6 +2145,149 @@ test('automation confirmation identifies the property and revisions and a failed
     expect(c.getSnapshot().needsRefresh).toBe(false);
     expect(c.getSnapshot().runtime?.lifecycle).toBe('active');
   } finally { dialog.mockRestore(); await act(async () => { renderer.unmount(); }); }
+});
+
+test('Check controller keeps the survey draft on the local revision until a different world or pass is confirmed', async () => {
+  const f = nativeFixture();
+  const {controller:c, renderer, press, text} = await settingsFixture(undefined, f.native);
+  const home:Home = {id:'survey',name:'Studio',role:'manager',lifecycle:'shadow',edgeOnline:true};
+  const runtime:Runtime = {homeId:home.id,lifecycle:'shadow',eventSequence:2,configRevision:3,worldRevision:2,
+    lights:[],cameras:[],sections:[],edge:{online:false,state:'offline',observedAt:null}};
+  jest.spyOn(c.api,'login').mockResolvedValue(null);
+  jest.spyOn(c.api,'homes').mockResolvedValue([home]);
+  jest.spyOn(c.api,'runtime').mockResolvedValue(runtime);
+  jest.spyOn(c.mapping,'access').mockResolvedValue({origin:'https://edge.test',token:'test'});
+  const status = (revision:number) => ({status:200,body:encode(utf8(JSON.stringify({
+    home_id:home.id, world_revision:revision, registration_required:true, rgb_depth_fallback:true, active_lease:true,
+  })))});
+  const request = jest.spyOn(platform,'invoke').mockResolvedValue(status(3));
+  const coordinates = () => renderer.root.findByProps({accessibilityLabel:'Camera X Y Z in metres'});
+  const enter = async (input:string) => act(async () => { coordinates().props.onChangeText(input); });
+  const frame = async (sequence:number) => act(async () => {
+    f.emit({type:'frame',capture_id:c.mapping.active,sequence,frame_id:'f'+sequence,timestamp_ns:sequence+1,
+      rgb_bytes:'AQID',metadata:{pose_confidence:1,pose_transform_column_major:[1,0,0,0,0,1,0,0,0,0,1,0,sequence,0,0,1]}});
+    await flush();
+  });
+  try {
+    await act(async () => { await c.login('user','password'); await c.select(home); });
+    await act(async () => { renderer.root.findByProps({accessibilityLabel:'Map',accessibilityRole:'tab'}).props.onPress(); });
+    await press('Pause uploads');
+    await press('Start mapping pass');
+    await frame(0);
+    await enter('0 1.4 0');
+    await press('Mark position A');
+    await frame(1);
+    await enter('2 1.4 0');
+    const currentDraft = () => {
+      expect(coordinates().props.value).toBe('2 1.4 0');
+      expect(text()).toMatch(/SURVEY · WORLD\s+3/);
+      expect(text()).not.toContain('Start a new pass');
+    };
+    currentDraft();
+    const pending = deferred<unknown>();
+    request.mockReturnValueOnce(pending.promise);
+    await press('Check controller');
+    try {
+      expect(text()).toContain('Checking local controller');
+      currentDraft();
+    } finally { await act(async () => { pending.reject(new Error('Offline')); }); }
+    expect(text()).toContain('Retry when the local edge is reachable');
+    expect(text()).toMatch(/Last known world\s+3/);
+    expect(text()).not.toContain('Configured');
+    currentDraft();
+    await press('Check controller');
+    currentDraft();
+    await press('Mark position B');
+    await frame(2);
+    expect(c.mapping.spool.passes[0]?.frames[2]?.metadata.survey_anchor)
+      .toEqual({world_revision:3,position_m:[2,1.4,0]});
+    await enter('2 1.4 2');
+    request.mockResolvedValue(status(4));
+    await press('Check controller');
+    expect(text()).toMatch(/SURVEY · WORLD\s+4/);
+    expect(text()).toContain('Start a new pass');
+    expect(coordinates().props.value).toBe('');
+    await enter('9 1 9');
+    await act(async () => { await c.mapping.finish(false); });
+    await press('Start mapping pass');
+    expect(coordinates().props.value).toBe('');
+    expect(text()).not.toContain('Start a new pass');
+  } finally {
+    request.mockRestore();
+    await act(async () => { await c.mapping.finish(false); renderer.unmount(); });
+  }
+});
+
+test('Map keeps survey coordinates through lost tracking and prevents unusable marks', async () => {
+  const f = nativeFixture();
+  const {controller:c,renderer,press,text} = await settingsFixture(undefined,f.native);
+  const home:Home = {id:'survey',name:'Studio',role:'owner',lifecycle:'shadow',edgeOnline:true};
+  const runtime: Runtime = {homeId:'survey',lifecycle:'shadow',eventSequence:2,configRevision:3,worldRevision:1,
+    lights:[],cameras:[],sections:[],edge:{online:false,state:'offline',observedAt:null}};
+  jest.spyOn(c.api,'login').mockResolvedValue(null);
+  jest.spyOn(c.api,'homes').mockResolvedValue([home]);
+  jest.spyOn(c.api,'runtime').mockResolvedValue(runtime);
+  jest.spyOn(c.mapping,'checkCapabilities').mockResolvedValue();
+  jest.spyOn(c.mapping,'access').mockResolvedValue({origin:'https://edge.test',token:'test'});
+  const dialog = jest.spyOn(Alert,'alert').mockImplementation(() => {});
+  try {
+    await act(async () => { await c.login('user','password'); await c.select(home); });
+    await act(async () => { renderer.root.findByProps({accessibilityLabel:'Map',accessibilityRole:'tab'}).props.onPress(); });
+    await press('Pause uploads');
+    await press('Start mapping pass');
+    const frame = async (sequence:number,tracked:boolean) => act(async () => {
+      f.emit({type:'frame',capture_id:c.mapping.active,sequence,frame_id:'f'+sequence,timestamp_ns:sequence+1,
+        rgb_bytes:'AQID',depth_bytes:'',metadata:{metric_depth:false,pose_confidence:tracked ? 1 : 0,
+          pose_transform_column_major:[1,0,0,0,0,1,0,0,0,0,1,0,sequence,0,0,1]}});
+      await flush();
+    });
+    const coordinates = () => renderer.root.findByProps({accessibilityLabel:'Camera X Y Z in metres'});
+    const enter = async (input:string) => act(async () => { coordinates().props.onChangeText(input); });
+    const disabled = (letter:string) => renderer.root.findByProps({
+      accessibilityRole:'button',accessibilityLabel:'Mark position '+letter,
+    }).props.disabled;
+    await frame(0,true);
+    await enter('bad input');
+    expect(disabled('A')).toBe(true);
+    expect(text()).toContain('Enter three numbers');
+    await enter('2 1 1');
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2]({...runtime,worldRevision:2,eventSequence:3}); });
+    expect(coordinates().props.value).toBe('');
+    await enter('0 1.4 0');
+    await press('Mark position A');
+    expect(coordinates().props.editable).toBe(false);
+    await frame(1,false);
+    expect(coordinates().props.value).toBe('0 1.4 0');
+    expect(disabled('A')).toBe(true);
+    await frame(2,true);
+    await press('Mark position A');
+    await frame(3,true);
+    expect(coordinates().props.value).toBe('');
+    await enter('0 3.4 .999');
+    expect(disabled('B')).toBe(true);
+    expect(text()).toContain('B must be at least 1 m');
+    await enter('0, 1.4, 1');
+    await press('Mark position B');
+    await frame(4,true);
+    await enter('-.499 1.4 2');
+    expect(disabled('C')).toBe(true);
+    expect(text()).toContain('C must be at least 0.5 m');
+    await enter('−.5 1.4 2');
+    await press('Mark position C');
+    await frame(5,true);
+    expect(c.mapping.surveyCount).toBe(3);
+    expect(c.mapping.spool.passes[0]?.frames.flatMap(frame => frame.metadata.survey_anchor ?? []))
+      .toEqual([[0,1.4,0],[0,1.4,1],[-0.5,1.4,2]].map(position_m => ({world_revision:2,position_m})));
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2]({...runtime,worldRevision:3,eventSequence:4}); });
+    expect(text()).toContain('Start a new pass');
+    await press('Finish this pass');
+    expect(dialog.mock.lastCall?.[0]).toContain('survey');
+    await act(async () => { dialog.mock.lastCall?.[2]?.[0]?.onPress?.(); });
+    expect(c.mapping.active).not.toBeNull();
+  } finally {
+    dialog.mockRestore();
+    await act(async () => { await c.mapping.finish(false); renderer.unmount(); });
+  }
 });
 
 test('Map resumes only finished uploads until the operator chooses to finish an interrupted recording', async () => {

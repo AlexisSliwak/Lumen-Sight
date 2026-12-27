@@ -5,7 +5,7 @@ import { createServer } from "node:net";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import {archiveFormat, parseArchive, parseBuild, searchGuide, searchText, selectRelease} from "../guide-state.js";
+import {archiveFormat, parseArchive, parseBuild, scenarioExample, searchContent, searchGuide, searchText, selectRelease, shortcutPattern} from "../guide-state.js";
 
 const root = new URL("../", import.meta.url);
 const releaseVersion = process.env.LUMEN_RELEASE_VERSION || process.env.LUMEN_RELEASE_TAG?.slice(1);
@@ -568,17 +568,138 @@ test("the packaged worker serves original local assets with the right types", as
 
 test("guide search accepts the shortcut spelling used on a keyboard", () => {
   const index = [
-    {title: "Application", text: "ctrl k and shift drag", href: "#quickstart", kind: "Reference"},
+    {title: "Application", text: "ctrl k and shift drag to select", href: "#quickstart", kind: "Reference"},
     {title: "Keyboard shortcuts", text: "ctrl shift s save as", href: "#commands", kind: "Reference"},
   ];
   for (const query of ["Ctrl+Shift+S", "Ctrl + Shift + S", "⌘⇧S", "Cmd+Shift+S", "Ctrl Shift S"]) {
     assert.equal(searchText(query), "ctrl shift s");
     assert.equal(searchGuide(index, query)[0]?.href, "#commands", query);
+    assert.equal(searchGuide(index, query).length, 1, query);
   }
+  assert.deepEqual(searchGuide(index, "Ctrl+S"), []);
+});
+
+test("each Add and Components preset can be found globally and in the shortcut filter", async () => {
+  const page = await readFile(new URL("index.html", root), "utf8");
+  const section = page.match(/<article id="keys-presets"[^>]*>(.*?)<\/article>/s)?.[1];
+  assert.ok(section);
+  const keys = [...section.matchAll(/<kbd>([^<]+)<\/kbd>/g)].map(match => searchText(match[1]));
+  const index = [{title: "Preset shortcuts", href: "#keys-presets", kind: "Reference",
+    ...searchContent(section.replace(/<[^>]+>/g, " "))}];
+  for (let n = 1; n <= 7; n++) {
+    const query = "Alt+" + n;
+    const pattern = shortcutPattern(searchText(query));
+    assert.equal(keys.filter(key => pattern.test(key)).length, n === 7 ? 0 : 1, query);
+    assert.equal(searchGuide(index, query)[0]?.href, n === 7 ? undefined : "#keys-presets", query);
+  }
+});
+
+test("selection function keys find their own mode without matching Shift F10", async () => {
+  const page = await readFile(new URL("index.html", root), "utf8");
+  const articles = [...page.matchAll(/<article id="(keys-[a-z-]+)" data-topic="([^"]+)">(.*?)<\/article>/gs)];
+  const index = articles.map(([, id, title, body]) => ({title, href: "#" + id, kind: "Reference",
+    ...searchContent(body.replace(/<[^>]+>/g, " "))}));
+  const pairs = articles.flatMap(([, , , body]) =>
+    [...body.matchAll(/<kbd>([^<]+)<\/kbd><span>([^<]+)<\/span>/g)]);
+  for (const [i, mode] of ["Object", "Vertex", "Edge", "Face"].entries()) {
+    const query = "F" + (i + 1);
+    assert.deepEqual(searchGuide(index, query).map(entry => entry.href), ["#keys-select"], query);
+    const pattern = shortcutPattern(searchText(query));
+    assert.ok(pattern, query);
+    assert.deepEqual(pairs.filter(([, key]) => pattern.test(searchText(key))).map(([, , action]) => action),
+      [mode + " selection"], query);
+  }
+  assert.deepEqual(searchGuide(index, "F5"), []);
+  assert.equal(searchGuide(index, "Shift+F10")[0]?.href, "#keys-snap");
 });
 
 test("search keeps punctuation in build requirements and command flags", () => {
   assert.equal(searchText("C++20 --frozen-lockfile"), "c++20 --frozen-lockfile");
+  const value = searchContent("Build\n  Run ./build/lumen_sim --trace out.jsonl .", "Build");
+  assert.equal(value.source, "Run ./build/lumen_sim --trace out.jsonl.");
+  assert.equal(value.text, "build run ./build/lumen_sim --trace out.jsonl.");
+});
+
+test("reference topics and tabs have unique bookmarkable destinations in both builds", async () => {
+  for (const file of ["index.html", "standalone.html"]) {
+    const html = await readFile(new URL("dist/" + file, root), "utf8");
+    const main = html.slice(html.indexOf("<main "), html.indexOf("</main>"));
+    const ids = [...main.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
+    assert.equal(new Set(ids).size, ids.length);
+    const targets = [...main.matchAll(/<[^>]+ data-(?:topic|scenario|editor-view-button)\b[^>]*>/g)]
+      .map(([tag]) => tag.match(/\bid="([a-z][a-z0-9-]*)"/)?.[1]);
+    assert.ok(targets.every(Boolean));
+    for (const id of ["editor-files", "mobile-uploads", "managed-account", "keys-file", "editor-view-runtime",
+      "scenario-tab-path", "managed-lights"]) assert.ok(targets.includes(id), id);
+    for (const [tag] of main.matchAll(/<details\b[^>]*>/g)) assert.match(tag, /data-topic\b/);
+    assert.match(main, /href="#scenario-tab-path" aria-label="Simulate a person path"/);
+    assert.match(main, /data-copy aria-label="Copy short scenario"/);
+  }
+});
+
+test("every runnable example can be found by source, trace or distinctive code before its tab opens", async () => {
+  const html = await readFile(new URL("dist/index.html", root), "utf8");
+  const samples = [...html.matchAll(/<template id="scenario-(\w+)" data-source="([^"]+)"[^>]*><code>([\s\S]*?)<\/code><\/template>/g)];
+  const index = samples.map(([, id, file, code]) => {
+    const tab = html.match(new RegExp('<button id="([^"]+)"[^>]+data-scenario="' + id + '">([^<]+)</button>'));
+    assert.ok(tab, id);
+    const example = scenarioExample(id, file, code, {title: tab[2], description: ""});
+    assert.equal(example.command, "mkdir -p work\n./build/managed/debug/lumen_sim scenarios/" + file + " --trace work/" + id + ".jsonl");
+    return {href: "#" + tab[1], title: tab[2], kind: "Simulation", topic: true, ...example.search};
+  });
+  assert.equal(index.length, 6);
+  const needles = {sheet: "thin_sheet", patch: "undo_patch", door: "corridors=0", mirror: "actor=ghost",
+    editor: "editor_knife", path: "playback_rate=2x"};
+  for (const [, id, file] of samples) {
+    for (const word of [file, "work/" + id + ".jsonl", needles[id]]) {
+      const matches = searchGuide(index, word);
+      assert.deepEqual(matches.map(entry => entry.href), ["#scenario-tab-" + id], word);
+      assert.ok(matches[0].preview.includes(word), matches[0].preview);
+    }
+  }
+  assert.deepEqual(searchGuide(index, "actor=ghost corridors=0"), []);
+});
+
+test("the chapter menu stays compact and search finds instructions within a chapter", () => {
+  const index = [
+    {title: "Mobile mapping", text: "phone", href: "#mobile", kind: "Reference"},
+    {title: "Finish or resume", text: "pause uploads before leaving", href: "#mobile-uploads",
+      kind: "Mobile mapping", topic: true},
+    {title: "Review saved passes", text: "discard from phone", href: "#mobile-passes",
+      kind: "Mobile mapping", topic: true},
+  ];
+  const links = query => searchGuide(index, query).map(entry => entry.href);
+  assert.deepEqual(links("  "), ["#mobile"]);
+  assert.deepEqual(links("mobile"), ["#mobile"]);
+  assert.deepEqual(links("mobile pause uploads"), ["#mobile-uploads"]);
+  assert.deepEqual(links("mobile saved passes"), ["#mobile-passes"]);
+  assert.deepEqual(links("discard uploads"), []);
+});
+
+test("an exact shortcut or phrase outranks scattered words and shows the relevant instruction", () => {
+  const instruction = "Ctrl Shift S Save As / Export Local Draft";
+  const source = "Other file commands. ".repeat(16) + instruction + ". " + "More commands. ".repeat(20);
+  const index = [
+    {title: "Select and reshape", text: "ctrl lmb or shift drag", href: "#editor-select", kind: "Spatial editor"},
+    {title: "File shortcuts", text: searchText(source), source, href: "#keys-file", kind: "Keyboard shortcuts"},
+  ];
+  for (const query of ["Cmd+Shift+S", "⌘⇧S", "ctrl shift s", "export local draft"]) {
+    const first = searchGuide(index, query)[0];
+    assert.equal(first.href, "#keys-file", query);
+    assert.ok(first.preview.includes(instruction), first.preview);
+    assert.ok(first.preview.length <= 150);
+    assert.match(first.preview, /^… (?:Other|file|commands\.|Ctrl) /);
+    assert.match(first.preview, / (?:More|commands\.) …$/);
+  }
+});
+
+test("setup previews come from the linked route only", () => {
+  const index = [{title: "Start the backend", kind: "Step 04", variants: [
+    {route: "desktop", text: "private stack", source: "Private stack", href: "#setup-desktop-4", name: "Local desktop"},
+    {route: "property", text: "railway", source: "Railway", href: "#setup-property-4", name: "Full property"},
+  ]}];
+  assert.equal(searchGuide(index, "backend", "desktop")[0].preview, "Private stack");
+  assert.equal(searchGuide(index, "Railway", "desktop")[0].preview, "Railway");
 });
 
 test("step search stays on the current setup only when the matching instructions are visible", () => {

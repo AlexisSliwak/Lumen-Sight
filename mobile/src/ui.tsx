@@ -19,12 +19,14 @@ export function observation(value: number | null): string {
 }
 export function Button({
   title,
+  accessibilityLabel = title,
   onPress,
   disabled = false,
   tone = "primary",
   selected,
 }: {
   title: string;
+  accessibilityLabel?: string;
   onPress: () => void;
   disabled?: boolean;
   tone?: "primary" | "quiet" | "danger";
@@ -33,7 +35,7 @@ export function Button({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={title}
+      accessibilityLabel={accessibilityLabel}
       accessibilityState={{ disabled, selected }}
       disabled={disabled}
       onPress={onPress}
@@ -46,6 +48,24 @@ export function Button({
         styles.buttonText, tone !== "primary" && styles.secondaryText, tone === "danger" && styles.danger,
       ]}>{title}</Text>
     </Pressable>
+  );
+}
+
+export function SearchField({label, placeholder, value, onChange}: {
+  label: string;
+  placeholder: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <View style={styles.searchRow}>
+      <View style={styles.fill}>
+        <Field label={label} placeholder={placeholder} value={value} onChange={onChange}/>
+      </View>
+      {!!value && <View>
+        <Button title="Clear" accessibilityLabel="Clear search" tone="quiet" onPress={() => onChange("")}/>
+      </View>}
+    </View>
   );
 }
 export function Field({
@@ -136,6 +156,7 @@ export const styles = StyleSheet.create({
   pressed: { opacity: 0.7 },
   disabled: { opacity: 0.45 },
   row: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 },
+  searchRow: { flexDirection: "row", alignItems: "flex-end", gap: 8 },
   split: { flexDirection: "row" },
   rail: { width: 136, paddingHorizontal: 8, gap: 4 },
   railTab: { flexGrow: 0, alignItems: "flex-start", paddingHorizontal: 12 },

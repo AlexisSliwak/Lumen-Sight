@@ -438,7 +438,7 @@ export class EdgeApi {
       const {activeLease, home} = this.#options.runtime.homeStatus(homeId);
       return json(response, 200, toWire({
         homeId, activeLease, worldRevision: home.worldRevision, configRevision: home.configRevision,
-        blockers: this.#options.runtime.activationBlockers(homeId),
+        ...this.#options.runtime.activationReadiness(homeId),
       }));
     }
     if (resource === 'lifecycle' && method === 'PUT' && tail.length === 0) {

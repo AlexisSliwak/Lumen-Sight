@@ -3,8 +3,9 @@ import {
   personalExport, type AccountOverview, type AuthenticatorReplacement,
 } from '../../shared/account';
 import {parseOccupancyReceipt} from '../../shared/occupancy';
+import {activationExamples} from '../../shared/activation';
 import {fromWire} from '../../shared/wire';
-import {coordinatorEndpoint, object, string, Serial, list, type Json} from './validation';
+import {boolean, coordinatorEndpoint, integer, object, string, Serial, list, type Json} from './validation';
 import {parseHome, parseRuntime} from './models';
 import {platform, encode, decode, hash, utf8, type Credentials, type Platform} from './platform';
 import {Buffer} from 'buffer';
@@ -220,6 +221,10 @@ const requestId = /^[a-zA-Z0-9_-]{8,128}$/;
 export interface AccountAction {
   current: () => boolean;
   delivered?: () => Promise<void>;
+}
+export interface ReadinessIssue {
+  step: string;
+  affected: {kind: 'light' | 'camera' | 'section'; id: string}[];
 }
 export class Api {
   readonly origin: string;
@@ -594,6 +599,28 @@ export class Api {
     if (v.homeId !== home)
       throw new Error('Runtime belongs to another property.');
     return v;
+  }
+  async readiness(home: string) {
+    const result = await this.call('GET', `/api/v2/homes/${encodeURIComponent(home)}/readiness`, {home});
+    if (result.home_id !== home) throw new Error('Readiness belongs to another property.');
+    const worldRevision = integer(result.world_revision), configRevision = integer(result.config_revision);
+    const lease = boolean(result.active_lease), eligible = boolean(result.can_activate);
+    const raw = list(result.blockers);
+    const blockers = raw.slice(0, 24).map(string);
+    if (!lease) blockers.push('edge_lease_inactive');
+    const other = 'Review the remaining activation requirements in Studio.';
+    const steps = new Map<string, ReadinessIssue>();
+    for (const code of blockers) {
+      const step = remedy(code) ?? other;
+      steps.set(step, {step, affected: []});
+    }
+    if (raw.length > 24 || (!eligible && !steps.size)) steps.set(other, {step: other, affected: []});
+    for (const {code, kind, id} of activationExamples(result.affected, blockers)) {
+      const step = remedy(code);
+      if (step && (kind === 'light' || kind === 'camera' || kind === 'section'))
+        steps.get(step)?.affected.push({kind, id});
+    }
+    return {homeId: home, worldRevision, configRevision, issues: [...steps.values()]};
   }
   mutation(home: string, kind: CommandKind, id: string, body: Json): Promise<Json> {
     const target = encodeURIComponent(id);

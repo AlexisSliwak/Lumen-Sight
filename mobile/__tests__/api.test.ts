@@ -552,6 +552,46 @@ test.each(['edge','hosted'])('safe %s remediation preserves recognized activatio
   expect(error.message).not.toMatch(/private detail|raw secret|constructor|toString|__proto__/);
 });
 
+test('readiness is a scoped GET and links only bounded references for matching blockers', async () => {
+  const payload = {home_id:'a/b',world_revision:3,config_revision:7,active_lease:true,can_activate:false,
+    blockers:['camera_calibration_pending','camera_calibration_pending','private server detail'],
+    affected:[
+      {code:'camera_calibration_pending',kind:'camera',id:'entry'},
+      {code:'camera_calibration_pending',kind:'camera',id:'entry'},
+      {code:'camera_calibration_pending',kind:'camera',id:'wrong',home_id:'other'},
+      {code:'managed_light_unassigned',kind:'light',id:'desk'},
+      {code:'private server detail',kind:'camera',id:'private target'},
+      ...['cam2','cam3','cam4'].map(id => ({code:'camera_calibration_pending',kind:'camera',id})),
+      {code:'camera_calibration_pending',kind:'model_camera',id:'unbound'},
+    ]};
+  const fetcher = jest.fn().mockResolvedValue(response(payload));
+  const api = new Api('https://control.test', memoryCredentials(initial), async () => 'key', fetcher);
+  const report = await api.readiness('a/b');
+  expect(fetcher.mock.calls[0]?.[0]).toBe('https://control.test/api/v2/homes/a%2Fb/readiness');
+  expect(fetcher.mock.calls[0]?.[1]).toMatchObject({method:'GET',headers:{'x-lumen-home-id':'a/b'}});
+  expect(report).toMatchObject({homeId:'a/b',worldRevision:3,configRevision:7,issues:[
+    {step:expect.stringMatching(/pending calibration/),affected:['entry','cam2','cam3'].map(id => ({kind:'camera',id}))},
+    {step:expect.stringMatching(/Studio/),affected:[]},
+  ]});
+  expect(JSON.stringify(report)).not.toMatch(/private|unbound|wrong|desk|cam4/);
+});
+
+test('readiness requires a consistent lease, blocker list, revision and property', async () => {
+  const valid = {home_id:'a',world_revision:3,config_revision:7,active_lease:true,can_activate:true,blockers:[]};
+  const fetcher = jest.fn().mockResolvedValue(response(valid));
+  const api = new Api('https://control.test', memoryCredentials(initial), async () => 'key', fetcher);
+  for (const invalid of [{home_id:'wrong'}, {world_revision:-1}, {config_revision:'7'}, {can_activate:1},
+    {active_lease:null}, {blockers:'bad'}, {blockers:[null]}]) {
+    fetcher.mockResolvedValueOnce(response({...valid,...invalid}));
+    await expect(api.readiness('a')).rejects.toThrow();
+  }
+  for (const blocked of [{active_lease:false},{can_activate:false},{blockers:['unknown']},{blockers:['managed_fixture_unavailable']}]) {
+    fetcher.mockResolvedValueOnce(response({...valid,...blocked}));
+    expect((await api.readiness('a')).issues.length).toBeGreaterThan(0);
+  }
+  expect((await api.readiness('a')).issues).toEqual([]);
+});
+
 test.each([
   ['invalid_mobile_pairing','new Pair a phone code'],
   ['invalid_mobile_proof','fingerprint'],

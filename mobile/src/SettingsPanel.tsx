@@ -56,6 +56,20 @@ export function PhoneNotice({state, settings, viewUpdate}: {
 
 type Toggle = 'automaticChecks' | 'updateNotifications' | 'connectionNotifications' | 'automationNotifications';
 
+function preferenceReview(current: Preferences, next: Preferences, reset: boolean) {
+  const change = (before: string, after: string) => before === after ? before : before + ' → ' + after;
+  const alert = (key: 'updateNotifications' | 'connectionNotifications' | 'automationNotifications') =>
+    change(current[key] ? 'On' : 'Off', next[key] ? 'On' : 'Off');
+  return [
+    'Channel · ' + change(channelName(current.channel), channelName(next.channel)),
+    'New versions · ' + alert('updateNotifications'),
+    'Controller connection · ' + alert('connectionNotifications'),
+    'Automation changes · ' + alert('automationNotifications'),
+    reset ? 'Automatic GitHub checks off.' : 'Automatic checks on this phone stay unchanged.',
+    'Your account, coordinator, pairings and saved passes stay on this phone.',
+  ].join('\n');
+}
+
 export function SettingsPanel({settings, updateOnly, mappingBusy}: {
   settings: PhoneSettings; updateOnly: boolean; mappingBusy: boolean;
 }) {
@@ -90,9 +104,7 @@ export function SettingsPanel({settings, updateOnly, mappingBusy}: {
       return;
     }
     if (!await confirm(source === null ? 'Restore default preferences?' : 'Replace preferences?',
-      channelName(next.channel) + (source === null ? ' · Automatic GitHub checks off.' :
-        ' · Automatic checks on this phone stay unchanged.') +
-      ' Your account, coordinator, pairings and saved passes stay on this phone.')) return;
+      preferenceReview(value, next, source === null))) return;
     if (await (source === null ? settings.restoreDefaults() : settings.save(next, false))) {
       setPaste(null);
       setMessage(source === null ? 'Default preferences restored.' : 'Preferences imported.');

@@ -168,10 +168,16 @@ All clients use the same home-scoped authorization and runtime model:
   administration bridge. The selected home's live stream coalesces redraws
   over 75 ms and is discarded when leaving that property. Live status and
   Overview share one connection. [Issue filtering](../shared/live-status.ts)
-  runs against the last received snapshot. The editor owns its subscription
-  only while its Live status page is open.
+  runs against the last received snapshot. An absent eye-height result,
+  including an omitted legacy field, stays unconfirmed. The editor owns
+  its subscription only while its Live status page is open. Overview keeps
+  up to 12 changes in memory, including individual fixture changes when the
+  total reporting on stays constant. Service status checks can run once per
+  provider concurrently. Connection changes and service actions remain exclusive.
 - `cli/` serves both the Electron workspace and the native editor. The latter
-  uses a bounded private process pipe. The command harness is source-only.
+  uses a bounded private process pipe. The [terminal dashboard](running-locally.md#find-a-light-or-sensor)
+  is source-only. It rechecks the current property before sending a reviewed
+  activation or occupancy correction.
   Stable and nightly sessions, service credentials, caches and editor recovery
   directories are separate. Window placement and panel layout use the
   running channel's profile. The controller remains the only live world writer.
@@ -277,7 +283,27 @@ does not issue physical commands. An Owner can activate only after:
   contacts the camera. Pausing remains available even after credential loss.
 
 The Owner can compare the coordinator and controller readiness responses at
-`GET /api/v2/homes/{home_id}/readiness`. Only a current applied receipt proves
+`GET /api/v2/homes/{home_id}/readiness`. Both use the same catalog binding
+and section coverage checks. They attach [bounded examples](protocol.md#local-edge-administration-and-phone-claim)
+to blocker codes. A bound camera needing a fit appears once under its catalog ID.
+Studio can open a matching camera or light and discards the verdict when
+the property, revisions or relevant device evidence changes. Managers and
+Owners can request the coordinator's checks from the phone and the native
+editor. A readiness preview never authorizes a change.
+
+Activation checks use the checksummed active schema-v3 records and current
+edge catalog. Fixture assignment requires the authored fixture and confirmed
+zone to reference each other. A caller cannot bypass those checks by sending
+an arbitrary zone ID or a readiness flag. When a client supplies the world
+revision it reviewed for activation or occupancy correction, the coordinator
+compares it before queueing the command in the same transaction. It also
+checks the reviewed section count on corrections. The edge repeats these
+checks against its local world and readings before first application,
+serialized with world replacement. A full sync cannot promote a newer
+local world to Active while its upload is pending. Replaying an accepted
+request returns its original receipt even after newer readings arrive.
+
+Only a current applied receipt proves
 the controller changed mode. Keep `lifecycle` (requested), `applied_lifecycle`,
 `applied_config_revision`, `lifecycle_status` and `lifecycle_error` distinct.
 A locally acknowledged emergency pause fences stale activations and requires
@@ -290,10 +316,14 @@ changes discard the old binding’s receipt.
 Releasing a writer persists its loss of authority.
 A replacement starts in Shadow with no inherited camera consent or sensor fits.
 
-These checks are derived from the checksummed active schema-v3 records and
-current edge catalog; caller-supplied readiness flags have no authority.
-Fixture assignment requires the authored fixture and confirmed zone to
-reference each other, so an arbitrary zone ID cannot satisfy activation.
+Publishing an inspected world removes readings for deleted zones and
+sections at both the controller and coordinator. Delayed telemetry cannot
+reintroduce those IDs into the published model. Retained fixture assignments,
+overrides and device feedback stay separate. Restored zones need a new
+reading before a client can report their state. After the latest world
+upload, the edge sends a fresh snapshot so readings initially filtered
+against an older world can appear without waiting for another change.
+
 Applying `shadow` on the edge immediately cancels pending physical-command
 retries. Cloud lifecycle receipts acknowledge queued requests; disconnected
 edges keep their last applied lifecycle until delivery resumes.

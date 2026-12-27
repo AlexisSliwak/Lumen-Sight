@@ -16,7 +16,7 @@ COPY server ./server
 COPY shared ./shared
 COPY edge/generated ./edge/generated
 COPY edge/managed-records.ts edge/calibration-options.ts ./edge/
-COPY edge/services/world-bindings.ts ./edge/services/
+COPY edge/services/world-bindings.ts edge/services/activation-issues.ts ./edge/services/
 # Root compilation includes the CLI regression tests and their socket helper.
 COPY e2e/rollout/socket-lifecycle.ts ./e2e/rollout/socket-lifecycle.ts
 COPY scripts/copy-server-assets.mjs ./scripts/copy-server-assets.mjs

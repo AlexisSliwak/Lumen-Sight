@@ -67,6 +67,34 @@ test('the reference frame and sight data stay within the bound local admin sessi
   assert.match(await readiness.text(), /schema_v3_world_required/);
 });
 
+test('readiness names model records, keeps private bindings local and drops repaired examples', async t => {
+  const {runtime, request} = await localApi(t);
+  const world = {
+    schemaVersion: 3 as const, propertyBoundaryConfirmed: true, portals: [], zones: [],
+    cameras: [{id: 'wall', sourceBindingId: 'private-source', calibration: 'uncalibrated'}],
+    fixtures: [{id: 'lamp', entityBindingId: 'light.private', location: 'indoor', managed: true, zoneIds: []}],
+    sections: [{id: 'hall', confirmed: false, coverage: 'blind', occupancyPolicy: 'infer_from_portals'}],
+  };
+  runtime.setWorldConfiguration('home', world);
+  const read = async () => {
+    const response = await request('readiness');
+    assert.equal(response.status, 200);
+    const report: unknown = await response.json();
+    assert.ok(report && typeof report === 'object' && 'blockers' in report);
+    assert.doesNotMatch(JSON.stringify(report), /private/);
+    assert.deepEqual(report.blockers, runtime.activationBlockers('home'));
+    return 'affected' in report ? report.affected : undefined;
+  };
+  assert.deepEqual(await read(), [
+    {code: 'camera_calibration_incomplete', kind: 'model_camera', id: 'wall'},
+    {code: 'inferred_section_portal_coverage_incomplete', kind: 'section', id: 'hall'},
+    {code: 'managed_fixture_not_selected', kind: 'model_fixture', id: 'lamp'},
+    {code: 'section_confirmation_incomplete', kind: 'section', id: 'hall'},
+  ]);
+  runtime.setWorldConfiguration('home', {...world, sections: [], cameras: [], fixtures: []});
+  assert.equal(await read(), undefined);
+});
+
 test('the edge rejects incomplete frames and discards a pending preview when released', async t => {
   const {runtime, request} = await localApi(t);
   runtime.calibrationFrame = async () => ({...frame(), rgb: new Uint8Array(10)});

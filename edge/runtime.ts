@@ -29,6 +29,7 @@ import {
 } from './services/calibration.js';
 import {cameraCredentialsAvailable, cameraSecret, cameraStreamUri, currentCalibration, paired, sourceFingerprint} from './services/camera-source.js';
 import {FfmpegDecoder} from './services/rtsp.js';
+import {ActivationIssues} from './services/activation-issues.js';
 import {WorldBindings} from './services/world-bindings.js';
 import type {SecretStore} from './services/secret-store.js';
 import type {EdgeStore, FrameVersion} from './services/store.js';
@@ -183,24 +184,6 @@ function lightTopology(bindings: WorldBindings | undefined) {
       fixtureIds: new Set(zone.fixtureIds),
     }])),
   };
-}
-
-function inferredSectionsCovered(configuration: ActiveWorldConfiguration, operational: ReadonlySet<string>): boolean {
-  const inferred = new Set(configuration.sections
-    .filter(section => section.occupancyPolicy === 'infer_from_portals').map(section => section.id));
-  if (!inferred.size) return true;
-  const covered = new Set<string>();
-  for (const portal of configuration.portals) {
-    const {fromSectionId, toSectionId, expectedCameraIds} = portal;
-    if (!inferred.has(fromSectionId) && !inferred.has(toSectionId)) continue;
-    if (!portal.confirmed || !expectedCameraIds.length || expectedCameraIds.some(id => !operational.has(id))) {
-      return false;
-    }
-    covered.add(fromSectionId);
-    covered.add(toSectionId);
-  }
-  for (const id of inferred) if (!covered.has(id)) return false;
-  return true;
 }
 
 export class EdgeRuntime {
@@ -798,7 +781,7 @@ export class EdgeRuntime {
       if (pause !== undefined && request?.acknowledgedLocalPauseRevision !== pause) {
         throw new ActivationReadinessError(['local_pause_acknowledgement_required']);
       }
-      const blockers = this.#activationBlockers(homeId, candidateConfiguration);
+      const blockers = this.#activationReadiness(homeId, candidateConfiguration).blockers;
       if (blockers.length > 0) {
         throw new ActivationReadinessError(blockers);
       }
@@ -1695,7 +1678,11 @@ export class EdgeRuntime {
   }
 
   activationBlockers(homeId: string): readonly string[] {
-    return this.#activationBlockers(homeId);
+    return this.activationReadiness(homeId).blockers;
+  }
+
+  activationReadiness(homeId: string) {
+    return this.#activationReadiness(homeId);
   }
 
   /** Replacing an active world requires the same evidence and topology as promotion. */
@@ -1703,70 +1690,62 @@ export class EdgeRuntime {
     const home = this.#requiredHome(homeId);
     if (home.lifecycle !== 'active') return;
     const blockers = candidate
-      ? this.#activationBlockers(homeId, candidate, false)
+      ? this.#activationReadiness(homeId, candidate, false).blockers
       : ['schema_v3_world_required'];
     if (blockers.length) throw new ActivationReadinessError(blockers);
   }
 
-  #activationBlockers(
+  #activationReadiness(
     homeId: string,
     configuration = this.#bindings.get(homeId)?.configuration,
     requireReview = true,
-  ): string[] {
-    const blockers = new Set<string>();
+  ) {
+    const blockers = new ActivationIssues();
     const home = this.#requiredHome(homeId);
     if (!this.#activeLease || this.#stopped) blockers.add('edge_lease_inactive');
     if (requireReview && home.lifecycle !== 'shadow') blockers.add('shadow_review_required');
     if (!configuration) {
       blockers.add('schema_v3_world_required');
-      return [...blockers].sort();
-    }
-    if (!configuration.propertyBoundaryConfirmed) {
-      blockers.add('property_boundary_unconfirmed');
-    }
-    if (configuration.sections.some((section) => !section.confirmed)) {
-      blockers.add('section_confirmation_incomplete');
+      return blockers.report();
     }
     const cameras = this.#store.cameras(homeId);
     const lights = this.#store.lights(homeId);
     const bindings = new WorldBindings(configuration);
-    for (const conflict of bindings.conflicts(cameras, lights)) blockers.add(conflict);
-    const operational = new Set<string>();
+    const operational = new Map<string, string>();
     let hasEyeCalibration = false;
     for (const camera of cameras) {
       const authored = bindings.camera(camera.id);
       const fit = this.calibration(homeId, camera.id);
       if (!fit || authored?.calibration !== 'calibrated') {
-        blockers.add('camera_calibration_incomplete');
+        blockers.add('camera_calibration_incomplete', 'camera', camera.id);
         continue;
       }
       if (!cameraCredentialsAvailable(camera, this.#secrets)) {
-        blockers.add('camera_credentials_unavailable');
+        blockers.add('camera_credentials_unavailable', 'camera', camera.id);
       }
-      operational.add(authored.id);
+      operational.set(authored.id, camera.id);
       if (fit.vertical) hasEyeCalibration = true;
     }
-    if (cameras.length === 0 || configuration.cameras.some(camera => !operational.has(camera.id))) {
-      blockers.add('camera_calibration_incomplete');
-    }
-    if (configuration.zones.length > 0 && !hasEyeCalibration) blockers.add('eye_calibration_required');
-    if (!inferredSectionsCovered(configuration, operational)) {
-      blockers.add('inferred_section_portal_coverage_incomplete');
-    }
+    bindings.checkCatalog(cameras, lights, blockers);
+    blockers.checkWorld(configuration, operational, hasEyeCalibration);
     const selected = new Set<string>();
     const topology = lightTopology(bindings);
     for (const light of lights) {
       if (!light.managed) continue;
       if (!light.connected || (light.reportedState !== 'on' && light.reportedState !== 'off') ||
-          !this.#homeAssistant?.connected) blockers.add('managed_fixture_unavailable');
-      for (const blocker of this.#lightTopologyBlockers(light, topology)) blockers.add(blocker);
+          !this.#homeAssistant?.connected) {
+        blockers.add('managed_fixture_unavailable', 'light', light.id);
+      }
+      for (const blocker of this.#lightTopologyBlockers(light, topology)) blockers.add(blocker, 'light', light.id);
       const fixture = bindings.fixture(light);
       if (fixture?.entityBindingId === light.entityId) selected.add(fixture.id);
     }
-    if (configuration.fixtures.some(fixture => fixture.managed && !selected.has(fixture.id))) {
-      blockers.add('managed_fixture_not_selected');
+    for (const fixture of configuration.fixtures) {
+      if (fixture.managed && !selected.has(fixture.id)) {
+        blockers.add('managed_fixture_not_selected', 'model_fixture', fixture.id);
+      }
     }
-    return [...blockers].sort();
+    return blockers.report();
   }
 
   #expectRevision(homeId: string, expectedRevision: number): void {

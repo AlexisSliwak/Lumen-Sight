@@ -929,6 +929,154 @@ void testDefaultCameraFramesTheHome() {
         "the default home should begin entirely in front of the camera");
 }
 
+void requireFramed(const lumen::EditorCamera& camera, const lumen::Aabb& bounds, double aspect) {
+    const auto basis = lumen::cameraBasis(camera);
+    const auto center = bounds.center() - camera.position;
+    require(lumen::dot(basis.forward, lumen::normalized(center)) > 0.999999,
+        "the camera must aim at the middle of the requested bounds");
+    const double focal = lumen::cameraFocalLengthPixels(camera, 1000.0);
+    for (const auto corner : lumen::boxMesh(bounds).vertices) {
+        const auto offset = corner - camera.position;
+        const double depth = lumen::dot(offset, basis.forward);
+        require(depth > camera.nearM && depth < camera.farM
+                && std::abs(lumen::dot(offset, basis.right)) * focal / depth < 450.0
+                && std::abs(lumen::dot(offset, basis.up)) * focal / depth < 450.0 / aspect,
+            "framing must leave space around every projected corner");
+    }
+}
+
+void testFrameSelectionAndReturn() {
+    lumen::SpatialWorld world;
+    auto& panel = world.surfaces["panel"];
+    panel.id = "panel";
+    panel.vertices = {{-18, 0, 0}, {22, 0, 0}, {22, 2, 0}, {-18, 2, 0}};
+    panel.normal = {0, 0, 1};
+    auto& desk = world.entities["desk"];
+    desk.id = "desk";
+    desk.closedBounds = {{-3, 0, 1}, {2, 1, 3}};
+    auto& shelf = world.entities["shelf"];
+    shelf.id = "shelf";
+    shelf.closedBounds = {{5, 1, -2}, {7, 4, 1}};
+    const lumen::VoxelKey cell{{-2, 1, 3, lumen::PrecisionLevel::Fine}, 1057};
+    lumen::VoxelCell occupied;
+    occupied.occupancy = 0.5F;
+    world.voxels.emplace(cell, occupied);
+    lumen::EditorApplication app(world);
+    auto& editor = app.session();
+    const auto before = app.snapshot().world;
+    const auto initial = editor.camera();
+    editor.frameSelection(1.0);
+    require(!editor.hasPreviousView(), "missing selections must not add a view");
+    editor.setSelection("panel");
+    for (const double aspect : {0.6, 2.4}) {
+        editor.setCamera(initial);
+        editor.frameSelection(aspect);
+        const auto framed = editor.camera();
+        requireFramed(framed, lumen::boundsForVertices(panel.vertices), aspect);
+        require(framed.rotationEulerDegrees == initial.rotationEulerDegrees
+                && framed.horizontalFovDegrees == initial.horizontalFovDegrees
+                && framed.nearM == initial.nearM && framed.farM == initial.farM,
+            "framing must preserve lens, clipping and orientation");
+        editor.frameSelection(aspect);
+        editor.previousView();
+        require(editor.camera().position == initial.position && editor.status().selection == panel.id,
+            "repeated focus must preserve the return view and selection");
+        editor.previousView();
+        require(editor.camera().position == framed.position, "return again must revisit the framed view");
+    }
+    editor.selectEntityElement("desk", lumen::EditorSelectionMode::Vertex, 0);
+    editor.frameSelection(1.5);
+    requireFramed(editor.camera(), {desk.closedBounds.min, desk.closedBounds.min}, 1.5);
+    editor.selectEntityElement("shelf", lumen::EditorSelectionMode::Vertex, 7, true);
+    editor.frameSelection(1.5);
+    requireFramed(editor.camera(), {desk.closedBounds.min, shelf.closedBounds.max}, 1.5);
+    editor.setSelection(lumen::voxelObjectId(cell));
+    editor.frameSelection(1.5);
+    requireFramed(editor.camera(), lumen::voxelBounds(cell), 1.5);
+    require(lumen::distance(editor.camera().position, lumen::voxelBounds(cell).center()) < 1.0,
+        "a fine voxel should be inspected at close range");
+    const auto version = app.renderFrame().version;
+    require(app.renderFrame().version == version && app.snapshot().world == before
+            && !app.store().canUndo() && !app.dirty(),
+        "framing must settle without continuous drawing or an authored revision");
+    auto clipped = editor.camera();
+    clipped.farM = 0.5;
+    editor.setCamera(clipped);
+    editor.setSelection(panel.id);
+    editor.frameSelection(1.0);
+    require(editor.camera().position == clipped.position && editor.camera().farM == clipped.farM,
+        "an impossible fit must leave the view intact");
+    bool rejected = false;
+    try { editor.frameSelection(std::numeric_limits<double>::quiet_NaN()); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected && editor.camera().position == clipped.position,
+        "invalid view dimensions must be rejected before moving the camera");
+    app.newEmptyLayout();
+    editor.frameLayout(1.0);
+    require(!editor.hasPreviousView() && !app.dirty(), "a new layout must forget prior views");
+}
+
+void testFrameManagedLayout() {
+    lumen::SpatialWorld world;
+    world.propertyBoundary.emplace();
+    world.propertyBoundary->polygon = {{-6, 0, -4}, {6, 0, -4}, {6, 0, 4}, {-6, 0, 4}};
+    world.propertyBoundary->maxY = 4;
+    auto& sensor = world.cameraDefinitions["camera"];
+    sensor.id = "camera";
+    sensor.frustumBounds = {{-4, 0, -3}, {4, 3, 3}};
+    sensor.position = {0, 2, -6};
+    auto& object = world.entities["north"];
+    object.id = "north";
+    object.closedBounds = {{2, 0, 0}, {3, 1, 1}};
+    auto& section = world.sections["north"];
+    section.id = "north";
+    section.polygon = {{-4, 0, -3}, {-1, 0, -3}, {-1, 0, 0}, {-4, 0, 0}};
+    section.minY = 1;
+    auto& portal = world.portals["entry"];
+    portal.id = "entry";
+    portal.fromSectionId = "north";
+    portal.bounds = {{-4, 1, -2}, {-3.9, 3, -1}};
+    auto& zone = world.lightZones["entry"];
+    zone.id = "entry";
+    zone.bounds = {{-4, 1, -3}, {-2, 2, -1}};
+    auto& fixture = world.lightFixtures["lamp"];
+    fixture.id = "lamp";
+    fixture.zoneIds = {"entry"};
+    lumen::VoxelCell cell;
+    cell.occupancy = 0.49F;
+    world.voxels.emplace({{800, 0, 0, lumen::PrecisionLevel::Base}, 0}, cell);
+    cell.occupancy = 0.5F;
+    const lumen::VoxelKey key{{12, 0, 0, lumen::PrecisionLevel::Base}, 0};
+    world.voxels.emplace(key, cell);
+    lumen::EditorApplication app(std::move(world));
+    app.attachManagedHome({"home", "https://control.example.test"});
+    auto& editor = app.session();
+    editor.frameLayout(1.8);
+    requireFramed(editor.camera(), {{-6, 0, -6}, {lumen::voxelBounds(key).max.x, 4, 4}}, 1.8);
+    using lumen::ExplorerKind;
+    editor.focusExplorerItem(ExplorerKind::Object, "north", 1.8);
+    requireFramed(editor.camera(), {{2, 0, 0}, {3, 1, 1}}, 1.8);
+    require(editor.status().selection == "north", "a geometry match must select the object");
+    editor.focusExplorerItem(ExplorerKind::Section, "north", 1.8);
+    requireFramed(editor.camera(), {{-4, 1, -3}, {-1, 3, 0}}, 1.8);
+    require(!editor.status().selection, "a section cannot target the object with the same ID");
+    editor.focusExplorerItem(ExplorerKind::Boundary, "Property Boundary", 1.8);
+    requireFramed(editor.camera(), {{-6, 0, -4}, {6, 4, 4}}, 1.8);
+    editor.focusExplorerItem(ExplorerKind::Camera, "camera", 1.8);
+    requireFramed(editor.camera(), {{-4, 0, -6}, {4, 3, 3}}, 1.8);
+    editor.focusExplorerItem(ExplorerKind::Zone, "entry", 1.8);
+    requireFramed(editor.camera(), {{-4, 1, -3}, {-2, 2, -1}}, 1.8);
+    editor.focusExplorerItem(ExplorerKind::Portal, "entry", 1.8);
+    requireFramed(editor.camera(), {{-4, 1, -2}, {-3.9, 3, -1}}, 1.8);
+    const auto before = editor.camera().position;
+    editor.focusExplorerItem(ExplorerKind::Fixture, "lamp", 1.8);
+    editor.focusExplorerItem(ExplorerKind::Zone, "missing", 1.8);
+    require(editor.camera().position == before && !editor.status().selection,
+        "fixtures and missing records supply no geometry to frame");
+    require(app.readOnly() && !app.dirty() && !app.store().canUndo(),
+        "a read-only home can frame the model without writing any state");
+}
+
 void testRenderingSurvivesUndoBranches() {
     lumen::EditorApplication application;
     const auto original = application.renderFrame().lightZoneStates;
@@ -1101,6 +1249,120 @@ void testShowAllHiddenIsOneTransaction() {
     empty.showAllHidden();
     require(empty.snapshot().world == emptyWorld && !empty.store().canUndo(),
             "Show all on an empty world must leave history untouched");
+}
+
+void testNestedCollectionControls() {
+    lumen::SpatialWorld world;
+    auto& desk = world.entities["desk"];
+    desk.id = "desk";
+    desk.closedBounds = {{0, 0, 0}, {2, 1, 1}};
+    auto& panel = world.surfaces["panel"];
+    panel.id = "panel";
+    panel.locked = true;
+    panel.vertices = {{3, 0, 0}, {3, 2, 0}, {3, 2, 2}};
+    panel.normal = {1, 0, 0};
+    auto& other = world.entities["other"];
+    other.id = "other";
+    other.closedBounds = {{20, 0, 0}, {21, 2, 1}};
+    world.labels["editor.collection_of.desk"] = "Office";
+    world.labels["editor.collection_of.panel"] = "Office/Partitions/East";
+    world.labels["editor.collection_of.other"] = "Offices";
+    world.labels["editor.collection_of.orphan"] = "Office";
+    const lumen::VoxelKey cell{{-1, 0, 0, lumen::PrecisionLevel::Fine}, 42};
+    lumen::VoxelCell occupied;
+    occupied.occupancy = 1.0F;
+    world.voxels.emplace(cell, occupied);
+    lumen::EditorApplication app(std::move(world));
+    auto& editor = app.session();
+    const auto original = app.snapshot().world;
+    editor.frameLayout(1.2, "Office");
+    requireFramed(editor.camera(), {{0, 0, 0}, {3, 2, 2}}, 1.2);
+    const auto framed = editor.camera().position;
+    editor.frameLayout(1.2, "Missing");
+    editor.setCollectionHidden("Missing", true);
+    require(editor.camera().position == framed && !app.dirty() && !app.store().canUndo(),
+        "empty collections have no view or history effects");
+    const auto selectAcrossCollections = [&] {
+        editor.selectEntityElement("other", lumen::EditorSelectionMode::Vertex, 0);
+        editor.selectEntityElement("desk", lumen::EditorSelectionMode::Vertex, 0, true);
+        editor.storeSnapSelection();
+    };
+    const auto onlyVisibleSelected = [&] {
+        return editor.status().selection == "other" && !editor.status().snapSelectionStored
+            && editor.status().selectedVertexRefs == std::set<lumen::EditorVertexRef>{{"other", 0}};
+    };
+    selectAcrossCollections();
+    editor.setCollectionHidden("Office", true);
+    const auto hidden = app.snapshot().world;
+    require(app.snapshot().revision == 1 && lumen::editorObjectHidden(*hidden, "desk")
+            && lumen::editorObjectHidden(*hidden, "panel") && hidden->surfaces.at("panel").locked
+            && !lumen::editorObjectHidden(*hidden, "other") && !lumen::editorObjectHidden(*hidden, "orphan"),
+        "one hide covers descendants, preserves locks, and skips siblings and orphan labels");
+    require(onlyVisibleSelected(),
+        "hidden vertices cannot remain active in a multi-object transform or snap");
+    editor.setCollectionHidden("Office", true);
+    require(app.snapshot().world == hidden, "hiding a collection twice must not add history");
+    app.undo();
+    require(app.snapshot().world == original && !app.dirty(), "one undo restores the entire collection");
+    selectAcrossCollections();
+    app.redo();
+    require(app.snapshot().world == hidden, "redo hides the same descendants");
+    const bool selectionPruned = onlyVisibleSelected();
+    editor.transformSelectedVertices({-0.25, 0, 0});
+    require(app.snapshot().world->entities.at("desk") == hidden->entities.at("desk")
+            && app.snapshot().world->entities.at("other") != hidden->entities.at("other"),
+        "a transform after redoing Hide must only move still-visible vertices");
+    require(selectionPruned, "redoing Hide must clear hidden vertices and invalidate their snap");
+    app.undo();
+    require(app.snapshot().world == hidden, "undoing just the transform must keep the collection hidden");
+    app.undo();
+    editor.setSelection("panel");
+    app.redo();
+    require(!editor.status().selection, "redoing Hide must clear a newly hidden surface selection");
+    app.undo();
+    editor.setSelection(lumen::voxelObjectId(cell));
+    app.redo();
+    require(editor.status().selection == lumen::voxelObjectId(cell),
+        "redoing Hide must preserve unrelated voxel selections");
+    editor.setCollectionHidden("Office/Partitions", false);
+    const auto partlyShown = app.snapshot().world;
+    require(lumen::editorObjectHidden(*partlyShown, "desk")
+            && !lumen::editorObjectHidden(*partlyShown, "panel"),
+        "showing one branch must keep the rest hidden");
+    editor.setCollectionHidden("Office", false);
+    const auto visible = app.snapshot().world;
+    require(visible->labels == original->labels, "show must remove the targeted visibility labels");
+    editor.setCollectionHidden("Office", false);
+    selectAcrossCollections();
+    app.undo();
+    require(app.snapshot().world == partlyShown && onlyVisibleSelected(),
+        "undoing Show must restore mixed visibility and retain only visible selections");
+    app.redo();
+    selectAcrossCollections();
+    editor.setObjectHidden("desk", true);
+    require(onlyVisibleSelected(), "hiding one object must preserve vertices on other objects");
+    app.undo();
+    editor.setSelection("desk");
+    app.redo();
+    require(!editor.status().selection, "redoing a single Hide must clear the newly hidden object");
+    editor.setSelection("desk");
+    editor.setObjectHidden("panel", true);
+    app.undo();
+    app.redo();
+    require(editor.status().selection == "desk",
+        "unrelated history must preserve an explicitly selected hidden reference");
+    app.showAllHidden();
+    app.undo();
+    require(!editor.status().selection, "undoing Show all must clear a newly hidden object");
+    app.redo();
+    editor.selectEntityElement("other", lumen::EditorSelectionMode::Vertex, 1);
+    editor.storeSnapSelection();
+    editor.selectEntityElement("desk", lumen::EditorSelectionMode::Vertex, 0, true);
+    editor.selectEntityElement("other", lumen::EditorSelectionMode::Vertex, 0, true);
+    app.undo();
+    require(editor.status().selection == "other" && editor.status().snapSelectionStored
+            && editor.status().selectedVertexRefs == std::set<lumen::EditorVertexRef>{{"other", 0}, {"other", 1}},
+        "undoing Show all must keep a visible snap set while dropping other hidden vertices");
 }
 
 void testRejectedBoundsOnlyExtrusionsLeaveHistoryIntact() {
@@ -1298,6 +1560,10 @@ void testSampleWalkIsAnExplicitUndoableEdit() {
             "the returning person should light the room");
     require(stateAt(2'000'000'000LL) == lumen::LightState::PendingOff,
             "scrubbing back must restore the same cooldown");
+    app.session().frameSelection(1.6);
+    requireFramed(app.session().camera(),
+        lumen::evaluatedEntityBounds(app.snapshot().world->entities.at("detected-person"),
+            2'000'000'000LL), 1.6);
     const auto atTwo = app.renderFrame().playbackTimeNs;
     app.session().stepSimulation(lumen::TimelineTransport::kStepNs);
     require(app.renderFrame().playbackTimeNs == atTwo + lumen::TimelineTransport::kStepNs,
@@ -2701,6 +2967,8 @@ int main() {
         testGeometryOnlyLightingTransitions();
         testPreviewStartsAndStopsWithAnObserver();
         testDefaultCameraFramesTheHome();
+        testFrameSelectionAndReturn();
+        testFrameManagedLayout();
         testRejectedBoundsOnlyExtrusionsLeaveHistoryIntact();
         testSelectionFollowsHistoryAndObjectIdentity();
         testCutawayAffectsOnlyViewportGeometryAndPicking();
@@ -2708,6 +2976,7 @@ int main() {
         testSampleWalkIsAnExplicitUndoableEdit();
         testEditingAndHiddenStateUseWorldTransactions();
         testShowAllHiddenIsOneTransaction();
+        testNestedCollectionControls();
         testExplicitFixedPlaybackTime();
         testPlaybackLightingIsIndependentOfDrawing();
         testReplayAfterPathEdits();

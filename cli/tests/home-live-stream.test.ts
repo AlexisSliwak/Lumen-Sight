@@ -727,6 +727,44 @@ test('a forbidden socket confirms access over HTTP and retains the last snapshot
   assert.match(harness.connections[1]?.url ?? '', /after_sequence=2/);
 });
 
+test('missing eye-height proof stays unconfirmed across HTTP and binary live snapshots', async t => {
+  const harness = socketHarness();
+  const snapshots: RuntimeSnapshot[] = [];
+  const base = runtimeSnapshot();
+  const camera = base.cameras[0];
+  assert.ok(camera);
+  const initial = {...base, lights: [], cameras: [{...camera, eyeCalibrated: null}]};
+  assert.equal(liveGroups(initial, true).count, 1);
+  const stream = new HomeLiveStream({
+    endpoint: 'https://control.example.test', homeId: base.homeId, initialSnapshot: initial,
+    accessToken: async () => 'token',
+    fullResync: async () => { throw new Error('Unexpected resync'); },
+    handlers: {onSnapshot: snapshot => snapshots.push(snapshot)}, socketFactory: harness.factory,
+  });
+  t.after(() => stream.stop());
+  await tick();
+  const socket = harness.sockets[0];
+  assert.ok(socket);
+  socket.open();
+  socket.binary(encodeLiveReady(base.homeId, base.eventSequence));
+  const cases = [
+    [null, 'Eye height unconfirmed'], [true, 'Ready'], [null, 'Eye height unconfirmed'],
+    [false, 'Floor only'], [true, 'Ready'], [undefined, 'Eye height unconfirmed'],
+  ] as const;
+  for (const [index, [proof, fit]] of cases.entries()) {
+    const next: RuntimeSnapshot = {...runtimeSnapshot(base.eventSequence + index + 1), lights: [],
+      cameras: [proof === undefined ? camera : {...camera, eyeCalibrated: proof}]};
+    socket.binary(encodeLiveRuntimeEvent(runtimeEvent(next), next));
+    const decoded = snapshots.at(-1);
+    assert.ok(decoded);
+    assert.equal(decoded.eventSequence, next.eventSequence);
+    assert.equal(liveGroups(decoded, false).rows[0]?.readings[0]?.values[1], fit);
+    assert.equal(liveGroups(decoded, true).count, proof === true ? 0 : 1);
+    assert.equal(decoded.cameras[0]?.eyeCalibrated, proof ?? null);
+    assert.equal(liveGroups(next, false).rows[0]?.readings[0]?.values[1], fit, 'HTTP and live agree');
+  }
+});
+
 test('issue filtering leads with failures without dropping the original live readings', () => {
   const snapshot = runtimeSnapshot();
   const [camera] = snapshot.cameras;
@@ -734,7 +772,7 @@ test('issue filtering leads with failures without dropping the original live rea
   const [section] = snapshot.occupancy;
   assert.ok(camera && light && section);
   const mixed: RuntimeSnapshot = {...snapshot,
-    cameras: [...snapshot.cameras, {...camera, id: 'back', name: 'Yard', calibrated: false}],
+    cameras: [{...camera, eyeCalibrated: true}, {...camera, id: 'back', name: 'Yard', calibrated: false}],
     occupancy: [{...section, confidence: 'uncertain'}],
     lights: [...snapshot.lights, {...light, connected: false, displayName: 'Lobby'},
       {...light, reportedState: 'unknown', displayName: 'Kitchen'}]};

@@ -1,4 +1,4 @@
-import {searchGuide, searchText} from "./guide-state.js";
+import {scenarioExample, searchContent, searchGuide, searchText, shortcutPattern} from "./guide-state.js";
 import {mountSettings} from "./guide-settings.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -158,6 +158,15 @@ const chapters = all("main > .section");
 const overview = all("#top, #run-local, #library");
 const navLinks = all(".navigation a");
 const guideTitle = document.title;
+let currentTopic;
+function markTopic(entry) {
+  currentTopic?.topic.classList.remove("current-topic");
+  currentTopic?.link.removeAttribute("aria-current");
+  currentTopic = entry;
+  entry?.topic.classList.add("current-topic");
+  entry?.link.setAttribute("aria-current", "location");
+}
+
 function setCurrentLink(id) {
   for (const link of navLinks) {
     if (link.hash === "#" + id) link.setAttribute("aria-current", "location");
@@ -171,7 +180,10 @@ function navigate(initial = false) {
   const id = location.hash.slice(1);
   const setup = /^setup-([a-z]+)-(\d+)$/.exec(id.replace(/^run-panel-/, "setup-property-"));
   const route = routes.find((item) => item.id === setup?.[1] && item.steps.includes(setup[2]));
-  const chapter = chapters.find((item) => item.id === id);
+  const entry = index.find(item => item.topic?.id === id);
+  markTopic(entry);
+  const topic = entry?.topic;
+  const chapter = topic?.closest(".section") ?? chapters.find((item) => item.id === id);
   const onOverview = !route && !chapter;
   overview.forEach((section) => { section.hidden = !onOverview; });
   $("#runbook").hidden = !route;
@@ -187,19 +199,33 @@ function navigate(initial = false) {
     const link = $("[data-next-chapter]");
     link.href = next ? "#" + next.id : "#top";
     link.textContent = (next ? next.querySelector("h2").textContent : "Overview") + " →";
-    target = chapter.querySelector("h2");
-    setCurrentLink(["editor", "simulation"].includes(id) ? id : "library");
+    if (topic?.matches("details")) topic.open = true;
+    if (topic?.matches("[data-scenario]")) activateScenario(topic);
+    if (topic?.matches("[data-editor-view-button]")) activateEditorView(topic);
+    if (topic?.closest(".key-map") && shortcutFilter.value) {
+      shortcutFilter.value = "";
+      filterShortcuts();
+    }
+    target = topic?.querySelector("summary, h2, h3") ?? topic ?? chapter.querySelector("h2");
+    setCurrentLink(["editor", "simulation"].includes(chapter.id) ? chapter.id : "library");
   } else {
     const section = overview.find((item) => item.id === id) ?? overview[0];
     target = section.querySelector("h1, h2");
     setCurrentLink(section.id);
     if (section.id !== "top") section.scrollIntoView();
   }
-  document.title = onOverview ? guideTitle : target.textContent + " · LumenSight guide";
-  if (!onOverview || !["run-local", "library"].includes(id)) window.scrollTo(0, 0);
-  if (!initial) {
-    target.tabIndex = -1;
-    target.focus({preventScroll: true});
+  document.title = onOverview ? guideTitle : (entry?.title ?? target.textContent) + " · LumenSight guide";
+  if (topic) topic.scrollIntoView();
+  else if (!onOverview || !["run-local", "library"].includes(id)) window.scrollTo(0, 0);
+  if (!initial || topic) {
+    if (!target.matches("summary, button")) target.tabIndex = -1;
+    if (!initial) target.focus({preventScroll: true});
+    else {
+      // Native fragment handling can clear heading focus after DOMContentLoaded.
+      window.addEventListener("load", () => {
+        if (currentTopic === entry && document.activeElement === document.body) target.focus({preventScroll: true});
+      }, {once: true});
+    }
   }
 }
 $(".skip-link").addEventListener("click", (event) => {
@@ -208,8 +234,6 @@ $(".skip-link").addEventListener("click", (event) => {
   window.scrollTo(0, 0);
 });
 window.addEventListener("hashchange", () => navigate());
-updateProgress();
-navigate(true);
 function markOverviewSection() {
   if ($("#top").hidden) return;
   const visible = overview.filter((item) => item.getBoundingClientRect().top < innerHeight * .38);
@@ -221,39 +245,55 @@ window.addEventListener("resize", markOverviewSection);
 const finder = $(".finder");
 const query = $("#query");
 const results = $(".finder-results");
-const index = [
-  ...overview.map((section) => ({
-    title: section.id === "top" ? "Overview" : section.querySelector("h2").textContent,
-    href: "#" + section.id,
-    kind: "Guide",
-    text: "",
-  })),
-  ...chapters.map((section) => ({
-    title: $('#library a[href="#' + section.id + '"] strong').textContent,
-    href: "#" + section.id,
-    kind: "Reference",
-    text: searchText(section.textContent),
-  })),
-  ...routes.map((route) => ({
-    title: route.name,
-    get href() { return route.link.hash; },
-    kind: "Setup",
-    text: searchText(route.link.textContent),
-  })),
-  ...panels.map((panel) => {
-    const step = panel.dataset.runPanel;
-    const tab = stageLinks.find(item => item.dataset.runStage === step);
-    const variants = routes.filter(route => route.steps.includes(step)).map(route => {
-      const copy = panel.cloneNode(true);
-      configurePanel(copy, route);
-      copy.querySelectorAll("[data-only]").forEach(node => {
-        if (!appliesTo(node, route)) node.remove();
-      });
-      return {route: route.id, name: route.name, href: stageHref(route, step), text: searchText(copy.textContent)};
-    });
-    return {title: tab.querySelector("span").textContent, kind: "Step " + step.padStart(2, "0"), variants};
-  }),
-];
+
+// Keep adjacent controls separate and index nested topics and changing tab
+// panels at their own destinations, never as part of the surrounding text.
+function guideText(root) {
+  const parts = [];
+  function read(node) {
+    if (node.nodeType === Node.TEXT_NODE) parts.push(node.data);
+    else if (node.nodeType === Node.ELEMENT_NODE &&
+        !node.matches("[data-topic], .scenario-console, #scenario-command, .editor-inspector, .editor-tourbar, .copy")) {
+      node.childNodes.forEach(read);
+    }
+  }
+  root.childNodes.forEach(read);
+  return parts.join(" ");
+}
+
+function chapterEntries(section) {
+  const title = $('#library a[href="#' + section.id + '"] strong').textContent;
+  const chapter = {title, href: "#" + section.id, kind: "Reference", ...searchContent(guideText(section))};
+  const topics = [...section.querySelectorAll("[data-topic], [data-scenario], [data-editor-view-button]")];
+  const entries = topics.map(topic => {
+    const {scenario, editorViewButton: view} = topic.dataset;
+    const name = scenario || view ? topic.textContent[0] + topic.textContent.slice(1).toLowerCase()
+      : topic.dataset.topic || topic.querySelector("summary, h2, h3").textContent;
+    const entry = {title: name, href: "#" + topic.id, kind: title, topic};
+    if (scenario) return {...entry, ...examples.get(topic).search};
+    const body = view ? editorTourDescriptions[view] + " " + guideText($('[data-editor-inspector="' + view + '"]'))
+      : topic.matches(".movement-keys") ? topic.getAttribute("aria-label") : guideText(topic);
+    return {...entry, ...searchContent(body, name)};
+  });
+  const menu = document.createElement("details");
+  menu.className = "chapter-topics";
+  const summary = document.createElement("summary");
+  summary.textContent = "In this chapter";
+  const links = document.createElement("nav");
+  links.setAttribute("aria-label", summary.textContent);
+  for (const entry of entries) {
+    const link = document.createElement("a");
+    link.href = entry.href;
+    link.textContent = entry.title;
+    entry.link = link;
+    links.append(link);
+  }
+  links.addEventListener("click", followResult);
+  menu.append(summary, links);
+  section.querySelector(".section-intro").append(menu);
+  return [chapter, ...entries];
+}
+
 function renderSearch() {
   const matches = searchGuide(index, query.value, currentRoute?.id);
   $(".finder-label").textContent = !query.value.trim() ? "Browse the guide"
@@ -264,31 +304,60 @@ function renderSearch() {
     const kind = document.createElement("small");
     kind.textContent = entry.kind;
     link.href = entry.href;
-    link.append(entry.title, kind);
+    const name = document.createElement("span");
+    name.textContent = entry.title;
+    link.append(name, kind);
+    if (entry.preview) {
+      const preview = document.createElement("span");
+      preview.className = "finder-preview";
+      preview.textContent = entry.preview;
+      link.append(preview);
+    }
     return link;
   }));
   results.scrollTop = 0;
 }
 function openSearch(browse = false) {
-  query.value = "";
+  if (browse) query.value = "";
   renderSearch();
   const start = browse ? results.firstElementChild : query;
   finder.querySelector("[autofocus]")?.removeAttribute("autofocus");
   start.setAttribute("autofocus", "");
   finder.showModal();
+  if (!browse) query.select();
 }
 $("[data-search]").addEventListener("click", () => openSearch());
 $("[data-menu]").addEventListener("click", () => openSearch(true));
 $("[data-close]").addEventListener("click", () => finder.close());
-results.addEventListener("click", (event) => {
+function followResult(event) {
   const link = event.target.closest("a");
-  if (!link) return;
-  finder.close();
-  if (link.hash === location.hash) navigate();
-});
+  if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  if (finder.open) finder.close();
+  link.closest("details")?.removeAttribute("open");
+  if (link.hash === location.hash) {
+    event.preventDefault();
+    navigate();
+  }
+}
+results.addEventListener("click", followResult);
 query.addEventListener("input", renderSearch);
 finder.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && event.target === query) results.firstElementChild?.click();
+  if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    finder.close();
+    return;
+  }
+  if (event.target !== query && !results.contains(event.target)) return;
+  if (event.key === "Enter" && event.target === query) {
+    event.preventDefault();
+    results.firstElementChild?.click();
+  }
+  if (event.target !== query && (event.key === "Home" || event.key === "End")) {
+    event.preventDefault();
+    (event.key === "Home" ? results.firstElementChild : results.lastElementChild).focus();
+    return;
+  }
   if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
   event.preventDefault();
   const choices = [query, ...results.children];
@@ -296,23 +365,27 @@ finder.addEventListener("keydown", (event) => {
   choices[(choices.indexOf(document.activeElement) + direction + choices.length) % choices.length].focus();
 });
 document.addEventListener("keydown", (event) => {
-  if ($("dialog[open]") || event.target.matches("input, select, textarea, [contenteditable]")) return;
+  if (event.isComposing || event.defaultPrevented || event.altKey || event.target.isContentEditable ||
+      $("dialog[open]") || event.target.matches("input, select, textarea")) return;
   if ((event.key === "/" && !event.ctrlKey && !event.metaKey) ||
-      (event.key.toLowerCase() === "k" && (event.ctrlKey || event.metaKey))) {
+      (event.key.toLowerCase() === "k" && !event.shiftKey && (event.ctrlKey || event.metaKey))) {
     event.preventDefault();
     openSearch();
   }
 });
 
-$(".shortcut-filter input").addEventListener("input", (event) => {
-  const term = searchText(event.target.value);
+const shortcutFilter = $(".shortcut-filter input");
+shortcutFilter.addEventListener("input", filterShortcuts);
+function filterShortcuts() {
+  const term = searchText(shortcutFilter.value);
+  const shortcut = shortcutPattern(term);
   let count = 0;
   for (const group of all(".key-groups article")) {
     const keys = [...group.querySelectorAll("kbd")];
     for (const key of keys) {
       const action = key.nextElementSibling;
       const text = [group.querySelector("p"), key, action].map((node) => node.textContent).join(" ");
-      key.hidden = action.hidden = !searchText(text).includes(term);
+      key.hidden = action.hidden = shortcut ? !shortcut.test(searchText(key.textContent)) : !searchText(text).includes(term);
       if (!key.hidden) count++;
     }
     group.hidden = keys.every((key) => key.hidden);
@@ -320,7 +393,7 @@ $(".shortcut-filter input").addEventListener("input", (event) => {
   const movement = $(".movement-keys");
   movement.hidden = !searchText(movement.getAttribute("aria-label")).includes(term);
   $(".shortcut-status").textContent = count || !movement.hidden ? "" : "No shortcuts match this filter.";
-});
+}
 
 const scenarios = {
   sheet: {
@@ -355,25 +428,30 @@ const scenarios = {
   },
 };
 
-const scenarioTabs = [...document.querySelectorAll("[data-scenario]")];
-const activateScenario = (tab, moveFocus = false) => {
+const scenarioTabs = all("[data-scenario]");
+const scenarioCopyResets = [];
+const examples = new Map(scenarioTabs.map(tab => {
   const id = tab.dataset.scenario;
-  const scenario = scenarios[id];
+  const template = $("#scenario-" + id);
+  const example = scenarioExample(id, template.dataset.source, template.content.textContent, scenarios[id]);
+  return [tab, {template, ...example}];
+}));
+
+const activateScenario = (tab, moveFocus = false) => {
+  const {title, description, template, command} = examples.get(tab);
+  for (const reset of scenarioCopyResets) reset();
   scenarioTabs.forEach((candidate) => {
     candidate.setAttribute("aria-selected", String(candidate === tab));
     candidate.tabIndex = candidate === tab ? 0 : -1;
   });
   const panel = document.querySelector("#scenario-panel");
   panel.setAttribute("aria-labelledby", tab.id);
-  document.querySelector("#scenario-title").textContent = scenario.title;
-  document.querySelector("#scenario-description").textContent =
-    scenario.description;
-  const template = document.querySelector(`#scenario-${id}`);
-  const {time, assertions, source} = template.dataset;
+  document.querySelector("#scenario-title").textContent = title;
+  document.querySelector("#scenario-description").textContent = description;
+  const {time, assertions} = template.dataset;
   document.querySelector("#scenario-time").textContent = time;
   document.querySelector("#scenario-assertions").textContent = assertions + " / " + assertions;
-  document.querySelector("#scenario-command").textContent =
-    "mkdir -p work\n./build/managed/debug/lumen_sim scenarios/" + source + " --trace work/" + id + ".jsonl";
+  document.querySelector("#scenario-command").textContent = command;
   document.querySelector("#scenario-code").replaceChildren(
     template.content.cloneNode(true),
   );
@@ -482,9 +560,20 @@ const activateEditorView = (button, moveFocus = false) => {
 };
 
 function bindTabs(tabs, activate) {
+  function select(tab, focus) {
+    activate(tab, focus);
+    // Keep the previous instruction in Back without adding an entry per arrow key.
+    const editingTab = tabs.some(item => location.hash === "#" + item.id);
+    if (editingTab) history.replaceState(history.state, "", "#" + tab.id);
+    else history.pushState(null, "", "#" + tab.id);
+    const entry = index.find(entry => entry.topic === tab);
+    markTopic(entry);
+    document.title = entry.title + " · LumenSight guide";
+  }
   tabs.forEach((tab, index) => {
-    tab.addEventListener("click", () => activate(tab));
+    tab.addEventListener("click", () => select(tab));
     tab.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       const next = {
         ArrowRight: index + 1, ArrowDown: index + 1,
         ArrowLeft: index - 1, ArrowUp: index - 1,
@@ -492,24 +581,67 @@ function bindTabs(tabs, activate) {
       }[event.key];
       if (typeof next !== "number") return;
       event.preventDefault();
-      activate(tabs[(next + tabs.length) % tabs.length], true);
+      select(tabs[(next + tabs.length) % tabs.length], true);
     });
   });
 }
 bindTabs(scenarioTabs, activateScenario);
 bindTabs(editorViewButtons, activateEditorView);
 
+const index = [
+  ...overview.map((section) => ({
+    title: section.id === "top" ? "Overview" : section.querySelector("h2").textContent,
+    href: "#" + section.id,
+    kind: "Guide",
+    text: "",
+  })),
+  ...chapters.flatMap(chapterEntries),
+  ...routes.map((route) => ({
+    title: route.name,
+    get href() { return route.link.hash; },
+    kind: "Setup",
+    ...searchContent(guideText(route.link), route.name),
+  })),
+  ...panels.map((panel) => {
+    const step = panel.dataset.runPanel;
+    const tab = stageLinks.find(item => item.dataset.runStage === step);
+    const variants = routes.filter(route => route.steps.includes(step)).map(route => {
+      const copy = panel.cloneNode(true);
+      configurePanel(copy, route);
+      copy.querySelectorAll("[data-only]").forEach(node => {
+        if (!appliesTo(node, route)) node.remove();
+      });
+      return {route: route.id, name: route.name, href: stageHref(route, step), ...searchContent(guideText(copy))};
+    });
+    return {title: tab.querySelector("span").textContent, kind: "Step " + step.padStart(2, "0"), variants};
+  }),
+];
+updateProgress();
+navigate(true);
+
 for (const button of all("[data-copy]")) {
   const label = button.getAttribute("aria-label");
+  const caption = button.textContent;
   button.setAttribute("aria-live", "polite");
-  let reset;
+  const content = () => button.dataset.copy || button.nextElementSibling.textContent;
+  let timer;
+  function reset() {
+    clearTimeout(timer);
+    button.textContent = caption;
+    button.setAttribute("aria-label", label);
+    button.classList.remove("copied");
+  }
+  if (button.closest("#simulation")) scenarioCopyResets.push(reset);
   button.addEventListener("click", async () => {
-    clearTimeout(reset);
+    reset();
+    const value = content();
     try {
-      await navigator.clipboard.writeText(button.dataset.copy || button.nextElementSibling.textContent);
+      await navigator.clipboard.writeText(value);
+      if (value !== content()) return;
       button.textContent = "Copied";
       button.classList.add("copied");
     } catch {
+      if (value !== content()) return;
       const range = document.createRange();
       range.selectNodeContents(button.nextElementSibling);
       const selection = window.getSelection();
@@ -518,11 +650,7 @@ for (const button of all("[data-copy]")) {
       button.textContent = "Selected";
     }
     button.setAttribute("aria-label", button.textContent);
-    reset = window.setTimeout(() => {
-      button.textContent = "Copy";
-      button.setAttribute("aria-label", label);
-      button.classList.remove("copied");
-    }, 1800);
+    timer = window.setTimeout(reset, 1800);
   });
 }
 

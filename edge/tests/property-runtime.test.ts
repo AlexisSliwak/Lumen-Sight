@@ -484,6 +484,9 @@ test('calibration requires a local binding, a matching source generation and mea
   assert.equal(first.calibrated, true);
   assert.equal(first.eyeCalibrated, false);
   assert.ok(runtime.activationBlockers('home').includes('eye_calibration_required'));
+  const floorOnly = runtime.activationReadiness('home');
+  assert.ok('affected' in floorOnly && floorOnly.affected?.some(row =>
+    row.code === 'eye_calibration_required' && row.kind === 'camera' && row.id === 'cam'));
   const replacement = await runtime.connectCamera('home', {...source, address: 'rtsp://replacement.invalid/live'},
     'replacement-source', 1);
   assert.notEqual(paired.secretRef, replacement.secretRef);
@@ -492,6 +495,8 @@ test('calibration requires a local binding, a matching source generation and mea
   assert.equal(runtime.camera('home', 'cam')?.calibrated, false);
   assert.equal(runtime.calibration('home', 'cam'), undefined);
   assert.ok(runtime.activationBlockers('home').includes('camera_calibration_incomplete'));
+  const unbound = runtime.activationReadiness('home');
+  assert.ok(!('affected' in unbound) || !unbound.affected?.some(row => row.code === 'eye_calibration_required'));
   await secrets.remove(replacement.secretRef);
   await assert.rejects(runtime.calibrateCamera('home', 'cam', markers, 0, [0, 0, 1], 'missing-secret', 1),
     /credentials are unavailable/u);
@@ -574,6 +579,94 @@ test('cloud receipt projections protect new and replayed camera records and reco
   assert.deepEqual(await reconcile(rejectedKey, 3), accepted);
   assert.equal(store.home('home')?.configRevision, 3);
   assert.deepEqual(runtime.calibration('home', 'cam'), previous);
+});
+
+test('reviewed activation checks the installed world at delivery and replays completed commands', async t => {
+  const {runtime, prepare, store, send} = fixture(t);
+  await prepare();
+  runtime.syncWorldRevision('home', 8);
+  const activate = (key: string, expected: unknown) => send('lifecycle.set', key, 3,
+    {lifecycle: 'active', expected_world_revision: expected});
+  for (const revision of [7, 9, '8', null, 8.5]) {
+    const rejected = await activate('activate-' + String(revision), revision);
+    assert.equal(rejected.ok, false);
+    assert.equal(store.home('home')?.lifecycle, 'shadow');
+    assert.equal(store.home('home')?.configRevision, 3);
+  }
+  const accepted = await activate('activate-once', 8);
+  assert.equal(accepted.ok, true);
+  assert.equal(store.home('home')?.lifecycle, 'active');
+  runtime.syncWorldRevision('home', 9);
+  assert.deepEqual(await activate('activate-once', 8), accepted);
+  assert.equal((await activate('activate-once', 9)).ok, false, 'a changed review requires a fresh key');
+  assert.equal(store.home('home')?.configRevision, 4);
+});
+
+test('a full sync cannot promote an unreviewed pending local world', async t => {
+  const {runtime, prepare, store, send} = fixture(t);
+  await prepare();
+  runtime.syncWorldRevision('home', 8);
+  const sync = (key: string, lifecycle: string) => send('home.sync', key, 4, {
+    home: {id: 'home', name: 'House', world_revision: 7, config_revision: 4, lifecycle},
+  });
+  const before = store.home('home');
+  assert.equal((await sync('stale-activation', 'active')).ok, false);
+  assert.deepEqual(store.home('home'), before);
+  assert.equal((await sync('safety-sync', 'shadow')).ok, true);
+  assert.equal(store.home('home')?.lifecycle, 'shadow');
+  assert.equal(store.home('home')?.worldRevision, 8);
+});
+
+test('reviewed occupancy checks local evidence before correcting and keeps exact retries idempotent', async t => {
+  const {runtime, send} = fixture(t);
+  const calls: [string, number][] = [];
+  runtime.attachCore({mode: async () => {}, reported: async () => {}, clear: async () => {},
+    reconcile: async (section, count) => { calls.push([section, count]); }});
+  const report = (count: number) => runtime.checkpointOccupancy({homeId: 'home', sectionId: 'hall',
+    name: 'Hall', count, confidence: 'confirmed', outdoor: false, lastEvidenceMonotonicMs: 0});
+  const correct = (key: string, worldRevision: number, expected: unknown) => send('occupancy.reconcile', key, 0,
+    {section_id: 'hall', count: 0, expected_world_revision: worldRevision, expected_count: expected});
+  assert.equal((await correct('no-observation', 0, 0)).ok, false);
+  report(2);
+  assert.equal((await correct('stale-count', 0, 1)).ok, false);
+  assert.equal((await correct('malformed-count', 0, '2')).ok, false);
+  runtime.syncWorldRevision('home', 1);
+  assert.equal((await correct('stale-section', 0, 2)).ok, false);
+  assert.deepEqual(calls, []);
+  const accepted = await correct('correct-once', 1, 2);
+  assert.equal(accepted.ok, true);
+  report(3);
+  runtime.syncWorldRevision('home', 2);
+  assert.equal((await correct('correct-once', 1, 2)).ok, true);
+  assert.deepEqual(calls, [['hall', 0]]);
+  assert.equal((await send('occupancy.reconcile', 'legacy-count', 0, {section_id: 'hall', count: 1})).ok, true);
+  report(0);
+  assert.equal((await send('occupancy.reconcile', 'reviewed-zero', 0,
+    {section_id: 'hall', count: 3, expected_world_revision: 2, expected_count: 0})).ok, true);
+  assert.deepEqual(calls, [['hall', 0], ['hall', 1], ['hall', 3]]);
+});
+
+test('reviewed activation waits for an in-progress installation and checks its committed world', async t => {
+  const {runtime, prepare, store, send} = fixture(t);
+  await prepare();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const installation = store.serializeWorldMutation('home', async () => {
+    entered.resolve();
+    await release.promise;
+    runtime.syncWorldRevision('home', 1);
+  });
+  await entered.promise;
+  const pending = send('lifecycle.set', 'during-installation', 3,
+    {lifecycle: 'active', expected_world_revision: 0});
+  release.resolve();
+  await installation;
+  assert.equal((await pending).ok, false);
+  assert.equal(store.home('home')?.lifecycle, 'shadow');
+  assert.equal(store.home('home')?.worldRevision, 1);
+  assert.equal(store.home('home')?.configRevision, 3);
+  assert.equal((await send('lifecycle.set', 'after-installation', 3,
+    {lifecycle: 'active', expected_world_revision: 1})).ok, true);
 });
 
 test('a local pause survives restart, stale activation and full-sync replay until explicitly acknowledged', async t => {

@@ -71,6 +71,12 @@ const replacementRequest = {required: true, content: {'application/json': {schem
   type: 'object', required: ['replacement_id'], properties: {replacement_id: replacementId},
 }}}} as const;
 
+const reviewedWorld = {type: 'integer', minimum: 0, description: 'World revision shown during review'} as const;
+const occupancyReview = {
+  expected_world_revision: reviewedWorld,
+  expected_count: {type: 'integer', minimum: 0, description: 'Reported count shown during review'},
+} as const;
+
 const occupancyQueuedResponse = {
   description: 'Reconciliation queued; reported occupancy changes only after edge telemetry',
   content: {'application/json': {schema: {
@@ -414,6 +420,15 @@ export const OPENAPI_DOCUMENT = {
               active_lease: {type: 'boolean'},
               can_activate: {type: 'boolean'},
               blockers: {type: 'array', items: {type: 'string'}},
+              affected: {
+                type: 'array', maxItems: 72,
+                description: 'Up to three examples per blocker. Camera and light IDs refer to catalog rows. Model IDs refer to authored records.',
+                items: {type: 'object', required: ['code', 'kind', 'id'], properties: {
+                  code: {type: 'string'},
+                  kind: {type: 'string', enum: ['camera', 'light', 'section', 'model_camera', 'model_fixture']},
+                  id: {type: 'string', minLength: 1, maxLength: 256},
+                }},
+              },
             },
           }}}},
           403: {description: 'Manager or Owner role required'},
@@ -468,10 +483,18 @@ export const OPENAPI_DOCUMENT = {
         description:
           'Only applied_lifecycle confirms the controller mode. A disconnected controller retains its last applied mode. Activation requires a current lease, shadow review, calibrated cameras, an eye-height fit for light zones, confirmed portal coverage where needed and reciprocal assignments to available managed fixtures. Rejection requests a safety sync in Shadow. A local emergency pause supersedes earlier requests and requires a new Owner activation against the updated revision.',
         parameters: parameterRefs('HomeId', 'IdempotencyKey'),
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['lifecycle', 'expected_config_revision'],
+          properties: {
+            lifecycle: {enum: ['draft', 'shadow', 'active']},
+            expected_config_revision: {type: 'integer', minimum: 0},
+            expected_world_revision: {...reviewedWorld, description: 'Reviewed world revision for activation'},
+          },
+        }}}},
         responses: {
           200: {description: 'Request recorded. Check lifecycle_status for controller acknowledgement.',
             content: {'application/json': {schema: {$ref: '#/components/schemas/HomeSummary'}}}},
-          409: {description: 'Activation readiness checks failed'},
+          409: {description: 'Configuration or reviewed world changed, or activation readiness checks failed'},
         },
       },
     },
@@ -687,16 +710,19 @@ export const OPENAPI_DOCUMENT = {
         summary: 'Queue an operator-confirmed section count for the property edge',
         parameters: parameterRefs('HomeId', 'SectionId', 'IdempotencyKey'),
         requestBody: {required: true, content: {'application/json': {schema: {
-          type: 'object', required: ['count'], properties: {count: {type: 'integer', minimum: 0, maximum: 10000}},
+          type: 'object', required: ['count'], properties: {
+            count: {type: 'integer', minimum: 0, maximum: 10000}, ...occupancyReview,
+          },
         }}}},
-        responses: {202: occupancyQueuedResponse},
+        responses: {202: occupancyQueuedResponse, 409: {description: 'Review changed or controller not paired'}},
       },
     },
     '/api/v2/homes/{home_id}/occupancy/{section_id}/clear': {
       post: {
         summary: 'Queue clearing occupancy tokens in one section',
         parameters: parameterRefs('HomeId', 'SectionId', 'IdempotencyKey'),
-        responses: {202: occupancyQueuedResponse},
+        requestBody: {content: {'application/json': {schema: {type: 'object', properties: occupancyReview}}}},
+        responses: {202: occupancyQueuedResponse, 409: {description: 'Review changed or controller not paired'}},
       },
     },
     '/api/v2/homes/{home_id}/world': {

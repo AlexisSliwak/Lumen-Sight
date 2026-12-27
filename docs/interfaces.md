@@ -29,6 +29,18 @@ At 390 × 844, the old headline ran off the screen. The new guide keeps
 
 ## Test how movement changes the lights
 
+In Studio, open **Light study**. Pick a scene, choose **Pin to compare**
+and drag the observer in Plan or Section. You can also change **From left
+wall**, **Eye height** and **Counter** in 5 cm steps. In Section, compare
+the dashed pinned ray with the current ray. **Just clear** and **Just
+blocked** find the two counter settings on either side of the sightline.
+
+With an off delay pending, compare **Wait to deadline** with **Clear at
+deadline**. Restored visibility at the exact deadline cancels the pending
+shutoff. Undo and Redo restore up to 32 study edits, including the simulated
+clock and event log. **Reset** keeps the pin. **Restore pin** returns to the
+pinned experiment. Closing the window clears it.
+
 Choose **Model editor** in Studio or open **LumenSight Editor** directly.
 Use **File → New Default Home** for the furnished demo or **New Empty
 Layout** for a blank project. The demo opens with the near walls and
@@ -47,6 +59,10 @@ person has looked away long enough. Scrub back to 2 seconds to see the
 pending shutoff. Undo removes the walk. These changes stay in the local
 demo unless you save it.
 
+To step through the walk, focus the viewport and press comma or period.
+Use `F` to frame the selected object, `Home` to fit the layout and
+`Alt+Left` to return to your previous view.
+
 ![Six path markers and the light off at 12 seconds](interfaces/editor-walk.png)
 
 ## Investigate a warning on the phone
@@ -57,6 +73,11 @@ item in **Lights**, **Cameras** or **People**. In the sample below,
 **Back patio** has a degraded camera and **Backyard** has an uncertain
 count. Choose **Show flagged only** to review other warnings. During
 capture, choose **Return to Map** to reach the recording controls.
+
+To find a healthy device too, search **Home** by name, ID, Home Assistant
+entity or assigned zone. Choose **Light overrides** to see fixtures outside
+Auto. Open a light to compare each assigned zone with the requested and
+reported states. A missing zone reading stays unknown.
 
 | Before | After |
 | --- | --- |
@@ -74,6 +95,12 @@ and open **Live status**. Read the applied mode and connection together.
 The historical screenshot below shows Cedar House with an online controller.
 In **Shadow**, the system calculates decisions with physical automation off.
 
+In **Workspace → Overview**, Owners and Managers can choose **Check readiness**.
+The coordinator lists the checks for that world and configuration. Open a
+listed device or section to inspect it. Use model IDs to find records in the
+editor. Choose **Check again** after repairs. An Owner still needs to review
+the property and confirm **Activate automation**.
+
 ![Cedar House in Shadow with a degraded camera, uncertain occupancy and a light mismatch](interfaces/home-live-status.png)
 
 Choose **Issues only** to isolate the three highlighted rows. Select a
@@ -85,7 +112,13 @@ row to inspect its latest readings and the actions your role allows.
 | Backyard | One person is estimated with uncertain confidence. Check the area before clearing a count. |
 | Kitchen pendants | The fixture reports **off** while the decision is **on**. Check the mode and last observation before changing an override. |
 
-Choose **Show all** to see every row. If the readings are stale, use
+In Live status or a Workspace list of at least five rows, press `Ctrl+F` or
+`⌘F` to combine words from names, IDs, readings and warnings. The Live status
+filter survives a refresh or a visit to a matching record in the same
+property. Escape clears the search. Filtering leaves issue totals and
+exports complete.
+
+Clear the search and choose **Show all** to see every row. If the readings are stale, use
 **Refresh** and check the received time before acting. **Save status JSON**
 stores a snapshot that includes private property and occupancy data.
 

@@ -5,7 +5,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, test} from 'node:test';
 import {runCli, type CliDependencies} from '../application.js';
-import type {ManagedHomeClient} from '../services/control-plane.js';
+import {HttpControlPlaneClient, type ManagedHomeClient} from '../services/control-plane.js';
+import {SessionStore} from '../services/session-store.js';
 import {updateStatusText, type DoctorReport} from '../services/diagnostics.js';
 import type {ApplicationProcesses} from '../services/processes.js';
 import type {UpdateService} from '../services/update-service.js';
@@ -195,6 +196,44 @@ test('managed-home commands emit stable snake-case JSON and clear light state', 
     content(lights.stdout),
     /Kitchen\s+actual:off\s+desired:on\s+mode:auto\s+indoor/,
   );
+});
+
+test('occupancy clear keeps a storage warning off the receipt and exits successfully', async () => {
+  for (const json of [false, true]) {
+    const app = await dependencies();
+    let locked = false;
+    const sessionStore = new SessionStore(join(app.paths.config, 'session.json'), {
+      protection: 'windows-dpapi-current-user',
+      protect: async (_, data) => {
+        if (locked) throw new Error('private provider diagnostic');
+        return Buffer.from(data).toString('base64');
+      },
+      unprotect: async (_, data) => Buffer.from(data ?? '', 'base64').toString(),
+    });
+    const endpoint = 'https://coordinator.test';
+    await sessionStore.save({endpoint, authGeneration: 'owner', tokens: {
+      accessToken: 'test', refreshToken: 'refresh',
+      accessTokenExpiresAt: '2099-01-01T00:00:00Z', refreshTokenExpiresAt: '2099-01-01T00:00:00Z',
+    }});
+    let requestId: string | null = null;
+    const control = new HttpControlPlaneClient({endpoint, sessionStore, fetchImplementation: async (_url, init) => {
+      requestId = new Headers(init?.headers).get('idempotency-key');
+      locked = true;
+      return Response.json({home_id: 'north', section_id: 'hall', request_id: requestId, requested_count: 0, status: 'queued'});
+    }});
+    const args = ['occupancy', 'clear', 'hall', '--home', 'north'];
+    if (json) args.push('--json');
+    assert.equal(await runCli(args, {...app, control}), 0);
+    const output = content(app.stdout);
+    if (json) assert.deepEqual(JSON.parse(output), {
+      home_id: 'north', section_id: 'hall', request_id: requestId, requested_count: 0, status: 'queued',
+    });
+    else assert.match(output, /Occupancy reconciliation queued for hall/);
+    assert.doesNotMatch(output, /retry key|provider diagnostic/i);
+    const warning = content(app.stderr);
+    assert.match(warning, /retry key/i);
+    assert.doesNotMatch(warning, /provider diagnostic/);
+  }
 });
 
 test('Owner lifecycle and cloud-inference controls are explicit CLI actions', async () => {

@@ -1,4 +1,5 @@
 import {type Reading, liveGroups, exportStatus} from '../shared/live-status.js';
+import {reviewCalibration} from '../shared/calibration-input.js';
 import type {HomeLiveConnectionState, HomeLiveSubscription} from './services/home-live-stream.js';
 import {UnreadableSessionError} from './services/session-store.js';
 import {channelName} from '../shared/preferences.js';
@@ -6,13 +7,14 @@ import {feedbackUrl, runningChannel, runningNotes} from '../shared/releases.js';
 import {lumenVersion} from './runtime.js';
 import {openBrowser} from './services/processes.js';
 import {deletionBlocked, householdImpact} from '../shared/account.js';
-import type {HomeSummary, LightRuntimeState, RuntimeSnapshot} from '../shared/contracts.js';
-import {ControlPlaneError, isAccessLoss, type DeviceAuthorization, type HttpControlPlaneClient, type ManagedHomeClient} from './services/control-plane.js';
+import {activationStep} from '../shared/activation.js';
+import type {ActivationReadiness, CameraStatus, HomeSummary, LightRuntimeState, RuntimeSnapshot} from '../shared/contracts.js';
+import {ControlPlaneError, isAccessLoss, type CountReview, type DeviceAuthorization, type HttpControlPlaneClient, type ManagedHomeClient} from './services/control-plane.js';
 
 export type DesktopClient = ManagedHomeClient & Pick<HttpControlPlaneClient, 'registerOwner' | 'restartOwnerEnrollment' | 'signInFromDesktop' |
   'prepareAuthenticatorReplacement' | 'checkAuthenticatorReplacement' | 'replaceAuthenticator' | 'cancelAuthenticatorReplacement' |
   'account' | 'exportAccount' | 'revokeSession' | 'deleteAccount' | 'inviteOwner' | 'acceptInvitation' | 'pairedPhones' | 'revokePhone' |
-  'resetUnreadableSession' | 'lastOpenedHome' | 'beginDesktopLogin'>;
+  'resetUnreadableSession' | 'lastOpenedHome' | 'beginDesktopLogin' | 'readiness'>;
 type Fields = Readonly<Record<string, string>>;
 export interface Input {
   key: string;
@@ -29,9 +31,12 @@ export interface Action {
   submit?: string;
   target?: string;
   confirm?: string;
+  countReview?: CountReview;
+  activationReview?: {worldRevision: number; edgeId: string};
 }
 export interface Row {
   id?: string;
+  overrideMode?: LightRuntimeState['overrideMode'];
   title: string;
   detail?: string;
   actions?: Action[];
@@ -94,7 +99,34 @@ const homesNav = action('homes', 'Properties');
 const settingsNav = action('settings', 'Settings');
 const toolsNav = action('tools', 'Application');
 const readOnly = new Set(['start', 'account', 'identity', 'sessions', 'reviewDeletion', 'homes', 'overview', 'live',
-  'edge', 'phones', 'lights', 'fixture', 'cameras', 'occupancy']);
+  'edge', 'phones', 'lights', 'fixture', 'cameras', 'occupancy', 'readiness']);
+
+function readinessPage(snapshot: RuntimeSnapshot, report: ActivationReadiness): Page {
+  const codes = new Set(report.blockers);
+  if (!report.activeLease) codes.add('edge_lease_inactive');
+  const rows = Array.from(codes, code => {
+    const actions: Action[] = [];
+    const details: string[] = [];
+    for (const {kind, id, code: problem} of report.affected ?? []) {
+      if (problem !== code) continue;
+      const label = kind === 'camera' ? snapshot.cameras.find(item => item.id === id)?.name
+        : kind === 'light' ? snapshot.lights.find(item => item.id === id)?.displayName
+        : kind === 'section' ? snapshot.occupancy.find(item => item.sectionId === id)?.name : undefined;
+      if (label) {
+        const key = kind === 'camera' ? 'cameras' : kind === 'light' ? 'lights' : 'occupancy';
+        actions.push(action(key, 'Review ' + label, {target: id}));
+      }
+      details.push((label ?? kind.replaceAll('_', ' ')) + ' · ' + id);
+    }
+    return {title: activationStep(code), detail: details.join('\n'), actions};
+  });
+  const result = report.canActivate
+    ? 'No blockers at this check. An Owner still confirms activation and the controller checks again.'
+    : rows.length ? 'Review the items below, then check again.' : 'Activation is unavailable. Refresh Overview and check again.';
+  return {title: 'Activation checks',
+    description: `Coordinator · ${snapshot.home.name} · World ${report.worldRevision} · Configuration ${report.configRevision}\n${result}`,
+    rows, actions: [action('readiness', 'Check again'), action('overview', 'Overview')]};
+}
 
 export function desktopEndpoint(input: string): string {
   const url = new URL(input);
@@ -111,13 +143,13 @@ function required(input: Fields, key: string): string {
   return value;
 }
 
-function vector(text: string, size: number): number[] {
-  const pieces = text.trim().split(/[ ,\t]+/u);
-  const values = pieces.map(Number);
-  if (pieces.length !== size || !pieces.every(Boolean) || !values.every(Number.isFinite)) {
-    throw new Error(`Enter ${size} finite coordinates per row.`);
-  }
-  return values;
+function cameraDetail(camera: CameraStatus): string {
+  const calibration = !camera.calibrated ? 'uncalibrated' : camera.eyeCalibrated ? 'eye height calibrated'
+    : camera.eyeCalibrated === false ? 'floor only' : 'eye height unconfirmed';
+  const processing = camera.cloudInferenceActive == null ? 'unknown' : camera.cloudInferenceActive ? 'in cloud' : 'local';
+  return `${camera.id} · ${camera.sourceKind}/${camera.profile} · ${camera.inferenceFps} fps · Last frame: ${camera.lastFrameAt ?? 'never'}` +
+    `\n${camera.state} · ${calibration} · ${camera.calibrationStatus ?? 'no receipt'}${camera.calibrationError ? ' · ' + camera.calibrationError : ''}` +
+    `\nCloud permission ${camera.cloudInferenceEnabled ? 'on' : 'off'} · Processing ${processing}`;
 }
 
 function lightDetail(light: LightRuntimeState): string {
@@ -588,6 +620,18 @@ export class DesktopWorkspace {
     const back = homeNav.filter(item => item.key === 'overview');
     switch (key) {
       case 'overview': return this.#overview();
+      case 'readiness': {
+        const snapshot = await this.#runtime(id);
+        if (snapshot.home.role !== 'manager' && snapshot.home.role !== 'owner') {
+          throw new Error('An Owner or Manager can check activation requirements.');
+        }
+        const report = await client.readiness(id, false);
+        if (this.lastSnapshot !== snapshot || report.homeId !== id ||
+            report.worldRevision !== snapshot.worldRevision || report.configRevision !== snapshot.configRevision) {
+          throw new Error('The property changed. Refresh Overview and check again.');
+        }
+        return readinessPage(snapshot, report);
+      }
       case 'live':
         if (target === 'issues') this.#onlyIssues = true;
         return this.#watch(id);
@@ -606,7 +650,19 @@ export class DesktopWorkspace {
       }
       case 'model': await this.services.openModel(id, client.endpoint); return view(selected.name, 'Opening the property model in its own editor window.', back);
       case 'shadow': case 'active': {
-        const home = await client.setHomeLifecycle(key, id, revision);
+        // Studio batches redraws. Its subscription may already have superseded the dialog.
+        let worldRevision: number | undefined;
+        if (key === 'active' && (this.services.studioStream || input.reviewedWorldRevision !== undefined)) {
+          const latest = this.services.studioStream ? this.services.studioStream() : this.lastSnapshot;
+          if (!owner || latest?.homeId !== id || latest.home.role !== 'owner' || this.#pauses.has(id) ||
+              !latest.edge.id || latest.edge.id !== input.reviewedEdgeId || latest.edge.state !== 'online' ||
+              !Number.isSafeInteger(latest.worldRevision) || latest.worldRevision < 0 ||
+              String(latest.configRevision) !== input.reviewedRevision || String(latest.worldRevision) !== input.reviewedWorldRevision) {
+            throw new Error('The property changed. Review activation again before continuing.');
+          }
+          worldRevision = latest.worldRevision;
+        }
+        const home = await client.setHomeLifecycle(key, id, revision, worldRevision);
         this.#home = home;
         return view(home.name, modeDescription(home), back);
       }
@@ -658,7 +714,8 @@ export class DesktopWorkspace {
       case 'lights': {
         const lights = await client.listLights(id);
         return {title: 'Lights', description: !owner && manage ? 'An Owner can select new fixtures from the local Home Assistant connection.' : lights.length ? '' : 'No fixtures selected.', actions: owner ? [action('candidates', 'Choose Home Assistant lights')] : [],
-          rows: lights.map(l => ({title: l.displayName, detail: lightDetail(l), actions: manage ? [action('fixture', 'Manage fixture', {target: l.id})] : []}))};
+          rows: lights.map(l => ({id: l.id, overrideMode: l.overrideMode, title: l.displayName, detail: lightDetail(l),
+            actions: manage ? [action('fixture', 'Manage fixture', {target: l.id})] : []}))};
       }
       case 'candidates': {
         const result = await client.lightCandidates(id);
@@ -680,7 +737,8 @@ export class DesktopWorkspace {
           choice('blind', 'Allow inferred outdoor occupancy', ['No', 'Yes'], l.inferredOccupancyEligible ? 'Yes' : 'No')]}));
         if (snapshot.zones.length || l.managed || l.zoneIds.length) {
           const assigned = new Set(l.zoneIds);
-          controls.push(action('assign', 'Assign zones', {target, fields: [
+          controls.push(action('assign', 'Assign zones', {target,
+            confirm: `In Auto, ${l.displayName} (${target}) responds when any selected zone is active.`, fields: [
             ...snapshot.zones.map(zone => field('zone/' + zone.id, zone.name + ' · ' + zone.id,
               {kind: 'toggle', initial: assigned.has(zone.id) ? 'Yes' : 'No'})),
             choice('managed', 'Enable management', ['No', 'Yes'], l.managed ? 'Yes' : 'No')]}));
@@ -716,10 +774,11 @@ export class DesktopWorkspace {
             field('camera', 'Authored camera ID'), field('name', 'Display name', {optional: true}), secret('source', 'ONVIF or RTSP address'),
             field('user', 'Username', {optional: true}), field('password', 'Camera password', {kind: 'secret', optional: true}),
             choice('profile', 'Profile', ['Automatic', 'T', 'S', 'manual']), field('profileToken', 'Profile token', {optional: true, kind: 'secret'})]})] : [],
-          rows: cameras.map(c => ({id: c.id, title: c.name, detail: `${c.id} · ${c.sourceKind}/${c.profile} · ${c.inferenceFps} fps · Last frame: ${c.lastFrameAt ?? 'never'}\n${c.state} · ${c.eyeCalibrated ? 'eye height calibrated' : c.calibrated ? 'floor only' : 'uncalibrated'} · ${c.calibrationStatus ?? 'no receipt'}${c.calibrationError ? ' · ' + c.calibrationError : ''}\nCloud permission ${c.cloudInferenceEnabled ? 'on' : 'off'} · Processing ${c.cloudInferenceActive == null ? 'unknown' : c.cloudInferenceActive ? 'in cloud' : 'local'}`,
+          rows: cameras.map(c => ({id: c.id, title: c.name, detail: cameraDetail(c),
             actions: manage ? [action('calibrate', 'Calibrate', {target: c.id, fields: [field('points', '640 px image X, Y, world X, Z, optional height Y in metres (one row per marker)', {kind: 'multiline'}), field('floor', 'Floor height (m)'), field('forward', 'Camera forward (X, Y, Z)'), choice('policy', 'Visibility', ['reachable', 'in_view'])]}),
-              ...(owner ? [action(c.cloudInferenceEnabled ? 'cloud-off' : 'cloud-on', c.cloudInferenceEnabled ? 'Disable cloud inference' : 'Allow cloud inference', {target: c.id, confirm: 'Change encrypted cloud inference consent for this camera?'})] : []),
-              action('remove', 'Remove binding', {target: c.id, confirm: 'Remove this camera binding?'})] : []}))};
+              ...(owner ? [action(c.cloudInferenceEnabled ? 'cloud-off' : 'cloud-on', c.cloudInferenceEnabled ? 'Disable cloud inference' : 'Allow cloud inference', {
+                target: c.id, confirm: `${c.cloudInferenceEnabled ? 'Disable' : 'Allow'} encrypted cloud inference for ${c.name} (${c.id})?`})] : []),
+              action('remove', 'Remove binding', {target: c.id, confirm: `Remove the camera binding for ${c.name} (${c.id})?`})] : []}))};
       }
       case 'discover': {
         const result = await client.discoverCameras(id);
@@ -734,15 +793,10 @@ export class DesktopWorkspace {
         return view(result.camera.name, result.edgeState, [action('cameras', 'Back to cameras')]);
       }
       case 'calibrate': {
-        const points = required(input, 'points').trim().split(/\r?\n/u).map(line => {
-          const columns = line.trim().split(/[ ,\t]+/u).length;
-          const [imageX = NaN, imageY = NaN, worldX = NaN, worldZ = NaN, worldY] = vector(line, columns === 5 ? 5 : 4);
-          return {imageX, imageY, worldX, worldZ, ...(worldY === undefined ? {} : {worldY})};
-        });
-        if (points.length < 4) throw new Error('Enter at least four measured correspondences.');
-        const [x = NaN, y = NaN, z = NaN] = vector(required(input, 'forward'), 3);
-        const [floorY = NaN] = vector(required(input, 'floor'), 1);
-        const camera = await client.calibrateCamera(target, {correspondences: points, floorY, forwardWorld: [x, y, z],
+        const {problem, correspondences, floorY, forwardWorld} = reviewCalibration(
+          required(input, 'points'), required(input, 'floor'), required(input, 'forward'));
+        if (problem) throw new Error(problem);
+        const camera = await client.calibrateCamera(target, {correspondences, floorY, forwardWorld,
           imageSpace: 'rtmo_640', sightPolicy: input.policy === 'in_view' ? 'in_view' : 'reachable'}, id, revision);
         return view(camera.name, `Calibration ${camera.calibrationStatus ?? 'unconfirmed'}`, [action('cameras', 'Check calibration')]);
       }
@@ -752,16 +806,43 @@ export class DesktopWorkspace {
         return view(c.name, `Cloud inference ${c.cloudInferenceEnabled ? 'enabled' : 'disabled'}`, back);
       }
       case 'occupancy': {
-        const sections = await client.listOccupancy(id);
+        const {home, occupancy: sections, worldRevision} = await this.#runtime(id);
+        const canCorrect = home.role === 'owner' || home.role === 'manager';
         return {title: 'Occupancy', description: sections.length ? '' : 'No sections reported.', rows: sections.map(s => ({
           id: s.sectionId, title: s.name, detail: `${s.count} people · ${s.confidence} · ${s.kind}` +
             `\n${s.uncertainCount ?? 'Unknown'} uncertain · ${s.coverage ?? 'unknown'} coverage` +
             (s.coverageUncertain ? ' · Coverage uncertain' : ''),
-          actions: manage ? [action('clear', 'Clear count', {target: s.sectionId, confirm: 'Queue a correction to zero for this section?'})] : []}))};
+          actions: canCorrect && s.homeId === id ? [action('clear', 'Clear count', {target: s.sectionId,
+            countReview: {worldRevision, count: s.count},
+            confirm: `Change the count from ${s.count} to zero for ${s.name} (${s.sectionId})? The count changes when the controller reports it.`})] : []}))};
       }
       case 'clear': {
-        const receipt = await client.clearOccupancy(target, id);
-        return view('Occupancy correction', `Queued for the controller · ${receipt.requestId}\nThe count changes when the controller reports it.`, [action('occupancy', 'Refresh occupancy')]);
+        let review: CountReview | undefined;
+        if (this.services.studioStream || input.reviewedWorldRevision !== undefined || input.reviewedCount !== undefined) {
+          // Keep the reviewed inventory intact on failure. Retrying the same dialog
+          // must not silently adopt a count returned by this independent read.
+          const reviewed = this.lastSnapshot;
+          const section = reviewed?.occupancy.find(s => s.homeId === id && s.sectionId === target);
+          const stale = 'Refresh Occupancy and review the current section and count again.';
+          if (!reviewed || !section || (!owner && selected.role !== 'manager') || String(reviewed.configRevision) !== input.reviewedRevision ||
+              !Number.isSafeInteger(reviewed.worldRevision) || reviewed.worldRevision < 0 ||
+              !Number.isSafeInteger(section.count) || section.count < 0 ||
+              String(reviewed.worldRevision) !== input.reviewedWorldRevision || String(section.count) !== input.reviewedCount) {
+            throw new Error(stale);
+          }
+          const matches = (snapshot: RuntimeSnapshot | undefined) => snapshot?.homeId === id &&
+            snapshot.worldRevision === reviewed.worldRevision && snapshot.configRevision === revision &&
+            snapshot.edge.id === reviewed.edge.id && snapshot.home.role === reviewed.home.role &&
+            snapshot.occupancy.some(s => s.homeId === id && s.sectionId === target && s.count === section.count);
+          const current = await client.homeStatus(id);
+          if (this.lastSnapshot !== reviewed || !matches(current) ||
+              (this.services.studioStream && !matches(this.services.studioStream()))) throw new Error(stale);
+          review = {worldRevision: reviewed.worldRevision, count: section.count};
+        }
+        const receipt = await client.clearOccupancy(target, id, review);
+        const queued = `Queued for the controller · ${receipt.requestId}\nThe count changes when the controller reports it.`;
+        return view('Occupancy correction', receipt.cleanupWarning ? queued + '\n' + receipt.cleanupWarning : queued,
+          [action('occupancy', 'Refresh occupancy')]);
       }
       default: throw new Error('Unknown desktop action.');
     }
@@ -822,8 +903,13 @@ export class DesktopWorkspace {
     if (!home) throw new Error('Select a property.');
     const snapshot = await this.#runtime(home.id);
     return view(snapshot.home.name, `${modeDescription(snapshot.home)} · Edge ${snapshot.edge.state}\n${snapshot.cameras.length} cameras · ${snapshot.lights.length} fixtures · ${snapshot.occupancy.length} sections\nWorld revision ${snapshot.worldRevision} · Configuration revision ${snapshot.configRevision}`,
-      [action('model', 'Open property model'), ...(snapshot.home.role === 'owner' ? [action('shadow', 'Use shadow mode', {confirm: 'Use shadow mode for this property?'}),
-        action('active', 'Activate automation', {confirm: 'Enable physical lighting after reviewing the property and fixture assignments?'})] : [])]);
+      [action('model', 'Open property model'),
+        ...(!this.services.studioStream && snapshot.home.role !== 'viewer' ? [action('readiness', 'Check readiness')] : []),
+        ...(snapshot.home.role === 'owner' ? [action('shadow', 'Use shadow mode', {confirm: 'Use shadow mode for this property?'}),
+          action('active', 'Activate automation', {
+            confirm: `Enable physical lighting for ${snapshot.home.name} at world ${snapshot.worldRevision}, configuration ${snapshot.configRevision}? Review fixture assignments first.`,
+            activationReview: {worldRevision: snapshot.worldRevision, edgeId: snapshot.edge.id ?? ''},
+          })] : [])]);
   }
 }
 

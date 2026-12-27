@@ -1,4 +1,4 @@
-import {Api, ApiError, ReceiptCleanupError, UnconfirmedChange, type AccountAction, type CommandKind} from './api';
+import {Api, ApiError, ReceiptCleanupError, UnconfirmedChange, type AccountAction, type CommandKind, type ReadinessIssue} from './api';
 import {watch} from './live';
 import {Mapping} from './mapping';
 import type {PassSummary} from './spool';
@@ -6,11 +6,16 @@ import {forgetPairing, pair, phoneFingerprint} from './pairing';
 import {credentialsFor, randomId, type Platform} from './platform';
 import {observeFreshness, type Home, type Runtime} from './models';
 import {coordinatorEndpoint, type Json} from './validation';
+// A Manager-only denial does not establish whether the account is still a Viewer.
+export type Property = Home | (Omit<Home, 'role'> & {role: 'unverified'});
+export function canConfigure(home: Property | null): home is Home & {role: 'owner' | 'manager'} {
+  return home?.role === 'owner' || home?.role === 'manager';
+}
 export interface State {
   session: 'loading' | 'signedOut' | 'totp' | 'ready';
-  homes: Home[];
+  homes: Property[];
   homesLoaded: boolean;
-  home: Home | null;
+  home: Property | null;
   runtime: Runtime | null;
   busy: boolean;
   signOutPending: boolean;
@@ -20,7 +25,12 @@ export interface State {
   live: string;
 }
 export function propertyNeedsRefresh(state: State): boolean {
-  return state.needsRefresh || (!!state.runtime && state.live !== 'Live' && state.live !== 'Connecting');
+  return state.needsRefresh || state.home?.role === 'unverified' ||
+    (!!state.runtime && state.live !== 'Live' && state.live !== 'Connecting');
+}
+export function samePropertyReview(reviewed: Runtime | null, current: Runtime | null): boolean {
+  return reviewed?.homeId === current?.homeId && reviewed?.worldRevision === current?.worldRevision &&
+    reviewed?.configRevision === current?.configRevision;
 }
 export class Controller {
   private state: State = {
@@ -286,8 +296,7 @@ export class Controller {
     const current = this.state.runtime;
     if (capture && (!home || !this.mapping.capturing(home.id) || captureId !== this.mapping.active)) return;
     if (home?.id !== this.state.home?.id || home?.role !== this.state.home?.role ||
-        (!capture && (runtime?.worldRevision !== current?.worldRevision ||
-          runtime?.configRevision !== current?.configRevision || !stillCurrent(current)))) {
+        (!capture && (!samePropertyReview(runtime, current) || !stillCurrent(current)))) {
       this.publish({error: 'This property changed. Review the current settings and confirm again.'});
       return;
     }
@@ -309,13 +318,16 @@ export class Controller {
     const home = homes.find((h) => h.id === saved);
     if (home) await this.select(home);
   }
-  async select(home: Home | null): Promise<void> {
+  async select(requested: Property | null): Promise<void> {
     if (this.disposed || this.signingOut || this.state.signOutPending) return;
+    // A tap on an older row cannot restore a role the coordinator has since denied.
+    const cached = requested && this.state.homes.find(item => item.id === requested.id);
+    const home = cached?.role === 'unverified' ? cached : requested;
     const generation = ++this.generation;
     this.stopLive?.();
     this.stopLive = undefined;
     clearTimeout(this.freshnessTimer);
-    const selection = this.mapping.select(home && home.role !== 'viewer' ? home.id : null);
+    const selection = this.mapping.select(canConfigure(home) ? home.id : null);
     this.publish({home, runtime: null, live: home ? 'Connecting' : 'Stopped', error: null,
       commandStatus: null, needsRefresh: false});
     try {
@@ -390,14 +402,14 @@ export class Controller {
       );
     }
   }
-  private apply(runtime: Runtime): void {
+  private apply(runtime: Runtime, access?: 'unverified'): void {
     const old = this.state.runtime;
     if (this.state.home?.id !== runtime.homeId) return;
     if (old && (runtime.eventSequence < old.eventSequence ||
         runtime.worldRevision < old.worldRevision || runtime.configRevision < old.configRevision)) {
       // A live frame can overtake the HTTP role check. Keep the newer observations
       // but honor a restriction immediately. A stale response cannot raise access.
-      const rank = {viewer: 0, manager: 1, owner: 2};
+      const rank = {unverified: -1, viewer: 0, manager: 1, owner: 2};
       if (!runtime.home || rank[runtime.home.role] >= rank[this.state.home.role]) return;
       runtime = {...old, home: {...this.state.home, role: runtime.home.role}};
     }
@@ -411,12 +423,12 @@ export class Controller {
           this.apply(this.state.runtime);
       }, Math.max(1, observed.nextAt - now));
     }
-    const summary = runtime.home;
+    const summary: Property | undefined = access ? {...this.state.home, role: access} : runtime.home;
     if (summary && summary.role !== this.state.home.role) {
       ++this.accountEpoch;
-      if (summary.role === 'viewer' || this.state.home.role === 'viewer') {
+      if (canConfigure(summary) !== canConfigure(this.state.home)) {
         const generation = this.generation;
-        void this.mapping.select(summary.role === 'viewer' ? null : summary.id).catch(() => {
+        void this.mapping.select(canConfigure(summary) ? summary.id : null).catch(() => {
           if (generation === this.generation && !this.mapping.shutdownError)
             this.publish({error: 'Mapping could not change access. Check camera status and reopen the property.'});
         });
@@ -435,6 +447,46 @@ export class Controller {
       else await this.loadHomes();
     });
   }
+  checkReadiness(show: (issues: ReadinessIssue[]) => void): Promise<void> {
+    return this.run(async () => {
+      const {home, runtime} = this.state;
+      if (this.state.session !== 'ready' || !this.foreground || !canConfigure(home) || !runtime ||
+          propertyNeedsRefresh(this.state)) return;
+      const generation = this.generation, epoch = this.accountEpoch;
+      const current = () => !this.disposed && this.foreground && generation === this.generation && epoch === this.accountEpoch;
+      let report;
+      try {
+        report = await this.authenticated(this.api.readiness(home.id));
+      } catch (error) {
+        if (generation !== this.generation || this.disposed) return;
+        if (error instanceof ApiError && error.propertyRejected) {
+          if (error.code === 'home_not_found') return this.removeProperty(home.id);
+          // Fence the old subscription and its cached role before checking Viewer access.
+          this.stopLive?.();
+          this.stopLive = undefined;
+          const checking = ++this.generation;
+          this.apply({...(this.state.runtime ?? runtime), home: undefined}, 'unverified');
+          if (!this.foreground) return;
+          this.publish({live: 'Checking access', needsRefresh: true});
+          try { await this.loadRuntime(home.id, checking); }
+          catch {
+            if (checking === this.generation)
+              this.publish({live: 'Access unconfirmed', error: 'Refresh this property to check your access.'});
+          }
+          return;
+        }
+        if (current()) throw new Error('Could not verify activation readiness. Check the connection and try again.');
+        return;
+      }
+      if (!current()) return;
+      const latest = this.state.runtime;
+      if (propertyNeedsRefresh(this.state) || report.homeId !== home.id ||
+          report.worldRevision !== runtime.worldRevision || report.configRevision !== runtime.configRevision ||
+          latest?.worldRevision !== report.worldRevision || latest.configRevision !== report.configRevision)
+        throw new Error('Refresh this property and check readiness again. The readings changed.');
+      show(report.issues);
+    });
+  }
   command(
     kind: CommandKind,
     id: string,
@@ -448,9 +500,8 @@ export class Controller {
         throw new Error('Refresh this property before sending another request.');
       this.publish({commandStatus: null});
       if (
-        !home ||
+        !canConfigure(home) ||
         !runtime ||
-        home.role === 'viewer' ||
         ((kind === 'lifecycle' || kind === 'cloud') && home.role !== 'owner')
       )
         throw new Error('This operation is not permitted.');
@@ -466,10 +517,13 @@ export class Controller {
       if (kind === 'occupancy' && (!section || typeof body.count !== 'number' ||
           !Number.isSafeInteger(body.count) || body.count < 0 || body.count > 10_000))
         throw new Error('Select a current section and enter a whole number from 0 to 10,000.');
+      const request = section
+        ? {count: body.count, expected_count: section.count, expected_world_revision: runtime.worldRevision}
+        : {...body, expected_config_revision: runtime.configRevision,
+          ...(kind === 'lifecycle' && body.lifecycle === 'active' ? {expected_world_revision: runtime.worldRevision} : {})};
       let uncertain = false, cleanup = '';
       try {
-        await this.authenticated(this.api.mutation(home.id, kind, id, kind === 'occupancy'
-          ? {count: body.count} : {...body, expected_config_revision: runtime.configRevision}));
+        await this.authenticated(this.api.mutation(home.id, kind, id, request));
       } catch (error) {
         if (error instanceof UnconfirmedChange) uncertain = true;
         else if (error instanceof ReceiptCleanupError) cleanup = error.message;
@@ -484,7 +538,8 @@ export class Controller {
               return;
             }
             if (error.code === 'revision_conflict')
-              throw new Error('This property changed. Review its latest configuration and confirm again.');
+              throw new Error(section ? 'The count or world changed. Review the latest reading and confirm again.'
+                : 'This property changed. Review its latest configuration and confirm again.');
           }
           throw error;
         }
@@ -523,7 +578,7 @@ export class Controller {
   forgetPairing(): Promise<void> {
     return this.run(async () => {
       const {home} = this.state;
-      if (!home || home.role === 'viewer' || !this.foreground)
+      if (!canConfigure(home) || !this.foreground)
         throw new Error('Select a property you can configure.');
       await this.mapping.replacePairing(home.id, current => forgetPairing(
         this.native, this.api.credentials, home.id, () => this.foreground && current(), this.mapping.coordinator,
@@ -541,7 +596,7 @@ export class Controller {
     return this.run(async () => {
       const home = this.state.home,
         generation = this.generation;
-      if (!home || home.role === 'viewer')
+      if (!canConfigure(home))
         throw new Error('Select a property you can configure.');
       await this.mapping.replacePairing(home.id, current => pair(
         this.native,
@@ -562,7 +617,7 @@ export class Controller {
     const {home} = this.state;
     try {
       // Allow cleanup even when the original home or role is no longer available.
-      await this.mapping.select(home && home.role !== 'viewer' ? home.id : null);
+      await this.mapping.select(canConfigure(home) ? home.id : null);
     } catch {
       if (generation === this.generation && !this.mapping.active)
         this.publish({error: 'Camera stopped. Check storage and reopen the property to recover saved frames.'});
@@ -572,8 +627,7 @@ export class Controller {
     if (this.disposed || this.signingOut) return Promise.resolve();
     if (
       action === 'cancel' &&
-      this.state.home &&
-      this.state.home.role !== 'viewer'
+      canConfigure(this.state.home)
     ) {
       const generation = this.generation;
       return this.mapping.cancel(this.state.home.id).catch(() => {
@@ -586,7 +640,7 @@ export class Controller {
     }
     return this.run(async () => {
       const home = this.state.home;
-      if (!home || home.role === 'viewer')
+      if (!canConfigure(home))
         throw new Error('Select a property you can configure.');
       if (action === 'start') {
         if (!this.foreground)
@@ -598,7 +652,7 @@ export class Controller {
   mark(position: [number, number, number], revision: number): Promise<void> {
     return this.run(async () => {
       const {home} = this.state;
-      if (!home || home.role === 'viewer' || !this.foreground)
+      if (!canConfigure(home) || !this.foreground)
         throw new Error('Return to an active mapping pass first.');
       const latest = this.mapping.status?.worldRevision ?? this.state.runtime?.worldRevision;
       if (latest !== revision) throw new Error('The base world changed. Review the survey coordinates.');
@@ -616,7 +670,7 @@ export class Controller {
   resolvePass(captureId: string, action: 'apply' | 'discard' | 'finish', digest?: string): Promise<void> {
     return this.run(async () => {
       const {home} = this.state;
-      if (!home || home.role === 'viewer' || !this.foreground)
+      if (!canConfigure(home) || !this.foreground)
         throw new Error('Select a property you can configure.');
       await this.mapping.resolvePass(home.id, captureId, action, digest);
     });

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-rrnFL1I40+tVAfllUL1Amu6TNdrcFrbpOa/1+zbfwSw='; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-YHMfQXTw/9h3MLS/MnCopd4LMHHXVRW7UvNDQO/0jpM='; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LumenSight · Light study</title>
 <style>
@@ -49,7 +49,7 @@ button.cta:hover:not(:disabled){background:#c8f0e0}
 .seg button[aria-pressed=true]{background:#2b393a;color:var(--ink);box-shadow:0 1px 5px #0002}
 .seg button[aria-pressed=true].auto{color:var(--accent);background:#27413b}
 .seg button .ico{width:14px;height:14px}
-.bar{display:flex;align-items:center;justify-content:space-between;padding:0 24px;height:64px;border-bottom:1px solid var(--border);gap:14px;background:#141a1c}
+.bar{display:flex;align-items:center;justify-content:space-between;padding:7px 24px;min-height:64px;border-bottom:1px solid var(--border);gap:14px;background:#141a1c}
 .brand{display:flex;align-items:center;gap:8px;letter-spacing:-.55px;font-size:18px;font-weight:600}
 .brand svg{width:29px;height:29px}
 .sep{height:18px;border-right:1px solid var(--border);margin:0 10px}
@@ -78,9 +78,31 @@ main{padding:25px clamp(18px,2.25vw,38px) 24px;margin:0 auto;min-width:0;width:1
 .key i{width:14px;border-top:2px solid var(--accent)}
 .key i.zone{height:10px;border-radius:3px;border:1px dashed #f2cc8e;background:#ffda9520}
 .key i.cam{border-top:1.5px dashed #95b5d0}
-.laboratory{display:grid;grid-template-columns:minmax(135px,1fr) minmax(135px,1fr) auto;align-items:center;gap:clamp(14px,2.2vw,35px);padding:16px 20px 17px;background:#192123;border-top:1px solid var(--border)}
+.laboratory{display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) auto;align-items:center;gap:clamp(14px,1.6vw,24px);padding:14px 20px;background:#192123;border-top:1px solid var(--border)}
+.limit{background:#192123;font-size:12px;padding:0 20px 13px;flex-wrap:wrap}
+.limit button,.comparison button,.study-tools button{font-size:12px;padding:6px 10px}
+.limit .tools,.comparison .tools,.study-tools{gap:6px}
+.bar .pair:last-child{flex-wrap:wrap;justify-content:flex-end;gap:4px 10px;min-width:0}
+.study-tools{display:flex;flex-shrink:0;margin-right:auto}
+.study-tools .pinned{color:var(--accent);border-color:#3b655a}
+.intro select{width:145px}
+.examples{display:flex;align-items:center;gap:9px;font-size:12px;color:var(--sub)}
+.examples select{color:var(--ink)}
+.key i.reference{border-top:2px dashed #b5bcff}
+[data-move]{cursor:ew-resize;touch-action:pan-y}
+.comparison{padding:12px 18px;margin-bottom:14px;font-size:12px}
+.comparison .split{flex-wrap:wrap}
+.comparison h3 button{padding:5px 0;font-size:14px;font-weight:550;color:var(--ink);background:none;border:0}
+.comparison h3 button[aria-expanded=true] svg{transform:rotate(90deg)}
+.comparison table{border-collapse:collapse;width:100%;margin-top:7px;text-align:left;font-variant-numeric:tabular-nums}
+.comparison th,.comparison td{padding:3px 6px 3px 0}
+.comparison th{font-weight:500;color:var(--sub)}
+.comparison tbody tr:first-child{color:#c6cbef}
+.comparison .different{color:var(--light);font-weight:650}
+.comparison .conditions{margin-top:7px;padding-top:8px;border-top:1px solid var(--border);gap:5px 20px}
+.comparison .conditions b{color:var(--light)}
 .slider{display:grid;gap:7px;min-width:0}
-.slider label{color:#d7dfdc;font-size:12px}
+.slider .split{flex-wrap:wrap;gap:2px 6px}.slider label{color:#d7dfdc;font-size:12px}
 .slider output{color:var(--accent)}
 input[type=range]{width:100%;margin:3px 0;height:12px;cursor:pointer}
 .laboratory .seg{align-self:center}
@@ -139,12 +161,29 @@ button .ico.right{width:14px;height:14px}
 .ledger{max-height:370px;overflow:auto}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 @media(min-width:1550px){:root{font-size:15px}.grid{grid-template-columns:minmax(0,1fr) 355px}.info{padding:25px;gap:20px}.info p,.info .note p,.kv,.info button{font-size:14px}.info h2{font-size:23px}.art svg{max-height:clamp(400px,54vh,670px)}}
-@media(max-height:916px) and (min-width:1001px){.bar{height:53px}.layout{min-height:calc(100vh - 53px)}main{padding:16px 23px}.intro{margin-bottom:14px}.intro p{margin-top:2px}h1{font-size:24px}.art svg{max-height:clamp(280px,calc(100vh - 445px),455px)}.maphead{padding-top:12px}.info{gap:12px;padding:16px}.note{padding:12px}.data{gap:7px}.time{margin-top:13px;padding:12px 16px}.laboratory{padding-block:12px}.ticks{margin-top:10px}.figcap{padding-bottom:10px}}
-@media(max-width:1110px){.layout{grid-template-columns:83px minmax(0,1fr)}nav{padding-inline:7px}.bar{padding-inline:16px}.grid{grid-template-columns:minmax(0,1fr) 290px;gap:14px}.info{padding:16px}.maphead{gap:8px}.laboratory{grid-template-columns:1fr 1fr;gap:14px}.laboratory .seg{grid-column:1/-1}.flow{grid-template-columns:1fr 1fr}.flow>div:after{display:none}.figcap .distance{display:none}.seg button{padding-inline:9px}.pair .sep{margin:0 3px}.step{flex-wrap:wrap}.step button{min-width:fit-content}}
+@media(max-height:916px) and (min-width:1001px){.bar{min-height:53px}.layout{min-height:calc(100vh - 53px)}main{padding:16px 23px}.intro{margin-bottom:14px}.intro p{margin-top:2px}h1{font-size:24px}.art svg{max-height:clamp(245px,calc(100vh - 475px),455px)}.maphead{padding-top:12px}.info{gap:12px;padding:16px}.note{padding:12px}.data{gap:7px}.time{margin-top:13px;padding:12px 16px}.laboratory{padding-block:12px}.ticks{margin-top:10px}.figcap{padding-bottom:10px}}
+@media(max-width:1110px){.layout{grid-template-columns:83px minmax(0,1fr)}nav{padding-inline:7px}.bar{padding-inline:16px}.grid{grid-template-columns:minmax(0,1fr) 290px;gap:14px}.info{padding:16px}.maphead{gap:8px}.laboratory{grid-template-columns:1fr 1fr;gap:14px}.flow{grid-template-columns:1fr 1fr}.flow>div:after{display:none}.figcap .distance{display:none}.seg button{padding-inline:9px}.pair .sep{margin:0 3px}.step{flex-wrap:wrap}.step button{min-width:fit-content}}
 @media(max-width:920px){
-.layout{display:block;min-height:auto}.bar{height:56px}.bar .place,.bar .sep,.bar .tag,.bar .bare,.form-divider{display:none}nav{flex-direction:row;justify-content:space-evenly;align-items:center;gap:4px;padding:7px 9px;position:sticky;top:0;z-index:10;border-bottom:1px solid var(--border)}nav button{flex:auto;flex-direction:row;font-size:12px;padding:8px;gap:7px}nav button .ico{width:17px;height:17px}nav .reset{margin:0}.grid,.two{grid-template-columns:1fr}.info,.pane{padding:20px}.info{display:grid;grid-template-columns:1fr 1fr;gap:18px;align-items:start}.info .fade{display:none}.info .note{grid-row:1/3;grid-column:2}.info .data{grid-column:1}.info .control{grid-column:2}.info .label{grid-column:1}.ticks{grid-template-columns:1fr;gap:6px}.art svg{max-height:none}.intro .actions button{padding-inline:10px}.time{margin-top:14px}main{padding:19px 16px}.intro{margin-bottom:14px}.laboratory{grid-template-columns:1fr 1fr auto}.laboratory .seg{grid-column:auto}}
-@media(max-width:620px){.brand{font-size:16px}.sim{font-size:10px}.bar{padding-inline:12px}.bar .badge{display:none}nav button{font-size:10px;flex-direction:column;gap:4px;padding:5px 3px}nav button .ico{width:18px;height:18px}main{padding:16px 11px}.intro p{font-size:12px}h1{font-size:24px}.maphead{padding:12px 11px 0}.maphead .row{gap:9px}.maphead .seg button{padding-inline:7px}.maphead .seg button .ico{display:none}.maphead .kicker{font-size:9px}.art{min-height:185px}.laboratory{padding:12px;grid-template-columns:1fr 1fr}.laboratory .seg{grid-column:1/-1}.figcap{padding:0 12px 12px;font-size:10.5px}.info,.pane,.flow>div{padding:15px}.info{display:flex;align-items:stretch;gap:16px}.info .data{gap:8px}.check{align-items:flex-start}.flow{gap:10px}.flow>div .row{flex-wrap:wrap}.time{padding:13px}.time .tools{gap:4px}.time button{padding-inline:7px}.time .row{flex-wrap:wrap}.time .sep{display:none}.step>div:nth-child(2){min-width:145px}.note button{text-align:left}.step button{margin-left:auto}.seg button{white-space:normal}.kicker{letter-spacing:1px}.art text{font-weight:500}.bar .pair{min-width:0}.bar .pill{display:none}.intro .actions{gap:6px}.intro .actions button{font-size:12px}.maphead .row{gap:6px}}
-@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+.layout{display:block;min-height:auto}.bar{min-height:56px}.bar .place,.bar .sep,.bar .tag,.bar .bare,.form-divider{display:none}nav{flex-direction:row;justify-content:space-evenly;align-items:center;gap:4px;padding:7px 9px;position:sticky;top:0;z-index:10;border-bottom:1px solid var(--border)}nav button{flex:auto;flex-direction:row;font-size:12px;padding:8px;gap:7px}nav button .ico{width:17px;height:17px}nav .reset{margin:0}.grid,.two{grid-template-columns:1fr}.info,.pane{padding:20px}.info{display:grid;grid-template-columns:1fr 1fr;gap:18px;align-items:start}.info .fade{display:none}.info .note{grid-row:1/3;grid-column:2}.info .data{grid-column:1}.info .control{grid-column:2}.info .label{grid-column:1}.ticks{grid-template-columns:1fr;gap:6px}.art svg{max-height:none}.intro .actions button{padding-inline:10px}.time{margin-top:14px}main{padding:19px 16px}.intro{margin-bottom:14px}}
+@media(max-width:620px){.brand{font-size:16px}.sim{font-size:10px}.bar{padding-inline:12px}.bar .badge{display:none}nav button{font-size:10px;flex-direction:column;gap:4px;padding:5px 3px}nav button .ico{width:18px;height:18px}main{padding:16px 11px}.intro p{font-size:12px}h1{font-size:24px}.maphead{padding:12px 11px 0}.maphead .row{gap:9px}.maphead .seg button{padding-inline:7px}.maphead .seg button .ico{display:none}.maphead .kicker{font-size:9px}.art{min-height:185px}.laboratory{padding:12px;gap:12px}.limit{padding:0 12px 12px}.laboratory .seg button{padding-inline:5px}.figcap{padding:0 12px 12px;font-size:10.5px}.info,.pane,.flow>div{padding:15px}.info{display:flex;align-items:stretch;gap:16px}.info .data{gap:8px}.check{align-items:flex-start}.flow{gap:10px}.flow>div .row{flex-wrap:wrap}.time{padding:13px}.time .tools{gap:4px}.time button{padding-inline:7px}.time .row{flex-wrap:wrap}.time .sep{display:none}.step>div:nth-child(2){min-width:145px}.note button{text-align:left}.step button{margin-left:auto}.seg button{white-space:normal}.kicker{letter-spacing:1px}.art text{font-weight:500}.bar .pair{min-width:0}.bar .pill{display:none}.intro .actions{gap:6px}.intro .actions button{font-size:12px}.maphead .row{gap:6px}}
+@media(max-width:1140px){.bar .place,.bar .pair:first-child .sep{display:none}}
+@media(max-width:920px){html{scroll-padding-top:70px}}
+@media(max-width:810px){
+ .comparison table:not([hidden]){display:grid;grid-template-columns:1fr 1fr 1fr;grid-template-rows:repeat(var(--fields),auto);grid-auto-flow:column}
+ .comparison thead,.comparison tbody,.comparison tr{display:contents}
+ .comparison th,.comparison td{overflow-wrap:anywhere}
+ .comparison tbody td{color:var(--ink)}
+ .comparison tbody .different{color:var(--light)}
+}
+@media(max-width:640px){
+ .bar .pair:last-child{flex-shrink:0}
+ .bar .pill{display:none}
+ .bar{padding-block:9px;gap:9px;flex-wrap:wrap}
+ .study-tools{order:3;flex-basis:100%}.study-tools button{flex:auto;padding-inline:6px;gap:5px}
+ .comparison{padding:12px}
+ .limit .tools{width:100%}.limit button{flex:1}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}button:active:not(:disabled){transform:none}}
 </style>
 </head>
 <body>
@@ -159,6 +198,10 @@ const shape={
   lens:'M3 7h4l2-3h6l2 3h4v12H3z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0',
   services:'M3 3h18v7H3z M3 14h18v7H3z M7 6.5h1m-1 11h1',
   setup:'M4 5h16M4 12h16M4 19h16 M9 2v6m7 1v6m-8 1v6',
+  undo:'M9 5 3 11l6 6M3 11h12a6 6 0 0 1 6 6v2',
+  redo:'m15 5 6 6-6 6m6-6H9a6 6 0 0 0-6 6v2',
+  chevron:'m9 5 7 7-7 7',
+  pin:'M8 3h8l-1 8 4 4H5l4-4z M12 15v7',
   reset:'M3 4v6h6M3 10a9 9 0 1 1 1.8 7',
   home:'M3 10l9-7 9 7v11h-6v-7H9v7H3z',
   plan:'M3 3h18v18H3z M3 12h6m5 0h7M12 3v6m0 8v4',
@@ -182,42 +225,71 @@ const tag=(t,c='accent')=>`<span class="tag ${c}">${t}</span>`
 const kv=(k,v,c='')=>`<div class="kv"><span>${k}</span><strong class="${c}">${v}</strong></div>`
 const sq=(name,cls='')=>`<span class="sq ${cls}">${icon(name)}</span>`
 const check=(id,on,text,disabled=false)=>`<label class="check"><input type="checkbox" data-check="${id}" ${on?'checked':''} ${disabled?'disabled':''}>${text}</label>`
-const slider=(id,label,value,low,high,disabled)=>`<div class="slider"><div class="split"><label for="${id}">${label}</label><output for="${id}" id="out-${id}">${(value/100).toFixed(2)} m</output></div><input type="range" id="${id}" min="${low}" max="${high}" value="${value}" step="5" aria-valuetext="${(value/100).toFixed(2)} meters" ${disabled?'disabled':''}></div>`
+const stepCm=5
+const slider=(id,label,value,low,high,disabled)=>`<div class="slider"><div class="split"><label for="${id}">${label}</label><output for="${id}" id="out-${id}">${(value/100).toFixed(2)} m</output></div><input type="range" id="${id}" min="${low}" max="${high}" value="${value}" step="${stepCm}" aria-valuetext="${(value/100).toFixed(2)} meters" ${disabled?'disabled':''}></div>`
 const BRAND=`<svg viewBox="0 0 34 34" fill="none" aria-hidden="true"><g stroke-width="2.6" stroke-linecap="round"><path d="M4 25 15 6M11 27 21.5 8" stroke="#abe4cf"/><path d="M18 27 27 12M25 27l5-8" stroke="#f8d398"/></g></svg>`
 const shell=document.getElementById('studio')
 const pages=[['room','Room','map'],['lights','Lights','bulb'],['sensors','Sensors','lens'],['services','Services','services'],['setup','Setup','setup']]
-const keyLabel={eye:'Eye height',floor:'Floor contact',active:'Active',shadow:'Shadow',auto:'Auto',on:'Force on',off:'Force off'}
+const keyLabel={hosted:'Managed',self:'Self-hosted',eye:'Eye height',floor:'Floor contact',active:'Active',shadow:'Shadow',auto:'Auto',on:'Force on',off:'Force off'}
 const onOff=v=>v==null?'Unknown':v?'On':'Off'
 const tf=n=>(n/1000).toFixed(1)+'s'
 const metric=n=>n.toFixed(2)+' m'
+const examples=[
+  ['Reference room',200,160,95],
+  ['Low eye',200,110,130],
+  ['Step back 1 m',100,110,130],
+  ['High partition',200,160,195],
+]
 function initial() {
-  return {page:'room',view:'plan',origin:'eye',eye:160,divider:95,at:0,auto:true,other:false,offAt:null,override:'auto',
+  return {page:'room',view:'plan',origin:'eye',position:200,eye:160,divider:95,at:0,auto:true,other:false,offAt:null,override:'auto',
    intended:true,reported:true,waiting:false,edge:true,paused:false,bridge:true,feedback:true,link:true,host:'hosted',camera:true,landmarks:true,
    applied:'active',requested:'active',desired:true,writes:0,step:0,log:[[0,'bulb','Bridge reported the desk lamp on'],[0,'eye','The desk is visible over the counter'],[0,'check','Loaded the studio example']]}
 }
 let s=initial()
-const originY=()=>s.origin==='floor'?0:s.eye/100
-function ray(){
-  const y=originY()
-  const known=s.edge&&s.camera&&(s.origin==='floor'||s.landmarks)
-  // Exact 2D cross-section of the synthetic full-width counter. For a lower origin,
-  // the highest crossing uses the closest top corner. For a higher origin use the far one.
+const exampleIndex=()=>s.origin==='eye'?examples.findIndex(([,x,y,d])=>s.position===x&&s.eye===y&&s.divider===d):-1
+// Study edits share immutable log entries. Moving through history restores the
+// simulated clock and reports verbatim, without replaying a lighting decision.
+const past=[],future=[]
+let pinned,editing,expanded=true
+const announce=msg=>{document.getElementById('announce').textContent=msg}
+const changed=(before,includeDraft=true)=>Object.keys(s).some(key=>
+  key!=='page'&&key!=='view'&&(includeDraft||key!=='step')&&s[key]!==before[key])
+function remember(before){
+  past.push(before)
+  if(past.length>32)past.shift()
+  future.length=0
+}
+function travel(undo){
+  const from=undo?past:future,to=undo?future:past
+  if(!from.length)return
+  to.push(s)
+  s={...from.pop(),page:s.page,view:s.view}
+  announce((undo?'Undone':'Redone')+' · '+sightStatus(ray())+' · Desired '+(s.edge?onOff(s.desired):'unknown')+' · Reported '+report())
+  render()
+}
+function ray(scene=s){
+  const ox=scene.position/100,y=scene.origin==='floor'?0:scene.eye/100
+  const known=scene.edge&&scene.camera&&(scene.origin==='floor'||scene.landmarks)
+  // The highest crossing uses the closest top corner for a lower origin
+  // and the far corner for a higher one. Touching the counter is blocked.
   const x=y<=1.7?5:6
   const cut=y<=1.7?3:3.2
-  const boundary=y+(1.7-y)*(cut-2)/(x-2)
-  const clearance=boundary-s.divider/100
+  const boundary=y+(1.7-y)*(cut-ox)/(x-ox)
+  const clearance=boundary-scene.divider/100
   const clear=clearance>1e-8
-  const center=Math.min(y+(1.45-y)/3.5,y+(1.45-y)*1.2/3.5)
-  const useCenter=center>s.divider/100+1e-8
+  const center=y+(1.45-y)*((y<=1.45?3:3.2)-ox)/(5.5-ox)
+  const useCenter=center>scene.divider/100+1e-8
   const tx=useCenter?5.5:x,ty=useCenter?1.45:1.7
-  const atX=X=>y+(ty-y)*(X-2)/(tx-2)
-  const hit=atX(3)<=s.divider/100?3:Math.min(3.2,2+(s.divider/100-y)*(tx-2)/(ty-y||1))
-  return {known,clear,tx,ty,y,atX,hit,clearance,visible:known&&clear}
+  const atX=X=>y+(ty-y)*(X-ox)/(tx-ox)
+  const hit=clear||atX(3)<=scene.divider/100+1e-8?3:Math.min(3.2,ox+(scene.divider/100-y)*(tx-ox)/(ty-y))
+  const firstBlocked=Math.ceil((boundary-1e-8)*100/stepCm)*stepCm
+  return {known,clear,ox,tx,ty,y,atX,hit,clearance,firstBlocked,visible:known&&clear}
 }
+const sightStatus=r=>r.known?(r.clear?'Clear':'Blocked'):'Unknown'
+const clearance=r=>r.known?(r.clear?'+':'')+Math.round(r.clearance*1000)/10+' cm':'Unknown'
 function log(type,msg){
-  s.log.unshift([s.at,type,msg])
-  s.log.length=Math.min(32,s.log.length)
-  document.getElementById('announce').textContent=msg
+  s.log=[[s.at,type,msg],...s.log.slice(0,31)]
+  announce(msg)
 }
 function decide(){
   if(!s.edge)return
@@ -241,14 +313,15 @@ function decide(){
   const need=s.override==='auto'?s.auto||s.other:s.override==='on'
   if(need!==s.desired){
     s.desired=need
-    s.waiting=false
     log('trace','Desired state changed to '+onOff(need).toLowerCase())
   }
-  if(s.applied!=='active'||!s.bridge||s.reported===need||s.waiting)return
+  // A reversed request still needs feedback even if it matches the old report.
+  if(s.applied!=='active'||!s.bridge||(s.waiting?s.intended:s.reported)===need)return
   s.intended=need
   s.writes++
   log('link','Sent a simulated '+onOff(need).toLowerCase()+' request')
   if(s.feedback){
+    s.waiting=false
     s.reported=need
     log('bulb','Bridge reported the desk lamp '+onOff(need).toLowerCase())
   }else s.waiting=true
@@ -256,31 +329,66 @@ function decide(){
 function sync(){
   if(!s.edge||!s.link||s.applied===s.requested)return
   s.applied=s.requested
-  if(s.applied==='shadow')s.waiting=false
   log('check','Controller applied '+keyLabel[s.applied])
 }
 function change(id){
+  finishEdit()
+  if(id==='toggle-comparison'){
+    expanded=!expanded
+    return render()
+  }
+  if(id==='undo'||id==='redo')return travel(id==='undo')
+  if(id==='pin'||id==='replace-pin'){
+    if(id==='pin')expanded=true
+    pinned=pinned&&id==='pin'?undefined:{...s}
+    announce(pinned?'Pinned this study for comparison until the window closes.':'Comparison removed.')
+    return render()
+  }
+  const before={...s}
+  if(id==='restore-pin'){
+    // The setup walkthrough is a separate draft, outside the comparison.
+    s={...pinned,page:s.page,view:s.view,step:s.step}
+    if(changed(before))remember(before)
+    announce('Restored the pinned study at '+tf(s.at)+'.')
+    return render()
+  }
   if(id.startsWith('go-'))s.page=id.slice(3)
   if(id.startsWith('view-')){s.page='room';s.view=id.slice(5)}
-  if(id.startsWith('origin-')){s.origin=id.slice(7);s.view='section';log('eye',keyLabel[s.origin]+' selected')}
-  if(id.startsWith('manual-')&&s.edge&&s.applied==='active'){
+  if(id.startsWith('origin-')){
+    s.view='section'
+    if(s.origin!==id.slice(7)){s.origin=id.slice(7);log('eye',keyLabel[s.origin]+' selected')}
+  }
+  if(id.startsWith('example-')){
+    const [label,position,eye,divider]=examples[Number(id.slice(8))]
+    Object.assign(s,{position,eye,divider,origin:'eye',view:'section'})
+    if(changed(before))log('eye','Room example · '+label)
+  }
+  if(id==='near-clear'||id==='near-blocked'){
+    const r=ray()
+    if(!r.known)return
+    s.divider=r.firstBlocked-(id==='near-clear'?stepCm:0)
+    s.view='section'
+    if(s.divider!==before.divider)log('eye','Counter set to '+metric(s.divider/100)+' · '+sightStatus(ray()))
+  }
+  if(id.startsWith('manual-')&&s.edge&&s.applied==='active'&&s.override!==id.slice(7)){
     s.override=id.slice(7)
     log('person','Owner selected '+keyLabel[s.override])
   }
   if(id.startsWith('tick-'))s.at+=Number(id.slice(5))
-  if(id==='cancel-deadline'&&s.offAt!==null){
+  if(s.edge&&s.offAt!==null&&(id==='advance-deadline'||id==='cancel-deadline')){
     s.at=s.offAt
-    s.origin='eye';s.eye=160;s.divider=95;s.landmarks=true;s.camera=true
-    log('eye','Reference view restored at the deadline')
+    if(id==='cancel-deadline'){
+      s.origin='eye';s.position=200;s.eye=160;s.divider=95;s.landmarks=true;s.camera=true
+      log('eye','Reference view restored at the deadline')
+    }
   }
   if(id==='divider-test'){s.divider=ray().visible?195:95;s.eye=160;s.origin='eye';s.view='section';s.page='room'}
-  if(id.startsWith('host-')){s.host=id.slice(5);log('cloud',s.host==='hosted'?'Modeling managed coordination':'Modeling self-hosted coordination')}
-  if(id.startsWith('mode-')){s.requested=id.slice(5);log('trace','Owner requested '+keyLabel[s.requested])}
+  if(id.startsWith('host-')&&s.host!==id.slice(5)){s.host=id.slice(5);log('cloud',s.host==='hosted'?'Modeling managed coordination':'Modeling self-hosted coordination')}
+  if(id.startsWith('mode-')&&s.requested!==id.slice(5)){s.requested=id.slice(5);log('trace','Owner requested '+keyLabel[s.requested])}
   if(['edge','bridge','landmarks','camera','link','feedback','other'].includes(id)){
     s[id]=!s[id]
     const changeText={edge:['Local controller stopped','Local controller restored'],bridge:['Light bridge disconnected','Bridge snapshot refreshed'],landmarks:['Eye estimate lost','Eye estimate recovered'],camera:['Camera frames stopped','Camera frames resumed'],link:['Coordinator link interrupted','Coordinator link restored'],feedback:['New reports withheld','Bridge state refreshed'],other:['Reading zone released','Reading zone also requests the lamp']}
     log(id==='edge'||id==='bridge'||id==='link'?'services':'trace',changeText[id][Number(s[id])])
-    if(id==='edge'||id==='bridge'){s.waiting=false}
     if(id==='feedback'&&s.feedback&&s.waiting&&s.edge&&s.bridge){
       s.waiting=false
       s.reported=s.intended
@@ -295,8 +403,10 @@ function change(id){
     s={...initial(),step:5,applied:'shadow',requested:'shadow',reported:false,intended:false,log:[]}
     log('check','Loaded the confirmed example in Shadow')
   }
+  if(!changed(before))return render()
   sync()
   decide()
+  remember(before)
   render()
 }
 function plant(x,y,k=1){
@@ -325,9 +435,9 @@ function callout(x,y,label,cls='mint',w=118){
 }
 function plan(){
  const r=ray(),on=s.reported&&s.edge&&s.bridge
- const cx=60+90*r.tx,block=60+r.hit*90,xx=r.clear?cx:block
+ const px=60+90*r.ox,cx=60+90*r.tx,block=60+r.hit*90,xx=r.clear?cx:block
  const activeColor=r.known?(r.clear?'#acffe0':'#ffb399'):'#89999c'
- return `<svg viewBox="0 0 840 505" role="img" aria-label="Top view of an eight by five meter studio. A single person stands to the left of a counter. The desk zone is on the right. ${description()}">
+ return `<svg viewBox="0 0 840 505" role="img" aria-label="Top view of an eight by five meter studio. The person is ${metric(r.ox)} from the left wall, before the counter. The desk zone is on the right. ${description()}">
   ${definitions(on)}
   <rect width="840" height="505" fill="url(#draft)"/>
   <rect x="56" y="20" width="728" height="458" rx="3" fill="url(#boards)" stroke="url(#wall)" stroke-width="10" filter="url(#soft)"/>
@@ -369,15 +479,16 @@ function plan(){
     <circle cx="586" cy="142" r="8.5" fill="${on?'#fff2ca':'#756958'}"/>
     <path d="M586 142l12-9 3-11" fill="none" stroke="${on?'#fff2ca':'#9a917b'}" stroke-width="3.2" stroke-linecap="round"/>
     ${s.other?'<path d="M186 321h66v85h-66z" fill="#ffda8822" stroke="#ffda88" stroke-dasharray="5 4"/>':''}
-    ${r.known?`<path d="M240 204 ${xx} ${204-(xx-240)*.12}V${204+(xx-240)*.12}Z" fill="url(#beam)"/>
-     <path d="M240 204H${xx}" stroke="${activeColor}" stroke-width="6" opacity=".5" filter="url(#bloom)"/>
-     <path d="M240 204H${xx}" stroke="${activeColor}" stroke-width="2.6"/>
+    ${r.known?`<path d="M${px} 204 ${xx} ${204-(xx-px)*.12}V${204+(xx-px)*.12}Z" fill="url(#beam)"/>
+     <path d="M${px} 204H${xx}" stroke="${activeColor}" stroke-width="6" opacity=".5" filter="url(#bloom)"/>
+     <path d="M${px} 204H${xx}" stroke="${activeColor}" stroke-width="2.6"/>
      ${r.clear?`<circle cx="${cx}" cy="204" r="6" fill="${activeColor}" stroke="#335346" stroke-width="2"/>`:`<path d="M${block} 204H${cx}" stroke="#ffb399" stroke-dasharray="5 6" stroke-width="1.5"/><path d="M${block-6} 198l12 12m0-12-12 12" stroke="#ffb399" stroke-width="3.5" stroke-linecap="round"/>`}`:''}
-    <circle cx="240" cy="204" r="34" stroke="${activeColor}" fill="#89dab81c" stroke-width="1.3" stroke-dasharray="2 5"/>
-    <circle cx="240" cy="204" r="19" fill="#1c3633" stroke="${activeColor}" stroke-width="2"/>
-    <circle cx="240" cy="204" r="7" fill="${activeColor}"/>
+    <g data-move><title>Drag the person left or right</title>
+    <circle cx="${px}" cy="204" r="34" stroke="${activeColor}" fill="#89dab81c" stroke-width="1.3" stroke-dasharray="2 5"/>
+    <circle cx="${px}" cy="204" r="19" fill="#1c3633" stroke="${activeColor}" stroke-width="2"/>
+    <circle cx="${px}" cy="204" r="7" fill="${activeColor}"/></g>
     <g transform="translate(72 44) rotate(43 12 10)" stroke="#b9dffa" stroke-width="1.5" fill="#223741"><rect width="27" height="21" rx="4"/><path d="M27 8l8-4v14l-8-4Z"/></g>
-    ${callout(239,148,r.known?(s.origin==='floor'?'Floor contact':'Eye · '+metric(r.y)):'Unavailable',r.known?'mint':'warn',126)}
+    ${callout(px,148,r.known?(s.origin==='floor'?'Floor contact':'Eye · '+metric(r.y)):'Unavailable',r.known?'mint':'warn',126)}
     ${callout(573,77,'Desk zone','warm',115)}
     ${callout(342,364,'Counter · '+metric(s.divider/100),'neutral',154)}
     ${svgText(192,274,s.other?'READING  ·  ACTIVE':'READING',s.other?'#ffdc9b':'#afbeb9',11)}
@@ -390,14 +501,21 @@ function plan(){
   <path d="M63 491h90m-90-4v8m90-8v8" stroke="#8c9b9b" stroke-width="1.5"/>${svgText(162,495,'1 m','#9cafb0',12,'start')}
  </svg>`
 }
+function referenceRay(r){
+ if(!pinned||!r.known)return
+ const ref=ray(pinned)
+ if(ref.known&&(pinned.origin!==s.origin||pinned.eye!==s.eye||pinned.position!==s.position||pinned.divider!==s.divider))return ref
+}
 function section(){
  const r=ray(),on=s.reported&&s.edge&&s.bridge
  const X=x=>60+90*x,Y=y=>375-90*y
+ const px=X(r.ox),ref=referenceRay(r)
+ const refEnd=ref&&(ref.clear?ref.tx:ref.hit)
  const end=r.clear?r.tx:r.hit,tx=X(end),ty=Y(r.atX(end)),cy=Y(r.y)
  const color=r.known?(r.clear?'#aff6d8':'#ffb599'):'#adbdc0'
  const y0=Y(s.divider/100)
  const head=Y(s.eye/100),hips=375-(375-head)*.51
- return `<svg viewBox="0 0 840 500" role="img" aria-label="Side view of the light path. ${description()}">
+ return `<svg viewBox="0 0 840 500" role="img" aria-label="Side view of the light path from ${metric(r.ox)} along the floor. ${description()}">
   ${definitions(on)}
   <rect width="840" height="500" fill="url(#draft)"/>
   <rect x="60" y="86" width="720" height="289" fill="#1b2628" stroke="#455655" stroke-width="1.25"/>
@@ -421,19 +539,25 @@ function section(){
   <path d="M326 ${y0}h26" stroke="#b0b6a6" stroke-width="5" stroke-linecap="round"/>
   <path d="M360 ${y0}v${375-y0}m-4 0h8m-8 ${y0-375}h8" stroke="#95a29b" fill="none"/>
   ${svgText(367,Math.min(371,(375+y0)*.5+5),metric(s.divider/100),'#c8d3cb',14,'start')}
-  <g fill="none" stroke="${r.known?'#91b6af':'#596865'}" stroke-linecap="round" stroke-linejoin="round">
+  ${ref?`<g fill="none" stroke="#b5bcff" stroke-width="2" pointer-events="none">
+    <circle cx="${X(ref.ox)}" cy="${Y(ref.y)}" r="7"/>
+    <path d="M${X(ref.ox)} ${Y(ref.y)}L${X(refEnd)} ${Y(ref.atX(refEnd))}" stroke-dasharray="6 5"/>
+    <path d="M320 ${Y(pinned.divider/100)}h38" stroke-dasharray="5 3"/></g>`:''}
+  <g data-move transform="translate(${px-240} 0)" fill="none" stroke="${r.known?'#91b6af':'#596865'}" stroke-linecap="round" stroke-linejoin="round">
+    <title>Drag the person left or right</title>
+    <rect x="190" y="${head-16}" width="80" height="${391-head}" fill="transparent" stroke="none"/>
     <path d="M223 ${head+15}L219 ${hips}L197 368M219 ${hips}L240 368" stroke-width="12"/>
     <path d="M220 ${head+26}L246 ${head+(375-head)*.36}L264 ${head+(375-head)*.39}" stroke-width="8"/>
     <circle cx="226" cy="${head}" r="13" fill="#334948" stroke-width="3"/>
   </g>
-  ${r.known?`<path d="M240 ${cy}L${tx} ${ty}" stroke="${color}" stroke-width="3"/>
-   <circle cx="240" cy="${cy}" r="7" fill="${color}" stroke="#284a43" stroke-width="2"/>
+  ${r.known?`<path d="M${px} ${cy}L${tx} ${ty}" stroke="${color}" stroke-width="3"/>
+   <circle data-move cx="${px}" cy="${cy}" r="7" fill="${color}" stroke="#284a43" stroke-width="2"/>
    ${r.clear?`<circle cx="${tx}" cy="${ty}" r="6" fill="${color}" stroke="#385950" stroke-width="2"/>`:`<path d="M${tx} ${ty}L${X(r.tx)} ${Y(r.ty)}" stroke="${color}" stroke-width="2" stroke-dasharray="5 6" fill="none"/><path d="M${tx-6} ${ty-6}l12 12m0-12-12 12" stroke="${color}" stroke-width="4" stroke-linecap="round"/>`}`:''}
-  <path d="M215 139L240 ${cy-14}" stroke="${color}" stroke-dasharray="3 4" opacity=".6"/>
-  ${callout(199,123,r.known?(s.origin==='eye'?'Eye · '+metric(r.y):'Floor · 0 m'):'Unknown',r.known?'mint':'warn',126)}
-  ${svgText(240,418,'2 m','#adbfbd',13)}${svgText(340,418,'Counter','#adbfbd',13)}${svgText(555,418,'5–6 m','#adbfbd',13)}
+  <path d="M${px-25} 139L${px} ${cy-14}" stroke="${color}" stroke-dasharray="3 4" opacity=".6"/>
+  ${callout(px-41,123,r.known?(s.origin==='eye'?'Eye · '+metric(r.y):'Floor · 0 m'):'Unknown',r.known?'mint':'warn',126)}
+  ${svgText(px,418,metric(r.ox),'#adbfbd',13,'end')}${svgText(340,418,'Counter','#adbfbd',13)}${svgText(555,418,'5–6 m','#adbfbd',13)}
   ${callout(420,45,r.known?(r.clear?'Clear ray':'Blocked ray'):'No ray · evidence missing',r.known&&r.clear?'mint':'warn',r.known?141:218)}
-  ${svgText(420,460,r.known?'Best possible clearance   '+(r.clear?'+':'')+Math.round(r.clearance*1000)/10+' cm':'Waiting for trustworthy sensor data',color,15)}
+  ${svgText(420,460,r.known?'Best possible clearance   '+clearance(r):'Waiting for trustworthy sensor data',color,15)}
  </svg>`
 }
 function description(){
@@ -444,9 +568,9 @@ function description(){
  if(s.origin==='floor')return 'The current floor projection starts at 0 m. '+(r.clear?'A ray clears this barrier.':'This counter can hide the entire desk zone from that low point.')
  return r.clear?`A ray from ${metric(r.y)} clears the ${metric(s.divider/100)} counter and reaches the desk zone.`:'The counter blocks every direct ray into the desk zone from this height.'
 }
-function report(){
- if(!s.edge||!s.bridge)return 'Unavailable'
- return onOff(s.reported)+(s.waiting?' · last known':'')
+function report(scene=s){
+ if(!scene.edge||!scene.bridge)return 'Unavailable'
+ return onOff(scene.reported)+(scene.waiting?' · last known':'')
 }
 function reasoning(){
  const r=ray()
@@ -477,25 +601,97 @@ function titleblock(){
 function inspector(){
  return `<aside class="card info">${titleblock()}${reasoning()}${facts()}<div class="fade"></div>${controller()}<div class="split label"><small>1 lamp · 2 zones</small>${button('go-lights','View details →','','link')}</div></aside>`
 }
+function studyTools(){
+ return `<div class="study-tools" role="group" aria-label="Study edits">
+  ${button('undo','Undo','undo','','title="Undo (Ctrl or ⌘ + Z)" aria-keyshortcuts="Control+z Meta+z" '+(past.length?'':'disabled'))}
+  ${button('redo','Redo','redo','','title="Redo (Ctrl or ⌘ + Shift + Z)" aria-keyshortcuts="Control+Shift+z Meta+Shift+z Control+y" '+(future.length?'':'disabled'))}
+  ${s.page==='setup'?'':button('pin',pinned?'Unpin':'Pin to compare','pin',pinned?'pinned':'',pinned?'title="Remove this comparison"':'title="Keep a reference until the study window closes"')}
+ </div>`
+}
+function measurements(scene){
+ const r=ray(scene)
+ const desk=!scene.edge?'Unknown':!scene.auto?'Released':scene.offAt===null?'Active':'Hold '+tf(scene.offAt-scene.at)
+ return {
+  Time:tf(scene.at),Position:metric(r.ox),Origin:!r.known?'Unknown':scene.origin==='floor'?'Floor':metric(r.y),
+  Counter:metric(scene.divider/100),Sightline:sightStatus(r),Clearance:clearance(r),'Desk zone':desk,
+  Desired:scene.edge?onOff(scene.desired):'Unknown',Reported:report(scene),
+ }
+}
+// Call out changed conditions even if the lamp and the sightline are identical.
+function conditions(){
+ const fields=[
+  ['override','Control'],['other','Reading zone'],['requested','Requested mode'],['applied','Applied mode'],
+  ['edge','Controller'],['camera','Camera'],['landmarks','Eye estimate'],['bridge','Bridge'],
+  ['feedback','Reports'],['link','Coordinator link'],['host','Coordination'],['writes','Simulated requests'],
+ ]
+ const label=v=>typeof v==='boolean'?onOff(v):keyLabel[v]??v
+ const changes=fields.filter(([key])=>s[key]!==pinned[key])
+ return changes.length?`<div class="conditions tools sub">${changes.map(([key,name])=>
+  `<span>${name} · ${label(pinned[key])} → <b>${label(s[key])}</b></span>`).join('')}</div>`:''
+}
+function comparison(){
+ if(!pinned||s.page==='setup')return ''
+ const ref=measurements(pinned),now=measurements(s),keys=Object.keys(ref)
+ const same=changed(pinned,false)?'':'disabled'
+ return `<section class="card comparison" aria-label="Pinned comparison">
+  <div class="split">
+   <h3>${button('toggle-comparison','Pinned comparison','chevron','link','aria-expanded="'+expanded+'" aria-controls="measurements"')}</h3>
+   <div class="tools">${button('replace-pin','Update pin','','bare',same)}${button('restore-pin','Restore pin','reset','',same)}</div>
+  </div>
+  <table id="measurements" ${expanded?'':'hidden'} style="--fields:${keys.length+1}">
+   <thead><tr><th scope="col">Study</th>${keys.map(k=>`<th scope="col">${k}</th>`).join('')}</tr></thead>
+   <tbody><tr><th scope="row">Pinned</th>${keys.map(k=>`<td>${ref[k]}</td>`).join('')}</tr>
+   <tr><th scope="row">Current</th>${keys.map(k=>`<td class="${ref[k]===now[k]?'':'different'}">${now[k]}</td>`).join('')}</tr></tbody>
+  </table>
+  ${expanded?conditions():''}
+ </section>`
+}
 function intro(title,desc,extra=''){
- return `<div class="split intro"><div><h1 tabindex="-1">${title}</h1><p>${desc}</p></div>${extra}</div>`
+ return `<div class="split intro"><div><h1 tabindex="-1">${title}</h1><p>${desc}</p></div>${extra}</div>${comparison()}`
+}
+function legend(r){
+ return `<div class="figcap"><div class="tools">
+  ${r.known?`<span class="key"><i style="border-color:${r.visible?'var(--accent)':'var(--warning)'}"></i>Ray</span>`:'No ray'}
+  <span class="key"><i class="zone"></i>Desk zone</span>
+  ${s.view==='plan'&&s.camera&&s.edge?'<span class="key"><i class="cam"></i>Sensor field</span>':''}
+  ${s.view==='section'&&referenceRay(r)?'<span class="key"><i class="reference"></i>Pinned ray</span>':''}
+ </div><span class="distance">${s.view==='plan'?'8.0 × 5.0 m':'Section at z = 2 m'}</span></div>`
 }
 function room(){
- const r=ray()
- return `${intro('The studio','Main floor  /  40 m²  /  Sample home',`<div class="actions">${button('go-sensors',s.edge&&s.camera?'Sensor S1':'Check sensor','lens','bare')}${button('go-services',s.edge?'Controller · '+keyLabel[s.applied]:'Controller stopped','services')}</div>`)}
+ const r=ray(),chosen=exampleIndex()
+ return `${intro('The studio','Main floor  /  40 m²  /  Sample home',`<div class="actions">
+ <label class="examples">Try a scene<select id="examples" title="Change the position, eye height and counter">
+  <option disabled ${chosen<0?'selected':''}>Custom</option>${examples.map(([label],i)=>`<option value="${i}" ${i===chosen?'selected':''}>${label}</option>`).join('')}
+ </select></label>${button('go-sensors',s.edge&&s.camera?'Sensor S1':'Check sensor','lens','bare')}${button('go-services',s.edge?'Controller · '+keyLabel[s.applied]:'Controller stopped','services')}</div>`)}
  <div class="grid"><section aria-label="Sightline study" class="card map">
-  <div class="split maphead"><div class="row"><span class="kicker">Sightline</span>${tag(r.known?(r.visible?'Clear':'Blocked'):'Unknown',r.visible?'accent':'warn')}</div>
+  <div class="split maphead"><div class="row"><span class="kicker">Sightline</span>${tag(sightStatus(r),r.visible?'accent':'warn')}</div>
   ${seg('view',[['plan','Plan','plan'],['section','Section','section']],s.view)}</div>
   <div class="art">${s.view==='plan'?plan():section()}</div>
-  <div class="figcap"><div class="tools"><span class="key"><i style="border-color:${r.visible?'var(--accent)':'var(--warning)'}"></i>Ray</span><span class="key"><i class="zone"></i>Desk zone</span>${s.view==='plan'?'<span class="key"><i class="cam"></i>Sensor field</span>':''}</div><span class="distance">${s.view==='plan'?'8.0 × 5.0 m':'Section at z = 2 m'}</span></div>
-  <div class="laboratory">${slider('eye','Eye height',s.eye,70,210,s.origin==='floor')}${slider('divider','Counter',s.divider,0,240,false)}
-  ${seg('origin',[['eye','Eye origin'],['floor','Floor'] ],s.origin)}</div>
+  ${legend(r)}
+  <div class="laboratory">
+   ${slider('position','From left wall',s.position,100,270,false)}
+   ${slider('eye','Eye height',s.eye,70,210,s.origin==='floor')}
+   ${slider('divider','Counter',s.divider,0,240,false)}
+   ${seg('origin',[['eye','Eye origin'],['floor','Floor'] ],s.origin)}
+  </div>
+  <div class="limit split">
+   <span class="sub">${r.known?'Drag the person or test the counter limit.':'Restore sensor evidence to test the limit.'}</span>
+   <div class="tools">
+    ${button('near-clear','Just clear','','','title="Highest 5 cm step that clears the desk" '+(r.known?'':'disabled'))}
+    ${button('near-blocked','Just blocked','','','title="Lowest 5 cm step that blocks the desk" '+(r.known?'':'disabled'))}
+   </div>
+  </div>
  </section>${inspector()}</div>`
+}
+function timeControls(){
+ const hold=s.offAt!==null&&s.edge
+ return `${hold?button('advance-deadline','Wait to deadline','clock')+button('cancel-deadline','Clear at deadline','eye','cta'):''}
+  ${button('tick-500','+0.5s')}${button('tick-1000','+1s')}${button('tick-6000','+6s')}`
 }
 function timebar(){
  return `<section class="card time" aria-label="Event history">
  <div class="split"><div class="row">${icon('trace','accent')}<h3>Decision history</h3><span class="mono sub">+${tf(s.at)}</span></div>
- <div class="tools">${s.offAt!==null&&s.edge?button('cancel-deadline','Clear at deadline','clock','cta'):''}${button('tick-500','+0.5s')}${button('tick-1000','+1s')}${button('tick-6000','+6s')}${button('go-history','All events','arrow','bare')}</div></div>
+ <div class="tools">${timeControls()}${button('go-history','All events','arrow','bare')}</div></div>
  <div class="ticks">${s.log.slice(0,3).map(([at,ic,txt])=>`<div class="tick">${icon(ic)}<time>+${tf(at)}</time><span>${txt}</span></div>`).join('')}</div></section>`
 }
 function lights(){
@@ -620,7 +816,7 @@ function history(){
   <div class="split"><h2>Most recent first</h2><span class="mono">+${tf(s.at)}</span></div>
   <div class="ledger">${s.log.map(([at,ic,txt])=>`<div class="event"><time>+${tf(at)}</time><div class="row">${icon(ic,'accent')}${txt}</div></div>`).join('')}</div></section>
   <section class="card pane stack">${titleblock()}${reasoning()}${facts()}${kv('Light requests',s.writes)}<p>The clock advances only when stepped. If a clear observation arrives exactly at the off deadline, it cancels the transition.</p>
-   <div class="tools">${button('tick-500','+0.5s')}${button('tick-1000','+1s')}${button('tick-6000','+6s')}</div>
+   <div class="tools">${timeControls()}</div>
   </section></div>`
 }
 function render(){
@@ -630,42 +826,97 @@ function render(){
  const view={room,lights,sensors,services,setup,history}[s.page]
  shell.innerHTML=`<header class="bar"><div class="pair"><div class="brand">${BRAND}LumenSight</div>
   <div class="sep"></div><span class="place row">${icon('home')} Alder House</span></div>
+  ${studyTools()}
   <div class="pair"><span class="sim">Simulation</span><span class="sep"></span>
    ${tag(s.edge?'Local controller':'Controller stopped',s.edge?'accent':'warn')}
    ${!s.link?tag('Remote offline','warn'):''}
    ${s.applied!==s.requested?'<span class="pill">Mode queued</span>':''}
    <span class="badge pill">${s.applied==='active'?'Active':'Shadow'}${s.edge?'':' · last known'}</span>
   </div></header>
- <div class="layout"><nav aria-label="Workspace">${pages.map(([value,title,ic])=>button('go-'+value,title,ic,'',s.page===value?'aria-current="page"':'')).join('')}${button('reset','Reset','reset','reset','title="Reset the whole simulation"')}</nav>
+ <div class="layout"><nav aria-label="Workspace">${pages.map(([value,title,ic])=>button('go-'+value,title,ic,'',s.page===value?'aria-current="page"':'')).join('')}${button('reset','Reset','reset','reset','title="Reset the simulation and keep the pinned comparison"')}</nav>
  <main>${view()}${s.page==='history'||s.page==='setup'?'':timebar()}
- <p class="quiet">Simulated property · No cameras, accounts or lights are connected. ${s.page==='room'?'Adjust the heights or switch to Section to follow the ray.':''}</p>
+ <p class="quiet">Simulated property · No cameras, accounts or lights are connected. ${s.page==='room'?'Pin a study to compare changes until you close this window.':''}</p>
  </main></div>`
  shell.dataset.page=s.page
  if(previous&&previous!==s.page){window.scrollTo(0,0);shell.querySelector('h1').focus({preventScroll:true})}
- else if(id||ck)shell.querySelector(id?'[data-act="'+id+'"]':'[data-check="'+ck+'"]')?.focus({preventScroll:true})
+ else{
+  const next=id?shell.querySelector('[data-act="'+id+'"]'):ck?shell.querySelector('[data-check="'+ck+'"]'):document.getElementById(active?.id)
+  const fallback=id==='undo'?'redo':id==='redo'?'undo':
+   id==='advance-deadline'||id==='cancel-deadline'?'tick-500':s.page==='setup'?(s.step===5?'shadow-study':'next'):'pin'
+  if(next&&!next.disabled)next.focus({preventScroll:true})
+  else if(id||ck||next?.disabled)shell.querySelector('[data-act="'+fallback+'"]')?.focus({preventScroll:true})
+ }
 }
 shell.addEventListener('click',e=>{
  const btn=e.target.closest('button[data-act]')
  if(btn&&!btn.disabled)change(btn.dataset.act)
 })
 shell.addEventListener('change',e=>{
- const check=e.target.dataset.check
- if(check)change(check)
+ finishEdit()
+ if(e.target.id==='examples'&&e.target.selectedIndex>0)change('example-'+e.target.value)
+ if(e.target.dataset.check)change(e.target.dataset.check)
 })
-shell.addEventListener('input',e=>{
- const id=e.target.id
- if(!['eye','divider'].includes(id))return
- s[id]=Number(e.target.value)
- e.target.setAttribute('aria-valuetext',metric(s[id]/100))
+window.addEventListener('keydown',e=>{
+ if(e.defaultPrevented||e.isComposing||e.altKey||!(e.ctrlKey||e.metaKey))return
+ if(e.target.isContentEditable||e.target.matches?.('textarea,input:not([type=range],[type=checkbox])'))return
+ const key=e.key.toLowerCase()
+ if(key!=='z'&&!(key==='y'&&e.ctrlKey&&!e.shiftKey))return
+ e.preventDefault()
+ change(key==='y'||e.shiftKey?'redo':'undo')
+})
+function finishEdit(){
+ if(!editing)return
+ if(changed(editing.before))remember(editing.before)
+ editing=undefined
+ shell.querySelector('[data-act="undo"]').disabled=!past.length
+ shell.querySelector('[data-act="redo"]').disabled=!future.length
+}
+function moveSlider(input){
+ const id=input.id
+ if(input.disabled||s[id]===input.valueAsNumber)return
+ if(editing?.id!==id){
+  finishEdit()
+  editing={id,before:{...s}}
+  shell.querySelector('[data-act="undo"]').disabled=false
+  shell.querySelector('[data-act="redo"]').disabled=true
+ }
+ s[id]=input.valueAsNumber
+ input.setAttribute('aria-valuetext',metric(s[id]/100))
  shell.querySelector('#out-'+id).value=metric(s[id]/100)
+ document.getElementById('examples').selectedIndex=exampleIndex()+1
  decide()
- // Keep the range node alive through pointer capture.
+ // Keep both the range and the artwork container alive during pointer capture.
  shell.querySelector('.art').innerHTML=s.view==='plan'?plan():section()
  const r=ray()
- shell.querySelector('.maphead .tag').outerHTML=tag(r.known?(r.visible?'Clear':'Blocked'):'Unknown',r.visible?'accent':'warn')
- shell.querySelector('.figcap .key i').style.borderColor=r.visible?'var(--accent)':'var(--warning)'
+ shell.querySelector('.maphead .tag').outerHTML=tag(sightStatus(r),r.visible?'accent':'warn')
+ shell.querySelector('.figcap').outerHTML=legend(r)
  shell.querySelector('.info').outerHTML=inspector()
  shell.querySelector('.time').outerHTML=timebar()
+ if(pinned)shell.querySelector('.comparison').outerHTML=comparison()
+}
+shell.addEventListener('input',e=>{
+ if(e.target.type==='range')moveSlider(e.target)
+})
+shell.addEventListener('pointerdown',e=>{
+ if(!e.isPrimary||e.button!==0||!e.target.closest('[data-move]'))return
+ const art=e.target.closest('.art')
+ const slider=document.getElementById('position')
+ slider.focus({preventScroll:true})
+ // Both diagrams use 90 viewBox units per metre. Keep the initial grab offset.
+ const scale=art.querySelector('svg').getScreenCTM().a
+ const from=s.position
+ function move(event){
+  if(event.pointerId!==e.pointerId)return
+  slider.value=String(from+(event.clientX-e.clientX)*100/(90*scale))
+  moveSlider(slider)
+ }
+ art.setPointerCapture(e.pointerId)
+ art.addEventListener('pointermove',move)
+ art.addEventListener('lostpointercapture',()=>{
+  art.removeEventListener('pointermove',move)
+  finishEdit()
+ },{once:true})
+ e.preventDefault()
 })
 render()
 }

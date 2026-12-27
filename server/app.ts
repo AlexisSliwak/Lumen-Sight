@@ -36,10 +36,11 @@ import {
 } from '../shared/protocol-v2.js';
 import {deletionBlocked, sessionClient, type SessionClient} from '../shared/account.js';
 import {accountOverview, activityPage, removeAccount} from './account.js';
+import {devicePage} from './device-page.js';
 import {fromWire, toWire, toWireJson} from '../shared/wire.js';
 import {EdgeEnvelope} from '../shared/generated/lumen_v2.js';
 import {EDGE_MESSAGE_BYTES, EdgeSnapshotAssembler} from './edge-snapshot.js';
-import {EdgeTelemetry} from './edge-telemetry.js';
+import {EdgeTelemetry, retainedReadings} from './edge-telemetry.js';
 import {LiveFrames} from './live-frames.js';
 import {parseCalibrationOptions} from '../edge/calibration-options.js';
 import {commandRevision, publicReceipt, requestedMode} from './edge-receipts.js';
@@ -435,6 +436,17 @@ function replaceHome(state: EdgeDraft, home: HomeRecord): void {
   );
   if (index < 0) throw new HttpError(404, 'home_not_found', 'Home not found.');
   state.homes[index] = home;
+}
+
+/** Compare at acceptance, after any idempotent replay and inside the write transaction. */
+function checkReview(expected: unknown, actual: number, label: 'World revision' | 'Section count'): void {
+  if (expected === undefined) return; // Earlier clients do not send review evidence.
+  if (typeof expected !== 'number' || !Number.isSafeInteger(expected) || expected < 0) {
+    throw new HttpError(400, 'invalid_review', label + ' must be a nonnegative integer.');
+  }
+  if (expected !== actual) {
+    throw new HttpError(409, 'revision_conflict', label + ' changed. Refresh the property and review again.');
+  }
 }
 
 function requireConfigRevision(
@@ -1496,57 +1508,6 @@ function sendMutation<T>(
   return result.data;
 }
 
-function devicePage(publicUrl: string): string {
-  const api = `${publicUrl.replace(/\/$/u, '')}${API_PREFIX}`;
-  return `<!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>LumenSight device sign-in</title>
-<style>body{font:16px system-ui;max-width:32rem;margin:4rem auto;padding:1rem}label{display:block;margin:.8rem 0}input,button{font:inherit;padding:.65rem;width:100%;box-sizing:border-box}#result{margin-top:1rem}</style>
-<h1>Sign in to LumenSight</h1>
-<p>Enter the code shown in your LumenSight app or terminal. Only authorize a device you recognize.</p>
-<form id="login">
-<label>Device code<input name="user_code" required autocomplete="off"></label>
-<label>Email<input name="email" type="email" required autocomplete="username"></label>
-<label>Password<input name="password" type="password" required autocomplete="current-password"></label>
-<label>Authenticator or recovery code<input name="totp_code" type="password" required autocomplete="one-time-code"></label>
-<button>Authorize device</button></form><p id="result" role="status"></p>
-<script>
-const form = document.getElementById('login');
-const button = form.querySelector('button');
-const result = document.getElementById('result');
-form.onsubmit = async event => {
-  event.preventDefault();
-  if (button.disabled) return;
-  const body = JSON.stringify(Object.fromEntries(new FormData(form)));
-  button.disabled = true;
-  result.textContent = 'Checking your sign-in and device code…';
-  const uncertain = 'Approval could not be confirmed. Check your terminal before trying again.';
-  try {
-    const response = await fetch(${JSON.stringify(api + '/auth/device/authorize').replaceAll('<', '\\u003c')}, {
-      method: 'POST', headers: {'content-type': 'application/json'}, body,
-      redirect: 'error', signal: AbortSignal.timeout(30000),
-    });
-    const data = await response.json();
-    if (response.ok && data?.approved === true) {
-      form.reset();
-      form.hidden = true;
-      result.textContent = 'Device authorized. You may close this window.';
-      return;
-    }
-    if (response.status === 401) result.textContent = 'Check your email, password and authenticator or recovery code.';
-    else if (response.status === 404 || response.status === 409)
-      result.textContent = 'Check your terminal. If the code expired or was already used, start again with a new device code.';
-    else if (response.status === 429) result.textContent = 'Too many attempts. Wait a minute before trying again.';
-    else result.textContent = uncertain;
-  } catch {
-    result.textContent = uncertain;
-  } finally {
-    button.disabled = form.hidden;
-  }
-};
-</script>`;
-}
-
 export async function createControlPlane(
   options: CreateControlPlaneOptions = {},
 ): Promise<FastifyInstance> {
@@ -2267,7 +2228,7 @@ export async function createControlPlane(
   });
   app.get('/device', async (_request, reply) => {
     reply.type('text/html; charset=utf-8');
-    return devicePage(config.publicUrl);
+    return devicePage(`${config.publicUrl.replace(/\/$/u, '')}${API_PREFIX}/auth/device/authorize`);
   });
   app.get(`${API_PREFIX}/openapi.json`, async () => OPENAPI_DOCUMENT);
   app.post(
@@ -3167,6 +3128,7 @@ export async function createControlPlane(
             throw new HttpError(400, 'invalid_lifecycle', 'Invalid home lifecycle.');
           }
           if (lifecycle === 'active') {
+            checkReview(body.expectedWorldRevision, home.summary.worldRevision, 'World revision');
             const {blockers} = activationReadiness(home, currentLease(home));
             if (blockers.length > 0) {
               throw new HttpError(
@@ -3197,6 +3159,8 @@ export async function createControlPlane(
             'lifecycle.set',
             {
               lifecycle,
+              ...(lifecycle === 'active' && body.expectedWorldRevision !== undefined
+                ? {expectedWorldRevision: home.summary.worldRevision} : {}),
               ...(lifecycle === 'active' && home.localPause && !home.localPause.reviewed
                 ? {acknowledgedLocalPauseRevision: home.localPause.revision} : {}),
             },
@@ -4376,15 +4340,19 @@ export async function createControlPlane(
       `homes.${homeId}.occupancy.${sectionId}.${clear ? 'clear' : 'reconcile'}`,
       (state, actor) => requireHomeRole(state, actor.userId, homeId, 'manager'),
       (state, actor, home) => {
-        const count = clear ? 0 : objectBody(request).count;
+        const body = clear && request.body === undefined ? {} : objectBody(request);
+        const count = clear ? 0 : body.count;
         // Match the native engine's bounded manual token allocation.
         if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || count > 10_000) {
           throw new HttpError(400, 'invalid_occupancy',
             'Occupancy count must be an integer between 0 and 10000.');
         }
-        if (!home.occupancy.some(section => section.sectionId === sectionId)) {
+        checkReview(body.expectedWorldRevision, home.summary.worldRevision, 'World revision');
+        const section = home.occupancy.find(item => item.sectionId === sectionId);
+        if (!section) {
           throw new HttpError(404, 'section_not_found', 'Section not found.');
         }
+        checkReview(body.expectedCount, section.count, 'Section count');
         if (!home.edge.id) {
           throw new HttpError(409, 'edge_required', 'Pair an edge before reconciling occupancy.');
         }
@@ -4393,8 +4361,11 @@ export async function createControlPlane(
         // Reported occupancy changes only when the edge emits a runtime frame.
         const changed = eventfulHome(home, 'occupancy.changed', receipt, {});
         replaceHome(state, changed.home);
-        enqueueEdgeCommand(state, changed.home, 'occupancy.reconcile', {sectionId, count},
-          receipt.requestId, home.summary.configRevision);
+        enqueueEdgeCommand(state, changed.home, 'occupancy.reconcile', {
+          sectionId, count,
+          ...(body.expectedWorldRevision !== undefined ? {expectedWorldRevision: home.summary.worldRevision} : {}),
+          ...(body.expectedCount !== undefined ? {expectedCount: section.count} : {}),
+        }, receipt.requestId, home.summary.configRevision);
         audit(state, actor.userId, 'occupancy.reconciliation_requested', receipt, changed.home);
         return {statusCode: 202, data: receipt, event: changed.event};
       },
@@ -4475,9 +4446,16 @@ export async function createControlPlane(
             home,
             'world.changed',
             {digest, source: 'active_edge'},
-            {snapshotDigest: digest, worldConfiguration},
+            {snapshotDigest: digest, worldConfiguration, ...retainedReadings(home, worldConfiguration)},
             {world: true},
           );
+          // The same snapshot bytes can now contain newly recognized sections
+          // and zones. Retain sequence fencing, but allow one fresh projection.
+          const index = state.edgeSequences.findIndex(row => row.edgeId === edgeId && row.homeId === homeId);
+          const previous = state.edgeSequences[index];
+          if (previous?.snapshotDigest) {
+            state.edgeSequences[index] = {edgeId, homeId, lastSequence: previous.lastSequence};
+          }
           replaceHome(state, changed.home);
           audit(
             state,

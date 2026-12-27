@@ -1,11 +1,13 @@
 // Compiled in memory by verify.cjs. Only this test bundle redirects the
 // renderer transport. No account, controller or physical services are used.
+import {useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import type {Dashboard, Feed, RoomPlan, RuntimeSnapshot, SightReport} from '../src/contracts';
 import {defaults} from '../../shared/preferences';
-import {Room} from '../src/room';
+import {Room, type RoomSelection} from '../src/room';
 
-type Trial = 'live' | 'empty' | 'no-eye' | 'legacy' | 'offline' | 'old-sight' | 'stale-plan' | 'lost-feedback' | 'missing-credential' | 'viewer';
+type Trial = 'live' | 'remapped' | 'swapped' | 'forced' | 'empty' | 'no-eye' | 'legacy' | 'offline' | 'old-sight' | 'stale-plan' |
+  'lost-feedback' | 'missing-lamp' | 'missing-pendant' | 'stale-check' | 'missing-credential' | 'viewer';
 declare global {
   interface Window {
     roomProbe: Pick<Dashboard, 'readiness' | 'plan' | 'sight' | 'watch' | 'request' | 'pause' | 'settings' | 'watchSettings'>;
@@ -13,6 +15,7 @@ declare global {
     syncPause: (confirmed: boolean) => void;
     removeLamp: () => void;
     tryRoom: (trial: Trial) => void;
+    roomChecks: number;
   }
 }
 
@@ -32,6 +35,7 @@ const plan: RoomPlan = {
   })),
 };
 let trial: Trial = 'live';
+window.roomChecks = 0;
 let stream: ((event: Feed) => void) | undefined;
 let paused = false;
 let firstPause = true;
@@ -90,9 +94,17 @@ window.roomProbe = {
     }))};
   },
   async readiness(_homeId, onDevice) {
-    const blockers = trial === 'lost-feedback' ? ['managed_fixture_unavailable']
+    ++window.roomChecks;
+    const missing = trial === 'missing-lamp' || trial === 'missing-pendant' || trial === 'stale-check';
+    const blockers = trial === 'lost-feedback' || missing ? ['managed_fixture_unavailable']
       : trial === 'missing-credential' && onDevice ? ['camera_credentials_unavailable'] : [];
-    return {homeId, ...revision, activeLease:true, canActivate:!blockers.length, blockers};
+    return {homeId, ...revision, activeLease:true, canActivate:!blockers.length, blockers,
+      ...(trial === 'stale-check' ? {configRevision:6} : {}),
+      ...(missing ? {affected:[{code:'managed_fixture_unavailable', kind:'light',
+        id:trial === 'missing-pendant' ? 'pendant' : 'lamp'}]} : {}),
+      ...(trial === 'missing-credential' && onDevice ? {affected:[
+        {code:'camera_credentials_unavailable', kind:'camera', id:'C1'}]} : {}),
+    };
   },
 };
 
@@ -112,9 +124,12 @@ function roomSnapshot(): RuntimeSnapshot {
       calibrated:true, eyeCalibrated:true, reprojectionError:0.8, cloudInferenceEnabled:false, inferenceFps:5, lastFrameAt:stamp}],
     lights:fixtureIds.map((id,i) => ({
       id, homeId, entityId:'light.' + id, displayName:i ? 'Reading lamp' : 'Pendant',
-      classification:'indoor', zoneIds, inferredOccupancyEligible:false, managed:true,
-      desiredOn:true, reportedState:trial === 'lost-feedback' ? 'unknown' : i ? 'off' : 'on',
-      connected:trial !== 'lost-feedback', overrideMode:'auto', lastReason:'direct_visibility', observedAt:stamp,
+      classification:'indoor', zoneIds:trial === 'remapped' && id === 'lamp' ? ['Desk'] : zoneIds,
+      inferredOccupancyEligible:false, managed:true,
+      desiredOn:trial !== 'forced' || !i, reportedState:trial === 'lost-feedback' || trial === 'missing-' + id ? 'unknown'
+        : trial === 'swapped' ? i ? 'on' : 'off' : i ? 'off' : 'on',
+      connected:trial !== 'lost-feedback', overrideMode:trial === 'forced' && i ? 'forced_off' : 'auto',
+      lastReason:'direct_visibility', observedAt:stamp,
     })),
     zones:zoneIds.map((id,i) => ({id,homeId,name:id,sectionId:'room',active:!i,
       transition:i ? 'off' : 'on',reasons:i ? [] : ['direct_visibility']})),
@@ -123,12 +138,18 @@ function roomSnapshot(): RuntimeSnapshot {
   };
 }
 
+function TestRoom({snapshot, offline}: {snapshot: RuntimeSnapshot; offline: boolean}) {
+  const [selection, selectObject] = useState<RoomSelection>();
+  return <Room snapshot={snapshot} selection={selection} selectObject={selectObject}
+    connection={offline ? 'reconnecting' : 'live'}
+    act={action => {mount.dataset.actionKey = action.key; mount.dataset.actionTarget = action.target ?? '';}}/>;
+}
+
 window.tryRoom = value => {
   trial = value;
   const snapshot = roomSnapshot();
-  const key = trial === 'lost-feedback' || trial === 'offline' ? 'live' : trial;
-  root.render(<Room key={key} snapshot={snapshot} connection={trial === 'offline' ? 'reconnecting' : 'live'}
-    act={action => {mount.dataset.actionTarget = action.target ?? '';}}/>);
+  const key = ['remapped','swapped','forced','lost-feedback','offline','missing-lamp','missing-pendant'].includes(trial) ? 'live' : trial;
+  root.render(<TestRoom key={key} snapshot={snapshot} offline={trial === 'offline'}/>);
 };
 window.tryRoom('live');
 

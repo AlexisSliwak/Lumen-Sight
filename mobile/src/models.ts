@@ -1,4 +1,5 @@
 import { boolean, choice, integer, list, object, string } from "./validation";
+import type { ActivationReason, ZoneTransition } from "../../shared/contracts";
 function observed(value: unknown): number | null {
   if (value === undefined || value === null || value === 0) return null;
   const timestamp = typeof value === "string" ? Date.parse(value) : value;
@@ -29,6 +30,37 @@ function scoped(item: unknown, home: string) {
     throw new Error("Runtime data belongs to another property.");
   return value;
 }
+type AssignedZone = {id?: string; name: string} & (
+  {transition: ZoneTransition; reasons: ActivationReason[]} | {transition?: undefined}
+);
+
+function zoneReports(value: unknown, home: string, knownNames?: ReadonlyMap<string, string>) {
+  const reports = new Map<string, AssignedZone>();
+  let names: Map<string, string> | undefined;
+  for (const item of list(value ?? [])) {
+    const zone = scoped(item, home);
+    const id = string(zone.id ?? zone.zone_id);
+    if (reports.has(id)) throw new Error("Duplicate zone report.");
+    const name = zone.name == null ? knownNames?.get(id) ?? id : string(zone.name);
+    if (zone.name != null) (names ??= new Map<string, string>()).set(id, name);
+    reports.set(id, {
+      id, name,
+      transition: choice(zone.transition, ["off", "turning_on", "on", "pending_off"]),
+      reasons: list(zone.reasons ?? []).map(reason =>
+        choice(reason, ["direct_visibility", "blind_occupancy", "manual_override"])),
+    });
+  }
+  return {reports, names: names ?? knownNames};
+}
+
+function assignedZones(light: Record<string, unknown>, zones: ReturnType<typeof zoneReports>): AssignedZone[] {
+  // Older responses can contain display names alone. A name is never proof of an ID match.
+  if (light.zone_ids == null) return list(light.zone_names ?? []).map(name => ({name: string(name)}));
+  return list(light.zone_ids).map(value => {
+    const id = string(value);
+    return zones.reports.get(id) ?? {id, name: zones.names?.get(id) ?? id};
+  });
+}
 export type Home = ReturnType<typeof parseHome>;
 export type Runtime = ReturnType<typeof parseRuntime>;
 export function parseHome(value: unknown) {
@@ -42,15 +74,17 @@ export function parseHome(value: unknown) {
     edgeOnline: v.edge_online === true,
   };
 }
-export function parseRuntime(value: unknown) {
+export function parseRuntime(value: unknown, knownNames?: ReadonlyMap<string, string>) {
   const v = object(value),
     homeId = string(v.home_id),
     home = v.home === undefined ? undefined : parseHome(v.home),
     edge = scoped(v.edge, homeId);
   if (home && home.id !== homeId)
     throw new Error("Runtime summary belongs to another property.");
+  const zones = zoneReports(v.zones, homeId, knownNames);
   return {
     homeId,
+    ...(zones.names && {zoneNames: zones.names}),
     ...(home ? {home} : {}),
     lifecycle: choice(v.lifecycle, modes),
     ...receipt(v),
@@ -120,7 +154,7 @@ export function parseRuntime(value: unknown) {
           ["indoor", "outdoor_property"],
         ),
         inferred: boolean(l.inferred_occupancy_eligible),
-        zones: list(l.zone_names ?? l.zone_ids ?? []).map(string),
+        zones: assignedZones(l, zones),
         reason: typeof l.last_reason === "string" && l.last_reason ? l.last_reason : "none",
       };
     }),

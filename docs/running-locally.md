@@ -183,6 +183,13 @@ until disconnect or quit. This controls deployments independently of your
 LumenSight account. Enter the public coordinator URL under **Account**.
 See [Deployment](deployment.md) for operator-managed hosting and recovery.
 
+You can switch between **This computer** and **Railway** while a status check
+runs. Filter by service name, deployment or container ID, or status. Choose
+**Needs review** to narrow the list. **Details & logs** explains where to read
+Railway logs or gives you a command to read the last 50 Docker log lines
+yourself. Review logs for private information before sharing them. **Recent
+activity** keeps the last 20 checks and actions for that provider in memory.
+After a failed refresh, check again before acting on a stale service card.
 
 ### Desktop-only local backend
 
@@ -235,6 +242,8 @@ choose **Sign in** instead. For the interactive bootstrap equivalent, use
 Choose **Sign in** for an existing account. Alternatively, choose **Account →
 Use browser**, enter the displayed code on your server, then return and choose
 **Finish sign-in**. Never authorize a code supplied by someone else.
+If the browser loses the reply, check the original app or terminal first.
+An approval may have succeeded and a recovery code may have been consumed.
 If **Try again** is available, use the original approval. If the app asks for
 a fresh code, start again in **Account**. If sign-out could not be confirmed,
 open **Account details → Active sessions** and revoke any unused login.
@@ -357,16 +366,43 @@ property's last loaded data. Fixture and zone results open the room even
 while reconnecting. Camera and section results refresh from the coordinator.
 Selecting a search result never changes a light.
 
+On a detail page, use the link above the title to return to the highlighted
+section. For example, **Paired phones** returns to **Controller** and a
+fixture returns to **Lights**.
+
+Use `Ctrl+F` or `⌘F` to focus the current list's filter. Combine words to
+find an item by its name, ID or a displayed state. For example, in **Live
+status** combine a room name with **Issues only**. In **Lights**, choose
+**Overrides only** to find forced and external overrides. The count shows how
+many rows match. Filtering works on loaded data and leaves **Save status
+JSON** complete. Check the export before sharing it.
+
+In **Application**, type a term in **Find a setting**. Select a result with
+the arrow keys and Enter. Escape dismisses the results. Choose **Keep checks
+manual** to answer an outstanding update prompt. Review the notification
+and workspace changes before importing preferences or restoring defaults.
+
 For help without a GitHub account, open **Application → Get help from your
 Owner**. Copy the template into a message to your operator. It includes
 only the running version, client type and questions for you to answer.
 
 Open **Live status** in Studio or the editor’s property workspace. **Issues
 only** filters the received data locally. Select an item to review a fresh
-list before making changes. When disconnected, readings remain visible as
+list before making changes. Eye height stays unconfirmed until a controller
+reports it. A floor-only fit, a pending replacement and a missing frame each
+need separate attention. When disconnected, readings remain visible as
 last known. **Save status JSON** includes private fixture and occupancy data.
 For a support request, **Installation diagnostics → Save diagnostics JSON**
 omits paths, property details and credentials.
+
+For the source-only terminal dashboard, run `pnpm run build` and then
+`node dist/cli/main.js` in an interactive terminal at the repository root.
+Press `/` to search homes or readings. Use the arrow keys, Page Up or Page Down
+to move and Enter to select. In a property, `I` filters issues, `V` filters
+overrides, `R` refreshes and `S` returns to homes. Escape clears a search
+or filter. Before activating or clearing occupancy, review the property and
+target. `Y` or Enter checks current state before sending. `N` or Escape
+cancels. A changed target requires a new review.
 
 ### Reopen a layout or recover an interruption
 
@@ -374,7 +410,15 @@ In the local model editor, **File → Recent layouts** lists up to ten local
 projects. Clearing the list preserves the projects. Use **View → Find Object**
 (`Ctrl+F` or `⌘F`) to search the entire layout by object ID, type or collection.
 Press Enter to focus the first match. A surface result frames its bounds.
-A boundary, section, portal, camera, fixture or zone opens its Inspector.
+A boundary, section, portal, camera or zone opens its Inspector and frames
+the matching geometry. A fixture opens its Inspector without moving the view.
+Use **View → Frame Selection** (`F`) to fit the selection, **Frame All**
+(`Home`) to regain context, or **Previous View** (`Alt+Left`) to return.
+Right-click a collection in **Object Explorer** to frame it or hide or show
+its contents, including nested collections. Undo reverses the group edit.
+Hiding objects changes editor visibility only. While the viewport has focus,
+comma and period pause playback at the previous or next keyframe across
+all people. The controls stop at either end.
 Live camera permission belongs in **Cameras** and live overrides in **Lights**.
 **View → Reset Workspace** restores the panels. **Restore graphics defaults**
 resets display preferences, including the frame-rate overlay. A renderer,
@@ -410,7 +454,16 @@ In **Cameras**, use **Discover cameras** and **Bind authored camera**. Supply th
 
 Use **Calibrate** to request a local 640 × 640 still. Enter at least four floor correspondences and three measured points above the floor for eye-height calibration. Each row contains image X Y in pixels, world X Z in metres and the optional elevation Y. Supply floor height and the camera forward vector. Choose **reachable** for unobstructed eye-to-zone paths or **in_view** to also require measured viewing direction. Reopen **Cameras** to check reported health and calibration.
 
-In **Lights → Manage fixture**, confirm indoor or outdoor classification and use **Assign zones** to select published zones. Enable management explicitly. Outdoor inferred occupancy and per-camera cloud inference require separate Owner consent.
+The marker list identifies the row to correct and counts floor and raised
+points separately. A floor-only fit leaves eye height uncalibrated. Wait for
+the controller's result before relying on a submitted fit.
+
+In **Lights → Manage fixture**, confirm indoor or outdoor classification and
+use **Assign zones** to select published zones. Search by zone name or ID.
+Selected zones outside the filter stay selected. Clear the search and choose
+**Selected only** to review the full assignment before saving. Enable
+management explicitly. Outdoor inferred occupancy and per-camera cloud
+inference require separate Owner consent.
 
 ## 10. Review, activate, operate, verify, stop
 
@@ -420,10 +473,39 @@ frame means no observer was seen. An uncertain path can mean that a source
 or eye estimate is missing. Check camera health before drawing conclusions
 about an empty room.
 
+Under **Automation**, each failed check identifies the coordinator, the
+controller or both. Open a listed light or camera to inspect it. Model IDs
+identify records to review in the editor. These are examples. Other items
+may need the same repair. Choose **Check again** after a repair. If the
+configuration or world changed, choose **Refresh room** to reload it.
+
+In the native editor choose **Workspace → Overview → Check readiness**.
+Owners and Managers can open matching devices and sections directly from
+the coordinator’s report. Review model-only records in the Inspector.
+Use **Check again** after corrections. To enable lighting, return to
+**Overview** and confirm the property, world and configuration as an Owner.
+
+**Session history** shows up to 12 changes received while Overview is open.
+Expand it to see which lights changed connection, reported state, desired
+state or override. The local times show when Studio saw a change. Use the
+device's current report to verify the outcome.
+
+When a zone loses its fixture assignment, select a fixture again before
+using its controls. A changed world, readiness check or occupancy count
+can invalidate an open confirmation. Refresh and review the new readings
+before trying again. During an outage you can return from **Live status**
+to **Overview** on the last received readings and still use **Pause locally**.
+
 A desktop-only property can stay in draft. For a real property, review cameras, reported and desired light states, occupancy, and the published world in shadow. An Owner selects **Overview → Activate** when readiness checks pass. **Request Shadow** queues a pause. Use **Force on**, **Force off**, or **Resume auto** for a specific light.
 Confirm the fixture and check the reported state afterward. If refreshing
 fails after the request was accepted, retry the read first. A queued change
 is not evidence that the lamp switched.
+
+If a count correction is accepted but local cleanup fails, check the live
+count and unlock the credential store. Repeating the same request can return
+its earlier receipt. A newer local world or a changed count can prevent
+the controller from applying a queued correction. Review the latest readings
+before requesting another change.
 
 If the coordinator is unavailable, choose **Pause locally** from the bound Owner desktop. If the controller reports a newer configuration, review that number and
 confirm the pause again. Wait for **Local Shadow** and the confirmed configuration number. Fixture readings show the last report while the coordinator catches up. A pause stops automation and does not guarantee that a lamp is off. After reconnection, verify **Shadow** and the reported light state before reviewing activation again.

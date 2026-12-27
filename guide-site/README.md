@@ -16,8 +16,15 @@ property or send device commands.
 
 Select **Start setup** for a hardware-free protocol test, a local desktop,
 a standalone editor or a full property. Use `/`, `Ctrl+K` or `⌘K` to find a
-chapter, command or step. Each result names the setup that contains those
-instructions. Bookmark a step to return to it.
+chapter, command or step. Results show a matching passage and the relevant
+setup route. Search for a shortcut such as `Ctrl+S` or paste part of a
+scenario filename or trace. Expand a chapter's topics to go straight to an
+instruction. Bookmarks and browser history restore the selected topic,
+scenario or editor tab.
+
+In a scenario, **Copy example** copies the short test for a `.sim` file.
+The command under **Run the full scenario** runs the repository example
+instead. If the browser blocks clipboard access, copy the selected text.
 
 The guide remembers progress for each route. A different browser, port or
 downloaded copy can have separate storage. Choose **Guide settings → Export

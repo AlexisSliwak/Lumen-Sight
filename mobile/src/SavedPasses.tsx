@@ -2,7 +2,7 @@ import React, {useEffect, useState} from 'react';
 import {FlatList, Text, View} from 'react-native';
 import type {Controller} from './controller';
 import type {Mapping} from './mapping';
-import {Button, confirm, styles} from './ui';
+import {Button, confirm, SearchField, styles} from './ui';
 
 export function useSavedPasses(mapping: Mapping, enabled: boolean) {
   const [status, setStatus] = useState<'loading' | 'available' | 'unavailable'>('loading');
@@ -32,9 +32,17 @@ export function SavedPasses({controller, busy, close}: {
   const mapping = controller.mapping;
   const {passes, status, warning, retry} = useSavedPasses(mapping, true);
   const [message, setMessage] = useState('');
+  const [term, setTerm] = useState('');
+  const [interrupted, showInterrupted] = useState(false);
+  const query = term.trim().toLowerCase();
+  const visible = passes.filter(pass => (!interrupted || pass.state === 'interrupted') &&
+    (!query || pass.home_id.toLowerCase().includes(query) || pass.capture_id.toLowerCase().includes(query) ||
+      (pass.coordinator ?? 'Original coordinator').toLowerCase().includes(query)));
+  const pending = visible.reduce((total, pass) => total + pass.pending_frames, 0);
   return <FlatList
-    data={passes}
+    data={visible}
     keyExtractor={pass => pass.capture_id}
+    keyboardShouldPersistTaps="handled"
     contentContainerStyle={styles.content}
     ListHeaderComponent={<View>
       <Text style={styles.title} accessibilityRole="header">Saved mapping passes</Text>
@@ -42,11 +50,21 @@ export function SavedPasses({controller, busy, close}: {
         Local copies from every property and coordinator. To upload, sign in and open Map in the original property.
       </Text>
       <Button title="Back to Settings" tone="quiet" disabled={busy} onPress={close}/>
+      {passes.length > 0 && <>
+        {(passes.length > 1 || !!term) && <SearchField label="Search saved passes"
+          placeholder="Property ID, pass ID or coordinator" value={term} onChange={setTerm}/>}
+        {(interrupted || passes.some(pass => pass.state === 'interrupted')) &&
+          <Button title={interrupted ? 'Show all passes' : 'Show interrupted only'} selected={interrupted}
+            tone="quiet" onPress={() => showInterrupted(!interrupted)}/>}
+        <Text style={styles.label} accessibilityLiveRegion="polite">
+          {`${visible.length} of ${passes.length} ${passes.length === 1 ? 'pass' : 'passes'} · ${pending} pending ${pending === 1 ? 'frame' : 'frames'}`}
+        </Text>
+      </>}
       {!!message && <Text style={styles.highlight} accessibilityLiveRegion="polite">{message}</Text>}
       {!mapping.canDiscardSavedPass && <Text style={styles.note}>Wait for mapping to finish before removing a copy.</Text>}
     </View>}
     ListEmptyComponent={<View>
-      <Text style={styles.label} accessibilityLiveRegion="polite">{warning}</Text>
+      <Text style={styles.label} accessibilityLiveRegion="polite">{passes.length ? 'No matching saved passes.' : warning}</Text>
       {status === 'unavailable' && <Button title="Retry storage check" onPress={retry}/>}
     </View>}
     renderItem={({item}) => {
@@ -63,7 +81,7 @@ export function SavedPasses({controller, busy, close}: {
           onPress={() => {
             setMessage('');
             void controller.confirm(() => confirm('Discard this local copy?',
-              `${details} · ${coordinator}\nDelete this pass and its ${item.pending_frames} unsent frames permanently? This cannot remove frames already accepted by the controller.`),
+              `${details} · ${coordinator}\nPass ${item.capture_id}\nDelete this pass and its ${item.pending_frames} unsent frames permanently? This cannot remove frames already accepted by the controller.`),
               () => controller.discardSavedPass(item, setMessage));
           }}/>
       </View>;

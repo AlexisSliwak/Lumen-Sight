@@ -1,0 +1,18 @@
+.settings-page .setting-finder {
+  width: min(285px, 100%); position: relative; margin-left: auto;
+}
+.setting-finder.search input[type=search] { min-height: 34px; padding: 6px 0; }
+.setting-finder [role=listbox] {
+  position: absolute; top: calc(100% + 6px); left: 0; width: 100%; max-height: min(42vh, 320px);
+  overflow-y: auto; padding: 5px; z-index: 3; background: var(--panel);
+  border: 1px solid #3c4a4b; border-radius: 12px; box-shadow: 0 10px 26px #060a0b66;
+}
+.setting-finder button[role=option] { display: block; width: 100%; background: transparent; border-color: transparent; }
+.setting-finder button[aria-selected=true] { background: #263c35; border-color: #345547; color: var(--mint); }
+.setting-finder small { padding: 8px 12px; }
+.settings-page [data-setting]:focus { outline: 2px solid var(--mint); outline-offset: 3px; border-radius: 5px; }
+.settings-page .approval-reminder { margin-top: 5px; }
+.settings-page .approval-reminder button { min-height: 28px; font-size: 12px; }
+@media(max-width: 700px) {
+  .settings-page .setting-finder { order: 1; width: 100%; }
+}

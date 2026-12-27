@@ -10,6 +10,7 @@ import type {
   Action, HomeLiveConnectionState, RuntimeSnapshot, SettingsAction, SettingsState, SupportLink,
 } from './contracts';
 import {message} from './forms';
+import {SettingFinder} from './setting-finder';
 
 export function useSettings() {
   const [state, update] = useState<SettingsState>({
@@ -91,17 +92,18 @@ export function StudioNotice({settings, snapshot, connection}: {
   </div>;
 }
 
-function ReleaseNotes({version, notes}: {version: string; notes: string}) {
-  return <details className="release-notes">
+function ReleaseNotes({version, notes, running = false}: {version: string; notes: string; running?: boolean}) {
+  return <details className="release-notes" data-setting={running ? 'What’s new in this version' : undefined}
+    data-terms="release notes changes running build">
     <summary><ChevronRight size={15}/>What’s new in v{version}</summary>
     <div tabIndex={0}>{notes}</div>
   </details>;
 }
 
-function Toggle({title, detail, checked, disabled, onChange}: {
-  title: string; detail: string; checked: boolean; disabled: boolean; onChange: (value: boolean) => void;
+function Toggle({title, detail, terms, checked, disabled, onChange}: {
+  title: string; detail: string; terms: string; checked: boolean; disabled: boolean; onChange: (value: boolean) => void;
 }) {
-  return <label className="preference-row">
+  return <label className="preference-row" data-setting={title} data-terms={terms} tabIndex={-1}>
     <span>{title}<small>{detail}</small></span>
     <input type="checkbox" role="switch" aria-label={title} checked={checked} disabled={disabled}
       onChange={e => onChange(e.currentTarget.checked)}/>
@@ -122,7 +124,9 @@ export function ApplicationPanel({version, settings, act}: {
   return <section className="content settings-page">
     <div className="row spread wrap">
       <div><span className="eyebrow">This device</span><h1>Application</h1></div>
-      <button className="ghost" onClick={() => act({key:'guide', label:'Operator guide'})}><BookOpen size={16}/> Operator guide</button>
+      <SettingFinder/>
+      <button className="ghost" data-setting="Operator guide" data-terms="manual instructions help"
+        onClick={() => act({key:'guide', label:'Operator guide'})}><BookOpen size={16}/> Operator guide</button>
     </div>
     {(problem || state.warning) && <div className="error" role="alert">{problem || state.warning}</div>}
     <div className="settings-grid">
@@ -134,9 +138,10 @@ export function ApplicationPanel({version, settings, act}: {
               <small>Running {channelName(channel)} · v{version}</small></div>
           </div>
           <div className="release-content">
-            <ReleaseNotes version={version} notes={runningNotes}/>
+            <ReleaseNotes version={version} notes={runningNotes} running/>
             <h3>Release channel</h3>
-            <div className="segmented channel-choice" role="group" aria-label="Release channel">
+            <div className="segmented channel-choice" role="group" aria-label="Release channel"
+              data-setting="Release channel" data-terms="stable nightly preview switch" tabIndex={-1}>
               {(['stable','nightly'] as const).map(key => <button key={key} disabled={lockSettings}
                 aria-pressed={value.channel === key} onClick={() => change({channel:key})}>
                 {key === 'stable' ? <Sun size={16}/> : <Moon size={16}/>}{channelName(key)}
@@ -152,6 +157,7 @@ export function ApplicationPanel({version, settings, act}: {
                   {state.progress < 100 ? 'Downloading · ' + state.progress + '%' :
                     phase === 'installing' ? 'Verifying and unpacking…' : 'Verifying installer…'}</> :
                 info?.state === 'blocked' ? <div className="error">v{info.version} · {info.blockedReason}</div> :
+                state.failure && info && !state.ready ? <span className="amber">Last known release · {channelName(info.channel)} v{info.version}</span> :
                 offered ? <strong className="mint">{state.ready ? 'Ready' : 'Available'} · v{info.version} · {Math.ceil(info.bytes / 1048576)} MB</strong> :
                 info ? <span className="row mint"><CheckCircle2 size={15}/>{info.state === 'current'
                   ? 'You’re up to date.' : 'You’re ahead of the latest release.'}</span> :
@@ -169,21 +175,27 @@ export function ApplicationPanel({version, settings, act}: {
                   <button className="plain" disabled={busy} onClick={() => void perform('reveal')}>Show file</button>
                 </> : <button className="primary" disabled={busy} onClick={() => void perform('download')}>
                   <Download size={16}/> Download installer</button>)}
-                <button className={offered ? 'ghost' : 'primary'} disabled={busy} onClick={() => void perform('check')}>
+                <button className={offered ? 'ghost' : 'primary'} disabled={busy} onClick={() => void perform('check')}
+                  data-setting="Check for updates" data-terms="github releases installer download install files">
                   <RefreshCw size={15}/> Check for updates</button>
                 <button className="plain" onClick={() => void support('releases')}>Releases <ArrowUpRight size={14}/></button>
               </>}
             </div>
             {offered && <small>Your system installer handles installation and removal. Keep device protections on.
               Reopen LumenSight after installing to use the new version.</small>}
-            <Toggle title="Automatic checks" detail="Contact GitHub on launch and once a day while open."
+            <Toggle title="Automatic checks" terms="updates github daily manual" detail="Contact GitHub on launch and once a day while open."
               checked={value.automaticChecks} disabled={lockSettings} onChange={automaticChecks => change({automaticChecks})}/>
-            <Toggle title="Automatic downloads" detail={value.automaticChecks
+            {state.askForUpdates && <div className="row wrap spread approval-reminder">
+              <small>You haven’t chosen whether to check automatically.</small>
+              <button disabled={lockSettings} onClick={() => change({automaticChecks: false})}>Keep checks manual</button>
+            </div>}
+            <Toggle title="Automatic downloads" terms="updates installer background" detail={value.automaticChecks
               ? 'Save verified installers in the background. You choose when to open them.'
               : 'Enable automatic checks first. Downloads are off.'}
               checked={state.automaticDownloads} disabled={saving || !value.automaticChecks}
               onChange={allowed => void perform(allowed ? 'allowDownloads' : 'stopDownloads')}/>
-            <details className="release-notes">
+            <details className="release-notes" data-setting="Offline and portable options"
+              data-terms="verify local release archive installer checksum">
               <summary><ChevronRight size={15}/>Offline and portable options</summary>
               <button className="plain" disabled={busy} onClick={() => void perform('verify')}>
                 <FolderCheck size={16}/> Verify a local release</button>
@@ -195,30 +207,33 @@ export function ApplicationPanel({version, settings, act}: {
         </section>
         <section className="card settings-card">
           <h2><Settings2 size={18}/> Preferences</h2>
-          <p>Export settings without accounts, service credentials, property data or background download permission.</p>
+          <p>Exports omit accounts, service credentials, property data and download permission. Import keeps this computer’s choices for automatic checks and downloads.</p>
           <div className="row wrap">
-            <button disabled={busy} onClick={() => void perform('export')}><ArrowDownToLine size={15}/>Export</button>
-            <button disabled={busy} onClick={() => void perform('import')}><Upload size={15}/>Import</button>
-            <button className="plain" disabled={busy} onClick={() => void perform('reset')}><RotateCcw size={15}/>Restore defaults</button>
+            <button disabled={busy} data-setting="Export preferences" data-terms="backup save settings file"
+              onClick={() => void perform('export')}><ArrowDownToLine size={15}/>Export</button>
+            <button disabled={busy} data-setting="Import preferences" data-terms="restore settings file"
+              onClick={() => void perform('import')}><Upload size={15}/>Import</button>
+            <button className="plain" disabled={busy} data-setting="Restore defaults" data-terms="reset preferences settings layout"
+              onClick={() => void perform('reset')}><RotateCcw size={15}/>Restore defaults</button>
           </div>
         </section>
       </div>
       <div className="settings-column">
         <section className="card settings-card">
           <h2><Bell size={18}/> In-app notifications</h2>
-          <Toggle title="Software updates" detail="A new build is available after an automatic check."
+          <Toggle title="Software updates" terms="notifications alerts mute release" detail="A new build is available after an automatic check."
             checked={value.updateNotifications} disabled={lockSettings} onChange={updateNotifications => change({updateNotifications})}/>
-          <Toggle title="Connection changes" detail="Live updates stop or resume."
+          <Toggle title="Connection changes" terms="notifications alerts mute live offline" detail="Live updates stop or resume."
             checked={value.connectionNotifications} disabled={lockSettings} onChange={connectionNotifications => change({connectionNotifications})}/>
-          <Toggle title="Automation" detail="The controller applies or rejects a mode change."
+          <Toggle title="Automation" terms="notifications alerts mute controller mode" detail="The controller applies or rejects a mode change."
             checked={value.automationNotifications} disabled={lockSettings} onChange={automationNotifications => change({automationNotifications})}/>
           <small>Device state, action confirmations and errors always remain visible.</small>
         </section>
         <section className="card settings-card">
           <h2><PanelLeft size={18}/> Workspace</h2>
-          <Toggle title="Compact sidebar" detail="Show navigation icons only."
+          <Toggle title="Compact sidebar" terms="workspace layout navigation icons collapse" detail="Show navigation icons only."
             checked={value.collapsedSidebar} disabled={lockSettings} onChange={collapsedSidebar => change({collapsedSidebar})}/>
-          <div className="row spread wrap"><h3>Room view</h3>
+          <div className="row spread wrap" data-setting="Room view" data-terms="workspace plan elevation layout" tabIndex={-1}><h3>Room view</h3>
             <div className="segmented">
               <button aria-pressed={!value.elevation} disabled={lockSettings} onClick={() => change({elevation:false})}><Map size={14}/>Plan</button>
               <button aria-pressed={value.elevation} disabled={lockSettings} onClick={() => change({elevation:true})}><Layers3 size={14}/>Elevation</button>
@@ -227,21 +242,24 @@ export function ApplicationPanel({version, settings, act}: {
         </section>
         <section className="card settings-card support-card">
           <h2><Lightbulb size={18}/> Help & feedback</h2>
-          <button className="plain" onClick={() => act({key:'doctor',label:'Installation diagnostics'})}>
+          <button className="plain" data-setting="Installation diagnostics" data-terms="doctor help troubleshoot support"
+            onClick={() => act({key:'doctor',label:'Installation diagnostics'})}>
             <Activity size={16}/> Installation diagnostics</button>
           <div className="row wrap">
-            <button onClick={() => void support('bug')}><Bug size={15}/> Report a bug <ArrowUpRight size={14}/></button>
-            <button onClick={() => void support('idea')}>Suggest an improvement <ArrowUpRight size={14}/></button>
+            <button data-setting="Report a bug" data-terms="github feedback issue help"
+              onClick={() => void support('bug')}><Bug size={15}/> Report a bug <ArrowUpRight size={14}/></button>
+            <button data-setting="Suggest an improvement" data-terms="github feedback idea"
+              onClick={() => void support('idea')}>Suggest an improvement <ArrowUpRight size={14}/></button>
           </div>
           <small>Review the draft on GitHub before sending. Only your version and platform are included. Repository access is required.</small>
-          <details className="support-template">
+          <details className="support-template" data-setting="Get help from your Owner" data-terms="support template message">
             <summary>Get help from your Owner</summary>
             <small>Copy this template into a message to the person who runs your installation. Nothing is sent automatically.</small>
             <textarea aria-label="Support template" rows={7} readOnly onFocus={e => e.currentTarget.select()}
               value={feedbackDraft('support', version, 'Desktop')}/>
           </details>
-          <button className="plain" onClick={() => act({key:'guide-local',label:'Get local link'})}>Get local link</button>
-          <button className="plain" onClick={() => act({key:'guide-stop',label:'Stop guide'})}>Stop local guide</button>
+          <button className="plain" data-setting="Get local guide link" onClick={() => act({key:'guide-local',label:'Get local link'})}>Get local link</button>
+          <button className="plain" data-setting="Stop local guide" onClick={() => act({key:'guide-stop',label:'Stop guide'})}>Stop local guide</button>
         </section>
       </div>
     </div>

@@ -10,14 +10,17 @@ for sign-in, pairing and recovery.
 
 - Choose a trusted HTTPS coordinator while signed out, then sign in and
   complete a TOTP challenge when required.
-- Select a property and open a device or section from **Home → Needs
-  attention**. Search longer lists by name or ID and filter flagged entries.
-  Viewers have read-only access.
+- Search properties by name or ID. On **Home**, open a warning under
+  **Needs attention** or search for a device, section, Home Assistant
+  entity or assigned zone. Viewers have read-only access.
+- Choose **Check readiness** as an Owner or Manager to review coordinator
+  checks before activation and inspect affected devices.
 - See edge health, camera connection/calibration state, and whether encrypted
   cloud inference is active.
 - See every managed light with separate **Reported** and **Desired** state,
   connectivity, Auto/Forced On/Forced Off/external override mode, zones, and
-  activation reason.
+  activation reason. Use **Show overrides only** to find manual and external
+  overrides. Each assigned zone shows its latest transition when available.
 - Resume Auto, force a light on or off, and classify a light as indoor or
   outside. Outside classification asks separately whether blind outdoor
   occupancy may activate that fixture; the default is off.
@@ -26,7 +29,8 @@ for sign-in, pairing and recovery.
   real lens positions to align later passes and approve a preview before
   applying a reconstruction. Pause uploads independently of recording.
 - Review device storage in **Settings → Saved mapping passes**, including
-  while signed out. Account deletion preserves local passes and pairings.
+  while signed out. Search by coordinator, property ID or pass ID and filter
+  interrupted recordings. Account deletion preserves local passes and pairings.
 
 Lights are authored explicitly in the desktop workspace after
 **Lights → Choose Home Assistant lights** lists selectable Home Assistant entities from the

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { ScrollView, Text, View } from "react-native";
-import type { Controller } from "./controller";
-import type { Home, Runtime } from "./models";
+import { canConfigure, type Controller, type Property } from "./controller";
+import type { Runtime } from "./models";
 import type { CapturePreview } from "./mapping-contract";
 import { Button, confirm, Field, styles } from "./ui";
 
@@ -68,10 +68,14 @@ function Survey({controller, revision, disabled}: {
 }) {
   const mapping = controller.mapping;
   const [text, setText] = useState("");
-  const coordinates = text.trim().split(/[\s,]+/);
+  const coordinates = text.trim().replace(/−/g, "-").split(/[\s,]+/);
   const [x, y, z] = coordinates.map(Number);
   const valid = coordinates.length === 3 && coordinates.every(s =>
     /^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(s) && Math.abs(Number(s)) <= 100_000);
+  const point: [number, number, number] | undefined =
+    valid && x !== undefined && y !== undefined && z !== undefined ? [x, y, z] : undefined;
+  const issue = mapping.surveyIssue(revision, point) ??
+    (text.trim() && !point ? "Enter three numbers separated by spaces, each from −100000 to 100000." : "");
   return (
     <View style={styles.card}>
       <Text style={styles.kicker}>SURVEY · WORLD {revision}</Text>
@@ -84,16 +88,16 @@ function Survey({controller, revision, disabled}: {
         Enter X, height Y and Z in metres. Tap Mark and hold still until the count advances.
         The controller checks C independently within 10 cm.
       </Text>
+      {!!issue && <Text style={styles.highlight} accessibilityLiveRegion="polite">{issue}</Text>}
       {mapping.surveyCount < 3 && (
         <>
-          <Field label="Camera X Y Z in metres" value={text} onChange={setText} />
+          <Field label="Camera X Y Z in metres" value={text} onChange={setText}
+            placeholder="0 1.4 −2.5" editable={!disabled && !mapping.surveyWaiting} />
           <Button
             title={mapping.surveyWaiting ? "Waiting for next pose" : `Mark position ${"ABC"[mapping.surveyCount]}`}
-            disabled={disabled || mapping.tracked !== true || mapping.surveyWaiting || !valid}
+            disabled={disabled || mapping.tracked !== true || mapping.surveyWaiting || !point || !!issue}
             onPress={() => {
-              if (!valid || x === undefined || y === undefined || z === undefined) return;
-              void controller.mark([x, y, z], revision);
-              setText("");
+              if (point && !issue) void controller.mark(point, revision);
             }}
           />
         </>
@@ -137,16 +141,18 @@ function Preview({preview}: {preview: CapturePreview}) {
 }
 
 export function MappingScreen({controller, home, runtime, disabled}: {
-  controller: Controller; home: Home; runtime: Runtime | null; disabled: boolean;
+  controller: Controller; home: Property; runtime: Runtime | null; disabled: boolean;
 }) {
   const mapping = controller.mapping;
   const available = mapping.available;
-  const allowed = home.role !== "viewer";
+  const allowed = canConfigure(home);
   const capturing = mapping.capturing(home.id);
   const passes = allowed ? mapping.passes(home.id) : [];
-  const status = mapping.status;
-  const revision = status?.worldRevision ?? runtime?.worldRevision;
-  const required = status?.registrationRequired ?? (revision !== undefined && revision > 0);
+  const status = mapping.statusDetail ? null : mapping.status;
+  const revision = mapping.status?.worldRevision ?? runtime?.worldRevision;
+  const required = (mapping.status?.registrationRequired ?? (revision !== undefined && revision > 0)) ||
+    (capturing && mapping.surveyCount > 0);
+  const surveyWarning = capturing && revision !== undefined ? mapping.surveyIssue(revision) : undefined;
   const locked = disabled || !available;
   const depth = mapping.capabilities?.depth_mode;
   useEffect(() => {
@@ -182,7 +188,7 @@ export function MappingScreen({controller, home, runtime, disabled}: {
         )}
         {revision !== undefined && (
           <Text style={styles.label}>
-            World {revision} · {required ? "Three surveyed positions required" : "First pass establishes the origin"}
+            {mapping.status && !status ? "Last known world" : "World"} {revision} · {required ? "Three surveyed positions required" : "First pass establishes the origin"}
           </Text>
         )}
         {!!mapping.statusDetail && <Text style={styles.note}>{mapping.statusDetail}</Text>}
@@ -207,7 +213,8 @@ export function MappingScreen({controller, home, runtime, disabled}: {
         </Text>
       )}
       {capturing && required && revision !== undefined && (
-        <Survey key={mapping.active} controller={controller} revision={revision} disabled={locked} />
+        <Survey key={mapping.active + "/" + revision + "/" + mapping.surveyCount}
+          controller={controller} revision={revision} disabled={locked} />
       )}
       {!capturing && allowed && (
         <Button title="Start mapping pass"
@@ -217,9 +224,10 @@ export function MappingScreen({controller, home, runtime, disabled}: {
       {allowed && <View style={styles.row}>
         <Button title="Finish this pass" disabled={locked || !capturing}
           onPress={() => {
-            if (required && mapping.surveyCount !== 3) {
+            if (required && (mapping.surveyCount !== 3 || revision === undefined || surveyWarning)) {
               void controller.confirm(
-                () => confirm("Finish without a complete survey?",
+                () => confirm("Finish without a usable survey?",
+                  surveyWarning ??
                   "The controller cannot merge this pass. Continue capturing to mark all three positions."),
                 () => controller.capture("finish"), true,
               );
@@ -246,14 +254,15 @@ export function MappingScreen({controller, home, runtime, disabled}: {
         const resolve = (action: "apply" | "discard") => {
           void controller.confirm(
             () => action === "apply"
-              ? confirm("Apply this reconstruction?", `Merge the surveyed candidate into ${home.name}? Review the displayed extent and world revision first.`)
-              : confirm("Discard this pass?", `Permanently delete this pass and its ${pass.pending_frames} unsent frames from the phone?`),
+              ? confirm("Apply this reconstruction?", `Pass ${id}\nMerge the surveyed candidate into ${home.name} at world ${preview?.base}? Review the displayed extent and world revision first.`)
+              : confirm("Discard this pass?", `${home.name} · Pass ${id}\nPermanently delete this pass and its ${pass.pending_frames} unsent frames from the phone?`),
             () => controller.resolvePass(id, action, preview?.digest),
           );
         };
         return (
           <View key={id} style={styles.card}>
             <Text style={styles.kicker}>PASS · {new Date(pass.created_at).toLocaleString()}</Text>
+            <Text style={styles.note} selectable>Pass {id}</Text>
             {preview ? (
               <>
                 <Preview preview={preview} />
@@ -261,6 +270,8 @@ export function MappingScreen({controller, home, runtime, disabled}: {
                   onPress={() => resolve("apply")} />
               </>
             ) : <Text style={styles.label}>{pass.pending_frames} pending · {pass.next_sequence} captured</Text>}
+            {!preview && pass.state === "finished" && pass.next_sequence > 0 && pass.pending_frames === 0 &&
+              <Text style={styles.note}>All frames acknowledged. Waiting for the final result from the controller.</Text>}
             {pass.state === "interrupted" && (
               <>
                 <Text style={styles.highlight}>Interrupted recording</Text>

@@ -32,7 +32,9 @@ Chromium session and unlock your Secret Service keyring for sign-in.
 [Running locally](docs/running-locally.md) covers prerequisites and recovery.
 
 In the workspace, select **Raise partition** and watch the desk light lose its
-sightline. Open **Light study** to move the person and explore obstructions.
+sightline. In **Light study**, choose **Pin to compare**, drag the observer
+and switch between **Just clear** and **Just blocked**. **Restore pin** brings
+back your starting point. These experiments stay in the study window.
 For a [walk through the model](docs/interfaces.md#test-how-movement-changes-the-lights),
 open **Model editor → File → New Default Home**, choose **Add sample walk**
 and press **Play**. Every managed property starts empty.
@@ -56,17 +58,21 @@ and press **Play**. Every managed property starts empty.
    management. A fixture in Auto responds to any of its active zones.
 6. Select **Request Shadow** and wait for the controller to confirm the mode.
    Review the plan, rays and readiness checks without operating hardware.
+   Select a named camera or light under **Automation** to investigate a
+   blocker. After a repair, choose **Check again**.
    An Owner can **Activate** when the checks pass. Compare requested mode with
    applied mode, and desired light state with device feedback. **Pause locally**
    reaches the bound controller during a coordinator outage. **Local Shadow**
    shows the confirmed pause until the coordinator catches up.
 
-Use `Ctrl+K` or `⌘K` to find tools and properties. Inside a property, search
-by name or ID to inspect a fixture, zone, camera or section. **Live status →
+Use `Ctrl+K` or `⌘K` to find tools and properties. Use `Ctrl+F` or `⌘F` to
+filter the current list. Inside a property, search by name or ID to inspect
+a fixture, zone, camera or section. **Live status →
 Issues only** highlights camera feed and calibration problems, uncertain
 occupancy, disconnected lights, missing readings and differences between
 reported and desired light state. The connection indicator shows when you
-are seeing the last known state.
+are seeing the last known state. On the phone, search from **Home** or
+choose **Light overrides** to review lights outside Auto.
 
 On first launch, choose **Enable checks** to check GitHub for
 [Stable or Nightly updates](docs/releases.md) at launch and daily while open.

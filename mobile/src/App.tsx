@@ -7,7 +7,6 @@ import React, {
 import {
   ActivityIndicator,
   AppState,
-  FlatList,
   KeyboardAvoidingView,
   Platform as OS,
   Pressable,
@@ -20,7 +19,7 @@ import {
   View,
 } from "react-native";
 import { initialWindowMetrics, SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
-import { Controller, propertyNeedsRefresh } from "./controller";
+import { canConfigure, Controller, propertyNeedsRefresh, samePropertyReview } from "./controller";
 import { platform } from "./platform";
 import { API_ENDPOINT } from "./config";
 
@@ -30,7 +29,7 @@ import { SavedPasses } from "./SavedPasses";
 import { PhoneNotice, SettingsPanel } from "./SettingsPanel";
 import { PhoneSettings } from "./preferences";
 import { MappingScreen } from "./MappingScreen";
-import { cameraFlag, DeviceList, HomeOverview, lightFlag, sectionFlag, type PropertyTab } from "./PropertyViews";
+import { ActivationCheck, cameraFlag, DeviceList, HomeOverview, isOverride, lightFlag, PropertyList, sectionFlag, type PropertyTab } from "./PropertyViews";
 import type { Runtime } from "./models";
 
 function CoordinatorSettings({controller, disabled, reset, draft, setAddress}: {
@@ -88,6 +87,14 @@ function edgeLabel(edge: Runtime["edge"]): string {
   return edge.state === "degraded" ? "Edge degraded" : "Edge online";
 }
 
+const transitionLabel = {off: "Off", turning_on: "Turning on", on: "On", pending_off: "Pending off"};
+function zoneLabel(zone: Runtime["lights"][number]["zones"][number]) {
+  const label = zone.id && zone.id !== zone.name ? zone.name + " · " + zone.id : zone.name;
+  if (!zone.transition) return label + " · No reading";
+  const reasons = zone.reasons.join(", ").replace(/_/g, " ");
+  return label + " · " + transitionLabel[zone.transition] + (reasons ? " · " + reasons : "");
+}
+
 export function Application({ controller }: { controller: Controller }) {
   const state = useSyncExternalStore(
     controller.subscribe,
@@ -96,7 +103,7 @@ export function Application({ controller }: { controller: Controller }) {
   const [email, setEmail] = useState(""),
     [password, setPassword] = useState(""),
     [code, setCode] = useState("");
-  const [selection, choose] = useState<{tab: PropertyTab; home?: string; focus?: string}>({tab: "home"});
+  const [selection, choose] = useState<{tab: PropertyTab; home?: string; focus?: string; overrides?: boolean}>({tab: "home"});
   const tab = selection.tab;
   const focus = selection.home === state.home?.id ? selection.focus : undefined;
   const setTab = (next: PropertyTab, id?: string) => choose({tab: next, home: state.home?.id, focus: id});
@@ -128,7 +135,7 @@ export function Application({ controller }: { controller: Controller }) {
       void controller.dispose().catch(() => undefined);
     };
   }, [controller, preferences]);
-  const configure = state.home?.role !== "viewer" && !!state.home;
+  const configure = canConfigure(state.home);
   const needsRefresh = propertyNeedsRefresh(state);
   const disabled = state.busy || !configure || needsRefresh;
   const needsAddress = new URL(controller.api.origin).hostname.endsWith(".invalid");
@@ -269,25 +276,8 @@ export function Application({ controller }: { controller: Controller }) {
           </ScrollView>
         ) : !state.home ? (
           <View style={styles.fill}>
-            <FlatList
-              data={state.homes}
-              keyExtractor={(home) => home.id}
-              contentContainerStyle={styles.content}
-              ListEmptyComponent={
-                <Text style={styles.label}>
-                  {state.busy ? "Loading properties…" : state.homesLoaded ? "No properties are available." :
-                    "Property list unavailable. Check the connection and refresh."}
-                </Text>
-              }
-              renderItem={({ item }) => (
-                <Button
-                  title={`${item.name} · ${item.role} · last check ${item.edgeOnline ? "online" : "offline"}`}
-                  onPress={() => {
-                    void controller.select(item);
-                  }}
-                />
-              )}
-            />
+            <PropertyList homes={state.homes} busy={state.busy} loaded={state.homesLoaded}
+              select={home => void controller.select(home)}/>
             <Button
               title="Refresh properties"
               tone="quiet"
@@ -392,6 +382,8 @@ export function Application({ controller }: { controller: Controller }) {
                             controller.command("lifecycle", "", {
                               lifecycle: "active",
                             }),
+                          false,
+                          current => samePropertyReview(state.runtime, current),
                         );
                       }}
                     />
@@ -422,7 +414,7 @@ export function Application({ controller }: { controller: Controller }) {
                 )}
                 {state.commandStatus && tab !== "mapping" &&
                   <Text style={styles.status} accessibilityLiveRegion="polite">{state.commandStatus}</Text>}
-                {needsRefresh && tab !== "mapping" &&
+                {needsRefresh && (tab !== "mapping" || state.home.role === "unverified") &&
                   <Button title="Refresh property state" disabled={state.busy} onPress={() => void controller.refresh()}/>}
                 {tab !== "mapping" && !state.runtime ? (
                   <View style={styles.content}>
@@ -430,12 +422,18 @@ export function Application({ controller }: { controller: Controller }) {
                     <Button title="Retry connection" disabled={state.busy} onPress={() => void controller.refresh()}/>
                   </View>
                 ) : tab === "home" && state.runtime ? (
-                  <HomeOverview runtime={state.runtime} live={state.live === "Live" && !needsRefresh} settings={preferences} open={setTab}/>
+                  <HomeOverview key={state.home.id} runtime={state.runtime} live={state.live === "Live" && !needsRefresh}
+                    settings={preferences} open={setTab}
+                    readiness={configure && !needsRefresh && state.runtime.applied !== "active" &&
+                      <ActivationCheck key={`${state.home.role}/${state.runtime.worldRevision}/${state.runtime.configRevision}`}
+                        controller={controller} runtime={state.runtime} busy={state.busy} open={setTab}/>}
+                    showOverrides={() => choose({tab: "lights", home: state.home?.id, overrides: true})}/>
                 ) : tab === "lights" ? (
                   <DeviceList
                     key={state.home.id + "/lights"}
                     entries={state.runtime?.lights ?? []}
                     focus={focus} flag={lightFlag} search="Search lights"
+                    override={isOverride} overridesOnly={selection.home === state.home.id && selection.overrides}
                     empty="No managed lights in this snapshot."
                     renderItem={({ item }) => (
                       <View style={styles.card}>
@@ -447,11 +445,13 @@ export function Application({ controller }: { controller: Controller }) {
                         </Text>
                         <Text style={styles.label}>
                           {item.connected ? "Connected" : "Disconnected"} ·{" "}
-                          {item.mode} · {item.reason}
+                          {item.mode.replace(/_/g, " ")} · {item.reason.replace(/_/g, " ")}
                         </Text>
-                        <Text style={styles.label}>
-                          Zones: {item.zones.join(", ") || "Unassigned"}
-                        </Text>
+                        {item.zones.length ? <>
+                          <Text style={styles.kicker}>ASSIGNED ZONES</Text>
+                          <Text style={styles.label}>{item.zones.map(zoneLabel).join("\n")}</Text>
+                          <Text style={styles.note}>In Auto, any zone marked On or Pending off can request light.</Text>
+                        </> : <Text style={styles.label}>Zones: Unassigned</Text>}
                         <Text style={styles.label}>
                           Last observed: {observation(item.observedAt)}
                         </Text>
@@ -540,9 +540,10 @@ export function Application({ controller }: { controller: Controller }) {
                     empty="No fixed cameras in this snapshot."
                     renderItem={({ item }) => (
                       <View style={styles.card}>
+                        <Text style={styles.kicker}>CAMERA · {item.id}</Text>
                         <Text style={styles.title}>{item.name}</Text>
                         <Text style={styles.label}>
-                          Last report {item.state} ·{" "}
+                          Last report {item.state.replace(/_/g, " ")} ·{" "}
                           {item.calibrated ? "Calibrated" : "Uncalibrated"}
                         </Text>
                         <Text style={styles.label}>
@@ -574,7 +575,7 @@ export function Application({ controller }: { controller: Controller }) {
                                   ? Promise.resolve(true)
                                   : confirm(
                                       "Enable encrypted cloud inference?",
-                                      "This allows this camera to send frames off the property for encrypted, memory-only cloud processing.",
+                                      `${item.name} · ${item.id}\nThis allows this camera to send frames off the property for encrypted, memory-only cloud processing.`,
                                     ),
                               () =>
                                 controller.command("cloud", item.id, {
@@ -590,9 +591,9 @@ export function Application({ controller }: { controller: Controller }) {
                       </View>
                     )}
                   />
-                ) : tab === "occupancy" ? (
+                ) : tab === "occupancy" && state.runtime ? (
                   <PeopleList key={state.home.id + "/" + state.home.role}
-                    sections={state.runtime?.sections ?? []} focus={focus}
+                    runtime={state.runtime} focus={focus}
                     controller={controller} readOnly={!configure} disabled={disabled}/>
                 ) : (
                   <MappingScreen
@@ -611,9 +612,10 @@ export function Application({ controller }: { controller: Controller }) {
     </SafeAreaView>
   );
 }
-function PeopleList({sections, focus, controller, readOnly, disabled}: {
-  sections: Runtime["sections"]; focus?: string; controller: Controller; readOnly: boolean; disabled: boolean;
+function PeopleList({runtime, focus, controller, readOnly, disabled}: {
+  runtime: Runtime; focus?: string; controller: Controller; readOnly: boolean; disabled: boolean;
 }) {
+  const {sections} = runtime;
   // FlatList may unmount a filtered or offscreen row. Keep drafts with the property.
   type Draft = {text: string; queuedFrom?: number};
   const [drafts, updateDrafts] = useState(() => new Map<string, Draft>());
@@ -647,7 +649,7 @@ function PeopleList({sections, focus, controller, readOnly, disabled}: {
         void controller.confirm(
           () => confirm(
             "Correct " + item.name + " to " + count + "?",
-            "The last reported count is " + item.count + ". This queues a correction and can affect automatic lighting.",
+            item.id + " · World " + runtime.worldRevision + " · The last reported count is " + item.count + ". This queues a correction and can affect automatic lighting.",
           ),
           () => controller.command("occupancy", item.id, {count}, () => {
             updateDrafts(current => {
@@ -656,7 +658,7 @@ function PeopleList({sections, focus, controller, readOnly, disabled}: {
             });
           }),
           false,
-          current => unchanged() && current?.sections.some(section =>
+          current => unchanged() && samePropertyReview(runtime, current) && current?.sections.some(section =>
             section.id === item.id && section.name === item.name && section.count === item.count) === true,
         );
       }}
@@ -681,8 +683,10 @@ function Occupancy({
   const {name, count, uncertainCount, outdoor, inferred} = section;
   const edit = useRef(0);
   const valid = /^\d+$/.test(value) && Number(value) <= 10_000;
+  const change = (text: string) => { ++edit.current; setValue(text); };
   return (
     <View style={styles.card}>
+      <Text style={styles.kicker}>SECTION · {section.id}</Text>
       <Text style={styles.title}>{name}</Text>
       <Text style={styles.label}>
         {count} {count === 1 ? "person" : "people"} ·{" "}
@@ -701,10 +705,18 @@ function Occupancy({
         <Field
           label={`Correct count for ${name}`}
           value={value}
-          onChange={text => { ++edit.current; setValue(text); }}
+          onChange={change}
           numeric
         />
         {!valid && <Text style={styles.highlight}>Enter a whole number from 0 to 10,000.</Text>}
+        <View style={styles.row}>
+          <Button title="−1" accessibilityLabel={`Subtract one from ${name}`} tone="quiet"
+            disabled={!valid || Number(value) <= 0} onPress={() => change(String(Number(value) - 1))}/>
+          <Button title="+1" accessibilityLabel={`Add one to ${name}`} tone="quiet"
+            disabled={!valid || Number(value) >= 10_000} onPress={() => change(String(Number(value) + 1))}/>
+          {value !== String(count) && <Button title={`Reset to ${count}`} accessibilityLabel={`Reset ${name} to reported count`}
+            tone="quiet" onPress={() => change(String(count))}/>}
+        </View>
         <Button
           title={`Reconcile ${name}`}
           disabled={disabled || !valid}

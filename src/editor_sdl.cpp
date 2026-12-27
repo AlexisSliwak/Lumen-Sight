@@ -3618,7 +3618,7 @@ struct PathEditDraft {
     std::array<double, 3> gazeDirection{};
 };
 
-enum class ExplorerKind { Object, Boundary, Section, Portal, Camera, Fixture, Zone };
+using lumen::ExplorerKind;
 
 struct ExplorerMatch {
     ExplorerKind kind;
@@ -4488,7 +4488,7 @@ private:
 
     void handleShortcut(SDL_Keycode key, SDL_Keymod modifiers) {
         ImGuiIO& io = ImGui::GetIO();
-        if (showWorkspace_ || io.WantTextInput) return;
+        if (io.WantTextInput) return;
 #if defined(__APPLE__)
         const bool primary = (modifiers & SDL_KMOD_GUI) != 0;
 #else
@@ -4496,12 +4496,32 @@ private:
 #endif
         const bool alternate = (modifiers & SDL_KMOD_ALT) != 0;
         const bool shift = (modifiers & SDL_KMOD_SHIFT) != 0;
+        if (showWorkspace_) {
+            if (workspace_ && primary && key == SDLK_F
+                && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+                workspace_->focusSearch();
+            }
+            return;
+        }
         const bool viewportReady =
             viewportVisible_ && viewportFocused_
             && !ImGui::IsPopupOpen(
                 nullptr, ImGuiPopupFlags_AnyPopup);
         if (primary && key == SDLK_F && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
             showOutliner_ = focusFind_ = true;
+            return;
+        }
+        const bool plain = !primary && !alternate && !shift;
+        const bool back = alternate && !primary && !shift && key == SDLK_LEFT;
+        if (back || (plain && (key == SDLK_HOME || key == SDLK_COMMA || key == SDLK_PERIOD))) {
+            if (!viewportReady || middleLook_ || viewportInteraction_ != ViewportInteraction::None
+                || snapStage_ != SnapStage::Inactive) return;
+            if (back) application_.session().previousView();
+            else if (key == SDLK_HOME) application_.session().frameLayout(viewportAspectRatio());
+            else {
+                refreshOutlinerCache(application_.snapshot());
+                if (const auto at = adjacentKeyframe(key == SDLK_PERIOD)) seekKeyframe(*at);
+            }
             return;
         }
         if (key == SDLK_APPLICATION || key == SDLK_MENU
@@ -4956,6 +4976,16 @@ private:
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Find Object", kFindShortcut)) showOutliner_ = focusFind_ = true;
+            if (ImGui::MenuItem("Frame Selection", "F", false,
+                                application_.session().status().selection.has_value())) focusSelection();
+            if (ImGui::MenuItem("Frame All", "Home")) {
+                application_.session().frameLayout(viewportAspectRatio());
+            }
+            if (ImGui::MenuItem("Previous View", "Alt+Left", false,
+                                application_.session().hasPreviousView())) {
+                application_.session().previousView();
+            }
+            ImGui::Separator();
             ImGui::MenuItem("Object Explorer", nullptr, &showOutliner_);
             ImGui::MenuItem("Inspector", nullptr, &showInspector_);
             ImGui::MenuItem("Timeline", nullptr, &showTimeline_);
@@ -4993,7 +5023,7 @@ private:
         }
         if (ImGui::BeginMenu("Help")) {
             if (ImGui::MenuItem("Navigation controls")) {
-                notification_ = "MMB drag to look. WASD to move. Q/E down and up. Wheel changes field of view. F frames the selection.";
+                notification_ = "MMB drag to look. WASD to move. Q/E down and up. Wheel changes field of view. F frames the selection, Home frames all, Alt+Left returns.";
             }
             if (ImGui::MenuItem("Graphics Information")) {
                 showOptions_ = true;
@@ -5173,6 +5203,11 @@ private:
     }
 
     void drawViewport() {
+        // Menu actions can invalidate the stored vertices between picks.
+        if (snapStage_ != SnapStage::Inactive && !application_.session().status().snapSelectionStored) {
+            snapStage_ = SnapStage::Inactive;
+            snapFrom_.reset();
+        }
         ImGui::SetNextWindowSize(
             ImVec2(900.0F * dpiScale_, 610.0F * dpiScale_),
             ImGuiCond_FirstUseEver);
@@ -6681,29 +6716,12 @@ private:
         }
     }
 
+    [[nodiscard]] double viewportAspectRatio() const {
+        return static_cast<double>(application_.viewportWidth()) / application_.viewportHeight();
+    }
+
     void focusSelection() {
-        std::optional<lumen::Vec3> focus = selectedPivot();
-        const lumen::WorldSnapshot current = application_.snapshot();
-        const auto& selection =
-            application_.session().status().selection;
-        if (!focus && selection) {
-            const auto entity =
-                current.world->entities.find(*selection);
-            if (entity != current.world->entities.end()) {
-                focus = lumen::evaluatedEntityBounds(
-                    entity->second,
-                    application_.session().status().playbackTimeNs).center();
-            } else if (const auto surface = current.world->surfaces.find(*selection);
-                       surface != current.world->surfaces.end() && !surface->second.vertices.empty()) {
-                focus = lumen::boundsForVertices(surface->second.vertices).center();
-            }
-        }
-        if (!focus) return;
-        lumen::EditorCamera camera = application_.session().camera();
-        camera.position =
-            *focus - lumen::cameraBasis(camera).forward * 5.0;
-        application_.session().setCamera(camera);
-        application_.invalidateRenderFrame();
+        application_.session().frameSelection(viewportAspectRatio());
     }
 
     void extrudeSelectedFace() {
@@ -7194,7 +7212,16 @@ private:
                 : std::optional<std::string>{id});
             application_.invalidateRenderFrame();
         }
-        if (!application_.readOnly() && ImGui::BeginPopupContextItem()) {
+        if (ImGui::BeginPopupContextItem()) {
+            if (ImGui::MenuItem("Frame object")) {
+                application_.session().setSelection(id);
+                focusSelection();
+            }
+            if (application_.readOnly()) {
+                ImGui::EndPopup();
+                return;
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem(hidden ? "Show" : "Hide")) {
                 application_.session().setObjectHidden(id, !hidden);
                 application_.invalidateRenderFrame();
@@ -7358,11 +7385,8 @@ private:
     }
 
     void openExplorerMatch(const ExplorerMatch& match) {
-        if (match.kind == ExplorerKind::Object) {
-            application_.session().setSelection(match.id);
-            focusSelection();
-        } else {
-            application_.session().setSelection(std::nullopt);
+        application_.session().focusExplorerItem(match.kind, match.id, viewportAspectRatio());
+        if (match.kind != ExplorerKind::Object) {
             revealInInspector_ = match;
             showInspector_ = true;
         }
@@ -7510,7 +7534,19 @@ private:
                 if (ImGui::IsItemClicked()) {
                     selectedCollection_ = path;
                 }
-                if (!readOnly && ImGui::BeginPopupContextItem()) {
+                if (ImGui::BeginPopupContextItem()) {
+                    if (ImGui::MenuItem("Frame collection")) {
+                        application_.session().frameLayout(viewportAspectRatio(), path);
+                    }
+                    ImGui::BeginDisabled(readOnly);
+                    for (const bool hide : {true, false}) {
+                        if (ImGui::MenuItem(hide ? "Hide collection" : "Show collection")) {
+                            if (snapStage_ != SnapStage::Inactive) cancelSnap();
+                            cancelViewportInteraction();
+                            application_.session().setCollectionHidden(path, hide);
+                        }
+                    }
+                    ImGui::Separator();
                     if (ImGui::MenuItem("New nested collection")) {
                         selectedCollection_ = path;
                         beginCollectionPrompt(
@@ -7532,6 +7568,7 @@ private:
                             path);
                         application_.invalidateRenderFrame();
                     }
+                    ImGui::EndDisabled();
                     ImGui::EndPopup();
                 }
                 if (open) {
@@ -7667,9 +7704,7 @@ private:
                         ImGuiSelectableFlags_SpanAllColumns)) {
                     selectedPathKeyframeIndex_ = index;
                     pathEditDraft_.reset();
-                    application_.session().pauseSimulation();
-                    application_.session().seekSimulation(keyframe.atNs);
-                    application_.invalidateRenderFrame();
+                    seekKeyframe(keyframe.atNs);
                 }
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip(
@@ -8626,6 +8661,8 @@ private:
         line("1-8 tools  |  ` view mode");
         line("WASD + QE fly  |  Shift/Ctrl speed");
         line("MMB look  |  wheel FOV  |  P play/pause");
+        line("F frame selection  |  Home frame all  |  Alt+Left previous view");
+        line("Comma / period: previous / next keyframe");
         const lumen::EditorStatus& status =
             application_.session().status();
         switch (status.tool) {
@@ -8644,7 +8681,7 @@ private:
             }
             line("LMB pick/toggle  |  Alt+LMB select through");
             line("F1-F4 object/vertex/edge/face");
-            line("G/R/Alt+S move/rotate/scale  |  F focus");
+            line("G/R/Alt+S move/rotate/scale");
             if (!status.selectedVertexRefs.empty()) {
                 ImGui::TextDisabled(
                     "Drag X/Y/Z: %s",
@@ -8707,6 +8744,7 @@ private:
         const bool readOnly = application_.readOnly();
         if (status.selection) {
             ImGui::TextWrapped("%s", status.selection->c_str());
+            if (ImGui::Button("Focus (F)")) focusSelection();
         } else if (!application_.managed() && status.tool == lumen::EditorTool::Select) {
             refreshOutlinerCache(application_.snapshot());
             const auto& zones = application_.renderFrame().lightZoneStates;
@@ -8817,16 +8855,9 @@ private:
                 }
             }
         }
-        if (status.selection) {
-            if (status.selectionMode
-                    == lumen::EditorSelectionMode::Face
-                && status.selectedElement) {
-                if (ImGui::Button("Extrude Face +0.5m (X)")) {
-                    extrudeSelectedFace();
-                }
-                ImGui::SameLine();
-            }
-            if (ImGui::Button("Focus (F)")) focusSelection();
+        if (status.selection && status.selectionMode == lumen::EditorSelectionMode::Face
+            && status.selectedElement && ImGui::Button("Extrude Face +0.5m (X)")) {
+            extrudeSelectedFace();
         }
         if (status.tool == lumen::EditorTool::Add) {
             ImGui::SeparatorText("Primitive");
@@ -9883,6 +9914,25 @@ private:
         }
     }
 
+    [[nodiscard]] std::optional<std::int64_t> adjacentKeyframe(bool next) const {
+        const auto& keys = outlinerCache_.keyframes;
+        const auto at = application_.session().status().playbackTimeNs;
+        auto key = next ? keys.upper_bound(at) : keys.lower_bound(at);
+        if (!next) {
+            if (key == keys.begin()) return std::nullopt;
+            --key;
+        }
+        if (key == keys.end()) return std::nullopt;
+        return *key;
+    }
+
+    void seekKeyframe(std::int64_t at) {
+        auto& editor = application_.session();
+        editor.pauseSimulation();
+        editor.seekSimulation(at);
+        application_.invalidateRenderFrame();
+    }
+
     void drawTimeline() {
         ImGui::SetNextWindowSize(
             ImVec2(800.0F * dpiScale_, 144.0F * dpiScale_),
@@ -9899,19 +9949,25 @@ private:
             ImGui::End();
             return;
         }
-        const float width = ImGui::GetContentRegionAvail().x;
+        const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+        const auto fits = [right](float width) {
+            return ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + width <= right;
+        };
+        const auto buttonWidth = [](const char* label) {
+            return ImGui::CalcTextSize(label).x + 2 * ImGui::GetStyle().FramePadding.x;
+        };
         if (ui::primaryButton(status.simulationPlaying ? "Pause" : "Play")) {
             editor.handleKey("P");
             application_.invalidateRenderFrame();
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Play or pause  [P]");
-        ImGui::SameLine();
+        if (fits(buttonWidth("Reset"))) ImGui::SameLine();
         if (ImGui::Button("Reset")) {
             editor.resetSimulation();
             application_.invalidateRenderFrame();
         }
         for (const int direction : {-1, 1}) {
-            ImGui::SameLine();
+            if (fits(buttonWidth(">"))) ImGui::SameLine();
             if (ImGui::Button(direction == -1 ? "<" : ">")) {
                 editor.pauseSimulation();
                 editor.stepSimulation(direction * lumen::TimelineTransport::kStepNs);
@@ -9921,7 +9977,21 @@ private:
                 ImGui::SetTooltip(direction == -1 ? "Previous frame" : "Next frame");
             }
         }
-        if (width > 300.0F * dpiScale_) ImGui::SameLine();
+        if (fits(buttonWidth("Prev key") + ImGui::GetStyle().ItemSpacing.x + buttonWidth("Next key"))) {
+            ImGui::SameLine();
+        }
+        for (const bool next : {false, true}) {
+            if (next && fits(buttonWidth("Next key"))) ImGui::SameLine();
+            const auto target = adjacentKeyframe(next);
+            ImGui::BeginDisabled(!target);
+            if (ImGui::Button(next ? "Next key" : "Prev key") && target) seekKeyframe(*target);
+            ImGui::EndDisabled();
+            if (target && ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s at %.3f s", next ? "Next keyframe [.]"
+                    : "Previous keyframe [,]", static_cast<double>(*target) / 1.0e9);
+            }
+        }
+        if (fits(84.0F * dpiScale_)) ImGui::SameLine();
         constexpr std::array<const char*, 5> rates{
             "0.25x", "0.5x", "1x", "2x", "4x",
         };
@@ -9930,11 +10000,11 @@ private:
         if (ImGui::Combo("##rate", &rate, rates.data(), static_cast<int>(rates.size()))) {
             editor.setSimulationRate(static_cast<lumen::TimelineRate>(rate));
         }
-        if (width > 405.0F * dpiScale_) ImGui::SameLine();
+        if (fits(105.0F * dpiScale_)) ImGui::SameLine();
         ImGui::TextColored(
             ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "  %.3f s",
             static_cast<double>(status.playbackTimeNs) / 1.0e9);
-        if (width > 740.0F * dpiScale_) {
+        if (fits(260.0F * dpiScale_)) {
             ImGui::SameLine();
             ImGui::TextDisabled(" /  %.3f s    %zu %s%s",
                 static_cast<double>(status.playbackDurationNs) / 1.0e9,
@@ -10690,7 +10760,69 @@ private:
         return false;
     }
 
+    [[nodiscard]] bool checkNavigationShortcuts() {
+        auto& editor = application_.session();
+        const auto start = editor.camera().position;
+        application_.addSampleWalk();
+        const auto original = application_.snapshot();
+        const auto& status = editor.status();
+        if (!presentSmokeUi(false) || !viewportVisible_ || status.playbackDurationNs <= 0) return false;
+        viewportFocused_ = false;
+        handleShortcut(SDLK_HOME, SDL_KMOD_NONE);
+        handleShortcut(SDLK_PERIOD, SDL_KMOD_NONE);
+        viewportFocused_ = true;
+        auto& io = ImGui::GetIO();
+        io.WantTextInput = true;
+        handleShortcut(SDLK_HOME, SDL_KMOD_NONE);
+        handleShortcut(SDLK_PERIOD, SDL_KMOD_NONE);
+        io.WantTextInput = false;
+        if (editor.camera().position != start || status.playbackTimeNs != 0) return false;
+        handleShortcut(SDLK_HOME, SDL_KMOD_NONE);
+        if (editor.camera().position == start) return false;
+        handleShortcut(SDLK_LEFT, SDL_KMOD_ALT);
+        if (editor.camera().position != start) return false;
+        editor.playSimulation();
+        handleShortcut(SDLK_PERIOD, SDL_KMOD_NONE);
+        if (status.simulationPlaying || status.playbackTimeNs != 2'000'000'000LL) return false;
+        handleShortcut(SDLK_PERIOD, SDL_KMOD_NONE);
+        if (status.playbackTimeNs != 7'000'000'000LL) return false;
+        editor.seekSimulation(7'000'000'001LL);
+        handleShortcut(SDLK_COMMA, SDL_KMOD_NONE);
+        if (status.playbackTimeNs != 7'000'000'000LL) return false;
+        editor.seekSimulation(status.playbackDurationNs);
+        handleShortcut(SDLK_PERIOD, SDL_KMOD_NONE);
+        if (status.playbackTimeNs != status.playbackDurationNs) return false;
+        editor.resetSimulation();
+        handleShortcut(SDLK_COMMA, SDL_KMOD_NONE);
+        if (status.playbackTimeNs != 0 || application_.snapshot().world != original.world) return false;
+        application_.undo();
+        handleShortcut(SDLK_PERIOD, SDL_KMOD_NONE);
+        return !application_.dirty() && status.playbackTimeNs == 0 && !adjacentKeyframe(true);
+    }
+
+    [[nodiscard]] bool checkSnapHistory() {
+        auto& editor = application_.session();
+        const auto original = application_.snapshot();
+        editor.setObjectHidden("detected-person", true);
+        application_.undo();
+        editor.selectEntityElement("detected-person", lumen::EditorSelectionMode::Vertex, 0);
+        beginSnap();
+        if (snapStage_ != SnapStage::PickFrom || !editor.status().snapSelectionStored) return false;
+        application_.redo();
+        if (!presentSmokeUi(false) || snapStage_ != SnapStage::Inactive
+            || editor.status().snapSelectionStored || editor.status().selection) return false;
+        application_.undo();
+        return application_.snapshot().world == original.world && !application_.dirty();
+    }
+
     [[nodiscard]] bool runSmokeTest() {
+        beginUiFrame();
+        const bool searchPassed = lumen::DesktopWorkspace::checkSearch();
+        ImGui::EndFrame();
+        if (!searchPassed) {
+            std::fputs("Workspace search failed to follow the current property and readings\n", stderr);
+            return false;
+        }
         if (!lumen::DesktopWorkspace::checkFormRecovery()) {
             std::fputs("Workspace retry lost input or retained another session's fields\n", stderr);
             return false;
@@ -10977,7 +11109,7 @@ private:
             const auto camera = application_.session().camera();
             lumen::SurfacePrimitive surface;
             surface.id = "search-panel";
-            surface.vertices = {{1, 0, 0}, {3, 0, 0}, {3, 2, 0}, {1, 2, 0}};
+            surface.vertices = {{-18, 0, 0}, {22, 0, 0}, {22, 2, 0}, {-18, 2, 0}};
             surface.normal = {0, 0, 1};
             lumen::Zone zone;
             zone.id = "search-zone";
@@ -10987,8 +11119,15 @@ private:
             findObjects(edited, surface.id);
             if (!singleMatch(ExplorerKind::Object, surface.id)) return false;
             openExplorerMatch(outlinerCache_.matches.front());
-            const auto center = application_.session().camera().position + lumen::cameraBasis(camera).forward * 5.0;
-            if (lumen::length(center - lumen::Vec3{2, 1, 0}) > 1e-6) return false;
+            const auto focused = application_.session().camera();
+            const auto center = lumen::Vec3{2, 1, 0} - focused.position;
+            if (lumen::dot(lumen::normalized(center), lumen::cameraBasis(camera).forward) < 0.999999
+                || lumen::clipPolygonToCameraFrustum(focused,
+                    static_cast<double>(application_.viewportWidth()) / application_.viewportHeight(),
+                    surface.vertices) != surface.vertices) {
+                std::fputs("Object search did not center and frame the full surface\n", stderr);
+                return false;
+            }
             findObjects(edited, zone.id);
             if (!singleMatch(ExplorerKind::Zone, zone.id)) return false;
             showInspector_ = false;
@@ -10998,6 +11137,15 @@ private:
             application_.session().setCamera(camera);
             application_.undo();
             if (application_.dirty()) return false;
+            if (!checkNavigationShortcuts()) {
+                std::fputs("Viewport framing or keyframe shortcuts changed focus, playback or history\n", stderr);
+                return false;
+            }
+            if (!checkSnapHistory()) {
+                std::fputs("Redoing Hide failed to retire the snap prompt and hidden selection\n", stderr);
+                return false;
+            }
+            newLocalLayout();
         }
         visitedLocalLayout_ = true;
         // Exercise both background paths even on compositors that ignore a

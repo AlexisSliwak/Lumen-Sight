@@ -30,10 +30,16 @@ interface CommandEnvelope {
   };
 }
 
+interface PendingSnapshot {
+  readonly timer: NodeJS.Timeout;
+  uploadedWorld?: Pick<EdgeHome, 'worldRevision' | 'eventSequence'>;
+}
+
 export class EdgeCommandRouter {
   readonly #cloud: CloudLink;
-  readonly #snapshotPending = new Map<string, NodeJS.Timeout>();
+  readonly #snapshotPending = new Map<string, PendingSnapshot>();
   readonly #snapshotDirty = new Set<string>();
+  readonly #snapshotTimedOut = new Set<string>();
   readonly #runtime: EdgeRuntime;
   readonly #store: EdgeStore;
   readonly #worldCache: WorldCache | undefined;
@@ -65,7 +71,9 @@ export class EdgeCommandRouter {
       this.#runtime.setActiveLease(true);
       for (const home of message.homes ?? []) {
         const local = this.#store.home(home.home_id);
-        if (local && local.eventSequence + 1 > home.expected_sequence) {
+        if (!local || local.eventSequence + 1 < home.expected_sequence) continue;
+        if (local.eventSequence + 1 > home.expected_sequence ||
+            (!this.#snapshotPending.has(local.id) && this.#store.worldSnapshotPending(local.id, local.worldRevision))) {
           void this.#sendSnapshot(home.home_id);
         }
       }
@@ -78,15 +86,40 @@ export class EdgeCommandRouter {
     cloud.on('resync-required', (homeId: string) => {
       void this.#sendSnapshot(homeId);
     });
-    cloud.on('runtime-snapshot-ack', (homeId: string) => {
-      clearTimeout(this.#snapshotPending.get(homeId));
+    cloud.on('runtime-snapshot-ack', (homeId: string, sequence: number) => {
+      const pending = this.#snapshotPending.get(homeId);
+      if (!pending) return;
+      const uploaded = pending.uploadedWorld;
+      if (uploaded && (!Number.isSafeInteger(sequence) || sequence < uploaded.eventSequence)) return;
+      clearTimeout(pending.timer);
       this.#snapshotPending.delete(homeId);
+      if (uploaded) {
+        try {
+          if (sequence === uploaded.eventSequence) {
+            // Receipts only identify a cursor. After a timeout an older send
+            // can ACK this same cursor, so retain the retry for a new socket.
+            if (!this.#snapshotTimedOut.has(homeId)) {
+              this.#store.acknowledgeWorldSnapshot(homeId, uploaded.worldRevision);
+            }
+          } else {
+            // Newer events can overtake a chunked snapshot. The coordinator
+            // then returns its newer cursor without applying the snapshot.
+            const current = this.#store.home(homeId);
+            if (current?.worldRevision === uploaded.worldRevision && current.eventSequence >= sequence) {
+              this.#snapshotDirty.add(homeId);
+            }
+          }
+        } catch {
+          this.#cloud.emit('diagnostic', 'Unable to record the world snapshot receipt. It will retry on reconnect.');
+        }
+      }
       if (this.#snapshotDirty.delete(homeId)) void this.#sendSnapshot(homeId);
     });
     cloud.on('disconnected', () => {
-      for (const timer of this.#snapshotPending.values()) clearTimeout(timer);
+      for (const {timer} of this.#snapshotPending.values()) clearTimeout(timer);
       this.#snapshotPending.clear();
       this.#snapshotDirty.clear();
+      this.#snapshotTimedOut.clear();
     });
     cloud.on('command', (message: CommandEnvelope) => {
       void this.#command(message).catch(() =>
@@ -104,18 +137,26 @@ export class EdgeCommandRouter {
     // newer state while one snapshot is in flight, including until its ACK.
     const timer = setTimeout(() => {
       this.#snapshotPending.delete(homeId);
+      this.#snapshotTimedOut.add(homeId);
       if (this.#snapshotDirty.delete(homeId)) void this.#sendSnapshot(homeId);
     }, 31_000);
     timer.unref();
-    this.#snapshotPending.set(homeId, timer);
+    const pending: PendingSnapshot = {timer};
+    this.#snapshotPending.set(homeId, pending);
     try {
-      await this.#cloud.sendRuntimeSnapshot(this.#runtime.snapshot(homeId));
+      const snapshot = this.#runtime.snapshot(homeId);
+      // An older send may carry the same sequence and revision but predate
+      // publication. Only a send started after the upload can satisfy it.
+      if (snapshot.home.worldRevision > 0 && this.#store.worldSnapshotPending(homeId, snapshot.home.worldRevision)) {
+        pending.uploadedWorld = snapshot.home;
+      }
+      await this.#cloud.sendRuntimeSnapshot(snapshot);
     } catch {
-      if (this.#snapshotPending.get(homeId) !== timer) return;
+      if (this.#snapshotPending.get(homeId) !== pending) return;
       clearTimeout(timer);
       this.#snapshotPending.delete(homeId);
       this.#snapshotDirty.delete(homeId);
-      this.#cloud.emit('diagnostic', 'Runtime snapshot resync failed; it will retry on reconnect.');
+      this.#cloud.emit('diagnostic', 'Runtime snapshot resync failed. It will retry on reconnect.');
     }
   }
 
@@ -162,6 +203,21 @@ export class EdgeCommandRouter {
     } catch {
       this.#cloud.emit('diagnostic', 'Command receipt delivery failed. The command can be replayed.');
     }
+  }
+
+  /** Check after receipt lookup so an exact retry can replay across a world update. */
+  async #withReviewedWorld<T>(homeId: string, expected: unknown, apply: () => Promise<T>): Promise<T> {
+    if (expected === undefined) return await apply();
+    const authority = this.#runtime.authorityGeneration;
+    return await this.#store.serializeWorldMutation(homeId, async () => {
+      if (authority !== this.#runtime.authorityGeneration || this.#runtime.authorityReleased) {
+        throw new Error('Edge authority changed during world review.');
+      }
+      if (!Number.isSafeInteger(expected) || expected !== this.#store.home(homeId)?.worldRevision) {
+        throw new ReviewConflictError('The installed world changed. Review the property again.');
+      }
+      return await apply();
+    });
   }
 
   async #dispatch(
@@ -220,6 +276,9 @@ export class EdgeCommandRouter {
               'draft', 'shadow', 'active', 'degraded',
             ])
           : undefined;
+        if (preserveLocalWorld && synchronizedLifecycle === 'active' && localHome.lifecycle !== 'active') {
+          throw new ReviewConflictError('The installed world changed. Review the property again.');
+        }
         let activation: PreparedWorldActivation | void = undefined;
         let home: EdgeHome | undefined;
         try {
@@ -397,15 +456,21 @@ export class EdgeCommandRouter {
       );
     case 'occupancy.reconcile':
       return await this.#store.runCommand(key, homeId,
-        ['occupancy.reconcile', revision, payload], async () => {
-          const sectionId = stringValue(payload, 'section_id');
-          const count = numberValue(payload, 'count');
-          if (!Number.isSafeInteger(count) || count < 0) {
-            throw new Error('count must be a non-negative integer.');
-          }
-          await this.#runtime.reconcileOccupancy(homeId, sectionId, count);
-          return {reconciled: true, sectionId, count};
-        });
+        ['occupancy.reconcile', revision, payload], () =>
+          this.#withReviewedWorld(homeId, payload.expected_world_revision, async () => {
+            const sectionId = stringValue(payload, 'section_id');
+            const count = numberValue(payload, 'count');
+            if (!Number.isSafeInteger(count) || count < 0) {
+              throw new Error('count must be a non-negative integer.');
+            }
+            const expected = payload.expected_count;
+            if (expected !== undefined && (!Number.isSafeInteger(expected) ||
+                expected !== this.#store.sectionOccupancy(homeId, sectionId)?.count)) {
+              throw new ReviewConflictError('The section count changed. Review the count again.');
+            }
+            await this.#runtime.reconcileOccupancy(homeId, sectionId, count);
+            return {reconciled: true, sectionId, count};
+          }));
     case 'lifecycle.set': {
       const acknowledged = payload.acknowledged_local_pause_revision;
       if (acknowledged !== undefined && (typeof acknowledged !== 'number' ||
@@ -413,14 +478,15 @@ export class EdgeCommandRouter {
         throw new Error('Invalid local pause acknowledgement.');
       }
       return await this.#store.runCommand<EdgeHome>(key, homeId, ['lifecycle.set', revision, payload],
-        async record => this.#runtime.setLifecycle(
-          homeId,
-          enumValue(payload, 'lifecycle', ['draft', 'shadow', 'active', 'degraded']),
-          revision,
-          undefined,
-          {origin: 'coordinator', record,
-            ...(acknowledged === undefined ? {} : {acknowledgedLocalPauseRevision: acknowledged})},
-        ));
+        record => this.#withReviewedWorld(homeId, payload.expected_world_revision,
+          async () => this.#runtime.setLifecycle(
+            homeId,
+            enumValue(payload, 'lifecycle', ['draft', 'shadow', 'active', 'degraded']),
+            revision,
+            undefined,
+            {origin: 'coordinator', record,
+              ...(acknowledged === undefined ? {} : {acknowledgedLocalPauseRevision: acknowledged})},
+          )));
     }
     default:
       throw new Error(`Unsupported edge command: ${envelope.command.action}`);
@@ -458,6 +524,7 @@ function commandReceipt(action: string, value: unknown): Record<string, unknown>
 }
 
 function publicError(error: unknown): string {
+  if (error instanceof ReviewConflictError) return error.message;
   if (error instanceof ActivationReadinessError || error instanceof LightTopologyError ||
       error instanceof IdempotencyConflictError || error instanceof LocalPairingRequiredError) return error.message;
   if (errorCode(error) === 'revision_conflict') return 'Configuration revision conflict.';
@@ -465,8 +532,10 @@ function publicError(error: unknown): string {
 }
 
 class LocalPairingRequiredError extends Error {}
+class ReviewConflictError extends Error {}
 
 function errorCode(error: unknown): string {
+  if (error instanceof ReviewConflictError) return 'revision_conflict';
   if (error instanceof IdempotencyConflictError) return 'idempotency_conflict';
   if (error instanceof LocalPairingRequiredError) return 'local_pairing_required';
   if (error instanceof Error && /revision conflict/iu.test(error.message)) {

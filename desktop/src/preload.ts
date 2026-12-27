@@ -27,7 +27,10 @@ const lumen: Dashboard = {
   frame: (home, camera) => invoke('frame', home, camera),
   pause: (home, revision, edgeId) => invoke('pause', home, revision, edgeId),
   restore: (home, revision, digest) => invoke('restore', home, revision, digest),
-  inspect: provider => invoke('inspect', provider),
+  inspect: provider => {
+    if (provider !== 'local' && provider !== 'railway') return Promise.reject(new Error('Unknown service provider.'));
+    return invoke(provider === 'local' ? 'inspect-local' : 'inspect-railway');
+  },
   operate: (...args) => invoke('operate', ...args),
   connectRailway: token => invoke('railway', token),
   forgetRailway: () => invoke('forget'),

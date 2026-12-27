@@ -19,6 +19,7 @@ import type {
 import {parseAccount, parseAuthenticatorReplaced, parseAuthenticatorReplacement, parseAuthenticatorReplacementStatus,
   parseAuthenticatorSetup, personalExport, type AccountOverview} from '../../shared/account.js';
 import {parseOccupancyReceipt} from '../../shared/occupancy.js';
+import {activationExamples} from '../../shared/activation.js';
 import {observeFreshness} from './live-freshness.js';
 import {decodePlan, decodeSight, type RoomPlan, type SightReport} from './room-plan.js';
 import {performance} from 'node:perf_hooks';
@@ -42,6 +43,8 @@ const API_PREFIX = '/api/v2';
 const unconfirmedLogout = ' Server sign-out was not confirmed. Check Active sessions in Account details.';
 
 type SignedInSession = CliSession & {readonly tokens: AuthTokens};
+export type CountReview = {readonly worldRevision: number; readonly count: number};
+type CountReceipt = OccupancyReconciliationReceipt & {readonly cleanupWarning?: string};
 
 // Compare the actual profile under the file lock, even if another window
 // changed servers. Pending approvals must never retain its credentials.
@@ -211,6 +214,7 @@ export interface ManagedHomeClient {
     lifecycle: 'shadow' | 'active',
     homeId?: string,
     reviewedRevision?: number,
+    reviewedWorldRevision?: number,
   ): Promise<HomeSummary>;
   selectHome(homeId: string): Promise<HomeSummary>;
   selectedHome(explicit?: string): Promise<string>;
@@ -300,7 +304,8 @@ export interface ManagedHomeClient {
   clearOccupancy(
     sectionId: string,
     homeId?: string,
-  ): Promise<OccupancyReconciliationReceipt>;
+    review?: CountReview,
+  ): Promise<CountReceipt>;
 }
 
 interface RequestOptions {
@@ -1158,27 +1163,36 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     return this.#postWithReceipt('/homes', input, (home: RuntimeSnapshot) => {
       if (!home?.homeId) throw new Error('Property creation returned an incomplete receipt. Retry the same name.');
       return home;
-    }, [input.householdId ?? null, input.name], home => home.homeId);
+    }, {propertyIntent: [input.householdId ?? null, input.name], selectedHome: home => home.homeId});
   }
 
   async #postWithReceipt<Payload, Receipt>(
     path: string, body: unknown, read: (response: Payload, key: string) => Receipt,
-    // Keep outstanding creation requests from earlier versions retryable.
-    propertyIntent?: readonly [string | null, string],
-    selectedHome?: (receipt: Receipt) => string,
+    reservation?: 'section' | {
+      propertyIntent: readonly [string | null, string];
+      selectedHome: (receipt: Receipt) => string;
+    },
+    withCleanupWarning?: (receipt: Receipt) => Receipt,
   ): Promise<Receipt> {
-    const bucket = propertyIntent ? 'pendingHomeCreations' : 'pendingMutations';
+    const creation = typeof reservation === 'object' ? reservation : undefined;
+    const bucket = creation ? 'pendingHomeCreations'
+      : reservation === 'section' ? 'pendingCountReviews' : 'pendingMutations';
     const starting = await this.#session();
     if (!starting.tokens) throw new ControlPlaneError(401, 'signed_out', 'Sign in to LumenSight first.');
-    const intent = createHash('sha256').update(JSON.stringify(
-      propertyIntent ?? [starting.authGeneration, path, body])).digest('hex');
+    // Scope reviewed counts by account, home and section. Keep legacy requests retryable.
+    const scope = reservation === 'section'
+      ? createHash('sha256').update(JSON.stringify([starting.authGeneration, path])).digest('hex') : '';
+    const intent = scope + createHash('sha256').update(JSON.stringify(
+      creation?.propertyIntent ?? [starting.authGeneration, path, body])).digest('hex');
     // Reserve under the cross-process session lock before any network I/O.
     // Persist only the digest and UUID, never the invitation or form values.
     const reserved = await this.#updateSession(current => {
       assertSessionIdentity(current, starting);
       const pending = {...current[bucket]};
-      if (!pending[intent] && Object.keys(pending).length >= 32) {
-        throw new Error(propertyIntent
+      const size = creation ? Object.keys(pending).length :
+        Object.keys(current.pendingMutations ?? {}).length + Object.keys(current.pendingCountReviews ?? {}).length;
+      if (!pending[intent] && size >= 32) {
+        throw new Error(creation
           ? 'Too many unresolved property requests. Retry one of the original names first.'
           : 'Too many unconfirmed requests. Retry a previous correction or invitation first.');
       }
@@ -1187,10 +1201,16 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     });
     const key = reserved[bucket]?.[intent];
     if (!key) throw new Error('Could not reserve the request.');
-    const finish = (created?: string) => this.#updateSession(current => {
+    const finish = (confirmed: boolean, created?: string) => this.#updateSession(current => {
       assertSessionIdentity(current, starting);
       if (current[bucket]?.[intent] !== key) return current;
       const pending = {...current[bucket]};
+      // Only an accepted correction supersedes older reviews. Preserve a newer
+      // in-flight request even if this receipt was delayed.
+      if (confirmed && scope) for (const previous of Object.keys(pending)) {
+        if (previous === intent) break;
+        if (previous.startsWith(scope)) delete pending[previous];
+      }
       delete pending[intent];
       return {...current, [bucket]: pending, ...(created ? {selectedHomeId: created} : {})};
     });
@@ -1203,10 +1223,21 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       if (error instanceof ControlPlaneError && error.code !== 'invalid_response' &&
           ([400, 403, 404, 422].includes(error.statusCode) || error.code === 'invalid_invitation' ||
             (error.statusCode === 410 && error.code === 'invitation_removed') ||
-            error.code === 'edge_required')) await finish();
+            error.code === 'edge_required' || error.code === 'revision_conflict')) await finish(false);
       throw error;
     }
-    await finish(selectedHome?.(receipt));
+    try {
+      await finish(true, creation?.selectedHome(receipt));
+    } catch (error) {
+      if (!withCleanupWarning || error instanceof ControlPlaneError) throw error;
+      // Cleanup can fail before the locked identity check. Never expose the
+      // previous account's receipt to a replacement login.
+      const current = await this.#session().catch(() => {
+        throw new UnreadableSessionError('Request accepted. Unlock secure storage to verify the account and clear the local retry key.');
+      });
+      assertSessionIdentity(current, starting);
+      return withCleanupWarning(receipt);
+    }
     return receipt;
   }
 
@@ -1214,6 +1245,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     lifecycle: 'shadow' | 'active',
     homeId?: string,
     reviewedRevision?: number,
+    reviewedWorldRevision?: number,
   ): Promise<HomeSummary> {
     const id = await this.selectedHome(homeId);
     const home = await this.#requireCloudHomeRole(id, 'owner');
@@ -1222,6 +1254,8 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       body: {
         lifecycle,
         expectedConfigRevision: reviewedRevision ?? home.configRevision,
+        ...(lifecycle === 'active' && reviewedWorldRevision !== undefined
+          ? {expectedWorldRevision: reviewedWorldRevision} : {}),
       },
       mutation: true,
     });
@@ -1330,7 +1364,11 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         !Array.isArray(result.blockers) || !result.blockers.every(reason => typeof reason === 'string')) {
       throw new Error('Unexpected activation readiness. Refresh this property.');
     }
-    return {...result, canActivate: (local || result.canActivate) && result.activeLease && result.blockers.length === 0};
+    const {worldRevision, configRevision, activeLease, blockers} = result;
+    const affected = activationExamples(result.affected, blockers);
+    return {homeId, worldRevision, configRevision, activeLease, blockers,
+      canActivate: (local || result.canActivate) && activeLease && blockers.length === 0,
+      ...(affected.length ? {affected} : {})};
   }
 
   async localPause(homeId: string, revision: number, edgeId: string): Promise<number | {retryRevision: number}> {
@@ -1992,10 +2030,14 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   async clearOccupancy(
     sectionId: string,
     homeId?: string,
-  ): Promise<OccupancyReconciliationReceipt> {
+    review?: CountReview,
+  ): Promise<CountReceipt> {
     const id = await this.selectedHome(homeId);
-    return this.#postWithReceipt(`/homes/${id}/occupancy/${encodeURIComponent(sectionId)}/clear`, {},
-      (result, key) => parseOccupancyReceipt(result, id, sectionId, key, 0));
+    const body = review ? {expectedWorldRevision: review.worldRevision, expectedCount: review.count} : {};
+    return this.#postWithReceipt(`/homes/${id}/occupancy/${encodeURIComponent(sectionId)}/clear`, body,
+      (result, key) => parseOccupancyReceipt(result, id, sectionId, key, 0), review ? 'section' : undefined,
+      receipt => ({...receipt, cleanupWarning:
+        'Could not clear the local retry key. Unlock secure storage. Repeating this correction may return the same receipt.'}));
   }
 }
 

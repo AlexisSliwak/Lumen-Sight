@@ -32,9 +32,14 @@ test('ONVIF bounds stalled and oversized bodies and honors cancellation', async 
   await once(server, 'listening');
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  const client = new OnvifClient(`http://127.0.0.1:${address.port}`, {username: 'user', password: 'secret'}, {requestTimeoutMilliseconds: 200});
+  const endpoint = `http://127.0.0.1:${address.port}`;
+  const credentials = {username: 'user', password: 'secret'};
+  const client = new OnvifClient(endpoint, credentials);
   try {
-    await assert.rejects(client.mediaEndpoints());
+    // Only the stalled request should race a short deadline. The size test
+    // needs to receive the entire oversized body even on a busy runner.
+    const impatient = new OnvifClient(endpoint, credentials, {requestTimeoutMilliseconds: 200});
+    await assert.rejects(impatient.mediaEndpoints(), /ONVIF request timed out/);
     mode = 'large';
     await assert.rejects(client.mediaEndpoints(), /accepted size/);
     const controller = new AbortController();

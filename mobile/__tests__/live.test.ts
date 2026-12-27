@@ -32,8 +32,52 @@ test('valid binary snapshot advances with distinct revision counters', () => {
     configRevision: 2,
   });
 });
+test('binary snapshots expose all four assigned zone transitions without inventing missing readings', () => {
+  const value = RuntimeSnapshot.fromPartial({
+    ...snapshot(),
+    zones: [1, 2, 3, 4].map((transition, index) => ({
+      homeId: 'home', zoneId: 'z' + index, transition, activationReasons: ['direct_visibility'],
+    })),
+    lights: [{homeId: 'home', lightId: 'desk', name: 'Lamp', overrideMode: 1, reported: 2,
+      zoneIds: ['z0', 'z1', 'z2', 'z3', 'missing']}],
+  });
+  const light = fromProto(value, 'home').lights[0];
+  expect(light?.zones).toEqual([
+    ...['off', 'turning_on', 'on', 'pending_off'].map((transition, index) => ({
+      id: 'z' + index, name: 'z' + index, transition, reasons: ['direct_visibility'],
+    })),
+    {id: 'missing', name: 'missing'},
+  ]);
+  const zone = value.zones[0];
+  if (!zone) throw new Error('Missing zone');
+  expect(() => fromProto({...value, zones: [{...zone, transition: 0}]}, 'home')).toThrow();
+  expect(() => fromProto({...value, zones: [{...zone, homeId: 'other'}]}, 'home')).toThrow();
+});
 test('duplicates cannot regress accepted state', () => {
   expect(acceptFrame(frame(3), current())).toBeNull();
+});
+test('live zone search labels survive only at the same revisions without reusing a reading', () => {
+  const initial = parseRuntime(runtimeWire({zones: [
+    {id: 'z', name: 'Coffee table', transition: 'on', reasons: ['direct_visibility']},
+  ]}));
+  function update(sequence: number, worldRevision = 1, configRevision = 2, observed = true) {
+    const value = RuntimeSnapshot.fromPartial({
+      ...snapshot(sequence), worldRevision, configRevision,
+      zones: observed ? [{homeId: 'home', zoneId: 'z', transition: 1}] : [],
+      lights: [{homeId: 'home', lightId: 'desk', name: 'Lamp', overrideMode: 1, reported: 2, zoneIds: ['z']}],
+    });
+    return LiveEnvelope.encode(LiveEnvelope.fromPartial({
+      homeId: 'home', sequence, payload: {$case: 'runtimeSnapshot', value},
+    })).finish();
+  }
+  const next = acceptFrame(update(4), initial);
+  if (!next) throw new Error('Missing live snapshot');
+  expect(next.lights[0]?.zones).toEqual([{id: 'z', name: 'Coffee table', transition: 'off', reasons: []}]);
+  expect(acceptFrame(update(5, 1, 2, false), next)?.lights[0]?.zones)
+    .toEqual([{id: 'z', name: 'Coffee table'}]);
+  expect(acceptFrame(update(5, 2), next)?.lights[0]?.zones[0]?.name).toBe('z');
+  expect(acceptFrame(update(5, 1, 3), next)?.lights[0]?.zones[0]?.name).toBe('z');
+  expect(fromProto(snapshot(), 'home', {...initial, homeId: 'other'}).zoneNames).toBeUndefined();
 });
 test('home mismatch and invalid enums fail closed', () => {
   expect(() => fromProto({...snapshot(), homeId: 'other'}, 'home')).toThrow();
@@ -401,6 +445,22 @@ test('binary snapshots preserve applied mode, health, cloud consent, uncertainty
     sections:[{uncertain:true,uncertainCount:0,count:3,coverageUncertain:true,coverage:'blind',inferred:false}],
     lights:[{reason:'none',entity:'light.lamp',managed:true}],
   });
+});
+
+test('binary calibration reports keep absent, floor-only and confirmed eye fits distinct', () => {
+  const message = RuntimeSnapshot.fromPartial({
+    ...snapshot(),
+    cameras: [undefined, false, true].map((eyeCalibrated, index) => ({
+      homeId: 'home', cameraId: 'camera-' + index, name: 'Camera', connection: 3, calibrated: true,
+      eyeCalibrated, calibrationStatus: index === 2 ? 'queued' : 'applied', lastFrameAtUnixMs: 1234,
+    })),
+  });
+  const encoded = LiveEnvelope.encode(LiveEnvelope.fromPartial({
+    homeId: 'home', sequence: 4, payload: {$case: 'runtimeSnapshot', value: message},
+  })).finish();
+  const cameras = acceptFrame(encoded, current())?.cameras;
+  expect(cameras?.map(camera => camera.eyeCalibrated)).toEqual([undefined, false, true]);
+  expect(cameras?.[2]?.calibration).toBe('queued');
 });
 
 test('a full snapshot may renew an unchanged cursor’s lease without replaying device state', () => {

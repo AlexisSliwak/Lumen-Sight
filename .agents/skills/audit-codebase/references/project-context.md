@@ -183,15 +183,27 @@ helper covers a bypass route.
 **Commissioning trace:** home creation in [server routes](../../../../server/app.ts)
 -> [empty seed](../../../../server/managed-world-template.ts) -> edge pairing
 -> local HA candidate attestation -> explicit fixture selection -> authored
-section/zone confirmation -> server `activationBlockers` and queued
-`lifecycle.set` -> edge runtime `setLifecycle` / `#activationBlockers` ->
+section/zone confirmation -> [server `activationReadiness`](../../../../server/activation.ts)
+and queued `lifecycle.set` -> [edge runtime](../../../../edge/runtime.ts)
+`setLifecycle` / `#activationReadiness` ->
 HA reconciliation. Read [server world inspection](../../../../server/world-configuration.ts), [edge world inspection](../../../../edge/services/world-configuration.ts),
 and their [shared record primitives](../../../../edge/managed-records.ts) alongside
 the native managed schema. The adapters validate different input boundaries.
 
 **Commissioning questions:** Can home creation accept injected fixtures or demo
 geometry? Can stale/cross-home candidate attestations or caller readiness flags
-bypass selection? Do authored fixtures and zones reference each other, with
+bypass selection? Trace [readiness examples](../../../../edge/services/activation-issues.ts)
+through [client validation](../../../../shared/activation.ts), Studio and mobile.
+Are examples bounded, scoped to the current home and revisions, free of
+binding secrets and unable to change the activation decision?
+Change the world or section count between review and submission. Check that
+a stale request queues nothing and a retry of an accepted request returns
+its original receipt. Repeat with a local world installation or changed
+count between queueing and delivery. Can a delayed event restore a deleted
+zone or section? Upload a new section after its first quiet reading. Check
+that it reappears after publication, including when a snapshot acknowledgement
+is delayed across an upload or lost during restart.
+Do authored fixtures and zones reference each other, with
 confirmed sections, camera calibration and inferred-portal coverage? Can a
 direct `home.sync` bypass the edge gate? Follow rejected activation back through
 the server's command-result handler, safety config revision, `config.changed`,
@@ -201,8 +213,10 @@ Trace shadow transitions through cancellation of pending physical retries;
 a cloud lifecycle response alone is not proof of edge mode or device state.
 
 **Commissioning evidence:** `server/tests/managed-world-template.test.ts`,
+`server/tests/edge-control.test.ts`, `edge/tests/calibration-api.test.ts` (readiness),
 `server/tests/control-plane.test.ts` (derived activation and rollback),
 `edge/tests/edge-command-router.test.ts` (active sync and rollback),
+`edge/tests/property-runtime.test.ts`, `edge/tests/world-upload-snapshot.test.ts`,
 `edge/tests/runtime-races.test.ts` and both world-configuration test suites.
 Use mismatched authored/catalog fixtures and delayed command results in isolated
 fixtures. Assert empty revision-zero world, rejected invalid activation,

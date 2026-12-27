@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {localCommand, privateServices, Railway, verifyTarget} from '../src/service-model.ts';
+import {
+  dockerLogCommand, inspected, inspectionFailed, matchesService, serviceCondition, servicesIn,
+} from '../src/service-inspection.ts';
 
 const dockerRow = {Service:'coordinator', State:'running', Health:'healthy', ID:'one', CreatedAt:'2026-01-01'};
 const stack = rows => privateServices(rows, 'machine/engine', false, false);
@@ -16,6 +19,103 @@ test('Compose array and streaming output preserve health and keep setup gated', 
   assert.throws(() => stack(JSON.stringify([dockerRow,dockerRow])), /more than one/);
   assert.throws(() => stack('{ "Service": 42 }'));
   assert.throws(() => stack('malformed'));
+});
+test('a broken Docker response never echoes private container output', () => {
+  for (const output of ['private-command --secret', '[private-command', JSON.stringify(dockerRow) + '\nprivate-command']) {
+    assert.throws(() => stack(output), error => /Docker Compose/.test(error.message) &&
+      !error.message.includes('private-command'));
+  }
+});
+test('review and search distinguish missing checks, optional setup and provider-specific IDs', () => {
+  const list = stack(JSON.stringify([dockerRow, {...dockerRow, Service:'redis', Health:'starting'},
+    {...dockerRow, Service:'minio', Health:''}, {...dockerRow, Service:'postgres', Health:'unhealthy'}]));
+  const items = servicesIn(list);
+  const conditions = Object.fromEntries(items.map(item => [item.id, serviceCondition('local', item)]));
+  assert.deepEqual(conditions, {coordinator:'healthy', gateway:'review', postgres:'review', redis:'review',
+    minio:'review', edge:'optional', worker:'optional'});
+  const filtered = query => items.filter(item => matchesService(item, query)).map(item => item.id);
+  assert.deepEqual(filtered(' STARTING   redIs '), ['redis']);
+  assert.deepEqual(filtered('MINIO'), ['minio']);
+  assert.deepEqual(filtered('[invalid ?'), []);
+  assert.equal(filtered(' ').length, 7);
+  const configured = privateServices('', 'local', true, true);
+  const condition = (input, id) => serviceCondition('local', input.components.find(item => item.id === id));
+  assert.equal(condition(configured, 'edge'), 'review', 'a configured but absent controller needs attention');
+  assert.equal(condition(configured, 'worker'), 'optional', 'optional inference stays off until requested');
+  const running = JSON.stringify({...dockerRow, Service:'edge', Health:''});
+  assert.equal(condition(privateServices(running, 'local', 'pending', false), 'edge'), 'review');
+  assert.equal(condition(privateServices(running, 'local', true, false), 'edge'), 'running');
+  const railway = {...list, provider:'railway'};
+  assert.equal(servicesIn(railway).length, 8, 'stack is not a reserved ID in Railway');
+  assert.equal(serviceCondition('railway', {...items[0], status:'SUCCESS'}), 'deployed');
+  for (const status of ['SLEEPING','REMOVED','BUILDING','not deployed','unknown']) {
+    assert.equal(serviceCondition('railway', {...items[0], status}), 'review');
+  }
+});
+test('Docker log instructions target only the inspected context and a concrete container', () => {
+  for (const id of ['123456789abc','a'.repeat(64)]) {
+    const input = JSON.stringify({...dockerRow, ID:id, Command:'sensitive'});
+    const list = privateServices(input, 'desktop-linux/engine/project', false, false);
+    const current = list.components.find(item => item.id === 'coordinator');
+    assert.equal(dockerLogCommand(list, current), 'docker --context desktop-linux logs --tail 50 --timestamps ' + id);
+    assert.equal(dockerLogCommand({...list, provider:'railway'}, current), undefined);
+    assert.equal(dockerLogCommand(list, list.components[0]), undefined);
+    assert.equal(dockerLogCommand(list, list.components.find(item => item.id === 'worker')), undefined);
+    for (const identity of ['bad;cmd/project', '--host/project', 'unscoped', 'bad\nname/project', 'bad name/project']) {
+      assert.equal(dockerLogCommand({...list, identity}, current), undefined);
+    }
+    for (const revision of ['--help/',id + ';cmd/',id + '\n/',id + ' extra/','1234/','absent']) {
+      assert.equal(dockerLogCommand(list, {...current, revision}), undefined);
+    }
+  }
+});
+test('activity keeps last confirmed readings and bounded changes within one environment', () => {
+  const list = stack(JSON.stringify(dockerRow));
+  const first = inspected(undefined, list, 1);
+  const failed = inspectionFailed(first, 'sensitive upstream information', 2, 'Restart · Coordinator');
+  assert.equal(failed.list, list);
+  assert.equal(failed.checkedAt, 1);
+  assert.doesNotMatch(JSON.stringify(failed.activity), /sensitive|machine|engine/);
+  const accepted = inspectionFailed(first, 'Restart was accepted, but the status check failed. Refresh Services.',
+    2, 'Restart · Coordinator');
+  assert.match(accepted.activity[0].detail, /Accepted.*Status check failed/);
+  assert.doesNotMatch(failed.activity[0].detail, /accepted/i);
+  const cancelled = inspectionFailed(first, 'Service change cancelled.', 2, 'Restart · Coordinator');
+  assert.equal(cancelled.list, list);
+  assert.equal(cancelled.checkedAt, first.checkedAt);
+  assert.equal(cancelled.error, '', 'explicit cancellation does not require a repair or retry');
+  assert.match(cancelled.outcome, /cancelled/);
+  assert.match(cancelled.activity[0].detail, /No change was sent/);
+  assert.ok(inspectionFailed(first, 'The connection was cancelled.', 2, 'Restart · Coordinator').error);
+  const updated = stack(JSON.stringify({...dockerRow, Health:'unhealthy'}));
+  let current = inspected(failed, updated, 3);
+  assert.equal(current.checkedAt, 3);
+  assert.equal(current.error, '');
+  assert.match(current.activity[0].detail, /Coordinator.*healthy → running · unhealthy/);
+  current = inspected(current, updated, 4, 'Restart · Coordinator');
+  assert.match(current.outcome, /accepted/);
+  assert.match(current.activity[0].detail, /No changes/);
+  for (let i = 5; i <= 40; i++) current = inspected(current, updated, i);
+  assert.equal(current.activity.length, 20);
+  assert.equal(current.activity.at(-1).at, 21);
+  const other = inspected(current, {...updated, identity:'other'}, 41);
+  assert.equal(other.activity.length, 1);
+  const remote = inspected(other, {...updated, provider:'railway', identity:'other'}, 42);
+  assert.equal(remote.activity.length, 1, 'provider changes cannot mix actions');
+  assert.equal(inspected(remote, {...remote.list, connected:false, components:[]}, 43).activity.length, 0);
+});
+test('deployment changes with the same status and disappearing services remain visible in the log', async () => {
+  const list = await connection('SUCCESS').railway.inspect();
+  const first = inspected(undefined, list, 10);
+  const next = inspected(first, {...list, components: [{...list.components[0], revision:'replacement'}]}, 11);
+  assert.match(next.activity[0].detail, /new deployment/);
+  const empty = inspected(next, {...list, components: []}, 12);
+  assert.match(empty.activity[0].detail, /no longer listed/);
+  assert.doesNotMatch(JSON.stringify(empty.activity), /session-only-token|deployment-v1|replacement|project-env/);
+  const many = inspected(empty, {...list, components: Array.from({length: 100}, (_, i) =>
+    ({...list.components[0], id:String(i), name:'API ' + i}))}, 13);
+  assert.equal(many.activity[0].detail.split('\n').length, 4);
+  assert.match(many.activity[0].detail, /\+97 more/);
 });
 test('an approval cannot move between environments, drifted services or operations', () => {
   const list = stack(JSON.stringify(dockerRow));
@@ -89,6 +189,19 @@ test('provider failures never expose upstream secrets or silently acknowledge a 
   await assert.rejects(connection('',()=>new Response('no',{status:401})).railway.inspect(), /unavailable/);
   await assert.rejects(connection('',()=>new Response('x'.repeat(1048577))).railway.inspect(), /too large/);
   await assert.rejects(connection('',()=>Response.json({data:{deploymentStop:false}})).railway.operate('edge','stop'), /acknowledge/);
+});
+
+test('interrupted Railway replies are safe to display and duplicate service IDs block inspection', async () => {
+  const interrupted = connection('', () => new Response(new ReadableStream({
+    start(controller) { controller.error(new Error('private stream details')); },
+  }))).railway;
+  await assert.rejects(interrupted.inspect(), error => /Railway/.test(error.message) &&
+    !error.message.includes('private stream details'));
+  const duplicate = connection('', n => Response.json({data: n === 1
+    ? {projectToken: {projectId:'project', environmentId:'environ'}}
+    : {environment: {id:'environ', name:'Production', serviceInstances: {edges:['A','B'].map(serviceName =>
+      ({node: {id:'duplicate', serviceName, latestDeployment:null}}))}}}})).railway;
+  await assert.rejects(duplicate.inspect(), /duplicate/i);
 });
 
 test('disconnecting Railway retires pending reads and prevents further use of a forgotten token', async () => {

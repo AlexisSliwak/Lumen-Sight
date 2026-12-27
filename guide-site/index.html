@@ -57,7 +57,7 @@
           <a href="#library">Reference</a>
         </nav>
         <div class="utilities">
-          <button class="search-launch" data-search aria-label="Search guide" aria-haspopup="dialog"><svg aria-hidden="true" class="icon"><use href="#i-search"/></svg><span>Search guide</span><kbd>/</kbd></button>
+          <button class="search-launch" data-search aria-label="Search guide" aria-keyshortcuts="/ Control+k Meta+k" aria-haspopup="dialog"><svg aria-hidden="true" class="icon"><use href="#i-search"/></svg><span>Search guide</span><kbd>/</kbd></button>
           <button class="settings-launch" data-settings aria-label="Guide settings" aria-haspopup="dialog" title="Guide settings"><svg aria-hidden="true" class="icon"><use href="#i-settings"/></svg></button>
           <button class="menu-launch" data-menu aria-label="Browse chapters" aria-haspopup="dialog"><svg aria-hidden="true" class="icon"><use href="#i-menu"/></svg></button>
         </div>
@@ -101,7 +101,7 @@
               <button data-later>Later</button>
             </div>
           </div>
-          <details><summary>What’s new in this guide</summary><p data-running-notes>Choose a setup, resume any step and move checklists between browsers. Follow Studio setup, map rooms from your phone and recover interrupted work. The interactive editor tour and simulations work offline.</p></details>
+          <details><summary>What’s new in this guide</summary><p data-running-notes>Search for an instruction, keyboard shortcut or runnable example. Use In this chapter to jump to a topic and bookmark it. Choose a setup, resume any step and move checklists between browsers. Follow Studio setup, map rooms from your phone and recover interrupted work. The interactive editor tour and simulations work offline.</p></details>
         </section>
         <section aria-labelledby="progress-title">
           <h3 id="progress-title">Setup progress</h3>
@@ -127,11 +127,12 @@
       <div class="finder-bar">
         <svg aria-hidden="true" class="icon"><use href="#i-search"/></svg>
         <label id="search-title" class="sr-only" for="query">Search the guide</label>
-        <input id="query" type="search" autocomplete="off" placeholder="Search topics, commands, and shortcuts">
-        <button data-close aria-label="Close search"><svg aria-hidden="true" class="icon"><use href="#i-close"/></svg></button>
+        <input id="query" type="search" autocomplete="off" maxlength="180" aria-describedby="finder-help" placeholder="Search topics, commands, and shortcuts">
+        <button data-close aria-label="Close search">Close</button>
       </div>
       <p class="finder-label" role="status"></p>
       <nav class="finder-results" aria-label="Search results"></nav>
+      <p id="finder-help"><span><kbd>↑</kbd> <kbd>↓</kbd> Move</span><span><kbd>Enter</kbd> Open</span><span><kbd>Esc</kbd> Close</span></p>
     </dialog>
 
     <main id="main" tabindex="-1">
@@ -150,9 +151,9 @@
             <div class="model">
               <img src="apartment.webp" alt="Cutaway of a one-bedroom apartment with lit living, kitchen, and sleeping areas" width="1536" height="1024" fetchpriority="high">
               <div class="hotspots">
-                <a class="pin zone" href="#managed" aria-label="Light zone guide"><svg aria-hidden="true" class="icon"><use href="#i-bulb"/></svg><span>Light zone</span></a>
+                <a class="pin zone" href="#managed-lights" aria-label="Light zone guide"><svg aria-hidden="true" class="icon"><use href="#i-bulb"/></svg><span>Light zone</span></a>
                 <a class="pin door" href="#world-model" aria-label="Explore the world model"><svg aria-hidden="true" class="icon"><use href="#i-cube"/></svg><span>World model</span></a>
-                <a class="pin route" href="#simulation" aria-label="Simulate a person path"><svg aria-hidden="true" class="icon"><use href="#i-path"/></svg><span>Person path</span></a>
+                <a class="pin route" href="#scenario-tab-path" aria-label="Simulate a person path"><svg aria-hidden="true" class="icon"><use href="#i-path"/></svg><span>Person path</span></a>
               </div>
               <canvas class="world-webgl" data-world-canvas aria-label="Three-dimensional property model with authored, reconstructed, and dynamic geometry" hidden></canvas>
             </div>
@@ -270,7 +271,7 @@ cmake --version         # 3.22+ editor</code></div>
                 <div class="code-block run-command"><button class="copy" data-copy="bash ./scripts/activate.sh" aria-label="Copy Studio build and launch command">Copy</button><code>bash ./scripts/activate.sh</code></div>
                 <p class="panel-copy">Open <b>Application → Operator guide</b> for the built-in guide. For a separate preview, use a second terminal and open the address printed after <code>LUMEN_GUIDE_READY</code>.</p>
                 <div class="code-block run-command"><button class="copy" data-copy="pnpm --dir guide-site dev" aria-label="Copy guide command">Copy</button><code>pnpm --dir guide-site dev</code></div>
-                <aside class="checkpoint"><span>Continue when</span><p>The LumenSight workspace opens. Choose <b>Light study</b> to test a sightline or <b>Model editor</b> to open a standalone layout.</p></aside>
+                <aside class="checkpoint"><span>Continue when</span><p>The LumenSight workspace opens. Open <b>Light study</b>, choose <b>Pin to compare</b> and drag the observer. In Section, compare the dashed ray with <b>Just clear</b> and <b>Just blocked</b>. Use <b>Restore pin</b> to return to the pinned scene. Choose <b>Model editor</b> for a standalone layout.</p></aside>
               </div>
               <div data-only="editor"><p class="kicker">Try the demo</p><p>Use the <a href="#editor">editor tour</a> to load the sample walk. Save a local copy to keep your changes.</p></div>
               <label class="run-done"><input type="checkbox" data-run-check="2"><span>I built the workspaces for this setup.</span></label>
@@ -289,6 +290,7 @@ cmake --version         # 3.22+ editor</code></div>
               <div class="panel-heading"><span>04 / COORDINATOR</span><h3>Choose one coordinator</h3><p>Keep the development stack on loopback. A physical phone or separate controller needs trusted HTTPS to the same coordinator.</p></div>
               <aside class="run-note" data-only="desktop"><strong>Private stack</strong><span>Choose <b>Services → This computer → Private stack → Start</b> in Studio. Have an unlocked keyring and Docker access to the matching GHCR images. Confirm five running services and a healthy gateway. The source command below is an alternative. Only one stack can use port 8787.</span></aside>
               <aside class="run-note" data-only="property"><strong>Existing Railway deployment</strong><span>Connect under <b>Services → Railway</b> with a project token scoped to the intended environment. Check the target before changing any service. Disconnect to forget the token.</span></aside>
+              <p class="context-note">Switch providers while a check runs. Filter services by name, ID or status. <b>Needs review</b> narrows the list. Open <b>Details &amp; logs</b> for log instructions and <b>Recent activity</b> for the last 20 checks and actions. Refresh stale readings before making changes.</p>
               <div class="split-commands">
                 <div data-only="desktop"><p>DEVELOPMENT STACK</p><div class="code-block run-command"><button class="copy" data-copy="docker compose -f server/docker-compose.yml up --build -d --wait&#10;docker compose -f server/docker-compose.yml ps" aria-label="Copy backend commands">Copy</button><code>docker compose -f server/docker-compose.yml up --build -d --wait
 docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, PostgreSQL, Redis, Silo object storage, bucket creation and migrations on <code>127.0.0.1:8787</code>.</small></div>
@@ -330,7 +332,7 @@ docker compose -f server/docker-compose.yml ps</code></div><small>Fastify, Postg
             </article>
 
             <article id="run-panel-6" data-run-panel="6">
-              <div class="panel-heading"><span>06 / PROPERTY</span><h3>Choose a property</h3><p>Open <b>Account → Account details</b> and confirm your email, household and role. If signed out, enter your account details and a fresh code, or select <b>Use browser</b> and approve your own device code.</p></div>
+              <div class="panel-heading"><span>06 / PROPERTY</span><h3>Choose a property</h3><p>Open <b>Account → Account details</b> and confirm your email, household and role. If signed out, enter your account details and a fresh code, or select <b>Use browser</b> and approve only a code you requested. If the reply is lost, check the app or terminal before trying again. A recovery code may already have been used.</p></div>
               <div class="ordered-actions compact">
                 <div><b>1</b><span><strong>Open Properties</strong><small>Choose <b>Open property</b> for an existing home. Check the name, role and revisions before making changes.</small></span></div>
                 <div><b>2</b><span><strong>Create a property only if needed</strong><small>Select <b>Create property</b>. Enter its name and, if you belong to several households, the household ID from Account details. A new home’s lifecycle is <code>draft</code>.</small></span></div>
@@ -413,8 +415,8 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
                 <div><b>5</b><span><strong>Compare reported and desired states</strong><small>Wait for a fresh fixture observation after every change. A queued command only records the request.</small></span></div>
               </div>
               <div class="split-commands">
-                <div><p>CAMERAS</p><p>In <b>Calibrate</b>, choose <b>Reachable</b> to check clear paths from eye height to a zone. <b>In view</b> also requires measured viewing direction.</p></div>
-                <div><p>LIGHTS</p><p>Choose <b>Manage fixture → Classify fixture</b>. Only the Owner can enable inferred outdoor occupancy. In <b>Assign zones</b>, choose matching zones and confirm whether to enable management.</p></div>
+                <div><p>CAMERAS</p><p>In <b>Calibrate</b>, check the flagged marker row and the separate floor and raised counts. A floor-only fit leaves eye height uncalibrated. Choose <b>Reachable</b> to check clear paths from eye height to a zone. <b>In view</b> also requires measured viewing direction.</p></div>
+                <div><p>LIGHTS</p><p>Choose <b>Manage fixture → Classify fixture</b>. Only the Owner can enable inferred outdoor occupancy. In <b>Assign zones</b>, filter by name or ID. Hidden selections stay checked. Clear the search and choose <b>Selected only</b> to review the assignment. Confirm whether to enable management.</p></div>
               </div>
               <aside class="run-note warning"><strong>Check the readings</strong><span>Compare each fixture’s reported state with the desired state and its last observation. Keep conflicting readings in Shadow until the cause is clear.</span></aside>
               <aside class="checkpoint"><span>CONTINUE WHEN</span><p>Every camera is online/calibrated with confirmed coverage; every managed light has authored topology and fresh actual telemetry.</p></aside>
@@ -427,13 +429,13 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
               <div data-only="property">
                 <div class="ordered-actions compact">
                 <div><b>1</b><span><strong>Verify the property in Shadow</strong><small>Confirm the applied mode and controller connection. Review the plan, rays, occupancy, fixture assignments and reported device states. Walk across a confirmed portal and compare the counts with what you see.</small></span></div>
-                <div><b>2</b><span><strong>Activate only after review</strong><small>When all readiness checks pass, the Owner chooses <b>Overview → Activate</b> in Studio. Confirm the applied mode and actual fixture feedback. If a follow-up read fails, refresh before sending another action.</small></span></div>
+                <div><b>2</b><span><strong>Activate only after review</strong><small>In <b>Overview → Automation</b>, see which checks failed on the coordinator or controller. Select a listed camera or light, fix the issue and choose <b>Check again</b>. Use <b>Refresh room</b> if revisions changed. When all checks pass, the Owner chooses <b>Overview → Activate</b> in Studio. Confirm the applied mode and actual fixture feedback. If a follow-up read fails, refresh before sending another action.</small></span></div>
                 <div><b>3</b><span><strong>Return to Shadow</strong><small>Choose <b>Request Shadow</b> and wait for confirmation. During a coordinator outage use <b>Pause locally</b> on the bound Owner desktop. Review any newer configuration before confirming again. Wait for <b>Local Shadow</b> and the confirmed revision. Recheck each light after sync. Pausing leaves individual lights and overrides in their current states.</small></span></div>
               </div>
               </div>
               <div class="frontend-grid">
-                <div><span>STUDIO</span><h4>Find a device</h4><p>Use <b>Go to</b> (<kbd>Ctrl+K</kbd> or <kbd>⌘K</kbd>) to find properties and tools. In an open property, search by name or ID for a fixture, zone, camera or occupancy section. Selecting a result opens its details without switching a light.</p></div>
-                <div data-only="property"><span>WORKSPACE</span><h4>Live status</h4><p>Check the last received snapshot and connection state. Choose <b>Issues only</b> to isolate faults and uncertain counts, then <b>Show all</b> to return. <b>Save status JSON</b> includes private property data. Keep it in a secure location.</p></div>
+                <div><span>STUDIO</span><h4>Find a device</h4><p>Use <b>Go to</b> (<kbd>Ctrl+K</kbd> or <kbd>⌘K</kbd>) to find properties and tools. In an open property, search by name or ID for a fixture, zone, camera or occupancy section. Selecting a result opens its details without switching a light. In a list, press <kbd>Ctrl+F</kbd> or <kbd>⌘F</kbd> to filter rows. <b>Lights → Overrides only</b> lists forced and external overrides. <b>Session history</b> in Overview shows recent changes to feedback, demand and overrides.</p></div>
+                <div data-only="property"><span>WORKSPACE</span><h4>Live status</h4><p>Check the connection and last snapshot. Combine <b>Issues only</b> with words from a name, ID or reading. Clear the search and choose <b>Show all</b> to return. <b>Save status JSON</b> includes all readings, even hidden ones, and private property data. Keep it in a secure location.</p></div>
                 <div data-only="property"><span>SPATIAL EDITOR</span><h4>Live 3D</h4><p>Compare the model’s world revision and live overlays with Overview.</p></div>
                 <div data-only="property"><span>MOBILE</span><h4>Same home</h4><p>Compare lifecycle, camera health, occupancy, light states and times.</p></div>
               </div>
@@ -467,19 +469,19 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
           <p>Choose one of eight release packages per channel for <b>LumenSight Desktop</b>. Studio includes the Electron workspace, native model editor, a private Node runtime and this offline guide. Operators do not need pnpm, CMake, vcpkg, or a compiler.</p>
         </div>
         <div class="steps">
-          <article class="step-card dark-card">
+          <article class="step-card dark-card" id="quickstart-package" data-topic>
             <span class="step-index">01</span>
             <p class="card-label">INSTALL</p>
             <h3>Choose a native package</h3>
             <p>Open <a href="https://github.com/AlexisSliwak/Lumen-Sight/releases" target="_blank" rel="noreferrer">GitHub Releases</a>. Match x64 or ARM64, then choose MSI on Windows, PKG on macOS, DEB on Debian or Ubuntu, or RPM on Fedora. Verify the file against <code>SHA256SUMS</code> and confirm the commit in <code>build.json</code>. Keep Nightly on a test property in Shadow.</p>
           </article>
-          <article class="step-card cyan-card">
+          <article class="step-card cyan-card" id="quickstart-layout" data-topic>
             <span class="step-index">02</span>
             <p class="card-label">OPEN</p>
             <h3>Start with a local layout</h3>
             <p>Launch LumenSight and try <b>Raise partition</b> in the isolated demo. Use <b>Light study</b> to move the observer or <b>Model editor</b> to explore the layout. If you chose the separate editor package, open LumenSight Editor from your applications menu.</p>
           </article>
-          <article class="step-card paper-card">
+          <article class="step-card paper-card" id="quickstart-diagnostics" data-topic>
             <span class="step-index">03</span>
             <p class="card-label">CHECK</p>
             <h3>Verify your installation</h3>
@@ -489,17 +491,17 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
         <div class="success-strip">
           <span class="pulse"></span>
           <div>
-            <p><strong>Read the guide offline.</strong> Choose <b>Application → Operator guide</b> in Studio or <b>Open operator guide</b> in the native Workspace. The guide opens on <code>127.0.0.1</code>. Use <b>Get local link</b> to open the address yourself. <b>Stop local guide</b> or <b>Stop guide</b> closes the server. Export progress before closing if you will use another browser, file or port.</p>
-            <details>
+            <p id="quickstart-offline" data-topic="Read the guide offline"><strong>Read the guide offline.</strong> Choose <b>Application → Operator guide</b> in Studio or <b>Open operator guide</b> in the native Workspace. The guide opens on <code>127.0.0.1</code>. Use <b>Get local link</b> to open the address yourself. <b>Stop local guide</b> or <b>Stop guide</b> closes the server. Export progress before closing if you will use another browser, file or port.</p>
+            <details id="quickstart-updates" data-topic>
               <summary>Studio and phone updates</summary>
             <p>At first launch, choose <b>Enable checks</b> to check GitHub at launch and daily while open. Studio and the phone show the channel and version on the main screen. Choose <b>View update</b> for details or dismiss that version until your next launch. <b>No thanks</b> keeps checks manual.</p>
             <p>Choose Application → Stable or Nightly → Check for updates. Read <b>What’s new</b> for the running and offered builds. Choose <b>Download installer</b>, then <b>Open installer</b> or <b>Later</b>. The verified package stays under Application. Reopen the installed channel and check the running version. A pending switch still runs the original build.</p>
-              <p>Stable is the default. Change automatic checks in Application or phone Settings. In Studio, turn on Automatic downloads separately. Use Cancel update to stop a transfer. Import keeps this computer’s permissions for checks and downloads. Restore defaults turns both off. Choose separate alerts for versions, connectivity and automation. Export, import or restore preferences without changing accounts, saved passes or property data. Use Report a bug or Suggest an improvement to review a draft before sending.</p>
+              <p>Stable is the default. In Application, type in <b>Find a setting</b>, use the arrow keys and press Enter. <b>Keep checks manual</b> answers a pending prompt. Change automatic checks in Application or phone Settings. In Studio, turn on Automatic downloads separately. Use Cancel update to stop a transfer. Import keeps this computer’s permissions for checks and downloads. Restore defaults turns both off. Choose separate alerts for versions, connectivity and automation. Export, import or restore preferences without changing accounts, saved passes or property data. Use Report a bug or Suggest an improvement to review a draft before sending.</p>
               <p>For a private release, sign in to GitHub in a browser. Keep the installer or portable archive, <code>build.json</code> and <code>SHA256SUMS</code> together. Under Offline and portable options, choose Verify a local release and compare the commit independently. Default packages are intentionally unsigned or ad hoc signed. Keep system protections enabled. If compatibility is unknown, keep the running build and check again later.</p>
               <p>On the phone, open Settings to check either channel. Use your approved store or <b>Download Android installer</b> if available. Verify the displayed checksum. Android needs a newer build from the same signer. Wait for the next release if the switch is blocked. Removing the app can erase saved passes. For source builds, use Download phone source and follow <code>docs/mobile.md</code> on a computer.</p>
               <p>To remove Studio, close it and use Installed apps on Windows, move the selected app to Trash on macOS or remove the selected Linux package. Keep projects and backups outside the app. Other channels, user profiles, controllers and hosted services remain in place.</p>
             </details>
-            <details>
+            <details id="quickstart-editor-updates" data-topic>
               <summary>Standalone editor and local update feed</summary>
               <p>In the standalone editor, choose <b>Workspace → Settings → Check now</b>. Choose <b>Updates and alerts</b> to select Stable or Nightly and allow automatic checks or background downloads. An editor opened by Studio uses Studio’s update controls.</p>
               <p>By default the editor checks GitHub Releases. For a trusted local feed, set <code>LUMEN_UPDATE_SOURCE</code> to the folder containing <code>manifest.json</code> or use <code>%ProgramData%\LumenSight\UpdateFeed</code>, <code>/Library/Application Support/LumenSight/UpdateFeed</code>, or <code>/var/lib/lumensight/update-feed</code>.</p>
@@ -508,7 +510,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
               <p>After confirmation, Windows uses MSI, macOS opens the PKG in Installer, and Linux invokes the matching DEB or RPM package manager with its visible privilege prompt. Save your layouts before completing installation.</p>
               <p>The local feed checks file integrity. It cannot establish publisher identity. Follow your organization’s policy for signed/notarized platform packages. Automatic installation is never enabled.</p>
             </details>
-            <details>
+            <details id="quickstart-settings" data-topic>
               <summary>Settings, privacy and help</summary>
               <p>Use <b>Export</b> and <b>Import</b> for preferences. Restore defaults keeps layouts, pairings and accounts. Use <b>Report a bug</b> or <b>Suggest an improvement</b> to prepare a draft. Remove credentials, home identifiers and camera images before posting.</p>
               <p>Without GitHub, choose <b>Get help from your Owner</b> in Studio or <b>Share support template</b> in phone Settings.</p>
@@ -560,29 +562,30 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
           </article>
         </div>
         <div class="steps">
-          <article class="step-card paper-card">
+          <article class="step-card paper-card" id="managed-sign-in" data-topic>
             <span class="step-index">01</span>
             <p class="card-label">ACCOUNT</p>
             <h3>Sign in and choose a property</h3>
             <p>In <b>Account</b>, verify the server and sign in directly or choose <b>Use browser</b>. Only approve a code you requested. Open <b>Properties</b> to choose a home or create a new draft.</p>
           </article>
-          <article class="step-card cyan-card">
+          <article class="step-card cyan-card" id="managed-controller" data-topic>
             <span class="step-index">02</span>
             <p class="card-label">PROPERTY EDGE</p>
             <h3>Claim and bind one edge</h3>
             <p>Home creation is intentionally empty. A property begins with an empty schema-v3 world at revision 0. Choose <b>Generate edge code</b> to claim the controller, then <b>Bind local edge</b> and <b>Connect Home Assistant</b>. Before replacing a writer, choose <b>Release edge</b> while the old controller is reachable.</p>
           </article>
-          <article class="step-card dark-card">
+          <article class="step-card dark-card" id="managed-shadow" data-topic>
             <span class="step-index">03</span>
             <p class="card-label">REVIEW + ACTIVATE</p>
             <h3>Begin in shadow mode.</h3>
             <p>Choose <b>Overview → Open model</b> in Studio or <b>Open property model</b> in the native Workspace. Load the current property and confirm the authored records.</p>
             <p>Open <b>Inspector → Managed Home Schema</b> to create and edit the property boundary, indoor/outdoor sections, directed portals, authored camera coverage, explicit Home Assistant fixture records, and light zones. Fixture mappings update both records atomically, and deleting a referenced record clears its dependent links in the same undoable transaction. Cameras never create fixtures or zones. Physical automation remains shadowed until an Owner confirms all managed fixtures, observed portals, and calibrated cameras.</p>
             <p>New homes start in <code>draft</code>. In Studio choose <b>Request Shadow</b> before commissioning and <b>Activate</b> after review. The native Workspace labels these actions <b>Use shadow mode</b> and <b>Activate automation</b>. Wait for the controller to confirm the applied mode.</p>
+            <p>In the editor, Owners and Managers can choose <b>Workspace → Overview → Check readiness</b>. Open a named light, camera or section to investigate a blocker. Find model-only IDs in the editor. Choose <b>Check again</b> after repairs. An Owner confirms activation separately.</p>
           </article>
         </div>
         <div class="success-strip"><span class="pulse"></span><div>
-          <details>
+          <details id="managed-account" data-topic>
             <summary>Manage your account and devices</summary>
             <p>In Studio, open Account → Account details. On the phone, open Settings → Load account details. Active sessions shows your sign-ins. Confirm before signing out another device. Export personal data to a trusted destination.</p>
             <p>Choose Replace authenticator in account details. On the phone, tap Prepare new authenticator. Save the new recovery codes offline. Within ten minutes, enter your password, a current code or an unused recovery code and a code from the new authenticator. If you signed in with a recovery code, use a different one. Keep both sets until the change is confirmed. If disconnected, check the replacement status. Success ends your other coordinator sessions.</p>
@@ -591,7 +594,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
             <p>Review account deletion lists every affected household and property. A sole Owner must arrange a successor for shared households. Release paired controllers before deleting a private household. Deletion ends all sessions. Device files, local passes and backups stay on their devices.</p>
           </details>
         </div></div>
-        <div class="target-map">
+        <div class="target-map" id="managed-cameras" data-topic="Fixed cameras">
           <div class="target-heading">
             <span>FIXED CAMERAS</span>
             <p>Credentials stay local. Health and geometry synchronize.</p>
@@ -605,7 +608,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
             <div><code>Missing camera credentials</code><span>Pause automation, reconnect the source on the controller and check calibration again.</span></div>
           </div>
         </div>
-        <div class="target-map">
+        <div class="target-map" id="managed-lights" data-topic="Lights and zone assignments">
           <div class="target-heading">
             <span>LIGHTS</span>
             <p>Cameras and reconstruction never create fixtures or zones.</p>
@@ -623,7 +626,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
           <span class="pulse"></span>
           <div>
             <p><strong>Blind sections count confirmed crossings.</strong> A valid fused track crossing a confirmed portal creates one anonymous token. Overlapping camera views count the same person once.</p>
-            <details>
+            <details id="managed-occupancy" data-topic>
               <summary>Indoor, backyard, and property-exit behavior</summary>
               <p>A blind indoor token becomes uncertain after two seconds without evidence but stays counted until a valid exit or a reviewed <b>Occupancy → Clear count</b> correction. Eligible zones stay demanded.</p>
               <p>A backyard is <code>outdoor_property</code>, not off-property. It may activate only fixtures whose outside inferred-occupancy option the Owner enabled explicitly. Other outside lights remain unaffected.</p>
@@ -631,7 +634,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
             </details>
           </div>
         </div>
-        <div class="operations-grid">
+        <div class="operations-grid" id="managed-roles" data-topic="Services, privacy and roles">
           <article>
             <span>CONTROL PLANE</span>
             <h3>Railway or local Compose.</h3>
@@ -665,7 +668,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
             through a narrow interface that can be replaced by a simulator.
           </p>
         </div>
-        <div class="architecture-flow" aria-label="Light Engine architecture">
+        <div class="architecture-flow" aria-label="Light Engine architecture" id="structure-flow" data-topic="From capture to output">
           <article>
             <span>INPUT</span>
             <h3>Capture</h3>
@@ -701,7 +704,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
             <code>IOutputAdapter</code>
           </article>
         </div>
-        <div class="target-map">
+        <div class="target-map" id="structure-targets" data-topic="Build targets">
           <div class="target-heading">
             <span>THE BUILD GRAPH</span>
             <p>Each target owns one reason to change.</p>
@@ -727,7 +730,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
             Elevation is just another coordinate.
           </p>
         </div>
-        <div class="world-principle">
+        <div class="world-principle" id="world-coordinates" data-topic="Coordinates and surfaces">
           <div class="principle-visual">
             <canvas class="principle-webgl" data-principle-canvas aria-label="Three-dimensional Y-up coordinate system with surfaces at independent elevations"></canvas>
             <p class="principle-fallback" hidden>Y measures elevation. The three surfaces sit at 0.65 m, 1.85 m, and 3.05 m.</p>
@@ -746,13 +749,13 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
             </ul>
           </div>
         </div>
-        <div class="precision-grid">
+        <div class="precision-grid" id="world-precision" data-topic="Model precision">
           <article><span class="precision-cube base"></span><strong>5.0 cm</strong><small>BASE</small><p>Default sparse structure and broad authored blocks.</p></article>
           <article><span class="precision-cube fine"></span><strong>2.5 cm</strong><small>FINE</small><p>Selected boundaries, openings, fixtures, and edit focus.</p></article>
           <article><span class="precision-cube detail"></span><strong>1.25 cm</strong><small>DETAIL</small><p>Local refinement where evidence or the operator asks for it.</p></article>
           <article class="surface-card"><span class="precision-line"></span><strong>≈ 0 cm</strong><small>SURFACE</small><p>Authoritative two-sided sheets for thin, large occluders.</p></article>
         </div>
-        <div class="format-card">
+        <div class="format-card" id="world-files" data-topic="Project files">
           <div>
             <p class="kicker">ON DISK</p>
             <h3>One inspectable <code>*.lumenworld</code> directory.</h3>
@@ -784,20 +787,20 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
             runs the hash-pinned RTMO-s pose model for calibrated fixed cameras.
           </p>
         </div>
-        <div class="capture-sources">
+        <div class="capture-sources" id="capture-sources" data-topic="Capture sources">
           <article><span class="source-icon">▧</span><h3>Image + video</h3><p>Saved files with optional calibration and depth companions.</p></article>
           <article><span class="source-icon">◉</span><h3>Fixed RTSP</h3><p>Registered cameras propose changed regions over time.</p></article>
           <article><span class="source-icon">▯</span><h3>Mobile guided</h3><p>AR hints, offline spool, resumable upload, live coarse preview.</p></article>
           <article><span class="source-icon">⌁</span><h3>Synthetic</h3><p>Deterministic RGB and depth rendered from known test geometry.</p></article>
         </div>
-        <ol class="pipeline-list">
+        <ol class="pipeline-list" id="capture-pipeline" data-topic="From frames to a patch">
           <li><span>01</span><div><strong>Qualify frames</strong><p>Reject blur, darkness, duplicates, wild motion, and weak overlap.</p></div><b>LOCAL</b></li>
           <li><span>02</span><div><strong>Recover pose + scale</strong><p>Use calibration, multi-view geometry, optional AR hints, and metric anchors.</p></div><b>QUALITY FIRST</b></li>
           <li><span>03</span><div><strong>Infer depth + semantics</strong><p>Sensor depth wins; optional Depth Anything V2 Small remains hash-pinned, confidence-weighted, and replaceable.</p></div><b>ADAPTER CONTRACT</b></li>
           <li><span>04</span><div><strong>Fuse sparse volume</strong><p>TSDF, occupancy, provenance, surfaces, and major dynamic entities.</p></div><b>C++</b></li>
           <li><span>05</span><div><strong>Publish a patch</strong><p>Preview immediately; commit only after evidence crosses the policy.</p></div><b>UNDOABLE</b></li>
         </ol>
-        <div class="policy-console">
+        <div class="policy-console" id="capture-evidence" data-topic="Live patch gate">
           <div class="policy-header">
             <span>LIVE PATCH GATE</span>
             <span class="status-chip">HIGH CONFIDENCE AUTO-APPLY</span>
@@ -818,7 +821,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
           </div>
           <p class="console-note">Lower confidence stays visible as a pending overlay. Movable objects update entities; unexplained static walls are never carved away.</p>
         </div>
-        <div class="clutter-note">
+        <div class="clutter-note" id="capture-filter" data-topic>
           <span class="pencil" aria-hidden="true"></span>
           <div><p class="kicker">CLUTTER FILTER</p><h3>Filter out incidental objects.</h3></div>
           <p>Small incidental components are suppressed unless persistent, structural, or explicitly locked. Large thin structure is preserved separately.</p>
@@ -837,9 +840,11 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
             offline behavior.
           </p>
         </div>
-        <p>On <b>Home → Needs attention</b>, tap a warning to see the affected light, camera or section first in <b>Lights</b>, <b>Cameras</b> or <b>People</b>. Choose <b>Show flagged only</b> to focus on unresolved conditions. Search is available for lists of five or more. Compare reported and desired states and check the last reading before acting.</p>
+        <p id="mobile-alerts" data-topic="Property alerts">On <b>Home → Needs attention</b>, tap a warning to see the affected light, camera or section first in <b>Lights</b>, <b>Cameras</b> or <b>People</b>. Choose <b>Show flagged only</b> to focus on unresolved conditions. Search lists of five or more by name or ID. On Home, search all readings by name, ID, entity or zone. <b>Light overrides</b> shows forced and external overrides. Compare each assigned zone with the light’s reported and desired states.</p>
+        <p>Before activation, Owners and Managers can choose <b>Home → Check readiness</b> for a read-only coordinator check. Open a listed device or section to investigate. If the phone shows <b>Access unconfirmed</b>, choose <b>Refresh property state</b> to verify your role.</p>
+        <p>On <b>People</b>, <b>−1</b>, <b>+1</b> and <b>Reset to</b> edit a draft. Review the room and count before confirming <b>Reconcile</b>. The controller rechecks the count and world when a queued request arrives. If either has changed, review the latest readings before confirming again.</p>
         <div class="mobile-guide">
-          <div class="phone-stage">
+          <div class="phone-stage" id="mobile-demo" data-topic="Try an offline pass">
             <div class="phone-shell" role="group" aria-label="Simulated LumenSight mapping pass">
               <div class="phone-speaker" aria-hidden="true"></div>
               <div class="phone-screen">
@@ -878,27 +883,27 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
           <div class="mobile-steps">
             <p class="kicker">USE THE APP</p>
             <ol>
-              <li>
+              <li id="mobile-sign-in" data-topic>
                 <span>01</span>
                 <div><h3>Authenticate and choose a home</h3><p>Enter the trusted HTTPS address and choose <b>Use this coordinator</b>. If you opened an existing address, choose <b>Keep current address</b> to cancel. Confirm the destination before entering your password. Use an authenticator code or an unused recovery code, then select a property. The default in <code>mobile/src/config.ts</code> asks for an address. For a source build, run <code>pnpm install --frozen-lockfile</code> and <code>pnpm start</code> in <code>mobile/</code>. Use <code>pnpm android</code> in another mobile terminal. For <code>pnpm ios</code>, use macOS and CocoaPods.</p></div>
               </li>
-              <li>
+              <li id="mobile-pairing" data-topic>
                 <span>02</span>
                 <div><h3>Pair the local edge securely</h3><p>In Studio choose <b>Controller → Pair a phone</b>. On your phone, go to <b>Map → Local pairing → Pair local edge</b>. Enter the exact trusted HTTPS endpoint and one-time code, then compare the SHA-256 fingerprint before confirming. The phone proves possession of a device Ed25519 key and protects the home-scoped capture token with Keystore or Keychain. That token expires after 30 days.</p>
-                <details><summary>Local administrator API</summary><p>List paired capture devices using <code>GET /api/v2/homes/{home_id}/mobile-sessions</code>. Revoke a device with <code>DELETE /api/v2/homes/{home_id}/mobile-sessions/{session_id}</code>.</p></details></div>
+                <details id="mobile-admin" data-topic><summary>Local administrator API</summary><p>List paired capture devices using <code>GET /api/v2/homes/{home_id}/mobile-sessions</code>. Revoke a device with <code>DELETE /api/v2/homes/{home_id}/mobile-sessions/{session_id}</code>.</p></details></div>
               </li>
-              <li>
+              <li id="mobile-walkthrough" data-topic>
                 <span>03</span>
-                <div><h3>Start a walkthrough</h3><p>Choose <b>Check controller</b>, then <b>Start mapping pass</b>. The first pass in an empty world establishes the origin. For an existing world, hold the rear lens at three surveyed positions. Enter X, height Y and Z in metres. Keep A and B at least 1 m apart horizontally, with C at least 0.5 m to the side. Use <b>Mark position A</b>, then B and C. Hold still until each count advances. C must agree within 10 cm. Move slowly and keep earlier surfaces in view.</p></div>
+                <div><h3>Start a walkthrough</h3><p>Choose <b>Check controller</b>, then <b>Start mapping pass</b>. The first pass in an empty world establishes the origin. For an existing world, hold the rear lens at three surveyed positions. Enter X, height Y and Z in metres. Keep A and B at least 1 m apart horizontally, with C at least 0.5 m to the side. Use <b>Mark position A</b>, then B and C. The phone checks the spacing and keeps your coordinates until the next tracked frame. Hold still until each count advances. C must agree within 10 cm. Move slowly and keep earlier surfaces in view.</p></div>
               </li>
-              <li>
+              <li id="mobile-uploads" data-topic>
                 <span>04</span>
                 <div><h3>Finish or resume</h3><p>Use <b>Return to Map</b> to reach capture controls. <b>Pause uploads</b> keeps the recording on the phone. Choose <b>Resume uploads</b> to continue. After a disconnect choose <b>Retry upload</b>. Encrypted frames stay on the phone until the controller acknowledges each frame, sequence and ordered chunk hashes.</p>
-                  <p>Choose <b>Finish this pass</b> when coverage is complete. For an interrupted recording confirm <b>Finish and upload</b> from the same property. Check the sampled geometry, extent and revision before choosing <b>Apply reviewed map</b>. If you lose the final reply, retry the upload. If the camera fails to stop after an access change, choose <b>Retry camera stop</b> or close the app.</p></div>
+                  <p>Choose <b>Finish this pass</b> when coverage is complete. For an interrupted recording confirm <b>Finish and upload</b> from the same property. Zero pending frames can still mean the controller is preparing a result. Check the pass ID, sampled geometry, extent and revision before choosing <b>Apply reviewed map</b>. If you lose the final reply, retry the upload. If the camera fails to stop after an access change, choose <b>Retry camera stop</b> or close the app.</p></div>
               </li>
-              <li>
+              <li id="mobile-passes" data-topic>
                 <span>05</span>
-                <div><h3>Review saved passes</h3><p>Switching property or signing out keeps your encrypted passes. Open <b>Settings → Saved mapping passes</b> to check all coordinators, even while signed out. Upload anything you need before deleting your account. To free space, verify the property, date and frame count before confirming <b>Discard from phone</b>. In Map, <b>Discard saved pass</b> removes a saved attempt and <b>Cancel and delete pass</b> ends an active one. These actions cannot be undone.</p></div>
+                <div><h3>Review saved passes</h3><p>Switching property or signing out keeps your encrypted passes. Open <b>Settings → Saved mapping passes</b> to check all coordinators, even while signed out. Search saved passes by property ID, pass ID or coordinator. <b>Show interrupted only</b> finds unfinished recordings. Upload anything you need before deleting your account. To free space, verify the property, date and frame count before confirming <b>Discard from phone</b>. In Map, <b>Discard saved pass</b> removes a saved attempt and <b>Cancel and delete pass</b> ends an active one. These actions cannot be undone.</p></div>
               </li>
             </ol>
             <p class="implementation-note"><strong>Current scope:</strong> Camera pixels, production pairing credentials, ARCore, CameraX, ARKit scene depth, AVFoundation fallback, device-secure tokens, restart recovery, exact acknowledgements, and real guided mapping are implemented. The phone uses its camera for mapping. Fixed cameras provide ongoing occupancy.</p>
@@ -1020,7 +1025,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
           </div>
           <div class="editor-status"><span>Sample scene · Y-up</span><span>Layout, paths, and live overlays</span></div>
         </div>
-        <details class="editor-detail"><summary>Opening, saving, and synchronizing a home</summary>
+        <details class="editor-detail" id="editor-files" data-topic><summary>Opening, saving, and synchronizing a home</summary>
           <p>
             Use <b>File → Recent layouts</b> to reopen a local project. Choose <b>New Empty Layout</b> for a blank local project or <b>New Default Home</b> for the furnished demo. While you edit, the editor saves recovery copies in your profile. After an interruption, choose <b>Open latest copy</b> or <b>File → Recover draft</b>. The draft opens as an unsaved local layout. If another window saved the project, use <b>Save As</b> and a new destination to preserve the original. Recovering a managed draft never publishes it.
           </p>
@@ -1052,16 +1057,16 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
             <code>409 active_edge_required</code>.
           </p>
         </details>
-        <div class="editor-features">
+        <div class="editor-features" id="editor-features" data-topic="Rendering and editing">
           <article><span>BUILD</span><h3>The GPU keeps solid geometry fast.</h3><p>Box, Wall, Slab, Sphere, Cylinder, and Cone faces are filled and opaque. Vulkan 1.1 uses volk and VMA to upload camera-relative floats for grid, face, and constant-width edge batches only when they change. Adjustable render scale and MSAA control GPU fill cost while ImGui stays at native DPI. Windows and Linux use the installed Vulkan driver; macOS uses an installed MoltenVK runtime over Metal. Missing Vulkan or device loss falls back to the portable SDL/software renderer.</p></article>
           <article><span>BEHAVE</span><h3>People follow authored routes.</h3><p>Detected PERSON entities use a simple head, torso, arms, and legs. Numbered person keyframes program position and gaze. Fixed-time diamonds form a density plot: closer, warmer marks mean slower movement. The sampled pose drives the same visibility and light-state pipeline.</p></article>
           <article><span>SHAPE</span><h3>Cut, extrude, and snap.</h3><p>Use the color- and label-coded X/Y/Z gizmo, extrude a face, or press K / 7 and drag a Knife line to insert vertices at every crossed edge. Every topology change is undoable.</p></article>
           <article><span>RECOVER</span><h3>Everything meaningful is undoable.</h3><p>Creation, erase, topology edits, component changes, and high-confidence ML patches share the same revisioned transaction history.</p></article>
         </div>
-        <p class="context-note"><strong>Find and restore.</strong> Use <b>View → Find Object</b> or press <kbd>Ctrl+F</kbd> or <kbd>⌘F</kbd> to search in Object Explorer. Press Enter to frame a surface or inspect a match. Your window and visible panels return on the next launch. Use <b>View → Reset Workspace</b> to restore the layout. To reset rendering preferences, select <b>Graphics Options → Restore defaults → Apply</b>.</p>
-        <p class="context-note"><strong>Graphics setup and diagnostics.</strong> The installer includes the native SDL3/Dear ImGui editor and its required runtime libraries. Windows source builds also copy their matching compiler runtimes beside the editor, avoiding incompatible DLLs from <code>PATH</code>. Reviewed Vulkan 1.1 shaders are embedded. macOS GPU rendering can use the packaged MoltenVK path, while the editor retains its portable renderer when Vulkan cannot present. Open <b>Application → Installation diagnostics</b> to inspect the installed payload, or use <code>lumen_editor_native --graphics-info</code> and <code>lumen_editor_native --smoke-test --renderer=portable|vulkan</code> for developer diagnostics. The Vulkan smoke also fails if opaque UI geometry covers the 3D viewport.</p>
+        <p class="context-note" id="editor-find" data-topic="Find and restore"><strong>Find and restore.</strong> Use <b>View → Find Object</b> or press <kbd>Ctrl+F</kbd> or <kbd>⌘F</kbd> to search in Object Explorer. Press Enter to frame a spatial match or inspect a fixture. Press <kbd>F</kbd> to fit the selection, <kbd>Home</kbd> to frame the layout and <kbd>Alt+Left</kbd> to return to your previous view. Your window and visible panels return on the next launch. Use <b>View → Reset Workspace</b> to restore the layout. To reset rendering preferences, select <b>Graphics Options → Restore defaults → Apply</b>.</p>
+        <p class="context-note" id="editor-graphics" data-topic="Graphics setup and diagnostics"><strong>Graphics setup and diagnostics.</strong> The installer includes the native SDL3/Dear ImGui editor and its required runtime libraries. Windows source builds also copy their matching compiler runtimes beside the editor, avoiding incompatible DLLs from <code>PATH</code>. Reviewed Vulkan 1.1 shaders are embedded. macOS GPU rendering can use the packaged MoltenVK path, while the editor retains its portable renderer when Vulkan cannot present. Open <b>Application → Installation diagnostics</b> to inspect the installed payload, or use <code>lumen_editor_native --graphics-info</code> and <code>lumen_editor_native --smoke-test --renderer=portable|vulkan</code> for developer diagnostics. The Vulkan smoke also fails if opaque UI geometry covers the 3D viewport.</p>
         <div class="tool-workflows" aria-label="Editor tool walkthrough">
-          <article>
+          <article id="editor-select" data-topic>
             <div><span>01</span><h3>Select and reshape</h3></div>
             <ol>
               <li>Press <kbd>1</kbd>, then use <kbd>LMB</kbd> to toggle the object or mesh element under the cursor. Picking follows the camera ray. Click a zone outline to target the zone; use <kbd>Alt+LMB</kbd> to cycle behind a front object.</li>
@@ -1071,7 +1076,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
               <li>The sidebar offers only valid actions. <b>DELETE</b> appears in Object mode with an unlocked deletable selection; <kbd>X</kbd> and <b>+ FACE</b> (Extrude) appear only when one Face is selected. <kbd>RMB</kbd> cancels an active transform before it can open the context menu; <kbd>Shift+F10</kbd> is the keyboard equivalent.</li>
             </ol>
           </article>
-          <article>
+          <article id="editor-voxels" data-topic>
             <div><span>02</span><h3>Add, erase, and paint</h3></div>
             <ol>
               <li>Press <kbd>2</kbd>; choose <b>BOX</b>, <b>WALL</b>, <b>SLAB</b>, <b>SPHERE</b>, <b>CYLINDER</b>, or <b>CONE</b> in the inspector (or <kbd>Alt+1</kbd> to <kbd>Alt+6</kbd>), then drag its footprint.</li>
@@ -1080,7 +1085,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
               <li>Use <kbd>Ctrl+Z</kbd> and <kbd>Ctrl+Y</kbd> to undo or redo transactions. On macOS use <kbd>⌘Z</kbd> and <kbd>⌘⇧Z</kbd>. A history command safely cancels any unfinished drag preview first.</li>
             </ol>
           </article>
-          <article>
+          <article id="editor-components" data-topic>
             <div><span>03</span><h3>Place a component</h3></div>
             <ol>
               <li>Press <kbd>5</kbd> and choose <b>DOOR</b>, <b>SLIDE</b>, <b>WINDOW</b>, <b>MIRROR</b>, <b>FURN</b>, <b>CAMERA</b>, or <b>PERSON</b>.</li>
@@ -1089,7 +1094,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
               <li>Return to Select to reshape it. Double-click a hinged or sliding door to test its authored motion.</li>
             </ol>
           </article>
-          <article>
+          <article id="editor-zones" data-topic>
             <div><span>04</span><h3>Author an irregular zone</h3></div>
             <ol>
               <li>Press <kbd>6</kbd> and drag a starter box over the desired area.</li>
@@ -1100,12 +1105,12 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
               <li>Use <kbd>RMB</kbd> or <kbd>Shift+F10</kbd> at either prompt to cancel without changing the world. Otherwise commit the snap as one transaction, then select and extrude a face to add topology. Zones never acquire a floor number.</li>
             </ol>
           </article>
-          <article>
+          <article id="editor-organize" data-topic>
             <div><span>05</span><h3>Organize, inspect, and save</h3></div>
             <ol>
               <li>The Blender-inspired workspace puts all eight tools above the viewport. The <b>Inspector</b> shows scene counts or properties for your selection. Open <b>Keyboard and mouse</b> there for tool-specific help. <b>View → Reset Workspace</b> restores the default docks.</li>
               <li>The demo opens in <b>Cutaway</b>. Move around the home to reveal the inside through the near walls and ceiling. Lighting and saved geometry stay intact. Opened projects start with the full exterior. Cutaway requires a single authored floor.</li>
-              <li>With <b>Select</b> in Object mode, click a label or search for an ID in <b>View → Object Explorer</b>. Selecting a cutaway wall reveals it. Use <b>Organize</b> to manage collections. Hidden objects stay in their original hierarchy and also appear under <b>HIDDEN OBJECTS</b>.</li>
+              <li>With <b>Select</b> in Object mode, click a label or search for an ID in <b>View → Object Explorer</b>. Selecting a cutaway wall reveals it. Use <b>Organize</b> to manage collections. Right-click a collection to frame, hide or show it and its descendants. Undo reverses the visibility edit in one step. Editor visibility has no effect on lighting. Hidden objects stay in their original hierarchy and also appear under <b>HIDDEN OBJECTS</b>.</li>
               <li>Hidden objects are translucent references ignored by viewport picking. Use each object's visibility action, <b>SHOW ALL HIDDEN</b>, or <kbd>Alt+H</kbd>. Use the arrows to expand or collapse nested folders.</li>
               <li>Open <b>View → Graphics Options</b> to choose the <b>Auto</b>, <b>Vulkan</b>, or <b>Portable</b> backend, automatic or explicit <b>GPU Device</b>, VSync/Low Latency/Uncapped <b>Presentation</b>, display/fixed/custom/unlimited <b>Frame Cap</b>, one to three <b>Frames in Flight</b>, 50–200% <b>Render Scale</b>, Off/2x/4x/8x <b>MSAA</b>, and automatic or 75–200% <b>UI Scale</b>. Performance, Balanced, and Quality presets provide starting points; <b>Apply</b>/<b>Revert</b> makes reconfiguration transactional.</li>
               <li>Enable <b>SHOW FRAMERATE</b> and choose <b>TOP LEFT</b>, <b>TOP RIGHT</b>, <b>BOTTOM LEFT</b>, or <b>BOTTOM RIGHT</b>. Live telemetry reports effective backend/GPU, fallback reason, CPU/GPU frame time, current scene vertices and draw count, and explicitly labeled lifetime uploads. Per-user settings live in versioned <code>editor-preferences.ini</code>, never in a <code>*.lumenworld</code> project.</li>
@@ -1114,7 +1119,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
               <li>Use <b>File → Save</b>, <b>Save As</b>, or <b>Open Layout</b> for checksummed <code>*.lumenworld</code> folders. Opening a schema-v1 or schema-v2 layout creates an available <code>-v3.lumenworld</code> sibling and edits that copy; the source remains untouched. <b>New Default Home</b> restores the floor, ceiling, four wall assemblies, teal door, camera, person, and light zone only for the local creative demo; newly created managed homes always use the empty schema-v3 template.</li>
             </ol>
           </article>
-          <article>
+          <article id="editor-path" data-topic>
             <div><span>06</span><h3>Program and play a person path</h3></div>
             <ol>
               <li>In an untouched local demo, choose <b>Timeline → Add sample walk</b>, then <b>Play</b>. Watch the light cool down, switch off and come back on over 16 seconds. One undo removes the walk.</li>
@@ -1122,7 +1127,7 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
               <li>Click the viewport to append one-second keyframes as undoable edits. Large diamonds mark exact positions and gaze arrows; smaller fixed-time diamonds form a density plot, so slow sections appear closer together and warmer.</li>
               <li>The path table lists time and speed. Hover for world coordinates, or select a row to seek there and edit time, position and gaze. You can delete any keyframe after the time-zero anchor. Enable <b>Loop Path</b> to repeat the route.</li>
               <li>Path edits are committed transactionally and pause the timeline automatically; clear the complete route from the same panel.</li>
-              <li>Use the bottom deterministic timeline to play, pause, resume, seek, reset, step, jump between keyframes, and select 0.25x, 0.5x, 1x, 2x, or 4x. <kbd>P</kbd> toggles play/pause with viewport focus. Drag near a diamond to jump to a keyframe. Hold <kbd>Shift</kbd> to scrub without snapping.</li>
+              <li>Use the bottom deterministic timeline to play, pause, resume, seek, reset, step, jump between keyframes, and select 0.25x, 0.5x, 1x, 2x, or 4x. <kbd>P</kbd> toggles play/pause with viewport focus. Choose <b>Prev key</b> or <b>Next key</b>, or press comma or period with viewport focus, to pause at the adjacent keyframe across all people. The controls stop at the ends. Drag near a diamond to jump to a keyframe. Hold <kbd>Shift</kbd> to scrub without snapping.</li>
               <li>Playback samples fixed 120 Hz virtual steps and never changes the world revision. Animated positions and gaze still pass through camera filtering, fusion, mirror rejection, frame-local dynamic carving, and light hysteresis.</li>
             </ol>
           </article>
@@ -1135,11 +1140,11 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
           <h2>Keyboard shortcuts</h2>
           <p>Find a native editor command by key or action.</p>
         </div>
-        <details><summary>Camera movement and rendering</summary><p>Movement keys are reconciled after menu and toolbar interactions, preventing latched camera velocity. Horizontal FOV remains constant as the window widens, reducing vertical coverage without stretching the world. Filled objects and camera-following XY, XZ, and YZ grids are clipped against the complete camera frustum; a surface touching the camera uses a clipped translucent overlay.</p></details>
+        <details id="keys-camera" data-topic><summary>Camera movement and rendering</summary><p>Movement keys are reconciled after menu and toolbar interactions, preventing latched camera velocity. Horizontal FOV remains constant as the window widens, reducing vertical coverage without stretching the world. Filled objects and camera-following XY, XZ, and YZ grids are clipped against the complete camera frustum; a surface touching the camera uses a clipped translucent overlay.</p></details>
         <label class="shortcut-filter"><svg aria-hidden="true" class="icon"><use href="#i-search"/></svg><input type="search" placeholder="Filter shortcuts by key or action" aria-label="Filter shortcuts"></label>
         <p class="shortcut-status" role="status"></p>
         <div class="key-map">
-          <div class="movement-keys" role="img" aria-label="Camera movement keys: W forward, A left, S back, D right, Q down, and E up">
+          <div class="movement-keys" role="img" aria-label="Camera movement keys: W forward, A left, S back, D right, Q down, and E up" id="keys-movement" data-topic="Movement keys">
             <span class="key q">Q<small>DOWN</small></span>
             <span class="key w">W<small>FORWARD</small></span>
             <span class="key e">E<small>UP</small></span>
@@ -1148,16 +1153,16 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
             <span class="key d">D<small>RIGHT</small></span>
           </div>
           <div class="key-groups">
-            <article><p>VIEW</p><div><kbd>MMB drag</kbd><span>Rotate view</span><kbd>Wheel</kbd><span>Change FOV</span><kbd>Shift / Ctrl</kbd><span>Fast / slow while flying</span></div></article>
-            <article><p>TOOLS</p><div><kbd>1</kbd><span>Select</span><kbd>2</kbd><span>Add</span><kbd>3</kbd><span>Erase</span><kbd>4</kbd><span>Paint</span><kbd>5</kbd><span>Components</span><kbd>6</kbd><span>Zones</span><kbd>7 / K</kbd><span>Knife</span><kbd>8</kbd><span>Person path</span></div></article>
-            <article><p>SELECT</p><div><kbd>LMB</kbd><span>Toggle current element</span><kbd>Ctrl LMB</kbd><span>Add / remove implied vertices</span><kbd>Alt LMB</kbd><span>Select through</span><kbd>F1–F4</kbd><span>Object / vertex / edge / face</span></div></article>
-            <article><p>TRANSFORM</p><div><kbd>MOVE</kbd><span>Translate selection</span><kbd>ROTATE</kbd><span>Rotate about pivot</span><kbd>SCALE</kbd><span>Scale about pivot</span><kbd>Shift drag</kbd><span>0.1 precision</span></div></article>
-            <article><p>SNAP</p><div><kbd>SNAP</kbd><span>Freeze selected vertices</span><kbd>X / Y / Z</kbd><span>Constrain movement axes</span><kbd>LMB</kbd><span>Choose FROM, then TO</span><kbd>WASD + Q/E</kbd><span>Move while snapping</span><kbd>RMB</kbd><span>Cancel active operation</span><kbd>Shift F10</kbd><span>RMB keyboard equivalent</span></div></article>
-            <article><p>PRESETS</p><div><kbd>Alt 1-6</kbd><span>Box / wall / slab / sphere / cylinder / cone</span><kbd>Palette</kbd><span>Door / slide / window / mirror / furniture / camera / person</span><kbd>LMB drag</kbd><span>Size new object</span><kbd>Double LMB</kbd><span>Toggle door</span><kbd>Esc</kbd><span>Cancel drag / preview</span></div></article>
-            <article><p>TIMELINE</p><div><kbd>P</kbd><span>Play / pause / resume</span><kbd>&lt; / &gt;</kbd><span>Step backward / forward one frame</span><kbd>Shift + drag</kbd><span>Scrub without snapping</span><kbd>RESET</kbd><span>Return to time zero</span><kbd>0.25x–4x</kbd><span>Set deterministic rate</span></div></article>
-            <article><p>WORLD</p><div><kbd>`</kbd><span>Voxel / smooth</span><kbd>H / Alt H</kbd><span>Hide selected / show all</span></div></article>
-            <article><p>FILE</p><div><kbd>Ctrl F</kbd><span>Find an object, type or collection</span><kbd>Ctrl N</kbd><span>New default home</span><kbd>Ctrl O</kbd><span>Open layout</span><kbd>Ctrl S</kbd><span>Save layout</span><kbd>Ctrl Shift S</kbd><span>Save As / Export Local Draft</span><kbd>Menu</kbd><span>Exit</span></div></article>
-            <article><p>ACTIONS</p><div><kbd>G / R</kbd><span>Move / rotate gizmo</span><kbd>F</kbd><span>Frame selection</span><kbd>Delete</kbd><span>Object mode + deletable selection</span><kbd>X / + Face</kbd><span>Extrude one selected face</span><kbd>Ctrl Z</kbd><span>Cancel operation + undo</span><kbd>Ctrl Y / Ctrl Shift Z</kbd><span>Cancel operation + redo</span></div></article>
+            <article id="keys-view" data-topic="View shortcuts"><p>VIEW</p><div><kbd>Home</kbd><span>Frame all</span><kbd>Alt+Left</kbd><span>Previous view</span><kbd>MMB drag</kbd><span>Rotate view</span><kbd>Wheel</kbd><span>Change FOV</span><kbd>Shift / Ctrl</kbd><span>Fast / slow while flying</span></div></article>
+            <article id="keys-tools" data-topic="Tool shortcuts"><p>TOOLS</p><div><kbd>1</kbd><span>Select</span><kbd>2</kbd><span>Add</span><kbd>3</kbd><span>Erase</span><kbd>4</kbd><span>Paint</span><kbd>5</kbd><span>Components</span><kbd>6</kbd><span>Zones</span><kbd>7 / K</kbd><span>Knife</span><kbd>8</kbd><span>Person path</span></div></article>
+            <article id="keys-select" data-topic="Selection shortcuts"><p>SELECT</p><div><kbd>LMB</kbd><span>Toggle current element</span><kbd>Ctrl LMB</kbd><span>Add / remove implied vertices</span><kbd>Alt LMB</kbd><span>Select through</span><kbd>F1</kbd><span>Object selection</span><kbd>F2</kbd><span>Vertex selection</span><kbd>F3</kbd><span>Edge selection</span><kbd>F4</kbd><span>Face selection</span></div></article>
+            <article id="keys-transform" data-topic="Transform shortcuts"><p>TRANSFORM</p><div><kbd>MOVE</kbd><span>Translate selection</span><kbd>ROTATE</kbd><span>Rotate about pivot</span><kbd>SCALE</kbd><span>Scale about pivot</span><kbd>Shift drag</kbd><span>0.1 precision</span></div></article>
+            <article id="keys-snap" data-topic="Snap shortcuts"><p>SNAP</p><div><kbd>SNAP</kbd><span>Freeze selected vertices</span><kbd>X / Y / Z</kbd><span>Constrain movement axes</span><kbd>LMB</kbd><span>Choose FROM, then TO</span><kbd>WASD + Q/E</kbd><span>Move while snapping</span><kbd>RMB</kbd><span>Cancel active operation</span><kbd>Shift F10</kbd><span>RMB keyboard equivalent</span></div></article>
+            <article id="keys-presets" data-topic="Preset shortcuts"><p>ADD / COMPONENTS</p><div><kbd>Alt+1</kbd><span>Box / hinged door</span><kbd>Alt+2</kbd><span>Wall / sliding door</span><kbd>Alt+3</kbd><span>Slab / window</span><kbd>Alt+4</kbd><span>Sphere / mirror</span><kbd>Alt+5</kbd><span>Cylinder / furniture</span><kbd>Alt+6</kbd><span>Cone / camera</span><kbd>Palette</kbd><span>Door / slide / window / mirror / furniture / camera / person</span><kbd>LMB drag</kbd><span>Size new object</span><kbd>Double LMB</kbd><span>Toggle door</span><kbd>Esc</kbd><span>Cancel drag / preview</span></div></article>
+            <article id="keys-timeline" data-topic="Timeline shortcuts"><p>TIMELINE</p><div><kbd>P</kbd><span>Play / pause / resume</span><kbd>, / .</kbd><span>Previous / next keyframe</span><kbd>&lt; / &gt;</kbd><span>Step buttons for one frame</span><kbd>Shift + drag</kbd><span>Scrub without snapping</span><kbd>RESET</kbd><span>Return to time zero</span><kbd>0.25x–4x</kbd><span>Set deterministic rate</span></div></article>
+            <article id="keys-world" data-topic="World shortcuts"><p>WORLD</p><div><kbd>`</kbd><span>Voxel / smooth</span><kbd>H / Alt H</kbd><span>Hide selected / show all</span></div></article>
+            <article id="keys-file" data-topic="File shortcuts"><p>FILE</p><div><kbd>Ctrl F</kbd><span>Find an object, type or collection</span><kbd>Ctrl N</kbd><span>New default home</span><kbd>Ctrl O</kbd><span>Open layout</span><kbd>Ctrl S</kbd><span>Save layout</span><kbd>Ctrl Shift S</kbd><span>Save As / Export Local Draft</span><kbd>Menu</kbd><span>Exit</span></div></article>
+            <article id="keys-actions" data-topic="Action shortcuts"><p>ACTIONS</p><div><kbd>G / R</kbd><span>Move / rotate gizmo</span><kbd>F</kbd><span>Frame selection</span><kbd>Delete</kbd><span>Object mode + deletable selection</span><kbd>X / + Face</kbd><span>Extrude one selected face</span><kbd>Ctrl Z</kbd><span>Cancel operation + undo</span><kbd>Ctrl Y / Ctrl Shift Z</kbd><span>Cancel operation + redo</span></div></article>
           </div>
         </div>
         <p class="context-note"><strong>The editor legend is contextual.</strong> Navigation remains available, but selection, transform, snap, Delete, and Extrude entries appear only when the active tool, mode, and selection make them valid.</p>
@@ -1201,9 +1206,11 @@ pnpm start</code></div><small>Leave Metro running. In a second <code>mobile/</co
               <h3 id="scenario-title">No level numbers. Just a sheet at Y=1.5m.</h3>
               <p id="scenario-description">The observation is valid below the sheet, but gaze cannot reach the zone until the surface becomes inactive.</p>
               <div><span>VIRTUAL TIME</span><strong id="scenario-time">175 ms</strong></div>
-              <div><span>ASSERTIONS</span><strong id="scenario-assertions">6 / 6</strong></div>
+              <div><span>EXPECTED CHECKS</span><strong id="scenario-assertions">6 / 6</strong></div>
             </div>
-            <pre id="scenario-code" tabindex="0"><code>world min=-10,-10,-10 max=10,10,10
+            <div class="scenario-source">
+              <button class="copy" data-copy aria-label="Copy short scenario">Copy example</button>
+              <pre id="scenario-code" tabindex="0" aria-label="Short scenario"><code>world min=-10,-10,-10 max=10,10,10
 camera id=below pos=0,0.5,0
 zone id=above min=-1,2,-1 max=1,3,1 on_ms=75ms
 obstacle id=thin_sheet min=-3,1.5,-3 max=3,1.5,3
@@ -1215,11 +1222,12 @@ at 0 expect tracks=1 visible=-
 at 100ms obstacle id=thin_sheet active=false
 at 100ms expect visible=above light=above:pending_on
 at 175ms expect light=above:on command=above:on</code></pre>
+            </div>
           </div>
         </div>
-        <p class="context-note"><strong>Managed behavior is executable too.</strong> <code>scenarios/13_blind_occupancy.sim</code> covers multi-person counting, duplicate-camera collapse, mirror rejection, uncertainty, reconciliation, reacquisition, and exact-deadline cancellation. <code>scenarios/14_outdoor_property.sim</code> covers the backyard, outside-fixture opt-in, expiry, and property exit. <code>scenarios/15_reconstruction_protection.sim</code> rejects protected camera, topology, zone, and fixture edits atomically. Graphics policy remains covered by <code>scenarios/12_editor_graphics_preferences.sim</code>, which proves presentation settings cannot change the editor world revision.</p>
+        <p class="context-note" id="simulation-managed" data-topic="Managed scenarios"><strong>Managed behavior is executable too.</strong> <code>scenarios/13_blind_occupancy.sim</code> covers multi-person counting, duplicate-camera collapse, mirror rejection, uncertainty, reconciliation, reacquisition, and exact-deadline cancellation. <code>scenarios/14_outdoor_property.sim</code> covers the backyard, outside-fixture opt-in, expiry, and property exit. <code>scenarios/15_reconstruction_protection.sim</code> rejects protected camera, topology, zone, and fixture edits atomically. Graphics policy remains covered by <code>scenarios/12_editor_graphics_preferences.sim</code>, which proves presentation settings cannot change the editor world revision.</p>
         <div class="scenario-run">
-          <div><p class="kicker">RUN IT</p><h3>Run the full scenario</h3><p>These examples are short, runnable tests. After building the native tools, use Bash at the repository root to run the full CTest fixture for this tab and write its trace.</p></div>
+          <div><p class="kicker">RUN IT</p><h3>Run the full scenario</h3><p>Use <b>Copy example</b> to save the short test above in a <code>.sim</code> file. To run the full scenario for this tab and write its trace, build the native tools and run this command in Bash at the repository root.</p></div>
           <div class="code-block">
             <button class="copy" data-copy aria-label="Copy trace command">Copy</button>
             <code id="scenario-command">mkdir -p work
@@ -1240,28 +1248,28 @@ at 175ms expect light=above:on command=above:on</code></pre>
           </p>
         </div>
         <div class="operations-grid">
-          <article>
+          <article id="operations-privacy" data-topic>
             <span>LOCAL FIRST</span>
             <h3>Keep raw frames local.</h3>
             <p>Camera URLs, passwords, Home Assistant tokens, raw frames, device private keys, occupancy tokens, and actual telemetry never enter a project, command line, cloud log, or trace.</p>
           </article>
-          <article>
+          <article id="operations-reconnect" data-topic>
             <span>RESUMABLE</span>
             <h3>Recover from a disconnect.</h3>
             <p>The phone keeps encrypted frames until exact frame/sequence/chunk acknowledgement. The edge stores checkpoints, a command ledger, and an offline outbox, then resumes without replaying stale manual commands.</p>
           </article>
-          <article>
+          <article id="operations-models" data-topic>
             <span>LICENSED</span>
             <h3>Models are replaceable packages.</h3>
             <p>The desktop simulator uses synthetic observations. The 0.9 property controller separately runs the pinned RTMO-S pose model after verifying its hash. Only commissioned devices in an active property can automate lighting.</p>
           </article>
-          <article>
+          <article id="operations-trace" data-topic>
             <span>OBSERVABLE</span>
             <h3>Trace a lighting decision.</h3>
             <p>Rejected observations, camera health, confirmed/uncertain counts, activation reasons, desired/reported lights, revisions, commands, and adapter retries remain inspectable without storing images.</p>
           </article>
         </div>
-        <div class="finish-card">
+        <div class="finish-card" id="operations-review" data-topic>
           <div>
             <p class="kicker">AFTER AN EDIT</p>
             <h2>Verify before activation</h2>

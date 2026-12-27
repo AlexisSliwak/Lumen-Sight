@@ -1,0 +1,36 @@
+.services-page .notice .row { margin-top: 12px; }
+.services-page .provider strong { font-size: 13px; color: var(--soft); }
+.service-inventory { display: grid; gap: 13px; }
+.service-inventory .search { flex-basis: 210px; }
+.service-inventory .search input { padding-inline: 0; }
+.service-inventory button[aria-pressed=true] { color: var(--gold); background: #382f22; border-color: #755f40; }
+.service-entry + .service-entry { border-top: 1px solid var(--line); }
+.service-entry .line { padding-bottom: 4px; }
+.service-entry .line .grow { flex-basis: 145px; }
+.service-details { padding: 0 22px 15px 77px; }
+.service-details summary, .service-activity summary {
+  display: flex; align-items: center; gap: 5px; color: var(--mint);
+  cursor: pointer; width: fit-content; font-size: 12px; min-height: 26px;
+}
+.service-details[open] summary svg, .service-activity[open] summary svg { transform: rotate(90deg); }
+.service-details :is(small, label), .service-activity > small { margin-top: 7px; }
+.service-details label { max-width: 640px; }
+.service-details textarea { word-break: break-all; }
+.service-activity summary { font-size: 14px; }
+.service-activity ol {
+  padding: 0; list-style: none; margin-bottom: 0; max-height: 18rem; overflow-y: auto;
+}
+.service-activity li {
+  display: flex; gap: 16px; padding: 12px 0; border-top: 1px solid var(--line);
+  font-size: 13px; overflow-wrap: anywhere;
+}
+.service-activity time { color: var(--soft); font-variant-numeric: tabular-nums; flex: none; }
+.service-activity li small { white-space: pre-line; }
+@media (max-width: 970px) {
+  .service-details { padding-inline: 72px 17px; }
+}
+@media (max-width: 600px) {
+  .services-page :is(.link-form, .service-guide, .tabs) { flex-wrap: wrap; }
+  .services-page .link-form label { flex-basis: 200px; }
+  .service-details { padding-inline: 17px; }
+}

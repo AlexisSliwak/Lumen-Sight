@@ -1,6 +1,6 @@
 import React, {useEffect, useState} from 'react';
 import {AppState, Share, Text, View} from 'react-native';
-import {deletionBlocked, householdImpact, type AccountOverview, type AuthenticatorReplacement} from '../../shared/account';
+import {deletionBlocked, householdImpact, type AccountHousehold, type AccountOverview, type AuthenticatorReplacement} from '../../shared/account';
 import {ApiError, type AccountAction, type Api} from './api';
 import type {Controller} from './controller';
 import {Button, confirm, Field, styles} from './ui';
@@ -107,6 +107,14 @@ export function AccountPanel({controller, busy, reviewSaved}: {
         'Setup cleared on this phone. Could not confirm cancellation. An unfinished setup expires after 10 minutes.'));
   }
   const target = account?.households.find(h => h.id === household);
+  function inviteOwner(h: AccountHousehold) {
+    return h.role === 'owner' && <Button title={`Invite Owner to ${h.name}`} tone="quiet" disabled={busy}
+      onPress={() => { choose(h.id); reset('invite'); }}/>;
+  }
+  const remoteSessions = new Map<string, number>();
+  if (panel === 'sessions' && account) for (const session of account.sessions) {
+    if (!session.current) remoteSessions.set(session.client, (remoteSessions.get(session.client) ?? 0) + 1);
+  }
   return <View style={styles.card}>
     <Text style={styles.kicker}>ACCOUNT & PRIVACY</Text>
     <Text style={styles.label} selectable>{account?.email ?? controller.api.origin}</Text>
@@ -126,8 +134,7 @@ export function AccountPanel({controller, busy, reviewSaved}: {
         }}/>
         {account.households.map(h => <View key={h.id}>
           <Text style={styles.label}>{h.name} · {h.role}</Text>
-          {h.role === 'owner' && <Button title={`Invite Owner to ${h.name}`} tone="quiet" disabled={busy}
-            onPress={() => { choose(h.id); reset('invite'); }}/>}
+          {inviteOwner(h)}
         </View>)}
         <Button title="Accept invitation" tone="quiet" disabled={busy} onPress={() => reset('accept')}/>
         <Button title="Review account deletion" tone="danger" disabled={busy} onPress={() => reset('delete')}/>
@@ -181,7 +188,9 @@ export function AccountPanel({controller, busy, reviewSaved}: {
         {account.sessions.map(s => <View key={s.id}>
           <Text style={styles.label}>{s.current ? 'This phone · ' : ''}{s.client}</Text>
           <Text style={styles.note}>Signed in {new Date(s.createdAt).toLocaleString()} · Expires {new Date(s.expiresAt).toLocaleString()}</Text>
-          {!s.current && <Button title={`Sign out ${s.client} session`} tone="danger" disabled={busy} onPress={() => {
+          {!s.current && <Button title={`Sign out ${s.client} session` +
+            ((remoteSessions.get(s.client) ?? 0) > 1 ? ' · ' + new Date(s.createdAt).toLocaleString() : '')}
+            tone="danger" disabled={busy} onPress={() => {
             void controller.confirm(
               () => confirm('End this coordinator session?', s.client + ' · ' + new Date(s.createdAt).toLocaleString() +
                 '. Local controller pairings stay active.'),
@@ -196,7 +205,7 @@ export function AccountPanel({controller, busy, reviewSaved}: {
           <Text style={styles.note}>Share privately. This code can be used once in the next seven days.</Text>
           <Text style={styles.highlight} selectable>{invitation}</Text>
         </> : <>
-          <Field label="New Owner email" value={email} onChange={setEmail}/>
+          <Field label="New Owner email" inputMode="email" value={email} onChange={setEmail}/>
           <Button title="Create Owner invitation" disabled={busy || !email.trim()} onPress={() => {
             void controller.confirm(
               () => confirm('Give full Owner access?', email + ' will control every property in ' + target.name + ' after acceptance.'),
@@ -223,6 +232,7 @@ export function AccountPanel({controller, busy, reviewSaved}: {
           <Text style={styles.label}>{h.name}</Text>
           <Text style={styles.highlight}>{householdImpact(h)}</Text>
           {h.properties.map(p => <Text key={p.id} style={styles.note}>{p.name}{p.paired ? ' · controller paired' : ''}</Text>)}
+          {(h.outcome === 'transfer' || h.outcome === 'release') && inviteOwner(h)}
         </View>)}
         {!deletionBlocked(account) && <>
           <Field label="Type your account email" value={email} onChange={setEmail}/>

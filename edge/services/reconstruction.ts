@@ -57,6 +57,7 @@ export interface MappingReconstructionOptions {
   readonly rgbDepthFallback?: RgbOnlyDepthFallback;
   readonly cloud?: Pick<CloudLink, 'connected' | 'uploadWorld'> & {
     on(event: 'connected', listener: () => void): void;
+    emit(event: 'resync-required', homeId: string): void;
   };
   readonly worldCache?: WorldCache;
   readonly onWorldUpdated?: (
@@ -402,12 +403,17 @@ export class MappingReconstructionService implements CaptureProcessor {
           if (receipt.digest !== digest) {
             throw new Error('Cloud acknowledged a different world archive digest.');
           }
-          // Upload acknowledgements can lag behind the locally active world.
-          // Only its own receipt may update the digest served with that revision.
-          if (this.#options.store.home(commit.homeId)?.worldRevision === commit.worldRevision) {
-            this.#options.store.setWorldDigest(commit.homeId, receipt.digest);
-          }
-          this.#options.store.acknowledgeWorldCommit(commit.id);
+          // The old cloud world may have acknowledged and filtered readings for
+          // newly added IDs. Remember the refresh even if the socket drops now.
+          const {store} = this.#options;
+          const current = store.transaction(() => {
+            store.acknowledgeWorldCommit(commit.id);
+            if (store.home(commit.homeId)?.worldRevision !== commit.worldRevision) return false;
+            store.setWorldDigest(commit.homeId, receipt.digest);
+            store.markWorldSnapshotPending(commit.homeId, commit.worldRevision);
+            return true;
+          });
+          if (current && this.#options.cloud.connected) this.#options.cloud.emit('resync-required', commit.homeId);
           await rm(commit.archivePath, {force: true});
         }
       }

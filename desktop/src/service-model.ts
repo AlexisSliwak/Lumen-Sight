@@ -19,8 +19,14 @@ const names = new Map([
 ]);
 
 export function privateServices(output: string, identity: string, edge: boolean | 'pending', worker: boolean): ServiceList {
-  const decoded: unknown = output.trim().startsWith('[') ? JSON.parse(output)
-    : output.trim() ? output.trim().split(/\r?\n/u).map(line => JSON.parse(line)) : [];
+  const rows = output.trim();
+  let decoded: unknown;
+  try {
+    decoded = rows.startsWith('[') ? JSON.parse(rows) : rows ? rows.split(/\r?\n/u).map(line => JSON.parse(line)) : [];
+  } catch {
+    // Syntax errors may contain part of a container command.
+    throw new Error('Docker Compose returned an unreadable service list. Check Docker and refresh.');
+  }
   if (!Array.isArray(decoded)) throw new Error('Expected a Docker Compose service list.');
   const seen = new Map<string, Component>();
   for (const row of decoded) {
@@ -111,12 +117,17 @@ export class Railway {
     if (!response.ok || !response.body) throw new Error('Railway is unavailable. Check your project token and connection.');
     const output: Uint8Array[] = [];
     let size = 0;
-    for await (const part of response.body) {
-      size += part.length;
-      if (size > 1024 * 1024) throw new Error('Railway service list is too large.');
-      output.push(part);
+    try {
+      for await (const part of response.body) {
+        size += part.length;
+        if (size > 1024 * 1024 || ended.aborted) break;
+        output.push(part);
+      }
+    } catch {
+      throw new Error(ended.aborted ? 'The Railway session has ended.' : 'Railway stopped responding. Check your connection and refresh.');
     }
     if (ended.aborted) throw new Error('The Railway session has ended.');
+    if (size > 1024 * 1024) throw new Error('Railway service list is too large.');
     let decoded: unknown;
     try { decoded = JSON.parse(Buffer.concat(output).toString('utf8')); }
     catch { throw new Error('Railway returned an invalid response. Refresh Services.'); }
@@ -136,11 +147,15 @@ export class Railway {
     const environment = record(data.environment);
     const edges = record(environment.serviceInstances).edges;
     if (environment.id !== id || !Array.isArray(edges)) throw new Error('Railway environment changed. Reconnect first.');
+    const seen = new Set<string>();
     const components = edges.map((item: unknown): Component => {
       const service = record(record(item).node);
+      const id = label(service.id);
+      if (seen.has(id)) throw new Error('Railway returned duplicate service IDs. Refresh before making changes.');
+      seen.add(id);
       const deployment = service.latestDeployment ? record(service.latestDeployment) : undefined;
       const status = deployment ? label(deployment.status) : 'not deployed';
-      return {name: label(service.serviceName), id: label(service.id), status, health: '',
+      return {name: label(service.serviceName), id, status, health: '',
         revision: deployment ? label(deployment.id) : 'absent',
         operations: status === 'SUCCESS' ? ['restart', 'stop', 'update']
           : ['STOPPED', 'REMOVED', 'CRASHED', 'FAILED', 'SLEEPING'].includes(status) ? ['start'] : []};

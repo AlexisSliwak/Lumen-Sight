@@ -25,6 +25,7 @@ enum class EditorTool {
 
 enum class DisplayMode { Voxels, Smooth };
 enum class EditorSelectionMode { Object, Vertex, Edge, Face };
+enum class ExplorerKind { Object, Boundary, Section, Portal, Camera, Fixture, Zone };
 enum class EditorPrimitive { Box, Wall, Slab, Sphere, Cylinder, Cone };
 enum class ComponentPreset {
     HingedDoor,
@@ -136,6 +137,12 @@ public:
         double verticalPixels,
         double degreesPerPixel = 0.25);
     void setCamera(EditorCamera camera);
+    // Framing and returning to the previous view never enter the edit history.
+    void frameSelection(double viewportAspectRatio);
+    void frameLayout(double viewportAspectRatio, const std::string& collection = {});
+    void focusExplorerItem(ExplorerKind kind, const std::string& id, double viewportAspectRatio);
+    [[nodiscard]] bool hasPreviousView() const { return previousView_.has_value(); }
+    void previousView();
     void setSelection(std::optional<std::string> id);
     [[nodiscard]] bool hasObjectSelection() const;
     void setSelectedElement(std::optional<std::size_t> index);
@@ -180,6 +187,7 @@ public:
     void setComponentParameter(const std::string& id, double parameter);
     void setCameraFov(double horizontalFovDegrees);
     void setObjectHidden(std::string id, bool hidden);
+    void setCollectionHidden(std::string collection, bool hidden);
     void showAllHidden();
     void setObjectCollection(const std::string& id, const std::string& collection);
     void setPersonPath(const std::string& id, PersonPath path);
@@ -226,6 +234,7 @@ public:
 private:
     IWorldStore& store_;
     EditorCamera camera_;
+    std::optional<EditorCamera> previousView_;
     EditorStatus status_;
     std::map<std::string, std::string> keyBindings_;
     std::uint64_t nextTransaction_{1};
@@ -239,12 +248,13 @@ private:
     mutable std::int64_t cachedPlaybackDurationNs_{};
     mutable bool cachedLoopingPersonPath_{};
 
-    void refreshRevision();
+    void refreshRevision(const SpatialWorld* beforeVisibilityChange = nullptr);
+    void frameBounds(const Aabb& bounds, double viewportAspectRatio);
     void refreshPlaybackStatus();
     void refreshPathMetadata() const;
     [[nodiscard]] std::int64_t playbackDurationNs() const;
     [[nodiscard]] bool hasLoopingPersonPath() const;
-    void reconcileSelection();
+    void reconcileSelection(const SpatialWorld* beforeVisibilityChange = nullptr);
     void validateVertexSelection(
         const std::set<EditorVertexRef>& vertices) const;
     void applyVertexTransform(

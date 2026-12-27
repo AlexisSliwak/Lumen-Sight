@@ -370,6 +370,34 @@ async function idleSession() {
   return {endpoint, sessions, replacement};
 }
 
+test('readiness only exposes bounded, relevant examples for the requested property', async () => {
+  const {endpoint, sessions, replacement} = await idleSession();
+  await sessions.save(replacement);
+  const code = 'managed_fixture_unavailable';
+  const first = {code, kind: 'light', id: 'desk'};
+  const report = {home_id: 'home-1', config_revision: 1, world_revision: 2,
+    active_lease: true, blockers: [code], can_activate: true};
+  let body: unknown = report;
+  const client = new HttpControlPlaneClient({endpoint, sessionStore: sessions, fetchImplementation: async url => {
+    assert.equal(String(url), endpoint + '/api/v2/homes/home-1/readiness');
+    return jsonResponse(body);
+  }});
+  const read = () => client.readiness('home-1', false);
+  const legacy = await read();
+  assert.equal(legacy.canActivate, false, 'a returned blocker always wins');
+  assert.equal(legacy.affected, undefined);
+  body = {...report, affected: [null, 4, {}, {...first, home_id: 'home-2'}, {...first, kind: 'other'},
+    {...first, id: 'x'.repeat(257)}, {...first, id: 'a\nb'}, {...first, code: 'unknown'},
+    {...first, extra: 'private'}, first, {...first, id: 'lamp'}, {...first, id: 'entry'}, {...first, id: 'hall'}]};
+  assert.deepEqual((await read()).affected, [first, {...first, id: 'lamp'}, {...first, id: 'entry'}]);
+  body = {...report, blockers: [], affected: [first]};
+  assert.deepEqual(await read(), {...legacy, blockers: [], canActivate: true});
+  for (const invalid of [{home_id: 'home-2'}, {blockers: [null]}, {world_revision: -1}, {can_activate: 1}]) {
+    body = {...report, ...invalid};
+    await assert.rejects(read(), /Unexpected activation readiness/u);
+  }
+});
+
 test('remote logout cannot restore credentials or sign out a newer login, even if the device goes offline', async () => {
   for (const offline of [true, false]) {
     const {endpoint, sessions, replacement} = await idleSession();
@@ -1603,6 +1631,93 @@ test('lost create response survives a process restart and a later deliberate cre
   assert.equal(keys[0], keys[1]);
   assert.notEqual(keys[0], keys[2]);
   assert.deepEqual((await sessions().load(endpoint)).pendingHomeCreations, {});
+});
+
+test('a queued correction survives a failed retry-key write and recovers with the same key', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-count-cleanup-'));
+  roots.push(root);
+  const endpoint = 'https://control.example.test';
+  const protector = new TestSessionProtector();
+  const sessions = new SessionStore(join(root, 'session.json'), protector);
+  await sessions.save({endpoint, authGeneration: 'owner', tokens: {
+    accessToken: 'test', refreshToken: 'refresh',
+    accessTokenExpiresAt: '2099-01-01T00:00:00Z', refreshTokenExpiresAt: '2099-01-01T00:00:00Z',
+  }});
+  const protect = protector.protect;
+  const keys: string[] = [];
+  const client = new HttpControlPlaneClient({endpoint, sessionStore: sessions, fetchImplementation: async (_url, init) => {
+    const key = new Headers(init?.headers).get('idempotency-key');
+    assert.ok(key);
+    keys.push(key);
+    if (keys.length === 1) protector.protect = async () => { throw new Error('private provider diagnostic'); };
+    return jsonResponse({home_id: 'home', section_id: 'study', request_id: key, requested_count: 0, status: 'queued'});
+  }});
+  const clear = () => client.clearOccupancy('study', 'home', {count: 2, worldRevision: 8});
+  const {cleanupWarning, ...receipt} = await clear();
+  assert.deepEqual(receipt, {homeId: 'home', sectionId: 'study', requestId: keys[0], requestedCount: 0, status: 'queued'});
+  assert.match(cleanupWarning ?? '', /retry key/i);
+  assert.doesNotMatch(cleanupWarning ?? '', /private provider/);
+  assert.deepEqual(Object.values((await sessions.load(endpoint)).pendingCountReviews ?? {}), keys);
+  await assert.rejects(clear());
+  assert.equal(keys.length, 1, 'reservation failure must stop the next request before dispatch');
+  protector.protect = protect;
+  assert.deepEqual(await clear(), receipt);
+  assert.deepEqual((await sessions.load(endpoint)).pendingCountReviews, {});
+  assert.notEqual((await clear()).requestId, receipt.requestId);
+});
+
+test('an unreadable session after acceptance withholds the scoped correction receipt', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-count-unreadable-'));
+  roots.push(root);
+  const endpoint = 'https://control.example.test';
+  const protector = new TestSessionProtector();
+  const sessionStore = new SessionStore(join(root, 'session.json'), protector);
+  await sessionStore.save({endpoint, authGeneration: 'owner', tokens: {
+    accessToken: 'test', refreshToken: 'refresh',
+    accessTokenExpiresAt: '2099-01-01T00:00:00Z', refreshTokenExpiresAt: '2099-01-01T00:00:00Z',
+  }});
+  const client = new HttpControlPlaneClient({endpoint, sessionStore, fetchImplementation: async (_url, init) => {
+    const key = new Headers(init?.headers).get('idempotency-key');
+    protector.unprotect = async () => { throw new Error('private provider diagnostic'); };
+    return jsonResponse({home_id: 'north', section_id: 'study', request_id: key, requested_count: 0, status: 'queued'});
+  }});
+  await assert.rejects(client.clearOccupancy('study', 'north'), (error: unknown) => {
+    assert.ok(error instanceof UnreadableSessionError);
+    assert.match(error.message, /Request accepted.*retry key/);
+    assert.doesNotMatch(error.message, /north|study|private provider|[a-f0-9-]{36}/i);
+    return true;
+  });
+});
+
+test('a confirmed correction retires older reviews of that section without losing other retry keys', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'lumen-count-reviews-'));
+  roots.push(root);
+  const endpoint = 'https://control.example.test';
+  const sessions = () => new SessionStore(join(root, 'session.json'), new TestSessionProtector());
+  await sessions().save({endpoint, authGeneration: 'owner', tokens: {
+    accessToken: 'test', refreshToken: 'refresh',
+    accessTokenExpiresAt: '2099-01-01T00:00:00Z', refreshTokenExpiresAt: '2099-01-01T00:00:00Z',
+  }});
+  const keys: string[] = [];
+  const clear = (section: string, count: number, outcome: 'lost' | 'stale' | 'accepted') =>
+    new HttpControlPlaneClient({endpoint, sessionStore: sessions(), fetchImplementation: async (_url, init) => {
+      const key = new Headers(init?.headers).get('idempotency-key');
+      assert.ok(key);
+      keys.push(key);
+      if (outcome === 'lost') throw new TypeError('fetch failed');
+      if (outcome === 'stale') return jsonResponse({error: {code: 'revision_conflict'}}, 409);
+      return jsonResponse({home_id: 'home', section_id: section, request_id: key, requested_count: 0, status: 'queued'});
+    }}).clearOccupancy(section, 'home', {count, worldRevision: 8});
+
+  await assert.rejects(clear('study', 2, 'lost'));
+  await assert.rejects(clear('lobby', 1, 'lost'));
+  await assert.rejects(clear('study', 3, 'stale'), {code: 'revision_conflict'});
+  await clear('study', 3, 'accepted');
+  assert.notEqual(keys[2], keys[3], 'a known rejection needs no retry');
+  assert.equal((await clear('lobby', 1, 'accepted')).requestId, keys[1]);
+  assert.notEqual((await clear('study', 2, 'accepted')).requestId, keys[0],
+    'the same headcount after a confirmed correction represents a new decision');
+  assert.deepEqual((await sessions().load(endpoint)).pendingCountReviews, {});
 });
 
 test('local pause is bound, retryable without a coordinator and requires the exact Shadow receipt', async () => {

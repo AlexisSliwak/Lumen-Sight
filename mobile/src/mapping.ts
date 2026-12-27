@@ -15,6 +15,7 @@ import {
 } from './validation';
 const stoppedWithoutSave = 'Camera stopped. The last save failed. Free storage and retry upload. Encrypted frames are preserved.';
 const unconfirmedStop = 'Capture shutdown failed. Close the app to release the camera.';
+const lostTracking = 'Tracking was lost. Hold still and mark this position again.';
 
 export class Mapping {
   capabilities: Json | null = null;
@@ -33,7 +34,8 @@ export class Mapping {
   shutdownError = '';
   private requestedMarker?: SurveyMarker;
   private capabilityRequest = 0;
-  surveyCount = 0;
+  private readonly survey: SurveyMarker[] = [];
+  get surveyCount(): number { return this.survey.length; }
   tracked: boolean | null = null;
   metric: boolean | null = null;
   surveyWaiting = false;
@@ -126,7 +128,7 @@ export class Mapping {
     if (!this.available || this.selected !== home || this.pairingRejected) return;
     const generation = this.generation, requestId = ++this.capabilityRequest;
     const current = () => this.generation === generation && this.capabilityRequest === requestId;
-    this.status = null;
+    // The coordinator can lag the local world. Keep the survey base until the controller confirms a change.
     this.statusDetail = 'Checking local controller…';
     this.notify();
     try {
@@ -171,11 +173,30 @@ export class Mapping {
       this.notify();
     }
   }
+  // Only saved, tracked marks count. The controller still verifies the measured poses.
+  surveyIssue(revision: number, position?: SurveyMarker['position_m']): string | undefined {
+    const [a, b] = this.survey;
+    if (!a) return;
+    if (a.world_revision !== revision)
+      return 'The world changed after position A. Start a new pass to survey this revision.';
+    if (!position) return;
+    const [x, , z] = a.position_m;
+    const dx = position[0] - x, dz = position[2] - z;
+    if (!b) {
+      if (Math.hypot(dx, dz) < 1) return 'B must be at least 1 m from A horizontally. Check X and Z.';
+      return;
+    }
+    const bx = b.position_m[0] - x, bz = b.position_m[2] - z;
+    if (Math.abs(bx * dz - bz * dx) / Math.hypot(bx, bz) < 0.5)
+      return 'C must be at least 0.5 m to the side of the line through A and B.';
+  }
   mark(home: string, marker: SurveyMarker): void {
     if (!this.capturing(home) || this.surveyWaiting || this.surveyCount >= 3 ||
         this.tracked !== true || marker.position_m.some(value =>
           !Number.isFinite(value) || Math.abs(value) > 100_000))
       throw new Error('Wait for steady tracking and check all three coordinates.');
+    const issue = this.surveyIssue(marker.world_revision, marker.position_m);
+    if (issue) throw new Error(issue);
     this.requestedMarker = marker;
     this.surveyWaiting = true;
     this.notify();
@@ -201,6 +222,7 @@ export class Mapping {
     if (home !== this.selected) {
       this.detail = '';
       this.uploadsPaused = false;
+      this.survey.length = 0;
     }
     this.ready = false;
     this.pairingRejected = false;
@@ -282,7 +304,7 @@ export class Mapping {
       const pass = await this.spool.start(home, this.coordinator);
       this.owner = {home, id: pass.capture_id, generation};
       this.requestedMarker = undefined;
-      this.surveyCount = 0;
+      this.survey.length = 0;
       this.tracked = this.metric = null;
       this.surveyWaiting = false;
       this.active = pass.capture_id;
@@ -503,8 +525,10 @@ export class Mapping {
           this.metric = metadata.metric_depth === true && depth.byteLength > 0;
           if (marker) {
             this.surveyWaiting = false;
-            if (tracked) this.surveyCount++;
-            else this.detail = 'Tracking was lost. Hold still and mark this position again.';
+            if (tracked) {
+              this.survey.push(marker);
+              if (this.detail === lostTracking) this.detail = '';
+            } else this.detail = lostTracking;
           }
           this.notify();
           void this.sync(true);

@@ -341,7 +341,10 @@ async function start() {
     if (typeof revision !== 'number') throw new Error('Review the current world before restoring.');
     return runtime.property(string(id), true).restoreWorld(string(id), revision, string(digest));
   });
-  handle('inspect', async provider => desk.inspect(string(provider)));
+  // A slow Docker engine must not hold up a read from Railway. Each channel
+  // still admits one inspection at a time and changes stay serialized.
+  handle('inspect-local', async () => desk.inspect('local'));
+  handle('inspect-railway', async () => desk.inspect('railway'));
   handle('operate', async (provider, identity, id, revision, operation) =>
     desk.operate(string(provider), string(identity), string(id), string(revision), string(operation)));
   handle('railway', async token => desk.connectRailway(string(token)));

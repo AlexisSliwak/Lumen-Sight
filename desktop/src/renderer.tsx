@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState, type ReactNode} from 'react';
+import {useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {createRoot} from 'react-dom/client';
 import {
   Activity, ArrowRight, ArrowUpRight, BookOpen, Box, Building2, Camera, CheckCircle2,
@@ -7,11 +7,11 @@ import {
   UserRound, Users, X, type LucideIcon,
 } from 'lucide-react';
 import type {Action, HomeLiveConnectionState, RuntimeSnapshot, StudioSnapshot, StudioState, WorkspacePage} from './contracts';
-import {liveGroups} from '../../shared/live-status';
+import {liveGroups, matchWords} from '../../shared/live-status';
 import {ApplicationPanel, StudioNotice, UpdateBanner, useSettings} from './application-panel';
 import {Atelier} from './atelier';
-import {Dialog, message, ReviewForm, type Review} from './forms';
-import {Room} from './room';
+import {Dialog, FilterInput, message, ReviewForm, type Review} from './forms';
+import {Room, type RoomSelection} from './room';
 import {Services, useServiceDesk} from './services-panel';
 import './room.css';
 
@@ -32,11 +32,27 @@ const icons = new globalThis.Map<string, LucideIcon>([
   ['pair', Radio], ['doctor', Activity], ['check', RefreshCw], ['install', Hammer], ['phone', Radio],
 ]);
 const pages = new Set(['overview','live','homes','lights','cameras','occupancy','edge','account','tools']);
+const inventories = new Set(['homes','lights','cameras','occupancy','sessions','phones','candidates','discover']);
+const controller = nav('edge','Controller');
+const live = nav('live', 'Live status');
+const allReadings = {issues: false, query: ''};
 const accountPages = new Set(['device','deviceComplete','resetSession','register','restartEnrollment','identity','sessions','reviewDeletion','inviteOwner','acceptInvite',
   'exportAccount','revokeSession','deleteAccount','prepareReplacement','confirmReplacement','cancelReplacement','checkReplacement']);
 const revisionActions = new Set(['active','shadow','classify','assign','on','off','auto','cloud-on','cloud-off','remove',
-  'connect','calibrate','pair','release','pause','restore']);
-const backToRoom = new Set(['on','off','auto','assign','classify','model','active','shadow']);
+  'connect','calibrate','pair','release','pause','restore','clear']);
+const fixtureActions = new Set(['on','off','auto','assign','classify']);
+const backToRoom = new Set([...fixtureActions,'model','active','shadow']);
+
+function parentSection(screen: string): Action | undefined {
+  if (accountPages.has(screen)) return account;
+  if (fixtureActions.has(screen) || ['fixture','candidates','add'].includes(screen)) return nav('lights','Lights');
+  if (['discover','connect','calibrate','remove','cloud-on','cloud-off'].includes(screen)) return nav('cameras','Cameras');
+  if (['phones','revokePhone','pair','phone','bind','ha','release'].includes(screen)) return controller;
+  if (screen === 'clear') return nav('occupancy','Occupancy');
+  if (screen === 'exportSnapshot') return live;
+  return undefined;
+}
+
 function icon(key: string, size = 17) {
   const Icon = icons.get(key) ?? ChevronRight;
   return <Icon size={size}/>;
@@ -89,39 +105,52 @@ function Buttons({items = [], act, primary = false}: {items: Action[] | undefine
   </div>;
 }
 
-function LiveStatus({page, snapshot, connection, act}: {
+function LiveStatus({page, snapshot, connection, act, filters, change, openZone}: {
   page: WorkspacePage; snapshot: RuntimeSnapshot; connection: HomeLiveConnectionState; act: Act;
+  filters: typeof allReadings; change: (filters: typeof allReadings) => void; openZone: (id: string) => void;
 }) {
-  const [issues, onlyIssues] = useState(false);
-  const {count, rows} = liveGroups(snapshot, issues);
+  const {issues, query} = filters;
+  const {count, rows} = useMemo(() => liveGroups(snapshot, issues, query), [snapshot, issues, query]);
+  const applied = snapshot.appliedLifecycle === undefined ? snapshot.home.appliedLifecycle : snapshot.appliedLifecycle;
   return <section className="content workspace live-status">
     <div className="row spread wrap">
       <div><span className="eyebrow">{page.homeName}</span><h1>Live status</h1></div>
       <Buttons act={act} items={page.actions}/>
     </div>
     <div className="card detail">
-      <div className="row spread wrap">
-        <strong className={connection === 'live' && snapshot.edge.state === 'online' ? 'mint' : 'amber'}>
-          {connection === 'live' ? 'Live' : 'Last known · ' + connection} · Controller {snapshot.edge.state}
-        </strong>
-        <button className="ghost" aria-pressed={issues} onClick={() => onlyIssues(!issues)}>
-          {issues ? 'Show all' : 'Issues only'} · {count}
-        </button>
-      </div>
-      <p>Requested {snapshot.lifecycle} · Applied {snapshot.appliedLifecycle ?? 'unconfirmed'}</p>
+      <strong className={connection === 'live' && snapshot.edge.state === 'online' ? 'mint' : 'amber'}>
+        {connection === 'live' ? 'Live · Controller' : 'Last known · ' + connection + ' · Controller was'} {snapshot.edge.state}
+      </strong>
+      <p>Requested {snapshot.lifecycle} · Applied {applied ?? 'unconfirmed'}</p>
       <small>World {snapshot.worldRevision} · Configuration {snapshot.configRevision} · Event {snapshot.eventSequence}</small>
     </div>
-    {!rows.length && <p role="status">No flagged readings in this snapshot.</p>}
+    <div className="row wrap">
+      <FilterInput label="Filter readings" placeholder="Find a name, ID, state or issue" value={query}
+        change={query => change({...filters, query})}/>
+      <button className="ghost" title="Flagged readings across this property" aria-pressed={issues}
+        onClick={() => change({...filters, issues:!issues})}>
+        {issues ? 'Show all' : 'Issues only'} · {count}
+      </button>
+    </div>
+    {!rows.length && <div className="row wrap">
+      <p role="status">{query.trim() ? 'No readings match these filters.' : 'No flagged readings in this snapshot.'}</p>
+      <button className="plain" onClick={() => change(allReadings)}>Clear filters</button>
+    </div>}
     {rows.map(({title, columns, readings, detail}) => <section className="card readings" key={columns[0]}>
       <h2>{title}</h2>
       {detail ? <p>{detail}</p> : <table>
         <thead><tr>{columns.map(column => <th key={column} scope="col">{column}</th>)}</tr></thead>
-        <tbody>{readings.map(({open, name, values, issue}, i) =>
-          <tr key={open?.target ?? i}>
-            <th scope="row">{open ? <button className="plain" onClick={() => act(open)}>{name} <ChevronRight size={13}/></button> : name}
-              {issue && <small className="amber">{issue}</small>}</th>
-            {values.map((value, j) => <td key={columns[j+1]}>{value}</td>)}
-          </tr>)}</tbody>
+        <tbody>{readings.map(({open, name, values, issue, entityId, zoneId}) => {
+          const id = entityId ?? open?.target ?? zoneId;
+          return <tr key={open?.target ?? zoneId}>
+            <th scope="row">{open || zoneId ? <button className="plain" aria-label={id && id !== name ? name + ' · ' + id : name}
+              onClick={() => open ? act(open) : zoneId && openZone(zoneId)}>
+              {name} <ChevronRight size={13}/></button> : name}
+              {id && id !== name && <small>{id}</small>}
+              {issue && !values.includes(issue) && <small className="amber">{issue}</small>}</th>
+            {values.map((value, j) => <td key={columns[j+1]} className={value === issue ? 'amber' : undefined}>{value}</td>)}
+          </tr>;
+        })}</tbody>
       </table>}
     </section>)}
   </section>;
@@ -132,9 +161,18 @@ function Workspace({page, screen, act, snapshot, focused, showAll}: {
   page: WorkspacePage; screen: string; act: Act; snapshot: RuntimeSnapshot | undefined;
 }) {
   const [find, filter] = useState('');
-  const query = find.trim().toLowerCase();
-  const rows = (page.rows ?? []).filter(row => (!focused || row.id === focused) &&
-    (!query || (row.title + ' ' + row.detail).toLowerCase().includes(query)));
+  const [overridesOnly, limit] = useState(false);
+  const query = find.trim();
+  // Filter the reviewed inventory, never a newer live snapshot with different controls.
+  const overrides = useMemo(() => screen === 'lights' ?
+    page.rows?.filter(row => row.overrideMode && row.overrideMode !== 'auto') ?? [] : [], [page.rows, screen]);
+  const rows = useMemo(() => {
+    const items = overridesOnly ? overrides : page.rows ?? [];
+    if (focused) return items.filter(row => row.id === focused);
+    if (!query) return items;
+    const matches = matchWords(query);
+    return items.filter(row => matches([row.title, row.detail, row.id].join(' ')));
+  }, [page.rows, focused, query, overridesOnly, overrides]);
   const owner = page.role === 'owner';
   const setup: Action = {key: 'setupEdge', label: 'Set up this computer', fields: [
     {key:'endpoint',label:'Local HTTPS address',initial:'https://127.0.0.1:7341'},
@@ -142,14 +180,18 @@ function Workspace({page, screen, act, snapshot, focused, showAll}: {
       {initial:page.description.split('\n')[0] ?? ''} : {})},
   ]};
   const accountPage = screen === 'account' && !page.signedIn;
-  const empty = !rows.length && !focused && !query && ['homes','cameras','occupancy','lights'].includes(screen);
-  const fallback = accountPages.has(screen) ? account : page.home ? nav('overview','Room') : page.signedIn ? nav('homes','Properties') : welcome;
+  const empty = !rows.length && !focused && !query && !overridesOnly && ['homes','cameras','occupancy','lights'].includes(screen);
+  const fallback = parentSection(screen) ??
+    (page.home ? nav('overview','Overview') : page.signedIn ? nav('homes','Properties') : welcome);
   const detailPage = !pages.has(screen);
+  // These service pages also include a plain back action for the native editor.
+  const hasBackAction = fixtureActions.has(screen) || ['phones','add','connect','exportSnapshot'].includes(screen);
+  const actions = hasBackAction ? page.actions?.filter(item => item.key !== fallback.key) : page.actions;
   const sensitive = ['device','register','restartEnrollment','prepareReplacement','pair','phone','inviteOwner'].includes(screen);
-  const compact = !['edge','tools','account','fixture'].includes(screen) && (page.actions?.length ?? 0) <= 2;
+  const compact = !['edge','tools','account','fixture'].includes(screen) && (actions?.length ?? 0) <= 2;
   const body = <>
     {page.description && <p className={sensitive ? 'sensitive' : 'description'}>{page.description}</p>}
-    {!compact || empty ? <Buttons act={act} items={page.actions} primary={screen !== 'fixture'}/> : null}
+    {!compact || empty ? <Buttons act={act} items={actions} primary={screen !== 'fixture'}/> : null}
   </>;
   return <section className="content workspace">
     <div className="row spread wrap">
@@ -158,7 +200,7 @@ function Workspace({page, screen, act, snapshot, focused, showAll}: {
           <span className="eyebrow">{page.homeName || (accountPage ? 'Connect' : 'Workspace')}</span>}
         <h1>{page.title}</h1>
       </div>
-      {!empty && compact && <Buttons act={act} items={page.actions} primary/>}
+      {!empty && compact && <Buttons act={act} items={actions} primary/>}
     </div>
     {screen === 'edge' && <div className="card edge-summary"><div className="row"><Cpu className="mint" size={21}/>
       <h2>Property controller</h2></div>{body}
@@ -181,13 +223,23 @@ function Workspace({page, screen, act, snapshot, focused, showAll}: {
       {screen === 'fixture' && <small>Actions use the configuration reviewed here. Reopen this fixture after a conflict.</small>}
     </div>)}
     {accountPage && <button className="plain" onClick={() => act(services)}>Manage hosting and services <ArrowRight size={16}/></button>}
-    {focused && <div className="row"><small>{rows.length ? 'Search result' : 'This item is no longer listed.'}</small>
-      <button className="plain" onClick={showAll}>Show all</button></div>}
-    {!focused && (page.rows?.length ?? 0) > 4 && <label className="search"><Search size={16}/><input type="search"
-      value={find} onChange={e=>filter(e.currentTarget.value)} aria-label="Filter list" placeholder={`Filter ${page.title.toLowerCase()}`}/></label>}
-    {query && !rows.length && <p>No matching items.</p>}
+    {focused && <div className="row wrap">
+      <small>{rows.length ? 'Selected item' : 'This item is no longer listed.'}</small>
+      <button className="plain" onClick={showAll}>Show all</button>
+      <Buttons act={act} items={[live]}/>
+    </div>}
+    {!focused && inventories.has(screen) && (!!page.rows?.length || find || overridesOnly) && <div className="row wrap">
+      <FilterInput label="Filter list" value={find} change={filter} placeholder={`Filter ${page.title.toLowerCase()}`}/>
+      {screen === 'lights' && <button className="ghost" aria-pressed={overridesOnly} onClick={() => limit(!overridesOnly)}>
+        {overridesOnly ? 'Show all' : 'Overrides only'} · {overrides.length}
+      </button>}
+      <small role="status">{rows.length} of {page.rows?.length ?? 0}</small>
+    </div>}
+    {(query || overridesOnly) && !rows.length && <p role="status">
+      {query ? 'No matching items.' : 'No overrides in this list.'}
+    </p>}
     {rows.length > 0 && <div className="list">
-      {rows.map((row,i) => <article key={row.actions?.[0]?.target ?? i} className="line">
+      {rows.map((row,i) => <article key={row.id ?? row.actions?.[0]?.target ?? i} className="line">
         <div className="symbol">{icon(screen,19)}</div>
         <div className="grow"><h3>{row.title}</h3>{row.detail && <p>{row.detail}</p>}</div>
         <Buttons act={act} items={row.actions}/>
@@ -195,7 +247,8 @@ function Workspace({page, screen, act, snapshot, focused, showAll}: {
     </div>}
     {snapshot && ['cameras','lights','occupancy'].includes(screen) &&
       <div className="row"><small>List captured on open. Refresh for the latest observations.</small>
-        <button className="plain" onClick={() => act(nav(screen,page.title))}><RefreshCw size={14}/> Refresh</button></div>}
+        <button className="plain" aria-label={'Refresh ' + page.title}
+          onClick={() => act({key:screen, label:page.title, target:focused})}><RefreshCw size={14}/> Refresh</button></div>}
   </section>;
 }
 
@@ -211,7 +264,7 @@ function destinations(items: Action[], page?: WorkspacePage, snapshot?: RuntimeS
   if (!page.home) {
     for (const row of page.rows ?? []) {
       const action = row.actions?.find(a => a.key === 'select' && a.target);
-      if (action) list.push({label: row.title, detail: 'Property', iconKey: 'homes', destination: {kind:'view', action}});
+      if (action) list.push({label: row.title, detail: 'Property · ' + action.target, iconKey: 'homes', destination: {kind:'view', action}});
     }
     return list;
   }
@@ -238,12 +291,11 @@ function CommandMenu({items, page, snapshot, close, go}: {
   const selected = useRef<HTMLButtonElement>(null);
   useEffect(() => { input.current?.focus(); }, []);
   useEffect(() => { selected.current?.scrollIntoView({block: 'nearest'}); }, [index, query]);
-  const terms = query.trim().toLowerCase().split(/\s+/u);
+  const matchesWords = matchWords(query);
   const matches: Result[] = [];
   for (const item of list) {
     const id = item.destination.kind === 'view' ? '' : item.destination.id;
-    const text = (item.label + ' ' + item.detail + ' ' + id).toLowerCase();
-    if (terms.every(term => text.includes(term))) matches.push(item);
+    if (matchesWords(item.label + ' ' + item.detail + ' ' + id)) matches.push(item);
     if (matches.length > 40) break;
   }
   const truncated = matches.length > 40;
@@ -282,10 +334,11 @@ function CommandMenu({items, page, snapshot, close, go}: {
 function App() {
   const [state, set] = useState<StudioState>();
   const [screen, show] = useState('start');
-  const [review, ask] = useState<Review & {edgeId: string | null | undefined}>();
+  const [review, ask] = useState<Review & {edgeId: string | null | undefined; activationCurrent: (() => boolean) | undefined}>();
   const [palette, search] = useState(false);
   const [rowId, focusRow] = useState('');
-  const [selection, selectObject] = useState<{fixture: string | null; zone: string}>();
+  const [liveFilters, filterLive] = useState(allReadings);
+  const [selection, selectObject] = useState<RoomSelection>();
   const settings = useSettings();
   const serviceDesk = useServiceDesk();
   const [retry, offerRetry] = useState<Action>();
@@ -300,6 +353,7 @@ function App() {
   const page = state?.page;
   const snapshot = state?.snapshot;
   const localPause = state?.localPause ?? null;
+  const mode = localPause !== null ? 'Local Shadow' : snapshot?.home.appliedLifecycle ?? 'Unconfirmed';
   const home = page?.home ?? '';
   const owner = page?.role === 'owner';
   const signed = !!page?.signedIn;
@@ -313,27 +367,33 @@ function App() {
   function navigate(destination: Destination) {
     if (lock.current) return;
     search(false);
-    if (destination.kind === 'view') return act(destination.action);
-    const {kind, id} = destination;
-    const stale = () => fail('This item changed. Refresh the property and search again.');
-    if (!signed || !home || home !== destination.home || home !== snapshot?.homeId) return stale();
-    if (kind === 'camera' || kind === 'section') {
-      return act({key:kind === 'camera' ? 'cameras' : 'occupancy', label:'Open search result', target:id});
+    // Returning to the monitored property must keep local pause reachable
+    // during an outage. Explicit refresh and retry still go through run().
+    if (destination.kind === 'view') {
+      if (destination.action.key !== 'overview' || !signed || !home || snapshot?.homeId !== home) return act(destination.action);
+    } else {
+      const {kind, id} = destination;
+      const stale = () => fail('This item changed. Refresh the property and search again.');
+      if (!signed || !home || home !== destination.home || home !== snapshot?.homeId) return stale();
+      if (kind === 'camera' || kind === 'section') {
+        return act({key:kind === 'camera' ? 'cameras' : 'occupancy', label:'Open search result', target:id});
+      }
+      const fixture = snapshot.lights.find(l => l.homeId === home && (kind === 'light' ? l.id === id : l.zoneIds.includes(id)));
+      if (kind === 'light' ? !fixture : !snapshot.zones.some(z => z.homeId === home && z.id === id)) return stale();
+      selectObject({fixture:fixture?.id ?? null, zone:kind === 'zone' ? id : ''});
     }
-    const fixture = snapshot.lights.find(l => l.homeId === home && (kind === 'light' ? l.id === id : l.zoneIds.includes(id)));
-    if (kind === 'light' ? !fixture : !snapshot.zones.some(z => z.homeId === home && z.id === id)) return stale();
     fail(''); inform(''); offerRetry(undefined);
-    selectObject({fixture:fixture?.id ?? null, zone:kind === 'zone' ? id : ''});
     show('overview');
     view.current?.scrollTo({top:0});
   }
 
-  function act(action: Action) {
+  function act(action: Action, activationCurrent?: () => boolean) {
     if (lock.current) return;
     fail(''); inform(''); offerRetry(undefined); search(false);
     if (action.fields?.length || action.confirm) {
-      ask({action, home, edgeId:snapshot?.edge.id, worldRevision:snapshot?.worldRevision, revision: revisionActions.has(action.key) ?
-        (screen === 'fixture' || screen === 'cameras' ? page?.revision : snapshot?.configRevision ?? page?.revision) : undefined});
+      const inventory = screen === 'fixture' || screen === 'cameras' || screen === 'occupancy';
+      ask({action, home, activationCurrent, edgeId:snapshot?.edge.id, worldRevision:action.countReview?.worldRevision ?? snapshot?.worldRevision,
+        revision: revisionActions.has(action.key) ? (inventory ? page?.revision : snapshot?.configRevision ?? page?.revision) : undefined});
       return;
     }
     void run(action);
@@ -350,6 +410,25 @@ function App() {
       if (review && review.home !== home) throw new Error('The selected property changed. Reopen the action.');
       if (review?.revision !== undefined && snapshot && snapshot.configRevision !== review.revision) {
         throw new Error('Configuration changed while reviewing. Reopen this view before continuing.');
+      }
+      if (key === 'active') {
+        if (!signed || !owner || !home || snapshot?.homeId !== home || snapshot.home.role !== 'owner' ||
+            connection !== 'live' || localPause !== null || !review?.activationCurrent?.() ||
+            !review.edgeId || review.edgeId !== snapshot.edge.id || review.worldRevision !== snapshot.worldRevision) {
+          throw new Error('Activation checks changed. Close this dialog and review activation again.');
+        }
+        fields.reviewedWorldRevision = String(review.worldRevision);
+        fields.reviewedEdgeId = review.edgeId;
+      }
+      if (key === 'clear') {
+        const section = snapshot?.occupancy.find(s => s.homeId === home && s.sectionId === target);
+        if (!signed || !home || snapshot?.homeId !== home || (!owner && page?.role !== 'manager') || snapshot.home.role !== page?.role ||
+            !review || review.worldRevision !== snapshot.worldRevision || review.edgeId !== snapshot.edge.id ||
+            !section || !action.countReview || section.count !== action.countReview.count) {
+          throw new Error('Refresh Occupancy and review the current section and count again.');
+        }
+        fields.reviewedWorldRevision = String(action.countReview.worldRevision);
+        fields.reviewedCount = String(action.countReview.count);
       }
       if (key === 'server' || key === 'resetSession' || key === 'logout' || key === 'deleteAccount') serviceDesk.clear();
       if (key === 'services' || key === 'tools') {show(key); view.current?.scrollTo({top: 0}); return;}
@@ -398,6 +477,10 @@ function App() {
       const request = async (name: string, scope: string, selected = '', input: Record<string,string> = {}) => {
         const result = await window.lumen.request({key:name, home:scope, target:selected, fields:input});
         if (scope && current.current !== scope) return undefined;
+        if (result.page.home !== current.current) {
+          filterLive(allReadings);
+          selectObject(undefined);
+        }
         current.current = result.page.home;
         if ((signed || completed) && !result.page.signedIn) serviceDesk.clear();
         setConnection(result.connection);
@@ -418,8 +501,12 @@ function App() {
       let next = key;
       const login = key === 'login' || key === 'verify' || key === 'deviceComplete';
       if (login || backToRoom.has(key) || key === 'add') {
-        // Publish the receipt and retire the form before making a second,
-        // independent read. A failure here must never replay the action.
+        // The receipt unmounts Room. Keep the accepted target even when the
+        // operator used Lights or the default fixture without selecting it.
+        if (fixtureActions.has(key) && target && home && result.page.home === home) {
+          selectObject(prior => prior?.fixture === target ? prior : {fixture: target, zone: ''});
+        }
+        // Retire the form before refreshing so a retry never replays the action.
         set(result);
         show(key);
         ask(undefined);
@@ -479,7 +566,7 @@ function App() {
         if (!feed.page.signedIn) serviceDesk.clear();
         set(prior => prior && {version: prior.version, page: feed.page, connection: 'stopped'});
         fail(''); inform(''); offerRetry(undefined); focusRow(''); selectObject(undefined);
-        search(false); ask(undefined); show('failure');
+        search(false); ask(undefined); filterLive(allReadings); show('failure');
         view.current?.scrollTo({top: 0});
         return;
       }
@@ -492,9 +579,18 @@ function App() {
 
   useEffect(() => {
     const listener = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && !review && !busy) {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.isComposing || e.defaultPrevented || busy) return;
+      if (e.key.toLowerCase() === 'k' && !review) {
         e.preventDefault();
         search(open=>!open);
+      } else if (e.key.toLowerCase() === 'f') {
+        const scope = document.querySelector('dialog[open]') ?? view.current;
+        const input = scope?.querySelector<HTMLInputElement>('.search input[type=search]');
+        if (input) {
+          e.preventDefault();
+          input.focus();
+          input.select();
+        }
       }
     };
     window.addEventListener('keydown',listener);
@@ -502,13 +598,14 @@ function App() {
   }, [review, busy]);
 
   const rooms = (page?.navigation ?? []).filter(a => !['account','tools'].includes(a.key));
-  const navItems = signed ? rooms.map(item => item.key === 'edge' ? nav('edge','Controller') : item) : [welcome];
+  const navItems = signed ? rooms.map(item => item.key === 'edge' ? controller : item) : [welcome];
   const utilities = [services, editor, study, guide];
   const footer = [tools, account];
   const sidebar = [...navItems,...utilities,...footer];
-  const currentSection = accountPages.has(screen) ? 'account' : screen;
+  const currentSection = parentSection(screen)?.key ?? screen;
   const shortcuts = (items: Action[]) => items.map(a => <button className="nav-item" title={a.label}
-    aria-label={a.label} key={a.key} aria-current={currentSection === a.key ? 'page' : undefined} onClick={() => act(a)}>
+    aria-label={a.label} key={a.key} aria-current={currentSection === a.key ? 'page' : undefined}
+    onClick={() => navigate({kind:'view', action:a})}>
     {icon(a.key,18)}<span>{a.label}</span>
   </button>);
 
@@ -518,8 +615,10 @@ function App() {
   else if (screen === 'tools' && state) content = <ApplicationPanel version={state.version} settings={settings} act={act}/>;
   else if (page && screen === 'welcome' && !signed) content = <Welcome page={page} act={act}/>;
   else if (page && snapshot && screen === 'live') content = <LiveStatus key={home} page={page} snapshot={snapshot}
-    connection={connection} act={act}/>;
-  else if (snapshot && screen === 'overview') content = <Room key={home} selection={selection} snapshot={snapshot} connection={connection}
+    connection={connection} act={act} filters={liveFilters} change={filterLive}
+    openZone={id => navigate({kind:'zone', home, id})}/>;
+  else if (snapshot && screen === 'overview') content = <Room key={home} selection={selection} selectObject={selectObject}
+    snapshot={snapshot} connection={connection}
     localPause={localPause} act={act} initialElevation={settings.state.value.elevation} saveElevation={elevation => settings.change({elevation})}/>;
   else if (page) content = <Workspace key={screen + '/' + rowId} focused={rowId} showAll={() => focusRow('')} page={page} screen={screen} act={act} snapshot={snapshot}/>;
   return <div className={collapsed ? 'shell condensed' : 'shell'}>
@@ -533,10 +632,11 @@ function App() {
       <button className="jump" aria-label="Search commands" disabled={busy} onClick={() => search(true)}>
         <Search size={15}/><span>Go to…</span><kbd>{navigator.platform.includes('Mac') ? <Command size={11}/> : 'Ctrl'} K</kbd>
       </button>
-      {snapshot ? <div className="connection" title={`Event stream · ${connection}`}>
+      {snapshot ? <button className="connection" title={`Event stream · ${connection}`} onClick={() => act(live)}
+        disabled={busy} aria-label={`Open live status · ${connection} · ${snapshot.edge.state} · ${mode}`}>
         <span className={snapshot.edge.state === 'online' && connection === 'live' ? 'dot online' : 'dot'}/>
-        {connection === 'live' ? snapshot.edge.state : connection} <span className="pill">{localPause !== null ? 'Local Shadow' : snapshot.home.appliedLifecycle ?? 'Unconfirmed'}</span>
-      </div> : <div className="connection"><LockKeyhole size={14}/> {signed ? 'Signed in' : 'Local workspace'}</div>}
+        {connection === 'live' ? snapshot.edge.state : connection} <span className="pill">{mode}</span>
+      </button> : <div className="connection"><LockKeyhole size={14}/> {signed ? 'Signed in' : 'Local workspace'}</div>}
       <button className="icon" aria-label="Open account" onClick={() => act(account)}><UserRound size={18}/></button>
     </header>
     <nav aria-label="Studio">
@@ -568,6 +668,8 @@ function App() {
         <Server size={17}/><span>{serviceDesk.busy}…</span>
         <button className="plain" onClick={() => act(services)}>View Services</button>
       </div>}
+      {screen === 'overview' && snapshot && connection !== 'live' && localPause === null &&
+        <div className="banner alert" role="status">Last known state · {connection}. Waiting for the coordinator.</div>}
       {content}
     </div>
     {screen !== 'tools' && !review && <StudioNotice settings={settings.state} snapshot={snapshot} connection={connection}/>}

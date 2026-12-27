@@ -8,8 +8,10 @@
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 
 namespace lumen {
@@ -103,6 +105,39 @@ namespace {
         (corner & 2) != 0 ? bounds.max.y : bounds.min.y,
         (corner & 4) != 0 ? bounds.max.z : bounds.min.z,
     };
+}
+
+void extendBounds(std::optional<Aabb>& bounds, const Aabb& part) {
+    if (!bounds) {
+        bounds = part;
+        return;
+    }
+    bounds->min = {
+        std::min(bounds->min.x, part.min.x),
+        std::min(bounds->min.y, part.min.y),
+        std::min(bounds->min.z, part.min.z),
+    };
+    bounds->max = {
+        std::max(bounds->max.x, part.max.x),
+        std::max(bounds->max.y, part.max.y),
+        std::max(bounds->max.z, part.max.z),
+    };
+}
+
+void includePrism(std::optional<Aabb>& bounds, const auto& area) {
+    for (const auto& point : area.polygon) {
+        extendBounds(bounds, {{point.x, area.minY, point.z}, {point.x, area.maxY, point.z}});
+    }
+}
+
+void includeCamera(std::optional<Aabb>& bounds, const CameraDefinition& camera) {
+    extendBounds(bounds, camera.frustumBounds);
+    extendBounds(bounds, {camera.position, camera.position});
+}
+
+bool inCollection(std::string_view path, std::string_view collection) {
+    return path.starts_with(collection)
+        && (path.size() == collection.size() || path[collection.size()] == '/');
 }
 
 [[nodiscard]] EditorDerivedSelection deriveSelection(
@@ -1237,13 +1272,14 @@ EditorMesh evaluatedEntityMesh(
     return mesh;
 }
 
-std::optional<Vec3> selectedEditorVertexPivot(
+namespace {
+
+void visitSelectedVertices(
     const SpatialWorld& world,
     const std::set<EditorVertexRef>& selected,
     std::int64_t playbackTimeNs,
-    const std::map<std::string, EditorMesh>& previewMeshes) {
-    Vec3 total{};
-    std::size_t count{};
+    const std::map<std::string, EditorMesh>& previewMeshes,
+    const auto& visit) {
     std::optional<EvaluatedVertices> evaluated;
     const EditorMesh* preview = nullptr;
     const std::string* previousId = nullptr;
@@ -1263,14 +1299,27 @@ std::optional<Vec3> selectedEditorVertexPivot(
         }
         const auto index = reference.vertexIndex;
         if (preview && index < preview->vertices.size()) {
-            total = total + preview->vertices[index];
+            visit(preview->vertices[index]);
         } else if (evaluated && index < editableVertexCount(evaluated->entity)) {
-            total = total + (*evaluated)[index];
-        } else {
-            continue;
+            visit((*evaluated)[index]);
         }
-        ++count;
     }
+}
+
+} // namespace
+
+std::optional<Vec3> selectedEditorVertexPivot(
+    const SpatialWorld& world,
+    const std::set<EditorVertexRef>& selected,
+    std::int64_t playbackTimeNs,
+    const std::map<std::string, EditorMesh>& previewMeshes) {
+    Vec3 total{};
+    std::size_t count{};
+    visitSelectedVertices(world, selected, playbackTimeNs, previewMeshes,
+        [&](const Vec3& point) {
+            total = total + point;
+            ++count;
+        });
     return count == 0 ? std::nullopt
                       : std::optional<Vec3>{total / static_cast<double>(count)};
 }
@@ -1577,9 +1626,9 @@ EditorSession::EditorSession(IWorldStore& store)
     refreshRevision();
 }
 
-void EditorSession::refreshRevision() {
+void EditorSession::refreshRevision(const SpatialWorld* beforeVisibilityChange) {
     status_.worldRevision = store_.snapshot().revision;
-    reconcileSelection();
+    reconcileSelection(beforeVisibilityChange);
     refreshPlaybackStatus();
 }
 
@@ -1622,13 +1671,26 @@ void EditorSession::refreshPlaybackStatus() {
         status_.playbackState == TimelinePlaybackState::Playing;
 }
 
-void EditorSession::reconcileSelection() {
+void EditorSession::reconcileSelection(const SpatialWorld* beforeVisibilityChange) {
     const auto snapshot = store_.snapshot();
+    // Drop only objects that became hidden. An explicit selection of an
+    // already hidden reference in the Explorer must survive unrelated edits.
+    const auto newlyHidden = [&](const std::string& id) {
+        return beforeVisibilityChange && editorObjectHidden(*snapshot.world, id)
+            && !editorObjectHidden(*beforeVisibilityChange, id);
+    };
+    if (status_.selection && newlyHidden(*status_.selection)
+        && (snapshot.world->entities.contains(*status_.selection)
+            || snapshot.world->surfaces.contains(*status_.selection))) {
+        status_.selection.reset();
+        status_.selectedElement.reset();
+    }
     const auto validReference = [&](const EditorVertexRef& reference) {
         const auto found = snapshot.world->entities.find(reference.entityId);
         return found != snapshot.world->entities.end()
             && reference.vertexIndex
-                < editableVertexCount(found->second);
+                < editableVertexCount(found->second)
+            && !newlyHidden(reference.entityId);
     };
     std::erase_if(
         status_.selectedVertexRefs,
@@ -1807,6 +1869,7 @@ std::string EditorSession::transactionId() {
 }
 
 void EditorSession::handleKey(const std::string& key, double deltaSeconds) {
+    std::shared_ptr<const SpatialWorld> beforeHistory;
     if (key == "W") moveCameraLocal({0.0, 0.0, 1.0}, deltaSeconds);
     else if (key == "S") moveCameraLocal({0.0, 0.0, -1.0}, deltaSeconds);
     else if (key == "A") moveCameraLocal({-1.0, 0.0, 0.0}, deltaSeconds);
@@ -1880,6 +1943,7 @@ void EditorSession::handleKey(const std::string& key, double deltaSeconds) {
         }
     } else if (key == "Ctrl+Z") {
         if (store_.canUndo()) {
+            beforeHistory = store_.snapshot().world;
             store_.undo();
             status_.message = "Undo";
         } else {
@@ -1887,6 +1951,7 @@ void EditorSession::handleKey(const std::string& key, double deltaSeconds) {
         }
     } else if (key == "Ctrl+Y") {
         if (store_.canRedo()) {
+            beforeHistory = store_.snapshot().world;
             store_.redo();
             status_.message = "Redo";
         } else {
@@ -1906,7 +1971,7 @@ void EditorSession::handleKey(const std::string& key, double deltaSeconds) {
         status_.message = "Unbound key: " + key;
         return;
     }
-    refreshRevision();
+    refreshRevision(beforeHistory.get());
 }
 
 void EditorSession::moveCameraLocal(
@@ -1972,6 +2037,127 @@ void EditorSession::setCamera(EditorCamera camera) {
     }
     camera_ = camera;
     status_.message = "Camera updated";
+}
+
+void EditorSession::frameBounds(const Aabb& bounds, double viewportAspectRatio) {
+    if (!std::isfinite(viewportAspectRatio) || viewportAspectRatio <= 0.0) {
+        throw std::invalid_argument("Viewport aspect ratio must be positive");
+    }
+    const Vec3 center = bounds.min * 0.5 + bounds.max * 0.5;
+    const auto basis = cameraBasis(camera_);
+    const double focal = cameraFocalLengthPixels(camera_, 2.0);
+    double nearest = camera_.nearM;
+    double furthest = camera_.farM;
+    double preferred = 0.25; // Leave context around a single vertex or voxel.
+    for (std::size_t i = 0; i < 8; ++i) {
+        const auto offset = boxCorner(bounds, i) - center;
+        const double depth = dot(offset, basis.forward);
+        // At oblique angles the near corners need more space than the far ones.
+        const double fit = focal * std::max(std::abs(dot(offset, basis.right)),
+            std::abs(dot(offset, basis.up)) * viewportAspectRatio);
+        nearest = std::max(nearest, std::max(camera_.nearM, fit) - depth);
+        furthest = std::min(furthest, camera_.farM - depth);
+        preferred = std::max(preferred, 1.15 * std::max(camera_.nearM, fit) - depth);
+    }
+    const double distance = preferred < furthest ? preferred : std::midpoint(nearest, furthest);
+    EditorCamera next = camera_;
+    next.position = center - basis.forward * distance;
+    if (!(nearest < furthest) || !finite(next.position)) {
+        status_.message = "Cannot fit this view. Widen the field of view or frame a smaller area.";
+        return;
+    }
+    if (next.position == camera_.position) return;
+    const auto previous = camera_;
+    setCamera(next);
+    previousView_ = previous;
+}
+
+void EditorSession::frameSelection(double viewportAspectRatio) {
+    const auto snapshot = store_.snapshot();
+    const auto& world = *snapshot.world;
+    std::optional<Aabb> bounds;
+    if (!status_.selectedVertexRefs.empty()) {
+        visitSelectedVertices(world, status_.selectedVertexRefs, status_.playbackTimeNs, {},
+            [&](const Vec3& point) { extendBounds(bounds, {point, point}); });
+    } else if (status_.selection) {
+        const auto& id = *status_.selection;
+        if (const auto entity = world.entities.find(id); entity != world.entities.end()) {
+            bounds = evaluatedEntityBounds(entity->second, status_.playbackTimeNs);
+        } else if (const auto surface = world.surfaces.find(id);
+                   surface != world.surfaces.end() && !surface->second.vertices.empty()) {
+            bounds = boundsForVertices(surface->second.vertices);
+        } else if (const auto key = selectedVoxelKey(world, id)) {
+            bounds = voxelBounds(*key);
+        }
+    }
+    if (bounds) frameBounds(*bounds, viewportAspectRatio);
+    else status_.message = "Select an object to frame.";
+}
+
+void EditorSession::frameLayout(double viewportAspectRatio, const std::string& collection) {
+    const auto snapshot = store_.snapshot();
+    const auto& world = *snapshot.world;
+    std::optional<Aabb> bounds;
+    const auto include = [&](const std::string& id) {
+        return collection.empty() || inCollection(editorObjectCollection(world, id), collection);
+    };
+    for (const auto& [id, entity] : world.entities) {
+        if (entity.active && include(id)) {
+            extendBounds(bounds, evaluatedEntityBounds(entity, status_.playbackTimeNs));
+        }
+    }
+    for (const auto& [id, surface] : world.surfaces) {
+        if (surface.active && !surface.vertices.empty() && include(id)) {
+            extendBounds(bounds, boundsForVertices(surface.vertices));
+        }
+    }
+    if (collection.empty()) {
+        for (const auto& [key, voxel] : world.voxels) {
+            if (voxel.occupancy >= 0.5F) extendBounds(bounds, voxelBounds(key));
+        }
+        if (world.propertyBoundary) includePrism(bounds, *world.propertyBoundary);
+        for (const auto& [id, section] : world.sections) includePrism(bounds, section);
+        for (const auto& [id, portal] : world.portals) extendBounds(bounds, portal.bounds);
+        for (const auto& [id, zone] : world.lightZones) extendBounds(bounds, zone.bounds);
+        for (const auto& [id, camera] : world.cameraDefinitions) includeCamera(bounds, camera);
+    }
+    if (bounds) frameBounds(*bounds, viewportAspectRatio);
+    else status_.message = collection.empty() ? "No geometry to frame." : "No geometry in this collection.";
+}
+
+void EditorSession::focusExplorerItem(ExplorerKind kind, const std::string& id, double viewportAspectRatio) {
+    if (kind == ExplorerKind::Object) {
+        setSelection(id);
+        frameSelection(viewportAspectRatio);
+        return;
+    }
+    // Managed records have separate ID namespaces. Showing one in the Inspector
+    // must never target a same-named editable object for the next command.
+    const auto snapshot = store_.snapshot();
+    const auto& world = *snapshot.world;
+    std::optional<Aabb> bounds;
+    if (kind == ExplorerKind::Boundary && world.propertyBoundary) {
+        includePrism(bounds, *world.propertyBoundary);
+    } else if (kind == ExplorerKind::Section) {
+        if (auto it = world.sections.find(id); it != world.sections.end()) includePrism(bounds, it->second);
+    } else if (kind == ExplorerKind::Portal) {
+        if (auto it = world.portals.find(id); it != world.portals.end()) bounds = it->second.bounds;
+    } else if (kind == ExplorerKind::Zone) {
+        if (auto it = world.lightZones.find(id); it != world.lightZones.end()) bounds = it->second.bounds;
+    } else if (kind == ExplorerKind::Camera) {
+        if (auto it = world.cameraDefinitions.find(id); it != world.cameraDefinitions.end()) {
+            includeCamera(bounds, it->second);
+        }
+    }
+    setSelection(std::nullopt);
+    // Fixtures have no spatial bounds. Their assigned zones are separate records.
+    if (bounds) frameBounds(*bounds, viewportAspectRatio);
+}
+
+void EditorSession::previousView() {
+    if (!previousView_) return;
+    std::swap(camera_, *previousView_);
+    status_.message = "Previous view";
 }
 
 void EditorSession::setSelection(std::optional<std::string> id) {
@@ -3064,12 +3250,32 @@ void EditorSession::setObjectHidden(
                 ? std::optional<std::string>{"true"}
                 : std::nullopt}},
     });
-    if (hidden && status_.selection && *status_.selection == id) {
-        setSelection(std::nullopt);
-    }
     status_.message = hidden
         ? "Hidden " + id : "Shown " + id;
-    refreshRevision();
+    refreshRevision(hidden ? snapshot.world.get() : nullptr);
+}
+
+void EditorSession::setCollectionHidden(std::string collection, bool hidden) {
+    if (collection.empty()) throw std::invalid_argument("Select a collection");
+    const auto snapshot = store_.snapshot();
+    const auto& world = *snapshot.world;
+    std::vector<WorldEdit> edits;
+    constexpr std::string_view prefix = "editor.collection_of.";
+    for (const auto& [key, path] : world.labels) {
+        if (!key.starts_with(prefix) || !inCollection(path, collection)) continue;
+        const auto id = key.substr(prefix.size());
+        if ((!world.entities.contains(id) && !world.surfaces.contains(id))
+            || editorObjectHidden(world, id) == hidden) continue;
+        edits.emplace_back(SetLabelEdit{"editor.hidden." + id,
+            hidden ? std::optional<std::string>{"true"} : std::nullopt});
+    }
+    if (edits.empty()) {
+        status_.message = "No visibility changes in " + collection;
+        return;
+    }
+    store_.apply({transactionId(), "editor", 0, std::move(edits)});
+    status_.message = (hidden ? "Hidden " : "Shown ") + collection;
+    refreshRevision(hidden ? &world : nullptr);
 }
 
 void EditorSession::showAllHidden() {
@@ -3205,6 +3411,7 @@ void EditorSession::renameCollection(
 
 void EditorSession::worldReloaded() {
     storedSnapSelection_.reset();
+    previousView_.reset();
     transport_.reset();
     pathMetadataWorld_.reset();
     status_.selection.reset();

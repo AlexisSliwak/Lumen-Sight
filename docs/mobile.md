@@ -121,8 +121,9 @@ a source archive or direct Android package as a substitute.
 Change automatic checks separately from **New versions**, controller
 connection and automation alerts in **Settings**. **Export
 preferences** shares JSON through the device share sheet. To restore, paste
-the complete JSON under **Import preferences** and review the proposed
-channel and alerts. This phone keeps its own choice about automatic checks,
+the complete JSON under **Import preferences**. The import and reset previews
+show the proposed channel, new version, controller connection and automation
+alert choices. An import keeps this phone's own choice about automatic checks,
 including an unanswered prompt. If storage is locked, unlock the phone and
 use **Retry loading preferences** or **Retry saving preferences**. A failed
 opt-out stops checks for the current session. Retry saving before closing
@@ -149,14 +150,16 @@ Leave out camera images, property details and access codes.
 Owners, Managers and Viewers see only homes available through their household
 memberships. The coordinator checks access for every property request.
 Viewers can inspect readings. The phone hides controls that require a higher
-role. If the list cannot load, check your connection and choose **Refresh
+role. With more than one property, search by property name or ID.
+If the list cannot load, check your connection and choose **Refresh
 properties**. For a missing property snapshot choose **Retry connection**.
 
 In **Settings → Load account details**, review **Active sessions** and
-confirm any remote sign-out. **Export personal data** sends a private JSON
+check sign-in dates before confirming a remote sign-out. **Export personal data** sends a private JSON
 copy to the destination you choose. For a large archive, save to a file
 from Studio. Use **Review account deletion** to check property impact.
-Transfer ownership by having another user accept an Owner invitation.
+For a household that needs a new Owner, choose **Invite Owner** from the
+review. Wait for the recipient to accept and review the impact again.
 Release paired controllers before deleting an otherwise private household.
 Confirm your email, password and current authenticator or recovery code.
 Finish or cancel a live pass before opening Settings. Account deletion
@@ -166,7 +169,9 @@ saved passes** before deleting access you may need to upload them.
 
 To manage local storage while signed in or out, open **Settings → Saved
 mapping passes**. Review the property ID, coordinator, time, pass ID and
-pending count. **Discard from phone** permanently deletes only the selected
+pending count. When several passes are saved, search by property ID, pass
+ID or coordinator. Choose **Show interrupted only** to locate unfinished
+recordings. **Discard from phone** permanently deletes only the selected
 local copy after confirmation. It cannot remove frames the controller already
 accepted. This action works offline. If the journal cannot be opened, free
 space or unlock the phone and choose **Retry storage check**.
@@ -196,6 +201,10 @@ if sign-out is pending. Close the app if the camera remains active.
 Expired or rejected account access returns to sign-in. A network
 failure leaves the last known state visible. A quiet or disconnected phone
 can learn of a remote change only on a later request, event or reconnect.
+If the coordinator rejects a readiness check and the phone cannot verify
+your current role, **Access unconfirmed** suspends mapping and changes.
+Choose **Refresh property state** when connected. Saved passes and the
+phone’s separate local pairing survive this check.
 Owners can request **Shadow** or confirm **Enable automation** after
 checking the property name, world and configuration revisions. If a revision
 changes while confirmation is open, review the new state first.
@@ -205,10 +214,15 @@ offline, use **Pause locally** from the bound desktop.
 
 - **Home** shows lights reporting on, cameras reporting online and people
   counted. Tap a total to see its list. Tap a **Needs attention** item to
-  bring that camera, light or section to the top of its list.
+  bring that camera, light or section to the top of its list. **Search this
+  property** also finds healthy devices by name, ID, Home Assistant entity
+  or assigned zone. Tap a result to inspect it.
 - **Lights** shows Reported, Desired, connectivity, zones, observation time,
   last reason and override mode.
 - **Cameras** shows connection, calibration, last frame and cloud inference.
+  **Awaiting calibration** means a result is pending. **Eye height unconfirmed**
+  means the controller has not reported an eye-height fit. **Calibration
+  needed** indicates a missing, floor-only or rejected calibration.
   Owners enable encrypted cloud inference through explicit confirmation.
 - **People** shows section counts, indoor/outdoor classification, uncertainty
   and manual reconciliation. Once a correction is queued, the field follows
@@ -216,6 +230,13 @@ offline, use **Pause locally** from the bound desktop.
   A newer edit stays in place. A matching reading alone does not confirm a
   request whose receipt was lost.
 - **Map** handles local pairing, capture, encrypted pending frames and pass controls.
+
+Before activation, Owners and Managers can choose **Home → Check readiness**
+on a current connection. The timestamp identifies the last coordinator
+check. Tap a listed camera, light or section to inspect its readings. Choose
+**Hide checks** to dismiss the results or run the check again after repairs.
+Checking makes no changes. An Owner still confirms activation and the local
+controller rechecks the property.
 
 Lights, cameras and sections put flagged items first. Choose **Show flagged
 only** or **Show all**. Lists with five or more items support name or ID
@@ -237,21 +258,28 @@ interval from two seconds to a maximum of 30 seconds. A stable connection or
 newer data restores the short interval. You can refresh manually while waiting.
 
 Mode overrides, lifecycle, outside-light classification and camera cloud
-consent send the reviewed `expected_config_revision`. A conflict triggers
-a fresh property read. Review the current configuration before confirming
-again. After a lost reply, the phone checks the latest state without repeating
+consent send the reviewed `expected_config_revision`. Activation and count
+corrections also include the reviewed world revision. A correction includes
+the previous count and the requested count. A conflict triggers a fresh
+property read. Review the latest readings before confirming again.
+After a lost reply, the phone checks the latest state without repeating
 the command. A matching reading alone cannot confirm that the request
 succeeded. The phone shows an accepted request separately from a failed
 follow-up read. Use **Refresh property state** to get a new snapshot before
-sending another command. Retrying the same count or
-invitation with the same details reuses its original request ID across a
-restart. Signing out ends that session’s retry history.
+sending another command. Retrying an unchanged review or invitation reuses
+its original request ID across a restart. A changed count or world requires
+a new review. Signing out ends that session’s retry history.
 
 ## Light controls
 
 The app never creates or imports Home Assistant fixtures. Use
 **Lights → Choose Home Assistant lights** against the bound property edge,
 then add each chosen entity explicitly with **Add fixture**.
+
+Choose **Home → Light overrides** or **Lights → Show overrides only** to
+find forced and external overrides. Compare the assigned zones with the
+fixture's own state. A zone marked **On** or **Pending off** can request
+light in Auto. **No reading** means that zone's current state is unknown.
 
 For each fixture:
 
@@ -290,10 +318,15 @@ that loses evidence becomes uncertain after two seconds but stays counted and
 continues to demand eligible zones.
 
 After checking the property, an Owner or Manager may enter the corrected count
-for the section. Reconciliation queues a request for the paired edge and is
-audited. The reported count stays unchanged until the edge confirms its state,
-including when the edge is offline or rejects the request. Do not clear a count merely because
-a fixed camera is temporarily offline.
+for the section or use **−1** and **+1**. **Reset to** returns the draft to
+the reported count. Only **Reconcile** and confirmation send the correction.
+If the world or the count changed during review, refresh and confirm the
+updated reading before sending another correction.
+Reconciliation queues an audited request for the paired edge. The controller
+rechecks the world and section count at delivery. If either has changed, it
+leaves the correction unapplied. The reported count stays unchanged until
+the edge reports a new reading. Do not clear a count merely because a fixed
+camera is temporarily offline.
 
 An observed property-exit portal clears outdoor occupancy immediately. A missed
 outdoor exit expires after the section policy (ten minutes by default).
@@ -392,9 +425,13 @@ disabled.
    1 m. Place C at least 0.5 m to the side of that line.
 3. At each mark, hold the rear camera lens at the measured location. Enter
    X, height Y and Z in metres, select **Mark position A**, **B** or **C**
-   and stay still until the counter advances. Tracking must be available.
-   The controller checks C independently within 10 cm. A new world revision
-   invalidates an earlier survey.
+   and stay still until the counter advances. If **Waiting for next pose**
+   appears, stay at the mark. The phone keeps your coordinates until it
+   accepts a tracked frame. Correct an invalid distance before continuing.
+   The controller checks C independently within 10 cm. If **Check controller**
+   is pending or fails, **Last known world** keeps your coordinates tied to
+   the last controller revision. A new world revision invalidates the earlier
+   survey. Start a new pass for that revision.
 4. Move slowly. Keep textured walls, corners and floor boundaries visible.
    Watch pose, depth and the pending encrypted frame count. Select
    **Finish this pass** once coverage and any required survey are complete.
@@ -406,7 +443,9 @@ disabled.
    results explain the quality issue and leave the world unchanged. On a
    disconnect return to the property network and choose **Retry upload**.
    The phone retains pending encrypted frames across restarts. An expired
-   upload whose acknowledged prefix is missing needs a fresh pass.
+   upload whose acknowledged prefix is missing needs a fresh pass. Match
+   the pass ID when reviewing or discarding a recording. Zero pending frames
+   can still mean the phone is waiting for the controller's final result.
 
 Use **Pause uploads** to keep recording locally without starting more upload
 requests. A request already sent may finish. **Finish this pass** saves the

@@ -1,132 +1,274 @@
-import {useEffect, useRef, useState} from 'react';
-import {Box, Cable, CircleHelp, Cloud, Database, ExternalLink, HardDrive, KeyRound, Laptop, RefreshCw,
-  Server, ShieldCheck, Unplug, Workflow} from 'lucide-react';
-import type {Action, Operation, Provider, ServiceList} from './contracts';
+import {useEffect, useMemo, useRef, useState} from 'react';
+import {Box, Cable, ChevronRight, CircleHelp, Cloud, Database, ExternalLink, HardDrive, KeyRound, Laptop, RefreshCw,
+  Search, Server, ShieldCheck, Unplug, Workflow} from 'lucide-react';
+import type {Action, Component, Operation, Provider, ServiceList} from './contracts';
 import {message} from './forms';
+import {
+  dockerLogCommand, inspected, inspectionFailed, matchesService, serviceCondition, servicesIn, serviceStatus,
+  type Inspection, type ServiceActivity,
+} from './service-inspection';
+import './service-inspection.css';
 
 const names: Record<Operation, string> = {start: 'Start', stop: 'Stop', restart: 'Restart', update: 'Update'};
 function ServiceIcon({id}: {id: string}) {
   const Icon = id === 'postgres' || id === 'redis' ? Database : id === 'gateway' ? ShieldCheck :
-    id === 'stack' ? Box : id === 'minio' ? HardDrive : id === 'worker' ? Workflow : Server;
+    id === 'minio' ? HardDrive : id === 'worker' ? Workflow : Server;
   return <div className="symbol"><Icon size={19}/></div>;
 }
 
-// Keep the job and its outcome across navigation. The token field belongs
-// only to the mounted form and is never copied into this state.
+type Job = {kind: 'inspect' | 'change' | 'connect' | 'disconnect'; label: string};
+type Jobs = Partial<Record<Provider, Job>>;
+const exclusive = (jobs: Jobs) => Object.values(jobs).some(job => job.kind !== 'inspect');
+
+// Only the mounted connection form owns the token field. Keep the last inspection
+// for each provider while navigating, and retire pending results on sign-out.
 export function useServiceDesk() {
-  const generation = useRef(0);
-  const [provider, select] = useState<Provider>('local');
-  const [services, set] = useState<ServiceList>();
-  const [busy, working] = useState('');
-  const [error, fail] = useState('');
-  const [outcome, notify] = useState('');
-  function clear() {
-    generation.current++;
-    select('local');
-    set(undefined);
-    working('');
-    fail('');
-    notify('');
+  const pending = useRef<Jobs>({});
+  const [jobs, show] = useState(pending.current);
+  const [provider, choose] = useState<Provider>('local');
+  const [reports, set] = useState<Partial<Record<Provider, Inspection>>>({});
+  function working(next: Jobs) {
+    pending.current = next;
+    show(next);
   }
-  async function perform(label: string, operation: () => Promise<ServiceList>, change = false) {
-    if (busy) return;
-    const request = ++generation.current;
-    working(label);
-    fail('');
-    notify('');
+  function select(next: Provider) {
+    if (!exclusive(pending.current)) choose(next);
+  }
+  function clear() {
+    working({});
+    choose('local');
+    set({});
+  }
+  async function perform(label: string, kind: Job['kind'], operation: () => Promise<ServiceList | void>) {
+    // A slow Docker lookup must not prevent working in Railway. A confirmation or
+    // credential change owns the controls until it finishes.
+    if (pending.current[provider] || exclusive(pending.current)) return;
+    const request = {kind, label};
+    working({...pending.current, [provider]: request});
     try {
       const result = await operation();
-      if (generation.current !== request) return;
-      set(result);
-      if (change) notify(label + ' accepted. Check the latest service status below.');
+      if (pending.current[provider] !== request) return;
+      const at = Date.now();
+      // Forgetting Railway is complete as soon as the protected session is retired.
+      if (kind === 'disconnect') set(prior => ({...prior, railway: {activity: [], error: '', outcome: ''}}));
+      else if (result && result.provider === provider) {
+        set(prior => ({...prior, [provider]: inspected(prior[provider], result, at, kind === 'change' ? label : undefined)}));
+      } else throw new Error('Could not confirm the service provider. Refresh and review the target.');
     } catch (e) {
-      if (generation.current === request) fail(message(e));
+      if (pending.current[provider] !== request) return;
+      const at = Date.now();
+      const error = message(e);
+      set(prior => ({...prior, [provider]: inspectionFailed(prior[provider], error, at, label)}));
     } finally {
-      if (generation.current === request) working('');
+      if (pending.current[provider] === request) {
+        const next = {...pending.current};
+        delete next[provider];
+        working(next);
+      }
     }
   }
-  return {provider, select, services, busy, error, outcome, clear, perform};
+  return {provider, select, report: reports[provider], busy: jobs[provider]?.label ?? '', locked: exclusive(jobs), clear, perform};
+}
+
+type Desk = ReturnType<typeof useServiceDesk>;
+type Act = (action: Action) => void;
+
+function ServiceActions({desk, list, service}: {desk: Desk; list: ServiceList; service: Component}) {
+  const local = list.provider === 'local';
+  return service.operations.map(operation => {
+    const label = !local && (operation === 'start' || operation === 'update') ? 'Redeploy' : names[operation];
+    return <button disabled={!!desk.busy || !!desk.report?.error} key={operation}
+      aria-label={label + ' ' + service.name}
+      className={local && service.id === 'stack' && operation === 'start' ? 'primary' : 'ghost'}
+      onClick={() => void desk.perform(label + ' · ' + service.name, 'change',
+        () => window.lumen.operate(list.provider, list.identity, service.id, service.revision, operation))}>{label}</button>;
+  });
+}
+
+const localGuidance = new Map([
+  ['coordinator', 'The coordinator needs PostgreSQL, Redis and the world archive. Check those services first and keep port 8787 free.'],
+  ['gateway', 'The gateway needs a healthy coordinator and ports 8789 and 8790. Wait for a healthy gateway before pairing a local controller.'],
+  ['postgres', 'PostgreSQL stores account and property records. Check storage space and the database volume before restarting.'],
+  ['redis', 'Redis supports coordination. Check its volume and available memory if it keeps restarting.'],
+  ['minio', 'The world archive stores property files. Verify the storage volume and free space. Keep a backup before updating.'],
+  ['edge', 'Controller changes can interrupt lighting. An Owner can finish setup from Controller with the pinned model and a trusted TLS key pair.'],
+  ['worker', 'The optional worker needs a local controller, the pinned model and a healthy gateway. Inference requires separate Owner approval per camera.'],
+]);
+
+function ServiceDetails({list, service, stale}: {list: ServiceList; service: Component; stale: boolean}) {
+  const local = list.provider === 'local';
+  const command = !stale && dockerLogCommand(list, service);
+  const deployed = service.revision !== 'absent';
+  return <details className="service-details">
+    <summary aria-label={'Details and logs for ' + service.name}><ChevronRight size={14}/> Details & logs</summary>
+    {local ? <>
+      <small>{localGuidance.get(service.id)}</small>
+      {command ? <label>Last 50 log lines · Select and copy to your terminal
+        <textarea rows={2} readOnly spellCheck={false} aria-label={'Docker log command for ' + service.name}
+          onFocus={event => event.currentTarget.select()} onClick={event => event.currentTarget.select()} value={command}/>
+      </label> : <small>{stale ? 'Refresh to confirm the log target.' : deployed ?
+        'Inspect this container’s logs in Docker.' : 'No container was listed for this service.'}</small>}
+    </> : <>
+      <small>Project / environment · {list.identity}</small>
+      <small>Service ID · {service.id}</small>
+      {deployed ? <>
+        <small>{stale ? 'Last known deployment' : 'Deployment'} · {service.revision}</small>
+        <small>Open Railway and select this deployment in {list.name}. Check Build Logs for build failures and Deploy Logs for crashes.</small>
+      </> : <small>No deployment was reported. Open Railway to check the environment and deploy this service.</small>}
+    </>}
+    {deployed && <small>Logs can contain private data. Remove credentials and identifiers before sharing.</small>}
+  </details>;
+}
+
+function Activity({events}: {events: ServiceActivity[]}) {
+  const rows = useMemo(() => events.map(({at, title, detail}, index) => {
+    const time = new Date(at);
+    return <li key={index}><time dateTime={time.toISOString()}>{time.toLocaleTimeString()}</time>
+      <div>{title}<small>{detail}</small></div></li>;
+  }), [events]);
+  return <details className="service-activity">
+    <summary><ChevronRight size={15}/>Recent activity · {events.length}</summary>
+    <small>Last 20 checks and actions in this session. Refresh to compare service states.</small>
+    <ol tabIndex={0} aria-label="Recent checks and actions">{rows}</ol>
+  </details>;
+}
+
+const pageSize = 25;
+
+function Inventory({list, desk, setup}: {list: ServiceList; desk: Desk; setup: (() => void) | undefined}) {
+  const [query, search] = useState('');
+  const [review, filter] = useState(false);
+  const [page, select] = useState(0);
+  const local = list.provider === 'local';
+  const stale = !!desk.report?.error;
+  const {all, flagged} = useMemo(() => {
+    const all = servicesIn(list);
+    return {all, flagged: all.filter(item => serviceCondition(list.provider, item) === 'review')};
+  }, [list]);
+  const matches = useMemo(() => {
+    const rows = review ? flagged : all;
+    return query.trim() ? rows.filter(item => matchesService(item, query)) : rows;
+  }, [all, flagged, review, query]);
+  const pages = Math.ceil(matches.length / pageSize);
+  const current = Math.max(0, Math.min(page, pages - 1));
+  const visible = matches.slice(current * pageSize, (current + 1) * pageSize);
+  if (!all.length) return <p>{local ? 'No services were reported.' : 'This environment returned no services. Check the project and environment in Railway.'}</p>;
+  return <section className="service-inventory" aria-label="Service status">
+    <div className="row wrap">
+      <label className="search grow"><Search size={16}/>
+        <input type="search" value={query} maxLength={256} placeholder="Filter by service, ID or status"
+          aria-label="Filter services" onChange={event => {search(event.currentTarget.value); select(0);}}/>
+      </label>
+      <button className="ghost" aria-pressed={review} onClick={() => {filter(!review); select(0);}}>Needs review · {flagged.length}</button>
+      <small role="status">{matches.length} of {all.length} {pages > 1 ? 'matched' : 'shown'}</small>
+    </div>
+    {pages > 1 && <div className="row wrap" role="group" aria-label="Service pages">
+      <button disabled={!current} onClick={() => select(current - 1)}>Previous</button>
+      <small role="status">Page {current + 1} of {pages}</small>
+      <button disabled={current + 1 === pages} onClick={() => select(current + 1)}>Next</button>
+    </div>}
+    {visible.length ? <div className="list">
+      {visible.map(service => {
+        const condition = serviceCondition(list.provider, service);
+        const tone = stale ? '' : condition === 'review' ? 'amber' : condition === 'healthy' || condition === 'deployed' ? 'mint' : '';
+        return <div key={service.id} className="service-entry">
+          <div className="service line">
+            <ServiceIcon id={local ? service.id : ''}/>
+            <div className="grow">
+              <h3>{service.name}</h3>
+              <small className={tone}>{stale && 'Last known · '}{serviceStatus(service)}
+                {local && condition === 'review' && service.status === 'running' && !service.health && ' · health not reported'}
+                {condition === 'optional' && ' · optional'}</small>
+            </div>
+            <div className="row wrap">
+              {local && service.id === 'edge' && setup && <button disabled={!!desk.busy} onClick={setup}>
+                <Cable size={15}/> Setup
+              </button>}
+              <ServiceActions desk={desk} list={list} service={service}/>
+            </div>
+          </div>
+          <ServiceDetails list={list} service={service} stale={stale}/>
+        </div>;
+      })}
+    </div> : <div className="row wrap spread card">
+      <p>{review && !query.trim() ? 'No services flagged in this inspection.' : 'No services match these filters.'}</p>
+      <button onClick={() => {search(''); filter(false); select(0);}}>Clear filters</button>
+    </div>}
+  </section>;
 }
 
 export function Services({home, owner, act, desk}: {
-  home: string; owner: boolean; act: (a: Action) => void; desk: ReturnType<typeof useServiceDesk>;
+  home: string; owner: boolean; act: Act; desk: Desk;
 }) {
-  const {provider, select, services, busy, error, outcome, perform} = desk;
+  const {provider, select, busy, locked, report, perform} = desk;
   const local = provider === 'local';
-  const list = services?.provider === provider ? services : undefined;
-  function refresh() { void perform('Checking services', () => window.lumen.inspect(provider)); }
+  const {list, error, outcome, checkedAt, activity} = report ?? {};
+  const stack = local && list?.components.find(item => item.id === 'stack');
+  function refresh() { void perform('Checking services', 'inspect', () => window.lumen.inspect(provider)); }
   useEffect(() => {
     if (!list || (!error && !outcome)) refresh();
   }, [provider]);
-  return <section className="content">
+  return <section className="content services-page">
     <div className="row spread">
       <div><span className="eyebrow">Infrastructure</span><h1>Services</h1></div>
       <button className="ghost" onClick={refresh} disabled={!!busy}><RefreshCw size={15}/> Refresh</button>
     </div>
-    <div className="tabs">
-      <button aria-pressed={local} onClick={() => select('local')} disabled={!!busy}>
-        <Laptop size={16}/> This computer
-      </button>
-      <button aria-pressed={!local} onClick={() => select('railway')} disabled={!!busy}>
-        <Cloud size={16}/> Railway
-      </button>
+    <div className="row wrap spread">
+      <div className="tabs" role="group" aria-label="Service provider">
+        <button aria-pressed={local} onClick={() => select('local')} disabled={locked}>
+          <Laptop size={16}/> This computer
+        </button>
+        <button aria-pressed={!local} onClick={() => select('railway')} disabled={locked}>
+          <Cloud size={16}/> Railway
+        </button>
+      </div>
+      {checkedAt !== undefined && <small>{error ? 'Last known' : 'Last checked'} · {new Date(checkedAt).toLocaleString()}</small>}
     </div>
     <div className="card provider">
-      <div className="row spread"><h2>{local ? 'Private hosting' : list?.name ?? 'Railway'}</h2>
+      <div className="row spread wrap">
+        <h2 className="row">{local ? <><Box size={19}/> Private stack</> : list?.name ?? 'Railway'}</h2>
         {!local && <button className="plain" onClick={() => act({key: 'railway', label: 'Railway'})}>
           Open Railway <ExternalLink size={15}/>
         </button>}
+        {list && stack && <div className="row wrap">
+          <strong>{error && 'Last known · '}{stack.status}</strong>
+          <ServiceActions desk={desk} list={list} service={stack}/>
+        </div>}
       </div>
-      <p>{local ? 'Keep your coordinator and storage on this computer. Starting the private stack leaves camera processing off until you set up the controller.'
-        : 'Manage deployments for one environment. The lighting controller stays at the property.'}</p>
-      {!local && !list?.connected && <form className="link-form" autoComplete="off" onSubmit={event => {
+      <p>{local ? 'Start the coordinator, gateway and storage here. Stop also stops the optional worker. The lighting controller runs independently.'
+        : 'Review deployments for one environment. Deployment status alone cannot confirm service health. The lighting controller stays at the property.'}</p>
+      {!local && report && !list?.connected && <form className="link-form" autoComplete="off" onSubmit={event => {
         event.preventDefault();
         const field = new FormData(event.currentTarget).get('token');
         if (typeof field !== 'string') return;
-        void perform('Connecting to Railway', () => window.lumen.connectRailway(field));
+        void perform('Connecting to Railway', 'connect', () => window.lumen.connectRailway(field));
       }}>
         <label>Railway project token<input name="token" type="password" disabled={!!busy} required maxLength={4096} autoComplete="off"/></label>
         <button disabled={!!busy} className="primary"><KeyRound size={16}/> Connect</button>
       </form>}
       <div className="row spread wrap">
-        <small>{list?.detail ?? (local ? 'Requires Docker with Compose and an unlocked keyring' : 'The token is kept in memory for this session only.')}</small>
+        <small>{list?.detail ?? (local ? 'Requires Docker with Compose and an unlocked keyring.' : '')}
+          {!local && !list?.connected && ' The token stays in memory until you disconnect or quit.'}</small>
         {!local && list?.connected && <button className="ghost" disabled={!!busy} onClick={() => {
-          void perform('Disconnecting', async () => { await window.lumen.forgetRailway(); return window.lumen.inspect('railway'); });
+          void perform('Disconnecting', 'disconnect', () => window.lumen.forgetRailway());
         }}><Unplug size={15}/> Disconnect</button>}
       </div>
+      {activity && activity.length > 0 && <Activity key={provider + '/' + list?.identity} events={activity}/>}
     </div>
-    {error && <div className="notice" role="alert">{error}</div>}
+    {error && <div className="notice" role="alert">
+      {error}
+      <div className="row wrap">
+        <button onClick={refresh} disabled={!!busy}><RefreshCw size={15}/>Refresh status</button>
+        {local && <button className="plain" onClick={() => act({key:'doctor', label:'Installation diagnostics'})}>Installation diagnostics</button>}
+      </div>
+    </div>}
     {busy && <div className="working" role="status">{busy}…</div>}
-    {outcome && <div className="working" role="status">{outcome}</div>}
-    <div className="list">
-      {list?.components.map(service => {
-        const online = service.status === 'running' || service.status === 'SUCCESS';
-        return <div className="service line" key={service.id}>
-          <ServiceIcon id={service.id}/>
-          <div className="grow">
-            <h3>{service.name}</h3>
-            <small className={!error && online && service.health !== 'unhealthy' ? 'mint' : ''}>
-              {error && 'Last known · '}{service.status.toLowerCase()}{service.health && ' · ' + service.health}
-            </small>
-          </div>
-          <div className="row wrap">
-            {service.id === 'edge' && home && owner && <button disabled={!!busy} onClick={() => act({key: 'edge', label: 'Controller'})}>
-              <Cable size={15}/> Setup
-            </button>}
-            {service.operations.map(operation => {
-              const label = !local && ['start', 'update'].includes(operation) ? 'Redeploy' : names[operation];
-              return <button disabled={!!busy || !!error} key={operation}
-                className={service.id === 'stack' && operation === 'start' ? 'primary' : 'ghost'}
-                onClick={() => void perform(label + ' · ' + service.name,
-                  () => window.lumen.operate(provider, list.identity, service.id, service.revision, operation), true)}>{label}</button>;
-            })}
-          </div>
-        </div>;
-      })}
-    </div>
+    {!busy && outcome && <div className="working" role="status">{outcome}</div>}
+    {list?.connected && <Inventory key={provider + '/' + list.identity} list={list} desk={desk}
+      setup={home && owner ? () => act({key: 'edge', label: 'Controller'}) : undefined}/>}
     <div className="row service-guide">
       <CircleHelp size={16}/>
-      <small>{local ? 'The stack uses this app’s Docker project. The optional worker needs the pinned model and separate permission per camera.'
+      <small>{local ? 'Check that all five stack services are running and the gateway is healthy. The worker needs separate permission per camera.'
         : 'Use a project-scoped token. Redeploy requests another build of the selected deployment.'}</small>
       <button className="plain" onClick={() => act({key: 'guide', label: 'Guide'})}>Setup guide</button>
     </div>

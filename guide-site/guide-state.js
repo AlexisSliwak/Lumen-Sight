@@ -11,15 +11,58 @@ export function searchText(value) {
     .trim().replace(/\s+/g, " ");
 }
 
+export function searchContent(value, title = "") {
+  const body = value.trim().replace(/\s+/g, " ").replace(/ +([.,;:!?])(?= |$)/g, "$1");
+  const source = body.toLowerCase().startsWith(title.toLowerCase()) ? body.slice(title.length).trimStart() : body;
+  return {source, text: searchText(body)};
+}
+
+export function scenarioExample(id, file, code, {title, description}) {
+  const command = "mkdir -p work\n./build/managed/debug/lumen_sim scenarios/" + file + " --trace work/" + id + ".jsonl";
+  const search = searchContent([file, title, description, code, command].join(" "));
+  return {title, description, command, search};
+}
+
+function preview(source, phrase, terms) {
+  if (!source || !phrase) return "";
+  if (source.length <= 150) return source;
+  const lower = source.toLowerCase();
+  const match = [phrase, ...terms].find(term => lower.includes(term));
+  const offset = match ? lower.indexOf(match) : 0;
+  let start = Math.max(0, offset - 40);
+  const word = source.lastIndexOf(" ", start);
+  if (word >= start - 20) start = word + 1;
+  const sentence = source.lastIndexOf(". ", offset);
+  if (sentence >= start) start = sentence + 2;
+  let end = start + 144;
+  const space = source.lastIndexOf(" ", end);
+  if (end < source.length && space > offset) end = space;
+  return (start ? "… " : "") + source.slice(start, end).trim() + (end < source.length ? " …" : "");
+}
+
+export function shortcutPattern(phrase) {
+  // A typed shortcut is one command. Ctrl+S must not match Ctrl+Shift+S.
+  return /^(?:(?:(?:ctrl|shift|alt) )+[a-z0-9]+|f[1-9][0-9]?)$/.test(phrase)
+    ? new RegExp("\\b" + phrase + "\\b") : null;
+}
+
 export function searchGuide(index, query, currentRoute) {
   const phrase = searchText(query);
-  const terms = phrase ? phrase.split(" ") : [];
+  const terms = phrase ? [...new Set(phrase.split(" "))].sort((a, b) => b.length - a.length) : [];
+  const shortcut = shortcutPattern(phrase);
   const results = [];
   for (const entry of index) {
-    if (entry.variants && !terms.length) continue;
-    const title = entry.title.toLowerCase();
+    if ((entry.variants || entry.topic) && !terms.length) continue;
+    const title = searchText(entry.title);
     const missing = terms.filter(term => !title.includes(term));
-    const matches = text => missing.every(term => text.includes(term));
+    const chapter = entry.topic ? searchText(entry.kind) : "";
+    // "Mobile uploads" can use the chapter name, but "mobile" alone
+    // shouldn't list every topic in the chapter.
+    const matches = text => {
+      if (shortcut) return shortcut.test(title) || shortcut.test(text);
+      return missing.every(term => text.includes(term) || chapter.includes(term)) &&
+        (missing.length < terms.length || !chapter || terms.some(term => text.includes(term)));
+    };
     let step;
     if (entry.variants) {
       const options = entry.variants.filter(item => matches(item.text));
@@ -27,12 +70,15 @@ export function searchGuide(index, query, currentRoute) {
         options.find(item => item.route === "property") ?? options[0];
       if (!step) continue;
     } else if (!matches(entry.text)) continue;
+    const {text, source} = step ?? entry;
+    const exact = title === phrase ? 3 : title.includes(phrase) ? 2 :
+      terms.length > 1 && text.includes(phrase) ? 1 : 0;
     results.push({
       title: entry.title,
       href: step?.href ?? entry.href,
       kind: step ? entry.kind + " · " + step.name : entry.kind,
-      score: terms.length - missing.length +
-        (terms.length > 1 && (step?.text ?? entry.text).includes(phrase) ? 0.5 : 0),
+      preview: preview(source, phrase, missing),
+      score: exact * (terms.length + 1) + terms.length - missing.length,
     });
   }
   return results.sort((a, b) => b.score - a.score);

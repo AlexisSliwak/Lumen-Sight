@@ -3,8 +3,83 @@
 const assert = require('node:assert/strict');
 const {createHash} = require('node:crypto');
 const {readFileSync, writeFileSync} = require('node:fs');
-const {basename} = require('node:path');
-const {shell} = require('electron');
+const {basename, join} = require('node:path');
+const {dialog, shell} = require('electron');
+
+function settingSearch(evaluate, visible) {
+  const search = async text => {
+    await evaluate(`(() => {
+      const input = document.querySelector('[aria-label="Find a setting"]');
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(text)});
+      input.dispatchEvent(new Event('input', {bubbles:true}));
+    })()`);
+    await visible('#setting-results');
+  };
+  const key = name => evaluate(`document.activeElement.dispatchEvent(
+    new KeyboardEvent('keydown', {key:${JSON.stringify(name)}, bubbles:true}))`);
+  return {search, key};
+}
+
+async function preferences({evaluate, until, visible, click, screenshot, settings, read, profile, win, directory}) {
+  const {exportPreferences} = await import('../../dist/shared/preferences.js');
+  const {savePreferences} = await import('../../dist/cli/services/studio-settings.js');
+  const initial = await read();
+  const {search, key} = settingSearch(evaluate, visible);
+  const focused = selector => until(() => evaluate(`document.activeElement.matches(${JSON.stringify(selector)})`), selector);
+  await search('NOTIFICATIONS');
+  assert.equal(await evaluate('document.querySelectorAll("#setting-results [role=option]").length'), 3);
+  await key('ArrowUp');
+  await visible('#setting-result-2[aria-selected=true]');
+  await screenshot('setting-finder', 800, 560);
+  await key('Enter');
+  await focused('[aria-label="Automation"]');
+  await search('verify offline');
+  await click('#setting-results [role=option]');
+  await focused('.release-notes[open] summary');
+  await click('.release-notes[open] summary');
+  await search('owner message');
+  await key('Enter');
+  await focused('.support-template[open] summary');
+  await click('.support-template summary');
+  await search('background');
+  await key('Enter');
+  await focused('[data-setting="Automatic downloads"]');
+  await search('unmatched [query]');
+  await visible('#setting-results [role=status]');
+  await key('Escape');
+  await until(() => evaluate('!document.querySelector("#setting-results") && document.activeElement.value === ""'), 'clear search');
+  assert.deepEqual((await read()).value, initial.value, 'finding controls never changes a preference');
+
+  savePreferences(directory, initial.value, {automaticDownloads:false, askForUpdates:true});
+  win.emit('focus');
+  await visible('.approval-reminder button:enabled');
+  await click('.approval-reminder button');
+  await until(async () => !(await read()).askForUpdates, 'decline checks in Application');
+  assert.deepEqual((await read()).value, initial.value);
+  assert.equal((await read()).automaticDownloads, false);
+  const saved = join(profile, 'preferences-preview.json');
+  writeFileSync(saved, exportPreferences({...initial.value, channel:'nightly', automaticChecks:true,
+    updateNotifications:false, collapsedSidebar:true, elevation:true}));
+  const original = {showMessageBox: dialog.showMessageBox, showOpenDialog: dialog.showOpenDialog};
+  try {
+    const reviews = [];
+    dialog.showOpenDialog = async () => ({canceled:false, filePaths:[saved]});
+    dialog.showMessageBox = async (_win, options) => { reviews.push(options); return {response:0}; };
+    await settings('import');
+    await settings('reset');
+    assert.equal(reviews.length, 2);
+    assert.ok(reviews.every(review => review.defaultId === 0 && review.cancelId === 0));
+    assert.match(reviews[0].detail, /Nightly .*keeps its automatic check and download permissions/);
+    assert.match(reviews[0].detail, /Update alerts · Off/);
+    assert.match(reviews[0].detail, /Compact sidebar · On/);
+    assert.match(reviews[0].detail, /Room view · Elevation/);
+    assert.match(reviews[1].detail, /Stable .*Turn off automatic checks and downloads/);
+    assert.match(reviews[1].detail, /Compact sidebar · Off/);
+    assert.match(reviews[1].detail, /Room view · Plan/);
+    assert.deepEqual((await read()).value, initial.value);
+  } finally { Object.assign(dialog, original); }
+}
 
 module.exports = async function updates({evaluate, until, visible, click, screenshot, findResult, settings, read, profile, installer, win}) {
   const {dataFormats, formatMarker} = await import('../../dist/shared/releases.js');
@@ -45,11 +120,37 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     return new Response(Uint8Array.from(files[name]));
   };
   const idle = () => until(async () => (await read()).phase === 'idle', 'finish update operation');
-  const control = label => evaluate(`Array.from(document.querySelectorAll('.release-panel button'))
-    .find(b => b.innerText.trim() === ${JSON.stringify(label)} && !b.disabled)?.click()`);
+  // Main-process state can settle one paint before the renderer enables the button.
+  const control = label => until(() => evaluate(`(() => {
+    const button = Array.from(document.querySelectorAll('.release-panel button'))
+      .find(b => b.innerText.trim() === ${JSON.stringify(label)} && !b.disabled);
+    if (!button) return false;
+    button.click();
+    return true;
+  })()`), 'enabled ' + label);
   try {
     await idle();
     assert.equal((await read()).value.automaticChecks, false);
+    const running = require('../package.json').version;
+    const release = globalThis.fetch;
+    globalThis.fetch = async () => Response.json({...row, tag_name: 'v' + running,
+      assets: row.assets.map(asset => ({...asset, name: asset.name.replace('1.0.0', running)}))});
+    await settings('check');
+    await idle();
+    const successful = await read();
+    assert.equal(successful.info.state, 'current');
+    globalThis.fetch = async () => new Response('', {status: 503});
+    await settings('check');
+    await idle();
+    await visible('.version-state .error');
+    assert.equal((await read()).checkedAt, successful.checkedAt);
+    assert.equal((await read()).failure, true);
+    const stale = await evaluate('document.querySelector(".version-state").innerText');
+    assert.doesNotMatch(stale, /up to date/i);
+    assert.match(stale, /Last known release/);
+    assert.match(stale, /Could not reach GitHub/);
+    globalThis.fetch = release;
+    await preferences({evaluate, until, visible, click, screenshot, settings, read, profile, win, directory});
     await settings('check');
     await idle();
     assert.equal((await read()).info.state, 'blocked');
@@ -114,6 +215,13 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     await click('[aria-label="Application"]');
     await visible('.release-panel');
     await screenshot('installer-ready');
+    const {search, key} = settingSearch(evaluate, visible);
+    await search('Check for updates');
+    await key('Enter');
+    assert.equal(await evaluate('document.activeElement.matches("button") && document.activeElement.innerText.trim()'),
+      'Check for updates', 'keyboard search lands on the check button even with a verified installer');
+    assert.equal(opened, '');
+    assert.equal((await read()).ready, true);
     await control('Later');
     await until(async () => (await read()).status.includes('Saved for later'), 'postpone installer');
     assert.equal(opened, '');
@@ -151,6 +259,8 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     await until(async () => (await read()).ready, 'replacement installation package');
     assert.equal(transfers.length, 5);
     assert.equal(loadPreferences(directory).automaticDownloads, false);
+    await require('./services-panel.cjs')({evaluate, until, visible, click, screenshot});
+    assert.equal((await read()).ready, true, 'inspecting services leaves the verified installer ready');
     console.log('Update consent, interruption, typing, postponed package, integrity and OS handoff passed.');
   } finally {
     globalThis.fetch = original.fetch;

@@ -1,43 +1,20 @@
-import {useEffect, useMemo, useState} from 'react';
+import {useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Activity, ArrowRight, Box, Camera, Check, ChevronRight, CircleAlert, Eye, Layers3, Lightbulb,
   Map, Pause, RefreshCw, ScanLine, Settings2, ShieldCheck, SlidersHorizontal, Users} from 'lucide-react';
 import type {Action, ActivationReadiness, HomeLiveConnectionState, RoomPlan, RuntimeSnapshot, SightReport} from './contracts';
+import {activationExamples, activationStep} from '../../shared/activation';
+import type {ActivationExample} from '../../shared/contracts';
 import {message} from './forms';
 
 type Point = readonly [number, number, number];
 type Fixture = RuntimeSnapshot['lights'][number];
 type Zone = RoomPlan['zones'][number];
 type Ray = SightReport['zones'][number];
-type Act = (action: Action) => void;
+type Act = (action: Action, activationCurrent?: () => boolean) => void;
 const title = (value: string) => value.replaceAll('_', ' ');
 const short = (value: string) => value.length > 24 ? value.slice(0,21) + '…' : value;
 const states = {clear: 'Clear sightline', blocked: 'Path blocked', uncertain: 'Uncertain path',
   empty: 'No current sightline', out_of_view: 'Outside field of view'};
-const activationSteps = new globalThis.Map<string, string>([
-  ['edge_lease_inactive', 'Connect the property controller'],
-  ['schema_v3_world_required', 'Publish the property model'],
-  ['property_boundary_unconfirmed', 'Confirm the property boundary'],
-  ['section_confirmation_incomplete', 'Confirm every section'],
-  ['zone_section_unconfirmed', 'Confirm the section containing each zone'],
-  ['camera_binding_ambiguous', 'Resolve duplicate camera bindings'],
-  ['camera_calibration_incomplete', 'Bind and calibrate each camera'],
-  ['camera_credentials_unavailable', 'Reconnect the camera locally, then recalibrate it'],
-  ['camera_calibration_pending', 'Wait for the camera calibration result'],
-  ['eye_calibration_required', 'Calibrate eye height with raised points'],
-  ['inferred_section_portal_coverage_incomplete', 'Confirm portal coverage for blind sections'],
-  ['fixture_binding_ambiguous', 'Resolve duplicate light bindings'],
-  ['fixture_binding_mismatch', 'Match the modeled light to its Home Assistant entity'],
-  ['fixture_zone_mapping_mismatch', 'Match the zone assignments in Lights and the model'],
-  ['managed_fixture_not_selected', 'Select every managed light in Home Assistant'],
-  ['managed_fixture_unavailable', 'Restore device feedback for the managed lights'],
-  ['managed_light_unassigned', 'Assign a zone to each managed light'],
-  ['authored_fixture_missing', 'Add the missing fixture to the model'],
-  ['authored_fixture_unmanaged', 'Confirm fixture management in the model'],
-  ['authored_zone_missing', 'Add the missing zone to the model'],
-  ['authored_zone_unconfirmed', 'Confirm the assigned zones'],
-  ['shadow_review_required', 'Request Shadow and wait for confirmation'],
-  ['revision_changed_refresh_before_activating', 'Refresh the room to review changed settings'],
-]);
 
 function useMonitor(home: string, revision: number, owner: boolean, attempt: number) {
   const [model, setModel] = useState<RoomPlan>();
@@ -233,8 +210,9 @@ function sightDetail(ray?: Ray): string {
   return parts.join(' ');
 }
 
-function Inspector({fixture, ray, demand, act, control, zone, selectedZone, current}: {
+function Inspector({fixture, ray, demand, act, control, zone, selectedZone, current, assignmentChanged}: {
   current: boolean;
+  assignmentChanged: boolean;
   fixture: Fixture | undefined; ray: Ray | undefined; demand: boolean | undefined; act: Act; control: boolean;
   zone: Zone | undefined;
   selectedZone: RuntimeSnapshot['zones'][number] | undefined;
@@ -278,17 +256,61 @@ function Inspector({fixture, ray, demand, act, control, zone, selectedZone, curr
         </button>
       </div>}
     </> : <div className="empty-state">
-      <p>{zone ? 'A zone is a volume. Assign an existing Home Assistant light to make it respond.' :
+      <p>{assignmentChanged ? 'The assignment changed. Select a fixture to review its current zones.' :
+        zone ? 'A zone is a volume. Assign an existing Home Assistant light to make it respond.' :
         'Only explicitly selected lights appear in this property.'}</p>
       <button onClick={() => act({key:'lights', label:'Lights'})}>View lights <ChevronRight size={14}/></button>
     </div>}
   </aside>;
 }
 
-function Preflight({snapshot, act, attempt, previous, current, conflict}: {
+function ReviewTarget({example, snapshot, act}: {example: ActivationExample; snapshot: RuntimeSnapshot; act: Act}) {
+  const {kind, id} = example;
+  const local = (item: {homeId: string}) => item.homeId === snapshot.homeId;
+  const target = kind === 'camera' ? snapshot.cameras.find(c => local(c) && c.id === id)?.name
+    : kind === 'light' ? snapshot.lights.find(l => local(l) && l.id === id)?.displayName
+    : kind === 'section' ? snapshot.occupancy.find(s => local(s) && s.sectionId === id)?.name : undefined;
+  if (target && (kind === 'light' || kind === 'camera')) {
+    const label = target === id ? id : target + ' · ' + id;
+    return <button type="button" className="plain" onClick={() =>
+      act({key: kind === 'camera' ? 'cameras' : 'lights', label: 'Review ' + target, target: id})}>
+      {label}<ArrowRight size={13}/>
+    </button>;
+  }
+  if (kind === 'model_camera' || kind === 'model_fixture' || kind === 'section') {
+    return <small>{kind === 'section' ? 'Section' : kind === 'model_camera' ? 'Model camera' : 'Model fixture'} · {target && target !== id ? target + ' · ' : ''}{id}</small>;
+  }
+  return null;
+}
+
+function Blockers({snapshot, cloud, local, conflict, act}: {
+  snapshot: RuntimeSnapshot; cloud: ActivationReadiness | undefined; local: ActivationReadiness | null | undefined;
+  conflict: boolean; act: Act;
+}) {
+  if (conflict) return <div className="blockers">
+    <span title="revision_changed_refresh_before_activating"><CircleAlert size={14}/>Refresh the room to review changed settings</span>
+  </div>;
+  const codes = [...new Set([...(cloud?.blockers ?? []), ...(local?.blockers ?? [])])];
+  const examples = activationExamples([...(cloud?.affected ?? []), ...(local?.affected ?? [])], codes);
+  return <ul className="blockers" aria-label="Before activation">
+    {codes.map(code => {
+      const sources = [cloud?.blockers.includes(code) && 'Coordinator', local?.blockers.includes(code) && 'Controller']
+        .filter(Boolean).join(' and ');
+      const items = examples.filter(example => example.code === code);
+      return <li key={code}>
+        <span title={code}><CircleAlert size={14}/>{activationStep(code)}</span>
+        <small>{sources}</small>
+        {items.map(item => <ReviewTarget key={item.kind + ':' + item.id} example={item} snapshot={snapshot} act={act}/>)}
+      </li>;
+    })}
+  </ul>;
+}
+
+function Preflight({snapshot, act, recheck, refresh, previous, current, conflict}: {
   current: boolean;
   conflict: boolean;
-  snapshot: RuntimeSnapshot; act: Act; attempt: number; previous: string | null | undefined;
+  snapshot: RuntimeSnapshot; act: Act; recheck: () => void; refresh: () => void;
+  previous: string | null | undefined;
 }) {
   const {homeId, configRevision, worldRevision, home} = snapshot;
   const [cloud, showCloud] = useState<ActivationReadiness>();
@@ -296,16 +318,9 @@ function Preflight({snapshot, act, attempt, previous, current, conflict}: {
   const [failures, setErrors] = useState<string[]>([]);
   const owner = home.role === 'owner';
   const viewer = home.role === 'viewer';
-  // Readiness can change without a new configuration revision. Ignore frame
-  // clocks and ordinary on/off reports so they never trigger a new check.
-  const missingFeedback = snapshot.lights.some(light => light.managed &&
-    (!light.connected || !['on', 'off'].includes(light.reportedState)));
-  const calibration = snapshot.cameras.map(camera =>
-    `${camera.calibrationStatus ?? ''}:${camera.calibrated}:${camera.eyeCalibrated ?? ''}`).join('|');
   useEffect(() => {
     if (viewer) return;
     let closed = false;
-    showCloud(undefined); showLocal(undefined); setErrors([]);
     function request(onDevice: boolean) {
       void window.lumen.readiness(homeId, onDevice).then(result => {
         if (closed) return;
@@ -322,15 +337,17 @@ function Preflight({snapshot, act, attempt, previous, current, conflict}: {
       else showLocal(null);
     }, 150);
     return () => { closed = true; clearTimeout(timer); };
-  }, [homeId, configRevision, worldRevision, viewer, owner, attempt, home.lifecycleStatus, home.appliedLifecycle,
-    snapshot.edge.state, snapshot.edge.id, missingFeedback, calibration]);
-  if (viewer) return null;
-  const blockers = new Set([...(cloud?.blockers ?? []), ...(local?.blockers ?? [])]);
-  const changed = [cloud, local].some(r => r && (r.worldRevision !== worldRevision || r.configRevision !== configRevision));
-  if (changed || conflict) blockers.add('revision_changed_refresh_before_activating');
+  }, [homeId, viewer, owner, snapshot.edge.id]);
+  const changed = conflict || [cloud, local].some(r => r && (r.worldRevision !== worldRevision || r.configRevision !== configRevision));
+  const blocked = changed || !!cloud?.blockers.length || !!local?.blockers.length;
   const isActive = home.appliedLifecycle === 'active';
-  const ready = current && cloud?.canActivate && !blockers.size &&
+  const ready = current && cloud?.canActivate && !blocked &&
     !failures.length && (local === null || local?.canActivate === true);
+  // A dialog outlives the readiness checks behind it. Replacing this instance
+  // or losing readiness requires a new review, even if the next checks pass.
+  const reviewed = useRef(false);
+  useLayoutEffect(() => () => { reviewed.current = false; }, [ready]);
+  if (viewer) return null;
   return <div className="card preflight">
     <div className="row spread wrap">
       <div className="row"><ShieldCheck className="mint" size={19}/><h3>Automation</h3>
@@ -347,36 +364,80 @@ function Preflight({snapshot, act, attempt, previous, current, conflict}: {
         <button disabled={!snapshot.edge.id} onClick={() => act({key:'shadow', label:'Request Shadow', confirm:'Request Shadow through the coordinator? Wait for the controller to confirm.'})}>
           Request Shadow
         </button>
-        {!isActive && <button className="primary" disabled={!ready} onClick={() => act({key:'active', label:'Enable automation',
-          confirm:'Enable physical lighting at this property with the reviewed model and fixture assignments?'})}>Activate</button>}
+        {!isActive && <button className="primary" disabled={!ready} onClick={() => {
+          reviewed.current = true;
+          act({key:'active', label:'Enable automation',
+            confirm:'Enable physical lighting at this property with the reviewed model and fixture assignments?'}, () => reviewed.current);
+        }}>Activate</button>}
       </div>}
     </div>
     {isActive ? <small>Last controller receipt · Active at configuration {home.appliedConfigRevision ?? 'unknown'}</small>
-      : blockers.size ? <div className="blockers" aria-label="Before activation">{Array.from(blockers).map(code =>
-        <span key={code} title={code}><CircleAlert size={14}/>{activationSteps.get(code) ?? title(code)}</span>)}</div>
+      : blocked ? <Blockers snapshot={snapshot} cloud={cloud} local={local} conflict={changed} act={act}/>
       : ready ? <div className="row mint"><Check size={16}/> Ready for Owner review</div>
       : !current ? <small>Waiting for a live connection to the controller.</small>
       : !failures.length && <small>Checking activation requirements…</small>}
     {failures.map(error => <small key={error}>{error}</small>)}
+    {!isActive && (blocked || !!failures.length) && <div className="row wrap">
+      <button className="plain" onClick={changed ? refresh : recheck}><RefreshCw size={14}/>
+        {changed ? 'Refresh room' : 'Check again'}</button>
+      {!current && <small>Last known state. Waiting for a live connection to the controller.</small>}
+    </div>}
     {home.lifecycleError && <small className="amber">{title(home.lifecycleError)}</small>}
   </div>;
+}
+
+function fixtureChange(before: Fixture, after: Fixture): string {
+  if (before.connected === after.connected && before.reportedState === after.reportedState &&
+      before.desiredOn === after.desiredOn && before.overrideMode === after.overrideMode) return '';
+  const changes = [];
+  if (before.connected !== after.connected) changes.push(after.connected ? 'connected' : 'disconnected');
+  if (before.reportedState !== after.reportedState) changes.push('reported ' + before.reportedState + ' → ' + after.reportedState);
+  if (before.desiredOn !== after.desiredOn) changes.push('desired ' + (after.desiredOn ? 'on' : 'off'));
+  if (before.overrideMode !== after.overrideMode) changes.push(title(before.overrideMode) + ' → ' + title(after.overrideMode));
+  return changes.join(' · ');
 }
 
 function SessionLog({snapshot, connection, localPause}: {
   snapshot: RuntimeSnapshot; connection: HomeLiveConnectionState; localPause: number | null;
 }) {
-  const [history, record] = useState<string[]>([]);
-  const signature = snapshot.lights.map(l => l.id+' '+l.reportedState+' '+l.overrideMode).join('\n');
+  const [history, record] = useState<{summary: string; changes: string[]}[]>([]);
+  const previous = useRef<{status: string; lights: ReadonlyMap<string, Fixture>} | undefined>(undefined);
   const status = localPause !== null ? `${connection} · Local Shadow at configuration ${localPause}`
     : `${connection} · ${snapshot.edge.state} · ${snapshot.home.appliedLifecycle ?? 'unconfirmed'}`;
   useEffect(() => {
-    const stamp = new Date().toLocaleTimeString();
-    record(previous => [`${stamp} · ${status} · ${snapshot.lights.filter(l=>l.reportedState==='on').length} reported on`,
-      ...previous].slice(0, 12));
-  }, [signature, status]);
+    const prior = previous.current;
+    const changes: string[] = [];
+    let count = 0, on = 0, added = false, renamed = false;
+    function note(light: Fixture, change: string) {
+      if (++count <= 3) changes.push(light.displayName + ' · ' + change);
+    }
+    for (const light of snapshot.lights) {
+      if (light.reportedState === 'on') ++on;
+      if (!prior) continue;
+      const before = prior.lights.get(light.id);
+      if (!before) { added = true; note(light, 'newly listed'); continue; }
+      if (before.displayName !== light.displayName) renamed = true;
+      const change = fixtureChange(before, light);
+      if (change) note(light, change);
+    }
+    const membershipChanged = added || prior?.lights.size !== snapshot.lights.length;
+    if (!count && !renamed && !membershipChanged && prior?.status === status) return;
+    const lights = new globalThis.Map(snapshot.lights.map(light => [light.id, light]));
+    if (prior && membershipChanged) {
+      for (const [id, light] of prior.lights) if (!lights.has(id)) note(light, 'no longer listed');
+    }
+    previous.current = {status, lights};
+    if (prior?.status === status && !count) return;
+    if (count > 3) changes.push('And ' + (count - 3) + ' more');
+    const summary = new Date().toLocaleTimeString() + ' · ' + status + ' · ' + on + ' reported on';
+    record(items => [{summary, changes}, ...items].slice(0, 12));
+  }, [snapshot.lights, status]);
   return <details className="card history">
-    <summary><Activity size={17}/> Session history <small>{history[0]}</small><ChevronRight size={16}/></summary>
-    {history.map((item,i) => <p key={i}>{item}</p>)}
+    <summary><Activity size={17}/> Session history <small>{history[0]?.summary}</small><ChevronRight size={16}/></summary>
+    <small>Last 12 updates received while Overview is open. Times are local to this computer.</small>
+    {history.map(({summary,changes},i) => <p key={i}>{summary}
+      {changes.map((change,j) => <small key={j}>{change}</small>)}
+    </p>)}
   </details>;
 }
 
@@ -451,25 +512,47 @@ function FirstRoom({snapshot,act}: {snapshot:RuntimeSnapshot;act:Act}) {
   </div>;
 }
 
-export function Room({snapshot, connection, localPause = null, act, selection, initialElevation = false, saveElevation}: {
-  selection?: {fixture: string | null; zone: string} | undefined;
+export type RoomSelection = {fixture: string | null; zone: string};
+
+export function Room({snapshot, connection, localPause = null, act, selection, selectObject, initialElevation = false, saveElevation}: {
+  selection: RoomSelection | undefined; selectObject: (selection: RoomSelection) => void;
   initialElevation?: boolean; saveElevation?: (elevation: boolean) => void;
   snapshot: RuntimeSnapshot; connection: HomeLiveConnectionState; localPause?: number | null; act: Act;
 }) {
-  const [id, focus] = useState<string | null>(selection ? selection.fixture : '');
-  const [zoneId, highlight] = useState(selection?.zone ?? '');
-  useEffect(() => {
-    if (selection) { focus(selection.fixture); highlight(selection.zone); }
-  }, [selection]);
+  const id = selection?.fixture;
+  const zoneId = selection?.zone ?? '';
   const [side, setSide] = useState(initialElevation);
   const profile = (next: boolean) => { setSide(next); saveElevation?.(next); };
   const [attempt, retry] = useState(0);
-  const {homeId, worldRevision, configRevision, home, lights} = snapshot;
+  const [checks, recheck] = useState(0);
+  const {homeId, worldRevision, configRevision, home, lights, cameras, edge} = snapshot;
+  // Include identities so a different fixture losing feedback invalidates the
+  // verdict. Ordinary on/off, occupancy and sight updates need no new request.
+  const unavailable = useMemo(() => {
+    const ids = [];
+    for (const light of lights) {
+      if (light.managed && (!light.connected || (light.reportedState !== 'on' && light.reportedState !== 'off'))) {
+        ids.push(light.id);
+      }
+    }
+    return JSON.stringify(ids);
+  }, [lights]);
+  const calibration = useMemo(() => JSON.stringify(cameras.map(c =>
+    [c.id, c.calibrationStatus, c.calibrated, c.eyeCalibrated])), [cameras]);
+  const scope = JSON.stringify([homeId, home.role, configRevision, worldRevision,
+    home.lifecycle, home.lifecycleStatus, home.appliedLifecycle, edge.id, edge.state, attempt, checks]);
+  function refreshRoom() {
+    retry(v => v + 1);
+    act({key:'overview', label:'Refresh room'});
+  }
   const owner = home.role === 'owner';
   const current = localPause === null && connection === 'live' && snapshot.edge.state === 'online';
   const firstRoom = owner && !worldRevision && !lights.length && !snapshot.cameras.length;
   const {plan, report, notice, conflict} = useMonitor(homeId, worldRevision, owner && !firstRoom && !!snapshot.edge.id, attempt);
-  const fixture = id === '' ? lights[0] : lights.find(l => l.id === id);
+  const chosen = id === undefined ? lights[0] : lights.find(l => l.id === id);
+  // Never show controls for a former assignment or silently switch their target.
+  const assignmentChanged = !!zoneId && id !== null && !chosen?.zoneIds.includes(zoneId);
+  const fixture = assignmentChanged ? undefined : chosen;
   const assigned = new Set(fixture?.zoneIds ?? []);
   const zone = zoneId ? plan?.zones.find(z => z.id === zoneId) :
     plan?.zones.find(z => assigned.has(z.id)) ?? (!fixture ? plan?.zones[0] : undefined);
@@ -478,17 +561,15 @@ export function Room({snapshot, connection, localPause = null, act, selection, i
   const known = snapshot.zones.filter(z => assigned.has(z.id));
   const demand = known.some(z => z.active) ? true : assigned.size && known.length === assigned.size ? false : undefined;
   function select(z: Zone) {
-    highlight(z.id);
-    if (!assigned.has(z.id)) focus(lights.find(l => l.zoneIds.includes(z.id))?.id ?? null);
+    const target = assigned.has(z.id) ? fixture : lights.find(l => l.zoneIds.includes(z.id));
+    selectObject({fixture: target?.id ?? null, zone: z.id});
   }
   return <section className="content room">
     <div className="row spread wrap">
       <div><h1>{home.name}</h1>
         <small>{localPause !== null && 'Last sync · '}World {worldRevision} · Configuration {configRevision} · Event {snapshot.eventSequence}</small></div>
       <div className="row">
-        <button className="icon" aria-label="Refresh room" onClick={() => {
-          retry(v=>v+1); act({key:'overview',label:'Refresh room'});
-        }}><RefreshCw size={16}/></button>
+        <button className="icon" aria-label="Refresh room" onClick={refreshRoom}><RefreshCw size={16}/></button>
         <button onClick={() => act({key:'model', label:'Property model'})}><Box size={16}/> Open model</button>
       </div>
     </div>
@@ -516,7 +597,7 @@ export function Room({snapshot, connection, localPause = null, act, selection, i
           </div>}
         {notice && <small className="amber">{notice}</small>}
         <div className="selectors">
-          <label>Fixture<select value={fixture?.id ?? ''} onChange={e => {focus(e.target.value);highlight('');}}>
+          <label>Fixture<select value={fixture?.id ?? ''} onChange={e => selectObject({fixture: e.target.value, zone: ''})}>
             {!fixture && <option value="">No fixture</option>}
             {lights.map(light => <option key={light.id} value={light.id}>{light.displayName}</option>)}
           </select></label>
@@ -527,14 +608,15 @@ export function Room({snapshot, connection, localPause = null, act, selection, i
           </select></label>
         </div>
       </div>
-      <Inspector current={current} fixture={fixture} zone={zone} demand={demand} ray={ray}
+      <Inspector current={current} fixture={fixture} zone={zone} demand={demand} ray={ray} assignmentChanged={assignmentChanged}
         selectedZone={selectedZone}
         control={home.role !== 'viewer' && localPause === null} act={act}/>
     </div>}
     {localPause !== null ? <div className="card preflight">
       <div className="row"><ShieldCheck className="mint" size={19}/><h3>Automation paused locally</h3></div>
       <small>Shadow · Configuration {localPause}. Review activation after the coordinator syncs.</small>
-    </div> : <Preflight current={current} snapshot={snapshot} act={act} attempt={attempt}
+    </div> : <Preflight key={scope + unavailable + calibration} current={current} snapshot={snapshot} act={act}
+      recheck={() => recheck(n => n + 1)} refresh={refreshRoom}
       previous={conflict ? null : plan?.previousDigest} conflict={conflict}/>}
     <div className="room-links">
       <button onClick={() => act({key:'lights',label:'Lights'})}><Lightbulb size={17}/>{lights.length} {lights.length === 1 ? 'fixture' : 'fixtures'}</button>
@@ -542,6 +624,6 @@ export function Room({snapshot, connection, localPause = null, act, selection, i
       <button onClick={() => act({key:'occupancy',label:'Occupancy'})}><Users size={17}/>{snapshot.occupancy.length} {snapshot.occupancy.length === 1 ? 'section' : 'sections'}</button>
       <button onClick={() => act({key:'edge',label:'Controller'})}><SlidersHorizontal size={17}/> Controller</button>
     </div>
-    <SessionLog snapshot={snapshot} connection={connection} localPause={localPause}/>
+    <SessionLog key={homeId} snapshot={snapshot} connection={connection} localPause={localPause}/>
   </section>;
 }

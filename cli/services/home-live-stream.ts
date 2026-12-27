@@ -308,7 +308,8 @@ function snapshotFromWire(
         profile: prior?.profile ?? 'manual',
         ...(prior?.discoveryId ? {discoveryId: prior.discoveryId} : {}),
         calibrated: camera.calibrated,
-        ...(camera.eyeCalibrated === undefined ? {} : {eyeCalibrated: camera.eyeCalibrated}),
+        // Legacy omissions and explicit unknowns both omit the optional protobuf bool.
+        eyeCalibrated: camera.eyeCalibrated ?? null,
         ...(receipt ? {calibrationStatus: receipt} : {}),
         calibrationError: camera.calibrationError || null,
         reprojectionError: prior?.reprojectionError ?? null,

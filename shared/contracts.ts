@@ -51,6 +51,12 @@ export interface HomeSummary extends LifecycleReceipt {
   readonly updatedAt: string;
 }
 
+export interface ActivationExample {
+  readonly code: string;
+  readonly kind: 'camera' | 'light' | 'section' | 'model_camera' | 'model_fixture';
+  readonly id: string;
+}
+
 /** Eligibility for an Owner to request activation. The edge revalidates before applying it. */
 export interface ActivationReadiness {
   readonly homeId: string;
@@ -59,6 +65,8 @@ export interface ActivationReadiness {
   readonly activeLease: boolean;
   readonly canActivate: boolean;
   readonly blockers: readonly string[];
+  /** Up to three examples per blocker. Model records may have no matching device. */
+  readonly affected?: readonly ActivationExample[];
 }
 
 export interface EdgeStatus {

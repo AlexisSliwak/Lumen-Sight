@@ -10,10 +10,13 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <future>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -36,6 +39,13 @@ std::string str(const JsonValue& v, const char* key) {
     const auto* field = member(v, key);
     const auto* text = field ? std::get_if<std::string>(&field->value) : nullptr;
     return text ? *text : "";
+}
+std::string reviewNumber(const JsonValue& object, const char* key) {
+    const auto* field = member(object, key);
+    const auto* number = field ? std::get_if<double>(&field->value) : nullptr;
+    if (!number || !std::isfinite(*number) || *number < 0 || *number > 9007199254740991.0
+        || std::trunc(*number) != *number) return {};
+    return std::to_string(static_cast<std::uint64_t>(*number));
 }
 bool flag(const JsonValue& v, const char* key) {
     const auto* field = member(v, key);
@@ -130,6 +140,66 @@ const char* plainText(const JsonValue& value) {
     return text ? text->c_str() : "";
 }
 
+// Keep indices into the received page, never a second copy of its actions or
+// readings. Ordinary pages have one list, live status has one per table.
+struct WorkspaceMatches {
+    std::vector<std::vector<std::size_t>> indices;
+    std::size_t shown{};
+    std::size_t total{};
+};
+
+std::string groupName(const JsonValue& group) {
+    // The service appends a count. Searching for two people should only
+    // match a reading, not every row in a group of two.
+    const auto title = str(group, "title");
+    return title.substr(0, title.find("  ·  "));
+}
+
+std::optional<WorkspaceMatches> matchRows(const JsonValue& page, const char* query) {
+    if (!*query) return std::nullopt;
+    std::istringstream input(query);
+    std::vector<std::string> words;
+    for (std::string word; input >> word;) words.push_back(std::move(word));
+    if (words.empty()) return std::nullopt;
+    WorkspaceMatches result;
+    const auto test = [&](std::size_t index, const std::string& text) {
+        ++result.total;
+        if (std::all_of(words.begin(), words.end(), [&](const std::string& word) {
+                return SDL_strcasestr(text.c_str(), word.c_str()) != nullptr;
+            })) {
+            result.indices.back().push_back(index);
+            ++result.shown;
+        }
+    };
+    const auto& rows = list(page, "rows");
+    if (!member(page, "telemetry")) {
+        result.indices.emplace_back();
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            test(i, str(rows[i], "title") + " " + str(rows[i], "detail") + " " + str(rows[i], "id"));
+        }
+    } else {
+        for (const auto& group : rows) {
+            result.indices.emplace_back();
+            const auto& columns = list(group, "columns");
+            const auto& records = list(group, "readings");
+            auto prefix = groupName(group) + " ";
+            if (!columns.empty()) prefix += std::string(plainText(columns.front())) + " ";
+            for (std::size_t i = 0; i < records.size(); ++i) {
+                const auto& record = records[i];
+                auto text = prefix + str(record, "name") + " " + str(record, "issue")
+                    + " " + str(record, "entityId") + " " + str(record, "zoneId");
+                if (const auto* open = member(record, "open")) text += " " + str(*open, "target");
+                for (const auto& value : list(record, "values")) {
+                    text += ' ';
+                    text += plainText(value);
+                }
+                test(i, text);
+            }
+        }
+    }
+    return result;
+}
+
 void paragraph(const std::string& text) {
     if (text.empty()) return;
     ImGui::PushTextWrapPos(0);
@@ -151,7 +221,10 @@ struct DesktopWorkspace::State {
     bool visible{};
     Clock::time_point nextLiveRefresh{};
     std::string lastSection;
-    std::array<char, 128> filter{};
+    std::array<char, 128> filter{}, liveFilter{};
+    std::optional<WorkspaceMatches> matches;
+    bool focusFilter{};
+    unsigned filterGeneration{};
     std::string home;
     std::string currentSection;
     std::string error;
@@ -168,6 +241,14 @@ struct DesktopWorkspace::State {
 
     // Join before destroying any state the service worker can touch.
     std::jthread worker;
+
+    bool canFilter() const {
+        return member(page, "telemetry") || list(page, "rows").size() >= 5 || filter[0];
+    }
+
+    void refreshFilter() {
+        matches = matchRows(page, member(page, "telemetry") ? liveFilter.data() : filter.data());
+    }
 
     // Keep editable text only for the action currently awaiting a response.
     // Secret buffers are cleared before the background worker starts.
@@ -243,10 +324,12 @@ struct DesktopWorkspace::State {
                 && live && live->object() && page.object()
                 && (str(*live, "home").empty() || str(*live, "home") == home)) {
                 for (const auto& [name, value] : *live->object()) page.object()->insert_or_assign(name, value);
+                refreshFilter();
             }
             if (const auto* rows = member(response, "settingsRows"); str(page, "title") == "Settings"
                 && rows && rows->array() && page.object()) {
                 page.object()->insert_or_assign("rows", *rows);
+                refreshFilter();
             }
             if (queued) {
                 auto next = std::move(*queued);
@@ -286,8 +369,18 @@ struct DesktopWorkspace::State {
         }
         clearForm();
         wipe(signIn);
-        if (str(page, "title") != str(response, "title")) filter.fill(0);
+        const bool changedScope = home != str(response, "home")
+            || str(response, "endpoint") != str(page, "endpoint")
+            || flag(response, "signedIn") != flag(page, "signedIn")
+            || str(response, "role") != str(page, "role");
+        if (changedScope || str(page, "title") != str(response, "title")) {
+            filter.fill(0);
+            focusFilter = false;
+            ++filterGeneration;
+        }
+        if (changedScope || !flag(response, "signedIn")) liveFilter.fill(0);
         page = std::move(response);
+        refreshFilter();
         setupDeadline.reset();
         if (const auto* field = member(page, "expiresAtMs")) {
             // Translate the server deadline once, then limit private display time monotonically.
@@ -345,6 +438,11 @@ struct DesktopWorkspace::State {
                 error = failure.what();
                 setupDeadline.reset();
                 page = {};
+                filter.fill(0);
+                liveFilter.fill(0);
+                matches.reset();
+                focusFilter = false;
+                ++filterGeneration;
                 home.clear();
                 currentSection.clear();
             }
@@ -370,6 +468,19 @@ struct DesktopWorkspace::State {
         wipe(signIn);
         error.clear();
         form = a;
+        // Freeze the review when the dialog opens. Empty evidence must fail
+        // validation in the service instead of opting into a legacy request.
+        const auto key = str(a, "key");
+        if (key == "clear" || key == "active") {
+            const auto store = [&](const char* name, const std::string& text) {
+                values[name].assign(text.c_str(), text.c_str() + text.size() + 1);
+            };
+            const auto* review = member(a, key == "clear" ? "countReview" : "activationReview");
+            store("reviewedRevision", reviewNumber(page, "revision"));
+            store("reviewedWorldRevision", review ? reviewNumber(*review, "worldRevision") : "");
+            if (key == "clear") store("reviewedCount", review ? reviewNumber(*review, "count") : "");
+            else store("reviewedEdgeId", review ? str(*review, "edgeId") : "");
+        }
         openForm = true;
     }
 
@@ -566,15 +677,47 @@ struct DesktopWorkspace::State {
         ImGui::Spacing();
     }
 
-    void readings(const JsonValue& group, float scale) {
+    void drawFilter(float scale, bool live) {
+        auto& query = live ? liveFilter : filter;
+        const float clearWidth = ImGui::CalcTextSize("Clear").x
+            + 2 * ImGui::GetStyle().FramePadding.x + ImGui::GetStyle().ItemSpacing.x;
+        const float width = ImGui::GetContentRegionAvail().x;
+        const bool inlineClear = width > clearWidth + 160 * scale;
+        // Do not reuse an active input's private buffer after a scope change.
+        ImGui::PushID(static_cast<int>(filterGeneration));
+        if (std::exchange(focusFilter, false)) ImGui::SetKeyboardFocusHere();
+        ImGui::SetNextItemWidth(std::min(425 * scale, inlineClear ? width - clearWidth : width));
+        if (ImGui::InputTextWithHint(live ? "##live-filter" : "##filter",
+                live ? "Find a name, ID, state or issue" : "Filter by name, ID or details",
+                query.data(), query.size(), ImGuiInputTextFlags_EscapeClearsAll
+                | ImGuiInputTextFlags_AutoSelectAll)) {
+            refreshFilter();
+        }
+        if (query[0]) {
+            if (inlineClear) ImGui::SameLine();
+            if (ImGui::Button("Clear")) {
+                query.fill(0);
+                matches.reset();
+            }
+        }
+        if (matches) {
+            if (width > 700 * scale) ImGui::SameLine();
+            if (matches->shown) ImGui::TextDisabled("%zu of %zu shown", matches->shown, matches->total);
+            else ImGui::TextDisabled("No matches in this view.");
+        }
+        ImGui::PopID();
+    }
+
+    void readings(const JsonValue& group, float scale, const std::vector<std::size_t>* visibleRows) {
         const auto& columns = list(group, "columns");
         const auto& records = list(group, "readings");
-        if (columns.empty()) return;
+        if (columns.empty() || (visibleRows && visibleRows->empty())) return;
         // A new snapshot must keep keyboard focus on the same device.
         ImGui::PushID(plainText(columns.front()));
         ImGui::Spacing();
         ImGui::PushFont(nullptr, 20.0F);
-        ImGui::TextUnformatted(str(group, "title").c_str());
+        if (visibleRows) ImGui::Text("%s  ·  %zu", groupName(group).c_str(), visibleRows->size());
+        else ImGui::TextUnformatted(str(group, "title").c_str());
         ImGui::PopFont();
         if (records.empty()) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
@@ -590,7 +733,9 @@ struct DesktopWorkspace::State {
             ImGui::TableHeadersRow();
             const auto accent = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
             const auto muted = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
-            for (const auto& record : records) {
+            const auto count = visibleRows ? visibleRows->size() : records.size();
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto& record = records[visibleRows ? (*visibleRows)[i] : i];
                 const auto issue = str(record, "issue");
                 const bool flagged = !issue.empty();
                 ImGui::TableNextRow();
@@ -640,19 +785,23 @@ struct DesktopWorkspace::State {
 
     void liveReadings(float scale) {
         const auto& groups = list(page, "rows");
+        const auto drawGroup = [&](std::size_t index) {
+            readings(groups[index], scale, matches ? &matches->indices[index] : nullptr);
+        };
         ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {9 * scale, 5 * scale});
         std::size_t first = 0;
         if (groups.size() >= 2 && ImGui::GetContentRegionAvail().x >= 870 * scale
+            && (!matches || (!matches->indices[0].empty() && !matches->indices[1].empty()))
             && list(groups[0], "columns").size() == 3 && list(groups[1], "columns").size() == 3
             && ImGui::BeginTable("Devices and rooms", 2, ImGuiTableFlags_SizingStretchSame
                 | ImGuiTableFlags_NoSavedSettings)) {
             for (; first < 2; ++first) {
                 ImGui::TableNextColumn();
-                readings(groups[first], scale);
+                drawGroup(first);
             }
             ImGui::EndTable();
         }
-        for (; first < groups.size(); ++first) readings(groups[first], scale);
+        for (; first < groups.size(); ++first) drawGroup(first);
         ImGui::PopStyleVar();
     }
 
@@ -774,6 +923,7 @@ struct DesktopWorkspace::State {
             if (ImGui::Button("Open operator guide")) send("guide");
             if (sideBySide) ImGui::EndChild();
         }
+        if (canFilter()) drawFilter(scale, telemetry != nullptr);
         ImGui::BeginDisabled(busy);
         if (telemetry) liveReadings(scale);
         else drawRows(scale);
@@ -789,16 +939,11 @@ struct DesktopWorkspace::State {
 
     void drawRows(float scale) {
         const auto& rows = list(page, "rows");
-        if (rows.size() >= 5) {
-            ImGui::SetNextItemWidth(std::min(425 * scale, ImGui::GetContentRegionAvail().x));
-            ImGui::InputTextWithHint("##filter", "Filter by name or details", filter.data(), filter.size());
-        }
-        int index = 0;
-        for (const auto& row : rows) {
-            if (rows.size() >= 5 && filter[0] != 0 &&
-                !SDL_strcasestr(str(row, "title").c_str(), filter.data()) &&
-                !SDL_strcasestr(str(row, "detail").c_str(), filter.data())) continue;
-            ImGui::PushID(index++);
+        const auto count = matches ? matches->indices.front().size() : rows.size();
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto index = matches ? matches->indices.front()[i] : i;
+            const auto& row = rows[index];
+            ImGui::PushID(static_cast<int>(index));
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
@@ -814,6 +959,52 @@ struct DesktopWorkspace::State {
     }
 };
 
+bool DesktopWorkspace::checkSearch() {
+    const auto parse = [](const char* json) { return detail::JsonParser(json).parse(); };
+    const auto live = parse(R"({
+        "title":"Live status","home":"a","signedIn":true,"role":"owner","telemetry":{},
+        "rows":[{"title":"Lights  ·  2","columns":["Fixture","Reported"],"readings":[
+            {"name":"Porch","values":["on"],"open":{"target":"door"}},
+            {"name":"Kitchen","issue":"Mismatch","entityId":"light.island","values":["off"],
+                "open":{"target":"pendant"}}]},
+            {"title":"Zones  ·  1","columns":["Zone","Transition"],"readings":[
+            {"name":"Kitchen","zoneId":"breakfast","values":["pending off"]}]}]
+    })");
+    if (matchRows(live, "   ")) return false;
+    const auto fixture = matchRows(live, "  LIGHTS   fixture Pendant light.isLand mismatch OFF ");
+    if (!fixture || fixture->shown != 1 || fixture->total != 3
+        || fixture->indices[0] != std::vector<std::size_t>{1} || !fixture->indices[1].empty()) return false;
+    const auto zone = matchRows(live, "pending kitchen BREAKFAST");
+    if (!zone || zone->shown != 1 || !zone->indices[0].empty() || zone->indices[1].size() != 1) return false;
+    const auto none = matchRows(live, "2");
+    if (!none || none->shown) return false;
+    DesktopWorkspace workspace;
+    auto& state = *workspace.state_;
+    state.receive(live);
+    state.liveFilter = {'k', 'i', 't'};
+    state.refreshFilter();
+    workspace.focusSearch();
+    if (!state.focusFilter || !state.matches || state.matches->shown != 2) return false;
+    state.draw(1.0F, false, false);
+    if (state.focusFilter || state.result.valid()) return false;
+    state.receive(parse(R"({"background":true,"live":{"home":"b","rows":[]}})"));
+    if (!state.matches || state.matches->shown != 2) return false;
+    state.receive(parse(R"({"background":true,"live":{"home":"a","rows":[]}})"));
+    if (!state.matches || state.matches->shown || !state.matches->indices.empty()) return false;
+    state.receive(parse(R"({"title":"Lights","home":"a","signedIn":true,"role":"owner","rows":[
+        {"title":"Porch","id":"porch"},{"title":"Kitchen","id":"here","detail":"Reported off"}]})"));
+    if (state.matches) return false;
+    const auto row = matchRows(state.page, "here OFF");
+    if (!row || row->indices.front() != std::vector<std::size_t>{1}) return false;
+    state.receive(live);
+    if (!state.matches || state.matches->shown != 2) return false;
+    state.receive(parse(R"({"title":"Live status","home":"b","signedIn":true,"role":"owner","telemetry":{}})"));
+    if (state.matches || state.liveFilter[0]) return false;
+    state.liveFilter = {'x'};
+    state.receive(parse(R"({"title":"Session ended","signedIn":false})"));
+    return !state.matches && !state.liveFilter[0] && !state.result.valid();
+}
+
 bool DesktopWorkspace::checkFormRecovery() {
     const auto parse = [](const char* json) { return detail::JsonParser(json).parse(); };
     const auto page = parse(R"({"title":"Cameras","endpoint":"local","signedIn":true,"home":"a","role":"owner","revision":2})");
@@ -827,6 +1018,22 @@ bool DesktopWorkspace::checkFormRecovery() {
     state.error.clear();
     state.receive(parse(R"({"failed":true,"title":"Action needs attention","description":"Request a fresh code","endpoint":"local"})"));
     if (str(state.page, "description") != "Request a fresh code" || !list(state.page, "actions").empty()) return false;
+    state.receive(page);
+    state.choose(parse(R"({"key":"clear","confirm":"Clear?","countReview":{"worldRevision":3,"count":0}})"));
+    const auto reviewed = [&](const char* name, const char* expected) {
+        const auto field = state.values.find(name);
+        return field != state.values.end() && !field->second.empty()
+            && std::string_view(field->second.data()) == expected;
+    };
+    if (!reviewed("reviewedRevision", "2") || !reviewed("reviewedWorldRevision", "3")
+        || !reviewed("reviewedCount", "0")) return false;
+    state.choose(parse(R"({"key":"active","confirm":"Activate?","activationReview":{"worldRevision":4,"edgeId":"writer"}})"));
+    if (!reviewed("reviewedRevision", "2") || !reviewed("reviewedWorldRevision", "4")
+        || !reviewed("reviewedEdgeId", "writer") || state.values.contains("reviewedCount")) return false;
+    state.choose(parse(R"({"key":"clear","confirm":"Clear?","countReview":{"worldRevision":-1,"count":1.2}})"));
+    if (!reviewed("reviewedWorldRevision", "") || !reviewed("reviewedCount", "")
+        || state.values.contains("reviewedEdgeId")) return false;
+    state.clearForm();
     const auto submit = [&] {
         state.receive(page);
         state.choose(action);
@@ -928,6 +1135,9 @@ bool DesktopWorkspace::checkFormRecovery() {
 
 DesktopWorkspace::DesktopWorkspace() : state_(std::make_unique<State>()) {}
 DesktopWorkspace::~DesktopWorkspace() = default;
+void DesktopWorkspace::focusSearch() {
+    if (!state_->form && state_->canFilter()) state_->focusFilter = true;
+}
 void DesktopWorkspace::checkInstallation() { state_->started = true; state_->send("doctor"); }
 bool DesktopWorkspace::checkingInstallation() const { return state_->result.valid(); }
 bool DesktopWorkspace::installationHealthy() const { return flag(state_->page, "healthy"); }

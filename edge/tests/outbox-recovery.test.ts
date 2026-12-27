@@ -101,11 +101,13 @@ test(`a compacted idle outbox recovers quiet state and drains through ${transpor
         } catch (error) {failed.reject(error);}
       });
     });
+    const snapshotAck = once(cloud, 'runtime-snapshot-ack');
     cloud.start();
     await Promise.race([drained.promise, failed.promise]);
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(store.pendingEvents().length, 0, 'snapshot ACK must restart delivery without a new camera frame');
     assert.equal(snapshotCount, 1);
+    assert.deepEqual(await snapshotAck, ['home', snapshotSequence]);
     runtime.checkpointOccupancy({...quiet, lastEvidenceMonotonicMs: 6000});
     store.acknowledgeEvents([oldId]);
     assert.equal(store.pendingEvents().length, 1, 'delayed ACK cannot delete a newer observation');

@@ -8,7 +8,7 @@ import WebSocket from 'ws';
 import {fnv1a64} from '../../edge/managed-records.js';
 import {
   CameraConnectionState, EdgeEnvelope, HomeLifecycle, LightOverrideMode, ReportedLightState,
-  type EdgeCommand,
+  SectionClassification, SectionOccupancyConfidence, ZoneTransitionState, type EdgeCommand,
 } from '../../shared/generated/lumen_v2.js';
 import {decodeLiveEnvelope, EDGE_PROTOBUF_SUBPROTOCOL, LIVE_PROTOBUF_SUBPROTOCOL,
   encodeLiveRuntimeEvent, encodeLiveSnapshot} from '../../shared/protocol-v2.js';
@@ -136,11 +136,13 @@ async function property(t: TestContext, active = false) {
       lifecycle_error: string | null; applied_config_revision: number | null;
       config_revision: number; world_revision: number; event_sequence: number;
       edge: {state: string; lease_expires_at: string | null};
+      zones: {id: string; active: boolean}[];
+      occupancy: {section_id: string; count: number}[];
       cameras: Array<{calibrated: boolean; eye_calibrated: boolean | null;
         calibration_status: string; calibration_error: string | null;
         cloud_inference_active: boolean | null; cloud_inference_enabled: boolean; state: string;
         last_health_at: string | null; last_frame_at: string | null; reprojection_error: number | null}>;
-      lights: Array<{desired_on: boolean; connected: boolean; reported_state: string;
+      lights: Array<{zone_ids: string[]; desired_on: boolean; connected: boolean; reported_state: string;
         last_reason: string | null; override_mode: string}>;
     }>();
   };
@@ -194,6 +196,80 @@ async function committed(repository: ControlRepository, key: string) {
   assert.fail('Timed out waiting for a committed edge receipt.');
 }
 
+test('activation binds the reviewed world even when configuration has not changed', async t => {
+  const f = await property(t);
+  const initial = await f.read();
+  const body = {lifecycle: 'active', expected_config_revision: initial.config_revision,
+    expected_world_revision: initial.world_revision};
+  assert.equal((await f.upload(authoredBundle(), 0, 'replacement')).statusCode, 200);
+  const current = await f.read();
+  assert.equal(current.config_revision, initial.config_revision);
+  const stale = await f.post('/lifecycle', body);
+  assert.equal(stale.statusCode, 409);
+  assert.equal(stale.json<{error: {code: string}}>().error.code, 'revision_conflict');
+  assert.equal((await f.post('/lifecycle', {...body, expected_world_revision: '1'})).statusCode, 400);
+  assert.deepEqual(await f.read(), current);
+  const fresh = {...body, expected_world_revision: current.world_revision};
+  const accepted = await f.post('/lifecycle', fresh, 'confirmed-world');
+  assert.equal(accepted.statusCode, 200, accepted.body);
+  const retry = await f.post('/lifecycle', fresh, 'confirmed-world');
+  assert.equal(retry.headers['idempotency-replayed'], 'true');
+  assert.deepEqual(retry.json(), accepted.json());
+  const edge = await connect(t, f.app, f.homeId);
+  const activation = await edge.command('lifecycle.set');
+  assert.deepEqual(JSON.parse(Buffer.from(activation.payloadJson).toString()), {
+    lifecycle: 'active', expected_world_revision: current.world_revision,
+  });
+  edge.respond(activation, false, initial.config_revision, {});
+  await committed(f.repository, activation.idempotencyKey);
+  assert.equal((await f.read()).lifecycle, 'shadow');
+});
+
+test('occupancy writes check the reviewed count and world atomically and preserve accepted retries', async t => {
+  const f = await property(t);
+  const report = (count: number) => f.repository.mutate(state => {
+    state.homes = state.homes.map(home => ({...home, ...new EdgeTelemetry(home).replace({
+      occupancy: [{sectionId: 'entry', kind: 'indoor', count, confidence: 'confirmed'}],
+    })}));
+  });
+  await report(2);
+  const before = await f.read();
+  const review = {expected_world_revision: before.world_revision, expected_count: 2};
+  for (const action of ['clear', 'reconcile']) {
+    const path = '/occupancy/entry/' + action;
+    const intent = action === 'clear' ? review : {...review, count: 1};
+    for (const change of [{expected_count: 0}, {expected_world_revision: 1}]) {
+      const stale = await f.post(path, {...intent, ...change});
+      assert.equal(stale.statusCode, 409);
+      assert.equal(stale.json<{error: {code: string}}>().error.code, 'revision_conflict');
+    }
+    for (const change of [{expected_count: -1}, {expected_count: null}, {expected_world_revision: 0.5}]) {
+      assert.equal((await f.post(path, {...intent, ...change})).statusCode, 400);
+    }
+  }
+  assert.deepEqual(await f.read(), before);
+  assert.equal(f.repository.read(state => state.edgeCommands.length), 0);
+  const clear = () => f.post('/occupancy/entry/clear', review, 'reviewed-clear');
+  const accepted = await clear();
+  assert.equal(accepted.statusCode, 202);
+  await report(3);
+  const replay = await clear();
+  assert.equal(replay.headers['idempotency-replayed'], 'true');
+  assert.deepEqual(replay.json(), accepted.json());
+  assert.equal((await f.read()).occupancy[0]?.count, 3);
+  assert.equal(f.repository.read(state => state.edgeCommands.length), 1);
+  const updated = await f.post('/occupancy/entry/reconcile', {...review, expected_count: 3, count: 2});
+  assert.equal(updated.statusCode, 202);
+  const edge = await connect(t, f.app, f.homeId);
+  for (const [expected_count, count] of [[2, 0], [3, 2]]) {
+    const command = await edge.command('occupancy.reconcile');
+    assert.deepEqual(JSON.parse(Buffer.from(command.payloadJson).toString()), {
+      section_id: 'entry', count, expected_world_revision: before.world_revision, expected_count,
+    });
+    edge.respond(command, true, before.config_revision, {completed: true});
+  }
+});
+
 test('active world writes recheck commissioning at publication, including a pause in flight', async (t) => {
   const f = await property(t, true);
   const initial = await f.read();
@@ -228,6 +304,43 @@ test('active world writes recheck commissioning at publication, including a paus
   edge.respond(request, true, 2, {lifecycle: 'shadow', config_revision: 2});
   await committed(f.repository, request.idempotencyKey);
   assert.equal((await f.upload(authoredBundle(false), 1, 'after-pause')).statusCode, 200);
+});
+
+test('world publication retires removed readings without fabricating fixture state or changing assignments', async t => {
+  const f = await property(t);
+  const zones = [{id: 'zone-entry', transition: 'on'}];
+  const occupancy = [{sectionId: 'entry', count: 1, confidence: 'confirmed', kind: 'indoor'}];
+  await f.repository.mutate(state => {
+    state.homes = state.homes.map(home => ({...home, ...new EdgeTelemetry(home).replace({zones, occupancy})}));
+  });
+  assert.equal((await f.upload(authoredBundle(), 0, 'first-world')).statusCode, 200);
+  const before = await f.read();
+  assert.equal(before.zones[0]?.active, true);
+  assert.equal(before.occupancy[0]?.count, 1);
+  assert.equal((await f.upload(managedHomeTemplateBundle(), 1, 'empty-world')).statusCode, 200);
+  const after = await f.read();
+  assert.deepEqual(after.zones, []);
+  assert.deepEqual(after.occupancy, []);
+  assert.deepEqual(after.lights, before.lights);
+  assert.deepEqual(after.lights[0]?.zone_ids, ['zone-entry']);
+  assert.equal(after.config_revision, before.config_revision);
+  assert.equal(after.world_revision, 2);
+  f.repository.project(f.homeId, state => {
+    const home = state.homes[0];
+    assert.ok(home);
+    const stale = new EdgeTelemetry(home);
+    assert.deepEqual(stale.replace({zones, occupancy}).zones, [], 'a delayed snapshot cannot revive a removed zone');
+    assert.deepEqual(stale.report({occupancy})?.occupancy, [], 'a delayed HTTP report cannot revive a removed section');
+  });
+  assert.equal((await f.upload(authoredBundle(), 2, 'restored-world')).statusCode, 200);
+  assert.deepEqual((await f.read()).zones, [], 'restoring the layout still needs a fresh reading');
+  f.repository.project(f.homeId, state => {
+    const home = state.homes[0];
+    assert.ok(home);
+    const fresh = new EdgeTelemetry(home).replace({zones, occupancy});
+    assert.equal(fresh.zones[0]?.active, true);
+    assert.equal(fresh.occupancy[0]?.count, 1);
+  });
 });
 
 test('a committed world survives eviction, heartbeat churn and restart without accepting different content', async (t) => {
@@ -726,6 +839,39 @@ test('a large binary resync commits once after complete validation, never across
   assert.deepEqual(await f.read(), installed);
 });
 
+test('a snapshot filtered before publication can recover unchanged readings once in the new world', async t => {
+  const f = await property(t);
+  const edge = await connect(t, f.app, f.homeId);
+  assert.equal((await f.upload(managedHomeTemplateBundle(), 0, 'empty-first')).statusCode, 200);
+  const frame = runtimeMessage(f.homeId, 7, 512);
+  assert.ok(frame.payload?.$case === 'runtimeSnapshot');
+  const snapshot = frame.payload.value;
+  snapshot.worldRevision = 2;
+  snapshot.occupancy.push({homeId: f.homeId, sectionId: 'entry', name: 'Entry', count: 0,
+    confidence: SectionOccupancyConfidence.SECTION_OCCUPANCY_CONFIDENCE_CONFIRMED,
+    classification: SectionClassification.SECTION_CLASSIFICATION_INDOOR,
+    lastEvidenceMonotonicMs: 0, outdoorExpiryMonotonicMs: 0, inferredOccupancyEnabled: false});
+  snapshot.zones.push({homeId: f.homeId, zoneId: 'zone-entry', activationReasons: [],
+    transition: ZoneTransitionState.ZONE_TRANSITION_STATE_OFF});
+  const parts = fragments(frame);
+  const resync = async () => {
+    for (const part of parts) edge.send(part);
+    assert.equal((await edge.next()).payload?.$case, 'runtimeSnapshotAck');
+    return await f.read();
+  };
+  const early = await resync();
+  assert.deepEqual(early.occupancy, []);
+  assert.deepEqual(early.zones, []);
+  assert.deepEqual(await resync(), early);
+  const publish = () => f.upload(authoredBundle(), 1, 'added-section');
+  assert.equal((await publish()).statusCode, 200);
+  const installed = await resync();
+  assert.equal(installed.occupancy[0]?.count, 0);
+  assert.equal(installed.zones[0]?.active, false);
+  assert.equal((await publish()).headers['idempotency-replayed'], 'true');
+  assert.deepEqual(await resync(), installed, 'an upload retry must not invalidate a current snapshot');
+});
+
 test('the ordinary binary size boundary and transfers larger than the socket work queue both succeed', async (t) => {
   const f = await property(t);
   const edge = await connect(t, f.app, f.homeId);
@@ -979,6 +1125,38 @@ test('shared-zone readiness and individual assignments require the same reciproc
   assert.deepEqual(check([], [zone.id]), ['fixture_zone_mapping_mismatch']);
 });
 
+test('readiness names a bounded sample of affected records without exposing bindings', async t => {
+  const f = await property(t);
+  await f.repository.mutate(state => {
+    const home = state.homes[0];
+    const world = home?.worldConfiguration;
+    const section = world?.sections[0];
+    assert.ok(home && world && section);
+    state.homes = [{...home,
+      lights: home.lights.map(light => ({...light, connected: false})),
+      cameras: home.cameras.map(camera => ({...camera, calibrated: false, calibrationStatus: 'queued'})),
+      worldConfiguration: {...world, sections: Array.from({length: 50}, (_, i) => ({
+        ...section, id: 'hall-' + i, confirmed: false, occupancyPolicy: 'infer_from_portals',
+      }))},
+    }];
+  });
+  const preview = await f.app.inject({url: f.path + '/readiness', headers: authenticated(f.accessToken)});
+  assert.equal(preview.statusCode, 200);
+  const {blockers, affected} = preview.json<{
+    blockers: string[]; affected: {code: string; kind: string; id: string}[];
+  }>();
+  assert.ok(Array.isArray(affected));
+  assert.ok(affected.every(item => blockers.includes(item.code)));
+  assert.doesNotMatch(preview.body, /light\.entry|controller-1/u);
+  const records = (code: string) => affected.filter(item => item.code === code).map(item => [item.kind, item.id]);
+  assert.deepEqual(records('camera_calibration_pending'), [['camera', 'camera-1']]);
+  assert.deepEqual(records('camera_calibration_incomplete'), [['camera', 'camera-1']]);
+  assert.deepEqual(records('managed_fixture_unavailable'), [['light', 'selected-light']]);
+  for (const code of ['section_confirmation_incomplete', 'inferred_section_portal_coverage_incomplete']) {
+    assert.deepEqual(records(code), [['section', 'hall-0'], ['section', 'hall-1'], ['section', 'hall-2']]);
+  }
+});
+
 test('readiness is scoped, role-gated and reports the same evidence as the activation transaction', async (t) => {
   const f = await property(t);
   const readiness = (token = f.accessToken, path = f.path) =>
@@ -1007,9 +1185,12 @@ test('readiness is scoped, role-gated and reports the same evidence as the activ
       };
     });
   });
-  const evidence = (await readiness()).json<{can_activate: boolean; blockers: string[]}>();
+  const evidence = (await readiness()).json<{can_activate: boolean; blockers: string[];
+    affected: {code: string; kind: string; id: string}[]}>();
   assert.equal(evidence.can_activate, false);
   assert.ok(evidence.blockers.includes('eye_calibration_required'));
+  assert.deepEqual(evidence.affected.filter(item => item.code === 'eye_calibration_required'),
+    [{code: 'eye_calibration_required', kind: 'camera', id: 'camera-1'}]);
   assert.ok(evidence.blockers.includes('fixture_binding_ambiguous'));
   const rejected = await f.post('/lifecycle', {lifecycle: 'active', expected_config_revision: 1});
   assert.equal(rejected.statusCode, 409, rejected.body);

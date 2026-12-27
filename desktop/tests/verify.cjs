@@ -2,8 +2,10 @@
 const assert = require('node:assert/strict');
 const {dirname, join, sep} = require('node:path');
 const {existsSync, readFileSync, renameSync, writeFileSync} = require('node:fs');
-const {app, dialog} = require('electron');
 const {setTimeout: delay} = require('node:timers/promises');
+
+const suites = {application, navigation, room};
+const prompt = '[aria-label="Automatic update checks"]';
 
 module.exports = async function verify(win, problems, getStudy) {
   assert.equal(win.getTitle(), 'LumenSight');
@@ -32,6 +34,8 @@ module.exports = async function verify(win, problems, getStudy) {
     if (process.env.LUMEN_UI_EVIDENCE) {
       await evaluate(`Promise.allSettled(document.getAnimations()
         .filter(a => a instanceof CSSTransition).map(a => a.finished)).then(() => true)`);
+      // Let Chromium paint the final state after transitions have resolved.
+      await evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))');
       const frame = await win.webContents.capturePage(undefined, {stayHidden:true});
       assert.ok(!frame.isEmpty());
       writeFileSync(join(process.env.LUMEN_UI_EVIDENCE, file+'.png'), frame.toPNG());
@@ -50,17 +54,32 @@ module.exports = async function verify(win, problems, getStudy) {
     await until(() => evaluate('document.querySelector("dialog [role=combobox]").value === '+JSON.stringify(text)), 'search text');
   }
   const enterResult = () => evaluate('document.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))');
-  const profile = app.getPath('userData');
-  const settings = (action, value) => evaluate(`window.lumen.settings(${JSON.stringify(action)},${JSON.stringify(value)})`);
-  const read = () => settings('read');
-  const originalFetch = globalThis.fetch;
   await visible('.welcome');
   assert.equal(await evaluate('typeof require'), 'undefined');
   assert.equal(await evaluate('typeof process'), 'undefined');
   assert.equal(await evaluate('typeof window.lumen.invoke'), 'undefined');
   assert.equal(await evaluate('location.href'), 'lumen://studio/');
   assert.equal(await evaluate('document.fonts.check("16px Manrope") || document.fonts.status === "loading"'),true);
-  const prompt = '[aria-label="Automatic update checks"]';
+  const selected = process.env.LUMEN_VERIFY_SUITE;
+  if (selected && selected !== 'application') {
+    await click(prompt + ' .ghost');
+    await until(() => evaluate('!document.querySelector(".update-banner")'), 'remember decline');
+  }
+  for (const name of selected ? [selected] : Object.keys(suites)) {
+    assert.ok(Object.hasOwn(suites, name), 'Unknown Studio suite ' + name);
+    await suites[name]({win, getStudy, evaluate, until, visible, click, screenshot, findResult, enterResult});
+    assert.deepEqual(problems, []);
+    console.log('Studio ' + name + ' checks passed.');
+  }
+};
+module.exports.suites = Object.keys(suites);
+
+async function application({win, evaluate, until, visible, click, screenshot, findResult}) {
+  const {app, dialog} = require('electron');
+  const profile = app.getPath('userData');
+  const settings = (action, value) => evaluate(`window.lumen.settings(${JSON.stringify(action)},${JSON.stringify(value)})`);
+  const read = () => settings('read');
+  const originalFetch = globalThis.fetch;
   const notice = '[aria-label="Software update"]';
   const launchRequests = [];
   const {formatMarker} = await import('../../dist/shared/releases.js');
@@ -248,6 +267,9 @@ module.exports = async function verify(win, problems, getStudy) {
   await require('./updates.cjs')({evaluate, until, visible, click, screenshot, findResult, settings, read, profile, installer, win});
   await click('[aria-label="Workspace"]');
   await visible('.welcome');
+}
+
+async function navigation({getStudy, evaluate, until, visible, click, screenshot, findResult, enterResult}) {
   await click('[data-test="partition"]');
   await visible('[data-test="partition"][aria-pressed=true]');
   await screenshot('notebook',1152,736);
@@ -266,9 +288,11 @@ module.exports = async function verify(win, problems, getStudy) {
   await click('[aria-label="Close dialog"]');
   await click('[aria-label="Services"]');
   await visible('.provider');
-  await until(() => evaluate('!document.querySelector(".working")'), 'provider probe');
-  await click('.tabs button:last-child');
-  await visible('input[name="token"]');
+  assert.equal(await evaluate(`window.lumen.inspect("unknown").then(()=>false,()=>true)`), true);
+  await click('.tabs button:last-child:enabled');
+  await visible('input[name="token"]:enabled');
+  await until(() => evaluate('!document.querySelector(".working")'), 'Railway provider probe');
+  assert.match(await evaluate('document.querySelector(".provider").innerText'), /Link a project token/);
   await screenshot('railway',1280,805);
   await click('[aria-label="Light study"]');
   await until(() => getStudy() && !getStudy().webContents.isLoading(), 'light study');
@@ -278,6 +302,7 @@ module.exports = async function verify(win, problems, getStudy) {
   await lab.executeJavaScript(`document.querySelector('[data-act="view-section"]').click();
     document.querySelector('[data-act="origin-floor"]').click()`);
   assert.match(await lab.executeJavaScript('document.body.innerText'), /blocked/i);
+  await require('./study.cjs')(getStudy());
   getStudy().close();
 
   if (process.env.LUMEN_VERIFY_ACCOUNT === '1') {
@@ -413,6 +438,9 @@ module.exports = async function verify(win, problems, getStudy) {
       assert.equal(code,0);
     }
   }
+}
+
+async function room({evaluate, until, visible, click, screenshot, findResult, enterResult}) {
   // The room probe mounts another studio in this window. Release the original
   // keyboard handler and stream subscription before replacing its document.
   await evaluate('window.dispatchEvent(new PageTransitionEvent("pagehide"))');
@@ -443,9 +471,61 @@ module.exports = async function verify(win, problems, getStudy) {
   await visible('svg[aria-label="Elevation along the measured path"]');
   assert.match(await evaluate('document.querySelector(".plan").textContent'),/Eye · 1\.62 m/);
   await screenshot('installed-elevation',960,790);
+  await evaluate('window.tryRoom("remapped")');
+  await until(() => evaluate('document.querySelector(".inspector h2").textContent === "No fixture selected"'),
+    'a zone losing its assignment releases the old fixture');
+  assert.equal(await evaluate('document.querySelector(".inspector .controls")'), null);
+  assert.equal(await evaluate('document.querySelector(".selectors label:last-child select").value'), 'Table');
+  await evaluate('window.tryRoom("live")');
+  await until(() => evaluate('document.querySelector(".inspector h2").textContent === "Reading lamp"'), 'assignment restored');
+  const firstChecks = await evaluate('window.roomChecks');
+  await click('.history summary');
+  const newest = () => evaluate('document.querySelector(".history p")?.innerText ?? ""');
+  await evaluate('window.tryRoom("swapped")');
+  await until(async () => (await newest()).includes('Reading lamp · reported off → on'), 'two reports swapped');
+  assert.match(await newest(), /Pendant · reported on → off/);
+  assert.match(await newest(), /1 reported on/);
+  await evaluate('window.tryRoom("live")');
+  await until(async () => (await newest()).includes('Reading lamp · reported on → off'), 'restore reports');
+  for (let n = 0; n < 6; ++n) {
+    await evaluate('window.tryRoom("forced")');
+    await until(async () => (await newest()).includes('Reading lamp · desired off · auto → forced off'), 'new override');
+    await evaluate('window.tryRoom("live")');
+    await until(async () => (await newest()).includes('Reading lamp · desired on · forced off → auto'), 'resume Auto');
+  }
+  assert.equal(await evaluate('document.querySelectorAll(".history p").length'), 12);
+  assert.equal(await evaluate('window.roomChecks'), firstChecks, 'live output changes keep the current readiness checks');
   await evaluate('window.tryRoom("lost-feedback")');
   await visible('.blockers [title="managed_fixture_unavailable"]');
   assert.equal(await evaluate('document.querySelector(".preflight .primary").disabled'),true);
+  await until(() => evaluate('document.querySelector(".history").innerText.includes("Reading lamp · disconnected · reported off → unknown")'),
+    'separate reported changes in history');
+  assert.match(await evaluate('document.querySelector(".history").innerText'), /Pendant · disconnected · reported on → unknown/);
+  await click('.history summary');
+  await evaluate('window.tryRoom("missing-lamp")');
+  const checkExample = name => until(() => evaluate(
+    `document.querySelector(".blockers button")?.innerText.includes("${name}")`), 'blocked device ' + name);
+  await checkExample('Reading lamp');
+  await until(() => evaluate('document.querySelector(".blockers").innerText.includes("Coordinator and Controller")'), 'both checks');
+  assert.equal(await evaluate('document.querySelectorAll(".blockers button").length'), 1, 'same example appears once');
+  await click('.blockers button');
+  assert.deepEqual(await evaluate('[document.querySelector(".scroll").dataset.actionKey,document.querySelector(".scroll").dataset.actionTarget]'),
+    ['lights','lamp']);
+  const checked = await evaluate('window.roomChecks');
+  await click('.preflight > .row:last-child button.plain');
+  await until(() => evaluate('window.roomChecks === ' + (checked + 2)), 'one fresh check per source');
+  await checkExample('Reading lamp');
+  await evaluate('window.tryRoom("missing-pendant")');
+  await checkExample('Pendant');
+  assert.equal(await evaluate('document.querySelector(".blockers").innerText.includes("Reading lamp")'), false);
+  await screenshot('readiness', 880, 810);
+  await evaluate('window.tryRoom("stale-check")');
+  await visible('.blockers [title="revision_changed_refresh_before_activating"]');
+  assert.equal(await evaluate('document.querySelector(".blockers button")'), null);
+  assert.equal(await evaluate('document.querySelector(".preflight .primary").disabled'), true);
+  await click('.preflight > .row:last-child button.plain');
+  assert.equal(await evaluate('document.querySelector(".scroll").dataset.actionKey'), 'overview',
+    'a stale check refreshes the property as well as readiness');
   await evaluate('window.tryRoom("live")');
   await visible('.preflight .primary:enabled');
   await evaluate('window.tryRoom("offline")');
@@ -470,6 +550,10 @@ module.exports = async function verify(win, problems, getStudy) {
   await evaluate('window.tryRoom("missing-credential")');
   await visible('.blockers [title="camera_credentials_unavailable"]');
   assert.match(await evaluate('document.querySelector(".blockers").textContent'), /Reconnect the camera locally/);
+  await checkExample('Wall');
+  await click('.blockers button');
+  assert.deepEqual(await evaluate('[document.querySelector(".scroll").dataset.actionKey,document.querySelector(".scroll").dataset.actionTarget]'),
+    ['cameras','C1']);
   assert.equal(await evaluate('document.querySelector(".preflight .primary").disabled'),true);
   await evaluate('window.tryRoom("viewer")');
   await until(() => evaluate('!document.querySelector(".preflight")'),'viewer controls');
@@ -545,6 +629,4 @@ module.exports = async function verify(win, problems, getStudy) {
   assert.equal(await evaluate('document.querySelector(".banner")'),null);
   console.log('Rejected pause, offline retry, failed refresh, stale stream and subsequent Shadow receipt passed.');
   await require('./workspace.cjs')({evaluate, until, visible, click, screenshot});
-  assert.deepEqual(problems, []);
-  console.log('Desktop sandbox, navigation, sight study, server validation and layout checks passed.');
-};
+}
