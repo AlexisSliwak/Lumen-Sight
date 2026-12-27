@@ -700,6 +700,171 @@ test.each([400, 409])('a capture rejected with %i cannot starve another pass aft
   await restored.dispose();
 });
 
+test('saved upload remedies stay with their pass, and retrying one does not replay its siblings', async () => {
+  const {mapping, fetcher, files} = await setup();
+  const first = await mapping.spool.start('home'), second = await mapping.spool.start('home');
+  await mapping.spool.append(first.capture_id, 'frame', 0, Uint8Array.of(5), {});
+  await mapping.spool.finish(first.capture_id);
+  await acknowledgeTestFrame(mapping, second.capture_id);
+  await mapping.spool.finish(second.capture_id);
+  const initial = new Map(files);
+  fetcher.mockResolvedValueOnce(response({error:{code:'capture_expired',message:'private endpoint'}},410))
+    .mockResolvedValueOnce(response({error:{code:'capture_gap',message:'private details'}},409));
+  await mapping.sync();
+  expect(mapping.uploadProblems.get(first.capture_id)).toContain('expired');
+  expect(mapping.uploadProblems.get(second.capture_id)).toContain('Check the world in Studio');
+  expect(mapping.detail).toMatch(/rejected 2 capture passes/);
+  expect(mapping.detail).not.toMatch(/expired|private|missing earlier frames/);
+  expect(files).toEqual(initial);
+  fetcher.mockClear();
+  fetcher.mockImplementation(async (url, options) => {
+    if (url.endsWith('/finish')) return response({...JSON.parse(String(options.body)),home_id:'home',state:'complete'});
+    return response({},500);
+  });
+  await mapping.resolvePass('home', second.capture_id, 'retry');
+  expect(fetcher.mock.calls.map(([url]) => url.split('/').slice(-2))).toEqual([[second.capture_id,'finish']]);
+  expect(mapping.uploadProblems.has(second.capture_id)).toBe(false);
+  expect(mapping.uploadProblems.get(first.capture_id)).toContain('expired');
+  expect(mapping.savedPasses).toMatchObject([{capture_id:first.capture_id,pending_frames:1}]);
+  const remaining = mapping.savedPasses[0];
+  if (!remaining) throw new Error('Missing saved pass');
+  await mapping.discardSavedPass(remaining);
+  expect(mapping.uploadProblems.size).toBe(0);
+  await mapping.dispose();
+});
+
+test.each([404, 409])('a finish refusal (%i) directly after the last ACK explains that the final result is unknown', async status => {
+  const {mapping,fetcher} = await setup();
+  const pass = await mapping.spool.start('home');
+  await mapping.spool.append(pass.capture_id, 'frame', 0, Uint8Array.of(5), {});
+  await mapping.spool.finish(pass.capture_id);
+  fetcher.mockImplementation(async (url,options) => {
+    if (url.endsWith('/complete')) return response({...JSON.parse(String(options.body)),accepted:true,home_id:'home'});
+    if (url.endsWith('/finish')) return response({error:{code:status === 404 ? 'not_found' : 'capture_gap'}},status);
+    return response(uploadResponse(url));
+  });
+  await mapping.resolvePass('home',pass.capture_id,'retry');
+  expect(mapping.savedPasses).toMatchObject([{pending_frames:0,next_sequence:1,state:'finished'}]);
+  expect(mapping.uploadProblems.get(pass.capture_id)).toContain('Check the world in Studio');
+  expect(mapping.detail).not.toContain('missing earlier frames');
+  await mapping.replacePairing('home',async () => undefined);
+  expect(mapping.uploadProblems.size).toBe(0);
+  expect(mapping.savedPasses).toHaveLength(1);
+  await mapping.dispose();
+});
+
+async function finishAfterBackgrounding() {
+  const {mapping,fetcher,emit} = await setup();
+  const sending = deferred<void>(), acknowledge = deferred<void>();
+  const finishing = deferred<void>(), receipt = deferred<Response>();
+  fetcher.mockImplementation(async (url,options) => {
+    if (url.endsWith('/complete')) {
+      sending.resolve();
+      await acknowledge.promise;
+      return response({...JSON.parse(String(options.body)),accepted:true,home_id:'home'});
+    }
+    if (url.endsWith('/finish')) {
+      finishing.resolve();
+      return receipt.promise;
+    }
+    return response(uploadResponse(url));
+  });
+  await mapping.start('home');
+  await mapping.sync();
+  const id = mapping.active;
+  if (!id) throw new Error('Missing active pass');
+  emit(event(id));
+  await sending.promise;
+  const uploading = mapping.sync();
+  await mapping.background();
+  expect(mapping.savedPasses).toMatchObject([{capture_id:id,state:'finished',pending_frames:1}]);
+  acknowledge.resolve();
+  await finishing.promise;
+  expect(mapping.savedPasses).toMatchObject([{capture_id:id,state:'finished',pending_frames:0}]);
+  return {mapping,fetcher,id,receipt,uploading};
+}
+
+test.each([404,409])('a late frame ACK after backgrounding keeps the failed finish (%i) visible until receipt-only retry', async status => {
+  const {mapping,fetcher,id,receipt,uploading} = await finishAfterBackgrounding();
+  receipt.resolve(response({},status));
+  await uploading;
+  expect(mapping.uploadProblems.get(id)).toContain('Check the world in Studio');
+  expect(mapping.savedPasses).toMatchObject([{capture_id:id,state:'finished',pending_frames:0}]);
+  fetcher.mockClear();
+  fetcher.mockResolvedValueOnce(response({home_id:'home',capture_id:id,state:'complete',final_sequence:1}));
+  await mapping.resolvePass('home',id,'retry');
+  expect(fetcher.mock.calls.map(([url]) => url.split('/').slice(-2))).toEqual([[id,'finish']]);
+  expect(mapping.uploadProblems.size).toBe(0);
+  expect(mapping.savedPasses).toEqual([]);
+  await mapping.dispose();
+});
+
+test.each(['other',null])('a failed background finish cannot surface after the selected property becomes %s', async home => {
+  const {mapping,receipt,uploading,id} = await finishAfterBackgrounding();
+  const leaving = mapping.select(home);
+  receipt.resolve(response({error:{code:'capture_gap'}},409));
+  await Promise.all([uploading,leaving]);
+  expect(mapping.uploadProblems.size).toBe(0);
+  expect(mapping.detail).toBe('');
+  expect(mapping.savedPasses).toMatchObject([{capture_id:id,home_id:'home',state:'finished',pending_frames:0}]);
+  await mapping.dispose();
+});
+
+test('per-pass retry preserves interruption, scope, pauses and preview approval', async () => {
+  const {mapping, fetcher} = await setup();
+  const finished = await mapping.spool.start('home');
+  const interrupted = await mapping.spool.start('home');
+  const foreign = await mapping.spool.start('home','https://second.test');
+  for (const pass of [finished,interrupted,foreign]) {
+    await mapping.spool.append(pass.capture_id, 'frame', 0, Uint8Array.of(5), {});
+    await mapping.spool.finish(pass.capture_id,pass === interrupted ? 'interrupted' : 'finished');
+  }
+  await mapping.setUploadsPaused('home',true);
+  await expect(mapping.resolvePass('home',finished.capture_id,'retry')).rejects.toThrow(/resume uploads/i);
+  expect(fetcher).not.toHaveBeenCalled();
+  fetcher.mockResolvedValueOnce(response({},503));
+  await mapping.setUploadsPaused('home',false);
+  expect(mapping.uploadProblems.get(finished.capture_id)).toContain('temporarily unavailable');
+  fetcher.mockClear();
+  for (const id of [foreign.capture_id,interrupted.capture_id,'no-such-pass'])
+    await expect(mapping.resolvePass('home',id,'retry')).rejects.toThrow();
+  expect(fetcher).not.toHaveBeenCalled();
+  fetcher.mockImplementation(async (url, options) => {
+    if (url.endsWith('/complete')) return response({...JSON.parse(String(options.body)),accepted:true,home_id:'home'});
+    if (url.endsWith('/finish')) return response({...JSON.parse(String(options.body)),home_id:'home',state:'review',
+      reconstruction:{decision:'pending',world_revision:0,review_digest:'b'.repeat(64),qualified_frames:1,voxel_count:1,
+        preview_points:[[0,0,0]]}});
+    return response(uploadResponse(url));
+  });
+  await mapping.resolvePass('home',finished.capture_id,'retry');
+  expect(fetcher.mock.calls.every(([url]) => url.includes('/' + finished.capture_id + '/'))).toBe(true);
+  expect(fetcher.mock.calls.map(([url]) => url.split('/').pop())).toEqual(['start','0','complete','finish']);
+  expect(mapping.previews.has(finished.capture_id)).toBe(true);
+  expect(mapping.uploadProblems.size).toBe(0);
+  await expect(mapping.resolvePass('home',finished.capture_id,'retry')).rejects.toThrow();
+  expect(fetcher).toHaveBeenCalledTimes(4);
+  expect(mapping.spool.pending).toBe(2);
+  await mapping.dispose();
+});
+
+test('an old saved pass failure cannot replace or populate another property’s upload status', async () => {
+  const {mapping,fetcher} = await setup();
+  const pass = await mapping.spool.start('home');
+  await mapping.spool.append(pass.capture_id, 'frame', 0, Uint8Array.of(7), {});
+  await mapping.spool.finish(pass.capture_id);
+  const pending = deferred<Response>(), started = deferred<void>();
+  fetcher.mockImplementationOnce(() => { started.resolve(); return pending.promise; });
+  const retry = mapping.resolvePass('home', pass.capture_id, 'retry');
+  await started.promise;
+  const leaving = mapping.select('other');
+  pending.resolve(response({error:{code:'capture_expired'}}, 410));
+  await Promise.all([retry,leaving]);
+  expect(mapping.uploadProblems.size).toBe(0);
+  expect(mapping.detail).toBe('');
+  expect(mapping.spool.pending).toBe(1);
+  await mapping.dispose();
+});
+
 test.each([401, 403, 429, 503])('a shared failure with %i pauses the batch after the first request', async (status) => {
   const f = await setup();
   for (let i = 0; i < 2; i++) {
@@ -1236,7 +1401,7 @@ async function streamFrames(count: number, overlap = false) {
     if (overlap && sequence % 4 === 0) await waiting.promise;
     if (!overlap || sequence % 4 === 3 || sequence === count - 1) {
       release.resolve();
-      await f.mapping.sync(true);
+      await f.mapping.sync('active');
       waiting = deferred<void>();
       release = deferred<void>();
     }

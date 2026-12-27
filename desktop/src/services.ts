@@ -7,7 +7,7 @@ import {isIP} from 'node:net';
 import {dirname, join} from 'node:path';
 import type {ServiceList} from './contracts';
 import {
-  bindController, controllerEnvironment, controllerTarget, launchController, prepareController, privateUrl,
+  bindController, checkPairingExpiry, controllerEnvironment, controllerTarget, launchController, prepareController, privateUrl,
   type BindController, type ServiceSettings as Settings,
 } from './controller-setup';
 import {Railway, localCommand, privateServices, record, verifyTarget} from './service-model';
@@ -141,12 +141,15 @@ export class ServiceDesk {
     }
   }
 
-  async #write(data: Settings) {
+  async #write(data: Settings, expiresAtMs?: number) {
     this.#requireProtection();
     await mkdir(dirname(this.#file), {recursive: true, mode: 0o700});
     const path = this.#file + '.' + token();
     try {
-      await writeFile(path, safeStorage.encryptString(JSON.stringify(data)), {flag: 'wx', mode: 0o600});
+      const encrypted = safeStorage.encryptString(JSON.stringify(data));
+      checkPairingExpiry(expiresAtMs);
+      await writeFile(path, encrypted, {flag: 'wx', mode: 0o600});
+      checkPairingExpiry(expiresAtMs);
       await rename(path, this.#file);
     } finally { await rm(path, {force: true}); }
   }
@@ -267,11 +270,13 @@ export class ServiceDesk {
     });
   }
 
-  async #choose(title: string, extensions: string[]) {
+  async #choose(title: string, extensions: string[], expiresAtMs?: number) {
+    checkPairingExpiry(expiresAtMs);
     const result = await dialog.showOpenDialog(this.#win, {title, properties: ['openFile'],
       filters: [{name: title, extensions}]});
     const file = result.filePaths[0];
     if (result.canceled || !file) throw new Error('Setup cancelled.');
+    checkPairingExpiry(expiresAtMs);
     return file;
   }
 
@@ -285,9 +290,10 @@ export class ServiceDesk {
   }
 
   async setupEdge(
-    home: string, coordinator: string, code: string, address: string, bind: BindController,
+    home: string, coordinator: string, code: string, address: string, bind: BindController, expiresAtMs?: number,
   ): Promise<void> {
     return this.#exclusive(async () => {
+      checkPairingExpiry(expiresAtMs);
       const url = new URL(address);
       if (url.protocol !== 'https:' || url.port !== '7341' || url.username || url.password ||
           url.search || url.hash || url.pathname !== '/' || url.hostname.includes(':')) {
@@ -303,14 +309,15 @@ export class ServiceDesk {
       if (!gatewayReady(local.list)) {
         throw new Error('Start the private stack and wait for its secure gateway before pairing.');
       }
-      const model = await this.#choose('Select the pinned RTMO-S pose model', ['onnx']);
+      const model = await this.#choose('Select the pinned RTMO-S pose model', ['onnx'], expiresAtMs);
       await validateModel(model);
-      const cert = await this.#choose('Select the trusted controller certificate', ['crt', 'pem', 'cer']);
-      const key = await this.#choose('Select the matching private key', ['key', 'pem']);
+      const cert = await this.#choose('Select the trusted controller certificate', ['crt', 'pem', 'cer'], expiresAtMs);
+      const key = await this.#choose('Select the matching private key', ['key', 'pem'], expiresAtMs);
       const leaf = new X509Certificate(await readFile(cert));
       if (!(isIP(url.hostname) ? leaf.checkIP(url.hostname) : leaf.checkHost(url.hostname)) ||
           !leaf.checkPrivateKey(createPrivateKey(await readFile(key))) || Date.parse(leaf.validTo) <= Date.now() ||
           Date.parse(leaf.validFrom) > Date.now()) throw new Error('Check the certificate name, private key and validity dates.');
+      checkPairingExpiry(expiresAtMs);
       const host = ['localhost', '127.0.0.1'].includes(url.hostname) ? '127.0.0.1' : '0.0.0.0';
       await this.#confirm('Pair a controller on this computer?',
         `Property ${home} · ${control}\n${url.origin}\n` +
@@ -319,6 +326,7 @@ export class ServiceDesk {
         'Docker host networking is required. Mount the selected model and TLS files read-only. ' +
         (host === '0.0.0.0' ? 'Listen on all IPv4 interfaces. Restrict access to your trusted LAN.' : 'Listen only on loopback.'),
         'Pair controller');
+      checkPairingExpiry(expiresAtMs);
       const current = await this.#local();
       if (current.list.identity !== local.list.identity || !gatewayReady(current.list) ||
           current.list.components.find(c => c.id === 'edge')?.revision !== edge.revision ||
@@ -328,9 +336,9 @@ export class ServiceDesk {
       const data: Settings = {...proposal.settings, CERT: cert, KEY: key, MODEL: model, HOST: host, ENDPOINT: url.origin};
       await launchController(data, home, control, {
         start: () => this.#compose(current.name, data, localCommand('edge', 'start', false), code),
-        save: value => this.#write(value),
+        save: (value, deadline) => this.#write(value, deadline),
         bind,
-      });
+      }, expiresAtMs);
     });
   }
 }

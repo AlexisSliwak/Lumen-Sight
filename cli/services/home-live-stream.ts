@@ -1,4 +1,5 @@
 import {occupancyDetails} from '../../shared/occupancy.js';
+import {cameraIssue} from '../../shared/camera-health.js';
 import {observeFreshness} from './live-freshness.js';
 import WebSocket, {type RawData} from 'ws';
 import type {
@@ -318,6 +319,7 @@ function snapshotFromWire(
         inferenceFps: prior?.inferenceFps ?? 5,
         lastFrameAt: timestamp(camera.lastFrameAtUnixMs ?? 0),
         lastHealthAt: timestamp(camera.observedAtUnixMs),
+        healthIssue: cameraIssue(camera.diagnostic),
       };
     }),
     occupancy: wire.occupancy.map((section) => {

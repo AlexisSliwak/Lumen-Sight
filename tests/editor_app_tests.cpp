@@ -1251,6 +1251,173 @@ void testShowAllHiddenIsOneTransaction() {
             "Show all on an empty world must leave history untouched");
 }
 
+void testShowOnlySelectionPreservesLightingAndHistory() {
+    auto world = lumen::defaultEditorHome();
+    auto& panel = world.surfaces["divider"];
+    panel.id = "divider";
+    panel.vertices = {{0, 0, 0}, {0, 1, 0}, {1, 1, 0}};
+    panel.normal = {0, 0, 1};
+    panel.locked = true;
+    world.labels["editor.hidden.divider"] = "true";
+    world.labels["editor.hidden.orphan"] = "true";
+    lumen::EditorApplication app(std::move(world));
+    auto& editor = app.session();
+    const auto original = app.snapshot().world;
+    const auto lights = app.renderFrame().lightZoneStates;
+    editor.showOnlySelection();
+    require(!app.dirty() && !app.store().canUndo(), "show only requires a selection");
+    editor.selectEntityElement("front-door", lumen::EditorSelectionMode::Vertex, 0);
+    editor.selectEntityElement("floor", lumen::EditorSelectionMode::Vertex, 2, true);
+    const auto selected = editor.status().selectedVertexRefs;
+    editor.showOnlySelection();
+    const auto isolated = app.snapshot().world;
+    require(app.snapshot().revision == 1 && selected == editor.status().selectedVertexRefs
+            && app.renderFrame().lightZoneStates == lights && !lights.empty()
+            && isolated->entities == original->entities && isolated->surfaces == original->surfaces,
+        "isolating a multi-object edit preserves the full lighting model and selected vertices");
+    for (const auto& [id, entity] : isolated->entities) {
+        require(lumen::editorObjectHidden(*isolated, id) == (id != "front-door" && id != "floor"),
+            "only objects owning selected vertices should stay visible");
+    }
+    editor.showOnlySelection();
+    require(app.snapshot().world == isolated, "repeating show only must not add undo steps");
+    editor.setSelection("divider");
+    editor.showOnlySelection();
+    require(!lumen::editorObjectHidden(*app.snapshot().world, "divider")
+            && lumen::editorObjectHidden(*app.snapshot().world, "floor")
+            && app.snapshot().world->surfaces.at("divider").locked
+            && app.snapshot().world->labels.at("editor.hidden.orphan") == "true",
+        "isolating a hidden surface reveals it without unlocking or changing orphan metadata");
+    app.undo();
+    require(app.snapshot().world == isolated && !editor.status().selection,
+        "undo restores mixed visibility and drops the newly hidden surface selection");
+    app.undo();
+    require(app.snapshot().world == original && !app.dirty(), "one undo restores the saved scene");
+    app.redo();
+    require(app.snapshot().world == isolated, "redo restores the same isolated set");
+    app.showAllHidden();
+    for (const auto& [id, entity] : isolated->entities) {
+        require(!lumen::editorObjectHidden(*app.snapshot().world, id), "show all exits isolation");
+    }
+}
+
+void testDuplicateShapeAsOneEdit() {
+    lumen::SpatialWorld world;
+    world.entities["front-door"] = lumen::defaultEditorHome().entities.at("front-door");
+    world.entities.at("front-door").parameter = 0.5;
+    world.labels["editor.collection_of.front-door"] = "Home/Openings";
+    world.labels["editor.hidden.front-door-copy-1"] = "true";
+    world.labels["editor.collection_of.front-door-copy-2"] = "Unrelated";
+    auto& fixture = world.lightFixtures["front-door-copy-3"];
+    fixture.id = "front-door-copy-3";
+    fixture.displayName = "Porch light";
+    fixture.entityBindingId = "ha-porch";
+    lumen::EditorApplication app(std::move(world));
+    auto& editor = app.session();
+    const auto original = app.snapshot().world;
+    const auto& source = original->entities.at("front-door");
+    editor.selectEntityElement(source.id, lumen::EditorSelectionMode::Object);
+    const lumen::Vec3 step{-1.5, 0.25, 0.5};
+    editor.duplicateSelection(3, step);
+    const auto copies = app.snapshot().world;
+    require(app.snapshot().revision == 1 && copies->entities.size() == original->entities.size() + 3
+            && editor.status().selection == "front-door-copy-6" && !editor.status().selectedVertices.empty()
+            && copies->entities.at(source.id) == source && copies->lightFixtures == original->lightFixtures
+            && copies->lightZones.empty() && copies->cameraDefinitions.empty(),
+        "array creation skips conflicting IDs, selects the last copy and leaves device records alone");
+    for (int i = 1; i <= 3; ++i) {
+        const auto id = "front-door-copy-" + std::to_string(3 + i);
+        auto expected = source;
+        expected.id = id;
+        expected.closedBounds.min = source.closedBounds.min + step * i;
+        expected.closedBounds.max = source.closedBounds.max + step * i;
+        for (auto& point : expected.controlVertices) point = point + step * i;
+        require(copies->entities.at(id) == expected
+                && lumen::editorObjectCollection(*copies, id) == "Home/Openings"
+                && !lumen::editorObjectHidden(*copies, id),
+            "each copy preserves topology, door motion and collection at its exact world offset");
+    }
+    const auto project = std::filesystem::temp_directory_path()
+        / ("lumen-copies-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+            + ".lumenworld");
+    require(app.saveDraft(project), "the copy transaction should be serializable");
+    const auto loaded = lumen::WorldProjectStore::load(project);
+    std::filesystem::remove_all(project);
+    require(loaded.entities == copies->entities && loaded.labels == copies->labels,
+        "opening a draft must retain positions, collection membership and original labels");
+    app.undo();
+    require(!editor.status().selection && app.snapshot().world == original && !app.dirty(),
+        "one undo removes copies, labels and stale selection");
+    app.redo();
+    require(app.snapshot().world == copies, "one redo restores the whole row");
+    editor.setSelection("front-door-copy-4");
+    editor.duplicateSelection(1, step);
+    require(editor.status().selection == "front-door-copy-7",
+        "copying a copy should continue the same name series");
+    app.undo();
+    editor.setSelection("front-door-copy-4");
+    editor.deleteSelection();
+    require(!app.snapshot().world->labels.contains("editor.collection_of.front-door-copy-4")
+            && app.snapshot().world->entities.at(source.id) == source,
+        "copies can be removed independently");
+}
+
+void testDuplicateSelectionGuards() {
+    auto world = lumen::defaultEditorHome();
+    world.entities.at("floor").locked = true;
+    world.labels["editor.hidden.right-wall"] = "true";
+    auto& panel = world.surfaces["panel"];
+    panel.id = "panel";
+    panel.provenance = lumen::Provenance::Imported;
+    panel.vertices = {{0, 0, 0}, {0, 1, 0}, {1, 1, 0}};
+    panel.normal = {0, 0, 1};
+    world.entities["shared"].id = "shared";
+    world.surfaces["shared"] = panel;
+    world.surfaces["shared"].id = "shared";
+    lumen::EditorApplication app(std::move(world));
+    auto& editor = app.session();
+    const auto original = app.snapshot().world;
+    const auto rejected = [&](int count, const lumen::Vec3& step) {
+        const auto selection = editor.status().selection;
+        try {
+            editor.duplicateSelection(count, step);
+        } catch (const std::invalid_argument&) {
+            return app.snapshot().world == original && !app.store().canUndo()
+                && editor.status().selection == selection;
+        }
+        return false;
+    };
+    for (const auto id : {"missing", "living-light-zone", "tracking-camera",
+                          "detected-person", "floor", "right-wall", "shared"}) {
+        editor.setSelection(id);
+        require(!editor.canDuplicateObject(id) && !editor.canDuplicateSelection() && rejected(1, {2, 0, 0}),
+            "a missing, locked, hidden, ambiguous or special object should not duplicate");
+    }
+    editor.selectEntityElement("front-door", lumen::EditorSelectionMode::Vertex, 1);
+    require(!editor.canDuplicateObject("front-door") && !editor.canDuplicateSelection() && rejected(1, {1, 0, 0}),
+        "partial vertex selections cannot silently duplicate a complete shape");
+    editor.selectEntityElement("front-door", lumen::EditorSelectionMode::Object);
+    require(rejected(1, {1e-24, 0, 0}) && rejected(1, {1e40, 0, 0}),
+        "copying must preserve the shape at the destination and avoid an imperceptible displacement");
+    editor.selectEntityElement("back-wall", lumen::EditorSelectionMode::Object, 0, true);
+    require(editor.canDuplicateObject("front-door") && !editor.canDuplicateSelection() && rejected(1, {1, 0, 0}),
+        "a specific Explorer row can be copied but bulk selection cannot silently copy one object");
+    editor.setSelection("panel");
+    require(editor.canDuplicateSelection() && rejected(0, {1, 0, 0})
+            && rejected(lumen::EditorSession::kMaxCopies + 1, {1, 0, 0})
+            && rejected(1, {}) && rejected(1, {0, 0, std::numeric_limits<double>::quiet_NaN()})
+            && rejected(2, {std::numeric_limits<double>::max(), 0, 0}),
+        "invalid counts and displacements must leave the draft intact");
+    editor.duplicateSelection(lumen::EditorSession::kMaxCopies, {0, 0, -2});
+    const auto& last = app.snapshot().world->surfaces.at(*editor.status().selection);
+    require(last.vertices.front().z == -2 * lumen::EditorSession::kMaxCopies
+            && last.provenance == lumen::Provenance::Authored
+            && app.snapshot().world->surfaces.at("panel").provenance == lumen::Provenance::Imported,
+        "the last surface uses the requested spacing and is a new authored record");
+    app.undo();
+    require(app.snapshot().world == original, "undo reverses the full set of surfaces");
+}
+
 void testNestedCollectionControls() {
     lumen::SpatialWorld world;
     auto& desk = world.entities["desk"];
@@ -1347,6 +1514,12 @@ void testNestedCollectionControls() {
     require(!editor.status().selection, "redoing a single Hide must clear the newly hidden object");
     editor.setSelection("desk");
     editor.setObjectHidden("panel", true);
+    const auto firstHide = app.snapshot().world;
+    editor.setSelection("panel");
+    app.hideSelection();
+    require(app.snapshot().world == firstHide && editor.status().selection == "panel",
+        "hiding an already hidden Explorer item must preserve the selection and undo history");
+    editor.setSelection("desk");
     app.undo();
     app.redo();
     require(editor.status().selection == "desk",
@@ -1445,6 +1618,36 @@ void testSelectionFollowsHistoryAndObjectIdentity() {
     editor.setSelection(surface.id);
     app.redo();
     require(!editor.status().selection, "redoing a surface deletion must clear the selection");
+}
+
+void testSharedExplorerIdCannotTargetTheWrongObject() {
+    auto world = lumen::defaultEditorHome();
+    auto& surface = world.surfaces["front-door"];
+    surface.id = "front-door";
+    surface.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    surface.normal = {0, 0, 1};
+    lumen::EditorApplication app(std::move(world));
+    auto& editor = app.session();
+    const auto original = app.snapshot().world;
+    editor.selectEntityElement("floor", lumen::EditorSelectionMode::Object);
+    editor.focusExplorerItem(lumen::ExplorerKind::Object, "front-door", 1.5);
+    editor.handleKey("Delete");
+    require(!editor.status().selection && editor.status().selectedVertexRefs.empty()
+            && app.snapshot().world == original && !app.store().canUndo(),
+        "opening an ambiguous result must clear the old selection and leave both objects intact on Delete");
+    editor.setSelection("front-door");
+    editor.deleteSelection();
+    require(app.snapshot().world == original && !editor.hasObjectSelection(),
+        "an ID-only Explorer row must never silently target the entity instead of the surface");
+    editor.selectEntityElement("front-door", lumen::EditorSelectionMode::Object);
+    editor.deleteSelection();
+    editor.focusExplorerItem(lumen::ExplorerKind::Object, "front-door", 1.5);
+    require(editor.hasObjectSelection() && !app.snapshot().world->entities.contains("front-door"),
+        "the surviving unambiguous surface must remain selectable");
+    app.undo();
+    editor.handleKey("Delete");
+    require(app.snapshot().world == original && app.store().canRedo() && !editor.status().selection,
+        "undo must retire a surface selection that would now target a different entity");
 }
 
 void testCutawayAffectsOnlyViewportGeometryAndPicking() {
@@ -2971,11 +3174,15 @@ int main() {
         testFrameManagedLayout();
         testRejectedBoundsOnlyExtrusionsLeaveHistoryIntact();
         testSelectionFollowsHistoryAndObjectIdentity();
+        testSharedExplorerIdCannotTargetTheWrongObject();
         testCutawayAffectsOnlyViewportGeometryAndPicking();
         testNewEmptyLayoutKeepsDemoOutOfRealProjects();
         testSampleWalkIsAnExplicitUndoableEdit();
         testEditingAndHiddenStateUseWorldTransactions();
         testShowAllHiddenIsOneTransaction();
+        testShowOnlySelectionPreservesLightingAndHistory();
+        testDuplicateShapeAsOneEdit();
+        testDuplicateSelectionGuards();
         testNestedCollectionControls();
         testExplicitFixedPlaybackTime();
         testPlaybackLightingIsIndependentOfDrawing();

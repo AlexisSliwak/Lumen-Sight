@@ -5,6 +5,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterEach, test} from 'node:test';
 import {runCli, type CliDependencies} from '../application.js';
+import type {RuntimeSnapshot} from '../../shared/contracts.js';
+import {toWire} from '../../shared/wire.js';
 import {HttpControlPlaneClient, type ManagedHomeClient} from '../services/control-plane.js';
 import {SessionStore} from '../services/session-store.js';
 import {updateStatusText, type DoctorReport} from '../services/diagnostics.js';
@@ -196,6 +198,119 @@ test('managed-home commands emit stable snake-case JSON and clear light state', 
     content(lights.stdout),
     /Kitchen\s+actual:off\s+desired:on\s+mode:auto\s+indoor/,
   );
+});
+
+
+function propertyStatus(): RuntimeSnapshot {
+  const home = {
+    id: 'home-1', householdId: 'household', name: 'North', role: 'manager',
+    lifecycle: 'active', lifecycleStatus: 'queued', appliedLifecycle: 'shadow', appliedConfigRevision: 6,
+    worldRevision: 4, configRevision: 7, eventSequence: 11,
+    createdAt: '2026-07-20T00:00:00Z', updatedAt: '2026-07-20T00:01:00Z',
+  } as const;
+  return {
+    homeId: home.id, home, worldRevision: home.worldRevision, configRevision: home.configRevision,
+    eventSequence: home.eventSequence, lifecycle: home.lifecycle, lifecycleStatus: home.lifecycleStatus,
+    appliedLifecycle: home.appliedLifecycle, appliedConfigRevision: home.appliedConfigRevision,
+    edge: {id: 'edge-1', homeId: home.id, state: 'offline', lastSeenAt: null,
+      leaseExpiresAt: null, version: null, architecture: null},
+    lights: [{
+      id: 'light-1', homeId: home.id, displayName: 'Desk', entityId: 'light.desk', classification: 'indoor',
+      zoneIds: ['focus', 'reading'], managed: true, inferredOccupancyEligible: false,
+      desiredOn: true, reportedState: 'off', connected: false, overrideMode: 'forced_on',
+      lastReason: 'manual_override', observedAt: home.updatedAt,
+    }],
+    cameras: [{
+      homeId: home.id, id: 'camera-1', name: 'Office', state: 'online', sourceKind: 'onvif', profile: 'T',
+      calibrated: true, calibrationStatus: 'queued', reprojectionError: null, cloudInferenceEnabled: false,
+      inferenceFps: 0, lastFrameAt: null,
+    }],
+    occupancy: [{
+      sectionId: 'hall', name: 'Hall', kind: 'indoor', classification: 'indoor',
+      homeId: home.id, count: 0, confidence: 'uncertain', coverageUncertain: true,
+      inferredOccupancyEnabled: false, updatedAt: home.updatedAt,
+    }],
+    zones: [{id: 'focus', homeId: home.id, name: 'Work area', sectionId: 'hall',
+      transition: 'pending_off', active: true, reasons: ['direct_visibility']}],
+  };
+}
+
+async function propertyCommands() {
+  const app = await dependencies();
+  const control = new HttpControlPlaneClient({
+    endpoint: 'https://coordinator.test',
+    sessionStore: new SessionStore(join(app.paths.config, 'session.json')),
+    fetchImplementation: async () => assert.fail('Unexpected network request'),
+  });
+  return {...app, control};
+}
+
+test('home status shows scoped last-known problems, decisions, and requested vs applied mode in one read', async () => {
+  const snapshot = propertyStatus();
+  const app = await propertyCommands();
+  const reads: (string | undefined)[] = [];
+  app.control.homeStatus = async id => {
+    reads.push(id);
+    return snapshot;
+  };
+  const args = ['home', 'status', '--home', snapshot.homeId];
+  assert.equal(await runCli(args, app), 0);
+  const output = content(app.stdout);
+  assert.deepEqual(reads, ['home-1']);
+  assert.match(output, /home-1.*North.*manager/);
+  assert.match(output, /requested active.*queued.*applied shadow.*6/i);
+  assert.match(output, /Last known.*offline/);
+  assert.match(output, /3 issues.*1 override/i);
+  assert.match(output, /camera-1.*Office.*eye height unconfirmed.*queued.*No frame reported/i);
+  assert.match(output, /Hall.*people:0.*Check coverage/);
+  assert.match(output, /Desk.*actual:unavailable.*desired:on.*mode:forced_on.*light.desk.*focus.*reading.*Disconnected/);
+  assert.match(output, /focus.*Work area.*pending off.*direct visibility.*hall/);
+  assert.equal(await runCli([...args, '--json'], app), 0);
+  assert.deepEqual(JSON.parse(content(app.stdout)), toWire(snapshot));
+  assert.equal(content(app.stderr), '');
+});
+
+test('home status refuses mixed property data before displaying text or writing JSON', async () => {
+  const app = await propertyCommands();
+  const snapshot = propertyStatus();
+  for (const json of [false, true]) {
+    app.control.homeStatus = async () => ({...snapshot, zones: snapshot.zones.map(zone => ({...zone, homeId: 'another-home'}))});
+    const args = ['home', 'status', '--home', snapshot.homeId];
+    if (json) args.push('--json');
+    assert.equal(await runCli(args, app), 1);
+    assert.equal(content(app.stdout), '');
+    const error = content(app.stderr);
+    assert.match(error, /Unexpected property/);
+    assert.doesNotMatch(error, /North|focus|another-home/);
+  }
+});
+
+test('light commands distinguish a request from device feedback and keep JSON unmodified', async () => {
+  const app = await propertyCommands();
+  const [light] = propertyStatus().lights;
+  assert.ok(light);
+  const calls: unknown[] = [];
+  app.control.setLight = async (...args) => {
+    calls.push(args);
+    return light;
+  };
+  app.control.resumeAuto = async (...args) => {
+    calls.push(args);
+    return {...light, overrideMode: 'auto'};
+  };
+  const set = ['lights', 'set', light.id, 'on', '--home', light.homeId];
+  assert.equal(await runCli(set, app), 0);
+  const requested = content(app.stdout);
+  assert.match(requested, /Force on requested.*device feedback/i);
+  assert.match(requested, /Desk.*actual:unavailable.*desired:on.*light.desk/);
+  assert.doesNotMatch(requested, /turned on|actual:on/i);
+  assert.equal(await runCli(['lights', 'resume-auto', light.id, '--home', light.homeId], app), 0);
+  assert.match(content(app.stdout), /Resume Auto requested/i);
+  assert.equal(await runCli([...set, '--json'], app), 0);
+  assert.deepEqual(JSON.parse(content(app.stdout)), toWire(light));
+  assert.deepEqual(calls, [
+    [light.id, 'forced_on', light.homeId], [light.id, light.homeId], [light.id, 'forced_on', light.homeId],
+  ]);
 });
 
 test('occupancy clear keeps a storage warning off the receipt and exits successfully', async () => {

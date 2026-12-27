@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import type {CameraCalibration} from './calibration.js';
 import type {EdgeCamera} from '../types.js';
 import {OnvifClient} from './onvif.js';
+import {CameraBindingError} from './camera-errors.js';
 import type {SecretStore} from './secret-store.js';
 
 interface CameraSecret {
@@ -61,14 +62,14 @@ export function cameraCredentialsAvailable(camera: EdgeCamera, secrets: SecretSt
 
 /** A local source binding attests credentials, independently of current network reachability. */
 export async function cameraSecret(camera: EdgeCamera, secrets: SecretStore): Promise<CameraSecret> {
-  if (!paired(camera)) throw new Error('Pair the camera source locally before calibration.');
+  if (!paired(camera)) throw new CameraBindingError('Pair the camera source locally before calibration.');
   try {
     const secret = parseCameraSecret(camera, await secrets.get(camera.secretRef));
     if (secret) return secret;
   } catch {
     // File paths, query strings and encrypted credential details are private to this edge.
   }
-  throw new Error('Camera credentials are unavailable. Pair the camera source locally.');
+  throw new CameraBindingError('Camera credentials are unavailable. Pair the camera source locally.');
 }
 
 export async function cameraStreamUri(

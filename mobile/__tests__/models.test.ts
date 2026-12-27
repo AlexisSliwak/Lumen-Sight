@@ -65,6 +65,23 @@ test("unknown camera state fails validation", () => {
     ),
   ).toThrow();
 });
+test("controller identity survives both runtime spellings without inventing a paired writer", () => {
+  const edge = {online:true, state:"online"};
+  const parsed = (value:object) => parseRuntime(runtimeWire({edge:{...edge,...value}})).edge;
+  expect(parsed({id:"first"})).toMatchObject({id:"first"});
+  expect(parsed({edge_id:"second"})).toMatchObject({id:"second"});
+  for (const id of [undefined, null, ""]) expect(parsed({id})).not.toHaveProperty("id");
+  expect(() => parsed({id:42})).toThrow();
+});
+test("REST retains only recognized camera health codes while the issue is reported", () => {
+  const camera = {id:"a", name:"Door",state:"degraded",calibrated:false,cloud_inference_enabled:true};
+  const issue = (health_issue:unknown, state = camera.state) =>
+    parseRuntime(runtimeWire({cameras:[{...camera, state, health_issue}]})).cameras[0]?.healthIssue;
+  expect(issue("inference_failed")).toBe("inference_failed");
+  expect(issue("cloud_failed", "online")).toBeUndefined();
+  for (const value of [undefined, null, {}, ["cloud_failed"], "constructor", "rtsp://private.invalid", "unknown_code"])
+    expect(issue(value)).toBeUndefined();
+});
 test("observation timestamps survive parsing while absent telemetry stays unknown", () => {
   expect(parseRuntime(runtimeWire()).edge.observedAt).toBeNull();
   expect(

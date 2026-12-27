@@ -32,6 +32,13 @@ test('valid binary snapshot advances with distinct revision counters', () => {
     configRevision: 2,
   });
 });
+test('binary snapshots retain the paired writer for count review', () => {
+  const edge = (edgeId:string) => fromProto(RuntimeSnapshot.fromPartial({
+    ...snapshot(), edge:{homeId:'home', connected:true, edgeId},
+  }), 'home').edge;
+  expect(edge('writer')).toMatchObject({id:'writer'});
+  expect(edge('')).not.toHaveProperty('id');
+});
 test('binary snapshots expose all four assigned zone transitions without inventing missing readings', () => {
   const value = RuntimeSnapshot.fromPartial({
     ...snapshot(),
@@ -53,13 +60,28 @@ test('binary snapshots expose all four assigned zone transitions without inventi
   expect(() => fromProto({...value, zones: [{...zone, transition: 0}]}, 'home')).toThrow();
   expect(() => fromProto({...value, zones: [{...zone, homeId: 'other'}]}, 'home')).toThrow();
 });
+test('live camera diagnostics accept only known codes on non-online reports', () => {
+  const report = (diagnostic:string, connection = 4) => fromProto(RuntimeSnapshot.fromPartial({
+    ...snapshot(), cameras:[{homeId:'home', cameraId:'cam', name:'Hall', connection, diagnostic}],
+  }), 'home').cameras[0];
+  expect(report('processing_busy')?.healthIssue).toBe('processing_busy');
+  expect(report('inference_failed')?.healthIssue).toBe('inference_failed');
+  for (const value of ['', 'constructor', 'unknown', 'rtsp://private.invalid']) {
+    const camera = report(value);
+    expect(camera?.healthIssue).toBeUndefined();
+    if (value) expect(JSON.stringify(camera)).not.toContain(value);
+  }
+  expect(report('processing_busy', 3)?.healthIssue).toBeUndefined();
+});
 test('duplicates cannot regress accepted state', () => {
   expect(acceptFrame(frame(3), current())).toBeNull();
 });
 test('live zone search labels survive only at the same revisions without reusing a reading', () => {
   const initial = parseRuntime(runtimeWire({zones: [
     {id: 'z', name: 'Coffee table', transition: 'on', reasons: ['direct_visibility']},
+    {id: 'spare', name: 'Reading nook', transition: 'off'},
   ]}));
+  expect(initial.zoneReports?.get('spare')).toMatchObject({name: 'Reading nook', transition: 'off'});
   function update(sequence: number, worldRevision = 1, configRevision = 2, observed = true) {
     const value = RuntimeSnapshot.fromPartial({
       ...snapshot(sequence), worldRevision, configRevision,
@@ -73,6 +95,15 @@ test('live zone search labels survive only at the same revisions without reusing
   const next = acceptFrame(update(4), initial);
   if (!next) throw new Error('Missing live snapshot');
   expect(next.lights[0]?.zones).toEqual([{id: 'z', name: 'Coffee table', transition: 'off', reasons: []}]);
+  expect(next.zoneReports?.has('spare')).toBe(false);
+  expect(acceptFrame(update(5, 1, 2, false), next)?.zoneReports?.get('z')).toBeUndefined();
+  const unassigned = fromProto(RuntimeSnapshot.fromPartial({
+    ...snapshot(5), zones:[{homeId:'home',zoneId:'spare',transition:3}],
+  }), 'home', next);
+  expect(unassigned.lights).toEqual([]);
+  expect(unassigned.zoneReports?.get('spare')).toEqual({
+    id: 'spare', name: 'Reading nook', transition:'on', reasons:[],
+  });
   expect(acceptFrame(update(5, 1, 2, false), next)?.lights[0]?.zones)
     .toEqual([{id: 'z', name: 'Coffee table'}]);
   expect(acceptFrame(update(5, 2), next)?.lights[0]?.zones[0]?.name).toBe('z');

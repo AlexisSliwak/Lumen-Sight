@@ -97,6 +97,8 @@ export interface CameraStatus {
   /** Omitted or null means there is no current observation of the backend. */
   readonly cloudInferenceActive?: boolean | null;
   readonly lastHealthAt?: string | null;
+  /** Cause reported with the last camera state, independent of current cloud activity. */
+  readonly healthIssue?: import('./camera-health.js').CameraIssue | null;
   readonly calibrationStatus?: 'queued' | 'applied' | 'rejected';
   readonly calibrationError?: string | null;
   readonly inferenceFps: number;

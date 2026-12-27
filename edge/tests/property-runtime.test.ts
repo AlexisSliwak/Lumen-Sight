@@ -503,6 +503,20 @@ test('calibration requires a local binding, a matching source generation and mea
   assert.equal(store.home('home')?.configRevision, 1);
 });
 
+test('recalibration clears a missing fit without claiming the stream has recovered', async t => {
+  const {runtime, bind} = fixture(t);
+  await bind();
+  await runtime.updateCameraState('home', 'cam', 'degraded', {healthIssue: 'calibration_missing'});
+  const first = await runtime.calibrateCamera('home', 'cam', markers, 0, [1, 0, 0], 'initial-fit', 0);
+  assert.equal(first.healthIssue, null);
+  await runtime.updateCameraState('home', 'cam', 'degraded', {healthIssue: 'no_frames'});
+  const second = await runtime.calibrateCamera('home', 'cam', markers, 0, [1, 0, 0], 'revised-fit', 1);
+  assert.equal(second.healthIssue, 'no_frames');
+  assert.equal(second.state, 'degraded');
+  await runtime.updateCameraState('home', 'cam', 'online');
+  assert.equal(runtime.camera('home', 'cam')?.healthIssue, null);
+});
+
 test('a queued catalog snapshot preserves a fit applied before its receipt reached the coordinator', async t => {
   const {bind, runtime, send} = fixture(t);
   await bind();

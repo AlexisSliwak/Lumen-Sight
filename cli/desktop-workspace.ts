@@ -1,15 +1,17 @@
 import {type Reading, liveGroups, exportStatus} from '../shared/live-status.js';
 import {reviewCalibration} from '../shared/calibration-input.js';
+import {cameraAdvice} from '../shared/camera-health.js';
+import {occupancyCorrectionProblem, parseOccupancyCount} from '../shared/occupancy.js';
 import type {HomeLiveConnectionState, HomeLiveSubscription} from './services/home-live-stream.js';
 import {UnreadableSessionError} from './services/session-store.js';
 import {channelName} from '../shared/preferences.js';
 import {feedbackUrl, runningChannel, runningNotes} from '../shared/releases.js';
 import {lumenVersion} from './runtime.js';
 import {openBrowser} from './services/processes.js';
-import {deletionBlocked, householdImpact} from '../shared/account.js';
+import {deletionBlocked, householdImpact, sessionReview, type AccountSession} from '../shared/account.js';
 import {activationStep} from '../shared/activation.js';
 import type {ActivationReadiness, CameraStatus, HomeSummary, LightRuntimeState, RuntimeSnapshot} from '../shared/contracts.js';
-import {ControlPlaneError, isAccessLoss, type CountReview, type DeviceAuthorization, type HttpControlPlaneClient, type ManagedHomeClient} from './services/control-plane.js';
+import {ControlPlaneError, isAccessLoss, type CountReview, type DeviceAuthorization, type HomeAssistantLightCandidate, type HttpControlPlaneClient, type ManagedHomeClient} from './services/control-plane.js';
 
 export type DesktopClient = ManagedHomeClient & Pick<HttpControlPlaneClient, 'registerOwner' | 'restartOwnerEnrollment' | 'signInFromDesktop' |
   'prepareAuthenticatorReplacement' | 'checkAuthenticatorReplacement' | 'replaceAuthenticator' | 'cancelAuthenticatorReplacement' |
@@ -51,6 +53,7 @@ export interface Page {
   healthy?: boolean;
   recovery?: boolean;
   expiresAtMs?: number;
+  pairingFor?: 'controller' | 'phone';
   retry?: Action;
   telemetry?: {
     current: boolean;
@@ -146,14 +149,25 @@ function required(input: Fields, key: string): string {
 function cameraDetail(camera: CameraStatus): string {
   const calibration = !camera.calibrated ? 'uncalibrated' : camera.eyeCalibrated ? 'eye height calibrated'
     : camera.eyeCalibrated === false ? 'floor only' : 'eye height unconfirmed';
-  const processing = camera.cloudInferenceActive == null ? 'unknown' : camera.cloudInferenceActive ? 'in cloud' : 'local';
+  const issue = camera.state === 'online' ? undefined : cameraAdvice(camera.healthIssue);
+  const processing = camera.cloudInferenceActive == null ? 'Processing unknown' : camera.cloudInferenceActive
+    ? 'Processing in cloud' : camera.state === 'online' ? 'Processing locally' : 'Cloud processing inactive';
   return `${camera.id} · ${camera.sourceKind}/${camera.profile} · ${camera.inferenceFps} fps · Last frame: ${camera.lastFrameAt ?? 'never'}` +
-    `\n${camera.state} · ${calibration} · ${camera.calibrationStatus ?? 'no receipt'}${camera.calibrationError ? ' · ' + camera.calibrationError : ''}` +
-    `\nCloud permission ${camera.cloudInferenceEnabled ? 'on' : 'off'} · Processing ${processing}`;
+    `\n${camera.state.replaceAll('_', ' ')} · ${calibration} · ${camera.calibrationStatus ?? 'no receipt'}${camera.calibrationError ? ' · ' + camera.calibrationError : ''}` +
+    `\nCloud permission ${camera.cloudInferenceEnabled ? 'on' : 'off'} · ${processing}` +
+    `\nLast health report: ${camera.lastHealthAt ?? 'none'}` +
+    (issue ? ` · ${issue.label}\n${issue.action}` : '');
 }
 
 function lightDetail(light: LightRuntimeState): string {
   return `Reported ${light.reportedState} · Desired ${light.desiredOn ? 'on' : 'off'} · ${light.connected ? 'connected' : 'disconnected'}\n${light.overrideMode} · ${light.classification} · ${light.managed ? 'managed' : 'unmanaged'}\nFixture: ${light.id} · ${light.entityId}\nReason: ${light.lastReason ?? 'none'}\nZones: ${light.zoneIds.join(', ') || 'unassigned'} · Last observed: ${light.observedAt ?? 'never'}`;
+}
+
+function signInRow(session: AccountSession, title: string): Row {
+  const detail = 'Signed in ' + new Date(session.createdAt).toLocaleString() + '\nExpires ' + new Date(session.expiresAt).toLocaleString();
+  return {title, detail,
+    actions: session.current ? [] : [action('revokeSession', 'Sign out device', {target: session.id,
+      confirm: 'End this coordinator session? ' + title + '\n' + detail + '\nLocal phone pairings stay active.'})]};
 }
 
 export function modeDescription(home: HomeSummary): string {
@@ -170,6 +184,7 @@ export class DesktopWorkspace {
   #accessLoss: ControlPlaneError | undefined;
   #restored = false;
   #snapshot: RuntimeSnapshot | undefined;
+  #fixturePicker: {snapshot: RuntimeSnapshot; choices: Map<string, HomeAssistantLightCandidate>} | undefined;
   #device: {authorization: DeviceAuthorization; expiresAt: number} | undefined;
   #subscription: HomeLiveSubscription | undefined;
   #connection: HomeLiveConnectionState = 'stopped';
@@ -295,6 +310,7 @@ export class DesktopWorkspace {
     const loss = this.takeStreamLoss();
     if (loss) throw loss;
     if (home !== (this.#home?.id ?? '')) throw new Error('The selected property changed. Reopen Properties.');
+    if (key !== 'add') this.#fixturePicker = undefined;
     if (key === 'server' || key === 'logout') this.#snapshot = undefined;
     if (!this.#restored && this.services.restoreEndpoint && (key === 'start' || key === 'account')) {
       const endpoint = desktopEndpoint(await this.services.restoreEndpoint());
@@ -326,6 +342,7 @@ export class DesktopWorkspace {
 
   accessLost(error: unknown) {
     if (!isAccessLoss(error)) return undefined;
+    this.#fixturePicker = undefined;
     const propertyOnly = error.code === 'home_access_lost';
     this.close();
     this.#accessLoss = error;
@@ -473,14 +490,15 @@ export class DesktopWorkspace {
       }
       case 'sessions': {
         const user = await client.account();
-        return {title: 'Active sessions', description: user.email + ' · Coordinator sign-ins only. Session types are reported by the client. ' +
+        const {current, others} = sessionReview(user.sessions);
+        const summary = others.length === 1 ? '1 other session' : `${others.length} other sessions`;
+        return {title: 'Active sessions', description: user.email + ' · ' + summary +
+          '\nCoordinator sign-ins only. Session types are reported by the client. ' +
           'For a lost or retired phone, also revoke its local sessions in each property under Controller → Paired phones.',
           actions: [action('sessions', 'Refresh sessions'), action('identity', 'Account details')],
-          rows: user.sessions.map(s => ({title: (s.current ? 'This device · ' : '') + s.client,
-            detail: 'Signed in ' + new Date(s.createdAt).toLocaleString() + '\nExpires ' + new Date(s.expiresAt).toLocaleString(),
-            actions: s.current ? [] : [action('revokeSession', 'Sign out device', {target: s.id,
-              confirm: 'End this ' + s.client + ' coordinator session started ' + new Date(s.createdAt).toLocaleString() +
-                '? Any local phone pairings stay active.'})]}))};
+          rows: [...(current ? [signInRow(current, 'This device · ' + current.client)] : []),
+            ...others.map(({session, clientNumber, clientCount}) => signInRow(session,
+              clientCount > 1 ? `${session.client} · ${clientNumber} of ${clientCount}` : session.client))]};
       }
       case 'revokeSession':
         await client.revokeSession(target);
@@ -677,20 +695,31 @@ export class DesktopWorkspace {
       }
       case 'phones': {
         const phones = await client.pairedPhones(id);
+        const counts = new Map<string, number>();
+        let active = 0;
+        for (const phone of phones) if (phone.active) {
+          active++;
+          counts.set(phone.deviceFingerprint, (counts.get(phone.deviceFingerprint) ?? 0) + 1);
+        }
         return {title: 'Paired phones', description: phones.length
-          ? 'These local controller sessions are separate from coordinator sign-ins. To retire a phone, revoke every active session with its device fingerprint. Check the fingerprint on the phone under Map → Local pairing.'
+          ? `${active} active session${active === 1 ? '' : 's'} · ${counts.size} device fingerprint${counts.size === 1 ? '' : 's'}\n` +
+            'These local controller sessions are separate from coordinator sign-ins. To retire a phone, revoke every active session with its device fingerprint. Check the fingerprint on the phone under Map → Local pairing.'
           : 'No phones have paired with this controller.',
           actions: [action('phones', 'Refresh'), action('edge', 'Controller')],
-          rows: phones.map(phone => {
+          rows: phones.sort((a,b) => Number(b.active) - Number(a.active)).map(phone => {
             const fingerprint = phone.deviceFingerprint.slice(0, 12);
+            const related = counts.get(phone.deviceFingerprint) ?? 0;
             const status = phone.active ? 'Active' : phone.revokedAt ? 'Revoked' : 'Expired';
             const paired = new Date(phone.createdAt).toLocaleString();
             const expires = new Date(phone.revokedAt ?? phone.expiresAt).toLocaleString();
             return {title: `${status} · Phone ${fingerprint}`,
               detail: `Paired ${paired}\n` + (phone.revokedAt ? 'Revoked ' : phone.active ? 'Expires ' : 'Expired ') + expires +
-                '\nDevice fingerprint ' + phone.deviceFingerprint,
+                '\nDevice fingerprint ' + phone.deviceFingerprint +
+                (phone.active && related > 1 ? `\n${related} active sessions for this fingerprint` : ''),
               actions: phone.active ? [action('revokePhone', 'Revoke access', {target: phone.sessionId,
-                confirm: `Revoke the local session for phone ${fingerprint} paired on ${paired} at ${selected.name}? Pair it again to restore access.`})] : []};
+                confirm: `Revoke the local session paired on ${paired} at ${selected.name}?\nDevice fingerprint ${phone.deviceFingerprint}\n` +
+                  (related > 1 ? 'This phone has another active session. Review Paired phones again after revoking this one.'
+                    : 'Pair it again to restore access.')})] : []};
           })};
       }
       case 'revokePhone':
@@ -699,8 +728,15 @@ export class DesktopWorkspace {
       case 'pair': case 'phone': {
         const p = key === 'pair' ? await client.pairEdge(id, revision) : await client.createMobilePairing(id);
         if ('home' in p) this.#home = p.home;
+        const expiresAtMs = Date.parse(p.expiresAt);
+        if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
+          return view('Pairing code unavailable', 'The code is expired or its expiry could not be verified. Check Controller before requesting a new code.',
+            [action('edge', 'Controller')]);
+        }
         const identity = 'edgeFingerprint' in p ? `\nLocal address: ${p.endpoint}\nFingerprint: ${p.edgeFingerprint}` : '';
-        return view('One-time pairing code', `${p.pairingCode}\nExpires ${p.expiresAt}${identity}`, [action('edge', 'Done')]);
+        return {title:'One-time pairing code', pairingFor:key === 'pair' ? 'controller' : 'phone', expiresAtMs,
+          description: `${p.pairingCode}\n${selected.name} · Expires ${new Date(expiresAtMs).toLocaleString()}${identity}`,
+          actions:[action('edge', 'Done')]};
       }
       case 'bind': {
         const result = await client.connectLocalEdge(id, required(input, 'url'), required(input, 'token'));
@@ -718,10 +754,28 @@ export class DesktopWorkspace {
             actions: manage ? [action('fixture', 'Manage fixture', {target: l.id})] : []}))};
       }
       case 'candidates': {
+        const snapshot = await this.#runtime(id);
+        if (snapshot.home.role !== 'owner' || !snapshot.edge.id) {
+          throw new Error('An Owner must select lights from a paired controller.');
+        }
         const result = await client.lightCandidates(id);
-        return {title: 'Choose Home Assistant lights', description: result.lights.length ? 'Select one fixture to add.' : 'No selectable fixtures were reported.',
-          rows: result.lights.map(l => ({title: l.name, detail: `${l.entityId} · Reported ${l.reportedState}`, actions: [
-            action('add', 'Add fixture', {target: l.entityId, fields: [field('name', 'Display name', {initial: l.name})]})]}))};
+        if (this.lastSnapshot !== snapshot) throw new Error('The property changed. Review the light list again.');
+        const enrolled = new Map(snapshot.lights.map(light => [light.entityId, light]));
+        const choices = new Map<string, HomeAssistantLightCandidate>();
+        const rows = result.lights.map(l => {
+          const existing = enrolled.get(l.entityId);
+          const detail = `${l.entityId} · Reported ${l.reportedState}`;
+          if (existing) return {title: l.name, detail: detail + ' · Already added as ' + existing.displayName,
+            actions: [action('fixture', 'Manage fixture', {target: existing.id})]};
+          choices.set(l.entityId, l);
+          return {title: l.name, detail, actions: [
+            action('add', 'Add fixture', {target: l.entityId, confirm: `Add ${l.entityId} to ${selected.name}? Automation stays off for this fixture until you assign zones and enable management.`,
+              fields: [field('name', 'Display name', {initial: l.name})]})]};
+        });
+        // Keep the signed selections in the service, out of both renderer payloads.
+        this.#fixturePicker = {snapshot, choices};
+        return {title: 'Choose Home Assistant lights', rows, description: choices.size ? 'Select one fixture to add.'
+          : rows.length ? 'All reported fixtures are already added.' : 'No selectable fixtures were reported.'};
       }
       case 'fixture': {
         const snapshot = await this.#runtime(id);
@@ -730,30 +784,73 @@ export class DesktopWorkspace {
         if (snapshot.home.role === 'viewer') return view(l.displayName, lightDetail(l));
         const paused = this.#pauses.has(id);
         const mode = (key: string, label: string) => action(key, label, {target,
-          confirm: `${label} for ${l.displayName}? The reported state changes only after device feedback.`});
+          confirm: `${label} for ${l.displayName}? The reported state changes only after device feedback.` +
+            (this.services.studioStream ? '' : `\n${l.entityId} · Currently ${l.overrideMode.replaceAll('_', ' ')}` +
+              (key === 'auto' ? '\nResume Auto releases the override.' : '\nThis override stays in place until you resume Auto.') +
+              (l.managed ? '' : '\nUnmanaged. The controller will not operate this fixture.'))});
         const controls = paused ? [] : [mode('on', 'Force on'), mode('off', 'Force off'), mode('auto', 'Resume auto')];
         if (snapshot.home.role === 'owner') controls.push(action('classify', 'Classify fixture', {target, fields: [
           choice('kind', 'Location', ['indoor', 'outdoor_property'], l.classification),
           choice('blind', 'Allow inferred outdoor occupancy', ['No', 'Yes'], l.inferredOccupancyEligible ? 'Yes' : 'No')]}));
         if (snapshot.zones.length || l.managed || l.zoneIds.length) {
           const assigned = new Set(l.zoneIds);
+          // Saving other edits must not unlink a zone just because its reading is missing.
+          const labels = new Map(snapshot.zones.map(zone => [zone.id, zone.name]));
+          const reported = labels.size;
+          for (const id of assigned) if (!labels.has(id)) labels.set(id, 'No reading');
+          const warning = labels.size === reported ? '' :
+            ' Some assigned zones have no reading. Check the published model before removing them.';
           controls.push(action('assign', 'Assign zones', {target,
-            confirm: `In Auto, ${l.displayName} (${target}) responds when any selected zone is active.`, fields: [
-            ...snapshot.zones.map(zone => field('zone/' + zone.id, zone.name + ' · ' + zone.id,
-              {kind: 'toggle', initial: assigned.has(zone.id) ? 'Yes' : 'No'})),
+            confirm: `In Auto, ${l.displayName} (${target}) responds when any selected zone is active.${warning}`, fields: [
+            ...Array.from(labels, ([id, name]) => field('zone/' + id, name + ' · ' + id,
+              {kind: 'toggle', initial: assigned.has(id) ? 'Yes' : 'No'})),
             choice('managed', 'Enable management', ['No', 'Yes'], l.managed ? 'Yes' : 'No')]}));
         }
         return view(l.displayName, lightDetail(l) + (paused
           ? '\nLocal Shadow is awaiting sync. Check the controller receipt before changing overrides.' : ''), controls);
       }
-      case 'add': case 'on': case 'off': case 'auto': case 'classify': case 'assign': {
+      case 'add': {
+        const review = this.#fixturePicker;
+        const candidate = review?.choices.get(target);
+        const edgeId = review?.snapshot.edge.id;
+        const stale = 'Reopen Choose Home Assistant lights and review the fixture again.';
+        if (!owner || !review || !candidate || !edgeId || review.snapshot !== this.lastSnapshot ||
+            review.snapshot.configRevision !== revision) throw new Error(stale);
+        const displayName = required(input, 'name');
+        const current = await client.homeStatus(id);
+        if (this.#fixturePicker !== review || current.home.role !== 'owner' || current.edge.id !== edgeId ||
+            current.configRevision !== revision || current.lights.some(light => light.entityId === target)) throw new Error(stale);
+        const added = await client.addLight({entityId: target, displayName}, id, {candidate, edgeId, configRevision: revision})
+          .catch((error: unknown) => {
+            if (error instanceof ControlPlaneError && error.code === 'invalid_candidate_attestation') {
+              throw new Error('The controller could not verify this selection. ' + stale);
+            }
+            throw error;
+          });
+        this.#fixturePicker = undefined;
+        return view('Fixture added', added.displayName + '\n' + lightDetail(added),
+          [action('fixture', 'Manage fixture', {target: added.id}), action('candidates', 'Choose another light'), action('lights', 'Back to lights')]);
+      }
+      case 'on': case 'off': case 'auto': case 'classify': case 'assign': {
+        let reviewedMode: LightRuntimeState['overrideMode'] | undefined;
         if (key === 'on' || key === 'off' || key === 'auto') {
-          if (!manage) throw new Error('Manager or Owner access is required.');
+          if (!owner && selected.role !== 'manager') throw new Error('Manager or Owner access is required.');
           if (this.#pauses.has(id)) throw new Error('Local Shadow is awaiting sync. Refresh the property before changing overrides.');
+          // The native form retains its snapshot. Studio can receive a new override between redraws.
+          const latest = this.services.studioStream ? this.services.studioStream() : this.lastSnapshot;
+          const fixture = latest?.lights.find(light => light.homeId === id && light.id === target);
+          if (latest?.homeId !== id || latest.home.id !== id || latest.home.role !== selected.role ||
+              latest.configRevision !== revision || !fixture?.overrideMode ||
+              (this.services.studioStream && (latest.home.role !== input.reviewedRole ||
+                String(latest.configRevision) !== input.reviewedRevision || !fixture.entityId ||
+                fixture.entityId !== input.reviewedEntityId || fixture.overrideMode !== input.reviewedMode ||
+                typeof fixture.managed !== 'boolean' || String(fixture.managed) !== input.reviewedManaged))) {
+            throw new Error('Fixture controls changed. Close this dialog and review the light again.');
+          }
+          reviewedMode = fixture.overrideMode;
         }
         let l: LightRuntimeState;
-        if (key === 'add') l = await client.addLight({entityId: target, displayName: required(input, 'name')}, id);
-        else if (key === 'auto') l = await client.resumeAuto(target, id, revision);
+        if (key === 'auto') l = await client.resumeAuto(target, id, revision, reviewedMode);
         else if (key === 'assign') {
           const zones = Object.entries(input).filter(([k, v]) => k.startsWith('zone/') && v === 'Yes').map(([k]) => k.slice(5));
           if (!zones.length && input.managed === 'Yes') throw new Error('Select at least one authored zone to enable automation.');
@@ -762,7 +859,7 @@ export class DesktopWorkspace {
           if (input.kind !== 'indoor' && input.kind !== 'outdoor_property') throw new Error('Choose a location.');
           if (input.blind === 'Yes' && input.kind !== 'outdoor_property') throw new Error('Inferred outdoor occupancy requires an outdoor fixture.');
           l = await client.classifyLight(target, input.kind, input.blind === 'Yes', id, revision);
-        } else l = await client.setLight(target, key === 'on' ? 'forced_on' : 'forced_off', id, revision);
+        } else l = await client.setLight(target, key === 'on' ? 'forced_on' : 'forced_off', id, revision, reviewedMode);
         return view(l.displayName, lightDetail(l), [action('lights', 'Back to lights')]);
       }
       case 'cameras': {
@@ -808,17 +905,31 @@ export class DesktopWorkspace {
       case 'occupancy': {
         const {home, occupancy: sections, worldRevision} = await this.#runtime(id);
         const canCorrect = home.role === 'owner' || home.role === 'manager';
-        return {title: 'Occupancy', description: sections.length ? '' : 'No sections reported.', rows: sections.map(s => ({
-          id: s.sectionId, title: s.name, detail: `${s.count} people · ${s.confidence} · ${s.kind}` +
+        const rows = sections.map(s => {
+          const problem = occupancyCorrectionProblem(s.coverage, s.inferredOccupancyEnabled);
+          const detail = `${s.count} ${s.count === 1 ? 'person' : 'people'} · ${s.confidence} · ${s.kind}` +
             `\n${s.uncertainCount ?? 'Unknown'} uncertain · ${s.coverage ?? 'unknown'} coverage` +
-            (s.coverageUncertain ? ' · Coverage uncertain' : ''),
-          actions: canCorrect && s.homeId === id ? [action('clear', 'Clear count', {target: s.sectionId,
-            countReview: {worldRevision, count: s.count},
-            confirm: `Change the count from ${s.count} to zero for ${s.name} (${s.sectionId})? The count changes when the controller reports it.`})] : []}))};
+            (s.coverageUncertain ? ' · Coverage uncertain' : '') + (canCorrect && problem ? '\n' + problem : '');
+          const review = {target: s.sectionId, countReview: {worldRevision, count: s.count}};
+          const name = `${s.name} (${s.sectionId})`;
+          const actions = canCorrect && s.homeId === id && !problem ? [
+            action('clear', 'Clear count', {...review,
+              confirm: `Change the count from ${s.count} to zero for ${name}? This can affect automatic lighting.`}),
+            action('reconcile', 'Correct count', {...review,
+              confirm: `${name} · Current count ${s.count}. This can affect automatic lighting.`,
+              fields: [field('count', 'People in this section (0–10000)', {initial: String(s.count)})],
+              submit: 'Queue correction'}),
+          ] : [];
+          return {id: s.sectionId, title: s.name, detail, actions};
+        });
+        return {title: 'Occupancy', description: sections.length ? '' : 'No sections reported.', rows};
       }
-      case 'clear': {
+      case 'clear': case 'reconcile': {
+        const count = key === 'clear' ? 0 : parseOccupancyCount(input.count ?? '');
+        if (count === undefined) throw new Error('Enter a whole number from 0 to 10000.');
         let review: CountReview | undefined;
-        if (this.services.studioStream || input.reviewedWorldRevision !== undefined || input.reviewedCount !== undefined) {
+        let label = target;
+        if (key === 'reconcile' || this.services.studioStream || input.reviewedWorldRevision !== undefined || input.reviewedCount !== undefined) {
           // Keep the reviewed inventory intact on failure. Retrying the same dialog
           // must not silently adopt a count returned by this independent read.
           const reviewed = this.lastSnapshot;
@@ -827,20 +938,24 @@ export class DesktopWorkspace {
           if (!reviewed || !section || (!owner && selected.role !== 'manager') || String(reviewed.configRevision) !== input.reviewedRevision ||
               !Number.isSafeInteger(reviewed.worldRevision) || reviewed.worldRevision < 0 ||
               !Number.isSafeInteger(section.count) || section.count < 0 ||
+              occupancyCorrectionProblem(section.coverage, section.inferredOccupancyEnabled) ||
               String(reviewed.worldRevision) !== input.reviewedWorldRevision || String(section.count) !== input.reviewedCount) {
             throw new Error(stale);
           }
           const matches = (snapshot: RuntimeSnapshot | undefined) => snapshot?.homeId === id &&
             snapshot.worldRevision === reviewed.worldRevision && snapshot.configRevision === revision &&
             snapshot.edge.id === reviewed.edge.id && snapshot.home.role === reviewed.home.role &&
-            snapshot.occupancy.some(s => s.homeId === id && s.sectionId === target && s.count === section.count);
+            snapshot.occupancy.some(s => s.homeId === id && s.sectionId === target && s.count === section.count &&
+              s.name === section.name && !occupancyCorrectionProblem(s.coverage, s.inferredOccupancyEnabled));
           const current = await client.homeStatus(id);
           if (this.lastSnapshot !== reviewed || !matches(current) ||
               (this.services.studioStream && !matches(this.services.studioStream()))) throw new Error(stale);
-          review = {worldRevision: reviewed.worldRevision, count: section.count};
+          review = {worldRevision: reviewed.worldRevision, count: section.count, edgeId: reviewed.edge.id};
+          label = `${section.name} (${target})`;
         }
-        const receipt = await client.clearOccupancy(target, id, review);
-        const queued = `Queued for the controller · ${receipt.requestId}\nThe count changes when the controller reports it.`;
+        const receipt = review ? await client.reconcileOccupancy(target, count, id, review)
+          : await client.clearOccupancy(target, id);
+        const queued = `Queued for the controller · ${receipt.requestId}\nRequested ${receipt.requestedCount} for ${label}. The count changes when the controller reports it.`;
         return view('Occupancy correction', receipt.cleanupWarning ? queued + '\n' + receipt.cleanupWarning : queued,
           [action('occupancy', 'Refresh occupancy')]);
       }

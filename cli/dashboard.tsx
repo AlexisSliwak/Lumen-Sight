@@ -1,7 +1,9 @@
 import {Fragment, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Box, Text, useApp, useInput, usePaste, useWindowSize, type Key, type WindowSize} from 'ink';
-import type {HomeSummary, RuntimeSnapshot, SectionOccupancy} from '../shared/contracts.js';
-import {liveGroups} from '../shared/live-status.js';
+import {Box, Text, useApp, useBoxMetrics, useInput, usePaste, useWindowSize, type Key, type WindowSize} from 'ink';
+import type {HomeSummary, LightRuntimeState, RuntimeSnapshot, SectionOccupancy} from '../shared/contracts.js';
+import {cameraAdvice} from '../shared/camera-health.js';
+import {occupancyCorrectionProblem} from '../shared/occupancy.js';
+import {liveGroups, matchWords} from '../shared/live-status.js';
 import {ControlPlaneError, isAccessLoss, type ManagedHomeClient} from './services/control-plane.js';
 import type {DoctorReport} from './services/diagnostics.js';
 import type {HomeLiveConnectionState} from './services/home-live-stream.js';
@@ -27,7 +29,7 @@ interface DashboardItem {
 type DashboardControl = Pick<ManagedHomeClient,
   | 'endpoint' | 'authenticated' | 'listHomes' | 'selectHome' | 'homeStatus'
   | 'streamHome' | 'setHomeLifecycle' | 'clearOccupancy' | 'discoverCameras'
-  | 'lightCandidates' | 'createMobilePairing'
+  | 'lightCandidates' | 'createMobilePairing' | 'setLight' | 'resumeAuto'
 >;
 
 export interface DashboardProps {
@@ -66,6 +68,17 @@ function diagnosticsSummary(report: DoctorReport): string {
 
 function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
+}
+
+export function belongsToHome(snapshot: RuntimeSnapshot, homeId: string) {
+  const matches = (item: {homeId: string}) => item.homeId === homeId;
+  return snapshot.home.id === homeId && matches(snapshot) && matches(snapshot.edge) &&
+    snapshot.lights.every(matches) && snapshot.zones.every(matches) &&
+    snapshot.occupancy.every(matches) && snapshot.cameras.every(matches);
+}
+
+function line(value: string) {
+  return value.replace(/[\u0000-\u001f\u007f-\u009f]/gu, ' ');
 }
 
 function navigate(key: Key, index: number, length: number, size: number) {
@@ -143,13 +156,16 @@ export function Dashboard({
   const [homeId, setHomeId] = useState<string>();
   const {search, setSearch, editSearch} = useSearch(typeof screen === 'string');
   const matches = useMemo(() => {
-    const query = search?.trim().toLowerCase();
-    if (!homes || !query) return homes ?? [];
-    return homes.filter(home => [home.name, home.id, home.role, home.lifecycle]
-      .some(field => field.toLowerCase().includes(query)));
+    if (!homes || !search?.trim()) return homes ?? [];
+    const matches = matchWords(search);
+    return homes.filter(home => matches([
+      home.name, home.id, home.role, home.lifecycle, home.appliedLifecycle ?? 'unconfirmed', home.lifecycleStatus,
+      home.edgeOnline === undefined ? '' : home.edgeOnline ? 'edge online' : 'edge offline',
+    ].join(' ')));
   }, [homes, search]);
   const homeIndex = Math.max(0, matches.findIndex(home => home.id === homeId));
-  const homePageSize = Math.max(1, terminal.rows - 9);
+  const narrow = terminal.columns < 58;
+  const homePageSize = Math.max(1, terminal.rows - (narrow ? 10 : 9));
   const mounted = useRef(true);
   const poller = useRef<UpdatePoller | undefined>(undefined);
   const confirmation = useRef<((confirmed: boolean) => void) | undefined>(
@@ -271,11 +287,13 @@ export function Dashboard({
     setNotice(`Loading ${home.name}…`);
     let selected = false;
     try {
-      await client.selectHome(home.id);
+      const chosen = await client.selectHome(home.id);
       if (!mounted.current) return;
+      if (chosen.id !== home.id) throw new Error('The property changed. Refresh the list.');
       selected = true;
       const runtime = await client.homeStatus(home.id);
       if (!mounted.current) return;
+      if (!belongsToHome(runtime, home.id)) throw new Error('Unexpected property in the readings.');
       setSearch(undefined);
       setScreen(runtime);
       setNotice('');
@@ -458,8 +476,8 @@ export function Dashboard({
           ◆ Lumen · Homes ({search !== undefined ? `${matches.length} of ` : ''}{homes?.length ?? '…'})
         </Text>
         {loadingHomes ? <Text>Loading homes…</Text> : null}
-        {homesWarning ? <Text>{homesWarning}</Text> : null}
-        {!loadingHomes && notice ? <Text>{notice}</Text> : null}
+        {homesWarning ? <Text wrap="truncate">{line(homesWarning)}</Text> : null}
+        {!loadingHomes && notice ? <Text wrap="truncate">{line(notice)}</Text> : null}
         {search !== undefined ? <Text wrap="truncate-start">Search homes /{search}▏</Text> : null}
         {homes?.length === 0 ? (
           <Text>No managed homes. Run `lumen homes create --name &lt;name&gt;`.</Text>
@@ -469,25 +487,31 @@ export function Dashboard({
           return (
             <Text key={home.id} wrap="truncate" bold={focused && !noColor}
               {...(focused && accent ? {color: accent} : {})}>
-              {focused ? '› ' : '  '}{home.name} · {home.lifecycle} requested · {home.role}
+              {focused ? '› ' : '  '}{line(home.name)} · {home.lifecycle} requested · {home.role}
               {home.edgeOnline === undefined ? '' : home.edgeOnline ? ' · edge online' : ' · edge offline'}
               {' · '}{home.id.length > 14 ? '…' + home.id.slice(-12) : home.id}
             </Text>
           );
         })}
         {selectedHome ? (
-          <Text>
-            {homeIndex + 1}/{matches.length} · {selectedHome.id} · Applied {selectedHome.appliedLifecycle ?? 'unconfirmed'}
-          </Text>
+          <>
+            <Text wrap="truncate-middle">
+              {homeIndex + 1}/{matches.length} · {selectedHome.id}
+              {narrow ? '' : ` · Applied ${selectedHome.appliedLifecycle ?? 'unconfirmed'}`}
+            </Text>
+            {narrow ? (
+              <Text wrap="truncate">{selectedHome.role} · Applied {selectedHome.appliedLifecycle ?? 'unconfirmed'}</Text>
+            ) : null}
+          </>
         ) : null}
         <Box marginTop={1} flexDirection="column">
           {selectedHome ? (
-            <Text dimColor={!noColor}>
-              ↑/↓ select{matches.length > homePageSize ? ' · PgUp/PgDn · Home/End' : ''}
-              {loadingHomes ? '' : ' · Enter open and select'}
+            <Text dimColor={!noColor} wrap="truncate">
+              {narrow ? '↑/↓' : '↑/↓ select'}{matches.length > homePageSize ? narrow ? ' · PgUp/PgDn' : ' · PgUp/PgDn · Home/End' : ''}
+              {loadingHomes ? '' : narrow ? ' · Enter open' : ' · Enter open and select'}
             </Text>
           ) : null}
-          <Text dimColor={!noColor}>
+          <Text dimColor={!noColor} wrap="truncate">
             {search !== undefined ? 'Esc clear search' :
               `${homes?.length ? '/ find · ' : ''}R refresh · T tools · Q exit`}
           </Text>
@@ -587,7 +611,10 @@ export function Dashboard({
   );
 }
 
+const lightActions = {forced_on: 'Force on', forced_off: 'Force off', auto: 'Resume Auto'};
+
 type Review = {snapshot: RuntimeSnapshot} & (
+  | {kind: 'light'; light: LightRuntimeState; mode: keyof typeof lightActions}
   | {kind: 'activation'}
   | {kind: 'occupancy'; section: SectionOccupancy}
 );
@@ -610,9 +637,20 @@ function reviewChange(review: Review, current: RuntimeSnapshot) {
       current.appliedConfigRevision !== before.appliedConfigRevision) {
     return 'Property changed. Review the current configuration and try again.';
   }
+  if (review.kind === 'light') {
+    // A manual mode or new device report can change without a configuration revision.
+    const target = review.light;
+    const light = current.lights.find(item => item.id === target.id);
+    if (!light || light.homeId !== before.homeId || light.entityId !== target.entityId ||
+        light.displayName !== target.displayName || light.managed !== target.managed ||
+        light.overrideMode !== target.overrideMode || light.connected !== target.connected ||
+        light.reportedState !== target.reportedState || light.desiredOn !== target.desiredOn) {
+      return 'Fixture changed. Check the latest reading and review again.';
+    }
+  }
   if (review.kind === 'occupancy') {
     const section = current.occupancy.find(item => item.sectionId === review.section.sectionId);
-    if (!section || section.homeId !== before.homeId || section.confidence !== 'uncertain' ||
+    if (!section || section.homeId !== before.homeId || !canClear(section) ||
         section.count !== review.section.count || section.name !== review.section.name) {
       return 'Occupancy changed. Review the section again.';
     }
@@ -620,41 +658,158 @@ function reviewChange(review: Review, current: RuntimeSnapshot) {
   return;
 }
 
+function canClear(section: SectionOccupancy) {
+  return section.confidence === 'uncertain' && section.count > 0 &&
+    !occupancyCorrectionProblem(section.coverage, section.inferredOccupancyEnabled);
+}
+
 function readingsFor(snapshot: RuntimeSnapshot) {
   const groups = liveGroups(snapshot, false);
   const lights = new Map(snapshot.lights.map(light => [light.id, light]));
   const sections = new Map(snapshot.occupancy.map(section => [section.sectionId, section]));
-  const readings = groups.rows.flatMap(group => group.readings.map((reading, index) => {
+  const zones = new Map(snapshot.zones.map(zone => [zone.id, zone]));
+  const cameras = new Map(snapshot.cameras.map(camera => [camera.id, camera]));
+  const readings = groups.rows.flatMap(group => group.readings.map(reading => {
     const {open, name, issue, values} = reading;
-    const id = open?.target ?? snapshot.zones[index]?.id;
+    const id = open?.target ?? reading.zoneId;
     const light = open?.key === 'lights' ? lights.get(open.target) : undefined;
     const section = open?.key === 'occupancy' ? sections.get(open.target) : undefined;
+    const camera = open?.key === 'cameras' ? cameras.get(open.target) : undefined;
+    const zone = reading.zoneId ? zones.get(reading.zoneId) : undefined;
     const override = light !== undefined && light.overrideMode !== 'auto';
-    const kind = group.columns[0];
+    const title = line(`${group.columns[0]} · ${name}`);
     const detail = light
       ? `reported ${light.reportedState} · desired ${light.desiredOn ? 'on' : 'off'} · ${light.overrideMode.replaceAll('_', ' ')}`
       : section ? `${section.count} ${section.count === 1 ? 'person' : 'people'} · ${section.confidence}`
       : values.map((value, column) => `${group.columns[column + 1]} ${value}`).join(' · ');
     return {
-      key: `${kind}:${id}`, section, issue, override,
-      label: `${kind} · ${name} · ${detail}`,
-      description: light
+      key: `${group.columns[0]}:${id}`, title, section, light, camera, zone, issue, override,
+      label: `${title} · ${detail}`,
+      description: line(light
         ? `${id} · ${light.entityId} · ${light.managed ? 'managed' : 'unmanaged'}${override ? ' · Until Resume Auto' : ''}`
-        : id,
+        : id ?? ''),
     };
   }));
   return {
-    readings, issues: groups.count,
+    readings, issues: groups.count, zones, sections,
     overrides: readings.filter(reading => reading.override).length,
   };
+}
+
+type Catalog = ReturnType<typeof readingsFor>;
+
+function readingDetails(row: Catalog['readings'][number], catalog: Catalog, snapshot: RuntimeSnapshot) {
+  const {light, camera, section, zone} = row;
+  const lines = [row.label, row.description];
+  if (row.issue) lines.push('! ' + row.issue);
+  if (light) {
+    lines.push(
+      `${light.connected ? 'Connected' : 'Disconnected'} · Last observed ${light.observedAt ?? 'unconfirmed'}`,
+      `Reason · ${light.lastReason?.replaceAll('_', ' ') ?? 'none reported'}`,
+      `${light.classification.replaceAll('_', ' ')} · Inferred occupancy ${light.inferredOccupancyEligible ? 'eligible' : 'ineligible'}`,
+      light.zoneIds.length ? 'Assigned zones' : 'No zones assigned.',
+    );
+    for (const id of light.zoneIds) {
+      const mapped = catalog.zones.get(id);
+      lines.push(mapped
+        ? `${mapped.name} (${id}) · ${mapped.transition.replaceAll('_', ' ')}`
+        : `${id} · no reading`);
+    }
+  } else if (zone) {
+    lines.push(zone.active ? 'Active zone' : 'Inactive zone');
+    if (zone.sectionId) {
+      const room = catalog.sections.get(zone.sectionId);
+      lines.push(`Section · ${room?.name ?? 'No reading'} (${zone.sectionId})`);
+    }
+    const mapped = snapshot.lights.filter(item => item.zoneIds.includes(zone.id));
+    lines.push(mapped.length ? 'Mapped fixtures' : 'No mapped fixtures reported.');
+    for (const item of mapped) {
+      lines.push(`${item.displayName} (${item.id}) · ${item.managed ? 'managed' : 'unmanaged'}`);
+    }
+  } else if (section) {
+    const problem = occupancyCorrectionProblem(section.coverage, section.inferredOccupancyEnabled);
+    if (problem) lines.push(problem);
+    lines.push(
+      `${section.kind.replaceAll('_', ' ')} · Inferred occupancy ${section.inferredOccupancyEnabled ? 'enabled' : 'disabled'}`,
+      `Coverage · ${section.coverage ?? 'unconfirmed'}${section.coverageUncertain ? ' · uncertain' : ''}`,
+      `Updated ${section.updatedAt}`,
+    );
+    for (const item of snapshot.zones) {
+      if (item.sectionId === section.sectionId) lines.push(`Zone · ${item.name} (${item.id}) · ${item.transition.replaceAll('_', ' ')}`);
+    }
+  } else if (camera) {
+    const advice = camera.state !== 'online' && cameraAdvice(camera.healthIssue);
+    if (advice) lines.push(advice.action);
+    const inference = camera.cloudInferenceActive == null ? 'unconfirmed' : camera.cloudInferenceActive ? 'active' : 'inactive';
+    lines.push(
+      `Last frame · ${camera.lastFrameAt ?? 'No frame reported'}`,
+      `Cloud inference ${camera.cloudInferenceEnabled ? 'enabled' : 'disabled'} · ${inference}`,
+      `Last health report · ${camera.lastHealthAt ?? 'unconfirmed'}`,
+    );
+    if (camera.calibrationError) lines.push(`Calibration · ${camera.calibrationError.replaceAll('_', ' ')}`);
+  }
+  return lines.map(line).join('\n');
+}
+
+function reviewText(review: Review) {
+  const {home, configRevision, worldRevision} = review.snapshot;
+  const scope = `${home.name} (${home.id}) · config ${configRevision} · world ${worldRevision}`;
+  if (review.kind === 'light') {
+    const {light, mode} = review;
+    return [
+      `${lightActions[mode]} for ${light.displayName}?`,
+      `${light.id} · ${light.entityId}`,
+      scope,
+      `Currently ${light.overrideMode.replaceAll('_', ' ')} · ${light.connected ? 'connected' : 'disconnected'}`,
+      `Reported ${light.reportedState} · desired ${light.desiredOn ? 'on' : 'off'}`,
+      mode === 'auto' ? 'End the manual override.' : 'This override lasts until Resume Auto.',
+      light.managed ? 'Check device feedback after the request.' : 'Unmanaged · The controller will not operate this fixture.',
+    ].map(line).join('\n');
+  }
+  const question = review.kind === 'activation'
+    ? `Enable physical automation at ${home.name} after reviewing assignments, portals and calibration?`
+    : `Clear occupancy in ${review.section.name} (${review.section.sectionId}) from ${review.section.count} to 0?`;
+  return line(question) + '\n' + line(scope);
+}
+
+// Let Ink measure actual terminal cells, including wide characters and wrapped IDs.
+function Scrollable({body, rows, hints, confirm, noColor}: {
+  body: string; rows: number; hints: string[]; confirm?: () => void; noColor: boolean;
+}) {
+  const ref = useRef(null);
+  const {height, hasMeasured} = useBoxMetrics(ref);
+  const [offset, setOffset] = useState(0);
+  const page = Math.max(1, rows - hints.length - 1);
+  const end = Math.max(0, height - page);
+  const top = Math.min(offset, end);
+  const ready = hasMeasured && top === end;
+  useInput((input, key) => {
+    const command = shortcut(input, key);
+    if (command === undefined) return;
+    if (key.upArrow || key.downArrow) setOffset(Math.max(0, Math.min(end, top + (key.upArrow ? -1 : 1))));
+    else if (key.home || key.end || key.pageUp || key.pageDown) {
+      setOffset(navigate(key, top, end + 1, page) ?? top);
+    } else if (ready && (command === 'y' || key.return)) confirm?.();
+  });
+  return (
+    <Box flexDirection="column">
+      <Box flexDirection="column" maxHeight={page} overflowY="hidden">
+        <Box ref={ref} flexShrink={0} marginTop={-top}>
+          <Text>{body}</Text>
+        </Box>
+      </Box>
+      {end > 0 ? <Text wrap="truncate" dimColor={!noColor}>↑/↓ scroll · PgUp/PgDn · {top + page}/{height}</Text> : null}
+      {confirm && !ready ? (
+        <Text wrap="truncate">End to review · N / Esc cancel</Text>
+      ) : hints.map(hint => <Text key={hint} wrap="truncate" dimColor={!noColor}>{hint}</Text>)}
+    </Box>
+  );
 }
 
 const roleRank = {viewer: 0, manager: 1, owner: 2};
 type RoleUpdate = 'inherit' | 'restrict' | 'refresh';
 
 function latest(current: RuntimeSnapshot, incoming: RuntimeSnapshot, update: RoleUpdate) {
-  if (incoming.homeId !== current.homeId || incoming.home.id !== current.homeId ||
-      incoming.edge.homeId !== current.homeId) return current;
   const older = incoming.eventSequence < current.eventSequence ||
       incoming.worldRevision < current.worldRevision ||
       incoming.configRevision < current.configRevision;
@@ -684,6 +839,9 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
   const [warning, setWarning] = useState('');
   const [notice, setNotice] = useState('');
   const [review, setReview] = useState<Review>();
+  const [details, setDetails] = useState<string>();
+  const [failedRead, setFailedRead] = useState(false);
+  const unrefreshed = useRef('');
   const [filter, setFilter] = useState<'all' | 'issues' | 'overrides'>('all');
   const [selection, setSelection] = useState<string>();
   const {search, setSearch, editSearch} = useSearch(true);
@@ -694,31 +852,75 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
   const {home, homeId, edge} = snapshot;
   const owner = home.role === 'owner';
   const manage = owner || home.role === 'manager';
-  const {readings, issues, overrides} = useMemo(() => readingsFor(snapshot), [snapshot]);
+  const catalog = useMemo(() => readingsFor(snapshot), [snapshot]);
+  const {readings, issues, overrides, zones, sections} = catalog;
   const visible = useMemo(() => {
-    const query = search?.trim().toLowerCase();
-    if (filter === 'all' && !query) return readings;
+    const matches = search?.trim() ? matchWords(search) : undefined;
+    if (filter === 'all' && !matches) return readings;
     return readings.filter(row => {
       if (filter === 'issues' && !row.issue) return false;
       if (filter === 'overrides' && !row.override) return false;
-      return !query || [row.label, row.issue, row.description].join(' ').toLowerCase().includes(query);
+      if (!matches) return true;
+      const {light, zone, section} = row;
+      return matches([
+        row.label, row.issue, row.description,
+        light && 'light', light?.classification, light?.lastReason?.replaceAll('_', ' '),
+        light?.zoneIds.map(id => `${id} ${zones.get(id)?.name ?? ''}`).join(' '),
+        zone?.sectionId, zone?.sectionId && sections.get(zone.sectionId)?.name,
+        section && 'occupancy', section?.kind, section?.coverage,
+      ].join(' '));
     });
-  }, [filter, readings, search]);
+  }, [filter, readings, search, zones, sections]);
   const index = Math.max(0, visible.findIndex(reading => reading.key === selection));
-  const current = visible[index];
+  // A changing filter may hide the reviewed fixture. Never switch the open detail to a neighbor.
+  const current = details ? readings.find(row => row.key === details) : visible[index];
+  const detailText = useMemo(() => details && current ? readingDetails(current, catalog, snapshot) : undefined,
+    [details, current, catalog, snapshot]);
   const compact = terminal.columns < 78;
-  const size = Math.max(1, terminal.rows - (compact ? 14 : 12) - (notice ? 1 : 0) - (warning ? 1 : 0));
+  const narrow = terminal.columns < 60 || terminal.rows < 16;
+  const tiny = terminal.columns < 40 || terminal.rows < 12;
+  const actions = [
+    manage ? `${compact ? 'C cameras · L candidates' : 'C discover cameras · L light candidates'}${owner ? ' · M pair phone' : ''} · O reconcile` : '',
+    (owner ? snapshot.lifecycle === 'active' ? 'A request Shadow · ' : 'A activate · ' : '') +
+      (compact ? 'E editor · R refresh · S homes · Q exit' : 'E live editor · R refresh · S switch home · Q exit'),
+  ].filter(Boolean);
+  const inspect = current ? ' · Enter details' : '';
+  const clear = filter === 'all' ? '' : ' · Esc all';
+  let hints: string[];
+  if (search !== undefined) {
+    hints = [current ? '↑/↓ · Enter focus · Esc clear' : 'Esc clear search'];
+  } else if (tiny) {
+    hints = [`↑/↓ · / find${inspect}`, 'R refresh · ? more · S homes'];
+  } else if (narrow) {
+    hints = [`↑/↓ · / find${inspect} · ? more`, 'I issues · V overrides · R refresh', `S homes · Q exit${clear}`];
+  } else {
+    hints = [
+      `↑/↓ · PgUp/PgDn · / find · I issues · V overrides${clear}`,
+      `Home/End${inspect} · ? status and help`, ...actions,
+    ];
+  }
+  const notices = notice && details !== 'property' ? notice.split('\n').slice(0, tiny ? 1 : narrow ? 2 : 3) : [];
+  const headerRows = 3 + (warning && details !== 'property' ? 1 : 0) + notices.length;
+  const gap = terminal.rows >= 20 ? 1 : 0;
+  const size = Math.max(1, terminal.rows - headerRows - hints.length - gap * 2 - (search === undefined ? 3 : 4));
   const start = pageStart(index, size, visible.length);
 
   const receive = useCallback((runtime: RuntimeSnapshot, update: RoleUpdate) => {
-    if (!active.current) return;
-    received.current = latest(received.current, runtime, update);
+    if (!active.current) return false;
+    if (!belongsToHome(runtime, homeId)) {
+      setFailedRead(true);
+      return false;
+    }
+    const previous = received.current;
+    received.current = latest(previous, runtime, update);
+    if (received.current !== previous || received.current === runtime) setFailedRead(false);
     setSnapshot(received.current);
-  }, []);
+    return true;
+  }, [homeId]);
 
   const accessLost = useCallback((error: ControlPlaneError) => {
     active.current = false;
-    disconnect(phase.current === 'accepted'
+    disconnect(phase.current === 'accepted' || unrefreshed.current
       ? 'Command accepted. Access ended before status could be refreshed.' : error.message);
   }, [disconnect]);
 
@@ -759,13 +961,15 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
     // A stream can miss a change or overtake this read with a downgrade.
     const changed = pending && (reviewChange(pending, fresh) ??
       (current !== prior ? reviewChange(pending, current) : undefined));
-    receive(fresh, current.home.role === prior.home.role ? 'refresh' : 'restrict');
+    const accepted = receive(fresh, current.home.role === prior.home.role ? 'refresh' : 'restrict');
+    if (!accepted && !changed) throw new Error('Unexpected property in the readings.');
     return changed;
   }
 
   // A failed follow-up read does not undo an accepted command.
   async function run(action: string, operation: () => Promise<string>, command?: Command) {
     const pending = command?.kind === 'shadow' ? undefined : command;
+    if (action !== 'refresh') unrefreshed.current = '';
     phase.current = pending ? 'checking' : 'working';
     setBusy(true);
     setNotice(pending ? 'Checking current property…' : 'Working…');
@@ -789,6 +993,7 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
         phase.current = 'accepted';
         await refresh();
       }
+      unrefreshed.current = '';
       if (active.current) setNotice(receipt);
     } catch (error) {
       if (!active.current) return;
@@ -798,9 +1003,12 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
         active.current = false;
         disconnect(error.message);
       } else if (phase.current === 'checking') {
+        setFailedRead(true);
         setNotice(`Command not sent. Unable to check the property · ${message(error)}`);
       } else {
-        const result = receipt ? `${receipt} Refresh failed` : `Unable to ${action}`;
+        if (receipt) unrefreshed.current = receipt;
+        if (receipt || action === 'refresh') setFailedRead(true);
+        const result = unrefreshed.current ? `${unrefreshed.current}\nRefresh failed` : `Unable to ${action}`;
         setNotice(`${result} · ${message(error)}`);
       }
     } finally {
@@ -810,10 +1018,25 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
   }
 
   function request(command: Command) {
+    if (!active.current || phase.current !== 'idle') return;
+    if (command.kind === 'light') {
+      const {light, mode, snapshot: reviewed} = command;
+      void run('confirm light request', async () => {
+        const result = mode === 'auto'
+          ? await control.resumeAuto(light.id, homeId, reviewed.configRevision, light.overrideMode)
+          : await control.setLight(light.id, mode, homeId, reviewed.configRevision, light.overrideMode);
+        if (result?.homeId !== homeId || result.id !== light.id ||
+            result.entityId !== light.entityId || result.overrideMode !== mode) {
+          throw new Error('Unexpected fixture receipt. Refresh before retrying.');
+        }
+        return `${lightActions[mode]} requested for ${line(light.displayName)}. Check reported state.`;
+      }, command);
+      return;
+    }
     if (command.kind === 'occupancy') {
       void run('reconcile occupancy', async () => {
         const receipt = await control.clearOccupancy(command.section.sectionId, homeId, {
-          worldRevision: command.snapshot.worldRevision, count: command.section.count,
+          worldRevision: command.snapshot.worldRevision, count: command.section.count, edgeId: command.snapshot.edge.id,
         });
         const queued = `Reconciliation requested for ${command.section.name}. Awaiting edge telemetry.`;
         return receipt.cleanupWarning ? queued + '\n' + receipt.cleanupWarning : queued;
@@ -835,15 +1058,32 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
     if (command === undefined) return;
     if (review) {
       if (command === 'n' || command === 'q' || key.escape) {
-        setNotice(review.kind === 'activation' ? 'Activation cancelled.' : 'Correction cancelled.');
+        setNotice(review.kind === 'activation' ? 'Activation cancelled.' :
+          review.kind === 'occupancy' ? 'Correction cancelled.' : 'Light request cancelled.');
         setReview(undefined);
-      } else if (command === 'y' || key.return) {
-        request(review);
       }
       return;
     }
 
-    const next = navigate(key, index, visible.length, size);
+    if (details) {
+      if (key.escape || key.return || command === '?') {
+        setDetails(command === '?' && details !== 'property' ? 'property' : undefined);
+        return;
+      }
+      if (manage && current?.light && (command === '1' || command === '0' || command === 'u')) {
+        if (command === 'u' && !current.override) {
+          setNotice('This fixture is already in Auto.');
+          return;
+        }
+        const mode = command === 'u' ? 'auto' : command === '1' ? 'forced_on' : 'forced_off';
+        setNotice('');
+        setReview({kind: 'light', light: current.light, mode, snapshot});
+        return;
+      }
+      if (!['r', 'q', 's'].includes(command) && !(command === 'o' && current?.section)) return;
+    }
+
+    const next = details ? undefined : navigate(key, index, visible.length, size);
     if (next !== undefined) {
       setSelection(visible[next]?.key);
     } else if (search !== undefined) {
@@ -851,12 +1091,17 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
         setSelection(current.key);
         setSearch(undefined);
       } else editSearch(input, key);
+    } else if (key.return && current) {
+      setSelection(current.key);
+      setDetails(current.key);
+    } else if (command === '?') {
+      setDetails('property');
     } else if (command === '/') {
       setSearch('');
     } else if (command === 'i' || command === 'v' || (key.escape && filter !== 'all')) {
       const desired = command === 'i' ? 'issues' : command === 'v' ? 'overrides' : 'all';
       setFilter(filter === desired ? 'all' : desired);
-      setSelection(undefined);
+      setSelection(current?.key);
     } else if (command === 's' || key.escape) {
       active.current = false;
       back(received.current.home);
@@ -893,11 +1138,15 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
       });
     } else if (manage && command === 'o') {
       const section = current?.section;
-      if (!section || section.confidence !== 'uncertain' || section.count <= 0) {
-        const target = readings.find(row => row.section?.confidence === 'uncertain' && row.section.count > 0);
+      const problem = section && occupancyCorrectionProblem(section.coverage, section.inferredOccupancyEnabled);
+      if (problem) {
+        setNotice(problem);
+      } else if (!section || !canClear(section)) {
+        const target = readings.find(row => row.section && canClear(row.section));
         if (!target) {
           setNotice('No uncertain occupied section requires reconciliation.');
         } else {
+          setDetails(undefined);
           setFilter('all');
           setSelection(target.key);
           setNotice('Select an uncertain occupied section and press O to review.');
@@ -918,79 +1167,93 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
   // Ink attaches input handlers after the first render. Advertise shortcuts
   // only once this screen owns the keyboard, even on a slow connection.
   if (!connection) return <Text>Opening {home.name}…</Text>;
-  const stale = connection !== 'live' || Boolean(warning) || edge.state !== 'online';
+  const stale = connection !== 'live' || Boolean(warning) || failedRead || edge.state !== 'online';
+  const state = connection !== 'live' ? connection : warning ? 'stream interrupted'
+    : failedRead ? 'refresh failed' : 'Live updates connected';
+  const lifecycle = `Requested ${snapshot.lifecycle} (${snapshot.lifecycleStatus ?? 'unconfirmed'}) · Applied ${snapshot.appliedLifecycle ?? 'unconfirmed'}`;
+  const status = `${stale ? 'Last known · ' : ''}${state} · edge ${edge.state}`;
+  const filterName = filter === 'issues' ? 'Issues only' : filter === 'overrides' ? 'Overrides only' : 'All readings';
+  const counts = `${issues} ${issues === 1 ? 'issue' : 'issues'} · ${overrides} ${overrides === 1 ? 'override' : 'overrides'}`;
+  const summary = !narrow ? filterName + ' · ' + counts : filter === 'all' ? counts : filterName;
+  const position = current ? `${index + 1}/${visible.length} · ` : '';
+  const detailHints = [details === 'property' ? 'Esc back · R refresh · Q exit' : 'Esc back · R refresh · ? more'];
+  if (manage && current?.light) {
+    const force = '1 Force on · 0 Force off';
+    if (!current.override) detailHints.unshift(force);
+    else if (terminal.columns < 42) detailHints.unshift(force, 'U Resume Auto');
+    else detailHints.unshift(force + ' · U Resume Auto');
+  }
+  if (manage && current?.section && canClear(current.section)) {
+    detailHints.unshift('O reconcile');
+  }
   return (
     <Box flexDirection="column" paddingX={1}>
-      <Text {...(noColor ? {} : {color: '#d79969'})} bold={!noColor}>
-        ◆ {home.name} · {home.role} · {homeId}
+      <Text wrap="truncate-middle" {...(noColor ? {} : {color: '#d79969'})} bold={!noColor}>
+        ◆ {line(home.name)} · {home.role} · {homeId}
       </Text>
-      <Text>
-        Requested {snapshot.lifecycle} ({snapshot.lifecycleStatus ?? 'unconfirmed'}) · Applied {snapshot.appliedLifecycle ?? 'unconfirmed'}
-        {snapshot.lifecycleError ? ' · ' + snapshot.lifecycleError.replaceAll('_', ' ') : ''}
+      <Text wrap="truncate">
+        {terminal.columns >= 56 ? lifecycle : snapshot.lifecycleStatus
+          ? `Req ${snapshot.lifecycle} (${snapshot.lifecycleStatus}) · Applied ${snapshot.appliedLifecycle ?? '?'}`
+          : `Req ${snapshot.lifecycle} · Applied ${snapshot.appliedLifecycle ?? 'unconfirmed'}`}
+        {snapshot.lifecycleError ? ' · ' + line(snapshot.lifecycleError.replaceAll('_', ' ')) : ''}
       </Text>
-      <Text bold={stale && !noColor}>
-        {stale ? 'Last known · ' : ''}
-        {connection !== 'live' ? connection : warning ? 'stream interrupted' : 'Live updates connected'} · edge {edge.state}
-        {stale && edge.lastSeenAt ? ' · last seen ' + edge.lastSeenAt : ''}
+      <Text wrap="truncate" bold={stale && !noColor}>
+        {narrow && stale ? `Last known · edge ${edge.state} · ${state}` : status}
+        {!narrow && stale && edge.lastSeenAt ? ' · last seen ' + edge.lastSeenAt : ''}
       </Text>
-      {warning ? <Text>Live update warning · {warning}</Text> : null}
-      {notice ? <Text>{notice}</Text> : null}
-      <Box flexDirection="column" marginTop={1}>
-        {search !== undefined ? <Text wrap="truncate-start">Search readings /{search}▏</Text> : null}
-        <Text bold={!noColor}>
-          {filter === 'issues' ? 'Issues only' : filter === 'overrides' ? 'Overrides only' : 'All readings'}
-          {' · '}{issues} {issues === 1 ? 'issue' : 'issues'} · {overrides} {overrides === 1 ? 'override' : 'overrides'}
-          {current ? ` · ${index + 1}/${visible.length}` : ''}
-        </Text>
-        {visible.slice(start, start + size).map(row => (
-          <Fragment key={row.key}>
-            <Text wrap={row === current ? 'wrap' : 'truncate'}
-              bold={row === current && !noColor}
-              {...(row === current && !noColor ? {color: '#d79969'} : {})}>
-              {row === current ? '› ' : '  '}{row.issue ? `! ${row.issue} · ` : ''}{row.label}
+      {warning && details !== 'property' ? (
+        <Text wrap="truncate">{narrow ? 'Stream' : 'Live update warning'} · {line(warning)}</Text>
+      ) : null}
+      {notices.map((value, i) => <Text key={i} wrap="truncate">{line(value)}</Text>)}
+      {review ? (
+        <Scrollable key="review" body={reviewText(review)} rows={terminal.rows - headerRows}
+          hints={busy ? [] : [tiny ? 'Y/Enter confirm · N/Esc cancel' : 'Y / Enter confirm · N / Esc cancel']}
+          confirm={() => request(review)} noColor={noColor}/>
+      ) : details ? (
+        <Scrollable key={details} rows={terminal.rows - headerRows} noColor={noColor} hints={detailHints}
+          body={details === 'property' ? [
+            ...notice.split('\n').map(line), line(warning), line(`${home.name} · ${home.role} · ${homeId}`), lifecycle,
+            snapshot.lifecycleError?.replaceAll('_', ' '),
+            `World ${snapshot.worldRevision} · config ${snapshot.configRevision} · event ${snapshot.eventSequence}`,
+            `${status} · last seen ${edge.lastSeenAt ?? 'unconfirmed'}`,
+            'From the readings list',
+            '↑/↓ browse · PgUp/PgDn · Home/End',
+            '/ find · I issues · V overrides · Esc clear',
+            'Enter details · Esc back', ...actions,
+          ].filter(Boolean).join('\n') : detailText ?? 'This reading is no longer available.'}/>
+      ) : (
+        <>
+          <Box flexDirection="column" marginTop={gap}>
+            {search !== undefined ? <Text wrap="truncate-start">Search readings /{search}▏</Text> : null}
+            <Text bold={!noColor} wrap="truncate">
+              {position}{summary}
             </Text>
-            {row === current ? <Text dimColor={!noColor}>    {row.description}</Text> : null}
-          </Fragment>
-        ))}
-        {!current ? (
-          <Text>
-            {search?.trim() ? 'No matching readings.' : filter === 'issues' ? 'No issues in these readings.' :
-              filter === 'overrides' ? 'No manual overrides in these readings.' : 'No readings reported yet.'}
-          </Text>
-        ) : null}
-      </Box>
-      <Box flexDirection="column" marginTop={1}>
-        {review ? (
-          <>
-            <Text bold={!noColor}>
-              {review.kind === 'activation'
-                ? `Enable physical automation at ${review.snapshot.home.name} after reviewing assignments, portals and calibration? (config ${review.snapshot.configRevision})`
-                : `Clear occupancy in ${review.section.name} (${review.section.sectionId}) from ${review.section.count} to 0?`}
-            </Text>
-            <Text>Y / Enter confirm · N / Esc cancel</Text>
-          </>
-        ) : search !== undefined ? (
-          <Text dimColor={!noColor}>{current ? '↑/↓ browse · Enter focus result · ' : ''}Esc clear search</Text>
-        ) : (
-          <>
-            <Text dimColor={!noColor}>
-              {compact ? '↑/↓' : '↑/↓ browse'}
-              {visible.length > size ? compact ? ' · PgUp/PgDn' : ' · PgUp/PgDn · Home/End' : ''}
-              {' · / find · I issues · V overrides'}{filter === 'all' ? '' : ' · Esc all'}
-            </Text>
-            {manage ? (
-              <Text dimColor={!noColor}>
-                {compact ? 'C cameras · L candidates' : 'C discover cameras · L light candidates'}
-                {owner ? ' · M pair phone' : ''} · O reconcile
+            {visible.slice(start, start + size).map(row => (
+              <Fragment key={row.key}>
+                <Text wrap="truncate" bold={row === current && !noColor}
+                  {...(row === current && !noColor ? {color: '#d79969'} : {})}>
+                  {row === current ? '› ' : '  '}{row.issue ? narrow
+                    ? `! ${row.title} · ${row.issue}` : `! ${row.issue} · ${row.label}` : row.label}
+                </Text>
+                {row === current ? (
+                  <Text wrap="truncate-middle" dimColor={!noColor}>
+                    {'    '}{narrow && row.light ? line(`${row.light.id} · ${row.light.entityId}`) : row.description}
+                  </Text>
+                ) : null}
+              </Fragment>
+            ))}
+            {!current ? (
+              <Text wrap="truncate">
+                {search?.trim() ? 'No matching readings.' : filter === 'issues' ? 'No issues in these readings.' :
+                  filter === 'overrides' ? 'No manual overrides in these readings.' : 'No readings reported yet.'}
               </Text>
             ) : null}
-            <Text dimColor={!noColor}>
-              {owner ? snapshot.lifecycle === 'active' ? 'A request Shadow · ' : 'A activate · ' : ''}
-              {compact ? 'E editor · R refresh · S homes · Q exit' : 'E live editor · R refresh · S switch home · Q exit'}
-            </Text>
-          </>
-        )}
-      </Box>
+          </Box>
+          <Box flexDirection="column" marginTop={gap}>
+            {hints.map(hint => <Text key={hint} wrap="truncate" dimColor={!noColor}>{hint}</Text>)}
+          </Box>
+        </>
+      )}
     </Box>
   );
 }

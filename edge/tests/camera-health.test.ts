@@ -9,6 +9,7 @@ import {EdgeStore} from '../services/store.js';
 import {SecretStore} from '../services/secret-store.js';
 import {CameraSupervisor, type CoreObservationFrame} from '../services/camera-supervisor.js';
 import {CloudInferenceClient} from '../services/cloud-inference.js';
+import {CameraAuthenticationError} from '../services/camera-errors.js';
 import type {PoseDetection, RawVideoFrame} from '../types.js';
 import type {CameraCalibration} from '../services/calibration.js';
 
@@ -37,6 +38,7 @@ async function fixture(t: TestContext, cloud = false) {
   let next = deferred<RawVideoFrame>(), now = 0, inferenceCalls = 0;
   const ready = deferred<void>();
   let infer: () => Promise<readonly PoseDetection[]> = async () => [];
+  let fit: CameraCalibration | undefined = calibration;
   let submit: (value: CoreObservationFrame) => Promise<void> = async () => {};
   const worker = generateKeyPairSync('x25519');
   const pem = worker.publicKey.export({format: 'pem', type: 'spki'});
@@ -46,7 +48,7 @@ async function fixture(t: TestContext, cloud = false) {
   const stateWrites = t.mock.method(runtime, 'updateCameraState');
   t.mock.timers.enable({apis: ['setTimeout', 'setInterval']});
   const supervisor = new CameraSupervisor({runtime, secrets, homeId: 'home',
-    cloudInference, calibrations: {calibration: async () => calibration},
+    cloudInference, calibrations: {calibration: async () => fit},
     inference: {infer: async () => {inferenceCalls++; return await infer();}},
     nowMonotonicMs: () => now, sink: {submit: async (value) => await submit(value)},
     decoderFactory: () => {ready.resolve(); return {frames: async function* (signal) {
@@ -64,10 +66,12 @@ async function fixture(t: TestContext, cloud = false) {
     return {cameraId: 'camera', sequence: ms, capturedAtMonotonicNs: BigInt(ms) * 1_000_000n,
       width: 640, height: 640, rgb: new Uint8Array(0)};
   }
-  return {runtime, store, supervisor, stateWrites, cloudInference,
+  return {runtime, store, supervisor, stateWrites, cloudInference, secrets,
     current: () => runtime.camera('home', 'camera'),
     calls: () => inferenceCalls,
     infer: (value: typeof infer) => {infer = value;},
+    loseCalibration: () => {fit = undefined;},
+    failDecoder: async (error: Error) => {next.reject(error); await settle();},
     submit: (value: typeof submit) => {submit = value;},
     advance: async (ms: number) => {now = ms; t.mock.timers.tick(200); await settle();},
     send: async (ms: number) => {now = ms; next.resolve(frame(ms)); await settle(); t.mock.timers.tick(200); await settle();},
@@ -81,9 +85,11 @@ test('camera stays connecting without data, recovers after fresh local delivery 
   assert.equal(value.current()?.state, 'online');
   await value.send(200);
   assert.equal(value.current()?.state, 'degraded');
+  assert.equal(value.current()?.healthIssue, 'late_frame');
   assert.equal(value.calls(), 1);
   await value.send(600);
   assert.equal(value.current()?.state, 'online');
+  assert.equal(value.current()?.healthIssue, null);
   assert.match(value.current()?.diagnostic ?? '', /restored/u);
   const writes = value.stateWrites.mock.callCount();
   await value.send(800);
@@ -96,6 +102,7 @@ test('failed core A degrades with B already queued, then successful B restores',
   await value.send(200); await value.send(400);
   first.reject(new Error('core failure')); await settle();
   assert.equal(value.current()?.state, 'degraded');
+  assert.equal(value.current()?.healthIssue, 'frame_rejected');
   second.resolve(); await settle();
   assert.equal(value.current()?.state, 'online');
 });
@@ -110,6 +117,7 @@ test('old core success cannot erase a newer inference failure or stop', async (t
   first.resolve(); await settle();
   assert.equal(value.current()?.state, 'degraded');
   assert.match(value.current()?.diagnostic ?? '', /local model failed/u);
+  assert.equal(value.current()?.healthIssue, 'inference_failed');
   value.supervisor.stop();
 });
 
@@ -123,10 +131,89 @@ test('older local success preserves newer cloud fallback until a new local deliv
   first.resolve(); await settle();
   assert.equal(value.current()?.state, 'degraded');
   assert.equal(value.current()?.cloudFallbackActive, true);
+  assert.equal(value.current()?.healthIssue, 'inference_failed');
   value.infer(async () => []); await value.send(600);
   assert.equal(value.current()?.state, 'degraded');
   local.resolve(); await settle();
   assert.equal(value.current()?.state, 'online');
+  assert.equal(value.current()?.cloudFallbackActive, false);
+  assert.equal(value.current()?.healthIssue, null);
+});
+
+test('repeated cloud fallback supersedes pending local success even between health reports', async t => {
+  const value = await fixture(t, true), pending = deferred<void>();
+  value.submit(async frame => {if (frame.monotonicMs === 400) await pending.promise;});
+  const unavailable = async () => {throw new Error('local unavailable');};
+  value.infer(unavailable);
+  await value.send(200);
+  const writes = value.stateWrites.mock.callCount();
+  value.infer(async () => []);
+  await value.send(400);
+  value.infer(unavailable);
+  await value.send(600);
+  pending.resolve(); await settle();
+  assert.equal(value.current()?.state, 'degraded');
+  assert.equal(value.current()?.healthIssue, 'inference_failed');
+  assert.equal(value.current()?.cloudFallbackActive, true);
+  assert.equal(value.stateWrites.mock.callCount(), writes);
+  value.infer(async () => []);
+  await value.send(800);
+  assert.equal(value.current()?.state, 'online');
+  assert.equal(value.current()?.healthIssue, null);
+});
+
+test('a stalled processor reports a dropped frame until a later frame reaches the core', async t => {
+  const value = await fixture(t);
+  const pending = deferred<void>();
+  value.submit(async frame => {if (frame.monotonicMs === 200) await pending.promise;});
+  for (const ms of [200, 400, 600, 800, 1000]) await value.send(ms);
+  assert.equal(value.current()?.healthIssue, 'processing_busy');
+  pending.resolve();
+  await settle();
+  assert.equal(value.current()?.healthIssue, null);
+});
+
+for (const [error, issue, state] of [
+  [new Error('stream failed'), 'stream_failed', 'degraded'],
+  [new CameraAuthenticationError(), 'authentication_failed', 'auth_error'],
+] as const) {
+  test(`${issue} survives the idle watchdog until another connection attempt`, async t => {
+    const value = await fixture(t);
+    await value.send(200);
+    await value.failDecoder(error);
+    assert.equal(value.current()?.healthIssue, issue);
+    await value.advance(5000);
+    assert.equal(value.current()?.state, state);
+    assert.equal(value.current()?.healthIssue, issue);
+  });
+}
+
+test('missing local credentials on reconnect prompt rebinding before any stream attempt', async t => {
+  const value = await fixture(t);
+  const camera = value.current();
+  assert.ok(camera);
+  value.supervisor.stopCamera('home', 'camera');
+  t.mock.method(value.secrets, 'get', async () => {throw new Error('Cannot read private credential file.');});
+  value.supervisor.startCamera(camera);
+  await settle();
+  assert.equal(value.current()?.healthIssue, 'source_unbound');
+  assert.doesNotMatch(value.current()?.diagnostic ?? '', /private credential/);
+  assert.equal(value.calls(), 0);
+});
+
+test('a calibration lost during processing is reported separately from a stream failure', async t => {
+  const value = await fixture(t);
+  value.loseCalibration();
+  await value.send(200);
+  assert.equal(value.current()?.healthIssue, 'calibration_missing');
+});
+
+test('cloud processing failure clears active fallback and reports its own cause', async t => {
+  const value = await fixture(t, true);
+  value.infer(async () => {throw new Error('local unavailable');});
+  t.mock.method(value.cloudInference, 'infer', async () => {throw new Error('worker unavailable');});
+  await value.send(200);
+  assert.equal(value.current()?.healthIssue, 'cloud_failed');
   assert.equal(value.current()?.cloudFallbackActive, false);
 });
 
@@ -163,6 +250,7 @@ test('silence marks a stalled decoder offline without inventing a frame time', a
   assert.equal(value.current()?.state, 'online');
   await value.advance(3_200);
   assert.equal(value.current()?.state, 'offline');
+  assert.equal(value.current()?.healthIssue, 'no_frames');
   assert.equal(value.current()?.lastFrameAt, lastFrame);
   assert.equal(value.current()?.cloudFallbackActive, false);
   assert.equal(frames.at(-1)?.coverage, 'missing');

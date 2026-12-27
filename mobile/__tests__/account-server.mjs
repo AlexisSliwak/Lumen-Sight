@@ -22,14 +22,17 @@ try {
   if (created.statusCode !== 201) throw new Error('Could not create the test property.');
   process.on('message', async request => {
     if (request.kind === 'observation') {
-      // Advance only the in-memory controller report, out of sight of the HTTP-only phone.
+      // Keep the reported hall and its published policy consistent as the controller changes.
       await repository.mutate(state => {
         state.homes = state.homes.map(home => ({
           ...home,
           summary: {...home.summary, worldRevision: request.worldRevision, eventSequence: home.summary.eventSequence + 1},
-          edge: {...home.edge, id: 'test-edge', state: 'offline'},
+          edge: {...home.edge, id: request.edgeId, state: 'offline'},
+          worldConfiguration: {...home.worldConfiguration, sections: [{
+            id:'hall', name:'Hall', coverage:'blind', confirmed:true, occupancyPolicy:'infer_from_portals',
+          }]},
           occupancy: [{homeId: home.summary.id, sectionId: 'hall', name: 'Hall', kind: 'indoor', classification: 'indoor',
-            count: request.count, confidence: 'confirmed', inferredOccupancyEnabled: false, updatedAt: '2026-01-01T00:00:00Z'}],
+            coverage:'blind', count: request.count, confidence: 'confirmed', inferredOccupancyEnabled: true, updatedAt: '2026-01-01T00:00:00Z'}],
         }));
       });
       process.send({observed: true});

@@ -674,7 +674,7 @@ test('an idle viewer expires health and lease independently, without inventing a
   const updated: RuntimeSnapshot = {
     ...fresh, lifecycleStatus: 'queued', appliedLifecycle: 'active', appliedConfigRevision: 1,
     edge: {...fresh.edge, leaseExpiresAt: new Date(now + 70_000).toISOString()},
-    cameras: fresh.cameras.map(camera => ({...camera, lastFrameAt: null,
+    cameras: fresh.cameras.map(camera => ({...camera, lastFrameAt: null, state: 'degraded', healthIssue: 'inference_failed',
       eyeCalibrated: true, cloudInferenceEnabled: true, cloudInferenceActive: true,
       lastHealthAt: new Date(now).toISOString()})),
     lights: fresh.lights.map(light => ({...light, managed: true, entityId: 'light.rebound'})),
@@ -687,11 +687,16 @@ test('an idle viewer expires health and lease independently, without inventing a
   assert.equal(first.cameras[0]?.lastFrameAt, null);
   assert.equal(first.cameras[0]?.eyeCalibrated, true);
   assert.equal(first.cameras[0]?.cloudInferenceActive, true);
+  assert.equal(first.cameras[0]?.healthIssue, 'inference_failed');
+  const match = liveGroups(first, true, 'inference entry').rows[0]?.readings[0];
+  assert.equal(match?.issue, 'Local inference failed');
+  assert.equal(match?.open?.target, 'camera-1');
   assert.equal(first.lights[0]?.entityId, 'light.rebound');
   t.mock.timers.tick(59_999);
   assert.equal(snapshots.length, 1);
   t.mock.timers.tick(1);
   assert.equal(snapshots.at(-1)?.cameras[0]?.cloudInferenceActive, null);
+  assert.equal(snapshots.at(-1)?.cameras[0]?.healthIssue, 'inference_failed', 'last report survives expiry');
   assert.equal(snapshots.at(-1)?.edge.state, 'online');
   t.mock.timers.tick(10_000);
   assert.equal(snapshots.at(-1)?.edge.state, 'offline');

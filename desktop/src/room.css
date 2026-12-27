@@ -182,6 +182,14 @@ nav { grid-area: 2 / 1 / -1; display: flex; flex-direction: column; gap: 14px; b
 .selectors { border-top: 1px solid var(--line); padding-top: 15px; gap: 14px; }
 .selectors label { flex: 1; }
 .selectors select { font-size: 12px; min-height: 35px; height: 35px; padding: 7px 10px; }
+.related { margin-top: -7px; gap: 14px; }
+.related button.plain { justify-content: start; flex: 1; min-width: max-content; font-size: 12px; }
+.related-readings .results { display: flex; flex-direction: column; }
+.related-readings .results button { flex: none; }
+.related-readings strong,.calling-zone { overflow-wrap: anywhere; }
+.related-readings button strong { color: var(--soft); font-weight: 500; font-size: 12px; text-transform: capitalize; }
+.related-readings button small { line-height: 1.6; }
+.inspector button.calling-zone { display: flex; font-size: 12px; max-width: 100%; }
 .inspector,.detail,.provider,.preflight,.edge-summary,.guide-row { display: flex; flex-direction: column; gap: 16px; }
 .inspector { min-width: 0; padding: 20px; gap: 12px; }
 .inspector h2 { font-size: 18px; }
@@ -286,13 +294,24 @@ dialog.wide { width: min(980px,94vw); }
 .dialog-title { top: 0; }
 .dialog-end { bottom: 0; }
 .fields,.palette { display: grid; gap: 16px; padding: 23px 26px; }
+.assignment-fields { display: grid; gap: inherit; border: 0; padding: 0; margin: 0; min-width: 0; }
 .fields p { font-size: 13px; }
+.count-editor { display: grid; gap: 8px; }
+.count-editor .row { flex-wrap: wrap; }
+.count-editor input { flex: 1 1 90px; min-width: 80px; text-align: center; font-variant-numeric: tabular-nums; }
 .toggle { display: flex; gap: 10px; align-items: center; }
 .zone-options { max-height: min(33vh,320px); overflow-y: auto; border-block: 1px solid var(--line); padding: 6px 0; }
 .zone-options .toggle { padding: 8px; cursor: pointer; border-radius: 7px; }
 .zone-options .toggle:hover { background: #22312e; }
 .zone-options .toggle:has(:checked) { color: var(--mint); }
 .zone-options input { flex-shrink: 0; }
+.assignment-review,.control-review { border: 1px solid var(--line); border-radius: 9px; background: var(--rail); padding: 10px 12px; }
+.control-review { font-size: 13px; overflow-wrap: anywhere; }
+.assignment-review { display: flex; align-items: start; gap: 10px; }
+.assignment-review details { flex: 1; min-width: 0; }
+.assignment-review summary { min-height: 26px; gap: 6px; }
+.assignment-review small,.control-review small { margin-top: 5px; }
+.assignment-review button.plain { font-size: 12px; }
 .entry { position: relative; }
 .entry:has(button) input { padding-right: 42px; }
 .entry button { position: absolute; right: 5px; top: 4px; }
@@ -308,6 +327,11 @@ dialog.wide { width: min(980px,94vw); }
 .alignment { display: contents; }
 .marker-entry { min-width: 0; }
 .marker-entry textarea { margin-block: 7px; }
+.marker-tools { margin-top: 8px; gap: 8px; }
+.marker-tools select { flex: 1; min-height: 32px; padding: 5px; font-size: 12px; }
+.marker-tools button { flex-shrink: 0; min-height: 32px; font-size: 12px; }
+.marker-tools .repick { padding: 5px 7px; }
+.sensor-frame.picking { outline: 2px solid var(--gold); }
 .wide .fields { grid-template-columns: minmax(0,1.34fr) minmax(0,1fr); align-items: start; gap: 15px 22px; }
 .wide .fields>p,.wide .fields>small { grid-column: 1/-1; }
 .wide .dialog-title,.wide .dialog-end { padding-block: 11px; }

@@ -419,7 +419,6 @@ private:
     double pendingLookY_{};
     int viewportWidth_{1280};
     int viewportHeight_{720};
-    std::uint64_t nextObjectId_{1};
     std::uint64_t nextFrameVersion_{1};
     std::optional<EditorSceneFrame> cachedFrame_;
     std::shared_ptr<const SpatialWorld> renderedWorld_;
@@ -454,7 +453,6 @@ private:
                                     WorldProjectVersion* version);
     [[nodiscard]] std::pair<Vec3, Vec3> viewportRay(
         EditorPoint viewportPoint) const;
-    [[nodiscard]] std::string nextObjectName(const std::string& prefix);
     void placePrimitive(const Vec3& point);
     void placeComponent(const Vec3& point);
     void appendPathPoint(const Vec3& point);

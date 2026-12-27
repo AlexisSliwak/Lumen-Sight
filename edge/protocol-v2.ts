@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {cameraIssue} from './generated/camera-health.js';
 import {
   CameraConnectionState,
   EdgeEnvelope,
@@ -63,6 +64,7 @@ function connection(value: EdgeCamera['state']): CameraConnectionState {
 
 /** Legacy JSON uses the same allowlist as binary camera telemetry. */
 export function cameraTelemetry(value: EdgeCamera) {
+  const healthIssue = cameraIssue(value.healthIssue);
   return {
     homeId: value.homeId,
     id: value.id,
@@ -74,6 +76,7 @@ export function cameraTelemetry(value: EdgeCamera) {
     cloudFallbackActive: value.cloudFallbackActive,
     observedAt: value.observedAt,
     lastFrameAt: value.lastFrameAt ?? 0,
+    ...(healthIssue ? {healthIssue} : {}),
     ...(value.reprojectionErrorPixels === undefined ? {} : {reprojectionErrorPixels: value.reprojectionErrorPixels}),
   };
 }
@@ -86,11 +89,14 @@ export function publicEventPayload(kind: string, payload: string): unknown {
   if (!source) return {};
   const fields = ['homeId', 'cameraId', 'id', 'name', 'state', 'calibrated', 'eyeCalibrated', 'cloudFallbackAllowed',
     'cloudFallbackActive', 'lastFrameAt', 'observedAt', 'reprojectionErrorPixels', 'allowed'];
-  return Object.fromEntries(fields.flatMap(key => {
+  const telemetry = Object.fromEntries(fields.flatMap(key => {
     const field = source[key];
     return typeof field === 'string' || typeof field === 'number' || typeof field === 'boolean'
       ? [[key, field]] : [];
   }));
+  const issue = cameraIssue(source.healthIssue);
+  if (issue) telemetry.healthIssue = issue;
+  return telemetry;
 }
 
 function camera(value: EdgeCamera): CameraStatus {
@@ -105,7 +111,7 @@ function camera(value: EdgeCamera): CameraStatus {
     cloudInferenceActive: value.cloudFallbackActive,
     observedAtUnixMs: value.observedAt,
     lastFrameAtUnixMs: value.lastFrameAt ?? 0,
-    diagnostic: '',
+    diagnostic: cameraIssue(value.healthIssue) ?? '',
   };
 }
 

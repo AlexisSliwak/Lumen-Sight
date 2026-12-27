@@ -196,9 +196,11 @@ export function SettingsPanel({settings, updateOnly, mappingBusy}: {
         <Text style={styles.label}>Connect to your property</Text>
         <Text style={styles.note}>Sign out before changing the HTTPS coordinator. Verify the address with your Owner and sign in with an authenticator or recovery code.</Text>
         <Text style={styles.label}>A light stays off</Text>
-        <Text style={styles.note}>Check reported state and manual overrides first. Ask an Owner to confirm the fixture, zone, unobstructed eye path and camera calibration. Shadow mode never switches a light.</Text>
+        <Text style={styles.note}>Check reported state and manual overrides first. In Home → Zone activity, find the zone and review its linked lights. Ask an Owner to check the sightline and camera calibration. Shadow mode never switches a light.</Text>
+        <Text style={styles.label}>A camera needs attention</Text>
+        <Text style={styles.note}>Open the warning on Home or select Cameras. Check the last reported issue, suggested next step and last frame time.</Text>
         <Text style={styles.label}>Connection lost</Text>
-        <Text style={styles.note}>Check your network, then refresh the property. Local automation can continue. Confirm reported state before retrying a command. Keep unfinished mapping passes on this phone until acknowledged.</Text>
+        <Text style={styles.note}>Check your network, then refresh the property. Local automation can continue. Confirm reported state before retrying a command. On Map, check the last upload attempt for each pass. Keep saved passes until you know the result.</Text>
       </>}
       <Text style={styles.note}>Review your report on GitHub before submitting. Include no access codes, images or property details. For a private installation, contact its Owner.</Text>
       <Button title="Share support template" tone="quiet" onPress={() => {

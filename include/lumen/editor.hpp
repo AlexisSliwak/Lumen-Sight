@@ -174,7 +174,13 @@ public:
     void eraseVoxel(const Vec3& point);
     void eraseVoxel(const VoxelKey& key);
     void paintVoxel(const VoxelKey& key, SemanticClass semantic);
+    [[nodiscard]] std::string nextObjectName(const std::string& prefix);
     void placeComponent(SpatialEntity component);
+    static constexpr int kMaxCopies = 32;
+    [[nodiscard]] bool canDuplicateObject(const std::string& id) const;
+    [[nodiscard]] bool canDuplicateSelection() const;
+    [[nodiscard]] static bool validCopySpacing(int copies, const Vec3& step);
+    void duplicateSelection(int copies, const Vec3& step);
     void updateEntityMesh(const std::string& id, const EditorMesh& mesh);
     void extrudeEntityFace(
         const std::string& id,
@@ -188,6 +194,7 @@ public:
     void setCameraFov(double horizontalFovDegrees);
     void setObjectHidden(std::string id, bool hidden);
     void setCollectionHidden(std::string collection, bool hidden);
+    void showOnlySelection();
     void showAllHidden();
     void setObjectCollection(const std::string& id, const std::string& collection);
     void setPersonPath(const std::string& id, PersonPath path);
@@ -238,6 +245,7 @@ private:
     EditorStatus status_;
     std::map<std::string, std::string> keyBindings_;
     std::uint64_t nextTransaction_{1};
+    std::uint64_t nextObjectId_{1};
 
     struct StoredSnapSelection {
         std::set<EditorVertexRef> vertices;
@@ -310,6 +318,8 @@ private:
 [[nodiscard]] EditorMesh primitiveMesh(EditorPrimitive primitive, const Aabb& bounds);
 [[nodiscard]] Aabb boundsForVertices(const std::vector<Vec3>& vertices);
 [[nodiscard]] SpatialWorld defaultEditorHome();
+[[nodiscard]] bool editorObjectIdShared(
+    const SpatialWorld& world, const std::string& id);
 [[nodiscard]] bool editorObjectHidden(
     const SpatialWorld& world, const std::string& id);
 [[nodiscard]] std::string editorObjectCollection(

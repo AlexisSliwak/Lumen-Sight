@@ -1,6 +1,13 @@
 .services-page .notice .row { margin-top: 12px; }
 .services-page .provider strong { font-size: 13px; color: var(--soft); }
-.service-inventory { display: grid; gap: 13px; }
+.service-inventory { display: grid; grid-template-columns: minmax(0, 1fr); gap: 13px; scroll-margin-top: 16px; }
+.service-checks { border-left: 3px solid var(--mint); padding: 3px 0 3px 15px; }
+.service-checks[data-step=review] { border-color: var(--gold); }
+.service-checks[data-step=refresh] { border-color: var(--muted); }
+.service-checks > .grow { flex-basis: 275px; }
+.service-checks > .row { margin-top: 10px; }
+.service-checks small { margin-top: 5px; }
+.service-checks button { font-size: 12px; }
 .service-inventory .search { flex-basis: 210px; }
 .service-inventory .search input { padding-inline: 0; }
 .service-inventory button[aria-pressed=true] { color: var(--gold); background: #382f22; border-color: #755f40; }

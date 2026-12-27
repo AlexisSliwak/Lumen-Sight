@@ -83,13 +83,18 @@ over stale state.
 
 Interactive clients send `expected_world_revision` alongside
 `expected_config_revision` when activating. For an occupancy `clear` or
-`reconcile`, they send `expected_world_revision` and `expected_count`
-from the review. The latter is the count the operator saw, distinct from
-the new `count` requested by `reconcile`. These additional fields are
-optional for older clients. Each supplied value must be a nonnegative
-safe integer. The coordinator rejects malformed evidence with 400 and
-changed evidence with `409 revision_conflict` before queuing any action.
-It forwards the supplied evidence in the edge command. Before first
+`reconcile`, they send `expected_world_revision`, `expected_count` and
+the paired controller's `expected_edge_id` when known. The previous count
+is distinct from the new `count` requested by `reconcile` (0 to 10,000).
+Older clients can omit the review fields. Revisions and counts are
+nonnegative safe integers. The controller ID must be a nonblank string.
+In one transaction the coordinator checks the evidence and queues the
+command for the reviewed controller. Malformed evidence returns 400,
+changed evidence returns `409 revision_conflict` and an ineligible section
+returns `422 invalid_occupancy`. Published sections must be confirmed,
+blind and configured for portal inference.
+
+The edge command carries the supplied world and count evidence. Before first
 application the controller compares the installed world and, for a count
 correction, the latest local section reading. A missing reading cannot
 confirm a reviewed zero. A conflict at delivery leaves the action unapplied.
@@ -97,11 +102,13 @@ An authorized retry of an accepted request with the same key and body still
 returns the original receipt. Only a controller report confirms the outcome.
 
 Manual light commands (`POST …/set`, `POST …/resume-auto` and `PATCH …/mode`)
-also accept `expected_config_revision`. Clients that ask an operator to review
-a fixture send the revision shown at confirmation. An invalid revision returns
-428. A stale revision returns 409 without changing the light or queuing a
-command. Refresh and confirm again before retrying. Older operational clients
-may omit the field. A mode change advances the event sequence only.
+accept `expected_config_revision` and `expected_override_mode`. Interactive
+clients send both the configuration revision and the **previous** mode shown
+at confirmation. A mode change advances only the event sequence. The coordinator
+checks both values in the same transaction as the command, after checking
+for an accepted retry. A mismatch returns `409 revision_conflict` and leaves
+the light and any queued command unchanged. An invalid revision returns 428
+and an invalid reviewed mode returns 400. Older clients may omit these fields.
 
 A newer manual mode replaces a provably unsent mode for the same fixture,
 home, writer and configuration. The coordinator records the start of delivery
@@ -140,8 +147,9 @@ protected session storage before sending. The pending set holds up to 32
 entries indexed by a digest of the operation, scope and normalized input.
 A lost or malformed response keeps the ID available across restarts. Retry
 with the same details in the same session to recover the original receipt.
-The reviewed world revision and previous count are part of a correction's
-identity. Confirmation retires earlier pending reviews for that section
+The controller ID, reviewed world revision, previous count and requested
+count are part of a correction's identity. Confirmation retires earlier
+pending reviews for that section
 without discarding newer requests or corrections for other sections.
 If local cleanup fails after acceptance, clients show a separate warning.
 The source CLI keeps the receipt on stdout and writes that warning to stderr.
@@ -421,11 +429,14 @@ never receives either local request.
 `GET /api/v2/homes/{home_id}/lights/candidates` from that bound edge. It
 returns sanitized entity ID, name, reported state, connectivity, and
 observation time plus a five-minute Ed25519 selection attestation and never
-creates a fixture. The desktop service hides the attestation from ordinary output and
-passes it only when `lights add` names that exact entity. The control plane
-checks the signature against the active edge, home, entity, state, and expiry
-before creating an unassigned, unmanaged fixture. Home creation rejects
-non-empty `initial_lights`.
+creates a fixture. The desktop service keeps the signed choices private.
+On confirmation it sends the original `candidate_attestation` with the
+reviewed `expected_edge_id` and `expected_config_revision`. A changed
+controller or configuration returns `409 revision_conflict`. Reopen the
+picker after a change or expiry. The source-only `lights add` command fetches
+a selection for the explicit entity. The coordinator checks the signature,
+active edge, home, entity, state and expiry before creating an unassigned,
+unmanaged fixture. Home creation rejects non-empty `initial_lights`.
 
 Zone assignment is not satisfied by a nonempty string. The control plane and
 edge read the checksummed `managed.lmc` records from the active schema-v3
@@ -456,6 +467,14 @@ when the controller has already committed the fit. The controller preserves
 that fit only if the local source fingerprint and calibration ID still match
 and the reprojection checks pass. Pending status alone cannot calibrate a
 camera. An explicit uncalibrated update outside that window clears the fit.
+
+An unhealthy camera can report an optional `health_issue` in JSON. Binary
+frames use the existing `CameraStatus.diagnostic` field for the same code.
+The [shared code list](../shared/camera-health.ts) covers binding, sign-in,
+stream, calibration and processing failures. The edge filters replayed
+events too. Consumers ignore unknown codes and issues on healthy reports.
+Decoder text, stream URLs and credentials stay out of this field. A health
+code does not establish whether cloud processing is active.
 
 Stdin is one bounded JSON object containing `source_address` and optional
 `username`, `password`, and `profile_token`. It goes directly to

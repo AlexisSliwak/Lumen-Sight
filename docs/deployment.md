@@ -257,8 +257,10 @@ creating another household. Existing verified users choose **Sign in**.
 
 Studio’s **Account → Account details** and the phone’s **Settings → Load
 account details** show the signed-in user’s households. **Active sessions**
-shows sign-in time, expiry and the client type supplied at sign-in. Revoke
-unrecognized sessions. **Export personal data** creates a sensitive JSON
+shows the current device first, then other sign-ins from newest to oldest.
+Compare the sign-in time, expiry and client type before revoking a session.
+The client reports its own type. Entry numbers distinguish rows within the
+current review. **Export personal data** creates a sensitive JSON
 copy. Store it outside shared or synchronized folders unless you intend
 to share it. Use the model editor for a portable property layout.
 
@@ -480,7 +482,8 @@ The underlying authenticated route is
 the desktop pairing form.
 
 The resulting capture-only phone session expires after 30 days. In Studio,
-use **Controller → Paired phones**. Match **Map → Local pairing → Device
+use **Controller → Paired phones**. Active grants appear first. A single
+fingerprint can have several grants. Match **Map → Local pairing → Device
 fingerprint** on the phone and revoke every matching active session in
 each property. This is separate from ending the phone’s coordinator sign-in.
 **Forget local pairing** on the phone removes the selected local credential
@@ -538,7 +541,13 @@ with bounded exponential backoff; authentication rejection stops retries until
 the Owner replaces the local credential. A Home Assistant disconnect leaves
 reported state unknown/unavailable and triggers bounded reconnect/reconcile.
 
-Use **Lights → Choose Home Assistant lights**. Review the entity, display name and reported state, then choose **Add fixture** for each intended device. The desktop service obtains a fresh attestation for that candidate. The control plane verifies it before adding the fixture.
+Use **Lights → Choose Home Assistant lights**. Review the entity, display
+name and reported state, then choose **Add fixture** for each intended device.
+The coordinator checks the original signed selection, controller and
+configuration. If the five-minute selection expires or the controller changes,
+reopen the list and review the device again. **Choose another light** requests
+a fresh list. **Manage fixture** opens an existing fixture, including the one
+just added.
 
 ### Owner review and optimistic policy changes
 

@@ -77,7 +77,7 @@ export interface Dashboard {
   operate(provider: Provider, identity: string, component: string, revision: string, operation: Operation): Promise<ServiceList>;
   connectRailway(token: string): Promise<ServiceList>;
   forgetRailway(): Promise<void>;
-  setupEdge(home: string, pairingCode: string, endpoint: string): Promise<void>;
+  setupEdge(home: string, pairingCode: string, endpoint: string, expiresAtMs?: number): Promise<void>;
   rebind(home: string): Promise<void>;
   open(tool: 'study' | 'editor' | 'guide' | 'railway'): Promise<void>;
 }

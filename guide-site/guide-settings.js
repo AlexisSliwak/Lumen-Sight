@@ -1,4 +1,4 @@
-import {archiveFormat, defaults, findUpdate, maximumArchiveBytes, parseArchive, parseBuild, project} from "./guide-state.js";
+import {archiveFormat, defaults, findUpdate, maximumArchiveBytes, parseArchive, parseBuild, parseProfile, project, replaceProgress} from "./guide-state.js";
 
 const key = "lumensight-guide-profile-v1";
 const name = channel => channel === "nightly" ? "Nightly" : "Stable";
@@ -15,38 +15,73 @@ export function mountSettings(routes, progress) {
   let answered = false;
   let dismissed = "";
   let previous;
+  let storedProfile;
+  let unsaved = false;
   let offered;
   let request;
   let timer;
 
   function archive() {
-    return {format: archiveFormat, route: progress.route(), preferences,
+    return {format: archiveFormat, ...progress.snapshot(), preferences,
       progress: Object.fromEntries(routes.map(r => [r.id, [...r.completed]]))};
   }
+  const emptyProgress = () => Object.fromEntries(routes.map(r => [r.id, []]));
+  const parse = text => parseArchive(text, routes, progress.destinations);
+  function warn(reason) {
+    warning.textContent = reason + " Export progress in Guide settings before reloading or closing this tab.";
+    warning.hidden = false;
+  }
+  function conflict() {
+    storedProfile = undefined;
+    warn("Saved progress changed in another tab. Your edits are only in this tab.");
+  }
   function save() {
+    unsaved = true;
+    if (storedProfile === undefined) return;
     try {
-      localStorage.setItem(key, JSON.stringify({archive: archive(), answered, dismissed, previous}));
+      // A storage event may still be queued when we retry a failed write.
+      if (localStorage.getItem(key) !== storedProfile) return conflict();
+      const next = JSON.stringify({archive: archive(), answered, dismissed, previous});
+      localStorage.setItem(key, next);
+      storedProfile = next;
+      unsaved = false;
       warning.hidden = true;
-    } catch { warning.hidden = false; }
+    } catch { warn("Browser storage is unavailable."); }
   }
   function apply(data) {
     for (const route of routes) route.completed = new Set(data.progress[route.id]);
     preferences = data.preferences;
-    progress.restore(data.route);
+    progress.restore(data);
   }
-  function restore(raw) {
-    const stored = JSON.parse(raw);
-    const saved = parseArchive(JSON.stringify(stored.archive), routes);
-    answered = stored.answered === true;
-    if (!answered) saved.preferences.automatic = false;
-    dismissed = typeof stored.dismissed === "string" ? stored.dismissed : "";
-    previous = stored.previous ? parseArchive(JSON.stringify(stored.previous), routes) : undefined;
-    apply(saved);
+  function load(initial = false) {
+    try {
+      const raw = localStorage.getItem(key);
+      // Only the first load can fall back to legacy checklist storage.
+      if (initial && raw === null) {
+        storedProfile = null;
+        return;
+      }
+      const profile = raw === null ? {
+        answered: false, dismissed: "",
+        archive: {preferences: {...defaults}, route: "", step: "", saved: [], progress: emptyProgress()},
+      } : parseProfile(raw, routes, progress.destinations);
+      if (unsaved) {
+        // Keep this tab's draft separate, but honor an opt-out in another tab.
+        if (!profile.archive.preferences.automatic) preferences = {...preferences, automatic: false};
+        return conflict();
+      }
+      ({answered, dismissed, previous} = profile);
+      apply(profile.archive);
+      storedProfile = raw;
+      warning.hidden = true;
+    } catch {
+      storedProfile = undefined;
+      preferences = {...preferences, automatic: false};
+      answered = false;
+      warn("This guide couldn’t read your saved progress. Changes are only in this tab.");
+    }
   }
-  try {
-    const local = localStorage.getItem(key);
-    if (local) restore(local);
-  } catch { warning.hidden = false; }
+  load(true);
 
   function render() {
     const {channel, automatic, alerts} = preferences;
@@ -59,7 +94,8 @@ export function mountSettings(routes, progress) {
     $("[data-cancel-check]").hidden = !request;
     $("[data-undo]").hidden = !previous;
     $("[data-count]").textContent = routes.reduce((sum, r) => sum + r.completed.size, 0) + " of " +
-      routes.reduce((sum, r) => sum + r.steps.length, 0) + " steps complete on this device.";
+      routes.reduce((sum, r) => sum + r.steps.length, 0) +
+      (warning.hidden ? " steps complete on this device." : " steps complete in this tab. Export progress before closing it.");
     $(".guide-offer").hidden = !offered;
     if (offered) {
       $("[data-offer-title]").textContent = "What’s new in " + name(channel) + " v" + offered.version;
@@ -137,7 +173,7 @@ export function mountSettings(routes, progress) {
     message.textContent = "";
     render();
     dialog.showModal();
-    $(".settings-content").scrollTop = 0;
+    dialog.querySelector(".settings-content").scrollTop = 0;
     if (review) $(".guide-offer").scrollIntoView({block: "nearest"});
   }
   $("[data-running]").textContent = "LumenSight Guide v" + running.version + " · " + name(running.channel);
@@ -159,10 +195,10 @@ export function mountSettings(routes, progress) {
   $("[data-later]").onclick = () => { dismiss(); dialog.close(); };
 
   function replace(data, result) {
-    previous = archive();
+    const replacement = replaceProgress(archive(), data);
+    previous = replacement.previous;
     if (preferences.channel !== data.preferences.channel) dismissed = "";
-    // A backup must never enroll this browser in automatic checks.
-    apply({...data, preferences: {...data.preferences, automatic: preferences.automatic}});
+    apply(replacement.next);
     save();
     if (previous.preferences.channel !== preferences.channel) schedule();
     else render();
@@ -185,9 +221,11 @@ export function mountSettings(routes, progress) {
     message.textContent = "Reading progress…";
     try {
       if (file.size > maximumArchiveBytes) throw new Error();
-      const data = parseArchive(await file.text(), routes);
+      const data = parse(await file.text());
       if (!dialog.open) return;
-      if (!confirm("Replace your four checklists, release channel and alerts? This browser keeps its update permission.")) {
+      const instructions = data.saved ? "Saved instructions will also be replaced." : "Your saved instructions will stay here.";
+      if (!confirm("Replace your four checklists, last setup step, release channel and alerts? " +
+          instructions + " This browser keeps its update permission.")) {
         message.textContent = "Import canceled.";
         return;
       }
@@ -195,12 +233,13 @@ export function mountSettings(routes, progress) {
     } catch { message.textContent = "This file couldn’t be imported. Choose an unmodified guide export. Your progress is unchanged."; }
   };
   $("[data-clear]").onclick = () => {
-    if (confirm("Clear the progress for all four setups in this browser?")) {
-      replace({...archive(), progress: Object.fromEntries(routes.map(r => [r.id, []]))}, "Progress cleared.");
+    if (confirm("Clear all four checklists and the last setup step? Your saved instructions will stay here.")) {
+      replace({...archive(), step: "", saved: undefined, progress: emptyProgress()},
+        "Progress cleared. Saved instructions are unchanged.");
     }
   };
   $("[data-undo]").onclick = () => {
-    if (previous) replace(previous, "Previous checklists and preferences restored.");
+    if (previous) replace(previous, "Previous progress and preferences restored.");
   };
   $("[data-defaults]").onclick = () => {
     if (confirm("Restore Stable and update alerts, and turn off automatic checks? All setup progress stays on this device.")) {
@@ -219,13 +258,7 @@ export function mountSettings(routes, progress) {
   window.addEventListener("storage", event => {
     if (event.key !== key && event.key !== null) return;
     const before = preferences;
-    try {
-      if (!event.newValue) throw new Error();
-      restore(event.newValue);
-    } catch {
-      preferences = {...defaults};
-      answered = false;
-    }
+    load();
     if (before.automatic !== preferences.automatic || before.channel !== preferences.channel) schedule();
     else render();
   });

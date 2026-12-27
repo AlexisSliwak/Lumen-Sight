@@ -138,7 +138,7 @@ async function property(t: TestContext, active = false) {
       edge: {state: string; lease_expires_at: string | null};
       zones: {id: string; active: boolean}[];
       occupancy: {section_id: string; count: number}[];
-      cameras: Array<{calibrated: boolean; eye_calibrated: boolean | null;
+      cameras: Array<{calibrated: boolean; eye_calibrated: boolean | null; health_issue?: string | null;
         calibration_status: string; calibration_error: string | null;
         cloud_inference_active: boolean | null; cloud_inference_enabled: boolean; state: string;
         last_health_at: string | null; last_frame_at: string | null; reprojection_error: number | null}>;
@@ -225,7 +225,7 @@ test('activation binds the reviewed world even when configuration has not change
   assert.equal((await f.read()).lifecycle, 'shadow');
 });
 
-test('occupancy writes check the reviewed count and world atomically and preserve accepted retries', async t => {
+test('occupancy writes check the reviewed controller, count and world atomically and preserve accepted retries', async t => {
   const f = await property(t);
   const report = (count: number) => f.repository.mutate(state => {
     state.homes = state.homes.map(home => ({...home, ...new EdgeTelemetry(home).replace({
@@ -234,16 +234,17 @@ test('occupancy writes check the reviewed count and world atomically and preserv
   });
   await report(2);
   const before = await f.read();
-  const review = {expected_world_revision: before.world_revision, expected_count: 2};
+  const review = {expected_edge_id: writer.id, expected_world_revision: before.world_revision, expected_count: 2};
   for (const action of ['clear', 'reconcile']) {
     const path = '/occupancy/entry/' + action;
     const intent = action === 'clear' ? review : {...review, count: 1};
-    for (const change of [{expected_count: 0}, {expected_world_revision: 1}]) {
+    for (const change of [{expected_count: 0}, {expected_world_revision: 1}, {expected_edge_id: 'replacement'}]) {
       const stale = await f.post(path, {...intent, ...change});
       assert.equal(stale.statusCode, 409);
       assert.equal(stale.json<{error: {code: string}}>().error.code, 'revision_conflict');
     }
-    for (const change of [{expected_count: -1}, {expected_count: null}, {expected_world_revision: 0.5}]) {
+    for (const change of [{expected_count: -1}, {expected_count: null}, {expected_world_revision: 0.5},
+      {expected_edge_id: null}, {expected_edge_id: '  '}, {expected_edge_id: 1}]) {
       assert.equal((await f.post(path, {...intent, ...change})).statusCode, 400);
     }
   }
@@ -267,6 +268,63 @@ test('occupancy writes check the reviewed count and world atomically and preserv
       section_id: 'entry', count, expected_world_revision: before.world_revision, expected_count,
     });
     edge.respond(command, true, before.config_revision, {completed: true});
+  }
+});
+
+test('a delayed correction cannot follow a controller handoff at the same world and count', async t => {
+  const f = await property(t);
+  await f.repository.mutate(state => {
+    state.homes = state.homes.map(home => ({...home, ...new EdgeTelemetry(home).replace({
+      occupancy: [{sectionId:'entry',kind:'indoor',count:2,confidence:'confirmed'}],
+    })}));
+  });
+  const before = await f.read();
+  const review = {expected_edge_id: writer.id, expected_world_revision: before.world_revision, expected_count: 2, count: 4};
+  const path = '/occupancy/entry/reconcile';
+  const accepted = await f.post(path, review, 'accepted-before-handoff');
+  assert.equal(accepted.statusCode, 202);
+  await f.repository.mutate(state => {
+    state.homes = state.homes.map(home => ({...home, edge: {...home.edge, id: 'replacement'},
+      summary: {...home.summary, configRevision: home.summary.configRevision + 2}}));
+  });
+  const replay = await f.post(path, review, 'accepted-before-handoff');
+  assert.equal(replay.headers['idempotency-replayed'], 'true');
+  assert.deepEqual(replay.json(), accepted.json());
+  const delayed = await f.post(path, review, 'delayed-until-handoff');
+  assert.equal(delayed.statusCode, 409);
+  assert.equal(delayed.json<{error:{code:string}}>().error.code, 'revision_conflict');
+  assert.deepEqual(f.repository.read(state => state.edgeCommands.map(item => item.edgeId)), [writer.id]);
+  const renewed = await f.post(path, {...review, expected_edge_id: 'replacement'});
+  assert.equal(renewed.statusCode, 202);
+  assert.deepEqual(f.repository.read(state => state.edgeCommands.map(item => item.edgeId)), [writer.id, 'replacement']);
+});
+
+test('count corrections reject unsupported readings and unconfirmed published sections before queuing', async t => {
+  const f = await property(t);
+  for (const [coverage, inferred, confirmed] of [
+    ['covered', true, true], ['partial', false, true], ['blind', false, true], ['blind', true, false], ['blind', true, true],
+  ] as const) {
+    await f.repository.mutate(state => {
+      const home = state.homes[0];
+      const world = home?.worldConfiguration;
+      assert.ok(home && world);
+      const adjusted = {...home, summary: {...home.summary, worldRevision: 1},
+        worldConfiguration: {...world, sections: world.sections.map(section =>
+          ({...section, coverage: 'blind', occupancyPolicy: 'infer_from_portals', confirmed}))}};
+      state.homes = [{...adjusted, ...new EdgeTelemetry(adjusted).replace({
+        occupancy: [{sectionId: 'entry', kind: 'indoor', count: 2, confidence: 'confirmed',
+          coverage, inferredOccupancyEnabled: inferred}],
+      })}];
+    });
+    const eligible = coverage === 'blind' && inferred && confirmed;
+    for (const key of ['clear','reconcile']) {
+      const response = await f.post('/occupancy/entry/' + key, {
+        ...(key === 'reconcile' ? {count: 3} : {}), expected_world_revision: 1, expected_count: 2,
+      });
+      assert.equal(response.statusCode, eligible ? 202 : 422, response.body);
+      if (!eligible) assert.equal(response.json<{error: {code: string}}>().error.code, 'invalid_occupancy');
+    }
+    assert.equal(f.repository.read(state => state.edgeCommands.length), eligible ? 2 : 0);
   }
 });
 
@@ -431,6 +489,44 @@ test('offline lifecycle requests retain effective state across restart and only 
   assert.equal(replay.headers['idempotency-replayed'], 'true');
   assert.deepEqual(replay.json(), queued.json());
   assert.deepEqual(await f.read(second.app), settled);
+});
+
+test('manual commands reject a newer override without cancelling it or replaying an older action', async t => {
+  const f = await property(t, true);
+  const target = '/lights/selected-light/';
+  const reviewed = {expected_config_revision: 1, expected_override_mode: 'auto', mode: 'forced_on'};
+  const first = await f.post(target + 'set', reviewed, 'reviewed-on');
+  assert.equal(first.statusCode, 200, first.body);
+  const patch = (payload: Record<string, unknown>, key: string) => f.app.inject({
+    method: 'PATCH', url: f.path + target + 'mode', headers: authenticated(f.accessToken, key), payload,
+  });
+  const next = {expected_config_revision: 1, expected_override_mode: 'forced_on'};
+  const replacement = await patch({...next, mode: 'forced_off'}, 'reviewed-off');
+  assert.equal(replacement.statusCode, 200, replacement.body);
+  const latest = await f.read();
+  assert.equal(latest.config_revision, 1);
+  assert.equal(latest.lights[0]?.override_mode, 'forced_off');
+  for (const response of [
+    await f.post(target + 'resume-auto', next),
+    await f.post(target + 'set', reviewed),
+    await patch({...next, mode: 'auto'}, 'stale-mobile'),
+  ]) {
+    assert.equal(response.statusCode, 409, response.body);
+    assert.equal(response.json<{error: {code: string}}>().error.code, 'revision_conflict');
+  }
+  for (const invalid of [false, null, '', 'on', 1]) {
+    const rejected = await f.post(target + 'resume-auto', {...next, expected_override_mode: invalid});
+    assert.equal(rejected.statusCode, 400, rejected.body);
+  }
+  const replay = await f.post(target + 'set', reviewed, 'reviewed-on');
+  assert.equal(replay.headers['idempotency-replayed'], 'true');
+  assert.deepEqual(replay.json(), first.json());
+  assert.deepEqual(await f.read(), latest);
+  const pending = f.repository.edgeDispatch([writer.id]).get(writer.id)?.commands;
+  assert.deepEqual(pending?.map(command => command.idempotencyKey), ['reviewed-off']);
+  const resume = await f.post(target + 'resume-auto', {...next, expected_override_mode: 'forced_off'});
+  assert.equal(resume.statusCode, 200, resume.body);
+  assert.equal((await f.read()).lights[0]?.override_mode, 'auto');
 });
 
 test('withdrawn offline forces never reach the controller and retries preserve the latest choice', async t => {
@@ -898,9 +994,15 @@ test('partial telemetry shares untouched immutable rows without changing catalog
     const home = state.homes[0];
     const lamp = home?.lights[0];
     assert.ok(home && lamp);
+    const calibration = new EdgeTelemetry(home);
+    calibration.observe('camera_state', {id: 'camera-1', state: 'degraded', healthIssue: 'calibration_missing'});
+    calibration.observe('camera_calibrated', {cameraId: 'camera-1'});
+    assert.equal(calibration.catalog().cameras[0]?.healthIssue, null);
     const telemetry = new EdgeTelemetry(home);
-    telemetry.observe('camera_state', {id: 'camera-1', state: 'offline'});
+    telemetry.observe('camera_state', {id: 'camera-1', state: 'offline', healthIssue: 'no_frames'});
+    telemetry.observe('camera_calibrated', {cameraId: 'camera-1'});
     const reported = telemetry.catalog();
+    assert.equal(reported.cameras[0]?.healthIssue, 'no_frames');
     assert.equal(reported.cameras[0]?.state, 'offline');
     assert.equal(home.cameras[0]?.state, 'online');
     assert.equal(reported.lights, home.lights);
@@ -1034,17 +1136,20 @@ test('camera activity, accepted frames, light causes and lease freshness survive
   const now = Date.now();
   let sequence = 0;
   const homeId = f.homeId;
-  const camera = (active?: boolean, frame?: number) => send(EdgeEnvelope.create({
+  const camera = (active?: boolean, frame?: number, diagnostic = '') => send(EdgeEnvelope.create({
     edgeId: writer.id, homeId, sequence: ++sequence, outboxId: sequence,
     payload: {$case: 'runtimeEvent', value: {
       homeId, sequence, kind: 'camera_state', payload: {$case: 'camera', value: {
         homeId, cameraId: 'camera-1', calibrated: true, eyeCalibrated: true, cloudInferenceEnabled: false,
         cloudInferenceActive: active, observedAtUnixMs: now, lastFrameAtUnixMs: frame,
-        connection: CameraConnectionState.CAMERA_CONNECTION_STATE_ONLINE,
+        diagnostic, connection: diagnostic ? CameraConnectionState.CAMERA_CONNECTION_STATE_DEGRADED
+          : CameraConnectionState.CAMERA_CONNECTION_STATE_ONLINE,
       }},
     }},
   }));
-  const first = await camera(true, 0);
+  const first = await camera(true, 0, 'inference_failed');
+  assert.equal(first.current.cameras[0]?.health_issue, 'inference_failed');
+  assert.equal(first.wire.cameras[0]?.diagnostic, 'inference_failed');
   assert.equal(first.current.cameras[0]?.cloud_inference_active, true);
   assert.equal(first.current.cameras[0]?.cloud_inference_enabled, true);
   assert.equal(first.current.cameras[0]?.last_frame_at, null);
@@ -1057,6 +1162,8 @@ test('camera activity, accepted frames, light causes and lease freshness survive
   assert.equal(first.wire.appliedConfigRevision, 1);
   assert.equal(first.wire.lifecycleStatus, 'applied');
   const second = await camera(false, now - 200);
+  assert.equal(second.current.cameras[0]?.health_issue, null);
+  assert.equal(second.wire.cameras[0]?.diagnostic, '');
   assert.equal(second.current.cameras[0]?.last_frame_at, new Date(now - 200).toISOString());
   assert.equal(second.current.cameras[0]?.cloud_inference_active, false);
   assert.equal(second.wire.cameras[0]?.cloudInferenceActive, false);
@@ -1064,6 +1171,10 @@ test('camera activity, accepted frames, light causes and lease freshness survive
   assert.equal(unknown.current.cameras[0]?.cloud_inference_active, null);
   assert.equal(unknown.wire.cameras[0]?.cloudInferenceActive, undefined);
   assert.equal(unknown.wire.cameras[0]?.lastFrameAtUnixMs, now - 200);
+  const untrusted = await camera(false, now, 'rtsp://private.lan/stream');
+  assert.equal(untrusted.current.cameras[0]?.health_issue, null);
+  assert.equal(untrusted.wire.cameras[0]?.diagnostic, '');
+  assert.doesNotMatch(JSON.stringify(untrusted), /private\.lan/);
   for (const [cause, external, expected] of [
     ['direct_visibility', false, 'direct_visibility'], ['no_active_zone', false, null],
     ['external_override', true, 'manual_override'], ['resume_auto', false, null],

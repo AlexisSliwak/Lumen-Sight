@@ -4,6 +4,20 @@
 
 ### LumenSight Studio
 
+- Trace a zone to its lights and a light to its zones from Overview. Review
+  changes across filtered assignments and keep links with missing readings.
+- Add another Home Assistant light from the fixture receipt. Reposition a
+  calibration marker on a local still without retyping its measurements.
+- Open an already added light directly from the picker. Review the selection
+  again after a controller change. A stale confirmation can no longer
+  replace another operator's newer light mode.
+- Compare an on-time and late return to view in Light study. Inspect new
+  requests alongside the final desk light state.
+- Find objects by linked IDs, isolate a selection or preview up to 32 spaced
+  copies of a shape. Undo the copies together.
+- Compare settings with defaults, restore individual choices and work
+  through service checks without losing your place. Save exact setup steps
+  and download runnable examples in the offline guide.
 - Use the new Electron workspace to set up a property, study an example
   sightline without an account and open the model editor. Search for views,
   properties, fixtures, zones, cameras and occupancy sections with Ctrl+K or ⌘K.
@@ -72,6 +86,9 @@
 
 ### Lighting and mapping
 
+- Check a camera's last reported issue and suggested next step. Review a
+  corrected count for an eligible blind section and refresh to check the
+  controller's report. A changed controller invalidates a pending review.
 - Check the reviewed world before activation and the reported count before
   a correction. Removing a zone or section retires its readings without
   changing fixture assignments. Missing eye-height evidence stays unconfirmed.
@@ -107,6 +124,12 @@
 
 ### Services and mobile
 
+- Inspect zone activity and linked fixtures from the phone. Resume one
+  saved mapping pass from its acknowledged frames.
+- Find other sign-ins by client or date. Check active grants per device
+  fingerprint in Studio and see when a one-time pairing code expires.
+- Check device approval codes before sending. Search and open readings
+  in the terminal dashboard and review individual light overrides.
 - Search the phone's property and device lists. Inspect each assigned zone,
   adjust occupancy drafts and check activation requirements from Home.
   Find interrupted passes by property, coordinator or pass ID.

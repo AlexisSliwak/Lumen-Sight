@@ -24,6 +24,7 @@ import {
   type ZoneRuntimeState,
 } from './generated/lumen_v2.js';
 import {toWire} from './wire.js';
+import {cameraIssue} from './camera-health.js';
 
 export const LIVE_PROTOBUF_SUBPROTOCOL = 'lumen.v2.protobuf';
 export const EDGE_PROTOBUF_SUBPROTOCOL = 'lumen.v2.protobuf.edge';
@@ -157,7 +158,7 @@ function cameraStatus(value: DomainCameraStatus): CameraStatus {
     lastFrameAtUnixMs: unixMilliseconds(value.lastFrameAt),
     calibrationStatus: value.calibrationStatus,
     calibrationError: value.calibrationError ?? undefined,
-    diagnostic: '',
+    diagnostic: cameraIssue(value.healthIssue) ?? '',
   };
 }
 
@@ -468,6 +469,7 @@ function decodedCamera(value: CameraStatus): Record<string, unknown> {
     eyeCalibrated: value.eyeCalibrated ?? null,
     cloudFallbackAllowed: value.cloudInferenceEnabled,
     cloudFallbackActive: value.cloudInferenceActive ?? null,
+    healthIssue: cameraIssue(value.diagnostic),
     observedAt: value.observedAtUnixMs,
     lastFrameAt: value.lastFrameAtUnixMs,
   };

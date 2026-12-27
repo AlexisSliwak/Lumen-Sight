@@ -1,4 +1,4 @@
-import {scenarioExample, searchContent, searchGuide, searchText, shortcutPattern} from "./guide-state.js";
+import {guideDestinations, scenarioExample, searchContent, searchGuide, searchText, setupLinks, shortcutPattern, stageHref} from "./guide-state.js";
 import {mountSettings} from "./guide-settings.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -25,44 +25,58 @@ const routes = all("[data-route]").map((link) => {
   const completed = new Set(steps.filter((step) => Array.isArray(saved) && saved.includes(step)));
   return {id, link, steps, key, completed, name: link.querySelector("h3").textContent};
 });
-const stageHref = (route, stage) => "#setup-" + route.id + "-" + stage;
+const currentHref = () => location.hash.replace(/^#run-panel-/, "#setup-property-");
 let currentRoute = routes.find((route) => route.id === readSetting(storageKey + "-route"));
-const settings = mountSettings(routes, {
-  route: () => currentRoute?.id ?? "",
-  restore: (selected) => {
-    // Importing should never replace an open step with another setup’s controls.
-    if (!location.hash.startsWith("#setup-") && !location.hash.startsWith("#run-panel-")) {
-      currentRoute = routes.find(route => route.id === selected);
-    }
-    updateProgress();
-  },
-});
+let lastSetup = {route: currentRoute?.id ?? "", step: ""};
+let saved = new Set();
+const savedDialog = $(".saved-guide");
+const saveStep = $("[data-save-step]");
+const firstUnchecked = $("[data-first-unchecked]");
+const lastViewed = $(".hero [data-last-step]");
 
 function updateProgress() {
   const start = $("[data-start]");
   start.href = "#run-local";
   start.querySelector("span").textContent = "Start setup";
+  lastViewed.hidden = true;
+  lastViewed.removeAttribute("href");
   for (const route of routes) {
     const {link, completed, steps} = route;
-    const next = steps.find((step) => !completed.has(step));
+    const links = setupLinks(route, lastSetup);
     const started = completed.size > 0;
-    link.href = stageHref(route, started && next ? next : steps[0]);
+    link.href = links.card;
     link.classList.toggle("has-progress", started);
     link.querySelector("small").textContent = started
       ? completed.size + " of " + steps.length + " complete"
       : steps.length + " steps";
-    if (route !== currentRoute) continue;
-    if (started && next) {
-      start.href = link.href;
+    if (links.resume) {
+      start.href = links.resume;
       start.querySelector("span").textContent = "Resume setup";
     }
+    if (links.lastViewed) {
+      lastViewed.href = links.lastViewed;
+      lastViewed.hidden = links.lastViewed === links.resume;
+      lastViewed.textContent = "Last viewed · " + route.name + " · " + lastSetup.step.padStart(2, "0") +
+        " " + destinations.get(links.lastViewed).title;
+    }
+    if (route !== currentRoute || $("#runbook").hidden || !stagePicker.value) continue;
+    renderSaveButton(saveStep, destinations.get(stagePicker.value));
     $("[data-run-progress]").max = steps.length;
     $("[data-run-progress]").value = completed.size;
     $("[data-run-progress-label]").textContent = completed.size + " of " + steps.length + " complete";
+    firstUnchecked.hidden = !links.firstUnchecked || links.firstUnchecked === stagePicker.value;
+    if (!firstUnchecked.hidden) {
+      const next = destinations.get(links.firstUnchecked);
+      firstUnchecked.href = next.href;
+      firstUnchecked.textContent = "First unchecked · " + next.title;
+    }
     for (const tab of stageLinks) {
       const id = tab.dataset.runStage;
       tab.classList.toggle("is-complete", completed.has(id));
       tab.querySelector("b").textContent = completed.has(id) ? "✓" : id.padStart(2, "0");
+      const option = stagePicker.options[steps.indexOf(id)];
+      if (option) option.textContent = id.padStart(2, "0") + " · " + tab.querySelector("span").textContent +
+        (completed.has(id) ? " · Done" : "");
     }
     all("[data-run-check]").forEach((input) => {
       input.checked = completed.has(input.dataset.runCheck);
@@ -107,6 +121,7 @@ function configurePanel(panel, route) {
 
 function activateRunStage(route, stage) {
   currentRoute = route;
+  lastSetup = {route: route.id, step: stage};
   settings.save();
   const {steps} = route;
   const index = steps.indexOf(stage);
@@ -122,8 +137,7 @@ function activateRunStage(route, stage) {
     tab.href = stageHref(route, id);
     if (id === stage) tab.setAttribute("aria-current", "step");
     else tab.removeAttribute("aria-current");
-    const label = id.padStart(2, "0") + " · " + tab.querySelector("span").textContent;
-    stagePicker.add(new Option(label, tab.hash, false, id === stage));
+    stagePicker.add(new Option("", tab.hash, false, id === stage));
   }
   for (const panel of panels) {
     panel.classList.toggle("outside-route", !steps.includes(panel.dataset.runPanel));
@@ -147,6 +161,7 @@ stagePicker.addEventListener("change", () => { location.hash = stagePicker.value
 all("[data-run-check]").forEach((input) => {
   input.addEventListener("change", () => {
     const {completed} = currentRoute;
+    lastSetup = {route: currentRoute.id, step: input.dataset.runCheck};
     if (input.checked) completed.add(input.dataset.runCheck);
     else completed.delete(input.dataset.runCheck);
     settings.save();
@@ -177,13 +192,15 @@ function setCurrentLink(id) {
 // All chapters stay in the document for local search. Conventional hash
 // links work with Back, Forward, bookmarks, and the editor’s local guide server.
 function navigate(initial = false) {
+  if (savedDialog.open) savedDialog.close();
   const id = location.hash.slice(1);
-  const setup = /^setup-([a-z]+)-(\d+)$/.exec(id.replace(/^run-panel-/, "setup-property-"));
+  const setup = /^#setup-([a-z]+)-(\d+)$/.exec(currentHref());
   const route = routes.find((item) => item.id === setup?.[1] && item.steps.includes(setup[2]));
-  const entry = index.find(item => item.topic?.id === id);
+  const destination = destinations.get(location.hash);
+  const entry = destination?.topic ? destination : undefined;
   markTopic(entry);
   const topic = entry?.topic;
-  const chapter = topic?.closest(".section") ?? chapters.find((item) => item.id === id);
+  const chapter = topic?.closest(".section") ?? destination?.chapter;
   const onOverview = !route && !chapter;
   overview.forEach((section) => { section.hidden = !onOverview; });
   $("#runbook").hidden = !route;
@@ -214,6 +231,7 @@ function navigate(initial = false) {
     setCurrentLink(section.id);
     if (section.id !== "top") section.scrollIntoView();
   }
+  if (initial && !route) updateProgress();
   document.title = onOverview ? guideTitle : (entry?.title ?? target.textContent) + " · LumenSight guide";
   if (topic) topic.scrollIntoView();
   else if (!onOverview || !["run-local", "library"].includes(id)) window.scrollTo(0, 0);
@@ -253,7 +271,7 @@ function guideText(root) {
   function read(node) {
     if (node.nodeType === Node.TEXT_NODE) parts.push(node.data);
     else if (node.nodeType === Node.ELEMENT_NODE &&
-        !node.matches("[data-topic], .scenario-console, #scenario-command, .editor-inspector, .editor-tourbar, .copy")) {
+        !node.matches("[data-topic], .scenario-console, #scenario-command, #example-command, .editor-inspector, .editor-tourbar, .copy")) {
       node.childNodes.forEach(read);
     }
   }
@@ -263,7 +281,7 @@ function guideText(root) {
 
 function chapterEntries(section) {
   const title = $('#library a[href="#' + section.id + '"] strong').textContent;
-  const chapter = {title, href: "#" + section.id, kind: "Reference", ...searchContent(guideText(section))};
+  const chapter = {title, href: "#" + section.id, kind: "Reference", chapter: section, ...searchContent(guideText(section))};
   const topics = [...section.querySelectorAll("[data-topic], [data-scenario], [data-editor-view-button]")];
   const entries = topics.map(topic => {
     const {scenario, editorViewButton: view} = topic.dataset;
@@ -286,7 +304,14 @@ function chapterEntries(section) {
     link.href = entry.href;
     link.textContent = entry.title;
     entry.link = link;
-    links.append(link);
+    const save = document.createElement("button");
+    save.className = "save-action";
+    renderSaveButton(save, entry);
+    save.addEventListener("click", () => toggleSaved(entry));
+    entry.saveButton = save;
+    const row = document.createElement("div");
+    row.append(link, save);
+    links.append(row);
   }
   links.addEventListener("click", followResult);
   menu.append(summary, links);
@@ -332,7 +357,7 @@ $("[data-close]").addEventListener("click", () => finder.close());
 function followResult(event) {
   const link = event.target.closest("a");
   if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-  if (finder.open) finder.close();
+  link.closest("dialog")?.close();
   link.closest("details")?.removeAttribute("open");
   if (link.hash === location.hash) {
     event.preventDefault();
@@ -438,7 +463,7 @@ const examples = new Map(scenarioTabs.map(tab => {
 }));
 
 const activateScenario = (tab, moveFocus = false) => {
-  const {title, description, template, command} = examples.get(tab);
+  const {title, description, template, command, exampleCommand, download, filename} = examples.get(tab);
   for (const reset of scenarioCopyResets) reset();
   scenarioTabs.forEach((candidate) => {
     candidate.setAttribute("aria-selected", String(candidate === tab));
@@ -452,6 +477,10 @@ const activateScenario = (tab, moveFocus = false) => {
   document.querySelector("#scenario-time").textContent = time;
   document.querySelector("#scenario-assertions").textContent = assertions + " / " + assertions;
   document.querySelector("#scenario-command").textContent = command;
+  $("#example-command").textContent = exampleCommand;
+  const link = $("[data-download-example]");
+  link.download = filename;
+  link.href = download;
   document.querySelector("#scenario-code").replaceChildren(
     template.content.cloneNode(true),
   );
@@ -566,7 +595,7 @@ function bindTabs(tabs, activate) {
     const editingTab = tabs.some(item => location.hash === "#" + item.id);
     if (editingTab) history.replaceState(history.state, "", "#" + tab.id);
     else history.pushState(null, "", "#" + tab.id);
-    const entry = index.find(entry => entry.topic === tab);
+    const entry = destinations.get("#" + tab.id);
     markTopic(entry);
     document.title = entry.title + " · LumenSight guide";
   }
@@ -587,6 +616,7 @@ function bindTabs(tabs, activate) {
 }
 bindTabs(scenarioTabs, activateScenario);
 bindTabs(editorViewButtons, activateEditorView);
+activateScenario(scenarioTabs[0]);
 
 const index = [
   ...overview.map((section) => ({
@@ -616,7 +646,121 @@ const index = [
     return {title: tab.querySelector("span").textContent, kind: "Step " + step.padStart(2, "0"), variants};
   }),
 ];
-updateProgress();
+const destinations = guideDestinations(index);
+const savedList = $(".saved-list");
+const saveCurrent = $("[data-save-current]");
+const closeSaved = $("[data-close-saved]");
+
+function renderSaveButton(button, place) {
+  const active = saved.has(place.href);
+  const label = button === saveStep ? "Save step" : "Save";
+  button.textContent = active ? "Saved" : label;
+  button.setAttribute("aria-label", label + " · " + place.title);
+  button.setAttribute("aria-pressed", String(active));
+}
+
+function describePlace(node, place) {
+  const kind = document.createElement("small");
+  kind.textContent = place.kind;
+  const title = document.createElement("strong");
+  title.textContent = place.title;
+  node.replaceChildren(kind, title);
+}
+
+function renderSaved() {
+  const here = currentHref();
+  const place = destinations.get(here);
+  const back = $(".saved-guide [data-last-step]");
+  back.hidden = !lastViewed.hash || lastViewed.hash === here;
+  back.href = lastViewed.hash;
+  back.textContent = lastViewed.textContent;
+  $(".current-instruction").hidden = !place || saved.has(here);
+  if (place) {
+    describePlace($("[data-current-instruction]"), place);
+    saveCurrent.setAttribute("aria-label", "Save " + place.title);
+  }
+  $(".saved-empty").hidden = saved.size > 0;
+  const focused = document.activeElement;
+  const previous = [...savedList.children].indexOf(focused?.parentElement);
+  const focusedHref = savedList.children[previous]?.querySelector("a").hash;
+  const ordered = [...saved].reverse();
+  savedList.replaceChildren(...ordered.map(href => {
+    const entry = destinations.get(href);
+    const link = document.createElement("a");
+    link.href = entry.href;
+    describePlace(link, entry);
+    const remove = document.createElement("button");
+    remove.textContent = "Remove";
+    remove.setAttribute("aria-label", "Remove " + entry.title + " · " + entry.kind);
+    remove.addEventListener("click", () => toggleSaved(entry));
+    const row = document.createElement("div");
+    row.className = "saved-row";
+    row.append(link, remove);
+    return row;
+  }));
+  if (previous >= 0) {
+    // Another tab can reorder the list. Keep the same instruction in focus
+    // unless it was removed, then select its nearest neighbor.
+    const index = saved.has(focusedHref) ? ordered.indexOf(focusedHref) : previous;
+    const next = savedList.children[index] ?? savedList.lastElementChild;
+    (next?.querySelector(focused.localName) ?? (place && !saved.has(here) ? saveCurrent : closeSaved)).focus();
+  } else if (focused === saveCurrent && saved.has(here)) {
+    savedList.children[ordered.indexOf(here)].querySelector("a").focus();
+  }
+}
+
+function savedWarning() {
+  return $(".storage-warning").hidden ? "" : "Changes are only in this tab. Export progress before reloading or closing it.";
+}
+
+function toggleSaved(entry) {
+  const added = !saved.has(entry.href);
+  if (added) saved.add(entry.href);
+  else saved.delete(entry.href);
+  settings.save();
+  if (entry.saveButton) renderSaveButton(entry.saveButton, entry);
+  if (entry.href === currentHref() && !$("#runbook").hidden) renderSaveButton(saveStep, entry);
+  const status = savedDialog.open ? $("[data-saved-status]") : $("[data-save-status]");
+  const action = added ? "Instruction saved." : "Instruction removed.";
+  status.textContent = [action, savedWarning()].filter(Boolean).join(" ");
+  if (savedDialog.open) renderSaved();
+}
+
+for (const button of [saveCurrent, saveStep]) {
+  button.addEventListener("click", () => toggleSaved(destinations.get(currentHref())));
+}
+$("[data-saved]").addEventListener("click", () => {
+  $("[data-saved-status]").textContent = savedWarning();
+  renderSaved();
+  savedDialog.showModal();
+  savedDialog.scrollTop = 0;
+  savedDialog.querySelector(".settings-content").scrollTop = 0;
+});
+closeSaved.addEventListener("click", () => savedDialog.close());
+savedDialog.addEventListener("click", followResult);
+const settings = mountSettings(routes, {
+  destinations,
+  snapshot: () => ({...lastSetup, saved: [...saved]}),
+  restore: (data) => {
+    // Preserve the visible setup's controls even when another tab or an
+    // import changes which route should resume from the overview.
+    lastSetup = {route: data.route, step: data.step ?? ""};
+    if (!currentHref().startsWith("#setup-")) {
+      currentRoute = routes.find(route => route.id === data.route);
+    }
+    if (data.saved) {
+      const before = saved;
+      saved = new Set(data.saved);
+      for (const entry of destinations.values()) {
+        if (entry.saveButton && before.has(entry.href) !== saved.has(entry.href)) {
+          renderSaveButton(entry.saveButton, entry);
+        }
+      }
+    }
+    updateProgress();
+    if (savedDialog.open) renderSaved();
+  },
+});
 navigate(true);
 
 for (const button of all("[data-copy]")) {

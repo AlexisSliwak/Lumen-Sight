@@ -1,15 +1,102 @@
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {AppState, Share, Text, View} from 'react-native';
-import {deletionBlocked, householdImpact, type AccountHousehold, type AccountOverview, type AuthenticatorReplacement} from '../../shared/account';
+import {deletionBlocked, householdImpact, sessionReview, type AccountHousehold, type AccountOverview, type AuthenticatorReplacement} from '../../shared/account';
+import {matchWords} from '../../shared/live-status';
 import {ApiError, type AccountAction, type Api} from './api';
 import type {Controller} from './controller';
-import {Button, confirm, Field, styles} from './ui';
+import {Button, confirm, Field, SearchField, styles} from './ui';
 import {useSavedPasses} from './SavedPasses';
 
 type Panel = 'summary' | 'sessions' | 'accept' | 'delete' | 'invite' | 'authenticator';
 type Replacement =
   | {step: 'save'; setup: AuthenticatorReplacement}
   | {step: 'verify' | 'check'; replacementId: string};
+
+async function reloadAccount(api: Api, action: AccountAction) {
+  try { return await api.account(action); }
+  catch (error) {
+    if (error instanceof ApiError && error.sessionRejected) throw error;
+    return undefined;
+  }
+}
+
+const sessionBatch = 10;
+
+function SessionReview({controller, sessions, busy, back, refresh, revoke}: {
+  controller: Controller; sessions: AccountOverview['sessions']; busy: boolean;
+  back: () => void; refresh: () => void; revoke: (id: string) => Promise<void>;
+}) {
+  const [term, search] = useState('');
+  const [limit, setLimit] = useState(sessionBatch);
+  // A confirmation belongs only to this review, even if the account stays signed in.
+  const review = useRef<AccountOverview['sessions'] | null>(sessions);
+  const prompt = useRef(0);
+  useEffect(() => {
+    review.current = sessions;
+    return () => { review.current = null; };
+  }, [sessions]);
+  const {current, others, duplicates} = useMemo(() => {
+    const list = sessionReview(sessions);
+    const seen = new Set<string>(), duplicates = new Set<string>();
+    const others = list.others.map(({session,clientCount,clientNumber}) => {
+      const signedIn = new Date(session.createdAt).toLocaleString();
+      const label = session.client + ' · ' + signedIn;
+      if (seen.has(label)) duplicates.add(label);
+      seen.add(label);
+      return {session, signedIn, label, clientCount, clientNumber};
+    });
+    return {current:list.current, others, duplicates};
+  }, [sessions]);
+  const match = term.trim() ? matchWords(term) : undefined;
+  const matches = match ? others.filter(row => match(row.label)) : others;
+  const visible = matches.slice(0,limit);
+  return <>
+    <Text style={styles.title} accessibilityRole="header">Active sessions</Text>
+    <Text style={styles.label} accessibilityLiveRegion="polite">
+      {`${sessions.length} total · ${others.length} other ${others.length === 1 ? 'session' : 'sessions'}`}
+    </Text>
+    <View style={styles.row}>
+      <Button title="Back to account" tone="quiet" disabled={busy} onPress={() => { ++prompt.current; back(); }}/>
+      <Button title="Refresh account" tone="quiet" disabled={busy} onPress={() => { ++prompt.current; refresh(); }}/>
+    </View>
+    {current && <>
+      <Text style={styles.label} accessibilityRole="header">{'This phone · ' + current.client}</Text>
+      <Text style={styles.note}>Signed in {new Date(current.createdAt).toLocaleString()} · Expires {new Date(current.expiresAt).toLocaleString()}</Text>
+    </>}
+    <Text style={styles.label} accessibilityRole="header">Other sessions</Text>
+    <Text style={styles.note}>Each client reports its own type. Other sign-ins appear newest first.</Text>
+    <Text style={styles.note}>Local mapping access is separate. For a lost phone, an Owner must also revoke every matching session in Paired phones in Studio for each property.</Text>
+    {duplicates.size > 0 && <Text style={styles.note}>Entry numbers distinguish matching times in this list. They don’t identify devices.</Text>}
+    {(others.length >= 5 || !!term) && <SearchField label="Search other sessions" placeholder="Client or sign-in date"
+      value={term} onChange={text => { search(text); setLimit(sessionBatch); }}/>}
+    {!!visible.length && (match || matches.length > sessionBatch) && <Text style={styles.note} accessibilityLiveRegion="polite">
+      {`Showing ${visible.length} of ${matches.length} ${match ? 'matching ' : ''}${matches.length === 1 ? 'session' : 'sessions'}`}
+    </Text>}
+    {!visible.length && <Text style={styles.label} accessibilityLiveRegion="polite">
+      {others.length ? 'No matching sessions.' : 'No other active sessions.'}
+    </Text>}
+    {visible.map(({session, signedIn, label, clientCount, clientNumber}) => {
+      const number = duplicates.has(label) ? ' · Entry ' + clientNumber : '';
+      const dates = 'Signed in ' + signedIn + ' · Expires ' + new Date(session.expiresAt).toLocaleString();
+      return <View key={session.id}>
+        <Text style={styles.label}>{session.client + number}</Text>
+        <Text style={styles.note}>{dates}</Text>
+        <Button title={`Sign out ${session.client} session` + (clientCount > 1 ? ' · ' + signedIn : '') + number}
+          tone="danger" disabled={busy} onPress={() => {
+            if (review.current !== sessions || controller.getSnapshot().busy) return;
+            const selected = ++prompt.current;
+            void controller.confirm(
+              () => confirm('End this coordinator session?',
+                session.client + number + '\n' + dates + '\nLocal controller pairings stay active.'),
+              () => selected === prompt.current && review.current === sessions ? revoke(session.id) : Promise.resolve(),
+            );
+          }}/>
+      </View>;
+    })}
+    {visible.length < matches.length && <Button title="Show more sessions" tone="quiet"
+      onPress={() => setLimit(n => n + sessionBatch)}/>}
+  </>;
+}
 
 export function AccountPanel({controller, busy, reviewSaved}: {
   controller: Controller; busy: boolean; reviewSaved: () => void;
@@ -57,19 +144,24 @@ export function AccountPanel({controller, busy, reviewSaved}: {
     return () => clearTimeout(timer);
   }, [replacement]);
   const refresh = () => {
+    if (panel === 'sessions' && account) {
+      setMessage('');
+      void controller.accountAction(reloadAccount, updated => {
+        setAccount(updated);
+        if (!updated) setMessage('Could not refresh active sessions. Load account details to try again.');
+      });
+      return;
+    }
     reset();
     setAccount(undefined);
     void controller.accountAction((api, action) => api.account(action), setAccount);
   };
   const change = (write: (api: Api, action: AccountAction) => Promise<void>, success: string, next: Panel) =>
     controller.accountAction(async (api, action) => {
+      setMessage('');
       await write(api, action);
       if (!action.current()) return;
-      try { return await api.account(action); }
-      catch (error) {
-        if (error instanceof ApiError && error.sessionRejected) throw error;
-        return undefined;
-      }
+      return reloadAccount(api, action);
     }, updated => {
       reset(next);
       setAccount(updated);
@@ -111,10 +203,7 @@ export function AccountPanel({controller, busy, reviewSaved}: {
     return h.role === 'owner' && <Button title={`Invite Owner to ${h.name}`} tone="quiet" disabled={busy}
       onPress={() => { choose(h.id); reset('invite'); }}/>;
   }
-  const remoteSessions = new Map<string, number>();
-  if (panel === 'sessions' && account) for (const session of account.sessions) {
-    if (!session.current) remoteSessions.set(session.client, (remoteSessions.get(session.client) ?? 0) + 1);
-  }
+  const notice = !!message && <Text style={styles.highlight} accessibilityLiveRegion="polite">{message}</Text>;
   return <View style={styles.card}>
     <Text style={styles.kicker}>ACCOUNT & PRIVACY</Text>
     <Text style={styles.label} selectable>{account?.email ?? controller.api.origin}</Text>
@@ -182,22 +271,10 @@ export function AccountPanel({controller, busy, reviewSaved}: {
           onPress={() => cancelSetup(replacement.step === 'save' ? replacement.setup.replacementId : replacement.replacementId)}/>}
       </>}
       {panel === 'sessions' && <>
-        <Text style={styles.title}>Active sessions</Text>
-        <Text style={styles.note}>Each client reports its own type. Sign out any coordinator session you don’t recognize.</Text>
-        <Text style={styles.note}>Local mapping access is separate. For a lost phone, an Owner must also revoke every matching session in Paired phones in Studio for each property.</Text>
-        {account.sessions.map(s => <View key={s.id}>
-          <Text style={styles.label}>{s.current ? 'This phone · ' : ''}{s.client}</Text>
-          <Text style={styles.note}>Signed in {new Date(s.createdAt).toLocaleString()} · Expires {new Date(s.expiresAt).toLocaleString()}</Text>
-          {!s.current && <Button title={`Sign out ${s.client} session` +
-            ((remoteSessions.get(s.client) ?? 0) > 1 ? ' · ' + new Date(s.createdAt).toLocaleString() : '')}
-            tone="danger" disabled={busy} onPress={() => {
-            void controller.confirm(
-              () => confirm('End this coordinator session?', s.client + ' · ' + new Date(s.createdAt).toLocaleString() +
-                '. Local controller pairings stay active.'),
-              () => change(api => api.revokeSession(s.id), 'Coordinator session ended. Local pairings stay active.', 'sessions'),
-            );
-          }}/>}
-        </View>)}
+        {notice}
+        <SessionReview key={account.id} controller={controller} sessions={account.sessions} busy={busy}
+          back={() => reset()} refresh={refresh}
+          revoke={id => change(api => api.revokeSession(id), 'Coordinator session ended. Local pairings stay active.', 'sessions')}/>
       </>}
       {panel === 'invite' && target?.role === 'owner' && <>
         <Text style={styles.title}>{target.name}</Text>
@@ -253,9 +330,11 @@ export function AccountPanel({controller, busy, reviewSaved}: {
             }}/>
         </>}
       </>}
-      {!replacement && panel !== 'summary' && <Button title="Back to account" tone="quiet" disabled={busy} onPress={() => reset()}/>}
-      {!replacement && <Button title="Refresh account" tone="quiet" disabled={busy} onPress={refresh}/>}
+      {!replacement && panel !== 'sessions' && <>
+        {panel !== 'summary' && <Button title="Back to account" tone="quiet" disabled={busy} onPress={() => reset()}/>}
+        <Button title="Refresh account" tone="quiet" disabled={busy} onPress={refresh}/>
+      </>}
     </>}
-    {message && <Text style={styles.highlight} accessibilityLiveRegion="polite">{message}</Text>}
+    {(!account || panel !== 'sessions') && notice}
   </View>;
 }

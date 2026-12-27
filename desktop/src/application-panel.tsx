@@ -10,13 +10,15 @@ import type {
   Action, HomeLiveConnectionState, RuntimeSnapshot, SettingsAction, SettingsState, SupportLink,
 } from './contracts';
 import {message} from './forms';
-import {SettingFinder} from './setting-finder';
+import {focusSetting, SettingFinder} from './setting-finder';
+
+const initialSettings: SettingsState = {
+  value: defaults, askForUpdates: false, automaticDownloads: false, ready: false, phase: 'idle', progress: 0,
+  warning: '', checkedAt: null, info: null, status: '', notification: '', failure: false,
+};
 
 export function useSettings() {
-  const [state, update] = useState<SettingsState>({
-    value: defaults, askForUpdates: false, automaticDownloads: false, ready: false, phase: 'idle', progress: 0, warning: '', checkedAt: null, info: null,
-    status: '', notification: '', failure: false,
-  });
+  const [state, update] = useState<SettingsState>();
   const [problem, report] = useState('');
   const [saving, setSaving] = useState(false);
   const pending = useRef(false);
@@ -39,7 +41,7 @@ export function useSettings() {
     try { await window.lumen.support(kind); } catch (error) { report(message(error)); }
   }
   const change = (value: Partial<Preferences>) => void perform('change', value);
-  return {state, problem, saving, perform, support, change};
+  return {state: state ?? initialSettings, loaded: !!state, problem, saving, perform, support, change};
 }
 
 export function UpdateBanner({settings, busy, review}: {
@@ -110,6 +112,65 @@ function Toggle({title, detail, terms, checked, disabled, onChange}: {
   </label>;
 }
 
+function preferenceChoices({value, automaticDownloads, askForUpdates}: SettingsState) {
+  const onOff = (on: boolean) => on ? 'On' : 'Off';
+  const room = (elevation: boolean) => elevation ? 'Elevation' : 'Plan';
+  function choice(title: string, current: string | null, standard: string, restore?: Partial<Preferences>, label = title) {
+    return {title, label, current: current ?? 'Not chosen', standard, restore, changed: current !== null && current !== standard};
+  }
+  function toggle(key: 'updateNotifications' | 'connectionNotifications' | 'automationNotifications' | 'collapsedSidebar',
+    title: string, label = title) {
+    return choice(title, onOff(value[key]), onOff(defaults[key]), {[key]: defaults[key]}, label);
+  }
+  // Update permissions are reviewed at their own switches. Disabling checks also revokes downloads.
+  return {
+    channel: choice('Release channel', channelName(value.channel), channelName(defaults.channel), {channel: defaults.channel}),
+    checks: choice('Automatic checks', askForUpdates ? null : onOff(value.automaticChecks), onOff(defaults.automaticChecks)),
+    downloads: choice('Automatic downloads', onOff(automaticDownloads), 'Off'),
+    updates: toggle('updateNotifications', 'Software updates', 'Update alerts'),
+    connection: toggle('connectionNotifications', 'Connection changes', 'Connection alerts'),
+    automation: toggle('automationNotifications', 'Automation', 'Automation alerts'),
+    sidebar: toggle('collapsedSidebar', 'Compact sidebar'),
+    view: choice('Room view', room(value.elevation), room(defaults.elevation), {elevation: defaults.elevation}),
+  };
+}
+
+function PreferenceComparison({choices, settings}: {
+  choices: ReturnType<typeof preferenceChoices>; settings: ReturnType<typeof useSettings>;
+}) {
+  const {state: {askForUpdates, phase}, saving, change} = settings;
+  const rows = Object.values(choices);
+  const count = rows.filter(row => row.changed).length;
+  return <details className="preference-comparison" data-setting="Compare with defaults"
+    data-terms="review changed settings custom choices preferences undo">
+    <summary><ChevronRight size={16}/>Compare with defaults
+      <small role="status">{count || askForUpdates ? count + ' changed' : 'All match'}{askForUpdates && ' · 1 unanswered'}</small>
+    </summary>
+    <table aria-label="Preference comparison">
+      <thead><tr><th scope="col">Preference</th><th scope="col">Current</th>
+        <th scope="col">Default</th><th scope="col">Action</th></tr></thead>
+      <tbody>{rows.map(({title, label, current, standard, changed, restore}) => <tr key={title} tabIndex={-1}>
+        <th scope="row">{label}</th>
+        <td className={changed ? 'mint' : undefined}>{current}</td>
+        <td>{standard}</td>
+        <td>{current !== standard && (restore ?
+          <button className="plain" aria-label={'Restore ' + label + ' to ' + standard}
+            disabled={saving || phase === 'installing' || (phase !== 'idle' && restore.channel !== undefined)}
+            onClick={event => {
+              // The action disappears once saved. Keep keyboard navigation on this row.
+              event.currentTarget.closest('tr')?.focus({preventScroll: true});
+              change(restore);
+            }}><RotateCcw size={13}/>Restore</button> :
+          <button className="plain" aria-label={'Review ' + label} onClick={event => {
+            const page = event.currentTarget.closest('.settings-page');
+            const target = page?.querySelector<HTMLElement>('[data-setting="' + title + '"]');
+            if (target) focusSetting(target);
+          }}>Review<ChevronRight size={13}/></button>)}</td>
+      </tr>)}</tbody>
+    </table>
+  </details>;
+}
+
 export function ApplicationPanel({version, settings, act}: {
   version: string; settings: ReturnType<typeof useSettings>; act: (action: Action) => void;
 }) {
@@ -121,14 +182,17 @@ export function ApplicationPanel({version, settings, act}: {
   const offered = info?.state === 'available';
   const downloading = phase === 'installing' || phase === 'downloading';
   const pending = value.channel !== channel;
+  const choices = preferenceChoices(state);
+  const canCompare = settings.loaded && !state.warning;
   return <section className="content settings-page">
     <div className="row spread wrap">
       <div><span className="eyebrow">This device</span><h1>Application</h1></div>
-      <SettingFinder/>
+      <SettingFinder choices={canCompare ? Object.values(choices) : []}/>
       <button className="ghost" data-setting="Operator guide" data-terms="manual instructions help"
         onClick={() => act({key:'guide', label:'Operator guide'})}><BookOpen size={16}/> Operator guide</button>
     </div>
     {(problem || state.warning) && <div className="error" role="alert">{problem || state.warning}</div>}
+    {canCompare && <PreferenceComparison choices={choices} settings={settings}/>}
     <div className="settings-grid">
       <div className="settings-column">
         <section className="card release-panel">
@@ -139,9 +203,9 @@ export function ApplicationPanel({version, settings, act}: {
           </div>
           <div className="release-content">
             <ReleaseNotes version={version} notes={runningNotes} running/>
-            <h3>Release channel</h3>
-            <div className="segmented channel-choice" role="group" aria-label="Release channel"
-              data-setting="Release channel" data-terms="stable nightly preview switch" tabIndex={-1}>
+            <h3>{choices.channel.title}</h3>
+            <div className="segmented channel-choice" role="group" aria-label={choices.channel.title}
+              data-setting={choices.channel.title} data-terms="stable nightly preview switch" tabIndex={-1}>
               {(['stable','nightly'] as const).map(key => <button key={key} disabled={lockSettings}
                 aria-pressed={value.channel === key} onClick={() => change({channel:key})}>
                 {key === 'stable' ? <Sun size={16}/> : <Moon size={16}/>}{channelName(key)}
@@ -183,13 +247,15 @@ export function ApplicationPanel({version, settings, act}: {
             </div>
             {offered && <small>Your system installer handles installation and removal. Keep device protections on.
               Reopen LumenSight after installing to use the new version.</small>}
-            <Toggle title="Automatic checks" terms="updates github daily manual" detail="Contact GitHub on launch and once a day while open."
+            <Toggle title={choices.checks.title} terms="updates github daily manual"
+              detail={'Contact GitHub on launch and once a day while open.' +
+                (state.automaticDownloads ? ' Turning off checks also turns off automatic downloads.' : '')}
               checked={value.automaticChecks} disabled={lockSettings} onChange={automaticChecks => change({automaticChecks})}/>
             {state.askForUpdates && <div className="row wrap spread approval-reminder">
               <small>You haven’t chosen whether to check automatically.</small>
               <button disabled={lockSettings} onClick={() => change({automaticChecks: false})}>Keep checks manual</button>
             </div>}
-            <Toggle title="Automatic downloads" terms="updates installer background" detail={value.automaticChecks
+            <Toggle title={choices.downloads.title} terms="updates installer background" detail={value.automaticChecks
               ? 'Save verified installers in the background. You choose when to open them.'
               : 'Enable automatic checks first. Downloads are off.'}
               checked={state.automaticDownloads} disabled={saving || !value.automaticChecks}
@@ -221,19 +287,19 @@ export function ApplicationPanel({version, settings, act}: {
       <div className="settings-column">
         <section className="card settings-card">
           <h2><Bell size={18}/> In-app notifications</h2>
-          <Toggle title="Software updates" terms="notifications alerts mute release" detail="A new build is available after an automatic check."
+          <Toggle title={choices.updates.title} terms="notifications alerts mute release" detail="A new build is available after an automatic check."
             checked={value.updateNotifications} disabled={lockSettings} onChange={updateNotifications => change({updateNotifications})}/>
-          <Toggle title="Connection changes" terms="notifications alerts mute live offline" detail="Live updates stop or resume."
+          <Toggle title={choices.connection.title} terms="notifications alerts mute live offline" detail="Live updates stop or resume."
             checked={value.connectionNotifications} disabled={lockSettings} onChange={connectionNotifications => change({connectionNotifications})}/>
-          <Toggle title="Automation" terms="notifications alerts mute controller mode" detail="The controller applies or rejects a mode change."
+          <Toggle title={choices.automation.title} terms="notifications alerts mute controller mode" detail="The controller applies or rejects a mode change."
             checked={value.automationNotifications} disabled={lockSettings} onChange={automationNotifications => change({automationNotifications})}/>
           <small>Device state, action confirmations and errors always remain visible.</small>
         </section>
         <section className="card settings-card">
           <h2><PanelLeft size={18}/> Workspace</h2>
-          <Toggle title="Compact sidebar" terms="workspace layout navigation icons collapse" detail="Show navigation icons only."
+          <Toggle title={choices.sidebar.title} terms="workspace layout navigation icons collapse" detail="Show navigation icons only."
             checked={value.collapsedSidebar} disabled={lockSettings} onChange={collapsedSidebar => change({collapsedSidebar})}/>
-          <div className="row spread wrap" data-setting="Room view" data-terms="workspace plan elevation layout" tabIndex={-1}><h3>Room view</h3>
+          <div className="row spread wrap" data-setting={choices.view.title} data-terms="workspace plan elevation layout" tabIndex={-1}><h3>{choices.view.title}</h3>
             <div className="segmented">
               <button aria-pressed={!value.elevation} disabled={lockSettings} onClick={() => change({elevation:false})}><Map size={14}/>Plan</button>
               <button aria-pressed={value.elevation} disabled={lockSettings} onClick={() => change({elevation:true})}><Layers3 size={14}/>Elevation</button>

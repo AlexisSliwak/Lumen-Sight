@@ -35,6 +35,7 @@ import {
   encodeLiveSnapshot,
 } from '../shared/protocol-v2.js';
 import {deletionBlocked, sessionClient, type SessionClient} from '../shared/account.js';
+import {occupancyCorrectionProblem} from '../shared/occupancy.js';
 import {accountOverview, activityPage, removeAccount} from './account.js';
 import {devicePage} from './device-page.js';
 import {fromWire, toWire, toWireJson} from '../shared/wire.js';
@@ -446,6 +447,16 @@ function checkReview(expected: unknown, actual: number, label: 'World revision' 
   }
   if (expected !== actual) {
     throw new HttpError(409, 'revision_conflict', label + ' changed. Refresh the property and review again.');
+  }
+}
+
+function checkReviewedEdge(expected: unknown, home: HomeRecord): void {
+  if (expected === undefined) return;
+  if (typeof expected !== 'string' || !expected.trim()) {
+    throw new HttpError(400, 'invalid_review', 'Expected a controller ID.');
+  }
+  if (expected !== home.edge.id) {
+    throw new HttpError(409, 'revision_conflict', 'The controller changed. Refresh the property and review again.');
   }
 }
 
@@ -1152,6 +1163,7 @@ function settleEdgeCommand(
         ...camera,
         ...(receipt.kind === 'calibration'
           ? {calibrated: true, eyeCalibrated: receipt.eyeCalibrated,
+            ...(camera.healthIssue === 'calibration_missing' ? {healthIssue: null} : {}),
             reprojectionError: receipt.reprojectionError ?? camera.reprojectionError}
           : {}),
         calibrationStatus: superseded ? 'queued' : failure ? 'rejected' : 'applied',
@@ -4036,6 +4048,7 @@ export async function createControlPlane(
       (state, actor, home) => {
         const body = objectBody(request);
         requireConfigRevision(body, home);
+        checkReviewedEdge(body.expectedEdgeId, home);
         const selected = verifiedLightCandidate(body, state, home);
         const entityId = stringField(body, 'entityId')!;
         if (entityId !== selected.entityId) {
@@ -4138,6 +4151,16 @@ export async function createControlPlane(
         }
         const light = home.lights.find((candidate) => candidate.id === lightId);
         if (!light) throw new HttpError(404, 'light_not_found', 'Light not found.');
+        // Another operator can change the override without advancing config_revision.
+        const expected = body.expectedOverrideMode;
+        if (options.configuration === false && expected !== undefined) {
+          if (expected !== 'auto' && expected !== 'forced_on' && expected !== 'forced_off' && expected !== 'external_override') {
+            throw new HttpError(400, 'invalid_review', 'Expected a valid light override mode.');
+          }
+          if (expected !== light.overrideMode) {
+            throw new HttpError(409, 'revision_conflict', 'The light mode changed. Refresh and review the light again.');
+          }
+        }
         const updated = transform(light, body, home);
         const lights = home.lights.map((candidate) => candidate.id === lightId ? updated : candidate);
         if (action === 'assigned') {
@@ -4348,11 +4371,21 @@ export async function createControlPlane(
             'Occupancy count must be an integer between 0 and 10000.');
         }
         checkReview(body.expectedWorldRevision, home.summary.worldRevision, 'World revision');
+        checkReviewedEdge(body.expectedEdgeId, home);
         const section = home.occupancy.find(item => item.sectionId === sectionId);
         if (!section) {
           throw new HttpError(404, 'section_not_found', 'Section not found.');
         }
         checkReview(body.expectedCount, section.count, 'Section count');
+        const problem = occupancyCorrectionProblem(section.coverage, section.inferredOccupancyEnabled);
+        if (problem) throw new HttpError(422, 'invalid_occupancy', problem);
+        if (home.summary.worldRevision > 0 && home.worldConfiguration) {
+          const authored = home.worldConfiguration.sections.find(item => item.id === sectionId);
+          if (!authored?.confirmed || authored.coverage !== 'blind' || authored.occupancyPolicy !== 'infer_from_portals') {
+            throw new HttpError(422, 'invalid_occupancy',
+              'Only confirmed blind sections with portal inference support count corrections.');
+          }
+        }
         if (!home.edge.id) {
           throw new HttpError(409, 'edge_required', 'Pair an edge before reconciling occupancy.');
         }

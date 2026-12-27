@@ -1,4 +1,5 @@
 import type {RuntimeSnapshot} from './contracts.js';
+import {cameraAdvice} from './camera-health.ts';
 
 export interface Reading {
   open?: {key: string; label: string; target: string};
@@ -44,7 +45,7 @@ export function liveGroups(snapshot: Pick<RuntimeSnapshot, 'cameras' | 'lights' 
       return {
         name: c.name, open: {key: 'cameras', label: 'Review camera', target: c.id},
         values: [c.state.replaceAll('_', ' '), calibration],
-        issue: c.state !== 'online' ? 'Check feed' : c.lastFrameAt === null ? 'No frame reported'
+        issue: c.state !== 'online' ? cameraAdvice(c.healthIssue)?.label ?? 'Check feed' : c.lastFrameAt === null ? 'No frame reported'
           : change === 'queued' ? 'Awaiting calibration' : change === 'rejected' ? 'Review calibration'
           : !c.calibrated ? 'Needs calibration' : c.eyeCalibrated === false ? 'Needs eye height'
           : c.eyeCalibrated == null ? 'Check eye height' : '',

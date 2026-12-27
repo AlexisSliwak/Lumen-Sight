@@ -3,6 +3,20 @@ export const maximumArchiveBytes = 32768;
 export const project = "https://github.com/AlexisSliwak/Lumen-Sight";
 export const defaults = Object.freeze({channel: "stable", alerts: true, automatic: false});
 
+export const stageHref = (route, stage) => "#setup-" + route.id + "-" + stage;
+
+export function setupLinks(route, lastSetup) {
+  const next = route.steps.find(step => !route.completed.has(step));
+  const firstUnchecked = next && stageHref(route, next);
+  const selected = lastSetup.route === route.id;
+  return {
+    card: firstUnchecked ?? stageHref(route, route.steps[0]),
+    firstUnchecked,
+    resume: selected && route.completed.size > 0 ? firstUnchecked : undefined,
+    lastViewed: selected && lastSetup.step ? stageHref(route, lastSetup.step) : undefined,
+  };
+}
+
 export function searchText(value) {
   return value.toLowerCase()
     .replaceAll("⌘", "ctrl ").replaceAll("⇧", "shift ").replaceAll("⌥", "alt ")
@@ -18,9 +32,13 @@ export function searchContent(value, title = "") {
 }
 
 export function scenarioExample(id, file, code, {title, description}) {
-  const command = "mkdir -p work\n./build/managed/debug/lumen_sim scenarios/" + file + " --trace work/" + id + ".jsonl";
-  const search = searchContent([file, title, description, code, command].join(" "));
-  return {title, description, command, search};
+  const simulator = "./build/managed/debug/lumen_sim ";
+  const filename = "lumensight-" + id + ".sim";
+  const download = "data:text/plain;charset=utf-8," + encodeURIComponent(code + "\n");
+  const exampleCommand = simulator + filename;
+  const command = "mkdir -p work\n" + simulator + "scenarios/" + file + " --trace work/" + id + ".jsonl";
+  const search = searchContent([file, title, description, code, command, exampleCommand].join(" "));
+  return {title, description, command, filename, download, exampleCommand, search};
 }
 
 function preview(source, phrase, terms) {
@@ -84,11 +102,24 @@ export function searchGuide(index, query, currentRoute) {
   return results.sort((a, b) => b.score - a.score);
 }
 
+// A setup card points to a different step as its checklist changes. Save only
+// concrete destinations, including each route's version of a shared step.
+export function guideDestinations(index) {
+  const places = new Map();
+  for (const entry of index) {
+    if (entry.chapter || entry.topic) places.set(entry.href, entry);
+    for (const variant of entry.variants ?? []) {
+      places.set(variant.href, {href: variant.href, title: entry.title, kind: entry.kind + " · " + variant.name});
+    }
+  }
+  return places;
+}
+
 function requireValid(value) {
   if (!value) throw new Error("Use an unmodified LumenSight guide export. Your progress is unchanged.");
 }
 
-export function parseArchive(text, routes) {
+export function parseArchive(text, routes, destinations) {
   requireValid(typeof text === "string" && text.length <= maximumArchiveBytes);
   let archive;
   try { archive = JSON.parse(text); } catch { requireValid(false); }
@@ -103,8 +134,46 @@ export function parseArchive(text, routes) {
   }
   const {channel, alerts, automatic} = archive.preferences;
   requireValid(["stable", "nightly"].includes(channel) && typeof alerts === "boolean" && typeof automatic === "boolean");
-  requireValid(archive.route === "" || routes.some(route => route.id === archive.route));
-  return {format: archiveFormat, route: archive.route, progress, preferences: {channel, alerts, automatic}};
+  const route = routes.find(route => route.id === archive.route);
+  requireValid(archive.route === "" || route);
+  const data = {format: archiveFormat, route: archive.route, progress, preferences: {channel, alerts, automatic}};
+  // Older v1 exports have neither field. Never accept arbitrary links or
+  // imported display text, even when a file claims to come from this guide.
+  if (archive.step !== undefined) {
+    requireValid(archive.step === "" || route?.steps.includes(archive.step));
+    data.step = archive.step;
+  }
+  if (archive.saved !== undefined) {
+    const {saved} = archive;
+    requireValid(Array.isArray(saved) && saved.length <= destinations?.size &&
+      saved.every(href => destinations.has(href)) && new Set(saved).size === saved.length);
+    data.saved = saved;
+  }
+  return data;
+}
+
+export function parseProfile(text, routes, destinations) {
+  const stored = JSON.parse(text);
+  const parse = value => parseArchive(JSON.stringify(value), routes, destinations);
+  const archive = parse(stored.archive);
+  const answered = stored.answered === true;
+  if (!answered) archive.preferences.automatic = false;
+  const dismissed = typeof stored.dismissed === "string" ? stored.dismissed : "";
+  let previous;
+  if (stored.previous) {
+    // A retired destination can invalidate undo without affecting the current profile.
+    try { previous = parse(stored.previous); } catch { previous = undefined; }
+  }
+  return {archive, answered, dismissed, previous};
+}
+
+export function replaceProgress(current, incoming) {
+  const previous = {...current};
+  // Clearing checklists and importing an older backup leave saved links
+  // alone. An undo must also keep any links saved since that action.
+  if (incoming.saved === undefined) delete previous.saved;
+  const preferences = {...incoming.preferences, automatic: current.preferences.automatic};
+  return {previous, next: {...incoming, saved: incoming.saved ?? current.saved, preferences}};
 }
 
 export function parseBuild(value) {

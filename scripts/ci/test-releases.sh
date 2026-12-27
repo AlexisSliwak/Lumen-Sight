@@ -15,7 +15,7 @@ for dir in . desktop edge mobile guide-site cloud-worker; do
   echo '{"type":"module","version":"1.0.0","packageManager":"pnpm@11.5.1"}' > "$dir/package.json"
 done
 mkdir -p mobile/src shared docs
-for file in mobile/src/App.tsx mobile/pnpm-lock.yaml shared/{account,preferences,releases,wire}.ts docs/mobile.md; do
+for file in mobile/src/App.tsx mobile/pnpm-lock.yaml shared/{account,activation,camera-health,contracts,live-status,occupancy,preferences,releases,wire}.ts docs/mobile.md; do
   echo 'fixture' > "$file"
 done
 cp "$root/shared/releases.ts" shared/releases.ts

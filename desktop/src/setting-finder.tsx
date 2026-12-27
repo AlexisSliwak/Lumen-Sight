@@ -19,7 +19,16 @@ function matches(field: HTMLInputElement) {
   return results;
 }
 
-export function SettingFinder() {
+export function focusSetting(target: HTMLElement) {
+  if (!target.isConnected) return;
+  if (target instanceof HTMLDetailsElement) target.open = true;
+  const control = target.querySelector<HTMLElement>('button[aria-pressed=true]:enabled') ??
+    target.querySelector<HTMLElement>('summary, button:enabled, input:enabled') ?? target;
+  control.focus({preventScroll: true});
+  target.scrollIntoView({block: 'center'});
+}
+
+export function SettingFinder({choices}: {choices: readonly {title: string; current: string}[]}) {
   const [query, search] = useState('');
   const [results, update] = useState<Match[]>([]);
   const [index, select] = useState(0);
@@ -34,11 +43,7 @@ export function SettingFinder() {
   }
   function jump({target}: Match) {
     close();
-    if (!target.isConnected) return;
-    if (target instanceof HTMLDetailsElement) target.open = true;
-    const control = target.querySelector<HTMLElement>('summary, button:enabled, input:enabled') ?? target;
-    control.focus({preventScroll: true});
-    target.scrollIntoView({block: 'center'});
+    focusSetting(target);
   }
   return <div className="setting-finder search"
     onBlur={event => {if (!event.currentTarget.contains(event.relatedTarget)) close();}}>
@@ -66,7 +71,10 @@ export function SettingFinder() {
       {results.map((match, offset) => <button role="option" key={match.title}
         id={'setting-result-' + offset} aria-selected={offset === index} tabIndex={-1}
         ref={offset === index ? active : undefined} onMouseDown={event => event.preventDefault()}
-        onClick={() => jump(match)}>{match.title}</button>)}
+        onClick={() => jump(match)}>
+        <span>{match.title}</span>
+        <span className="setting-value">{choices.find(choice => choice.title === match.title)?.current}</span>
+      </button>)}
       {!results.length && <small role="status">No matching settings</small>}
     </div>}
   </div>;

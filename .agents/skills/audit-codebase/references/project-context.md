@@ -87,6 +87,10 @@ must release resources and preserve the project. Close on a second display
 and reopen with that display disconnected. Interrupt a dirty edit, open the
 recovery copy and verify the installed world stays unchanged through Save As.
 Check object search after undo and a new branch at the same revision.
+Find an exact linked ID beyond the result limit. Duplicate a shape near the
+copy limit, cancel a preview and undo the whole group. Check shape identity,
+protected entities and device links. Compare isolation undo with Show All
+Hidden when the user already hid objects.
 
 **Evidence:** `tests/editor_app_tests.cpp`, `editor_graphics_tests.cpp`,
 `editor_renderer_tests.cpp`; scenarios 07-12 and 15-16; graphical smoke modes
@@ -110,11 +114,16 @@ quality and projection; chunk assembly; decode/inference/submission queue bounds
 one camera's stall versus other cameras; fairness, dropped work and freshness;
 camera stop/restart generations; late callbacks; partial stdout/stderr lines;
 native process exit/hang/readiness; timer ordering and idle-home advancement.
+Trace [health codes](../../../../shared/camera-health.ts) through the edge
+outbox, JSON and binary snapshots. Send unknown diagnostics and check for
+source disclosure. Race an old success against an authentication failure,
+the no-frame timeout and a rate-limited repeat failure. Confirm a fresh
+successful epoch removes the issue without changing cloud consent.
 Trace producer timestamps through 200 ms epochs to core output. One-second
 observation freshness and current queue limits are implementation facts to
 recheck, not immutable product specifications.
 
-**Evidence:** `edge/tests/onvif.test.ts`, `camera-supervisor.test.ts`,
+**Evidence:** `edge/tests/onvif.test.ts`, `camera-supervisor.test.ts`, `camera-health.test.ts`,
 `calibration.test.ts`, `inference.test.ts`, `core-oracle.test.ts`,
 fixture files and the real pinned-model golden check. Read
 [model manifest](../../../../models/manifest.json) and
@@ -144,6 +153,11 @@ Repeat after dispatch and with an older command record. Confirm controller
 identity and active lease on local pause, including a conflicting revision,
 a lost reply and later reactivation. Verify that changing an override cannot
 make an old device report appear fresh.
+Replace a controller between fixture selection and confirmation using the
+same Home Assistant entity ID. Verify that an expired or replaced selection
+requires a new review. Change the mode from a second client during Resume
+Auto without advancing the configuration. Check that the stale request
+leaves the newer override and queued command intact.
 
 **Evidence:** `edge/tests/runtime-races.test.ts`,
 `command-idempotency.test.ts`, `home-assistant.test.ts`,
@@ -281,9 +295,20 @@ race cancellation and session revocation against confirmation. Check the old
 and new factors, one-use recovery codes, other sessions, lost receipts and
 redaction after a restart. Verify that one-time device approval
 and bootstrap leave no unused sessions. Test logout after bearer expiry.
+Compare equal-time sign-ins before and after filtering and refreshing.
+Check pairing expiry while the setup form is open and compare several
+grants for the same device with grants sharing only a fingerprint prefix.
 Distinguish coordinator sign-out from revoking each phone grant on its bound
 controller. Observe a rejected upload, foregrounding, local removal and
 re-pairing without losing saved frames.
+
+Trace [count reviews](../../../../shared/occupancy.ts) from the displayed
+section through desktop, terminal and phone to the coordinator and edge.
+Try a covered section and a blind one without portal inference. Change a
+reading, replace the login or hand off the controller between review and
+delivery. Verify a delayed write cannot follow a replacement controller.
+Drop replies around a correction, clear and return to the first choice.
+Check request identity, accepted receipts and later readings separately.
 
 **Evidence:** `cli/tests/control-plane.test.ts`, `session-store.test.ts`,
 `home-live-stream.test.ts`, `edge/tests/protocol-v2.test.ts`,
@@ -311,6 +336,9 @@ upload interleavings; endpoint/token scope and expiry; real request/response
 cancellation; partial/duplicate chunks and exact accepted ACK before deletion.
 Check crop/pose/intrinsics/depth counts against actual producer encoding.
 RGB fallback must not fabricate metric depth or world pose.
+Retry just one of several saved passes after a partial upload. Check frame
+acknowledgements, interrupted finalization and backgrounding against the
+selected pass, leaving the other journals intact.
 
 **Evidence:** `mobile/__tests__/mapping.test.ts`, `mobile/__tests__/platform.test.ts`,
 `mobile/__tests__/spool.test.ts`, `mobile/__tests__/App.test.tsx`,
@@ -420,6 +448,13 @@ scene/listener/animation disposal; truthful previews and capabilities.
 Open search during a disconnect and remove a highlighted fixture before Enter.
 Check that results stay within the selected property and never trigger a device
 command. Check help drafts offline and exclude property and contact details.
+Remove a zone reading during assignment and verify the existing link is
+preserved. After adding a fixture, check its ID, unmanaged state and the
+next selection. Move one calibration marker and verify that undo restores
+all the original measurements. Change a fixture override during confirmation.
+Follow a service check while a previous operation completes. Restore one preference with
+update consent unanswered. In the guide, exercise exact saved destinations,
+conflicting tabs, corrupt undo history and storage exhaustion before export.
 Cross-check README, docs, commands, environment examples, release notices,
 AGENTS.md and this skill/reference package. Confirm links, directories, actual
 button labels and current source-versus-installed commands. Do not rewrite

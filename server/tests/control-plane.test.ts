@@ -973,26 +973,25 @@ test('home creation is explicit, idempotent, revisioned, and never camera-create
     },
   });
   assert.equal(claimed.statusCode, 201, claimed.body);
-  const addedLight = await app.inject({
+  const selection = {
+    entity_id: 'light.entry',
+    display_name: 'Entry',
+    candidate_attestation: lightCandidateAttestation(identity, snapshot.home.id, {
+      entityId: 'light.entry', name: 'Entry', reportedState: 'on', connected: true,
+    }),
+    expected_config_revision: paired.home.config_revision,
+  };
+  const enroll = (edgeId: string, key: string) => app.inject({
     method: 'POST',
     url: `/api/v2/homes/${snapshot.home.id}/lights`,
-    headers: authenticated(owner.accessToken, 'explicit-light-01'),
-    payload: {
-      entity_id: 'light.entry',
-      display_name: 'Entry',
-      candidate_attestation: lightCandidateAttestation(
-        identity,
-        snapshot.home.id,
-        {
-          entityId: 'light.entry',
-          name: 'Entry',
-          reportedState: 'on',
-          connected: true,
-        },
-      ),
-      expected_config_revision: paired.home.config_revision,
-    },
+    headers: authenticated(owner.accessToken, key),
+    payload: {...selection, expected_edge_id: edgeId},
   });
+  const staleSelection = await enroll('previous-controller', 'old-controller-selection');
+  assert.equal(staleSelection.statusCode, 409, staleSelection.body);
+  assert.equal(staleSelection.json<{error: {code: string}}>().error.code, 'revision_conflict');
+  assert.equal((await enroll('', 'empty-controller-selection')).statusCode, 400);
+  const addedLight = await enroll(claimed.json<{edge_id: string}>().edge_id, 'explicit-light-01');
   assert.equal(addedLight.statusCode, 201, addedLight.body);
   const pendingLight = addedLight.json<{
     desired_on: boolean;

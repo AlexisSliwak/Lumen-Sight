@@ -22,14 +22,88 @@ export function serviceStatus(service: Component) {
   return service.status.toLowerCase() + (service.health ? ' · ' + service.health : '');
 }
 
-export function serviceCondition(provider: Provider, service: Component) {
+export function serviceCondition(provider: Provider, service: Component, stackStopped = false) {
   if (provider === 'railway') return service.status === 'SUCCESS' ? 'deployed' : 'review';
   const optional = service.id === 'worker' || service.id === 'edge';
   if ((optional && service.status === 'setup needed') ||
-      (service.id === 'worker' && service.status === 'not started')) return 'optional';
+      (service.id === 'worker' && (service.status === 'not started' || (stackStopped && service.status === 'exited')))) return 'optional';
   if (service.status !== 'running' || (optional && !service.operations.includes('restart'))) return 'review';
   if (optional && !service.health) return 'running';
   return service.health === 'healthy' ? 'healthy' : 'review';
+}
+
+// Follow the private Compose dependencies. The controller and worker do not
+// contribute to the five-service health count.
+const storage = ['postgres', 'redis', 'minio'];
+const stack = [...storage, 'coordinator', 'gateway'];
+
+function priority(provider: Provider, item: Component, stopped: boolean) {
+  if (provider === 'railway') return item.status === 'FAILED' || item.status === 'CRASHED' ? 0 : 1;
+  // A controller can use a hosted coordinator while the private stack is off.
+  if (stopped && !stack.includes(item.id)) return -1;
+  if (storage.includes(item.id)) return item.status === 'running' && item.health === 'starting' ? 1 : 0;
+  return item.id === 'coordinator' ? 2 : item.id === 'gateway' ? 3 : item.id === 'edge' ? 4 : 5;
+}
+
+export function checkAdvice(provider: Provider, item: Component) {
+  if (provider === 'railway') {
+    switch (item.status) {
+      case 'FAILED': return 'Check Build Logs in Railway, then Deploy Logs if the build succeeded.';
+      case 'CRASHED': return 'Check Deploy Logs in Railway before redeploying.';
+      case 'not deployed': return 'Open Railway to check this environment and deploy the service.';
+      case 'STOPPED': case 'REMOVED': case 'SLEEPING':
+        return 'Check whether this service should be running before you redeploy it.';
+      default: return 'Check the latest deployment in Railway, then refresh here.';
+    }
+  }
+  if (item.status === 'running' && item.health === 'starting') return 'Wait for the check to finish, then refresh.';
+  if (stack.includes(item.id)) {
+    if (item.status === 'not started') return 'Use Start on the private stack to include its dependencies.';
+    if (item.status === 'running' && !item.health) return 'Docker did not report health. Check again before continuing setup.';
+  }
+  if (storage.includes(item.id)) return 'Check storage before the coordinator and gateway.';
+  if (item.id === 'coordinator') return 'Check the coordinator before the secure gateway.';
+  if (item.id === 'gateway') return 'Check the gateway before pairing with the private stack.';
+  if (item.id === 'edge') return 'Check the property and controller binding before interrupting local lighting.';
+  return 'Check whether the optional inference worker should be running.';
+}
+
+interface ServiceChecks {
+  all: Component[];
+  flagged: Component[];
+  stopped: boolean;
+  title: string;
+  advice: string;
+  step: 'refresh' | 'guide' | 'review' | 'account';
+}
+
+export function serviceChecks(list: ServiceList): ServiceChecks {
+  const all = servicesIn(list);
+  const local = list.provider === 'local';
+  const base = local ? all.filter(item => stack.includes(item.id)) : [];
+  const stopped = local && base.length === stack.length &&
+    base.every(item => ['not started', 'created', 'exited'].includes(item.status));
+  const flagged = all.filter(item => serviceCondition(list.provider, item, stopped) === 'review')
+    .sort((a, b) => priority(list.provider, a, stopped) - priority(list.provider, b, stopped));
+  if (!all.length || (local && base.length !== stack.length)) {
+    return {all, flagged, stopped, title: 'Incomplete service list', step: 'refresh', advice: 'Refresh to check the missing services.'};
+  }
+  if (stopped && flagged.length === base.length) {
+    const fresh = base.every(item => item.status === 'not started');
+    return {all, flagged, stopped, title: fresh ? 'Before you start' : 'Private stack stopped', step: 'guide',
+      advice: 'Unlock your keyring, check access to ghcr.io and make sure ports 8787, 8789 and 8790 are available. Start the private stack to launch all five services together.'};
+  }
+  const healthy = base.filter(item => serviceCondition('local', item) === 'healthy').length;
+  const title = local ? healthy + ' of ' + stack.length + ' stack services healthy' :
+    'Deployment succeeded for ' + (all.length - flagged.length) + ' of ' + all.length + (all.length === 1 ? ' service' : ' services');
+  const first = flagged[0];
+  if (first) {
+    const advice = first.name + ' · ' + serviceStatus(first) + '. ' + checkAdvice(list.provider, first);
+    return {all, flagged, stopped, title, step: 'review', advice};
+  }
+  return {all, flagged, stopped, title, step: 'account', advice: local ?
+    'For local sign-in, check that Account uses http://127.0.0.1:8787.' :
+    'For a hosted coordinator, check its public HTTPS address in Account.'};
 }
 
 export function matchesService(service: Component, query: string) {

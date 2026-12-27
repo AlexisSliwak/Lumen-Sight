@@ -34,7 +34,7 @@ const lumen: Dashboard = {
   operate: (...args) => invoke('operate', ...args),
   connectRailway: token => invoke('railway', token),
   forgetRailway: () => invoke('forget'),
-  setupEdge: (home, pairingCode, url) => invoke('edge-setup', home, pairingCode, url),
+  setupEdge: (...args) => invoke('edge-setup', ...args),
   rebind: home => invoke('edge-rebind', home),
   open: tool => invoke('open', tool),
 };

@@ -1,22 +1,23 @@
 import React, {useMemo, useState, useSyncExternalStore} from 'react';
 import {FlatList, Text, View, type ListRenderItem} from 'react-native';
+import {matchWords} from '../../shared/live-status';
+import {cameraAdvice} from '../../shared/camera-health';
 import type {ReadinessIssue} from './api';
 import type {Controller, Property} from './controller';
 import type {Runtime} from './models';
 import type {PhoneSettings} from './preferences';
 import {Button, SearchField, styles} from './ui';
+import {zoneName, type HomeView, type ZoneGroups} from './ZoneActivity';
 
 export type DeviceTab = 'lights' | 'cameras' | 'occupancy';
 export type PropertyTab = 'home' | DeviceTab | 'mapping';
 type Flag = {reason: string; category: 'connectionNotifications' | 'automationNotifications'};
 type Light = Runtime['lights'][number];
 type Reading = {id: string; name: string; entity?: string; zones?: Light['zones']};
-type Entry = {tab: DeviceTab; id: string; title: string};
+type Entry = {tab: DeviceTab | 'zone'; id: string; title: string};
 
-function matches(entry: Reading, query: string) {
-  return entry.name.toLowerCase().includes(query) || entry.id.toLowerCase().includes(query) ||
-    entry.entity?.toLowerCase().includes(query) ||
-    entry.zones?.some(zone => zone.name.toLowerCase().includes(query) || zone.id?.toLowerCase().includes(query));
+function matches(entry: Reading, match: ReturnType<typeof matchWords>, issue?: Flag) {
+  return match([entry.name, entry.id, entry.entity, issue?.reason, entry.zones?.map(zoneName).join(' ')].join(' '));
 }
 
 export function PropertyList({homes, busy, loaded, select}: {
@@ -26,8 +27,12 @@ export function PropertyList({homes, busy, loaded, select}: {
   select: (home: Property) => void;
 }) {
   const [term, setTerm] = useState('');
-  const query = term.trim().toLowerCase();
-  const visible = useMemo(() => query ? homes.filter(home => matches(home, query)) : homes, [homes, query]);
+  const query = term.trim();
+  const visible = useMemo(() => {
+    if (!query) return homes;
+    const match = matchWords(query);
+    return homes.filter(home => matches(home, match));
+  }, [homes, query]);
   return <FlatList
     data={visible}
     keyExtractor={home => home.id}
@@ -68,13 +73,23 @@ export function lightFlag(light: Light) {
 }
 
 export function cameraFlag(camera: Runtime['cameras'][number]) {
-  if (camera.state !== 'online') return connection('Camera ' + camera.state.replace(/_/g, ' '));
+  if (camera.state !== 'online')
+    return connection(cameraAdvice(camera.healthIssue)?.label ?? 'Camera ' + camera.state.replace(/_/g, ' '));
   if (camera.frameStale) return connection('Stale frame');
   if (camera.observedAt === null) return connection('No frame reported');
   if (camera.calibration === 'queued') return connection('Awaiting calibration');
   if (!camera.calibrated || camera.eyeCalibrated === false || camera.calibration === 'rejected')
     return connection('Calibration needed');
   if (camera.eyeCalibrated == null) return connection('Eye height unconfirmed');
+}
+
+export function CameraHint({camera}: {camera: Runtime['cameras'][number]}) {
+  const advice = cameraAdvice(camera.healthIssue);
+  if (!advice) return null;
+  return <View>
+    <Text style={styles.highlight}>{'Last reported issue · ' + advice.label}</Text>
+    <Text style={styles.label}>{advice.action}</Text>
+  </View>;
 }
 
 export function sectionFlag(section: Runtime['sections'][number]) {
@@ -129,32 +144,38 @@ export function ActivationCheck({controller, runtime, busy, open}: {
   </>;
 }
 
-export function HomeOverview({runtime, live, settings, open, showOverrides, readiness}: {
+export function HomeOverview({runtime, stale, settings, open, showOverrides, readiness, term, change, groups, openZone}: {
   runtime: Runtime;
-  live: boolean;
+  stale: boolean;
   settings: PhoneSettings;
   open: OpenDevice;
   showOverrides: () => void;
   readiness?: React.ReactNode;
+  term: string;
+  change: (view: HomeView) => void;
+  groups: ZoneGroups;
+  openZone: (id: string) => void;
 }) {
   const {value} = useSyncExternalStore(settings.subscribe, settings.getSnapshot);
-  const {cameras, lights, sections} = runtime;
-  const [term, setTerm] = useState('');
-  const query = term.trim().toLowerCase();
-  const {rows, on, online, people, overrides} = useMemo(() => {
+  const {cameras, lights, sections, zoneReports} = runtime;
+  const query = term.trim();
+  const {rows, on, online, people, overrides, hasZones} = useMemo(() => {
     const rows: Entry[] = [];
+    const match = query ? matchWords(query) : undefined;
     function add(tab: DeviceTab, item: Reading, flag?: Flag) {
-      if (query) {
-        if (matches(item, query)) rows.push({tab, id: item.id, title: itemLabel(tab, item)});
+      if (match) {
+        if (matches(item, match, flag)) rows.push({tab, id: item.id, title: itemLabel(tab, item)});
       } else if (flag && value[flag.category]) rows.push({tab, id: item.id, title: item.name + ' · ' + flag.reason});
     }
     let lit = 0, connected = 0, count = 0, overrides = 0;
+    let hasZones = !!zoneReports?.size;
     for (const camera of cameras) {
       add('cameras', camera, cameraFlag(camera));
       if (camera.state === 'online') connected++;
     }
     for (const light of lights) {
       add('lights', light, lightFlag(light));
+      hasZones ||= light.zones.some(zone => zone.id);
       if (light.reported === 'on') lit++;
       if (isOverride(light)) overrides++;
     }
@@ -162,11 +183,13 @@ export function HomeOverview({runtime, live, settings, open, showOverrides, read
       add('occupancy', section, sectionFlag(section));
       count += section.count;
     }
-    return {rows, on: lit, online: connected, people: count, overrides};
-  }, [cameras, lights, sections, value, query]);
-  const stale = !live || !runtime.edge.online || runtime.edge.expiresAt == null;
+    if (match) for (const {id, zone} of groups.values()) {
+      if (match(zoneName(zone))) rows.push({tab: 'zone', id, title: 'Zone · ' + zoneName(zone)});
+    }
+    return {rows, on: lit, online: connected, people: count, overrides, hasZones};
+  }, [cameras, lights, sections, zoneReports, value, query, groups]);
   const muted = !value.connectionNotifications || !value.automationNotifications;
-  const empty = !lights.length && !cameras.length && !sections.length;
+  const empty = !lights.length && !cameras.length && !sections.length && !hasZones;
   return <FlatList
     data={rows}
     keyExtractor={issue => issue.tab + '/' + issue.id}
@@ -175,11 +198,12 @@ export function HomeOverview({runtime, live, settings, open, showOverrides, read
     ListHeaderComponent={<View style={styles.card}>
       <Text style={styles.title} accessibilityRole="header">Property overview</Text>
       <Text style={styles.note}>World {runtime.worldRevision} · Config {runtime.configRevision} · Event {runtime.eventSequence}</Text>
-      {(!empty || !!term) && <SearchField label="Search this property" placeholder="Name, ID, entity or zone"
-        value={term} onChange={setTerm}/>}
+      {(!empty || !!term) && <SearchField label="Search this property" placeholder="Name, ID, entity, zone or issue"
+        value={term} onChange={text => change({term: text})}/>}
       {!query && <View style={styles.row}>
         <Button title={`Lights · ${on} of ${lights.length} reported on`} tone="quiet" onPress={() => open('lights')}/>
         {overrides > 0 && <Button title={`Light overrides · ${overrides}`} tone="quiet" onPress={showOverrides}/>}
+        {hasZones && <Button title="Zone activity" tone="quiet" onPress={() => change({term: '', zones: 'all'})}/>}
         <Button title={`Cameras · ${online} of ${cameras.length} reported online`} tone="quiet" onPress={() => open('cameras')}/>
         <Button title={sections.length ? `People · ${people} counted` : 'People · No sections'} tone="quiet"
           onPress={() => open('occupancy')}/>
@@ -194,11 +218,12 @@ export function HomeOverview({runtime, live, settings, open, showOverrides, read
     ListEmptyComponent={query ? <Text style={styles.label}>No matching results.</Text> : empty ? <Text style={styles.label}>
       Set up this property in Studio. Pair the controller, add devices and confirm the mapped sections.
     </Text> : !muted && !stale ? <Text style={styles.label}>No flagged items in the latest readings.</Text> : undefined}
-    renderItem={({item}) => <Button title={item.title} tone="quiet" onPress={() => open(item.tab, item.id)}/>}
+    renderItem={({item}) => <Button title={item.title} tone="quiet"
+      onPress={() => item.tab === 'zone' ? openZone(item.id) : open(item.tab, item.id)}/>}
   />;
 }
 
-export function DeviceList<T extends Reading>({entries, focus, flag, search, empty, renderItem, override, overridesOnly}: {
+export function DeviceList<T extends Reading>({entries, focus, flag, search, empty, renderItem, override, overridesOnly, header}: {
   entries: T[];
   focus?: string;
   flag: (entry: T) => Flag | undefined;
@@ -207,19 +232,20 @@ export function DeviceList<T extends Reading>({entries, focus, flag, search, emp
   renderItem: ListRenderItem<T>;
   override?: (entry: T) => boolean;
   overridesOnly?: boolean;
+  header?: React.ReactNode;
 }) {
   const [filter, setFilter] = useState<'all' | 'flagged' | 'overrides'>(overridesOnly ? 'overrides' : 'all');
   const [term, setTerm] = useState('');
   // Pin a tapped Home issue, then keep the original order within each group.
   const visible = useMemo(() => {
-    const query = term.trim().toLowerCase();
+    const match = term.trim() ? matchWords(term) : undefined;
     const flagged: T[] = [], normal: T[] = [];
     let target: T | undefined;
     for (const entry of entries) {
-      const attention = !!flag(entry);
+      const attention = flag(entry);
       if (filter === 'flagged' && !attention) continue;
       if (filter === 'overrides' && !override?.(entry)) continue;
-      if (query && !matches(entry, query)) continue;
+      if (match && !matches(entry, match, attention)) continue;
       if (entry.id === focus) target = entry;
       else (attention ? flagged : normal).push(entry);
     }
@@ -230,19 +256,20 @@ export function DeviceList<T extends Reading>({entries, focus, flag, search, emp
     keyExtractor={entry => entry.id}
     keyboardShouldPersistTaps="handled"
     contentContainerStyle={styles.content}
-    ListHeaderComponent={entries.length || term || filter !== 'all' ? <View>
+    ListHeaderComponent={<View>
+      {header}
       {(entries.length >= 5 || !!term) && <SearchField label={search}
-        placeholder={override ? 'Name, ID, entity or zone' : 'Name or ID'} value={term} onChange={setTerm}/>}
-      <View style={styles.row}>
+        placeholder={override ? 'Name, ID, entity, zone or issue' : 'Name, ID or issue'} value={term} onChange={setTerm}/>}
+      {(entries.length > 0 || !!term || filter !== 'all') && <View style={styles.row}>
         <Button title={filter === 'flagged' ? 'Show all' : 'Show flagged only'} selected={filter === 'flagged'}
           tone="quiet" onPress={() => setFilter(filter === 'flagged' ? 'all' : 'flagged')}/>
         {override && <Button title={filter === 'overrides' ? 'Show all' : 'Show overrides only'} selected={filter === 'overrides'}
           tone="quiet" onPress={() => setFilter(filter === 'overrides' ? 'all' : 'overrides')}/>}
-      </View>
+      </View>}
       {(filter !== 'all' || !!term.trim()) && <Text style={styles.note} accessibilityLiveRegion="polite">
         {`${visible.length} of ${entries.length}`}{filter === 'flagged' ? ' · Flagged only' : filter === 'overrides' ? ' · Overrides only' : ''}
       </Text>}
-    </View> : undefined}
+    </View>}
     ListEmptyComponent={<Text style={styles.label}>
       {!entries.length ? empty : term.trim() ? 'No matching results.' : filter === 'overrides' ? 'No light overrides.' : 'No flagged items.'}
     </Text>}

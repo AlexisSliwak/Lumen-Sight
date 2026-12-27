@@ -154,8 +154,15 @@ role. With more than one property, search by property name or ID.
 If the list cannot load, check your connection and choose **Refresh
 properties**. For a missing property snapshot choose **Retry connection**.
 
-In **Settings → Load account details**, review **Active sessions** and
-check sign-in dates before confirming a remote sign-out. **Export personal data** sends a private JSON
+In **Settings → Load account details**, open **Active sessions**.
+**This phone** appears above **Other sessions**, ordered newest first.
+With five or more other sessions, search by client type or sign-in date.
+**Show more sessions** expands the list ten at a time. Entry numbers
+distinguish identical displayed times in this review. Check the sign-in
+and expiry times before confirming a remote sign-out. Local mapping grants
+stay active until revoked separately.
+
+**Export personal data** sends a private JSON
 copy to the destination you choose. For a large archive, save to a file
 from Studio. Use **Review account deletion** to check property impact.
 For a household that needs a new Owner, choose **Invite Owner** from the
@@ -215,17 +222,26 @@ offline, use **Pause locally** from the bound desktop.
 - **Home** shows lights reporting on, cameras reporting online and people
   counted. Tap a total to see its list. Tap a **Needs attention** item to
   bring that camera, light or section to the top of its list. **Search this
-  property** also finds healthy devices by name, ID, Home Assistant entity
-  or assigned zone. Tap a result to inspect it.
+  property** also finds healthy devices. Combine words from the name, ID,
+  Home Assistant entity, assigned zone or warning in any order. Tap a result
+  to inspect it, then return to **Home** to keep the search. **Clear** returns
+  to the overview. Switching properties clears the search.
 - **Lights** shows Reported, Desired, connectivity, zones, observation time,
   last reason and override mode.
 - **Cameras** shows connection, calibration, last frame and cloud inference.
   **Awaiting calibration** means a result is pending. **Eye height unconfirmed**
   means the controller has not reported an eye-height fit. **Calibration
   needed** indicates a missing, floor-only or rejected calibration.
+  When a controller supplies a recognized problem, the warning names it.
+  Open that camera to read **Last reported issue** and the suggested action.
+  For example, **Processing backlog** means the controller dropped an older
+  frame. Check the last health report and frame times alongside the connection
+  status. A past failure cannot tell you whether cloud processing is active.
   Owners enable encrypted cloud inference through explicit confirmation.
 - **People** shows section counts, indoor/outdoor classification, uncertainty
-  and manual reconciliation. Once a correction is queued, the field follows
+  and manual reconciliation. Owners and Managers can correct a confirmed
+  blind section using portal inference. Enter a whole number from 0 to
+  10,000. Once a correction is queued, the field follows
   the next changed count even if the phone missed an intermediate reading.
   A newer edit stays in place. A matching reading alone does not confirm a
   request whose receipt was lost.
@@ -239,9 +255,9 @@ Checking makes no changes. An Owner still confirms activation and the local
 controller rechecks the property.
 
 Lights, cameras and sections put flagged items first. Choose **Show flagged
-only** or **Show all**. Lists with five or more items support name or ID
-search. Muting a Home alert leaves the readings and flags visible in these
-lists. A paused live feed or an expired controller lease leaves the last
+only** or **Show all**. Lists with five or more items support searches by
+name, ID or warning. Muting a Home alert leaves the readings and flags
+visible in these lists. A paused live feed or an expired controller lease leaves the last
 known readings visible. If the phone loses its live feed, remote commands
 wait for reconnection or a successful **Refresh property state**. You can
 still use a valid local pairing for mapping.
@@ -260,19 +276,20 @@ newer data restores the short interval. You can refresh manually while waiting.
 Mode overrides, lifecycle, outside-light classification and camera cloud
 consent send the reviewed `expected_config_revision`. Activation and count
 corrections also include the reviewed world revision. A correction includes
-the previous count and the requested count. A conflict triggers a fresh
+the previous count, the requested count and the reviewed controller ID
+when known. A conflict triggers a fresh
 property read. Review the latest readings before confirming again.
 After a lost reply, the phone checks the latest state without repeating
 the command. A matching reading alone cannot confirm that the request
 succeeded. The phone shows an accepted request separately from a failed
 follow-up read. Use **Refresh property state** to get a new snapshot before
 sending another command. Retrying an unchanged review or invitation reuses
-its original request ID across a restart. A changed count or world requires
+its original request ID across a restart. A changed count, controller or world requires
 a new review. Signing out ends that session’s retry history.
 
 ## Light controls
 
-The app never creates or imports Home Assistant fixtures. Use
+The app never creates or imports Home Assistant fixtures. In Studio, use
 **Lights → Choose Home Assistant lights** against the bound property edge,
 then add each chosen entity explicitly with **Add fixture**.
 
@@ -280,6 +297,18 @@ Choose **Home → Light overrides** or **Lights → Show overrides only** to
 find forced and external overrides. Compare the assigned zones with the
 fixture's own state. A zone marked **On** or **Pending off** can request
 light in Auto. **No reading** means that zone's current state is unknown.
+
+Open **Home → Zone activity** to check what a zone is doing. Search by
+zone name, ID, reason or linked light. **Show active only** includes **On**
+and **Pending off**. A zone marked **Turning on** is still waiting for its
+delay. Choose **Show all zones** to include missing readings and zones
+without a linked fixture.
+
+Tap the linked light count on a zone to compare the fixtures that list
+its exact ID. Two zones with the same name can serve different lights.
+Older reports with only a zone name stay on the fixture card. **Back to
+zones** keeps your search and filter. **Show all lights** removes the zone
+filter. The same zone can also be opened directly from a Home search.
 
 For each fixture:
 
@@ -290,6 +319,9 @@ For each fixture:
 - **Resume Auto** returns the fixture to zone demand.
 - In Auto, a change at the wall switch or from another Home Assistant
   automation can put the fixture into external override.
+
+If someone changes the mode while you confirm, the coordinator keeps the
+newer override. Review the refreshed mode before sending another request.
 
 Suppose Home Assistant accepts a request to turn a light on, never confirms
 it and then refuses a request to turn it off. If you switch the light on
@@ -317,11 +349,20 @@ The **People** tab lists each confirmed section and its count. An indoor token
 that loses evidence becomes uncertain after two seconds but stays counted and
 continues to demand eligible zones.
 
-After checking the property, an Owner or Manager may enter the corrected count
-for the section or use **−1** and **+1**. **Reset to** returns the draft to
-the reported count. Only **Reconcile** and confirmation send the correction.
-If the world or the count changed during review, refresh and confirm the
-updated reading before sending another correction.
+Owners and Managers can correct a confirmed blind section that infers
+occupancy from portals. For covered or partially covered sections and blind
+sections with inference disabled, the phone explains why corrections are
+unavailable. Older reports may omit coverage or inference. The phone leaves
+the controls available when the policy is unknown and the controller
+checks eligibility.
+
+After checking the property, enter a whole number from 0 to 10,000 or use
+**−1** and **+1**. **Reset to** returns the draft to the reported count.
+Only **Reconcile** and confirmation send the correction. If the world,
+section name, count, coverage or inference setting changes during review,
+check the new reading and confirm again. A failed refresh preserves your
+draft while you stay on **People**.
+
 Reconciliation queues an audited request for the paired edge. The controller
 rechecks the world and section count at delivery. If either has changed, it
 leaves the correction unapplied. The reported count stays unchanged until
@@ -451,6 +492,15 @@ Use **Pause uploads** to keep recording locally without starting more upload
 requests. A request already sent may finish. **Finish this pass** saves the
 recording while paused. **Resume uploads** restarts delivery for this
 property. The pause applies to this selection and resets when you leave it.
+
+Each upload on **Map** shows how many frames the controller has
+acknowledged. If an upload fails, read **Last upload attempt** on the
+affected pass. When several passes are saved, **Retry this pass** retries
+one finished recording. **Retry upload** checks the whole queue for the
+selected property. Neither action submits an interrupted recording or
+approves a preview. When all frames have been acknowledged, retry requests
+the final result only. If the controller cannot confirm it, check the
+world in Studio before discarding the phone’s copy.
 
 During a walkthrough, a failed upload retries on the next captured frame.
 After another failure the phone waits for a frame at least one second later,

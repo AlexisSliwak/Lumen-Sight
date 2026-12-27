@@ -613,6 +613,10 @@ EditorMesh primitiveMesh(EditorPrimitive primitive, const Aabb& bounds) {
     return boxMesh(bounds);
 }
 
+bool editorObjectIdShared(const SpatialWorld& world, const std::string& id) {
+    return world.entities.contains(id) && world.surfaces.contains(id);
+}
+
 bool editorObjectHidden(
     const SpatialWorld& world,
     const std::string& id) {
@@ -1679,9 +1683,14 @@ void EditorSession::reconcileSelection(const SpatialWorld* beforeVisibilityChang
         return beforeVisibilityChange && editorObjectHidden(*snapshot.world, id)
             && !editorObjectHidden(*beforeVisibilityChange, id);
     };
-    if (status_.selection && newlyHidden(*status_.selection)
+    // Undo can restore a same-named entity behind a selected surface. An
+    // ID-only selection must not silently switch to that entity on Delete.
+    const bool becameAmbiguous = status_.selection && beforeVisibilityChange
+        && status_.selectedVertexRefs.empty() && editorObjectIdShared(*snapshot.world, *status_.selection)
+        && !editorObjectIdShared(*beforeVisibilityChange, *status_.selection);
+    if (becameAmbiguous || (status_.selection && newlyHidden(*status_.selection)
         && (snapshot.world->entities.contains(*status_.selection)
-            || snapshot.world->surfaces.contains(*status_.selection))) {
+            || snapshot.world->surfaces.contains(*status_.selection)))) {
         status_.selection.reset();
         status_.selectedElement.reset();
     }
@@ -2128,7 +2137,7 @@ void EditorSession::frameLayout(double viewportAspectRatio, const std::string& c
 void EditorSession::focusExplorerItem(ExplorerKind kind, const std::string& id, double viewportAspectRatio) {
     if (kind == ExplorerKind::Object) {
         setSelection(id);
-        frameSelection(viewportAspectRatio);
+        if (status_.selection) frameSelection(viewportAspectRatio);
         return;
     }
     // Managed records have separate ID namespaces. Showing one in the Inspector
@@ -2161,11 +2170,14 @@ void EditorSession::previousView() {
 }
 
 void EditorSession::setSelection(std::optional<std::string> id) {
+    const bool shared = id && editorObjectIdShared(*store_.snapshot().world, *id);
+    if (shared) id.reset();
     status_.selection = std::move(id);
     status_.selectedElement.reset();
     status_.selectedVertexRefs.clear();
     reconcileSelection();
-    status_.message = status_.selection
+    status_.message = shared ? "An entity and a surface share this ID. Select a unique object to edit."
+        : status_.selection
         ? "Selected " + *status_.selection
         : "Selection cleared";
 }
@@ -2505,6 +2517,20 @@ void EditorSession::paintVoxel(const VoxelKey& key, SemanticClass semantic) {
     refreshRevision();
 }
 
+std::string EditorSession::nextObjectName(const std::string& prefix) {
+    const auto snapshot = store_.snapshot();
+    const auto& world = *snapshot.world;
+    for (;;) {
+        const auto id = prefix + '-' + std::to_string(nextObjectId_++);
+        // A new shape must not inherit a retired object's visibility or collection.
+        if (!world.entities.contains(id) && !world.surfaces.contains(id)
+            && !world.sections.contains(id) && !world.portals.contains(id)
+            && !world.cameraDefinitions.contains(id) && !world.lightZones.contains(id)
+            && !world.lightFixtures.contains(id) && !world.labels.contains("editor.hidden." + id)
+            && !world.labels.contains("editor.collection_of." + id)) return id;
+    }
+}
+
 void EditorSession::placeComponent(SpatialEntity component) {
     if (component.id.empty()) {
         throw std::invalid_argument("A component ID is required");
@@ -2525,6 +2551,97 @@ void EditorSession::placeComponent(SpatialEntity component) {
             + (placed->second.kind == EntityKind::LightZone
                 ? " created" : " placed")
         : "Component placed";
+    refreshRevision();
+}
+
+bool EditorSession::canDuplicateObject(const std::string& id) const {
+    if (status_.selectionMode != EditorSelectionMode::Object) return false;
+    const auto snapshot = store_.snapshot();
+    const auto& world = *snapshot.world;
+    if (editorObjectHidden(world, id)) return false;
+    const auto entity = world.entities.find(id);
+    const auto surface = world.surfaces.find(id);
+    // The Explorer cannot distinguish two kinds of geometry sharing one ID.
+    if (surface != world.surfaces.end()) {
+        return entity == world.entities.end() && surface->second.active && !surface->second.locked;
+    }
+    if (entity == world.entities.end()) return false;
+    const auto& object = entity->second;
+    return object.active && !object.locked && object.kind != EntityKind::Person
+        && object.kind != EntityKind::Camera && object.kind != EntityKind::LightZone;
+}
+
+bool EditorSession::canDuplicateSelection() const {
+    if (!status_.selection || !canDuplicateObject(*status_.selection)) return false;
+    const auto& vertices = status_.selectedVertexRefs;
+    if (vertices.empty()) return true;
+    const auto& id = *status_.selection;
+    const auto snapshot = store_.snapshot();
+    const auto entity = snapshot.world->entities.find(id);
+    return entity != snapshot.world->entities.end() && vertices.begin()->entityId == id
+        && vertices.rbegin()->entityId == id && vertices.size() == editableVertexCount(entity->second);
+}
+
+bool EditorSession::validCopySpacing(int copies, const Vec3& step) {
+    return copies > 0 && copies <= kMaxCopies && length(step) > 1e-12
+        && std::isfinite(lengthSquared(step * copies));
+}
+
+void EditorSession::duplicateSelection(int copies, const Vec3& step) {
+    if (!canDuplicateSelection()) {
+        throw std::invalid_argument("Select one visible, unlocked shape in Object mode.");
+    }
+    if (!validCopySpacing(copies, step)) {
+        throw std::invalid_argument("Choose a valid copy count and a nonzero step in metres.");
+    }
+    const auto snapshot = store_.snapshot();
+    const auto& world = *snapshot.world;
+    const auto& id = *status_.selection;
+    const auto entity = world.entities.find(id);
+    const auto collection = editorObjectCollection(world, id);
+    auto prefix = id + "-copy";
+    const auto suffix = id.rfind('-');
+    if (suffix != std::string::npos && suffix + 1 < id.size()
+        && std::string_view(id).substr(0, suffix).ends_with("-copy")
+        && id.find_first_not_of("0123456789", suffix + 1) == std::string::npos) {
+        prefix = id.substr(0, suffix);
+    }
+    std::vector<WorldEdit> edits;
+    std::string last;
+    for (int index = 1; index <= copies; ++index) {
+        const auto offset = step * index;
+        const auto translate = [&](Vec3& point) {
+            const auto destination = point + offset;
+            // Even a finite offset can collapse a room-sized mesh to one point.
+            if (!finite(destination) || lengthSquared((destination - offset) - point) > 1e-18) {
+                throw std::invalid_argument("Use a smaller step to preserve the shape.");
+            }
+            point = destination;
+        };
+        last = nextObjectName(prefix);
+        if (entity != world.entities.end()) {
+            auto copy = entity->second;
+            copy.id = last;
+            translate(copy.closedBounds.min);
+            translate(copy.closedBounds.max);
+            for (auto& point : copy.controlVertices) translate(point);
+            edits.emplace_back(SetEntityEdit{last, std::move(copy)});
+        } else {
+            auto copy = world.surfaces.at(id);
+            copy.id = last;
+            copy.provenance = Provenance::Authored;
+            for (auto& point : copy.vertices) translate(point);
+            edits.emplace_back(SetSurfaceEdit{last, std::move(copy)});
+        }
+        if (!collection.empty()) {
+            edits.emplace_back(SetLabelEdit{"editor.collection_of." + last, collection});
+        }
+    }
+    store_.apply({transactionId(), "editor", 0, std::move(edits)});
+    storedSnapSelection_.reset();
+    if (entity != world.entities.end()) selectEntityElement(last, EditorSelectionMode::Object);
+    else setSelection(last);
+    status_.message = "Created " + std::to_string(copies) + (copies == 1 ? " copy" : " copies");
     refreshRevision();
 }
 
@@ -3242,6 +3359,7 @@ void EditorSession::setObjectHidden(
         && !snapshot.world->surfaces.contains(id)) {
         throw std::out_of_range("Unknown editor object: " + id);
     }
+    if (editorObjectHidden(*snapshot.world, id) == hidden) return;
     store_.apply({
         transactionId(), "editor", 0,
         {SetLabelEdit{
@@ -3276,6 +3394,34 @@ void EditorSession::setCollectionHidden(std::string collection, bool hidden) {
     store_.apply({transactionId(), "editor", 0, std::move(edits)});
     status_.message = (hidden ? "Hidden " : "Shown ") + collection;
     refreshRevision(hidden ? &world : nullptr);
+}
+
+void EditorSession::showOnlySelection() {
+    if (!hasObjectSelection()) {
+        status_.message = "Select objects to keep visible.";
+        return;
+    }
+    const auto snapshot = store_.snapshot();
+    const auto& world = *snapshot.world;
+    std::set<std::string_view> keep;
+    for (const auto& vertex : status_.selectedVertexRefs) keep.insert(vertex.entityId);
+    if (keep.empty()) keep.insert(*status_.selection);
+    std::vector<WorldEdit> edits;
+    const auto update = [&](const std::string& id) {
+        const bool hide = !keep.contains(id);
+        if (editorObjectHidden(world, id) != hide) {
+            edits.emplace_back(SetLabelEdit{"editor.hidden." + id,
+                hide ? std::optional<std::string>{"true"} : std::nullopt});
+        }
+    };
+    for (const auto& [id, entity] : world.entities) update(id);
+    for (const auto& [id, surface] : world.surfaces) {
+        if (!world.entities.contains(id)) update(id);
+    }
+    if (edits.empty()) return;
+    store_.apply({transactionId(), "editor", 0, std::move(edits)});
+    status_.message = "Other objects are translucent. Undo restores previous visibility.";
+    refreshRevision(&world);
 }
 
 void EditorSession::showAllHidden() {

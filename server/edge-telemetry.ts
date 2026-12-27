@@ -1,4 +1,5 @@
 import {occupancyDetails} from '../shared/occupancy.js';
+import {cameraIssue} from '../shared/camera-health.js';
 import type {
   ActivationReason,
   CameraStatus,
@@ -62,7 +63,8 @@ function cameraObservation(
         ? error : camera.reprojectionError,
   };
   // A solve supplies geometry, never evidence of a decoded image or connection.
-  if (kind === 'camera_calibrated') return {...camera, ...calibration};
+  if (kind === 'camera_calibrated') return {...camera, ...calibration,
+    ...(camera.healthIssue === 'calibration_missing' ? {healthIssue: null} : {})};
 
   const active = payload.cloudInferenceActive ?? payload.cloudFallbackActive;
   const health = timestamp(payload.lastHealthAt ?? payload.observedAt);
@@ -74,6 +76,8 @@ function cameraObservation(
       ? state : camera.state,
     // Owner consent is deliberately absent from this merge.
     cloudInferenceActive: typeof active === 'boolean' && health ? active : null,
+    healthIssue: state === 'offline' || state === 'degraded' || state === 'auth_error'
+      ? cameraIssue(payload.healthIssue) : null,
     lastHealthAt: health ?? camera.lastHealthAt ?? null,
     lastFrameAt: payload.lastFrameAt === undefined ? camera.lastFrameAt : timestamp(payload.lastFrameAt),
   };
@@ -235,6 +239,7 @@ export class EdgeTelemetry {
       const camera = this.#cameras.byId.get(id);
       if (camera) this.#cameras.byId.set(id, cameraObservation(camera, {
         state, lastFrameAt: update.lastFrameAt, observedAt: update.observedAt, lastHealthAt: update.lastHealthAt,
+        healthIssue: update.healthIssue,
         cloudInferenceActive: update.cloudInferenceActive ?? update.cloudFallbackActive,
       }, 'camera_state'));
     }
@@ -292,7 +297,7 @@ export class EdgeTelemetry {
     if (zones) for (const id of this.#zones.byId.keys()) if (!zones.has(id)) this.#zones.byId.delete(id);
     if (cameras) for (const [id, camera] of this.#cameras.byId) {
       if (!cameras.has(id)) this.#cameras.byId.set(id, {...camera, state: 'offline',
-        calibrated: false, eyeCalibrated: false, reprojectionError: null, cloudInferenceActive: null});
+        calibrated: false, eyeCalibrated: false, reprojectionError: null, cloudInferenceActive: null, healthIssue: null});
     }
     if (lights) for (const [id, light] of this.#lights.byId) {
       if (!lights.has(id)) this.#lights.byId.set(id, {...light, connected: false, reportedState: 'unknown'});

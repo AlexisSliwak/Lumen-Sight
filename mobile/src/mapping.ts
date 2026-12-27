@@ -16,6 +16,8 @@ import {
 const stoppedWithoutSave = 'Camera stopped. The last save failed. Free storage and retry upload. Encrypted frames are preserved.';
 const unconfirmedStop = 'Capture shutdown failed. Close the app to release the camera.';
 const lostTracking = 'Tracking was lost. Hold still and mark this position again.';
+export type PassAction = 'apply' | 'discard' | 'finish' | 'retry';
+type UploadTarget = 'all' | 'active' | {saved: string};
 
 export class Mapping {
   capabilities: Json | null = null;
@@ -42,6 +44,7 @@ export class Mapping {
   status: ReturnType<typeof mappingStatus> | null = null;
   statusDetail = '';
   readonly previews = new Map<string, CapturePreview>();
+  readonly uploadProblems = new Map<string, string>();
   detail = '';
   private selected: string | null = null;
   private generation = 0;
@@ -165,6 +168,7 @@ export class Mapping {
       this.opened = undefined;
       this.pairingRejected = false;
       this.previews.clear();
+      this.uploadProblems.clear();
       this.detail = action === 'pair' ? 'Local edge paired securely.' :
         'Local pairing removed. Saved passes remain on this phone.' + (this.ready ? '' : ' Mapping recovery is unavailable.');
     } finally {
@@ -229,6 +233,7 @@ export class Mapping {
     this.status = null;
     this.statusDetail = '';
     this.previews.clear();
+    this.uploadProblems.clear();
     this.opened = undefined;
     this.selected = home;
     const generation = ++this.generation;
@@ -273,6 +278,7 @@ export class Mapping {
     this.opened = undefined;
     this.status = null;
     this.previews.clear();
+    this.uploadProblems.clear();
     this.statusDetail = new PairingRejected().message;
     this.detail = 'Encrypted passes remain on this phone.';
     if (this.active && !this.cancelling) this.fail('Capture stopped. ' + this.detail);
@@ -335,7 +341,7 @@ export class Mapping {
         this.starting = false;
         this.notify();
       }
-      void this.sync(true);
+      void this.sync('active');
     });
   }
   private async saveStoppedPass(id: string): Promise<void> {
@@ -378,12 +384,15 @@ export class Mapping {
   private async discardLocal(pass: PassSummary, current: () => boolean): Promise<string> {
     try {
       await this.spool.removePass(pass, true, current);
+      this.uploadProblems.delete(pass.capture_id);
       return '';
     } catch {
       if (!current()) return '';
       // The manifest commits before unreferenced ciphertext is removed.
-      if (!this.spool.summaries.some(p => p.capture_id === pass.capture_id))
+      if (!this.spool.summaries.some(p => p.capture_id === pass.capture_id)) {
+        this.uploadProblems.delete(pass.capture_id);
         return ' Reopen the app to finish clearing encrypted files.';
+      }
       throw new Error('The pass was not deleted. Check storage and retry Discard saved pass.');
     }
   }
@@ -531,7 +540,7 @@ export class Mapping {
             } else this.detail = lostTracking;
           }
           this.notify();
-          void this.sync(true);
+          void this.sync('active');
         })
         .catch(() => this.fail())
         .finally(() => {
@@ -577,11 +586,12 @@ export class Mapping {
     await this.uploading;
     if (generation === this.generation) await this.sync();
   }
-  sync(activeOnly = false): Promise<void> {
+  sync(target: UploadTarget = 'all'): Promise<void> {
     if (this.disposed || !this.initialized || this.starting || !this.available || !this.selected ||
         this.pairingRejected || this.uploadsPaused)
       return Promise.resolve();
     const generation = this.generation;
+    const activeOnly = target === 'active';
     if (this.uploading) {
       // A frame can finish being written just after the uploader saw an empty
       // queue. Coalesce those wakes, and never retry every old rejected pass
@@ -595,7 +605,7 @@ export class Mapping {
     const retry = this.owner?.retry;
     if (activeOnly && retry && performance.now() < retry.afterMs) return Promise.resolve();
     const capture = this.active;
-    this.uploading = this.upload(activeOnly)
+    this.uploading = this.upload(target)
       .catch((error: unknown) => {
         if (generation !== this.generation || this.pairingRejected || this.uploadsPaused) return;
         this.opened = undefined;
@@ -607,12 +617,12 @@ export class Mapping {
         this.uploading = undefined;
         if (generation === this.generation && (!activeOnly || !this.active)) this.notify();
         if (generation === this.generation && this.frameWaiting && this.active)
-          void this.sync(true);
+          void this.sync('active');
       });
     if (!activeOnly && !this.active) this.notify();
     return this.uploading;
   }
-  private async upload(activeOnly: boolean): Promise<void> {
+  private async upload(target: UploadTarget): Promise<void> {
     const generation = this.generation,
       home = this.selected;
     const valid = () => generation === this.generation && this.available && !this.pairingRejected && !this.uploadsPaused;
@@ -621,7 +631,8 @@ export class Mapping {
     for (const pass of this.passes(home)) {
       if (!valid()) return;
       if (this.previews.has(pass.capture_id) ||
-          (activeOnly && pass.capture_id !== this.active)) continue;
+          (target === 'active' && pass.capture_id !== this.active) ||
+          (typeof target === 'object' && (target.saved !== pass.capture_id || pass.state !== 'finished'))) continue;
       try {
         // Recover only this property's interrupted startup records. A drained
         // positive sequence still needs its completion receipt.
@@ -634,6 +645,19 @@ export class Mapping {
         await this.uploadPass(pass, valid);
         if (this.owner?.id === pass.capture_id) this.owner.retry = undefined;
       } catch (error) {
+        const declined = error instanceof ApiError && [400, 404, 409, 410, 413, 415, 422].includes(error.status);
+        let message = uploadProblem(error);
+        if (declined && !error.code)
+          message = `The controller declined this pass (HTTP ${error.status}). Check the recording and controller before retrying.`;
+        // Backgrounding can finish a recording while its last frame ACK is in flight.
+        const saved = valid() && this.active !== pass.capture_id
+          ? this.passes(home).find(p => p.capture_id === pass.capture_id) : undefined;
+        if (saved?.state === 'finished') {
+          if (!saved.pending_frames && declined && (error.status === 404 || error.code === 'capture_gap' ||
+              (error.status === 409 && !error.code)))
+            message = 'The controller could not confirm the result. Check the world in Studio before discarding this copy.';
+          this.uploadProblems.set(saved.capture_id, message);
+        }
         if (valid() && this.active === pass.capture_id && this.owner?.id === pass.capture_id) {
           // Retry on the next frame once, then space out repeated failures.
           // The pass owns its delay, so replacement and cancellation need no timer.
@@ -643,17 +667,15 @@ export class Mapping {
         }
         // The edge can reject a single capture while accepting its siblings.
         // Transport, authorization, and receipt-integrity failures stop the batch.
-        if (
-          !(error instanceof ApiError) ||
-          ![400, 404, 409, 410, 413, 415, 422].includes(error.status)
-        ) throw error;
+        if (!declined) throw error;
         if (this.opened === pass.capture_id) this.opened = undefined;
-        if (error.code) reason = uploadProblem(error);
+        reason = message;
         rejected++;
       }
     }
-    if (valid() && rejected && (!activeOnly || this.active)) {
-      this.detail = `The edge rejected ${rejected} capture ${rejected === 1 ? 'pass' : 'passes'}. ${reason} Encrypted data is retained for retry.`;
+    if (valid() && rejected && (target !== 'active' || this.active)) {
+      const explanation = rejected === 1 ? reason : 'Check each saved pass for details.';
+      this.detail = `The edge rejected ${rejected} capture ${rejected === 1 ? 'pass' : 'passes'}. ${explanation} Encrypted data is retained for retry.`;
       this.notify();
     }
   }
@@ -730,6 +752,7 @@ export class Mapping {
     if (result.state === 'review') {
       const preview = readPreview(p, result);
       if (!valid()) return;
+      this.uploadProblems.delete(p.capture_id);
       this.previews.set(p.capture_id, preview);
       this.detail = digest ? 'The model changed. Inspect the updated preview.'
         : 'Preview ready. Review before applying the map.';
@@ -739,6 +762,7 @@ export class Mapping {
     if (result.state !== 'complete') throw new Error('The controller has not completed the pass.');
     const detail = completionDetail(result);
     await this.spool.removePass(p);
+    this.uploadProblems.delete(p.capture_id);
     if (valid()) {
       this.previews.delete(p.capture_id);
       if (!this.active) this.detail = detail;
@@ -752,8 +776,15 @@ export class Mapping {
       this.notify();
     }
   }
-  async resolvePass(home: string, captureId: string, action: 'apply' | 'discard' | 'finish', digest?: string): Promise<void> {
+  async resolvePass(home: string, captureId: string, action: PassAction, digest?: string): Promise<void> {
     if (!this.available || this.selected !== home || this.active) return;
+    if (action === 'retry') {
+      if (this.uploadsPaused) throw new Error('Resume uploads before retrying this pass.');
+      if (this.uploading || this.pairingRejected || this.previews.has(captureId) ||
+          !this.passes(home).some(p => p.capture_id === captureId && p.state === 'finished' && p.next_sequence))
+        throw new Error('Check this saved pass and its pairing before retrying.');
+      return this.sync({saved: captureId});
+    }
     const generation = this.generation;
     const valid = () => generation === this.generation && this.selected === home && !this.disposed;
     this.reviewing = true;

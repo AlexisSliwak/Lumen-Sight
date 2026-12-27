@@ -185,7 +185,11 @@ See [Deployment](deployment.md) for operator-managed hosting and recovery.
 
 You can switch between **This computer** and **Railway** while a status check
 runs. Filter by service name, deployment or container ID, or status. Choose
-**Needs review** to narrow the list. **Details & logs** explains where to read
+**Needs review** to narrow the list. **Review checks** starts with the
+dependency or failed deployment most likely to need attention. Use **Check
+again** for a fresh status without repeating a start, stop or restart.
+**Back to service list** or Escape restores your filter and page.
+**Details & logs** explains where to read
 Railway logs or gives you a command to read the last 50 Docker log lines
 yourself. Review logs for private information before sharing them. **Recent
 activity** keeps the last 20 checks and actions for that provider in memory.
@@ -242,11 +246,18 @@ choose **Sign in** instead. For the interactive bootstrap equivalent, use
 Choose **Sign in** for an existing account. Alternatively, choose **Account →
 Use browser**, enter the displayed code on your server, then return and choose
 **Finish sign-in**. Never authorize a code supplied by someone else.
+Check the device code after leaving its field. The approval form accepts
+recovery codes in lowercase, with spaces or without dashes. Correct a
+format error on the page before submitting.
 If the browser loses the reply, check the original app or terminal first.
 An approval may have succeeded and a recovery code may have been consumed.
 If **Try again** is available, use the original approval. If the app asks for
 a fresh code, start again in **Account**. If sign-out could not be confirmed,
 open **Account details → Active sessions** and revoke any unused login.
+The current device appears first. Other sessions are newest first.
+When several use the same client, the number in the list and confirmation
+identifies the entry in this review. Check the sign-in and expiry times.
+
 **Account details** shows your household memberships. In **Properties**, open an authorized property or choose **Create property**. Supply a household ID if you own several households. A new property starts as an empty draft. Choose **Generate edge code** for Step 7.
 
 To replace a verified authenticator, sign in and use **Account details →
@@ -256,6 +267,15 @@ recovery code, and a code from the new authenticator. Follow the
 before retiring the original device.
 
 ## 7. Claim edge, bind HA, select initial lights
+
+**Generate edge code** and **Pair a phone** show the property and local
+expiry time. Keep each code private. The code closes at its deadline.
+If it expires while you select files, setup stops before starting the
+controller. After successful setup, **Retry overview** refreshes the property
+without pairing a second time.
+If you are unsure whether a claim finished, check **Controller** or
+**Paired phones** before generating another code. Closing the view leaves
+paired devices connected.
 
 In **Controller**, use **Set up this computer** on the host running the
 private stack, or on a Docker host with a trusted remote coordinator. Select
@@ -305,7 +325,15 @@ docker compose --env-file edge/.env -f edge/compose.yaml logs --tail 50 edge
 
 In **Controller**, check the lease state. After a successful claim, remove the pairing code from the edge environment and recreate the container with its persistent volume.
 
-Choose **Bind local edge** and enter the trusted HTTPS address and local administrator token. Then **Connect Home Assistant** validates the HA URL and access token at the edge. In **Lights → Choose Home Assistant lights**, select each required entity with **Add fixture**. Record the fixture IDs for authoring. Choose **Overview → Request Shadow**.
+Choose **Bind local edge** and enter the trusted HTTPS address and local
+administrator token. **Connect Home Assistant** validates the Home Assistant
+URL and access token at the edge. In **Lights → Choose Home Assistant
+lights**, select **Add fixture** and check the entity ID and property.
+Record the new fixture ID for authoring. Reopen the list if your selection
+expires or the property changes. Choose **Manage fixture** for an existing
+light or **Choose another light** to return to the list. Studio keeps
+your search. Each new fixture starts unmanaged and unassigned. Choose
+**Overview → Request Shadow**.
 
 ## 8. Map and author
 
@@ -370,6 +398,12 @@ On a detail page, use the link above the title to return to the highlighted
 section. For example, **Paired phones** returns to **Controller** and a
 fixture returns to **Lights**.
 
+In **Overview**, choose **Overrides** to inspect forced and external
+overrides. Select a fixture and open **Assigned zones**, or select a zone
+and open **Lights in this zone**. These lists work without a floor plan.
+An inventory link can show a fixture outside the current search. Choose
+**Return to filtered list** to pick up where you left off.
+
 Use `Ctrl+F` or `⌘F` to focus the current list's filter. Combine words to
 find an item by its name, ID or a displayed state. For example, in **Live
 status** combine a room name with **Issues only**. In **Lights**, choose
@@ -377,10 +411,14 @@ status** combine a room name with **Issues only**. In **Lights**, choose
 many rows match. Filtering works on loaded data and leaves **Save status
 JSON** complete. Check the export before sharing it.
 
-In **Application**, type a term in **Find a setting**. Select a result with
-the arrow keys and Enter. Escape dismisses the results. Choose **Keep checks
-manual** to answer an outstanding update prompt. Review the notification
-and workspace changes before importing preferences or restoring defaults.
+In **Application**, type a term in **Find a setting**. Results show the
+current choices. Use the arrow keys and Enter to focus a setting. Escape
+dismisses the results. **Compare with defaults** shows how the release
+channel, notifications and workspace differ from the defaults. Use
+**Restore** on one row to reset just that choice. **Review** takes you to
+the separate controls for automatic checks and downloads. **Not chosen**
+means the update prompt is still unanswered. **Restore defaults** reviews
+the full reset before applying it.
 
 For help without a GitHub account, open **Application → Get help from your
 Owner**. Copy the template into a message to your operator. It includes
@@ -397,14 +435,30 @@ omits paths, property details and credentials.
 
 For the source-only terminal dashboard, run `pnpm run build` and then
 `node dist/cli/main.js` in an interactive terminal at the repository root.
-Press `/` to search homes or readings. Use the arrow keys, Page Up or Page Down
-to move and Enter to select. In a property, `I` filters issues, `V` filters
-overrides, `R` refreshes and `S` returns to homes. Escape clears a search
-or filter. Before activating or clearing occupancy, review the property and
-target. `Y` or Enter checks current state before sending. `N` or Escape
-cancels. A changed target requires a new review.
+Press `/` to combine words from names, IDs, linked zones or states. Use
+the arrow keys, Page Up or Page Down to move. In a property, press Enter
+to finish searching and Enter again to inspect a result. Escape returns
+to the list. `I` filters issues, `V` filters overrides, `?` shows connection
+details and shortcuts, `R` refreshes and `S` returns to properties.
+
+In a fixture's details, Owners and Managers can press `1` to force on,
+`0` to force off or `U` to resume Auto. Use `O` on an eligible section to
+review clearing its count. Read the property and target, scrolling with
+the arrow keys or End in a small terminal. `Y` or Enter checks the current
+state before sending. `N` or Escape cancels. A changed target needs a new
+review. If an accepted action is followed by a failed read, use `R`.
 
 ### Reopen a layout or recover an interruption
+
+To find an object, press `Ctrl+F` or `⌘F` in the model editor, type words
+from its name, type or linked IDs and press Enter. A matching ID takes
+priority even in a long result list. Use `Shift+H` to isolate the selection.
+Undo restores the previous visibility. `Alt+H` reveals all hidden objects.
+Rows marked **[shared ID]** are read-only. An object and a surface share
+that identifier.
+To repeat a shape, select one visible, unlocked object in Object mode,
+press `Ctrl+J` or `⌘J` and adjust the spacing in metres. Check the preview
+and choose **Duplicate**. Undo removes the whole group of new copies.
 
 In the local model editor, **File → Recent layouts** lists up to ten local
 projects. Clearing the list preserves the projects. Use **View → Find Object**
@@ -458,9 +512,26 @@ The marker list identifies the row to correct and counts floor and raised
 points separately. A floor-only fit leaves eye height uncalibrated. Wait for
 the controller's result before relying on a submitted fit.
 
+To correct one marker in Studio, select its number or place the cursor in
+its row. **Edit row** selects the line. With a local still, an Owner can
+choose **Re-pick pixel** and click the correct point. The world coordinates
+and height stay in place. For keyboard input, use the arrows for one pixel
+or Shift and an arrow for ten. Enter applies the change and Escape cancels.
+**Undo move** restores the previous pixel until the next marker edit.
+
+Open a camera to check **Last health report** and the next step when
+the controller recognizes a failure. A stream sign-in problem calls for a
+credential check. A processing backlog calls for checking controller load.
+Compare the health and frame times. Cloud permission and recent cloud
+processing are separate readings.
+
 In **Lights → Manage fixture**, confirm indoor or outdoor classification and
 use **Assign zones** to select published zones. Search by zone name or ID.
-Selected zones outside the filter stay selected. Clear the search and choose
+Use **Select** or **Clear** on multiple search matches to change just those
+rows. Hidden selections stay selected. An assigned zone with **No reading**
+stays checked until you explicitly remove it. Expand **changes to review**
+to see additions and removals across filters. **Reset changes** restores
+the original assignment and management choice. Clear the search and choose
 **Selected only** to review the full assignment before saving. Enable
 management explicitly. Outdoor inferred occupancy and per-camera cloud
 inference require separate Owner consent.
@@ -500,6 +571,13 @@ A desktop-only property can stay in draft. For a real property, review cameras, 
 Confirm the fixture and check the reported state afterward. If refreshing
 fails after the request was accepted, retry the read first. A queued change
 is not evidence that the lamp switched.
+
+In **Occupancy**, Owners and Managers can use **Correct count** or **Clear
+count** for confirmed blind sections with portal inference. Check the name,
+ID and reported count. Enter a whole number from 0 to 10,000, or use the
+step controls. A correction can change automatic lighting. After confirming,
+use **Refresh occupancy** to check the next controller reading. If the
+controller, world or reading changed, review it again before submitting.
 
 If a count correction is accepted but local cleanup fails, check the live
 count and unlock the credential store. Repeating the same request can return

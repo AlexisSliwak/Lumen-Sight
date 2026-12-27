@@ -77,6 +77,7 @@ int main() {
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
@@ -129,6 +130,7 @@ constexpr char kSaveAsShortcut[] = "Cmd+Shift+S";
 constexpr char kUndoShortcut[] = "Cmd+Z";
 constexpr char kRedoShortcut[] = "Cmd+Shift+Z";
 constexpr char kFindShortcut[] = "Cmd+F";
+constexpr char kDuplicateShortcut[] = "Cmd+J";
 #else
 constexpr char kNewShortcut[] = "Ctrl+N";
 constexpr char kOpenShortcut[] = "Ctrl+O";
@@ -137,6 +139,7 @@ constexpr char kSaveAsShortcut[] = "Ctrl+Shift+S";
 constexpr char kUndoShortcut[] = "Ctrl+Z";
 constexpr char kRedoShortcut[] = "Ctrl+Y / Ctrl+Shift+Z";
 constexpr char kFindShortcut[] = "Ctrl+F";
+constexpr char kDuplicateShortcut[] = "Ctrl+J";
 #endif
 
 struct ProjectedVertex {
@@ -3618,6 +3621,17 @@ struct PathEditDraft {
     std::array<double, 3> gazeDirection{};
 };
 
+struct DuplicateDraft {
+    std::weak_ptr<const lumen::SpatialWorld> world;
+    std::string id;
+    lumen::EditorMesh outline;
+    lumen::Vec3 step;
+    int copies{1};
+    bool open{true};
+    bool cancelled{};
+    std::string error;
+};
+
 using lumen::ExplorerKind;
 
 struct ExplorerMatch {
@@ -3632,6 +3646,7 @@ struct OutlinerCache {
     std::shared_ptr<const lumen::SpatialWorld> world;
     std::size_t cameras{};
     std::size_t people{};
+    bool hasHiddenPerson{};
     std::vector<std::string> editablePeople;
     std::size_t paths{};
     bool looping{};
@@ -3930,10 +3945,10 @@ private:
     std::string collectionPromptBase_;
     std::array<char, 256> collectionNameBuffer_{};
     std::optional<PathEditDraft> pathEditDraft_;
+    std::optional<DuplicateDraft> duplicate_;
     std::size_t selectedPathKeyframeIndex_{};
     SnapStage snapStage_{SnapStage::Inactive};
     std::optional<std::pair<std::string, std::size_t>> snapFrom_;
-    std::uint64_t nextCreatedObject_{1};
     std::optional<lumen::GraphicsCapabilities>
         cachedGraphicsCapabilities_;
     std::uint64_t capabilitiesGeneration_{
@@ -3944,6 +3959,8 @@ private:
     std::optional<ExplorerMatch> revealInInspector_;
     std::array<char, 128> findText_{};
     bool focusFind_{};
+    bool focusViewport_{};
+    bool revealSelection_{};
     DeferredFileAction deferredFileAction_{DeferredFileAction::None};
     std::optional<std::filesystem::path> deferredOpenPath_;
 
@@ -4486,9 +4503,20 @@ private:
         }
     }
 
+    void navigateHistory(bool redo) {
+        const auto before = application_.snapshot();
+        if (redo) application_.redo();
+        else application_.undo();
+        if (application_.snapshot().world != before.world) pathEditDraft_.reset();
+    }
+
     void handleShortcut(SDL_Keycode key, SDL_Keymod modifiers) {
         ImGuiIO& io = ImGui::GetIO();
         if (io.WantTextInput) return;
+        if (duplicate_) {
+            if (key == SDLK_ESCAPE) duplicate_->cancelled = true;
+            return;
+        }
 #if defined(__APPLE__)
         const bool primary = (modifiers & SDL_KMOD_GUI) != 0;
 #else
@@ -4509,6 +4537,11 @@ private:
                 nullptr, ImGuiPopupFlags_AnyPopup);
         if (primary && key == SDLK_F && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
             showOutliner_ = focusFind_ = true;
+            return;
+        }
+        if (primary && !alternate && !shift && key == SDLK_J) {
+            if (viewportReady && !middleLook_ && viewportInteraction_ == ViewportInteraction::None
+                && snapStage_ == SnapStage::Inactive) beginDuplicate();
             return;
         }
         const bool plain = !primary && !alternate && !shift;
@@ -4590,11 +4623,13 @@ private:
                 newLocalLayout();
             }
         } else if (primary && (key == SDLK_Y || (key == SDLK_Z && shift))) {
-            application_.redo();
+            navigateHistory(true);
         } else if (primary && key == SDLK_Z) {
-            application_.undo();
+            navigateHistory(false);
         } else if (alternate && key == SDLK_H) {
             application_.showAllHidden();
+        } else if (shift && !primary && key == SDLK_H) {
+            application_.session().showOnlySelection();
         } else if (key == SDLK_H) {
             application_.hideSelection();
         } else if (key == SDLK_ESCAPE) {
@@ -4867,6 +4902,7 @@ private:
         if (showLiveState_ && application_.managed()) drawLiveState();
         if (showOptions_) drawOptions();
         if (showTimeline_) drawTimeline();
+        drawDuplicatePrompt();
         drawRecoveryOffer();
         drawNotifications();
         if (commandLine_.interactive() && !commandLine_.managedTarget) {
@@ -4960,12 +4996,12 @@ private:
             if (ImGui::MenuItem(
                     "Undo", kUndoShortcut, false,
                     canAuthor && application_.store().canUndo())) {
-                application_.undo();
+                navigateHistory(false);
             }
             if (ImGui::MenuItem(
                     "Redo", kRedoShortcut, false,
                     canAuthor && application_.store().canRedo())) {
-                application_.redo();
+                navigateHistory(true);
             }
             ImGui::EndMenu();
         }
@@ -5010,10 +5046,19 @@ private:
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Object")) {
+            if (ImGui::MenuItem("Duplicate...", kDuplicateShortcut, false,
+                                canAuthor && application_.session().canDuplicateSelection())) {
+                beginDuplicate();
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem(
                     "Hide Selected", "H", false,
                     canAuthor && application_.session().hasObjectSelection())) {
                 application_.hideSelection();
+            }
+            if (ImGui::MenuItem("Isolate Selection", "Shift+H", false,
+                                canAuthor && application_.session().hasObjectSelection())) {
+                isolateSelection();
             }
             if (ImGui::MenuItem(
                     "Show All Hidden", "Alt+H", false, canAuthor)) {
@@ -5203,6 +5248,10 @@ private:
     }
 
     void drawViewport() {
+        if (std::exchange(focusViewport_, false)) {
+            ImGui::SetNextWindowCollapsed(false);
+            ImGui::SetNextWindowFocus();
+        }
         // Menu actions can invalidate the stored vertices between picks.
         if (snapStage_ != SnapStage::Inactive && !application_.session().status().snapSelectionStored) {
             snapStage_ = SnapStage::Inactive;
@@ -5434,6 +5483,10 @@ private:
             if (ImGui::MenuItem("Frame selection", "F")) {
                 focusSelection();
             }
+            if (ImGui::MenuItem("Duplicate...", kDuplicateShortcut, false,
+                                canAuthor && editor.canDuplicateSelection())) beginDuplicate();
+            if (ImGui::MenuItem("Isolate selection", "Shift+H", false,
+                                canAuthor && editor.hasObjectSelection())) isolateSelection();
             if (door
                 && ImGui::MenuItem(
                     entity->second.parameter < 0.5
@@ -6160,7 +6213,7 @@ private:
         const auto entity =
             current.world->entities.find(picked->id);
         if (entity == current.world->entities.end()
-            || entity->second.locked) {
+            || entity->second.locked || current.world->surfaces.contains(picked->id)) {
             const bool same = editor.status().selection
                 && *editor.status().selection == picked->id;
             editor.setSelection(
@@ -6475,19 +6528,6 @@ private:
         return lumen::boxMesh(bounds);
     }
 
-    [[nodiscard]] std::string nextObjectName(
-        const std::string& prefix) {
-        const lumen::WorldSnapshot current = application_.snapshot();
-        for (;;) {
-            const std::string candidate =
-                prefix + '-' + std::to_string(nextCreatedObject_++);
-            if (!current.world->entities.contains(candidate)
-                && !current.world->surfaces.contains(candidate)) {
-                return candidate;
-            }
-        }
-    }
-
     [[nodiscard]] lumen::SpatialEntity entityForCreation(
         const lumen::Aabb& bounds) {
         const lumen::EditorStatus& status =
@@ -6497,12 +6537,12 @@ private:
         entity.confidence = 1.0;
         entity.active = true;
         if (status.tool == lumen::EditorTool::Zones) {
-            entity.id = nextObjectName("zone");
+            entity.id = application_.session().nextObjectName("zone");
             entity.kind = lumen::EntityKind::LightZone;
             entity.dynamic = false;
             entity.editorType = "zone";
         } else if (status.tool == lumen::EditorTool::Add) {
-            entity.id = nextObjectName(lumen::toString(status.primitive));
+            entity.id = application_.session().nextObjectName(lumen::toString(status.primitive));
             entity.kind = lumen::EntityKind::Furniture;
             entity.dynamic = false;
             entity.editorType = lumen::toString(status.primitive);
@@ -6523,7 +6563,7 @@ private:
             case lumen::ComponentPreset::Camera: prefix = "camera"; break;
             case lumen::ComponentPreset::Person: prefix = "person"; break;
             }
-            entity.id = nextObjectName(prefix);
+            entity.id = application_.session().nextObjectName(prefix);
             entity.editorType =
                 lumen::toString(status.componentPreset);
             switch (status.componentPreset) {
@@ -6722,6 +6762,94 @@ private:
 
     void focusSelection() {
         application_.session().frameSelection(viewportAspectRatio());
+    }
+
+    void isolateSelection() {
+        if (application_.readOnly()) return;
+        if (snapStage_ != SnapStage::Inactive) cancelSnap();
+        cancelViewportInteraction();
+        application_.session().showOnlySelection();
+    }
+
+    void beginDuplicate() {
+        auto& editor = application_.session();
+        if (application_.readOnly() || !editor.canDuplicateSelection()) {
+            notification_ = application_.readOnly() ? "The layout is read-only."
+                : "In Object mode select one unlocked, visible shape. People, cameras and zones cannot be copied.";
+            return;
+        }
+        if (snapStage_ != SnapStage::Inactive) cancelSnap();
+        cancelViewportInteraction();
+        const auto current = application_.snapshot();
+        const auto& id = *editor.status().selection;
+        const auto entity = current.world->entities.find(id);
+        const auto bounds = entity == current.world->entities.end()
+            ? lumen::boundsForVertices(current.world->surfaces.at(id).vertices)
+            : lumen::evaluatedEntityBounds(entity->second, editor.status().playbackTimeNs);
+        auto& draft = duplicate_.emplace();
+        draft.world = current.world;
+        draft.id = id;
+        draft.outline = lumen::boxMesh(bounds);
+        draft.step.x = bounds.max.x > bounds.min.x ? bounds.max.x - bounds.min.x : 1.0;
+    }
+
+    void drawDuplicatePrompt() {
+        if (!duplicate_) return;
+        auto& draft = *duplicate_;
+        if (std::exchange(draft.open, false)) ImGui::OpenPopup("Duplicate object");
+        const auto& viewport = *ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos({viewport.WorkPos.x + viewport.WorkSize.x - 14 * dpiScale_,
+            viewport.WorkPos.y + 14 * dpiScale_}, ImGuiCond_Appearing, {1, 0});
+        ImGui::SetNextWindowSize({340 * dpiScale_, 0});
+        ImGui::SetNextWindowSizeConstraints({0, 0}, {viewport.WorkSize.x, viewport.WorkSize.y * 0.9F});
+        bool open = true;
+        if (!ImGui::BeginPopupModal("Duplicate object", &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+            duplicate_.reset();
+            return;
+        }
+        auto& editor = application_.session();
+        if (application_.readOnly() || draft.world.lock() != application_.snapshot().world
+            || editor.status().selection != draft.id || !editor.canDuplicateSelection()) {
+            notification_ = "The layout or selection changed. No copies were made.";
+            open = false;
+        } else if (!draft.cancelled) {
+            ImGui::TextWrapped("%s", draft.id.c_str());
+            const float width = ImGui::GetContentRegionAvail().x
+                - ImGui::GetStyle().ItemInnerSpacing.x - ImGui::CalcTextSize("Copies").x;
+            ImGui::SetNextItemWidth(width);
+            bool changed = ImGui::SliderInt("Copies", &draft.copies, 1, lumen::EditorSession::kMaxCopies);
+            ImGui::SeparatorText("Step between copies (m)");
+            ImGui::SetNextItemWidth(width);
+            changed |= ImGui::InputDouble("X", &draft.step.x, 0.05, 0.5, "%.6g");
+            ImGui::SetNextItemWidth(width);
+            changed |= ImGui::InputDouble("Y", &draft.step.y, 0.05, 0.5, "%.6g");
+            ImGui::SetNextItemWidth(width);
+            changed |= ImGui::InputDouble("Z", &draft.step.z, 0.05, 0.5, "%.6g");
+            if (changed) draft.error.clear();
+            const bool valid = lumen::EditorSession::validCopySpacing(draft.copies, draft.step);
+            if (!valid) ImGui::TextWrapped("Set a valid copy count and at least one nonzero step.");
+            else ImGui::TextWrapped("Orange outlines mark each copy's bounds. Undo removes all copies together.");
+            if (!draft.error.empty()) ImGui::TextWrapped("%s", draft.error.c_str());
+            ImGui::BeginDisabled(!valid);
+            if (ui::primaryButton("Duplicate")) {
+                try {
+                    editor.duplicateSelection(draft.copies, draft.step);
+                    revealSelection_ = true;
+                    focusViewport_ = true;
+                    open = false;
+                } catch (const std::exception& error) {
+                    draft.error = error.what();
+                }
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) open = false;
+        }
+        if (!open || draft.cancelled) {
+            ImGui::CloseCurrentPopup();
+            duplicate_.reset();
+        }
+        ImGui::EndPopup();
     }
 
     void extrudeSelectedFace() {
@@ -6969,23 +7097,30 @@ private:
                 }
             }
         }
-        if (viewportInteraction_ == ViewportInteraction::Creation
-            && creationStart_ && creationCurrent_) {
-            const lumen::EditorMesh mesh =
-                creationMesh(creationBounds());
+        const auto outline = [&](const lumen::EditorMesh& mesh, const lumen::Vec3& offset) {
             for (const auto& edge : mesh.edges) {
                 if (edge[0] >= mesh.vertices.size()
                     || edge[1] >= mesh.vertices.size()) {
                     continue;
                 }
-                const auto first = projectWorld(mesh.vertices[edge[0]]);
-                const auto second = projectWorld(mesh.vertices[edge[1]]);
+                const auto first = projectWorld(mesh.vertices[edge[0]] + offset);
+                const auto second = projectWorld(mesh.vertices[edge[1]] + offset);
                 if (first && second) {
                     draw->AddLine(
                         screen(first->x, first->y),
                         screen(second->x, second->y),
                         IM_COL32(255, 174, 94, 230), 2.0F);
                 }
+            }
+        };
+        if (viewportInteraction_ == ViewportInteraction::Creation && creationStart_ && creationCurrent_) {
+            outline(creationMesh(creationBounds()), {});
+        }
+        if (duplicate_ && !duplicate_->cancelled && !application_.readOnly()
+            && duplicate_->world.lock() == application_.snapshot().world
+            && lumen::EditorSession::validCopySpacing(duplicate_->copies, duplicate_->step)) {
+            for (int i = 1; i <= duplicate_->copies; ++i) {
+                outline(duplicate_->outline, duplicate_->step * i);
             }
         }
         if (viewportInteraction_ == ViewportInteraction::Knife) {
@@ -7177,14 +7312,9 @@ private:
         const bool hidden =
             lumen::editorObjectHidden(*current.world, id);
         const auto entity = current.world->entities.find(id);
-        const auto surface = current.world->surfaces.find(id);
-        const bool locked =
-            entity != current.world->entities.end()
-                ? entity->second.locked
-                : surface != current.world->surfaces.end()
-                    && surface->second.locked;
+        const bool shared = entity != current.world->entities.end() && current.world->surfaces.contains(id);
         const std::string visibleLabel =
-            (hidden ? "[hidden] " : "") + label + "##" + id;
+            (hidden ? "[hidden] " : "") + std::string(shared ? "[shared ID] " : "") + label + "##" + id;
         ImU32 marker = ImGui::GetColorU32(ImGuiCol_TextDisabled);
         if (entity != current.world->entities.end() && !hidden) {
             switch (entity->second.kind) {
@@ -7212,7 +7342,22 @@ private:
                 : std::optional<std::string>{id});
             application_.invalidateRenderFrame();
         }
+        drawObjectMenu(current, id);
+    }
+
+    void drawObjectMenu(const lumen::WorldSnapshot& current, const std::string& id) {
         if (ImGui::BeginPopupContextItem()) {
+            if (lumen::editorObjectIdShared(*current.world, id)) {
+                ImGui::TextDisabled("An entity and a surface share this ID.");
+                ImGui::TextUnformatted("This row is read-only.");
+                ImGui::EndPopup();
+                return;
+            }
+            const auto entity = current.world->entities.find(id);
+            const auto surface = current.world->surfaces.find(id);
+            const bool locked = entity != current.world->entities.end()
+                ? entity->second.locked : surface != current.world->surfaces.end() && surface->second.locked;
+            const bool hidden = lumen::editorObjectHidden(*current.world, id);
             if (ImGui::MenuItem("Frame object")) {
                 application_.session().setSelection(id);
                 focusSelection();
@@ -7222,9 +7367,18 @@ private:
                 return;
             }
             ImGui::Separator();
+            if (ImGui::MenuItem("Duplicate object...", nullptr, false,
+                                application_.session().canDuplicateObject(id))) {
+                application_.session().setSelection(id);
+                beginDuplicate();
+            }
             if (ImGui::MenuItem(hidden ? "Show" : "Hide")) {
                 application_.session().setObjectHidden(id, !hidden);
                 application_.invalidateRenderFrame();
+            }
+            if (ImGui::MenuItem("Isolate object")) {
+                application_.session().setSelection(id);
+                isolateSelection();
             }
             if (ImGui::MenuItem(
                     "Move to selected collection", nullptr, false,
@@ -7254,6 +7408,7 @@ private:
         }
         outlinerCache_.cameras = 0;
         outlinerCache_.people = 0;
+        outlinerCache_.hasHiddenPerson = false;
         outlinerCache_.editablePeople.clear();
         outlinerCache_.paths = 0;
         outlinerCache_.looping = false;
@@ -7270,9 +7425,9 @@ private:
             }
             if (entity.kind == lumen::EntityKind::Person) {
                 if (entity.active) ++outlinerCache_.people;
-                if (entity.active && !entity.locked
-                    && !lumen::editorObjectHidden(*current.world, id)) {
-                    outlinerCache_.editablePeople.push_back(id);
+                if (entity.active && !entity.locked) {
+                    if (lumen::editorObjectHidden(*current.world, id)) outlinerCache_.hasHiddenPerson = true;
+                    else outlinerCache_.editablePeople.push_back(id);
                 }
                 if (entity.personPath) {
                     ++outlinerCache_.paths;
@@ -7288,9 +7443,9 @@ private:
             static_cast<void>(surface);
             outlinerCache_.objectIds.push_back(id);
         }
-        std::sort(
-            outlinerCache_.objectIds.begin(),
-            outlinerCache_.objectIds.end());
+        auto& ids = outlinerCache_.objectIds;
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
 
         outlinerCache_.hasHidden = false;
         outlinerCache_.objectsByCollection.clear();
@@ -7323,78 +7478,121 @@ private:
         outlinerCache_.world = current.world;
     }
 
-    void findObjects(const lumen::WorldSnapshot& current, std::string_view query) {
+    bool findObjects(const lumen::WorldSnapshot& current, std::string_view query) {
         refreshOutlinerCache(current);
-        if (outlinerCache_.query == query) return;
+        constexpr std::string_view space = " \t\n\r";
+        query.remove_prefix(std::min(query.size(), query.find_first_not_of(space)));
+        if (!query.empty()) query = query.substr(0, query.find_last_not_of(space) + 1);
+        if (outlinerCache_.query == query) return false;
         outlinerCache_.query = query;
         auto& matches = outlinerCache_.matches;
         matches.clear();
-        if (query.empty()) return;
-        const auto contains = [query](std::string_view text) {
-            return std::search(text.begin(), text.end(), query.begin(), query.end(),
-                [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); }) != text.end();
+        if (query.empty()) return true;
+        std::vector<std::string_view> words;
+        for (auto remaining = query; !remaining.empty();) {
+            const auto word = remaining.substr(0, remaining.find_first_of(space));
+            words.push_back(word);
+            remaining.remove_prefix(word.size());
+            remaining.remove_prefix(std::min(remaining.size(), remaining.find_first_not_of(space)));
+        }
+        const auto equal = [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); };
+        const auto exact = [&](std::string_view text) {
+            return text.size() == query.size() && std::equal(text.begin(), text.end(), query.begin(), equal);
+        };
+        const auto accepts = [&](std::initializer_list<std::string_view> fields,
+                                 std::span<const std::string> links = {}) {
+            for (const auto word : words) {
+                const auto contains = [&](std::string_view field) {
+                    return std::search(field.begin(), field.end(), word.begin(), word.end(), equal) != field.end();
+                };
+                if (!std::any_of(fields.begin(), fields.end(), contains)
+                    && !std::any_of(links.begin(), links.end(), contains)) return false;
+            }
+            return true;
+        };
+        // Keep one overflow row for the count hint. Even after a broad match
+        // fills the list, a complete ID or name must still reach the top.
+        std::size_t exactIds = 0;
+        std::size_t exactNames = 0;
+        const auto append = [&](ExplorerKind kind, const std::string& id, std::string label, bool name = false) {
+            std::size_t index = matches.size();
+            if (exact(id)) index = exactIds++;
+            else if (name) index = exactIds + exactNames++;
+            if (index > kExplorerResultLimit) return;
+            if (matches.size() > kExplorerResultLimit) matches.pop_back();
+            matches.insert(matches.begin() + static_cast<std::ptrdiff_t>(index), {kind, id, std::move(label)});
         };
         const auto& world = *current.world;
         for (const auto& id : outlinerCache_.objectIds) {
-            if (!matches.empty() && matches.back().id == id) continue;
+            if (matches.size() > kExplorerResultLimit && !exact(id)) continue;
             const auto entity = world.entities.find(id);
             const auto surface = world.surfaces.find(id);
-            if (contains(id) || contains(lumen::editorObjectCollection(world, id))
-                || (entity != world.entities.end() && (contains(entity->second.editorType)
-                    || contains(lumen::toString(entity->second.kind))))
-                || (surface != world.surfaces.end() && (contains("surface")
-                    || contains(lumen::toString(surface->second.semantic))
-                    || contains(lumen::toString(surface->second.material))))) {
-                matches.push_back({ExplorerKind::Object, id,
-                    (lumen::editorObjectHidden(world, id) ? "[hidden] " : "") + id});
-                if (matches.size() > kExplorerResultLimit) return;
+            const bool hidden = lumen::editorObjectHidden(world, id);
+            const auto collection = lumen::editorObjectCollection(world, id);
+            const auto acceptsObject = [&](bool locked, std::string_view type, std::string_view detail,
+                                           std::string_view material = {}) {
+                return accepts({id, collection, type, detail, material, hidden ? "hidden" : "visible",
+                                locked ? "locked" : ""});
+            };
+            if ((entity != world.entities.end()
+                    && acceptsObject(entity->second.locked, entity->second.editorType, lumen::toString(entity->second.kind)))
+                || (surface != world.surfaces.end() && acceptsObject(surface->second.locked, "surface",
+                    lumen::toString(surface->second.semantic), lumen::toString(surface->second.material)))) {
+                std::string label = hidden ? "[hidden] " : "";
+                if (entity != world.entities.end() && surface != world.surfaces.end()) label += "[shared ID] ";
+                else if (entity != world.entities.end() ? entity->second.locked : surface->second.locked) label += "[locked] ";
+                append(ExplorerKind::Object, id, label + id);
             }
         }
         // Managed records live in separate ID namespaces. Opening their
         // Inspector rows must never select same-named editable geometry.
         const auto add = [&](ExplorerKind kind, const std::string& id, const char* type,
-                             const std::string& name = {}, const std::string& detail = {}) {
-            if (contains(id) || contains(type) || contains(name) || contains(detail)) {
+                             const std::string& name, std::string_view detail, std::string_view extra = {},
+                             std::span<const std::string> links = {}) {
+            if (matches.size() > kExplorerResultLimit && !exact(id) && !exact(name)) return;
+            if (accepts({id, type, name, detail, extra}, links)) {
                 auto label = std::string("[") + type + "] " + (name.empty() ? id : name + " (" + id + ")");
-                matches.push_back({kind, id, std::move(label)});
+                append(kind, id, std::move(label), exact(name));
             }
         };
-        if (world.propertyBoundary && contains("Property Boundary")) {
-            matches.push_back({ExplorerKind::Boundary, "Property Boundary", "Property Boundary"});
+        if (world.propertyBoundary && accepts({"Property Boundary"})) {
+            append(ExplorerKind::Boundary, "Property Boundary", "Property Boundary");
         }
         for (const auto& [id, section] : world.sections) {
-            if (matches.size() > kExplorerResultLimit) return;
-            add(ExplorerKind::Section, id, "Section", section.name, lumen::toString(section.kind));
+            add(ExplorerKind::Section, id, "Section", section.name, lumen::toString(section.kind), section.floorId);
         }
         for (const auto& [id, portal] : world.portals) {
-            if (matches.size() > kExplorerResultLimit) return;
-            add(ExplorerKind::Portal, id, "Portal", {}, portal.fromSectionId + " " + portal.toSectionId);
+            add(ExplorerKind::Portal, id, "Portal", {}, portal.fromSectionId, portal.toSectionId,
+                portal.expectedCameraIds);
         }
         for (const auto& [id, camera] : world.cameraDefinitions) {
-            if (matches.size() > kExplorerResultLimit) return;
-            add(ExplorerKind::Camera, id, "Camera", {}, camera.sourceBindingId);
+            add(ExplorerKind::Camera, id, "Camera", {}, camera.sourceBindingId, {}, camera.coveredSectionIds);
         }
         for (const auto& [id, fixture] : world.lightFixtures) {
-            if (matches.size() > kExplorerResultLimit) return;
-            add(ExplorerKind::Fixture, id, "Light fixture", fixture.displayName, fixture.entityBindingId);
+            add(ExplorerKind::Fixture, id, "Light fixture", fixture.displayName, fixture.entityBindingId, {},
+                fixture.zoneIds);
         }
         for (const auto& [id, zone] : world.lightZones) {
-            if (matches.size() > kExplorerResultLimit) return;
-            add(ExplorerKind::Zone, id, "Light zone", {}, lumen::toString(zone.category));
+            add(ExplorerKind::Zone, id, "Light zone", {}, lumen::toString(zone.category), zone.sectionId,
+                zone.fixtureIds);
         }
+        return true;
     }
 
     void openExplorerMatch(const ExplorerMatch& match) {
         application_.session().focusExplorerItem(match.kind, match.id, viewportAspectRatio());
+        const auto& status = application_.session().status();
+        focusViewport_ = match.kind == ExplorerKind::Object && status.selection == match.id;
         if (match.kind != ExplorerKind::Object) {
             revealInInspector_ = match;
             showInspector_ = true;
+        } else if (!focusViewport_) {
+            notification_ = status.message;
         }
         application_.invalidateRenderFrame();
     }
 
     void drawOutliner() {
-        if (focusFind_) ImGui::SetNextWindowFocus();
         if (focusFind_) {
             ImGui::SetNextWindowCollapsed(false);
             ImGui::SetNextWindowFocus();
@@ -7422,6 +7620,9 @@ private:
         const bool submitted = ImGui::InputTextWithHint("##find-object", hint.c_str(),
             findText_.data(), findText_.size(), ImGuiInputTextFlags_EscapeClearsAll
                 | ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue);
+        if (findText_[0] == '\0' && ImGui::IsItemHovered()) ImGui::SetTooltip(
+            "Combine words from names, IDs, collections, linked records or status.\n"
+            "Try hidden wall or fixture kitchen. Enter opens the first result.");
         if (!readOnly) {
             if (row) ImGui::SameLine();
             if (ImGui::Button("Organize")) ImGui::OpenPopup("##organize");
@@ -7458,13 +7659,22 @@ private:
             drawCollectionPrompt();
         }
         ImGui::Separator();
-        findObjects(current, findText_.data());
-        if (findText_[0] != '\0') {
+        const bool queryChanged = findObjects(current, findText_.data());
+        if (!outlinerCache_.query.empty() && ImGui::Button("Clear")) {
+            findText_.fill(0);
+            findObjects(current, "");
+            revealSelection_ = true;
+        }
+        const auto reveal = std::exchange(revealSelection_, false)
+            ? application_.session().status().selection : std::nullopt;
+        if (!outlinerCache_.query.empty()) {
             const auto& matches = outlinerCache_.matches;
-            if (matches.empty()) ImGui::TextDisabled("No matching objects");
-            if (matches.size() > kExplorerResultLimit) {
-                ImGui::TextDisabled("First %zu results. Refine your search.", kExplorerResultLimit);
-            }
+            if (available > 155.0F * dpiScale_) ImGui::SameLine();
+            if (matches.empty()) ImGui::TextDisabled("No matches");
+            else if (matches.size() > kExplorerResultLimit) ImGui::TextDisabled("First %zu results", kExplorerResultLimit);
+            else ImGui::TextDisabled("%zu %s", matches.size(), matches.size() == 1 ? "result" : "results");
+            ImGui::BeginChild("##matches", {0, 0});
+            if (queryChanged) ImGui::SetScrollY(0);
             for (std::size_t i = 0; i < std::min(kExplorerResultLimit, matches.size()); ++i) {
                 const auto& match = matches[i];
                 const bool selected = match.kind == ExplorerKind::Object
@@ -7473,11 +7683,15 @@ private:
                 if (ImGui::Selectable(match.label.c_str(), selected) || (submitted && i == 0)) {
                     openExplorerMatch(match);
                 }
+                if (selected && reveal) ImGui::SetScrollHereY();
+                if (match.kind == ExplorerKind::Object) drawObjectMenu(current, match.id);
                 ImGui::PopID();
             }
+            ImGui::EndChild();
             ImGui::End();
             return;
         }
+        ImGui::BeginChild("##objects", {0, 0});
         if (outlinerCache_.hasHidden
             && ImGui::TreeNodeEx(
                 "Hidden Objects",
@@ -7506,6 +7720,8 @@ private:
         if (!selectedCollection_) {
             rootFlags |= ImGuiTreeNodeFlags_Selected;
         }
+        const auto revealCollection = reveal ? lumen::editorObjectCollection(*current.world, *reveal) : "";
+        if (reveal) ImGui::SetNextItemOpen(true);
         const bool rootOpen = ImGui::TreeNodeEx(
             "Scene Collection##scene-root", rootFlags);
         if (ImGui::IsItemClicked()) selectedCollection_.reset();
@@ -7514,6 +7730,7 @@ private:
                  outlinerCache_.objectsByCollection[
                      std::string{}]) {
                 drawOutlinerObject(current, id, id);
+                if (reveal == id) ImGui::SetScrollHereY();
             }
             const auto drawCollection =
                 [&](const std::string& path,
@@ -7528,6 +7745,9 @@ private:
                 if (selectedCollection_
                     && *selectedCollection_ == path) {
                     flags |= ImGuiTreeNodeFlags_Selected;
+                }
+                if (reveal && (revealCollection == path || revealCollection.starts_with(path + '/'))) {
+                    ImGui::SetNextItemOpen(true);
                 }
                 const bool open = ImGui::TreeNodeEx(
                     collectionLeaf(path).c_str(), flags);
@@ -7576,6 +7796,7 @@ private:
                          outlinerCache_.objectsByCollection[
                              path]) {
                         drawOutlinerObject(current, id, id);
+                        if (reveal == id) ImGui::SetScrollHereY();
                     }
                     for (const std::string& child :
                          outlinerCache_.childCollections[path]) {
@@ -7592,6 +7813,7 @@ private:
             }
             ImGui::TreePop();
         }
+        ImGui::EndChild();
         ImGui::End();
     }
 
@@ -7758,6 +7980,13 @@ private:
             return;
         }
         ImGui::EndDisabled();
+        // Visibility and collection edits replace the world without changing
+        // this person, its anchor or its path. Compare only on snapshot changes.
+        if (pathEditDraft_ && pathEditDraft_->world != current.world && pathEditDraft_->entityId == found->first) {
+            const auto& previous = pathEditDraft_->world->entities;
+            const auto old = previous.find(found->first);
+            if (old != previous.end() && old->second == found->second) pathEditDraft_->world = current.world;
+        }
         if (!pathEditDraft_
             || pathEditDraft_->entityId != found->first
             || pathEditDraft_->world != current.world
@@ -8682,6 +8911,8 @@ private:
             line("LMB pick/toggle  |  Alt+LMB select through");
             line("F1-F4 object/vertex/edge/face");
             line("G/R/Alt+S move/rotate/scale");
+            line("H hide  |  Shift+H isolate  |  Alt+H reveal all");
+            ImGui::TextWrapped("%s duplicate a shape or place a row of copies", kDuplicateShortcut);
             if (!status.selectedVertexRefs.empty()) {
                 ImGui::TextDisabled(
                     "Drag X/Y/Z: %s",
@@ -8942,16 +9173,23 @@ private:
     void drawSelectedObject(const std::string& id) {
         const lumen::WorldSnapshot current = application_.snapshot();
         const auto found = current.world->entities.find(id);
-        if (found == current.world->entities.end()) return;
+        const auto surface = current.world->surfaces.find(id);
+        const bool entity = found != current.world->entities.end();
+        if (!entity && surface == current.world->surfaces.end()) return;
         ImGui::SeparatorText("Selected Object");
-        ImGui::Text("Kind: %s", lumen::toString(found->second.kind).c_str());
+        auto kind = entity ? lumen::toString(found->second.kind) :
+            "surface (" + lumen::toString(surface->second.semantic) + ")";
+        std::replace(kind.begin(), kind.end(), '_', ' ');
+        ImGui::TextWrapped("Kind: %s", kind.c_str());
+        const auto collection = lumen::editorObjectCollection(*current.world, id);
+        if (!collection.empty()) ImGui::TextWrapped("Collection: %s", collection.c_str());
         bool hidden = lumen::editorObjectHidden(*current.world, id);
         if (ImGui::Checkbox("Hidden", &hidden)) {
             application_.session().setObjectHidden(id, hidden);
             application_.invalidateRenderFrame();
             if (hidden) return;
         }
-        if (found->second.dynamic
+        if (entity && found->second.dynamic
             && (found->second.kind == lumen::EntityKind::HingedDoor
                 || found->second.kind
                     == lumen::EntityKind::SlidingPanel)) {
@@ -8962,7 +9200,19 @@ private:
                 application_.invalidateRenderFrame();
             }
         }
-        if (!found->second.locked && ImGui::Button("Delete Object")) {
+        if (ImGui::Button("Isolate")) {
+            isolateSelection();
+            return;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Other objects become translucent references. Undo restores their visibility.");
+        }
+        if (application_.session().canDuplicateSelection()) {
+            if (ImGui::GetContentRegionAvail().x > 185.0F * dpiScale_) ImGui::SameLine();
+            if (ImGui::Button("Duplicate...")) beginDuplicate();
+        }
+        const bool locked = entity ? found->second.locked : surface->second.locked;
+        if (!locked && ImGui::Button("Delete Object")) {
             application_.session().deleteSelection();
             application_.invalidateRenderFrame();
         }
@@ -9330,6 +9580,17 @@ private:
         }
     }
 
+    void resetLayoutTools() {
+        findText_.fill(0);
+        focusFind_ = false;
+        focusViewport_ = false;
+        revealSelection_ = false;
+        revealInInspector_.reset();
+        pathEditDraft_.reset();
+        selectedCollection_.reset();
+        cancelViewportInteraction();
+    }
+
     void newLocalLayout(bool empty = false) {
         if (application_.managed()) return;
         if (empty) {
@@ -9340,10 +9601,7 @@ private:
             showDemoView();
         }
         offerRecovery_ = false;
-        findText_.fill(0);
-        pathEditDraft_.reset();
-        selectedCollection_.reset();
-        cancelViewportInteraction();
+        resetLayoutTools();
         retireCheckpoint();
         recoveryDraft_.clear();
     }
@@ -9374,6 +9632,7 @@ private:
     [[nodiscard]] bool loadLocalLayout(const std::filesystem::path& path, bool recovery) {
         recovery = recovery || inPrivateStorage(path);
         if (!(recovery ? application_.recoverDraft(path) : application_.openProject(path))) return false;
+        resetLayoutTools();
         retireCheckpoint();
         recoveryDraft_.clear();
         offerRecovery_ = false;
@@ -9863,6 +10122,8 @@ private:
                 ImGui::TextDisabled("This home has no programmed paths.");
             } else if (drawing) {
                 ImGui::TextDisabled("Click the floor to add one second of movement.");
+            } else if (people.empty() && outlinerCache_.hasHiddenPerson) {
+                ImGui::TextDisabled("Find 'hidden person' in Object Explorer. Right-click a result and choose Show.");
             } else if (people.empty()) {
                 ImGui::TextDisabled("Place an editable person to start a path.");
             } else {
@@ -10800,6 +11061,102 @@ private:
         return !application_.dirty() && status.playbackTimeNs == 0 && !adjacentKeyframe(true);
     }
 
+    [[nodiscard]] bool checkKeyframeDraft() {
+        application_.addSampleWalk();
+        auto& editor = application_.session();
+        chooseTool(static_cast<std::size_t>(lumen::EditorTool::Path));
+        selectedPathKeyframeIndex_ = 1;
+        if (!presentSmokeUi(false) || !pathEditDraft_) return false;
+        const auto original = *pathEditDraft_;
+        const auto edit = [&] {
+            pathEditDraft_->worldPosition[0] += 0.25;
+            pathEditDraft_->atMs += 100;
+            pathEditDraft_->gazeDirection[1] += 0.5;
+        };
+        const auto shows = [&](const PathEditDraft& expected) {
+            return presentSmokeUi(false) && pathEditDraft_
+                && pathEditDraft_->worldPosition == expected.worldPosition
+                && pathEditDraft_->atMs == expected.atMs
+                && pathEditDraft_->gazeDirection == expected.gazeDirection;
+        };
+        edit();
+        const auto pending = *pathEditDraft_;
+        isolateSelection();
+        if (!shows(pending) || !lumen::editorObjectHidden(*application_.snapshot().world, "floor")) return false;
+        application_.showAllHidden();
+        if (!shows(pending) || application_.snapshot().world->entities != original.world->entities) return false;
+#if defined(__APPLE__)
+        constexpr auto primary = SDL_KMOD_GUI;
+#else
+        constexpr auto primary = SDL_KMOD_CTRL;
+#endif
+        handleShortcut(SDLK_Z, primary);
+        if (!shows(original)) return false;
+        edit();
+        handleShortcut(SDLK_Y, primary);
+        if (!shows(original)) return false;
+        edit();
+        auto person = application_.snapshot().world->entities.at(original.entityId);
+        person.personPath->keyframes[1].atNs += 250'000'000;
+        editor.setPersonPath(person.id, *person.personPath);
+        auto changed = original;
+        changed.atMs += 250;
+        if (!shows(changed)) return false;
+        edit();
+        person.closedBounds.min.y += 1;
+        person.closedBounds.max.y += 1;
+        editor.placeComponent(person);
+        changed.worldPosition[1] += 1;
+        if (!shows(changed)) return false;
+        edit();
+        newLocalLayout();
+        return !pathEditDraft_ && !application_.dirty();
+    }
+
+    [[nodiscard]] bool checkObjectCommands() {
+        const auto initial = application_.snapshot();
+        auto& editor = application_.session();
+        editor.setSelectionMode(lumen::EditorSelectionMode::Object);
+        editor.setSelection("front-door");
+#if defined(__APPLE__)
+        constexpr auto primary = SDL_KMOD_GUI;
+#else
+        constexpr auto primary = SDL_KMOD_CTRL;
+#endif
+        viewportFocused_ = false;
+        handleShortcut(SDLK_H, SDL_KMOD_SHIFT);
+        handleShortcut(SDLK_J, primary);
+        viewportFocused_ = true;
+        ImGui::GetIO().WantTextInput = true;
+        handleShortcut(SDLK_H, SDL_KMOD_SHIFT);
+        handleShortcut(SDLK_J, primary);
+        ImGui::GetIO().WantTextInput = false;
+        if (duplicate_ || application_.snapshot().world != initial.world) return false;
+        viewportFocused_ = false;
+        openExplorerMatch({ExplorerKind::Object, "front-door", "front-door"});
+        if (!presentSmokeUi(false) || !viewportFocused_) return false;
+        handleShortcut(SDLK_H, SDL_KMOD_SHIFT);
+        const auto isolated = application_.snapshot();
+        findObjects(isolated, "hidden person");
+        if (!lumen::editorObjectHidden(*isolated.world, "floor")
+            || lumen::editorObjectHidden(*isolated.world, "front-door")
+            || !outlinerCache_.hasHiddenPerson || !outlinerCache_.editablePeople.empty()
+            || outlinerCache_.matches.size() != 1 || outlinerCache_.matches[0].id != "detected-person") return false;
+        application_.undo();
+        handleShortcut(SDLK_J, primary);
+        if (!duplicate_ || !presentSmokeUi(false) || !duplicate_) return false;
+        duplicate_->copies = 3;
+        const auto frame = application_.renderFrame().version;
+        if (!presentSmokeUi(false) || !duplicate_ || application_.renderFrame().version != frame) return false;
+        handleShortcut(SDLK_ESCAPE, SDL_KMOD_NONE);
+        if (!presentSmokeUi(false) || duplicate_) return false;
+        beginDuplicate();
+        if (!presentSmokeUi(false) || !duplicate_) return false;
+        editor.setSelection("back-wall");
+        return presentSmokeUi(false) && !duplicate_ && editor.status().selection == "back-wall"
+            && application_.snapshot().world == initial.world && !application_.dirty();
+    }
+
     [[nodiscard]] bool checkSnapHistory() {
         auto& editor = application_.session();
         const auto original = application_.snapshot();
@@ -10963,11 +11320,16 @@ private:
         searchable->labels["editor.hidden.desk"] = "true";
         searchable->labels["editor.collection_of.desk"] = "Reading nook";
         searchable->surfaces["pane"].semantic = lumen::SemanticClass::Window;
+        searchable->surfaces["pane"].locked = true;
+        searchable->entities["shared"].editorType = "Sofa";
+        searchable->surfaces["shared"].locked = true;
         searchable->sections["desk"].name = "Landing";
         searchable->cameraDefinitions["iris"].sourceBindingId = "lens-1";
+        searchable->cameraDefinitions["iris"].coveredSectionIds = {"room-east"};
         searchable->portals["doorway"] = {};
-        searchable->lightZones["upper"] = {};
+        searchable->lightZones["upper"].fixtureIds = {"lamp"};
         searchable->lightFixtures["lamp"].displayName = "Desk light";
+        searchable->lightFixtures["lamp"].zoneIds = {"upper"};
         searchable->propertyBoundary.emplace();
         const auto checkSearch = [&](const char* text, ExplorerKind kind, const char* id) {
             findObjects({0, searchable}, text);
@@ -10976,19 +11338,37 @@ private:
         if (!checkSearch("BENCH", ExplorerKind::Object, "desk")
             || !outlinerCache_.matches.front().label.starts_with("[hidden]")
             || !checkSearch("nook", ExplorerKind::Object, "desk")
+            || !checkSearch("  hidden nook  BENCH ", ExplorerKind::Object, "desk")
+            || !checkSearch("locked pane", ExplorerKind::Object, "pane")
+            || !checkSearch("locked surface shared", ExplorerKind::Object, "shared")
+            || !outlinerCache_.matches.front().label.starts_with("[shared ID]")
+            || !checkSearch("sofa", ExplorerKind::Object, "shared")
+            || !outlinerCache_.matches.front().label.starts_with("[shared ID]")
             || !checkSearch("Window", ExplorerKind::Object, "pane")
             || !checkSearch("Landing", ExplorerKind::Section, "desk")
             || !checkSearch("lens-1", ExplorerKind::Camera, "iris")
+            || !checkSearch("lens camera east", ExplorerKind::Camera, "iris")
             || !checkSearch("Portal", ExplorerKind::Portal, "doorway")
             || !checkSearch("Light zone", ExplorerKind::Zone, "upper")
             || !checkSearch("desk LIGHT", ExplorerKind::Fixture, "lamp")
+            || !checkSearch("fixture upper", ExplorerKind::Fixture, "lamp")
+            || !checkSearch("lamp zone", ExplorerKind::Zone, "upper")
             || !checkSearch("Boundary", ExplorerKind::Boundary, "Property Boundary")) return false;
+        findObjects({0, searchable}, "hidden pane");
+        if (!outlinerCache_.matches.empty()) return false;
         findObjects({0, searchable}, "");
         if (!outlinerCache_.matches.empty()) return false;
         auto many = std::make_shared<lumen::SpatialWorld>();
         for (int i = 0; i < 120; ++i) many->lightFixtures[std::to_string(i)] = {};
+        for (int i = 0; i < 120; ++i) many->entities["lamp-stand-" + std::to_string(i)] = {};
+        many->lightFixtures["lamp"].displayName = "Desk lamp";
+        many->lightFixtures["lamp-2"].displayName = "Lamp";
         findObjects({0, many}, "fixture");
         if (outlinerCache_.matches.size() != kExplorerResultLimit + 1) return false;
+        findObjects({0, many}, "LAMP");
+        if (outlinerCache_.matches.size() != kExplorerResultLimit + 1
+            || outlinerCache_.matches[0].kind != ExplorerKind::Fixture
+            || outlinerCache_.matches[0].id != "lamp" || outlinerCache_.matches[1].id != "lamp-2") return false;
         outlinerCache_ = {};
         if (!application_.managed()) {
             recoveryRoot_ = createRendererSmokeDirectory();
@@ -11145,7 +11525,14 @@ private:
                 std::fputs("Redoing Hide failed to retire the snap prompt and hidden selection\n", stderr);
                 return false;
             }
-            newLocalLayout();
+            if (!checkObjectCommands()) {
+                std::fputs("Isolate or Duplicate did not preserve selection, preview or history\n", stderr);
+                return false;
+            }
+            if (!checkKeyframeDraft()) {
+                std::fputs("Visibility discarded a keyframe draft or a stale edit survived a path change\n", stderr);
+                return false;
+            }
         }
         visitedLocalLayout_ = true;
         // Exercise both background paths even on compositors that ignore a

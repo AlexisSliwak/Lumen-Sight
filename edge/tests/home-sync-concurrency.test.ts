@@ -154,12 +154,14 @@ test(`successful sync retains concurrent telemetry and manual mode (missing snap
     f.cloud.emit('command', {...request, command: {...request.command, payload: {...request.command.payload,
       lights: [{id: 'fixture', entity_id: 'light.one'}]}}});
     await entered.promise;
-    await f.runtime.updateCameraState('home', 'camera', 'auth_error', 'credential rejected');
+    await f.runtime.updateCameraState('home', 'camera', 'auth_error',
+      {diagnostic: 'credential rejected', healthIssue: 'authentication_failed'});
     await f.runtime.setManualMode('home', 'fixture', 'forced_on', 'manual-concurrent-001');
     await f.runtime.observeLightState({entityId: 'light.one', name: 'One', reportedState: 'on', connected: true, observedAt: Date.now()});
     const sequence = f.store.home('home')?.eventSequence;
     resume.resolve(); assert.equal((await response).ok, true);
     assert.equal(f.store.camera('home', 'camera')?.state, 'auth_error');
+    assert.equal(f.store.camera('home', 'camera')?.healthIssue, 'authentication_failed');
     assert.equal(f.store.light('home', 'fixture')?.overrideMode, 'forced_on');
     assert.equal(f.store.light('home', 'fixture')?.reportedState, 'on');
     assert.equal(f.store.home('home')?.eventSequence, sequence);

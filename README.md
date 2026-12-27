@@ -34,7 +34,9 @@ Chromium session and unlock your Secret Service keyring for sign-in.
 In the workspace, select **Raise partition** and watch the desk light lose its
 sightline. In **Light study**, choose **Pin to compare**, drag the observer
 and switch between **Just clear** and **Just blocked**. **Restore pin** brings
-back your starting point. These experiments stay in the study window.
+back your starting point. From a clear sightline, choose **Block desk · 1s**
+and **Compare timing**. Compare clearing the view at the deadline with
+clearing it half a second late. These experiments stay in the study window.
 For a [walk through the model](docs/interfaces.md#test-how-movement-changes-the-lights),
 open **Model editor → File → New Default Home**, choose **Add sample walk**
 and press **Play**. Every managed property starts empty.
@@ -71,8 +73,14 @@ a fixture, zone, camera or section. **Live status →
 Issues only** highlights camera feed and calibration problems, uncertain
 occupancy, disconnected lights, missing readings and differences between
 reported and desired light state. The connection indicator shows when you
-are seeing the last known state. On the phone, search from **Home** or
-choose **Light overrides** to review lights outside Auto.
+are seeing the last known state.
+
+In **Overview**, open **Assigned zones** on a light or **Lights in this zone**
+on a zone to trace the connection in either direction. **Overrides**
+shows which fixtures are outside Auto. On the phone, open **Home → Zone
+activity** to see which zones are holding lights on and inspect each linked
+fixture. The [interface tour](docs/interfaces.md) covers these controls,
+editor shortcuts and saved steps in the offline guide.
 
 On first launch, choose **Enable checks** to check GitHub for
 [Stable or Nightly updates](docs/releases.md) at launch and daily while open.
@@ -81,6 +89,7 @@ Choose **No thanks** to keep checks manual. Stable is the default.
 Open **Application** to read **What’s new**, check manually or allow
 automatic downloads separately. Choose **Later** to keep a verified installer
 for another session. The operating system handles installation and removal.
+Use **Compare with defaults** to restore one preference at a time.
 
 Use **Account → Use browser** to approve sign-in on your own server.
 Open **Account → Account details** to review sessions, export personal data

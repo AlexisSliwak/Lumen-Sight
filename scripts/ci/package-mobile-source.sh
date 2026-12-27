@@ -24,7 +24,7 @@ if (pkg.version !== version.split('-')[0]) throw new Error('Mobile and desktop b
 pkg.version = version;
 await writeFile(file, JSON.stringify(pkg, null, 2) + '\n');
 JS
-for file in mobile/src/App.tsx mobile/pnpm-lock.yaml shared/account.ts shared/preferences.ts shared/releases.ts shared/wire.ts docs/mobile.md; do
+for file in mobile/src/App.tsx mobile/pnpm-lock.yaml shared/{account,activation,camera-health,contracts,live-status,occupancy,preferences,releases,wire}.ts docs/mobile.md; do
   [[ -s $temp/$file ]]
 done
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$temp" -czf "$output" mobile shared docs

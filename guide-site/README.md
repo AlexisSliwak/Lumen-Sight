@@ -22,16 +22,45 @@ scenario filename or trace. Expand a chapter's topics to go straight to an
 instruction. Bookmarks and browser history restore the selected topic,
 scenario or editor tab.
 
-In a scenario, **Copy example** copies the short test for a `.sim` file.
-The command under **Run the full scenario** runs the repository example
-instead. If the browser blocks clipboard access, copy the selected text.
+## Return to an instruction
 
-The guide remembers progress for each route. A different browser, port or
-downloaded copy can have separate storage. Choose **Guide settings → Export
-progress** before switching. Open the new copy, select **Import** and choose
-the JSON file. **Undo last replacement** restores the prior checklists after
-an import or clear. Restoring preferences keeps your progress. If browser
-storage is unavailable, export before closing the tab.
+**Resume setup** takes you to the first unchecked step of a checklist in
+progress. If you were reading a different step, follow **Last viewed** on
+the overview to return to it, even before checking anything off. Within a
+setup, choose **First unchecked** to find a step you skipped.
+
+Use **Save step** on a checklist or **Save** beside a topic under **In this
+chapter**. You can also open **Saved** in the top bar (the bookmark icon
+on phones) and save the current chapter, topic, editor view or scenario.
+Open **Saved** from anywhere to follow a link or remove it. Saving a step
+keeps the exact setup and leaves its checkbox alone.
+
+Each browser, port or downloaded guide can have separate storage. Choose
+**Guide settings → Export progress** before switching or closing a tab
+without browser storage. In the new copy select **Import** and choose the
+JSON file. It contains the four checklists, last setup step, saved guide
+destinations and release preferences. Search terms and full URLs stay
+out of the file. Older exports without saved instructions keep the
+receiving browser’s list. **Clear progress** clears checklists and the last
+step while keeping saved instructions. **Undo last replacement** reverses
+an import or clear. Restoring preferences keeps your progress.
+
+If two tabs save conflicting changes, the current tab keeps its own edits
+available for export. Export them before closing or reloading. Reloading
+shows the progress saved by the other tab.
+
+## Run a simulation
+
+In **Simulation**, choose one of the six examples and select **Download
+.sim**. Put the file in the repository root with the name shown under
+**Run the example**. After [building the native tools](../docs/running-locally.md),
+run that command in Bash from the repository root. Compare the simulator’s
+assertion count with **Expected checks**. **Run the full scenario** uses
+the longer repository fixture and writes a trace under `work/`.
+**Copy example** copies the short test as text. If the browser blocks
+clipboard access, copy the selected text.
+
+## Guide updates
 
 Stable is the default channel. Choose **Allow checks** to contact GitHub
 Releases at launch and daily while open, or **Manual only** to check on
@@ -61,9 +90,11 @@ and their full scenario files. The default build directory is
 `build/managed/debug`. Set `LUMEN_NATIVE_ROOT` for another build directory
 and `LUMEN_CONFIGURATION` for a multi-configuration build.
 
-Check both phone and desktop widths. Search by keyboard, follow a step,
-check it off, then reload to confirm progress. Verify the editor tour
-and its fallback when WebGL is unavailable.
+Check both phone and desktop widths. Check off one step, open a later one
+and return to the overview. Reload and verify both destinations. Save a
+topic and a simulation, reopen them from **Saved** and check the downloaded
+example against the selected tab. Verify the editor tour and its fallback
+when WebGL is unavailable.
 
 ## Distribution
 

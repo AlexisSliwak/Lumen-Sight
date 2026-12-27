@@ -411,6 +411,18 @@ async function managedDashboard(homes: readonly HomeSummary[] = [mainHome]) {
         edgeFingerprint: 'a'.repeat(64),
       };
     },
+    setLight: async (lightId, mode, id, revision, reviewedMode) => {
+      actions.push(`mode:${id}:${lightId}:${mode}:${revision}:${reviewedMode}`);
+      const [light] = runtime(selected(id)).lights;
+      assert.ok(light);
+      return {...light, id: lightId, overrideMode: mode};
+    },
+    resumeAuto: async (lightId, id, revision, reviewedMode) => {
+      actions.push(`mode:${id}:${lightId}:auto:${revision}:${reviewedMode}`);
+      const [light] = runtime(selected(id)).lights;
+      assert.ok(light);
+      return {...light, id: lightId, overrideMode: 'auto'};
+    },
     clearOccupancy: async (sectionId, id, review) => {
       reviews.push(review);
       actions.push(`occupancy:${id}:${sectionId}`);
@@ -757,6 +769,8 @@ test('confirmation checks the scoped property even when the stream misses a chan
     ['a', runtime({...mainHome, role: 'manager'})],
     ['a', {...base, edge: {...base.edge, id: 'another-edge'}}],
     ['o', {...base, occupancy: [{...hall, count: 2}]}],
+    ['o', {...base, occupancy: [{...hall, coverage: 'covered'}]}],
+    ['o', {...base, occupancy: [{...hall, coverage: 'blind', inferredOccupancyEnabled: false}]}],
     ['o', {...base, occupancy: [{...hall, confidence: 'confirmed'}]}],
     ['o', {...base, occupancy: [{...hall, sectionId: 'other'}]}],
     ['o', runtime({...mainHome, configRevision: 3})],
@@ -780,6 +794,16 @@ test('confirmation checks the scoped property even when the stream misses a chan
   }
 });
 
+test('covered sections explain why count correction is unavailable in terminal details', async () => {
+  const {press, control, frame, actions} = await managedDashboard();
+  const base = runtime(mainHome);
+  control.homeStatus = async () => ({...base, occupancy: base.occupancy.map(row => ({...row, coverage:'covered'}))});
+  await press('\r', '/', 'section-hall', '\r', '\r', 'o');
+  assert.match(frame(), /Only blind sections/);
+  assert.doesNotMatch(frame(), /Clear occupancy|Enter confirm|O reconcile/i);
+  assert.deepEqual(actions, ['stream:home-1']);
+});
+
 test('a failed check keeps the reviewed action available for an explicit retry', async () => {
   const {press, frame, actions, reviews, stream, control} = await managedDashboard();
   await press('\r', 'o');
@@ -793,7 +817,7 @@ test('a failed check keeps the reviewed action available for an explicit retry',
   assert.match(frame(), /Clear occupancy in Hall/);
   control.homeStatus = read;
   await press('y');
-  assert.deepEqual(reviews, [{count: 1, worldRevision: 1}]);
+  assert.deepEqual(reviews, [{count: 1, worldRevision: 1, edgeId: 'edge-1'}]);
   assert.deepEqual(actions, ['stream:home-1', 'occupancy:home-1:section-hall']);
   assert.match(frame(), /Reconciliation requested for Hall/);
   assert.doesNotMatch(frame(), /Enter confirm|Network down/);
@@ -1065,4 +1089,356 @@ test('a full terminal page keeps the focused fixture next to its ID and the acti
   assert.match(frame(), /› Fixture · Living Room Lamp 99/);
   assert.ok(frame().split('\n').length <= 20);
   assert.deepEqual(reads, ['list', 'select:home-1', 'status:home-1']);
+});
+
+function linkedReadings(home: HomeSummary = mainHome): RuntimeSnapshot {
+  const base = runtime(home);
+  const [light] = base.lights;
+  assert.ok(light);
+  return {
+    ...base,
+    cameras: [{
+      homeId: home.id, id: 'camera-1', name: 'Back door', state: 'online',
+      sourceKind: 'onvif', profile: 'T', calibrated: true, eyeCalibrated: false,
+      reprojectionError: null, cloudInferenceEnabled: true, cloudInferenceActive: null,
+      inferenceFps: 0, lastFrameAt: null, calibrationStatus: 'queued',
+    }],
+    lights: [
+      {...light, id: 'light-2', entityId: 'light.north', displayName: 'Kitchen', reportedState: 'on'},
+      {...light, managed: true, overrideMode: 'forced_on', lastReason: 'manual_override',
+        zoneIds: ['zone-1', 'zone-without-data']},
+    ],
+    zones: [{homeId: home.id, id: 'zone-1', name: 'Breakfast table', sectionId: 'section-hall',
+      active: true, transition: 'pending_off', reasons: ['direct_visibility']}],
+  };
+}
+
+test('word search finds related readings locally and details keep the same target across live changes', async context => {
+  const other = {...mainHome, id: 'home-2', name: 'Main Annex', edgeOnline: true};
+  const {press, frame, reads, actions, stream, control} = await managedDashboard([{...mainHome, edgeOnline: false}, other]);
+  await press('/', 'OFFLINE main OWNER');
+  assert.match(frame(), /1 of 2/);
+  const base = linkedReadings();
+  control.homeStatus = async id => {
+    reads.push(`status:${id}`);
+    return base;
+  };
+  await press('\r', '/', 'breakfast Light.KITCHEN forced', '\r');
+  assert.match(frame(), /light-1 · light.kitchen/);
+  assert.doesNotMatch(frame(), /Search readings/);
+  await press('\r');
+  assert.match(frame(), /Kitchen/);
+  assert.match(frame(), /reported off.*desired on/i);
+  assert.match(frame(), /manual override/i);
+  assert.match(frame(), /Breakfast table.*zone-1.*pending off/i);
+  assert.match(frame(), /zone-without-data.*no reading/i);
+  assert.match(frame(), /Resume Auto/);
+  stream().onSnapshot({...base, eventSequence: 4, lights: base.lights.toReversed()
+    .map(light => ({...light, reportedState: 'on'}))});
+  await context.waitFor(() => assert.match(frame(), /reported on.*desired on/i));
+  assert.match(frame(), /light.kitchen/);
+  assert.doesNotMatch(frame(), /light.north/);
+  stream().onSnapshot({...base, eventSequence: 5, lights: base.lights.slice(0, 1)});
+  await context.waitFor(() => assert.match(frame(), /no longer available/i));
+  await press('1', '0', 'u', 'y');
+  assert.doesNotMatch(frame(), /light.north|Enter confirm|Resume Auto/);
+  await press('\u001B');
+  await context.waitFor(() => assert.match(frame(), /All readings/));
+  assert.deepEqual(reads, ['list', 'select:home-1', 'status:home-1']);
+  assert.deepEqual(actions, ['stream:home-1']);
+});
+
+test('viewers can inspect a zone, section, camera and fixture without changing property state', async context => {
+  const viewer = {...mainHome, role: 'viewer'} as const;
+  const {press, frame, actions, control} = await managedDashboard([viewer]);
+  control.homeStatus = async () => linkedReadings(viewer);
+  await press('\r', '/', 'ZONE hall table', '\r', '\r');
+  assert.match(frame(), /direct visibility/i);
+  assert.match(frame(), /Hall.*section-hall/);
+  assert.match(frame(), /Kitchen.*light-1/);
+  await press('\u001B');
+  await context.waitFor(() => assert.match(frame(), /› Zone · Breakfast table/));
+  await press('/', 'section-hall uncertain', '\r', '\r');
+  assert.match(frame(), /inferred occupancy.*enabled/i);
+  assert.match(frame(), /Breakfast table.*zone-1/);
+  await press('o', 'y', '\r', '/', 'door queued', '\r', '\r');
+  assert.match(frame(), /Floor only.*queued/i);
+  assert.match(frame(), /No frame reported/i);
+  assert.match(frame(), /cloud.*enabled.*unconfirmed/i);
+  await press('\r', 'v', '\r', '1', '0', 'u', 'y');
+  assert.match(frame(), /light.kitchen/);
+  assert.doesNotMatch(frame(), /Force on|Force off|U Resume Auto|Enter confirm|O reconcile/i);
+  assert.deepEqual(actions, ['stream:home-1']);
+});
+
+test('forty columns keep selection, actions, failure and scrollable details reachable after resizing', async context => {
+  const {press, frame, instance, control, stream, actions} = await managedDashboard();
+  const resize = (columns: number, rows: number) => {
+    Object.defineProperties(instance.stdout, {
+      columns: {value: columns, configurable: true}, rows: {value: rows, configurable: true},
+    });
+    instance.stdout.emit('resize');
+  };
+  const fits = (height: number) => assert.ok(frame().split('\n').length <= height, frame());
+  const base = runtime(mainHome);
+  const [light] = base.lights;
+  assert.ok(light);
+  const many = {...base, lights: Array.from({length: 500}, (_, i) => ({
+    ...light, id: `fixture-long-${i}`, displayName: `Lamp ${i} ${'広'.repeat(60)}`,
+    entityId: `light.${'long_'.repeat(8)}${i}`,
+    zoneIds: Array.from({length: 25}, (_, z) => 'mapped-' + z),
+  }))};
+  control.homeStatus = async () => many;
+  resize(40, 12);
+  await press('\r', '\u001B[F');
+  fits(12);
+  assert.match(frame(), /501\/501/);
+  assert.match(frame(), /Lamp 499/);
+  assert.match(frame(), /Enter details/);
+  assert.match(frame(), /R refresh/);
+  await press('\r', '\u001B[F');
+  await context.waitFor(() => assert.match(frame(), /mapped-24/));
+  assert.match(frame(), /Esc back/i);
+  fits(12);
+  resize(56, 14);
+  await press('\u001B[H');
+  await context.waitFor(() => assert.match(frame(), /Lamp 499/));
+  fits(14);
+  await press('0', 'y');
+  assert.deepEqual(actions, ['stream:home-1'], 'a cropped confirmation must be reviewed through the end');
+  assert.match(frame(), /End/);
+  await press('\u001B[F');
+  assert.match(frame(), /Enter confirm/);
+  assert.match(frame(), /Unmanaged.*controller will not operate/s);
+  fits(14);
+  await press('n', '\r');
+  stream().onState?.('reconnecting');
+  stream().onError?.(new Error('Socket interrupted. ' + 'Retry later. '.repeat(16)));
+  control.homeStatus = async () => { throw new Error('Coordinator offline. ' + 'More info. '.repeat(20)); };
+  await press('r');
+  assert.match(frame(), /Last known/);
+  assert.match(frame(), /Refresh failed|Unable to refresh/i);
+  assert.match(frame(), /Lamp 499/);
+  assert.match(frame(), /R refresh/);
+  fits(14);
+  resize(32, 10);
+  await context.waitFor(() => {
+    fits(10);
+    assert.match(frame(), /Last known.*edge online/);
+    assert.match(frame(), /Lamp 499/);
+    assert.match(frame(), /Enter details/);
+    assert.match(frame(), /R refresh.*\? more/);
+  });
+  await press('?', '\u001B[F');
+  fits(10);
+  assert.match(frame(), /Q exit/);
+  await press('\u001B[H');
+  assert.match(frame(), /Coordinator/);
+  fits(10);
+  assert.deepEqual(actions, ['stream:home-1']);
+});
+
+test('fixture controls require explicit confirmation, scoped recheck and the reviewed revision', async context => {
+  const manager = {...mainHome, role: 'manager'} as const;
+  const {press, frame, actions, control, reads} = await managedDashboard([manager]);
+  const base = linkedReadings(manager);
+  control.homeStatus = async id => {
+    reads.push(`status:${id}`);
+    return base;
+  };
+  await press('\r', 'v', '1', '0', 'u', 'y', '\r', '\u0015', '\u001B[200~0y\u001B[201~');
+  assert.doesNotMatch(frame(), /Enter confirm/);
+  await press('0');
+  assert.match(frame(), /Force off.*Kitchen/);
+  assert.match(frame(), /light-1.*light.kitchen/);
+  assert.match(frame(), /config 2/i);
+  assert.match(frame(), /home-1/);
+  assert.match(frame(), /until Resume Auto/i);
+  await press('n', '1', '\u001B');
+  await context.waitFor(() => assert.match(frame(), /Light request cancelled/));
+  assert.deepEqual(actions, ['stream:home-1']);
+  assert.deepEqual(reads, ['list', 'select:home-1', 'status:home-1']);
+  await press('0', '\r');
+  assert.match(frame(), /Force off requested/);
+  assert.match(frame(), /reported off.*desired on/i);
+  await press('1', 'y', 'u');
+  assert.match(frame(), /Resume Auto.*Kitchen/);
+  await press('y');
+  assert.match(frame(), /Resume Auto requested/);
+  assert.deepEqual(actions, [
+    'stream:home-1', 'mode:home-1:light-1:forced_off:2:forced_on',
+    'mode:home-1:light-1:forced_on:2:forced_on', 'mode:home-1:light-1:auto:2:forced_on',
+  ]);
+  assert.deepEqual(reads.slice(3), Array(6).fill('status:home-1'));
+});
+
+test('a light review expires on replacement, removal, role, state, connection or revision changes', async () => {
+  const base = linkedReadings();
+  const [other, fixture] = base.lights;
+  assert.ok(other && fixture);
+  for (const changed of [
+    {...base, lights: [other]},
+    {...base, lights: [other, {...fixture, homeId: 'other'}]},
+    {...base, lights: [other, {...fixture, entityId: 'light.replacement'}]},
+    {...base, lights: [other, {...fixture, displayName: 'New name'}]},
+    {...base, lights: [other, {...fixture, connected: false}]},
+    {...base, lights: [other, {...fixture, reportedState: 'on' as const}]},
+    {...base, lights: [other, {...fixture, desiredOn: false}]},
+    {...base, lights: [other, {...fixture, overrideMode: 'external_override' as const}]},
+    {...base, home: {...base.home, role: 'viewer' as const}},
+    {...base, configRevision: 3},
+    {...base, worldRevision: 2},
+  ]) {
+    const {press, frame, instance, actions, control} = await managedDashboard();
+    control.homeStatus = async () => base;
+    await press('\r', 'v', '\r', 'u');
+    control.homeStatus = async () => changed;
+    await press('y');
+    assert.match(frame(), /changed/i);
+    assert.doesNotMatch(frame(), /Enter confirm/);
+    assert.deepEqual(actions, ['stream:home-1']);
+    instance.unmount();
+  }
+});
+
+test('failed checks retry explicitly, and a failed refresh after a light request retries only the read', async context => {
+  const {press, frame, actions, control, instance} = await managedDashboard();
+  const base = linkedReadings();
+  control.homeStatus = async () => base;
+  await press('\r', 'v', '\r', 'u');
+  control.homeStatus = async () => { throw new Error('Offline'); };
+  await press('y');
+  assert.match(frame(), /not sent.*Offline/);
+  assert.match(frame(), /Enter confirm/);
+  assert.deepEqual(actions, ['stream:home-1']);
+  const pending = Promise.withResolvers<RuntimeSnapshot>();
+  let checks = 0;
+  control.homeStatus = async id => {
+    assert.equal(id, mainHome.id);
+    if (++checks === 1) return pending.promise;
+    throw new Error('Lost connection');
+  };
+  instance.stdin.write('y');
+  instance.stdin.write('\r');
+  await context.waitFor(() => assert.match(frame(), /Checking current property/));
+  pending.resolve(base);
+  await context.waitFor(() => assert.match(frame(), /Refresh failed.*Lost connection/));
+  assert.match(frame(), /Resume Auto requested/);
+  assert.match(frame(), /Last known/);
+  assert.doesNotMatch(frame(), /Enter confirm|Unable to resume/);
+  await press('r');
+  assert.match(frame(), /Resume Auto requested/);
+  assert.match(frame(), /Lost connection/);
+  control.homeStatus = async () => ({...base, lights: base.lights.map(l => ({...l, overrideMode: 'auto'}))});
+  await press('r');
+  assert.match(frame(), /light.kitchen/);
+  assert.match(frame(), /reported off.*desired on.*auto/i);
+  assert.doesNotMatch(frame(), /Last known|Lost connection|U Resume Auto/);
+  await press('u', 'y');
+  assert.match(frame(), /already in Auto/);
+  assert.doesNotMatch(frame(), /Enter confirm/);
+  await press('\r');
+  assert.match(frame(), /No manual overrides/);
+  assert.deepEqual(actions, ['stream:home-1', 'mode:home-1:light-1:auto:2:forced_on']);
+});
+
+
+test('camera advice follows the live fault and retires on recovery, even with an old diagnostic', async context => {
+  const {press, frame, control, stream, actions} = await managedDashboard();
+  const base = linkedReadings();
+  const [source] = base.cameras;
+  assert.ok(source);
+  const camera = {...source, state: 'auth_error', healthIssue: 'authentication_failed'} as const;
+  control.homeStatus = async () => ({...base, cameras: [camera]});
+  await press('\r', 'i', '/', 'sign-in door', '\r', '\r');
+  assert.match(frame(), /Camera sign-in failed/);
+  assert.match(frame(), /Check the camera account and stream permissions/);
+  stream().onSnapshot({...base, eventSequence: 4, cameras: [{...camera, state: 'offline', healthIssue: null}]});
+  await context.waitFor(() => assert.match(frame(), /Check feed/));
+  assert.doesNotMatch(frame(), /stream permissions/);
+  stream().onSnapshot({...base, eventSequence: 5, cameras: [{...camera, state: 'online', lastFrameAt: mainHome.updatedAt}]});
+  await context.waitFor(() => assert.match(frame(), /Awaiting calibration/));
+  assert.doesNotMatch(frame(), /Check feed|stream permissions|Camera sign-in failed/);
+  assert.deepEqual(actions, ['stream:home-1']);
+});
+
+test('a late check cannot change or operate another fixture, and a mismatched receipt never reports success', async context => {
+  const {press, frame, control, stream, actions} = await managedDashboard();
+  const base = linkedReadings();
+  const [other, light] = base.lights;
+  assert.ok(other && light);
+  control.homeStatus = async () => base;
+  await press('\r', 'v', '\r', 'u');
+  const pending = Promise.withResolvers<RuntimeSnapshot>();
+  control.homeStatus = () => pending.promise;
+  await press('y');
+  const changed = {...base, lights: [other, {...light, desiredOn: false}], eventSequence: 4};
+  stream().onSnapshot(changed);
+  pending.resolve(base);
+  await context.waitFor(() => assert.match(frame(), /Fixture changed/));
+  assert.deepEqual(actions, ['stream:home-1']);
+  control.homeStatus = async () => changed;
+  control.resumeAuto = async () => ({...other, displayName: 'Wrong device'});
+  await press('u', 'y');
+  assert.match(frame(), /Unexpected fixture receipt/);
+  assert.doesNotMatch(frame(), /Resume Auto requested|Wrong device/);
+  control.resumeAuto = async () => { throw new ControlPlaneError(409, 'revision_conflict', 'Revision changed.'); };
+  await press('u', 'y');
+  assert.match(frame(), /Revision changed/);
+  assert.match(frame(), /R refresh/);
+  assert.doesNotMatch(frame(), /Resume Auto requested|Enter confirm/);
+});
+
+test('access loss after a fixture request removes details and reports only a generic acknowledgement', async context => {
+  const {press, frame, control, actions, stops} = await managedDashboard();
+  control.homeStatus = async () => {
+    if (actions.length > 1) throw new ControlPlaneError(403, 'home_access_lost', 'Main Property denied.');
+    return linkedReadings();
+  };
+  await press('\r', 'v', '\r', 'u', 'y');
+  await context.waitFor(() => assert.deepEqual(stops, [mainHome.id]));
+  assert.match(frame(), /Command accepted/);
+  assert.doesNotMatch(frame(), /Main Property|home-1|Kitchen|light-1|Resume Auto/);
+});
+
+test('property status and shortcuts reveal complete diagnostics without exposing another home on retry', async context => {
+  const {press, frame, control, actions} = await managedDashboard();
+  await press('\r');
+  const long = 'First blocker\n' + 'Calibration pending. '.repeat(8) + 'Check the floor.';
+  control.homeStatus = async () => { throw new Error(long); };
+  await press('r', '?');
+  assert.match(frame(), /Check the floor/);
+  assert.match(frame(), /World 1.*config 2.*event 3/);
+  assert.match(frame(), /C discover cameras/);
+  await press('?');
+  await context.waitFor(() => assert.match(frame(), /All readings/));
+  const base = linkedReadings();
+  control.homeStatus = async () => ({...base, lights: base.lights.map(light => ({
+    ...light, homeId: 'other', displayName: 'Private light',
+  }))});
+  await press('r');
+  assert.match(frame(), /Last known/);
+  assert.doesNotMatch(frame(), /Private light|refreshed/);
+  assert.deepEqual(actions, ['stream:home-1']);
+});
+
+
+test('opening a mismatched property never subscribes and a subsequent explicit retry can recover', async () => {
+  const {control, frame, press, actions, reads} = await managedDashboard();
+  const select = control.selectHome;
+  const status = control.homeStatus;
+  control.selectHome = async () => ({...mainHome, id: 'other'});
+  await press('\r');
+  assert.match(frame(), /property changed/i);
+  assert.deepEqual(reads, ['list']);
+  control.selectHome = select;
+  control.homeStatus = async () => runtime({...mainHome, id: 'other', name: 'Private home'});
+  await press('\r');
+  assert.match(frame(), /Home selected.*Unexpected property/);
+  assert.doesNotMatch(frame(), /Private home|Kitchen/);
+  assert.deepEqual(actions, []);
+  control.homeStatus = status;
+  await press('\r');
+  assert.match(frame(), /Kitchen/);
+  assert.deepEqual(actions, ['stream:home-1']);
 });

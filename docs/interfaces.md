@@ -12,9 +12,13 @@ and [React Native app](mobile.md). Cedar House is a simulated property.
 In Studio choose **Application → Operator guide**. In the native editor,
 open **Workspace** and choose **Open operator guide**. Pick a hardware-free
 test, local desktop, standalone editor or full property.
-Check off a step, reload, and use the saved progress to continue. Press
-`/` to find a chapter or step. Use **Guide settings → Export progress** to
-carry all four checklists to another browser or port.
+**Resume setup** opens the first unchecked step of a checklist in progress.
+**Last viewed** returns to the step you were reading, even if you skipped
+ahead. Press `/` to search. Choose **Save step** or save a topic, editor
+view or simulation under **Saved**. **Guide settings → Export progress**
+includes saved links and all four checklists. In **Simulation**, **Download
+.sim** saves the short example. Use its **Run the example** command from the
+repository root. **Run the full scenario** runs the longer repository test.
 
 | Before | After |
 | --- | --- |
@@ -35,9 +39,16 @@ wall**, **Eye height** and **Counter** in 5 cm steps. In Section, compare
 the dashed pinned ray with the current ray. **Just clear** and **Just
 blocked** find the two counter settings on either side of the sightline.
 
-With an off delay pending, compare **Wait to deadline** with **Clear at
-deadline**. Restored visibility at the exact deadline cancels the pending
-shutoff. Undo and Redo restore up to 32 study edits, including the simulated
+With the desk visible, start **Block desk · 1s** or **Stop frames · 6s**.
+Choose **Compare timing** to inspect the current hold. Compare **Wait to
+deadline**, **Clear at deadline** and **Clear 0.5s late**. Visibility at the
+deadline cancels the shutoff. Returning late can send an off request followed
+by an on request, even when the final state looks the same. Check **New
+requests** alongside the desired and reported states. To recover before
+the deadline, lower the counter or resume frames. Stopped frames stay
+stopped until you restore them.
+
+Undo and Redo restore up to 32 study edits, including the simulated
 clock and event log. **Reset** keeps the pin. **Restore pin** returns to the
 pinned experiment. Closing the window clears it.
 
@@ -48,6 +59,20 @@ ceiling out of the way. Pick a label in the viewport or search for an object
 in **Object Explorer**. Turn **Cutaway** off to see the full shell. The
 1440 × 900 comparison uses the portable renderer and a fresh workspace.
 Existing users can choose **View → Reset Workspace** to try the new layout.
+
+In **Object Explorer**, press `Ctrl+F` or `⌘F` and combine words from a
+name, type and ID. Enter selects the first result. A row marked **[shared ID]**
+is read-only because an object and a surface use the same identifier.
+In Object mode, select
+one visible, unlocked shape and choose **Object → Duplicate** (`Ctrl+J`
+or `⌘J`). Set the copy count and the X, Y and Z offsets between copies.
+Check the orange preview before adding up to 32 copies in one undoable
+edit. Use **Object → Isolate Selection** (`Shift+H`) to hide other objects
+while working. Undo restores the previous hidden set. `Alt+H` shows
+everything, including objects hidden before isolation.
+Isolate and Show All preserve edits to the current person's keyframe fields.
+Apply those edits before undoing, redoing or switching paths, which reload
+the saved values.
 
 | Before | After |
 | --- | --- |
@@ -77,7 +102,10 @@ capture, choose **Return to Map** to reach the recording controls.
 To find a healthy device too, search **Home** by name, ID, Home Assistant
 entity or assigned zone. Choose **Light overrides** to see fixtures outside
 Auto. Open a light to compare each assigned zone with the requested and
-reported states. A missing zone reading stays unknown.
+reported states. **Home → Zone activity** lists zones even if they have no
+assigned fixture. Filter to active zones to see **On** and **Pending off**.
+Open a zone and choose a linked fixture, then return to the filtered results.
+A missing zone reading stays unknown.
 
 | Before | After |
 | --- | --- |
@@ -86,7 +114,9 @@ reported states. A missing zone reading stays unknown.
 The historical phone images show 390 × 844 logical pixels at twice the
 display scale. See [Mobile](mobile.md) for current pairing and capture
 instructions. Use **Settings → Saved mapping passes** to review interrupted
-or finished passes on this phone.
+or finished passes on this phone. Check **Last upload attempt** for each
+finished pass. Choose **Retry this pass** to resume one upload from its
+acknowledged frames.
 
 ## Review a property in the editor
 
@@ -121,6 +151,13 @@ exports complete.
 Clear the search and choose **Show all** to see every row. If the readings are stale, use
 **Refresh** and check the received time before acting. **Save status JSON**
 stores a snapshot that includes private property and occupancy data.
+
+In **Cameras**, check the last reported issue and suggested next step.
+In **Occupancy**, an Owner or Manager can choose **Correct count** for
+a confirmed blind section with portal inference. Check the section ID
+and the last reading, enter a whole number from 0 to 10,000 and confirm.
+Choose **Refresh occupancy** to check what the controller reports after
+the request is queued.
 
 Use **Controller** to bind an edge, connect Home Assistant or pair a
 phone. The [setup guide](running-locally.md) walks through a first installation.

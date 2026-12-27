@@ -7,12 +7,37 @@
   overflow-y: auto; padding: 5px; z-index: 3; background: var(--panel);
   border: 1px solid #3c4a4b; border-radius: 12px; box-shadow: 0 10px 26px #060a0b66;
 }
-.setting-finder button[role=option] { display: block; width: 100%; background: transparent; border-color: transparent; }
+.setting-finder button[role=option] {
+  justify-content: space-between; width: 100%; background: transparent; border-color: transparent;
+}
+.setting-finder .setting-value { color: var(--soft); flex-shrink: 0; font-size: 12px; }
 .setting-finder button[aria-selected=true] { background: #263c35; border-color: #345547; color: var(--mint); }
 .setting-finder small { padding: 8px 12px; }
 .settings-page [data-setting]:focus { outline: 2px solid var(--mint); outline-offset: 3px; border-radius: 5px; }
 .settings-page .approval-reminder { margin-top: 5px; }
 .settings-page .approval-reminder button { min-height: 28px; font-size: 12px; }
+.preference-comparison {
+  padding-inline: 16px; margin-block: -5px; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--panel);
+}
+.preference-comparison summary { min-height: 42px; color: var(--mint); padding-block: 7px; }
+.preference-comparison[open] summary svg { transform: rotate(90deg); }
+.preference-comparison summary small { text-align: right; }
+.preference-comparison table {
+  width: 100%; text-align: left; font-size: 13px; border-collapse: collapse; margin-bottom: 10px;
+}
+.preference-comparison th, .preference-comparison td {
+  padding: 3px 6px; height: 34px; border-top: 1px solid var(--line); overflow-wrap: anywhere;
+}
+.preference-comparison th { font-weight: 500; }
+.preference-comparison thead, .preference-comparison td:nth-child(3) { color: var(--soft); }
+.preference-comparison thead { font-size: 12px; }
+.preference-comparison tr > :last-child { text-align: right; }
+.preference-comparison button.plain { gap: 6px; font-size: 12px; }
+.preference-comparison tr:focus { outline: 2px solid var(--mint); outline-offset: -1px; }
 @media(max-width: 700px) {
   .settings-page .setting-finder { order: 1; width: 100%; }
+  .preference-comparison { padding-inline: 9px; }
+  .preference-comparison th, .preference-comparison td { padding-inline: 3px; font-size: 12px; }
+  .preference-comparison button svg { display: none; }
 }

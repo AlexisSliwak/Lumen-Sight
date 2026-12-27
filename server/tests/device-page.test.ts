@@ -14,16 +14,20 @@ function openPage(html: string, send: (url: string, init: RequestInit) => Promis
   const script = /<script>([\s\S]*?)<\/script>/u.exec(html)?.[1];
   assert.ok(script);
   let focus = '';
-  const device = {
-    value: '1234-abcd', invalid: false,
-    focus() { focus = 'device'; },
-    setAttribute(name: string, value: string) { this.invalid = name === 'aria-invalid' && value === 'true'; },
-    removeAttribute(name: string) { if (name === 'aria-invalid') this.invalid = false; },
-    oninput() {},
-  };
+  function codeInput(id: string, value: string) {
+    return {
+      value, invalid: false,
+      focus() { focus = id; },
+      setAttribute(name: string, value: string) { this.invalid = name === 'aria-invalid' && value === 'true'; },
+      removeAttribute(name: string) { if (name === 'aria-invalid') this.invalid = false; },
+      oninput() {},
+      onblur() {},
+    };
+  }
+  const device = codeInput('device', '1234-abcd');
   const email = {value: 'owner@example.test'};
   const password = {value: '  test password  '};
-  const proof = {value: '012 345'};
+  const proof = codeInput('proof', '012 345');
   const form = {
     elements: {user_code: device, email, password, totp_code: proof},
     hidden: false,
@@ -35,7 +39,8 @@ function openPage(html: string, send: (url: string, init: RequestInit) => Promis
   const title = {textContent: '', focus() { focus = 'title'; }};
   const error = {textContent: '', focus() { focus = 'error'; }};
   const codeError = {textContent: ''};
-  const nodes = {login: form, fields, result, title, error, 'code-error': codeError};
+  const proofError = {textContent: ''};
+  const nodes = {login: form, fields, result, title, error, 'code-error': codeError, 'proof-error': proofError};
   const document = {getElementById: (id: keyof typeof nodes) => nodes[id]};
   runInNewContext(script, {document, fetch: send, AbortSignal});
   const submit = async () => {
@@ -43,7 +48,7 @@ function openPage(html: string, send: (url: string, init: RequestInit) => Promis
     await form.onsubmit({preventDefault() { prevented = true; }});
     assert.ok(prevented, 'Never send a navigation request containing credentials');
   };
-  return {device, email, password, proof, fields, form, error, codeError, result, title, submit, focus: () => focus};
+  return {device, email, password, proof, fields, form, error, codeError, proofError, result, title, submit, focus: () => focus};
 }
 
 test('the prefixed approval page submits one formatted code and clears the form only on confirmation', async t => {
@@ -63,6 +68,8 @@ test('the prefixed approval page submits one formatted code and clears the form 
   assert.match(page.body, /<label for="device">Device code<\/label>\s*<input id="device" name="user_code" required/u);
   assert.match(page.body, /name="password" type="password" required autocomplete="current-password"/u);
   assert.match(page.body, /name="totp_code" type="password" required autocomplete="one-time-code"/u);
+  assert.match(page.body, /<input id="proof"[^>]*aria-describedby="proof-help"/u);
+  assert.match(page.body, /<small id="proof-help">.*?<span id="proof-error" role="alert"><\/span>\s*<\/small>/su);
   const start = await app.inject({method: 'POST', url: '/api/v2/auth/device/start'});
   const {user_code} = start.json<{user_code: string}>();
   const requests: Request[] = [];
@@ -75,7 +82,7 @@ test('the prefixed approval page submits one formatted code and clears the form 
   });
   ui.device.value = ' ' + user_code.toLowerCase().replace('-', ' ') + ' ';
   ui.password.value = 'correct horse battery staple';
-  ui.proof.value = owner.recoveryCode;
+  ui.proof.value = owner.recoveryCode.toLowerCase().replaceAll('-', ' ');
   const pending = ui.submit();
   assert.ok(ui.fields.disabled);
   assert.match(ui.result.textContent, /Checking/u);
@@ -95,6 +102,29 @@ test('the prefixed approval page submits one formatted code and clears the form 
   assert.match(ui.result.textContent, /Finish sign-in.*terminal/u);
   assert.equal(repository.read(state => state.refreshSessions.length), 1, 'No new browser session');
   assert.ok(repository.read(state => state.deviceAuthorizations[0]?.userId));
+});
+
+test('leaving the device field checks the code locally without trapping focus or submitting', () => {
+  let requests = 0;
+  const ui = openPage(devicePage(authorize), async () => {
+    requests++;
+    return Response.json({approved: true});
+  });
+  ui.device.value = '';
+  ui.device.onblur();
+  assert.ok(!ui.device.invalid && !ui.codeError.textContent);
+  ui.device.value = '1234-abcz';
+  ui.device.onblur();
+  assert.ok(ui.device.invalid);
+  assert.match(ui.codeError.textContent, /8 characters/u);
+  assert.equal(ui.focus(), '');
+  ui.device.value = ' 00ab cdef ';
+  ui.device.oninput();
+  assert.ok(!ui.device.invalid && !ui.codeError.textContent);
+  ui.device.onblur();
+  assert.equal(ui.device.value, '00AB-CDEF');
+  assert.equal(ui.focus(), '');
+  assert.equal(requests, 0);
 });
 
 test('mistyped codes stay local and a correction preserves password spaces and leading zeroes', async () => {
@@ -123,6 +153,51 @@ test('mistyped codes stay local and a correction preserves password spaces and l
   assert.ok(ui.form.hidden);
 });
 
+test('a mistyped second factor costs no attempt and keeps the password for correction', async () => {
+  const requests: RequestInit[] = [];
+  const ui = openPage(devicePage(authorize), async (_url, init) => {
+    requests.push(init);
+    return Response.json({approved: true});
+  });
+  for (const value of ['   ', '01234', '0123456', '01234O', 'ABCD-1234', '01234-56789-ABCDE-1234',
+    '01234-56789-ABCDE-12345F', '01234-56789-ABCDE-1234G', '0123-456789-ABCDE-12345']) {
+    ui.proof.value = value;
+    await ui.submit();
+    assert.equal(requests.length, 0);
+    assert.equal(ui.focus(), 'proof');
+    assert.ok(ui.proof.invalid && !ui.fields.disabled);
+    assert.match(ui.proofError.textContent, /6 digits.*4 groups of 5/u);
+    assert.doesNotMatch(ui.proofError.textContent, /01234|56789|1234|password/u);
+    assert.equal(ui.password.value, '  test password  ');
+    assert.equal(ui.proof.value, value);
+  }
+  ui.proof.value = ' 000 007 ';
+  ui.proof.oninput();
+  assert.ok(!ui.proof.invalid && !ui.proofError.textContent);
+  await ui.submit();
+  assert.equal(requests.length, 1);
+  const body: unknown = JSON.parse(String(requests[0]?.body));
+  assert.deepEqual(body, {user_code: '1234-ABCD', email: 'owner@example.test',
+    password: '  test password  ', totp_code: '000007'});
+  assert.ok(ui.form.hidden && !ui.password.value && !ui.proof.value);
+});
+
+test('whole recovery codes work as issued or pasted without separators', async () => {
+  const canonical = '00ABC-12345-ABCDE-67890';
+  for (const value of [canonical, ' 00abc12345abcde67890 ', '00abc-12345-abcde-67890']) {
+    let body: unknown;
+    const ui = openPage(devicePage(authorize), async (_url, init) => {
+      body = JSON.parse(String(init.body));
+      return Response.json({approved: true});
+    });
+    ui.proof.value = value;
+    await ui.submit();
+    assert.deepEqual(body, {user_code: '1234-ABCD', email: 'owner@example.test',
+      password: '  test password  ', totp_code: canonical});
+    assert.ok(ui.form.hidden && !ui.password.value && !ui.proof.value);
+  }
+});
+
 test('rejected and uncertain requests stay retryable without echoing secrets or claiming success', async () => {
   for (const [status, expected] of [
     [401, /email and password/u], [404, /expired/u], [409, /Another account/u], [429, /Wait a minute/u],
@@ -145,13 +220,22 @@ test('rejected and uncertain requests stay retryable without echoing secrets or 
     assert.ok(!ui.password.value && !ui.proof.value);
     const badCode = status === 404 || status === 409;
     assert.equal(ui.focus(), badCode ? 'device' : 'error');
+    if (badCode) ui.device.onblur();
     assert.match(badCode ? ui.codeError.textContent : ui.error.textContent, expected);
     assert.doesNotMatch(ui.error.textContent + ui.codeError.textContent + ui.result.textContent,
       /secret|1234-ABCD|owner@|test password|012345/u);
     ui.device.value = 'abcd-1234';
     ui.device.oninput();
     ui.password.value = 'new proof';
+    if (!status) {
+      ui.proof.value = '12345';
+      await ui.submit();
+      assert.equal(requests, 1);
+      assert.ok(ui.proof.invalid);
+      assert.match(ui.error.textContent, /recovery code may already have been used/u);
+    }
     ui.proof.value = '123456';
+    ui.proof.oninput();
     await ui.submit();
     assert.equal(requests, 2);
     assert.ok(ui.form.hidden && !ui.error.textContent && !ui.codeError.textContent);

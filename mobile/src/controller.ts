@@ -1,6 +1,7 @@
+import {occupancyCorrectionProblem} from '../../shared/occupancy';
 import {Api, ApiError, ReceiptCleanupError, UnconfirmedChange, type AccountAction, type CommandKind, type ReadinessIssue} from './api';
 import {watch} from './live';
-import {Mapping} from './mapping';
+import {Mapping, type PassAction} from './mapping';
 import type {PassSummary} from './spool';
 import {forgetPairing, pair, phoneFingerprint} from './pairing';
 import {credentialsFor, randomId, type Platform} from './platform';
@@ -30,7 +31,7 @@ export function propertyNeedsRefresh(state: State): boolean {
 }
 export function samePropertyReview(reviewed: Runtime | null, current: Runtime | null): boolean {
   return reviewed?.homeId === current?.homeId && reviewed?.worldRevision === current?.worldRevision &&
-    reviewed?.configRevision === current?.configRevision;
+    reviewed?.configRevision === current?.configRevision && reviewed?.edge.id === current?.edge.id;
 }
 export class Controller {
   private state: State = {
@@ -517,9 +518,18 @@ export class Controller {
       if (kind === 'occupancy' && (!section || typeof body.count !== 'number' ||
           !Number.isSafeInteger(body.count) || body.count < 0 || body.count > 10_000))
         throw new Error('Select a current section and enter a whole number from 0 to 10,000.');
+      if (section) {
+        const problem = occupancyCorrectionProblem(section.coverage, section.inferred);
+        if (problem) throw new Error(problem);
+      }
+      const fixture = kind === 'mode' ? runtime.lights.find(light => light.id === id) : undefined;
+      if (kind === 'mode' && (!fixture || fixture.managed === false))
+        throw new Error('Select a current managed light before changing its mode.');
       const request = section
-        ? {count: body.count, expected_count: section.count, expected_world_revision: runtime.worldRevision}
+        ? {count: body.count, expected_count: section.count, expected_world_revision: runtime.worldRevision,
+          ...(runtime.edge.id ? {expected_edge_id: runtime.edge.id} : {})}
         : {...body, expected_config_revision: runtime.configRevision,
+          ...(fixture ? {expected_override_mode: fixture.mode} : {}),
           ...(kind === 'lifecycle' && body.lifecycle === 'active' ? {expected_world_revision: runtime.worldRevision} : {})};
       let uncertain = false, cleanup = '';
       try {
@@ -538,7 +548,8 @@ export class Controller {
               return;
             }
             if (error.code === 'revision_conflict')
-              throw new Error(section ? 'The count or world changed. Review the latest reading and confirm again.'
+              throw new Error(section ? 'The count, world or controller changed. Review the latest reading and confirm again.'
+                : kind === 'mode' ? 'The light or its mode changed. Review the latest state and confirm again.'
                 : 'This property changed. Review its latest configuration and confirm again.');
           }
           throw error;
@@ -667,7 +678,7 @@ export class Controller {
       if (current()) report(detail);
     });
   }
-  resolvePass(captureId: string, action: 'apply' | 'discard' | 'finish', digest?: string): Promise<void> {
+  resolvePass(captureId: string, action: PassAction, digest?: string): Promise<void> {
     return this.run(async () => {
       const {home} = this.state;
       if (!canConfigure(home) || !this.foreground)

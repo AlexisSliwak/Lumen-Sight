@@ -1921,21 +1921,6 @@ std::optional<Vec3> EditorApplication::groundPoint(
     return origin + direction * distance;
 }
 
-std::string EditorApplication::nextObjectName(
-    const std::string& prefix) {
-    const WorldSnapshot current = store_.snapshot();
-    for (;;) {
-        const std::string candidate =
-            prefix + '-' + std::to_string(nextObjectId_++);
-        if (!current.world->entities.contains(candidate)
-            && !current.world->surfaces.contains(candidate)
-            && !current.world->lightZones.contains(candidate)
-            && !current.world->cameraDefinitions.contains(candidate)) {
-            return candidate;
-        }
-    }
-}
-
 void EditorApplication::placePrimitive(const Vec3& point) {
     const EditorPrimitive primitive = editor_.status().primitive;
     Vec3 halfSize{0.5, 0.5, 0.5};
@@ -1958,7 +1943,7 @@ void EditorApplication::placePrimitive(const Vec3& point) {
         break;
     }
     SpatialEntity entity;
-    entity.id = nextObjectName(prefix);
+    entity.id = editor_.nextObjectName(prefix);
     entity.kind = EntityKind::Furniture;
     entity.dynamic = false;
     entity.editorType = prefix;
@@ -1979,13 +1964,13 @@ bool EditorApplication::placeManagedTool(const Aabb& bounds) {
     const auto& status = editor_.status();
     if (status.tool == EditorTool::Zones) {
         Zone zone;
-        zone.id = nextObjectName("zone");
+        zone.id = editor_.nextObjectName("zone");
         zone.bounds = bounds;
         editor_.setLightZone(std::move(zone));
     } else if (status.tool == EditorTool::Components
                && status.componentPreset == ComponentPreset::Camera) {
         CameraDefinition camera;
-        camera.id = nextObjectName("camera");
+        camera.id = editor_.nextObjectName("camera");
         camera.position = (bounds.min + bounds.max) * 0.5;
         camera.frustumBounds = {
             {camera.position.x - 3.0, bounds.min.y - 2.5, camera.position.z},
@@ -2001,7 +1986,7 @@ bool EditorApplication::placeManagedTool(const Aabb& bounds) {
 
 void EditorApplication::placeComponent(const Vec3& point) {
     const ComponentPreset preset = editor_.status().componentPreset;
-    auto component = componentAt(nextObjectName(toString(preset)), preset, point);
+    auto component = componentAt(editor_.nextObjectName(toString(preset)), preset, point);
     if (!placeManagedTool(component.closedBounds)) {
         editor_.placeComponent(std::move(component));
     }
@@ -2072,7 +2057,7 @@ void EditorApplication::primaryAction(
                 const ComponentPreset previous =
                     editor_.status().componentPreset;
                 SpatialEntity zone;
-                zone.id = nextObjectName("light-zone");
+                zone.id = editor_.nextObjectName("light-zone");
                 zone.kind = EntityKind::LightZone;
                 zone.dynamic = false;
                 zone.editorType = "light-zone";

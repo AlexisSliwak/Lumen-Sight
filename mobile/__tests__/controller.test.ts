@@ -29,6 +29,11 @@ const runtime: Runtime = {
   lights: [],
   sections: [],
 };
+const managedLight: Runtime['lights'][number] = {
+  id: 'fixture', name: 'Desk', entity: 'light.desk', mode: 'external_override', managed: true,
+  reported: 'on', desiredOn: false, connected: true, observedAt: null,
+  classification: 'indoor', inferred: false, zones: [], reason: 'manual_override',
+};
 function setup() {
   const values = new Map<string, string>();
   const native: Platform = {
@@ -103,16 +108,72 @@ test('configuration uses config revision and refreshes after accepted command', 
 test('fixture mode binds the reviewed revision and separates acceptance from failed verification', async () => {
   const c = setup();
   const submit = jest.spyOn(c.api, 'mutation').mockResolvedValue({});
+  const snapshot = {...runtime, lights: [managedLight]};
+  jest.spyOn(c.api, 'runtime').mockResolvedValueOnce(snapshot);
   await c.select(home);
   jest.spyOn(c.api, 'runtime').mockRejectedValueOnce(new Error('private network error'));
   await c.command('mode', 'fixture', {mode: 'forced_on'});
-  expect(submit).toHaveBeenCalledWith(home.id, 'mode', 'fixture', {mode: 'forced_on', expected_config_revision: 7});
+  expect(submit).toHaveBeenCalledWith(home.id, 'mode', 'fixture', {
+    mode: 'forced_on', expected_config_revision: 7, expected_override_mode: 'external_override',
+  });
   expect(c.getSnapshot().commandStatus).toMatch(/accepted/);
   expect(c.getSnapshot().error).toMatch(/Refresh/);
   expect(c.getSnapshot().error).not.toContain('private');
-  expect(c.getSnapshot().runtime).toEqual(runtime);
+  expect(c.getSnapshot().runtime).toEqual(snapshot);
   await c.select(null);
   expect(c.getSnapshot().commandStatus).toBeNull();
+});
+
+test('a changed override refreshes the light without retrying or confirming the rejected mode', async () => {
+  const c = setup();
+  const submit = jest.spyOn(c.api, 'mutation').mockRejectedValue(new ApiError(409, 'Refresh.', 'revision_conflict'));
+  jest.spyOn(c.api, 'runtime').mockResolvedValueOnce({...runtime, lights: [managedLight]})
+    .mockResolvedValueOnce({...runtime, eventSequence: 12, lights: [{...managedLight, mode: 'forced_off'}]});
+  await c.select(home);
+  await c.command('mode', 'fixture', {mode: 'auto'});
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(c.getSnapshot().runtime?.lights[0]?.mode).toBe('forced_off');
+  expect(c.getSnapshot().commandStatus).toBeNull();
+  expect(c.getSnapshot().error).toMatch(/mode changed.*confirm again/i);
+});
+
+test('an unavailable or unmanaged fixture cannot receive a mode change', async () => {
+  const c = setup();
+  const submit = jest.spyOn(c.api, 'mutation').mockResolvedValue({});
+  jest.spyOn(c.api, 'runtime').mockResolvedValueOnce({...runtime, lights: [{...managedLight, managed: false}]});
+  await c.select(home);
+  for (const id of ['removed', 'fixture']) await c.command('mode', id, {mode: 'forced_on'});
+  expect(submit).not.toHaveBeenCalled();
+  expect(c.getSnapshot().error).toMatch(/managed light/i);
+});
+
+test('direct occupancy corrections reject known incompatible policies and defer missing coverage to the controller', async () => {
+  const c = setup();
+  const submit = jest.spyOn(c.api, 'mutation').mockResolvedValue({});
+  const section = {name:'Hall',count:3,uncertain:false,outdoor:false};
+  jest.mocked(c.api.runtime).mockResolvedValue({...runtime,edge:{...runtime.edge,id:'controller'},sections:[
+    {...section,id:'covered',coverage:'covered',inferred:true},
+    {...section,id:'partial',coverage:'partial',inferred:true},
+    {...section,id:'disabled',coverage:'blind',inferred:false},
+    {...section,id:'legacy',inferred:false},
+    {...section,id:'eligible',coverage:'blind',inferred:true},
+  ]});
+  await c.select({...home,role:'manager'});
+  for (const id of ['covered','partial','disabled']) {
+    await c.command('occupancy',id,{count:0});
+    expect(c.getSnapshot().error).toMatch(id === 'disabled' ? /portal inference/ : /Only blind sections/);
+    expect(c.getSnapshot().commandStatus).toBeNull();
+  }
+  expect(submit).not.toHaveBeenCalled();
+  for (const id of ['legacy','eligible']) {
+    await c.command('occupancy',id,{count:0});
+    expect(submit).toHaveBeenLastCalledWith(home.id,'occupancy',id,{
+      count:0, expected_count:3, expected_world_revision:3, expected_edge_id:'controller',
+    });
+    expect(c.getSnapshot().error).toBeNull();
+  }
+  expect(submit).toHaveBeenCalledTimes(2);
+  await c.dispose();
 });
 
 test('a queued correction leaves reported occupancy alone and never includes a configuration revision', async () => {
@@ -323,6 +384,7 @@ test.each(['homes', 'account', 'runtime', 'mutation', 'live'] as const)('a revok
   jest.spyOn(c.api, 'login').mockResolvedValue(null);
   jest.spyOn(c.api, 'homes').mockResolvedValue([home]);
   if (via === 'homes') jest.spyOn(c.api, 'homes').mockRejectedValueOnce(error);
+  if (via === 'mutation') jest.spyOn(c.api, 'runtime').mockResolvedValueOnce({...runtime, lights: [managedLight]});
   await c.login('user', 'test');
   if (via !== 'homes') await c.select(home);
   if (via === 'runtime') {
@@ -332,7 +394,7 @@ test.each(['homes', 'account', 'runtime', 'mutation', 'live'] as const)('a revok
     await c.accountAction(async () => { throw error; }, jest.fn());
   } else if (via === 'mutation') {
     jest.spyOn(c.api, 'mutation').mockRejectedValueOnce(error);
-    await c.command('mode', 'light', {mode: 'auto'});
+    await c.command('mode', managedLight.id, {mode: 'auto'});
   } else if (via === 'live') {
     jest.mocked(watch).mock.lastCall?.[4]?.(error);
     await flush();
@@ -811,12 +873,13 @@ test('changing the built-in URL on update never adopts the old coordinator’s p
   await c.dispose();
 });
 
-test('a viewer cannot approve, discard or mark mapping data', async () => {
+test('a viewer cannot approve, retry, discard or mark mapping data', async () => {
   const c = setup();
   await c.select({...home,role:'viewer'});
   const resolve = jest.spyOn(c.mapping,'resolvePass');
   const mark = jest.spyOn(c.mapping,'mark');
   await c.resolvePass('pass','discard');
+  await c.resolvePass('pass','retry');
   await c.resolvePass('pass','apply','a'.repeat(64));
   await c.mark([0,1,0],runtime.worldRevision);
   expect(resolve).not.toHaveBeenCalled();

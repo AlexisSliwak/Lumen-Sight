@@ -10,8 +10,9 @@ import type {
   RuntimeSnapshot,
   SectionOccupancy,
 } from '../shared/contracts.js';
+import {liveGroups} from '../shared/live-status.js';
 import {fromWire, toWire} from '../shared/wire.js';
-import {Dashboard} from './dashboard.js';
+import {belongsToHome, Dashboard} from './dashboard.js';
 import {
   createControlPlaneClient,
   openDeviceAuthorization,
@@ -262,8 +263,15 @@ function homeAssistantLine(status: HomeAssistantConnectionStatus): string {
   }`;
 }
 
+function modeLine(value: HomeSummary | RuntimeSnapshot): string {
+  const revision = value.appliedConfigRevision == null ? '' : ` (config ${value.appliedConfigRevision})`;
+  const failure = value.lifecycleError ? ' · ' + value.lifecycleError.replaceAll('_', ' ') : '';
+  return `Requested ${value.lifecycle} (${value.lifecycleStatus ?? 'unconfirmed'}) · Applied ${value.appliedLifecycle ?? 'unconfirmed'}${revision}${failure}`;
+}
+
 function homeLine(home: HomeSummary): string {
-  return `${home.id}  ${home.name}  ${home.lifecycle}  config:${home.configRevision} world:${home.worldRevision}`;
+  const edge = home.edgeOnline === undefined ? '' : home.edgeOnline ? '  edge online' : '  edge offline';
+  return `${home.id}  ${home.name}  ${home.role}  ${modeLine(home)}  config:${home.configRevision} world:${home.worldRevision}${edge}`;
 }
 
 function edgeLine(edge: EdgeStatus): string {
@@ -277,12 +285,20 @@ function edgeLine(edge: EdgeStatus): string {
 }
 
 function cameraLine(camera: CameraStatus): string {
-  return `${camera.id}  ${camera.name}  ${camera.state}  ${camera.sourceKind}/${camera.profile}  ${camera.calibrated ? 'calibrated' : 'not calibrated'}`;
+  const fit = !camera.calibrated ? 'not calibrated' : camera.eyeCalibrated === false ? 'floor only'
+    : camera.eyeCalibrated == null ? 'eye height unconfirmed' : 'floor and eye height calibrated';
+  const status = camera.calibrationStatus ? `  calibration:${camera.calibrationStatus}` : '';
+  return `${camera.id}  ${camera.name}  ${camera.state}  ${camera.sourceKind}/${camera.profile}  ${fit}${status}`;
 }
 
 function lightLine(light: LightRuntimeState): string {
   const reported = light.connected ? light.reportedState : 'unavailable';
-  return `${light.id}  ${light.displayName}  actual:${reported}  desired:${light.desiredOn ? 'on' : 'off'}  mode:${light.overrideMode}  ${light.classification}`;
+  return [
+    light.id, light.displayName, `actual:${reported}`, `desired:${light.desiredOn ? 'on' : 'off'}`,
+    `mode:${light.overrideMode}`, light.classification, light.entityId, light.managed ? 'managed' : 'unmanaged',
+    `zones:${light.zoneIds.join(',') || 'unassigned'}`,
+    light.lastReason?.replaceAll('_', ' '), light.observedAt ? `observed:${light.observedAt}` : 'no observation',
+  ].filter(Boolean).join('  ');
 }
 
 function occupancyLine(section: SectionOccupancy): string {
@@ -290,15 +306,31 @@ function occupancyLine(section: SectionOccupancy): string {
 }
 
 function renderHomeStatus(snapshot: RuntimeSnapshot): string {
+  const {count, rows} = liveGroups(snapshot, true);
+  const issues = new Map<string, string>();
+  for (const group of rows) {
+    for (const {issue, open} of group.readings) {
+      if (issue && open) issues.set(`${open.key}:${open.target}`, `  ! ${issue}`);
+    }
+  }
+  const overrides = snapshot.lights.filter(light => light.overrideMode !== 'auto').length;
   return [
-    `${snapshot.home.name} · ${snapshot.home.lifecycle}`,
-    edgeLine(snapshot.edge),
+    `${snapshot.homeId}  ${snapshot.home.name}  ${snapshot.home.role}  config:${snapshot.configRevision} world:${snapshot.worldRevision} event:${snapshot.eventSequence}`,
+    modeLine(snapshot),
+    (snapshot.edge.state === 'online' ? '' : 'Last known · ') + edgeLine(snapshot.edge),
+    `${count} ${count === 1 ? 'issue' : 'issues'} · ${overrides} ${overrides === 1 ? 'override' : 'overrides'}`,
     `Cameras: ${snapshot.cameras.length}`,
-    ...snapshot.cameras.map(cameraLine),
+    ...snapshot.cameras.map(camera => cameraLine(camera) + (issues.get('cameras:' + camera.id) ?? '')),
     `Occupancy sections: ${snapshot.occupancy.length}`,
-    ...snapshot.occupancy.map(occupancyLine),
+    ...snapshot.occupancy.map(section => occupancyLine(section) + (issues.get('occupancy:' + section.sectionId) ?? '')),
     `Lights: ${snapshot.lights.length}`,
-    ...snapshot.lights.map(lightLine),
+    ...snapshot.lights.map(light => lightLine(light) + (issues.get('lights:' + light.id) ?? '')),
+    `Zones: ${snapshot.zones.length}`,
+    ...snapshot.zones.map(zone => [
+      zone.id, zone.name, zone.transition.replaceAll('_', ' '), zone.active ? 'active' : 'inactive',
+      zone.reasons.join(', ').replaceAll('_', ' ') || 'no reason reported',
+      zone.sectionId ? `section:${zone.sectionId}` : undefined,
+    ].filter(Boolean).join('  ')),
   ].join('\n');
 }
 
@@ -517,11 +549,14 @@ export function createProgram(
   const home = program.command('home').description('inspect the selected home');
   home
     .command('status')
-    .description('show live cameras, occupancy, and every light state')
+    .description('show requested and applied modes, issues, cameras, occupancy, lights, and zones')
     .option('--home <id>', 'home id')
     .option('--json', 'emit machine-readable JSON')
     .action(async (options: ManagedOptions) => {
       const snapshot = await controlPlane(dependencies).homeStatus(options.home);
+      if (!belongsToHome(snapshot, options.home ?? snapshot.homeId)) {
+        throw new Error('Unexpected property in the readings. Refresh the property.');
+      }
       if (options.json) writeJson(dependencies.stdout, snapshot);
       else writeLine(dependencies.stdout, renderHomeStatus(snapshot));
     });
@@ -539,7 +574,7 @@ export function createProgram(
       else {
         writeLine(
           dependencies.stdout,
-          `Activation requested for ${updated.name}; current property state: ${updated.lifecycle}.`,
+          `Activation requested for ${updated.name} (${updated.id}). ${modeLine(updated)}`,
         );
       }
     });
@@ -557,7 +592,7 @@ export function createProgram(
       else {
         writeLine(
           dependencies.stdout,
-          `Shadow mode requested for ${updated.name}; current property state: ${updated.lifecycle}.`,
+          `Shadow mode requested for ${updated.name} (${updated.id}). ${modeLine(updated)}`,
         );
       }
     });
@@ -1057,7 +1092,7 @@ export function createProgram(
           options.home,
         );
         if (options.json) writeJson(dependencies.stdout, light);
-        else writeLine(dependencies.stdout, lightLine(light));
+        else writeLine(dependencies.stdout, `Force ${state} requested. Check device feedback.\n${lightLine(light)}`);
       },
     );
   lights
@@ -1072,7 +1107,7 @@ export function createProgram(
         options.home,
       );
       if (options.json) writeJson(dependencies.stdout, light);
-      else writeLine(dependencies.stdout, lightLine(light));
+      else writeLine(dependencies.stdout, `Resume Auto requested. Check device feedback.\n${lightLine(light)}`);
     });
 
   const occupancy = program

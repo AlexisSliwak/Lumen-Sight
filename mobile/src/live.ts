@@ -52,6 +52,7 @@ export function fromProto(v: RuntimeSnapshot, home: string, current?: Runtime): 
     config_revision: v.configRevision,
     event_sequence: v.eventSequence,
     edge: {
+      id: v.edge.edgeId,
       observed_at_unix_ms: v.edge.observedAtUnixMs,
       lease_expires_at: v.edge.leaseExpiresAtUnixMs,
       online: v.edge.connected,
@@ -61,6 +62,7 @@ export function fromProto(v: RuntimeSnapshot, home: string, current?: Runtime): 
       id: c.cameraId,
       name: c.name,
       last_health_at: c.observedAtUnixMs,
+      health_issue: c.diagnostic,
       last_frame_at: c.lastFrameAtUnixMs,
       eye_calibrated: c.eyeCalibrated,
       calibration_status: c.calibrationStatus,

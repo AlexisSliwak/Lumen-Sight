@@ -19,6 +19,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -46,6 +47,18 @@ std::string reviewNumber(const JsonValue& object, const char* key) {
     if (!number || !std::isfinite(*number) || *number < 0 || *number > 9007199254740991.0
         || std::trunc(*number) != *number) return {};
     return std::to_string(static_cast<std::uint64_t>(*number));
+}
+std::optional<int> occupancyCount(std::string_view text) {
+    constexpr std::string_view whitespace = " \t\r\n";
+    const auto start = text.find_first_not_of(whitespace);
+    if (start == text.npos) return {};
+    int count = 0;
+    for (const char c : text.substr(start, text.find_last_not_of(whitespace) - start + 1)) {
+        if (c < '0' || c > '9') return {};
+        count = 10 * count + (c - '0');
+        if (count > 10'000) return {};
+    }
+    return count;
 }
 bool flag(const JsonValue& v, const char* key) {
     const auto* field = member(v, key);
@@ -407,6 +420,12 @@ struct DesktopWorkspace::State {
         auto& content = *page.object();
         content.erase("actions");
         content.erase("expiresAtMs");
+        if (content.erase("pairingFor")) {
+            content["title"].value = std::string("Pairing code closed");
+            content["description"].value = std::string(
+                "Check Property edge before requesting a new code. Existing pairings stay active.");
+            return;
+        }
         content["title"].value = std::string("Replacement setup closed");
         content["description"].value = std::string(
             "Wait for any pending confirmation. To start again, open Account and choose Account details.");
@@ -471,14 +490,15 @@ struct DesktopWorkspace::State {
         // Freeze the review when the dialog opens. Empty evidence must fail
         // validation in the service instead of opting into a legacy request.
         const auto key = str(a, "key");
-        if (key == "clear" || key == "active") {
+        const bool countReview = key == "clear" || key == "reconcile";
+        if (countReview || key == "active") {
             const auto store = [&](const char* name, const std::string& text) {
                 values[name].assign(text.c_str(), text.c_str() + text.size() + 1);
             };
-            const auto* review = member(a, key == "clear" ? "countReview" : "activationReview");
+            const auto* review = member(a, countReview ? "countReview" : "activationReview");
             store("reviewedRevision", reviewNumber(page, "revision"));
             store("reviewedWorldRevision", review ? reviewNumber(*review, "worldRevision") : "");
-            if (key == "clear") store("reviewedCount", review ? reviewNumber(*review, "count") : "");
+            if (countReview) store("reviewedCount", review ? reviewNumber(*review, "count") : "");
             else store("reviewedEdgeId", review ? str(*review, "edgeId") : "");
         }
         openForm = true;
@@ -523,6 +543,23 @@ struct DesktopWorkspace::State {
                 ImGui::TextUnformatted(str(f, "label").c_str());
             } else if (kind == "multiline") {
                 ImGui::InputTextMultiline("##value", buffer.data(), buffer.size(), {-1, 90 * scale});
+            } else if (key == "count" && str(a, "key") == "reconcile") {
+                ImGui::InputText("##value", buffer.data(), buffer.size(), ImGuiInputTextFlags_AutoSelectAll);
+                const auto count = occupancyCount(buffer.data());
+                const auto step = [&](const char* label, int delta) {
+                    ImGui::BeginDisabled(!count || *count + delta < 0 || *count + delta > 10'000);
+                    if (ImGui::Button(label) && count)
+                        SDL_strlcpy(buffer.data(), std::to_string(*count + delta).c_str(), buffer.size());
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                };
+                step("-1", -1);
+                step("+1", 1);
+                if (ImGui::Button("Reset count")) SDL_strlcpy(buffer.data(), str(f, "initial").c_str(), buffer.size());
+                if (!count) {
+                    paragraph("Enter a whole number from 0 to 10000.");
+                    valid = false;
+                }
             } else if (kind == "choice") {
                 if (ImGui::BeginCombo("##value", buffer.data())) {
                     for (const auto& item : list(f, "choices")) {
@@ -564,7 +601,8 @@ struct DesktopWorkspace::State {
         const bool valid = drawFields(*form, values, scale, -1);
         ImGui::Spacing();
         ImGui::BeginDisabled(!valid);
-        const bool submit = ImGui::Button(title.c_str());
+        const auto submitLabel = str(*form, "submit");
+        const bool submit = ImGui::Button(submitLabel.empty() ? title.c_str() : submitLabel.c_str());
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button("Cancel")) { clearForm(); ImGui::CloseCurrentPopup(); }
@@ -1027,6 +1065,11 @@ bool DesktopWorkspace::checkFormRecovery() {
     };
     if (!reviewed("reviewedRevision", "2") || !reviewed("reviewedWorldRevision", "3")
         || !reviewed("reviewedCount", "0")) return false;
+    state.choose(parse(R"({"key":"reconcile","fields":[{"key":"count","initial":"3"}],"countReview":{"worldRevision":4,"count":3}})"));
+    if (!reviewed("reviewedWorldRevision", "4") || !reviewed("reviewedCount", "3")
+        || occupancyCount(" 0 ") != 0 || occupancyCount("010000") != 10'000 || occupancyCount(" 12 ") != 12) return false;
+    for (const auto* bad : {"", " ", "-1", "1e2", "4.2", "1 2", "+3", "10001", "9999999999999"})
+        if (occupancyCount(bad)) return false;
     state.choose(parse(R"({"key":"active","confirm":"Activate?","activationReview":{"worldRevision":4,"edgeId":"writer"}})"));
     if (!reviewed("reviewedRevision", "2") || !reviewed("reviewedWorldRevision", "4")
         || !reviewed("reviewedEdgeId", "writer") || state.values.contains("reviewedCount")) return false;
@@ -1122,6 +1165,14 @@ bool DesktopWorkspace::checkFormRecovery() {
             && list(state.page, "actions").empty() && !state.form && state.values.empty();
     };
     if (!hidden() || !state.dismissModal) return false;
+    for (const auto kind : {"controller", "phone"}) {
+        auto pairing = setup;
+        (*pairing.object())["pairingFor"].value = std::string(kind);
+        state.receive(pairing);
+        state.poll();
+        if (!hidden() || str(state.page, "title") != "Pairing code closed"
+            || member(state.page, "pairingFor") || member(state.page, "expiresAtMs")) return false;
+    }
     const auto fresh = parse(R"({"title":"Authenticator","description":"private setup","expiresAtMs":4102444800000})");
     state.receive(fresh);
     state.poll();

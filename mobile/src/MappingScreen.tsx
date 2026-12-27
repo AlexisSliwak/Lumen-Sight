@@ -251,6 +251,7 @@ export function MappingScreen({controller, home, runtime, disabled}: {
       {allowed && passes.filter(pass => pass.state !== "active").map(pass => {
         const id = pass.capture_id;
         const preview = mapping.previews.get(id);
+        const problem = mapping.uploadProblems.get(id);
         const resolve = (action: "apply" | "discard") => {
           void controller.confirm(
             () => action === "apply"
@@ -269,9 +270,18 @@ export function MappingScreen({controller, home, runtime, disabled}: {
                 <Button title="Apply reviewed map" disabled={locked || capturing}
                   onPress={() => resolve("apply")} />
               </>
-            ) : <Text style={styles.label}>{pass.pending_frames} pending · {pass.next_sequence} captured</Text>}
-            {!preview && pass.state === "finished" && pass.next_sequence > 0 && pass.pending_frames === 0 &&
+            ) : <Text style={styles.label}>
+              {`Frames acknowledged · ${pass.next_sequence - pass.pending_frames} of ${pass.next_sequence} · ${pass.pending_frames} pending`}
+            </Text>}
+            {problem && <Text style={styles.highlight} accessibilityLiveRegion="polite">
+              Last upload attempt · {problem}
+            </Text>}
+            {!preview && !problem && pass.state === "finished" && pass.next_sequence > 0 && pass.pending_frames === 0 &&
               <Text style={styles.note}>All frames acknowledged. Waiting for the final result from the controller.</Text>}
+            {!preview && pass.state === "finished" && pass.next_sequence > 0 && passes.length > 1 &&
+              <Button title="Retry this pass" tone="quiet" accessibilityLabel={"Retry upload for pass " + id}
+                disabled={locked || capturing || mapping.uploadInProgress || mapping.uploadsPaused || mapping.pairingRejected}
+                onPress={() => { void controller.resolvePass(id, "retry"); }} />}
             {pass.state === "interrupted" && (
               <>
                 <Text style={styles.highlight}>Interrupted recording</Text>

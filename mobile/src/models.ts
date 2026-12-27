@@ -1,5 +1,6 @@
 import { boolean, choice, integer, list, object, string } from "./validation";
 import type { ActivationReason, ZoneTransition } from "../../shared/contracts";
+import { cameraIssue } from "../../shared/camera-health";
 function observed(value: unknown): number | null {
   if (value === undefined || value === null || value === 0) return null;
   const timestamp = typeof value === "string" ? Date.parse(value) : value;
@@ -82,8 +83,11 @@ export function parseRuntime(value: unknown, knownNames?: ReadonlyMap<string, st
   if (home && home.id !== homeId)
     throw new Error("Runtime summary belongs to another property.");
   const zones = zoneReports(v.zones, homeId, knownNames);
+  const edgeId = edge.id ?? edge.edge_id;
   return {
     homeId,
+    // Keep current reports even when no fixture references the zone. Cached names alone are not readings.
+    ...(zones.reports.size ? {zoneReports: zones.reports} : {}),
     ...(zones.names && {zoneNames: zones.names}),
     ...(home ? {home} : {}),
     lifecycle: choice(v.lifecycle, modes),
@@ -92,6 +96,7 @@ export function parseRuntime(value: unknown, knownNames?: ReadonlyMap<string, st
     configRevision: integer(v.config_revision),
     eventSequence: integer(v.event_sequence),
     edge: {
+      ...(edgeId == null || edgeId === "" ? {} : {id: string(edgeId)}),
       online: boolean(edge.online ?? edge.connected),
       state: string(edge.state ?? edge.diagnostic ?? "unknown"),
       observedAt: observed(edge.last_seen ?? edge.last_seen_at ?? edge.observed_at_unix_ms),
@@ -100,17 +105,15 @@ export function parseRuntime(value: unknown, knownNames?: ReadonlyMap<string, st
     cameras: list(v.cameras).map((item) => {
       const c = scoped(item, homeId);
       const processing = c.cloud_inference_active ?? c.cloud_fallback_active;
+      const state = choice(c.state ?? c.connection, [
+        "discovering", "connecting", "online", "degraded", "offline", "auth_error",
+      ]);
+      const healthIssue = state === "online" ? null : cameraIssue(c.health_issue);
       return {
         id: string(c.camera_id ?? c.id),
         name: string(c.name),
-        state: choice(c.state ?? c.connection, [
-          "discovering",
-          "connecting",
-          "online",
-          "degraded",
-          "offline",
-          "auth_error",
-        ]),
+        state,
+        ...(healthIssue && {healthIssue}),
         calibrated: boolean(c.calibrated),
         observedAt: observed(c.last_frame_at),
         ...(c.last_frame_at == null ? {} : { frameStale: false }),

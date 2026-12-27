@@ -33,9 +33,9 @@ input:focus-visible, button:focus-visible { outline: 2px solid #a8ecd1; outline-
 #title:focus, #error:focus { outline: 2px solid transparent; }
 #title:focus { color: #a8ecd1; }
 [aria-invalid="true"] { border-color: #ffbbab; }
-#device[aria-invalid="true"] + small { display: none; }
-[role="alert"]:not(:empty) { margin-top: .625rem; color: #ffbbab; }
-#error:not(:empty) { border-left: 3px solid; padding: .375rem .75rem; }
+[aria-invalid="true"] + small > :first-child { display: none; }
+[role="alert"] { color: #ffbbab; }
+#error:not(:empty) { margin-top: .625rem; border-left: 3px solid; padding: .375rem .75rem; }
 #error:focus { background: #302724; }
 #result:not(:empty) { margin-top: .75rem; }
 form:not([hidden]) + #result:not(:empty) {
@@ -71,9 +71,11 @@ form:not([hidden]) + #result:not(:empty) {
     <fieldset id="fields" disabled>
       <label for="device">Device code</label>
       <input id="device" name="user_code" required autocomplete="off" autocapitalize="characters"
-        spellcheck="false" autocorrect="off" aria-describedby="format code-error">
-      <small id="format">8 characters (0–9, A–F). Dash optional.</small>
-      <p id="code-error" role="alert"></p>
+        spellcheck="false" autocorrect="off" aria-describedby="format">
+      <small id="format">
+        <span>8 characters (0–9, A–F). Dash optional.</span>
+        <span id="code-error" role="alert"></span>
+      </small>
       <label for="email">Email</label>
       <input id="email" name="email" type="email" required autocomplete="username" autocapitalize="none" spellcheck="false">
       <p id="error" role="alert" tabindex="-1"></p>
@@ -81,8 +83,11 @@ form:not([hidden]) + #result:not(:empty) {
       <input id="password" name="password" type="password" required autocomplete="current-password">
       <label for="proof">Authenticator or recovery code</label>
       <input id="proof" name="totp_code" type="password" required autocomplete="one-time-code"
-        aria-describedby="proof-help" pattern=".*\S.*" title="Enter an authenticator or recovery code.">
-      <small id="proof-help">Use 6 digits or an unused recovery code.</small>
+        aria-describedby="proof-help" autocorrect="off" spellcheck="false">
+      <small id="proof-help">
+        <span>6 digits or an unused recovery code.</span>
+        <span id="proof-error" role="alert"></span>
+      </small>
       <button type="submit">Authorize device</button>
     </fieldset>
   </form>
@@ -93,35 +98,59 @@ const form = document.getElementById('login');
 const fields = document.getElementById('fields');
 const {user_code: device, email, password, totp_code: proof} = form.elements;
 const codeError = document.getElementById('code-error');
+const proofError = document.getElementById('proof-error');
 const error = document.getElementById('error');
 const result = document.getElementById('result');
 
-function rejectCode(message) {
-  codeError.textContent = message;
-  device.setAttribute('aria-invalid', 'true');
-  device.focus();
+function markInvalid(input, notice, message) {
+  input.setAttribute('aria-invalid', 'true');
+  notice.textContent = message;
 }
-function clearCodeError() {
-  codeError.textContent = '';
-  device.removeAttribute('aria-invalid');
+function clearError(input, notice) {
+  notice.textContent = '';
+  input.removeAttribute('aria-invalid');
 }
-device.oninput = clearCodeError;
+function formatDeviceCode() {
+  const code = device.value.replace(/\s/g, '');
+  if (!/^[0-9a-f]{4}-?[0-9a-f]{4}$/i.test(code)) {
+    markInvalid(device, codeError, 'Enter 8 characters using 0–9 and A–F.');
+    return false;
+  }
+  device.value = (code.slice(0, 4) + '-' + code.slice(-4)).toUpperCase();
+  return true;
+}
+function formatProof(value) {
+  const code = value.replace(/\s/g, '');
+  if (/^\d{6}$/.test(code)) return code;
+  if (/^(?:[0-9a-f]{5}-?){3}[0-9a-f]{5}$/i.test(code)) {
+    return code.replaceAll('-', '').toUpperCase().match(/.{5}/g).join('-');
+  }
+}
+device.oninput = () => clearError(device, codeError);
+proof.oninput = () => clearError(proof, proofError);
+device.onblur = () => {
+  if (device.value.trim() && !codeError.textContent) formatDeviceCode();
+};
 
 form.onsubmit = async event => {
   event.preventDefault();
   if (fields.disabled) return;
-  clearCodeError();
-  error.textContent = '';
-  const code = device.value.replace(/\s/g, '');
-  if (!/^[0-9a-f]{4}-?[0-9a-f]{4}$/i.test(code)) {
-    rejectCode('Check the device code. Enter all 8 characters using only 0–9 and A–F.');
+  clearError(device, codeError);
+  if (!formatDeviceCode()) {
+    device.focus();
     return;
   }
-  device.value = (code.slice(0, 4) + '-' + code.slice(-4)).toUpperCase();
-  const factor = proof.value.trim();
+  clearError(proof, proofError);
+  const factor = formatProof(proof.value);
+  if (!factor) {
+    markInvalid(proof, proofError, 'Enter 6 digits or an unused recovery code in 4 groups of 5 (0–9, A–F).');
+    proof.focus();
+    return;
+  }
+  error.textContent = '';
   const body = JSON.stringify({
     user_code: device.value, email: email.value.trim(), password: password.value,
-    totp_code: /^\d{3}\s+\d{3}$/.test(factor) ? factor.replace(/\s/g, '') : factor,
+    totp_code: factor,
   });
   fields.disabled = true;
   password.value = proof.value = '';
@@ -149,9 +178,10 @@ form.onsubmit = async event => {
   fields.disabled = false;
   result.textContent = '';
   if (status === 404 || status === 409) {
-    rejectCode(status === 404
+    markInvalid(device, codeError, status === 404
       ? 'Check the code in your app or terminal. If it expired or was used, start a new sign-in.'
       : 'Another account approved this device. Start a new sign-in in your app or terminal.');
+    device.focus();
     return;
   }
   if (status === 401) error.textContent = 'Check your email and password. Use a current authenticator code or an unused recovery code.';

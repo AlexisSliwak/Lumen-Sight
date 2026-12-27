@@ -10,7 +10,7 @@ import {memoryCredentials, nativeFixture} from './helpers';
 
 const email = 'owner@example.test', password = 'correct horse battery staple';
 async function withPhone(check: (
-  phone: Controller, recovery: string, report: (worldRevision: number, count: number) => Promise<void>,
+  phone: Controller, recovery: string, report: (worldRevision: number, count: number, edgeId?: string) => Promise<void>,
 ) => Promise<void>) {
   const origin = 'https://phone.test';
   const credentials = memoryCredentials({saved: 'intact'});
@@ -44,8 +44,8 @@ async function withPhone(check: (
     await phone.totp(string(fixture.code));
     expect(phone.getSnapshot()).toMatchObject({session: 'ready', error: null});
 
-    await check(phone, string(fixture.recovery), async (worldRevision, count) => {
-      server.send({kind: 'observation', worldRevision, count});
+    await check(phone, string(fixture.recovery), async (worldRevision, count, edgeId = 'test-edge') => {
+      server.send({kind: 'observation', worldRevision, count, edgeId});
       expect(await receive()).toEqual({observed: true});
     });
   } finally {
@@ -90,7 +90,7 @@ test('phone login, activation checks, session revocation, export and deletion ag
     expect(await api.credentials.read('saved')).toBe('intact');
   }), 120000);
 
-test('the coordinator rejects reviewed counts and worlds that changed before the phone request arrived', () =>
+test('the coordinator rejects counts, worlds and controllers that changed before the phone request arrived', () =>
   withPhone(async (phone, _recovery, report) => {
     const [home] = phone.getSnapshot().homes;
     if (!home) throw new Error('Missing test property');
@@ -99,12 +99,12 @@ test('the coordinator rejects reviewed counts and worlds that changed before the
     const accepted = jest.fn();
     const correct = () => phone.command('occupancy', 'hall', {count: 5}, accepted);
     const activate = () => phone.command('lifecycle', '', {lifecycle: 'active'}, accepted);
-    const rejected = async (command: () => Promise<void>, world: number, count: number) => {
-      await report(world, count);
+    const rejected = async (command: () => Promise<void>, world: number, count: number, edgeId = 'test-edge') => {
+      await report(world, count, edgeId);
       await command();
       expect(accepted).not.toHaveBeenCalled();
       expect(phone.getSnapshot()).toMatchObject({
-        runtime: {worldRevision: world, sections: [{count}]}, commandStatus: null, needsRefresh: false,
+        runtime: {worldRevision: world, edge:{id:edgeId}, sections: [{count}]}, commandStatus: null, needsRefresh: false,
       });
       expect(phone.getSnapshot().error).toMatch(/confirm again/i);
       expect(await phone.api.credentials.read('lumen_pending_requests_v1')).toBeNull();
@@ -112,6 +112,7 @@ test('the coordinator rejects reviewed counts and worlds that changed before the
     await rejected(correct, 1, 0);
     await rejected(correct, 2, 0);
     await rejected(activate, 3, 0);
+    await rejected(correct, 3, 0, 'replacement');
     await correct();
     expect(accepted).toHaveBeenCalledTimes(1);
     expect(phone.getSnapshot().commandStatus).toContain('Queued correction for Hall to 5');

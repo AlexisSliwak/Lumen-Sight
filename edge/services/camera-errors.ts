@@ -1,3 +1,7 @@
+export class CameraBindingError extends Error {
+  override name = 'CameraBindingError';
+}
+
 export class CameraAuthenticationError extends Error {
   constructor(message = 'Camera authentication failed.') {
     super(message);

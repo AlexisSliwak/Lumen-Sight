@@ -297,8 +297,9 @@ zone to reference each other. A caller cannot bypass those checks by sending
 an arbitrary zone ID or a readiness flag. When a client supplies the world
 revision it reviewed for activation or occupancy correction, the coordinator
 compares it before queueing the command in the same transaction. It also
-checks the reviewed section count on corrections. The edge repeats these
-checks against its local world and readings before first application,
+checks the reviewed section count and controller ID on corrections, so a
+delayed submission cannot follow a controller handoff. The edge checks
+its local world and readings again before first application,
 serialized with world replacement. A full sync cannot promote a newer
 local world to Active while its upload is pending. Replaying an accepted
 request returns its original receipt even after newer readings arrive.
@@ -507,6 +508,11 @@ Camera health remains connecting until a fresh local epoch succeeds in the
 native core. Later successful local processing can restore degraded health,
 but acknowledgements from stopped runs or preceding a newer failure cannot.
 Unchanged successful health does not produce per-frame durable events.
+The supervisor classifies failures with [shared camera codes](../shared/camera-health.ts).
+An authentication failure stays visible through the no-frame timeout.
+Repeated failures still invalidate older successes when the health report
+is rate limited. Fresh successful processing clears the issue. Authorization
+for cloud inference remains separate from the observed processing path.
 Unprojectable detections, including floor contacts on the perspective horizon,
 are discarded individually so valid observations and later frames continue.
 
@@ -603,6 +609,12 @@ counted until a valid exit or explicit operator reconciliation. Edge restart
 restores them as uncertain, without track associations. A new sighting cannot
 claim a recovered token solely by reusing a pre-restart track ID.
 
+An Owner or Manager can request a corrected count from 0 to 10,000 for
+a confirmed blind section using portal inference. The coordinator checks
+the published section and reported policy. A queue receipt never replaces
+a reading. The controller checks its current world and applies the change
+through the occupancy engine.
+
 An outdoor-property token:
 
 - may activate only outdoor fixtures whose
@@ -621,8 +633,10 @@ restart.
 Camera discovery and reconstruction cannot create `LightFixture` or
 `LightZone` records. Initial and later lights come only from an explicit Home
 Assistant entity selection. The local edge exposes authenticated candidate
-telemetry through **Choose Home Assistant lights**; listing candidates does not add
-anything, and there is no import-all operation.
+telemetry through **Choose Home Assistant lights**. Listing candidates does not
+add anything. Studio and the editor keep the original signed selection in the
+desktop service until confirmation and bind it to the reviewed controller and
+configuration. Already selected entities lead to their fixture controls.
 
 Outdoor inferred demand retains its section provenance through the native
 oracle and edge. Sharing a zone with an eligible outdoor fixture cannot opt an
@@ -653,6 +667,9 @@ Activation reasons are `direct_visibility`, `blind_occupancy`, and
 `external_override`. Forced modes persist until Resume Auto. In Auto, a
 managed light enters `external_override` when it changes between known on
 and off states against demand and no pending request explains the change.
+For an interactive mode change, the coordinator compares the reviewed mode
+and configuration inside the write transaction. This prevents a stale
+confirmation from replacing another operator's newer override.
 
 A command request does not confirm a physical change. The adapter waits for a
 matching observation and uses a shared state read before retrying with bounded

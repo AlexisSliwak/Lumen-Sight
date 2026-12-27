@@ -8,6 +8,24 @@ export interface AccountSession {
   readonly expiresAt: string;
 }
 
+/** Number other sign-ins before filtering. IDs break exact ties without becoming display labels. */
+export function sessionReview(sessions: readonly AccountSession[]) {
+  const current = sessions.find(s => s.current);
+  const remote = sessions.filter(s => !s.current).sort((a, b) =>
+    Date.parse(b.createdAt) - Date.parse(a.createdAt) ||
+    Date.parse(b.expiresAt) - Date.parse(a.expiresAt) ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const counts = new Map<SessionClient, number>();
+  for (const s of remote) counts.set(s.client, (counts.get(s.client) ?? 0) + 1);
+  const positions = new Map<SessionClient, number>();
+  const others = remote.map(session => {
+    const clientNumber = (positions.get(session.client) ?? 0) + 1;
+    positions.set(session.client, clientNumber);
+    return {session, clientNumber, clientCount: counts.get(session.client) ?? 1};
+  });
+  return {current, others};
+}
+
 export interface AccountHousehold {
   readonly id: string;
   readonly name: string;

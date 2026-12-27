@@ -5,6 +5,14 @@ export type BindController = (endpoint: string, token: string) => Promise<unknow
 
 export const privateUrl = 'https://127.0.0.1:8789';
 
+export function checkPairingExpiry(expiresAtMs: unknown): asserts expiresAtMs is number | undefined {
+  // A manually supplied code has no local deadline. Only the coordinator can validate it.
+  if (expiresAtMs === undefined) return;
+  if (typeof expiresAtMs !== 'number' || !Number.isSafeInteger(expiresAtMs) || expiresAtMs <= Date.now()) {
+    throw new Error('This pairing code expired or its expiry could not be verified. Check Controller before requesting a new one.');
+  }
+}
+
 export function controllerTarget(home: string, coordinator: string): string {
   if (!home || home.trim() !== home || /[\x00-\x1f]/u.test(home)) throw new Error('Select a property first.');
   if (['http://127.0.0.1:8787', 'http://localhost:8787'].includes(coordinator)) return privateUrl;
@@ -75,14 +83,20 @@ export async function launchController(
   data: ServiceSettings, home: string, control: string,
   actions: {
     readonly start: () => Promise<unknown>;
-    readonly save: (value: ServiceSettings) => Promise<void>;
+    readonly save: (value: ServiceSettings, expiresAtMs?: number) => Promise<void>;
     readonly bind: BindController;
   },
+  expiresAtMs?: number,
 ): Promise<void> {
   // Persist keys before first use. Preserve a working installation's paths
   // if Docker fails while applying a later file or endpoint change.
-  if (!data.HOME) await actions.save(data);
+  if (!data.HOME) {
+    checkPairingExpiry(expiresAtMs);
+    await actions.save(data, expiresAtMs);
+  }
+  checkPairingExpiry(expiresAtMs);
   await actions.start();
+  // Once launched, finish verifying and saving the binding even if the code expires.
   if (data.HOME) await actions.save(data);
   let confirmed: ServiceSettings;
   try {

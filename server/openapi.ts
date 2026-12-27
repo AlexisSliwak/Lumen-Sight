@@ -1,3 +1,5 @@
+import {cameraIssues} from '../shared/camera-health.js';
+
 const parameters = {
   HomeId: {
     name: 'home_id',
@@ -56,11 +58,14 @@ function lightCommand(modes: string[], accepted: string) {
       properties: {
         ...(modes.length ? {mode: {type: 'string', enum: modes}} : {}),
         expected_config_revision: {type: 'integer', description: 'Revision reviewed before confirming the command.'},
+        expected_override_mode: {type: 'string', enum: ['auto', 'forced_on', 'forced_off', 'external_override'],
+          description: 'Override shown before confirming the change.'},
       },
     }}}},
     responses: {
       200: {description: accepted},
-      409: {description: 'Configuration changed since review. Refresh and confirm again.'},
+      400: {description: 'Invalid requested or reviewed mode.'},
+      409: {description: 'Configuration or override changed since review. Refresh and confirm again.'},
       428: {description: 'Supplied configuration revision is invalid.'},
     },
   };
@@ -72,7 +77,9 @@ const replacementRequest = {required: true, content: {'application/json': {schem
 }}}} as const;
 
 const reviewedWorld = {type: 'integer', minimum: 0, description: 'World revision shown during review'} as const;
+const reviewedEdge = {type: 'string', minLength: 1, description: 'Paired controller at the time of review'} as const;
 const occupancyReview = {
+  expected_edge_id: reviewedEdge,
   expected_world_revision: reviewedWorld,
   expected_count: {type: 'integer', minimum: 0, description: 'Reported count shown during review'},
 } as const;
@@ -656,7 +663,21 @@ export const OPENAPI_DOCUMENT = {
         description:
           'Requires expected_config_revision and candidate_attestation. Set candidate_attestation to the unexpired signed selection_attestation returned by the local edge picker. The light starts unassigned and unmanaged at its reported Home Assistant state.',
         parameters: parameterRefs('HomeId', 'IdempotencyKey'),
-        responses: {201: {description: 'Unmanaged light added'}},
+        requestBody: {required: true, content: {'application/json': {schema: {
+          type: 'object', required: ['entity_id', 'display_name', 'expected_config_revision', 'candidate_attestation'],
+          properties: {
+            entity_id: {type: 'string', example: 'light.entry'},
+            display_name: {type: 'string', minLength: 1, maxLength: 120},
+            expected_config_revision: {type: 'integer'},
+            expected_edge_id: reviewedEdge,
+            candidate_attestation: {type: 'object', required: ['payload', 'signature'],
+              properties: {payload: {type: 'string'}, signature: {type: 'string'}}},
+          },
+        }}}},
+        responses: {
+          201: {description: 'Unmanaged light added'},
+          409: {description: 'The controller or configuration changed, or this light was already added.'},
+        },
       },
     },
     '/api/v2/homes/{home_id}/lights/{light_id}/assign': {
@@ -714,7 +735,8 @@ export const OPENAPI_DOCUMENT = {
             count: {type: 'integer', minimum: 0, maximum: 10000}, ...occupancyReview,
           },
         }}}},
-        responses: {202: occupancyQueuedResponse, 409: {description: 'Review changed or controller not paired'}},
+        responses: {202: occupancyQueuedResponse, 409: {description: 'Review changed or controller not paired'},
+          422: {description: 'This section does not support occupancy correction'}},
       },
     },
     '/api/v2/homes/{home_id}/occupancy/{section_id}/clear': {
@@ -722,7 +744,8 @@ export const OPENAPI_DOCUMENT = {
         summary: 'Queue clearing occupancy tokens in one section',
         parameters: parameterRefs('HomeId', 'SectionId', 'IdempotencyKey'),
         requestBody: {content: {'application/json': {schema: {type: 'object', properties: occupancyReview}}}},
-        responses: {202: occupancyQueuedResponse, 409: {description: 'Review changed or controller not paired'}},
+        responses: {202: occupancyQueuedResponse, 409: {description: 'Review changed or controller not paired'},
+          422: {description: 'This section does not support occupancy correction'}},
       },
     },
     '/api/v2/homes/{home_id}/world': {
@@ -896,6 +919,8 @@ export const OPENAPI_DOCUMENT = {
           }},
           cameras: {type: 'array', items: {type: 'object', properties: {
             last_health_at: {type: ['string', 'null'], format: 'date-time'},
+            health_issue: {enum: [...cameraIssues, null],
+              description: 'Last reported problem, if known. Independent of the current inference backend.'},
             last_frame_at: {type: ['string', 'null'], format: 'date-time',
               description: 'Most recent accepted image, independent of health and calibration updates.'},
             calibrated: {type: 'boolean'},

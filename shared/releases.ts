@@ -9,9 +9,10 @@ export const installerDownloadTimeoutMs = 15 * 60_000;
 // Ship the highlights with the clients so reading them never needs network consent.
 export const notesVersion = '0.9.0';
 export const runningNotes = [
-  'Explore a room without hardware. Pin a sightline in Light study, compare changes and undo an experiment.',
-  'Find a device, review light overrides and see which cameras or lights need attention before activation.',
-  'Recover interrupted layouts and phone mapping passes. Step through keyframes and return to a previous view in the editor.',
+  'Explore a room without hardware. Pin a sightline in Light study and see what happens when visibility returns half a second late.',
+  'Trace lights to their zones, review overrides, check camera failures and correct a count in a blind section.',
+  'Find and isolate objects in the editor or preview a row of copies. On the phone, retry one saved mapping pass at a time.',
+  'Save exact steps in the offline guide. Compare Studio settings with defaults and restore one choice at a time.',
   'Replace a lost authenticator using a spare recovery code, review sessions and retire paired phones.',
   'Review Stable or Nightly releases in the app. Studio can save a verified installer for later.',
 ].join('\n\n');

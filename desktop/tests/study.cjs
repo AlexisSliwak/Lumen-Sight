@@ -35,10 +35,23 @@ module.exports = async function verifyStudy(win) {
     selector.dispatchEvent(new Event('change', {bubbles:true}));
     return document.activeElement.selectedOptions[0].text;
   })()`);
-  const comparison = () => evaluate(`Array.from(document.querySelectorAll('.comparison tbody tr'), row => {
-    const headers = document.querySelectorAll('.comparison thead th');
+  const tableRows = selector => evaluate(`Array.from(document.querySelectorAll('${selector} tbody tr'), row => {
+    const headers = document.querySelectorAll('${selector} thead th');
     return Object.fromEntries(Array.from(row.cells, (cell, i) => [headers[i].textContent, cell.textContent]));
   })`);
+  const comparison = () => tableRows('.comparison');
+  const outcomes = () => tableRows('.forecast');
+  const trial = async id => {
+    const [prediction] = await evaluate(`Array.from(document.querySelectorAll('.forecast [data-act="${id}"]'), button =>
+      Array.from(button.closest('tr').cells, cell => cell.textContent))`);
+    assert.ok(prediction, 'missing prediction for ' + id);
+    await click(id);
+    const [, current] = await comparison();
+    assert.deepEqual(prediction.slice(1, 5),
+      ['+' + current.Time, current['Desk zone'], current.Desired, current.Reported], 'run matches ' + id + ' preview');
+    assert.equal(await evaluate('document.activeElement.dataset.act'), 'tick-500');
+    return prediction[5];
+  };
 
   await click('reset');
   assert.equal(await evaluate('!!document.querySelector("#position")'), true, 'move the observer in the room');
@@ -188,6 +201,121 @@ module.exports = async function verifyStudy(win) {
     assert.deepEqual(overflow, [], 'study layout with unavailable services at width ' + width);
   }
 
+  await click('pin', 'reset', 'tick-1000', 'try-block', 'tick-500', 'pin');
+  assert.match(await text('.forecast'), /Desk hold · 0\.5s left/);
+  assert.match(await text('.forecast'), /Counter blocked at \+1\.0s · Deadline \+2\.0s/);
+  assert.equal(await evaluate('document.querySelector(".forecast progress").position'), 0.5);
+  assert.deepEqual(await outcomes(), [
+    {'Try an outcome':'Wait to deadline', Time:'+2.0s', 'Desk zone':'Released', Desired:'Off', Reported:'Off', 'New requests':'Off'},
+    {'Try an outcome':'Clear at deadline', Time:'+2.0s', 'Desk zone':'Active', Desired:'On', Reported:'On', 'New requests':'None'},
+    {'Try an outcome':'Clear 0.5s late', Time:'+2.5s', 'Desk zone':'Active', Desired:'On', Reported:'On', 'New requests':'Off → On'},
+  ]);
+  const description = id => evaluate(`document.querySelector('[data-act="${id}"]')
+    .getAttribute('aria-describedby').split(' ').map(key => document.getElementById(key).textContent).join(' ')`);
+  assert.match(await description('late-deadline'), /Desk zone Active.*Desired On.*Reported On.*New requests Off then On/,
+    'keyboard users can hear the prediction without navigating the table');
+  const hold = await text('.time');
+  assert.equal(await disabled('restore-pin'), true, 'computing previews leaves the study untouched');
+  assert.equal(await evaluate(`new Promise(resolve => {
+    let changes = 0;
+    const observer = new MutationObserver(records => changes += records.length);
+    observer.observe(document.body, {attributes:true, childList:true, characterData:true, subtree:true});
+    setTimeout(() => {observer.disconnect(); resolve(changes)}, 600);
+  })`), 0, 'no redraws even when wall time passes the simulated deadline');
+  assert.equal(await text('.time'), hold);
+  assert.equal(await trial('late-deadline'), 'Off → On');
+  assert.match(await text('.time'), /Off → On/);
+  await click('go-history');
+  assert.match(await text('.ledger'), /\+2\.0s\s*Sent a simulated off request/);
+  assert.match(await text('.ledger'), /\+2\.5s\s*Sent a simulated on request/);
+  assert.match(await text('main'), /Light requests\s*2\b/);
+  await click('undo', 'go-room');
+  assert.equal(await text('.time'), hold, 'both decisions are one undoable experiment');
+  assert.equal(await disabled('redo'), false);
+  await click('compare-timing');
+  assert.equal(await evaluate('document.activeElement.id'), 'desk-deadline');
+  assert.equal(await disabled('redo'), false, 'jumping to the preview preserves redo');
+  await click('redo', 'restore-pin');
+  assert.equal(await trial('cancel-deadline'), 'None');
+  await click('undo');
+  assert.equal(await trial('advance-deadline'), 'Off');
+
+  await click('reset');
+  await example('Step back 1 m');
+  await click('try-block', 'tick-500', 'try-clear');
+  assert.deepEqual(await outcomes(), [], 'clearing early cancels the pending release');
+  assert.equal((await comparison())[1].Time, '0.5s');
+  assert.equal(await value('position'), 100);
+  assert.equal(await value('eye'), 110);
+  await click('try-frames', 'tick-500', 'camera');
+  assert.equal(await text('.maphead .tag'), 'Clear', 'resuming frames uses the existing room');
+  assert.equal((await comparison())[1].Time, '1.0s');
+  assert.equal(await value('position'), 100);
+  await click('go-sensors');
+  await toggle('landmarks');
+  assert.match(await text('.forecast'), /Eye estimate lost at \+1\.0s · Deadline \+7\.0s/);
+  await click('go-history', 'advance-deadline', 'landmarks');
+  assert.equal((await comparison())[1]['Desk zone'], 'Active');
+  assert.match(await text('main'), /Light requests\s*2\b/);
+
+  await click('reset', 'try-frames');
+  assert.equal(await evaluate('document.activeElement.id'), 'desk-deadline');
+  assert.equal((await comparison())[1].Time, '0.0s', 'starting a hold does not advance time');
+  await click('tick-1000', 'go-history');
+  assert.match(await text('.forecast'), /Camera frames lost at \+0\.0s · Deadline \+6\.0s/);
+  assert.equal(await evaluate('document.querySelector(".forecast progress").position'), 1 / 6);
+  await click('go-room');
+  await example('High partition');
+  await click('go-sensors');
+  await toggle('camera');
+  assert.match(await text('.forecast'), /Camera frames lost at \+0\.0s · Deadline \+6\.0s/,
+    'switching from missing evidence to a blocked ray does not shorten the hold');
+  await click('replace-pin', 'go-history', 'tick-1000', 'restore-pin');
+  assert.equal(await trial('late-deadline'), 'Off → On');
+  assert.match(await text('.ledger'), /\+6\.0s\s*Desk zone released/);
+  assert.equal((await comparison())[1].Time, '6.5s');
+  await click('undo', 'go-room', 'reset', 'try-block', 'go-sensors');
+  await toggle('landmarks');
+  assert.match(await text('.forecast'), /Counter blocked at \+0\.0s · Deadline \+1\.0s/,
+    'lost evidence does not extend a pending counter hold');
+  await click('go-services', 'edge');
+  assert.deepEqual(await outcomes(), [], 'no stale forecasts when the controller is stopped');
+  await click('tick-1000', 'edge');
+  assert.equal((await comparison())[1]['Desk zone'], 'Released');
+  assert.deepEqual(await outcomes(), []);
+
+  await click('reset', 'go-lights');
+  await toggle('feedback');
+  await click('go-room', 'try-block', 'replace-pin');
+  assert.equal((await outcomes())[0].Reported, 'On · last known');
+  assert.equal((await outcomes())[2].Reported, 'On · last known');
+  assert.match(await description('late-deadline'), /Reported On · last known/);
+  assert.equal(await trial('late-deadline'), 'Off → On');
+  assert.match(await text('.info .data'), /Waiting for report/);
+  await click('undo', 'go-lights');
+  await toggle('other');
+  assert.equal(await trial('advance-deadline'), 'None');
+  assert.equal((await comparison())[1].Desired, 'On');
+  await click('undo', 'manual-off');
+  assert.equal(await trial('late-deadline'), 'None');
+  assert.equal((await comparison())[1].Desired, 'Off');
+  await click('restore-pin', 'go-services', 'bridge');
+  assert.equal((await outcomes())[0].Reported, 'Unavailable');
+  assert.equal(await trial('advance-deadline'), 'None');
+  await click('restore-pin', 'mode-shadow');
+  assert.equal((await outcomes())[0].Desired, 'Off');
+  assert.equal((await outcomes())[0].Reported, 'On');
+  assert.equal(await trial('advance-deadline'), 'None');
+  await click('restore-pin', 'go-room');
+  for (const width of [320, 460, 660, 930, 1200]) {
+    win.setContentSize(width, 760);
+    await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
+    const overflow = await evaluate(`Array.from(document.querySelectorAll(
+      'body, .time, .forecast, .forecast table, .forecast th, .forecast td, .forecast button'))
+      .filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.tagName)`);
+    assert.deepEqual(overflow, [], 'deadline preview with withheld reports at width ' + width);
+  }
+
   await click('pin', 'reset', 'go-history');
   await evaluate(`(() => {
     for (let i = 0; i < 35; i++) document.querySelector('[data-act="tick-500"]').click();
@@ -196,5 +324,5 @@ module.exports = async function verifyStudy(win) {
   assert.equal(await disabled('undo'), true, 'undo history stays bounded');
   assert.match(await text('main'), /\+1\.5s/);
   assert.equal(await disabled('redo'), false);
-  console.log('Study geometry, pinning, history, evidence, reports, Shadow, keyboard and layout checks passed.');
+  console.log('Study geometry, pinning, timing experiments, history, evidence, reports, Shadow, keyboard and layout checks passed.');
 };

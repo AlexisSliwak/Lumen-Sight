@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-YHMfQXTw/9h3MLS/MnCopd4LMHHXVRW7UvNDQO/0jpM='; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-jmmYqD8fYcYQSgcfK9qvzAn2Mn8NIlDAjtEZ7uCXu7w='; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LumenSight · Light study</title>
 <style>
@@ -118,12 +118,50 @@ input[type=range]{width:100%;margin:3px 0;height:12px;cursor:pointer}
 .note.warn{background:#322b26;border-color:#564336}
 .note h3{font-size:14px;margin-bottom:5px}
 .note p{color:#c0cdca;font-size:12.5px}
-.note button{margin-top:7px;font-size:12px}
+.note button{margin:7px 10px 0 0;font-size:12px}
 .actions>button,.actions>.seg{flex:1}.intro .actions button{flex:0 0 auto}.intro .actions{gap:8px}.intro .actions button:last-child{padding-inline:13px}
 .time{margin-top:18px;padding:15px 19px}
 .time>div:first-child{flex-wrap:wrap}.time .tools{justify-content:flex-end}
 .time .tools{gap:6px}
 .time button{padding:6px 10px;font-size:12px}
+.try{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding-right:10px;margin-right:4px;border-right:1px solid var(--border)}
+.try small{margin-right:3px}
+.forecast{margin-top:12px;border-top:1px solid var(--border);padding-top:12px;font-size:12px;font-variant-numeric:tabular-nums}
+.forecast .split{flex-wrap:wrap;gap:4px 16px}
+.forecast h4{font-size:14px;font-weight:550}
+.forecast h4:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.forecast progress{display:block;width:100%;height:5px;margin:8px 0;border:0;appearance:none}
+.forecast progress::-webkit-progress-bar{border-radius:5px;background:#324346}
+.forecast progress::-webkit-progress-value{border-radius:5px;background:var(--light)}
+.forecast table{width:100%;border-collapse:collapse;text-align:left}
+.forecast th,.forecast td{padding:3px 12px 3px 0}
+.forecast th:last-child,.forecast td:last-child{padding-right:0}
+.forecast thead th{color:var(--sub);font-weight:500}
+.forecast tbody th{width:20%;min-width:164px}
+.forecast button{width:100%;justify-content:flex-start;gap:9px}
+.forecast tbody tr:focus-within,.forecast tbody tr:hover{background:#203033}
+.forecast td:last-child{color:var(--light)}
+.forecast button.clear{color:var(--accent);border-color:#3b655a}
+.forecast p{margin-bottom:6px}
+.history-clock{margin:0 0 16px}
+@media(max-width:640px){
+ .time .tools{justify-content:flex-start}
+ .try{width:100%;border-right:0;padding-right:0;margin-right:0}
+ .forecast thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+ .forecast table,.forecast tbody{display:block}
+ .forecast tr{display:grid;grid-template-columns:1fr 1fr;gap:3px 14px;padding:7px 0}
+ .forecast tr+tr{border-top:1px solid var(--border)}
+ .forecast tbody th,.forecast td{width:auto;min-width:0;padding:0}
+ .forecast td{display:flex;justify-content:space-between;gap:6px;align-items:baseline}
+ .forecast td::before{content:attr(data-label);color:var(--sub)}
+ .forecast td:first-of-type{align-self:center;justify-self:end}
+ .forecast td:first-of-type::before{content:none}
+}
+@media(max-width:480px){
+ .try small{width:100%}
+ .forecast tr{grid-template-columns:1fr auto}
+ .forecast td:not(:first-of-type){grid-column:1/-1}
+}
 .ticks{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:14px;gap:16px}
 .tick{font-size:12px;display:flex;gap:10px;align-items:baseline}
 .tick time{white-space:nowrap;font-size:11px;color:var(--dim)}
@@ -234,15 +272,21 @@ const keyLabel={hosted:'Managed',self:'Self-hosted',eye:'Eye height',floor:'Floo
 const onOff=v=>v==null?'Unknown':v?'On':'Off'
 const tf=n=>(n/1000).toFixed(1)+'s'
 const metric=n=>n.toFixed(2)+' m'
+const reference={position:200,eye:160,divider:95,origin:'eye',camera:true,landmarks:true}
+const trials=[
+ ['advance-deadline','Wait to deadline','clock'],
+ ['cancel-deadline','Clear at deadline','eye'],
+ ['late-deadline','Clear 0.5s late','trace'],
+]
 const examples=[
-  ['Reference room',200,160,95],
+  ['Reference room',reference.position,reference.eye,reference.divider],
   ['Low eye',200,110,130],
   ['Step back 1 m',100,110,130],
   ['High partition',200,160,195],
 ]
 function initial() {
-  return {page:'room',view:'plan',origin:'eye',position:200,eye:160,divider:95,at:0,auto:true,other:false,offAt:null,override:'auto',
-   intended:true,reported:true,waiting:false,edge:true,paused:false,bridge:true,feedback:true,link:true,host:'hosted',camera:true,landmarks:true,
+  return {page:'room',view:'plan',...reference,at:0,auto:true,other:false,hold:null,override:'auto',
+   intended:true,reported:true,waiting:false,edge:true,paused:false,bridge:true,feedback:true,link:true,host:'hosted',
    applied:'active',requested:'active',desired:true,writes:0,step:0,log:[[0,'bulb','Bridge reported the desk lamp on'],[0,'eye','The desk is visible over the counter'],[0,'check','Loaded the studio example']]}
 }
 let s=initial()
@@ -291,48 +335,79 @@ function log(type,msg){
   s.log=[[s.at,type,msg],...s.log.slice(0,31)]
   announce(msg)
 }
-function decide(){
-  if(!s.edge)return
-  const r=ray()
+function decide(scene,record){
+  if(!scene.edge)return
+  const r=ray(scene)
   if(r.visible){
-    if(s.offAt!==null)log('clock','Visibility returned · off cancelled')
-    if(!s.auto)log('eye','Desk sightline restored')
-    s.auto=true
-    s.offAt=null
-  }else if(s.auto){
-    if(s.offAt===null){
-      s.offAt=s.at+(r.known?1000:6000)
-      log('clock',r.known?'Counter blocks desk · hold for 1s':'Missing evidence · hold for 6s')
+    if(scene.hold!==null)record('clock','Visibility returned · off cancelled')
+    if(!scene.auto)record('eye','Desk sightline restored')
+    scene.auto=true
+    scene.hold=null
+  }else if(scene.auto){
+    if(scene.hold===null){
+      // Keep the original cause even if the quality of the evidence changes.
+      const cause=r.known?'Counter blocked':scene.camera?'Eye estimate lost':'Camera frames lost'
+      scene.hold={start:scene.at,deadline:scene.at+(r.known?1000:6000),cause}
+      record('clock',r.known?'Counter blocks desk · hold for 1s':'Missing evidence · hold for 6s')
     }
-    if(s.at>=s.offAt){
-      s.auto=false
-      s.offAt=null
-      log('clock','Desk zone released')
+    if(scene.at>=scene.hold.deadline){
+      scene.auto=false
+      scene.hold=null
+      record('clock','Desk zone released')
     }
   }
-  const need=s.override==='auto'?s.auto||s.other:s.override==='on'
-  if(need!==s.desired){
-    s.desired=need
-    log('trace','Desired state changed to '+onOff(need).toLowerCase())
+  const need=scene.override==='auto'?scene.auto||scene.other:scene.override==='on'
+  if(need!==scene.desired){
+    scene.desired=need
+    record('trace','Desired state changed to '+onOff(need).toLowerCase())
   }
   // A reversed request still needs feedback even if it matches the old report.
-  if(s.applied!=='active'||!s.bridge||(s.waiting?s.intended:s.reported)===need)return
-  s.intended=need
-  s.writes++
-  log('link','Sent a simulated '+onOff(need).toLowerCase()+' request')
-  if(s.feedback){
-    s.waiting=false
-    s.reported=need
-    log('bulb','Bridge reported the desk lamp '+onOff(need).toLowerCase())
-  }else s.waiting=true
+  if(scene.applied!=='active'||!scene.bridge||(scene.waiting?scene.intended:scene.reported)===need)return
+  scene.intended=need
+  scene.writes++
+  record('link','Sent a simulated '+onOff(need).toLowerCase()+' request')
+  if(scene.feedback){
+    scene.waiting=false
+    scene.reported=need
+    record('bulb','Bridge reported the desk lamp '+onOff(need).toLowerCase())
+  }else scene.waiting=true
+}
+// A preview uses a shallow copy and discards events. Only a chosen trial
+// advances the study clock, records both decisions and creates one undo step.
+function runTrial(scene,id,record){
+  const requests=[]
+  const settle=()=>{
+    const before=scene.writes
+    decide(scene,record)
+    if(scene.writes!==before)requests.push(onOff(scene.intended))
+  }
+  scene.at=scene.hold.deadline
+  if(id==='late-deadline'){
+    settle()
+    scene.at+=500
+  }
+  if(id!=='advance-deadline'){
+    Object.assign(scene,reference)
+    record('eye',id==='late-deadline'?'Reference view restored 0.5s late':'Reference view restored at the deadline')
+  }
+  settle()
+  return requests.join(' → ')||'None'
 }
 function sync(){
   if(!s.edge||!s.link||s.applied===s.requested)return
   s.applied=s.requested
   log('check','Controller applied '+keyLabel[s.applied])
 }
+function showTiming(){
+  document.getElementById('desk-deadline').focus({preventScroll:true})
+  shell.querySelector('.forecast').scrollIntoView({block:'nearest'})
+}
 function change(id){
   finishEdit()
+  if(id==='compare-timing')return showTiming()
+  if(id==='try-frames')id='camera'
+  if(id==='try-block')id='near-blocked'
+  if(id==='try-clear')id='near-clear'
   if(id==='toggle-comparison'){
     expanded=!expanded
     return render()
@@ -375,13 +450,8 @@ function change(id){
     log('person','Owner selected '+keyLabel[s.override])
   }
   if(id.startsWith('tick-'))s.at+=Number(id.slice(5))
-  if(s.edge&&s.offAt!==null&&(id==='advance-deadline'||id==='cancel-deadline')){
-    s.at=s.offAt
-    if(id==='cancel-deadline'){
-      s.origin='eye';s.position=200;s.eye=160;s.divider=95;s.landmarks=true;s.camera=true
-      log('eye','Reference view restored at the deadline')
-    }
-  }
+  const trial=trials.find(([action])=>action===id)
+  if(trial&&(!s.edge||!s.hold))return
   if(id==='divider-test'){s.divider=ray().visible?195:95;s.eye=160;s.origin='eye';s.view='section';s.page='room'}
   if(id.startsWith('host-')&&s.host!==id.slice(5)){s.host=id.slice(5);log('cloud',s.host==='hosted'?'Modeling managed coordination':'Modeling self-hosted coordination')}
   if(id.startsWith('mode-')&&s.requested!==id.slice(5)){s.requested=id.slice(5);log('trace','Owner requested '+keyLabel[s.requested])}
@@ -403,9 +473,13 @@ function change(id){
     s={...initial(),step:5,applied:'shadow',requested:'shadow',reported:false,intended:false,log:[]}
     log('check','Loaded the confirmed example in Shadow')
   }
-  if(!changed(before))return render()
+  if(!trial&&!changed(before))return render()
   sync()
-  decide()
+  if(trial){
+    const requests=runTrial(s,id,log)
+    if(id==='late-deadline')log('clock','Cleared 0.5s late · New requests '+requests)
+    announce(trial[1]+' · Desired '+onOff(s.desired)+' · Reported '+report()+' · New requests '+requests)
+  }else decide(s,log)
   remember(before)
   render()
 }
@@ -574,11 +648,12 @@ function report(scene=s){
 }
 function reasoning(){
  const r=ray()
- const hold=s.offAt===null?'':' The desk releases in '+tf(s.offAt-s.at)+'.'
+ const hold=s.hold?' The desk releases in '+tf(s.hold.deadline-s.at)+' of study time.':''
  const why=s.override!=='auto'?'Manual control takes priority.':s.other?'The reading zone also requests this light.':''
  const head=!s.edge?'Controller stopped':!r.known?'Evidence missing':r.visible?'Clear sightline':'Counter in the way'
  const next=s.page!=='room'||s.view==='plan'?button('view-section','Inspect sightline →','','link'):!s.edge||!s.camera||!r.known?button('go-sensors','Check sensors →','','link'):button('divider-test',r.visible?'Raise the counter →':'Restore the clear view →','','link')
- return `<section class="note ${r.visible?'':'warn'}" aria-label="Reason"><h3 class="row ${r.visible?'accent':'warn'}">${icon(r.visible?'eye':'alert')}${head}</h3><p>${description()}${s.edge?hold:''} ${s.edge?why:''}</p>${next}</section>`
+ return `<section class="note ${r.visible?'':'warn'}" aria-label="Reason"><h3 class="row ${r.visible?'accent':'warn'}">${icon(r.visible?'eye':'alert')}${head}</h3><p>${description()}${s.edge?hold:''} ${s.edge?why:''}</p>${next}
+ ${s.edge&&s.hold&&s.page!=='history'?button('compare-timing','Compare timing ↓','','link'):''}</section>`
 }
 function controller(){
  return `<div class="stack control" style="gap:9px"><div class="split"><h3>Control</h3>${s.override==='auto'?tag('Automatic'):tag('Manual','amber')}</div>
@@ -610,7 +685,7 @@ function studyTools(){
 }
 function measurements(scene){
  const r=ray(scene)
- const desk=!scene.edge?'Unknown':!scene.auto?'Released':scene.offAt===null?'Active':'Hold '+tf(scene.offAt-scene.at)
+ const desk=!scene.edge?'Unknown':!scene.auto?'Released':scene.hold?'Hold '+tf(scene.hold.deadline-scene.at):'Active'
  return {
   Time:tf(scene.at),Position:metric(r.ox),Origin:!r.known?'Unknown':scene.origin==='floor'?'Floor':metric(r.y),
   Counter:metric(scene.divider/100),Sightline:sightStatus(r),Clearance:clearance(r),'Desk zone':desk,
@@ -683,16 +758,52 @@ function room(){
   </div>
  </section>${inspector()}</div>`
 }
-function timeControls(){
- const hold=s.offAt!==null&&s.edge
- return `${hold?button('advance-deadline','Wait to deadline','clock')+button('cancel-deadline','Clear at deadline','eye','cta'):''}
-  ${button('tick-500','+0.5s')}${button('tick-1000','+1s')}${button('tick-6000','+6s')}`
+function startTrial(){
+ if(!s.edge||!['room','history'].includes(s.page))return ''
+ if(!s.camera)return button('camera','Resume frames','lens')
+ if(!ray().known)return button('landmarks','Restore eye estimate','eye')
+ if(s.hold||!s.auto)return button('try-clear','Lower counter now','eye','','title="Lower to the first clear position without advancing time"')
+ return `<div class="try" role="group" aria-label="Start a desk hold"><small>Try a hold</small>
+  ${button('try-block','Block desk · 1s','','','title="Raise the counter to the first blocked position"')}
+  ${button('try-frames','Stop frames · 6s','','','title="Stop simulated camera frames until you restore them"')}
+ </div>`
+}
+function forecast(){
+ if(!s.edge||!s.hold)return ''
+ const {start,deadline,cause}=s.hold
+ const labels=['Time','Desk zone','Desired','Reported','New requests']
+ const descriptions=[]
+ const rows=trials.map(([id,label,ic])=>{
+  const scene={...s}
+  const requests=runTrial(scene,id,()=>{})
+  const values=['+'+tf(scene.at),scene.auto?'Active':'Released',onOff(scene.desired),report(scene),requests]
+  // Tab navigation skips the other cells in a row.
+  const summary=values.map((value,i)=>labels[i]+' '+value.replace(' → ',' then ')).join('. ')
+  descriptions.push(`<span id="${id}-result" hidden>${summary}</span>`)
+  const action=button(id,label,ic,id==='cancel-deadline'?'clear':'',`aria-describedby="${id}-result trial-note"`)
+  return `<tr><th scope="row">${action}</th>${values.map((value,i)=>
+    `<td data-label="${labels[i]}">${value}</td>`).join('')}</tr>`
+ })
+ const why=s.override!=='auto'?keyLabel[s.override]+' takes priority.':s.other?'The reading zone still requests the lamp.':'Visibility at the deadline cancels release.'
+ const delivery=s.applied==='shadow'?' Shadow sends no requests.':!s.bridge?' The bridge is disconnected.':!s.feedback?' Reports are withheld.':''
+ return `<section class="forecast" aria-labelledby="desk-deadline">
+  <div class="split"><h4 id="desk-deadline" tabindex="-1" aria-describedby="hold-start">Desk hold · ${tf(deadline-s.at)} left</h4>
+   <span class="sub" id="hold-start">${cause} at +${tf(start)} · Deadline +${tf(deadline)}</span></div>
+  <progress aria-label="Elapsed desk hold" value="${s.at-start}" max="${deadline-start}" aria-valuetext="${tf(s.at-start)} of ${tf(deadline-start)}"></progress>
+  <p id="trial-note">${why}${delivery} Both clear actions restore the reference room, frames and eye estimate.</p>
+  <table aria-label="Predicted outcomes"><thead><tr><th scope="col">Try an outcome</th>${labels.map(label=>`<th scope="col">${label}</th>`).join('')}</tr></thead>
+   <tbody>${rows.join('')}</tbody>
+  </table>
+  ${descriptions.join('')}
+ </section>`
 }
 function timebar(){
- return `<section class="card time" aria-label="Event history">
- <div class="split"><div class="row">${icon('trace','accent')}<h3>Decision history</h3><span class="mono sub">+${tf(s.at)}</span></div>
- <div class="tools">${timeControls()}${button('go-history','All events','arrow','bare')}</div></div>
- <div class="ticks">${s.log.slice(0,3).map(([at,ic,txt])=>`<div class="tick">${icon(ic)}<time>+${tf(at)}</time><span>${txt}</span></div>`).join('')}</div></section>`
+ const all=s.page==='history'
+ return `<section class="card time ${all?'history-clock':''}" aria-label="${all?'Study clock':'Event history'}">
+ <div class="split"><div class="row">${icon(all?'clock':'trace','accent')}<h3>${all?'Study clock':'Decision history'}</h3><span class="mono sub">+${tf(s.at)}</span></div>
+ <div class="tools">${startTrial()}${button('tick-500','+0.5s')}${button('tick-1000','+1s')}${button('tick-6000','+6s')}${all?'':button('go-history','All events','arrow','bare')}</div></div>
+ ${forecast()}
+ ${all?'':`<div class="ticks">${s.log.slice(0,3).map(([at,ic,txt])=>`<div class="tick">${icon(ic)}<time>+${tf(at)}</time><span>${txt}</span></div>`).join('')}</div>`}</section>`
 }
 function lights(){
  return `${intro('Drawing lamp','Home Assistant  /  light.desk  /  Simulated',button('view-plan','Locate in room','map'))}
@@ -705,7 +816,7 @@ function lights(){
  ${kv('Simulated requests sent',s.writes)}
  </section>
  <section class="card pane stack"><div><h2>What asks for this light?</h2><p>The first active zone can turn it on. Both zones must release it before Auto turns it off.</p></div>
- <div class="split"><div class="row">${sq('eye')}<div><h3>Desk zone</h3><small>Immediate on · 1 second off delay</small></div></div>${tag(s.edge?(s.auto?(s.offAt!==null?'Holding':'Active'):'Released'):'Unknown',s.auto&&s.edge?'accent':'sub')}</div>
+ <div class="split"><div class="row">${sq('eye')}<div><h3>Desk zone</h3><small>Immediate on · 1s blocked · 6s without evidence</small></div></div>${tag(s.edge?(s.auto?(s.hold?'Holding':'Active'):'Released'):'Unknown',s.auto&&s.edge?'accent':'sub')}</div>
  ${reasoning()}
  <div class="fade"></div>
  <div class="split"><div class="row">${sq('bulb',s.other?'amber':'sub')}<div><h3>Reading zone</h3><small>Second simulated occupant</small></div></div>${tag(s.edge?(s.other?'Active':'Released'):'Unknown',s.other&&s.edge?'accent':'sub')}</div>
@@ -812,16 +923,17 @@ function setup(){
 }
 function history(){
  return `${intro('Decision history','Latest 32 changes  /  Synthetic time  /  Current study',button('go-room','Back to room','map'))}
+  ${timebar()}
   <div class="two"><section class="card pane stack">
   <div class="split"><h2>Most recent first</h2><span class="mono">+${tf(s.at)}</span></div>
   <div class="ledger">${s.log.map(([at,ic,txt])=>`<div class="event"><time>+${tf(at)}</time><div class="row">${icon(ic,'accent')}${txt}</div></div>`).join('')}</div></section>
   <section class="card pane stack">${titleblock()}${reasoning()}${facts()}${kv('Light requests',s.writes)}<p>The clock advances only when stepped. If a clear observation arrives exactly at the off deadline, it cancels the transition.</p>
-   <div class="tools">${timeControls()}</div>
   </section></div>`
 }
 function render(){
  const active=document.activeElement
  const id=active?.dataset?.act,ck=active?.dataset?.check
+ const clockFocus=active?.closest('.time')||id==='compare-timing'
  const previous=shell.dataset.page
  const view={room,lights,sensors,services,setup,history}[s.page]
  shell.innerHTML=`<header class="bar"><div class="pair"><div class="brand">${BRAND}LumenSight</div>
@@ -839,12 +951,13 @@ function render(){
  </main></div>`
  shell.dataset.page=s.page
  if(previous&&previous!==s.page){window.scrollTo(0,0);shell.querySelector('h1').focus({preventScroll:true})}
+ else if((id==='try-block'||id==='try-frames')&&s.edge&&s.hold)showTiming()
  else{
   const next=id?shell.querySelector('[data-act="'+id+'"]'):ck?shell.querySelector('[data-check="'+ck+'"]'):document.getElementById(active?.id)
   const fallback=id==='undo'?'redo':id==='redo'?'undo':
-   id==='advance-deadline'||id==='cancel-deadline'?'tick-500':s.page==='setup'?(s.step===5?'shadow-study':'next'):'pin'
+   clockFocus?'tick-500':s.page==='setup'?(s.step===5?'shadow-study':'next'):'pin'
   if(next&&!next.disabled)next.focus({preventScroll:true})
-  else if(id||ck||next?.disabled)shell.querySelector('[data-act="'+fallback+'"]')?.focus({preventScroll:true})
+  else if(id||ck||clockFocus||next?.disabled)shell.querySelector('[data-act="'+fallback+'"]')?.focus({preventScroll:true})
  }
 }
 shell.addEventListener('click',e=>{
@@ -880,18 +993,20 @@ function moveSlider(input){
   shell.querySelector('[data-act="undo"]').disabled=false
   shell.querySelector('[data-act="redo"]').disabled=true
  }
+ // The clock and trial outcomes stay the same until a decision changes.
+ const previousLog=s.log
  s[id]=input.valueAsNumber
  input.setAttribute('aria-valuetext',metric(s[id]/100))
  shell.querySelector('#out-'+id).value=metric(s[id]/100)
  document.getElementById('examples').selectedIndex=exampleIndex()+1
- decide()
+ decide(s,log)
  // Keep both the range and the artwork container alive during pointer capture.
  shell.querySelector('.art').innerHTML=s.view==='plan'?plan():section()
  const r=ray()
  shell.querySelector('.maphead .tag').outerHTML=tag(sightStatus(r),r.visible?'accent':'warn')
  shell.querySelector('.figcap').outerHTML=legend(r)
  shell.querySelector('.info').outerHTML=inspector()
- shell.querySelector('.time').outerHTML=timebar()
+ if(s.log!==previousLog)shell.querySelector('.time').outerHTML=timebar()
  if(pinned)shell.querySelector('.comparison').outerHTML=comparison()
 }
 shell.addEventListener('input',e=>{

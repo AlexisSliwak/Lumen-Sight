@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import type {Action, HomeLiveConnectionState, RuntimeSnapshot, StudioSnapshot, StudioState, WorkspacePage} from './contracts';
 import {liveGroups, matchWords} from '../../shared/live-status';
+import {occupancyCorrectionProblem} from '../../shared/occupancy';
 import {ApplicationPanel, StudioNotice, UpdateBanner, useSettings} from './application-panel';
 import {Atelier} from './atelier';
 import {Dialog, FilterInput, message, ReviewForm, type Review} from './forms';
@@ -36,11 +37,13 @@ const inventories = new Set(['homes','lights','cameras','occupancy','sessions','
 const controller = nav('edge','Controller');
 const live = nav('live', 'Live status');
 const allReadings = {issues: false, query: ''};
+const allItems = {find: '', overridesOnly: false};
 const accountPages = new Set(['device','deviceComplete','resetSession','register','restartEnrollment','identity','sessions','reviewDeletion','inviteOwner','acceptInvite',
   'exportAccount','revokeSession','deleteAccount','prepareReplacement','confirmReplacement','cancelReplacement','checkReplacement']);
 const revisionActions = new Set(['active','shadow','classify','assign','on','off','auto','cloud-on','cloud-off','remove',
-  'connect','calibrate','pair','release','pause','restore','clear']);
-const fixtureActions = new Set(['on','off','auto','assign','classify']);
+  'connect','calibrate','pair','release','pause','restore','clear','reconcile']);
+const modeActions = new Set(['on','off','auto']);
+const fixtureActions = new Set([...modeActions,'assign','classify']);
 const backToRoom = new Set([...fixtureActions,'model','active','shadow']);
 
 function parentSection(screen: string): Action | undefined {
@@ -48,7 +51,7 @@ function parentSection(screen: string): Action | undefined {
   if (fixtureActions.has(screen) || ['fixture','candidates','add'].includes(screen)) return nav('lights','Lights');
   if (['discover','connect','calibrate','remove','cloud-on','cloud-off'].includes(screen)) return nav('cameras','Cameras');
   if (['phones','revokePhone','pair','phone','bind','ha','release'].includes(screen)) return controller;
-  if (screen === 'clear') return nav('occupancy','Occupancy');
+  if (screen === 'clear' || screen === 'reconcile') return nav('occupancy','Occupancy');
   if (screen === 'exportSnapshot') return live;
   return undefined;
 }
@@ -156,12 +159,13 @@ function LiveStatus({page, snapshot, connection, act, filters, change, openZone}
   </section>;
 }
 
-function Workspace({page, screen, act, snapshot, focused, showAll}: {
-  focused: string; showAll: () => void;
+function Workspace({page, screen, act, snapshot, focused, showAll, filters, change, inspect}: {
+  focused: string; showAll: () => void; inspect: (id: string) => void;
+  filters: typeof allItems; change: (filters: typeof allItems) => void;
   page: WorkspacePage; screen: string; act: Act; snapshot: RuntimeSnapshot | undefined;
 }) {
-  const [find, filter] = useState('');
-  const [overridesOnly, limit] = useState(false);
+  // A link from Live status or a readiness check always reveals its exact target.
+  const {find, overridesOnly} = focused ? allItems : filters;
   const query = find.trim();
   // Filter the reviewed inventory, never a newer live snapshot with different controls.
   const overrides = useMemo(() => screen === 'lights' ?
@@ -176,18 +180,20 @@ function Workspace({page, screen, act, snapshot, focused, showAll}: {
   const owner = page.role === 'owner';
   const setup: Action = {key: 'setupEdge', label: 'Set up this computer', fields: [
     {key:'endpoint',label:'Local HTTPS address',initial:'https://127.0.0.1:7341'},
-    {key:'code',label:'One-time edge code',kind:'secret', ...(screen === 'pair' && page.description ?
+    {key:'code',label:'One-time edge code',kind:'secret', ...(page.pairingFor === 'controller' && page.description ?
       {initial:page.description.split('\n')[0] ?? ''} : {})},
   ]};
   const accountPage = screen === 'account' && !page.signedIn;
   const empty = !rows.length && !focused && !query && !overridesOnly && ['homes','cameras','occupancy','lights'].includes(screen);
   const fallback = parentSection(screen) ??
     (page.home ? nav('overview','Overview') : page.signedIn ? nav('homes','Properties') : welcome);
-  const detailPage = !pages.has(screen);
+  const refreshesCount = (screen === 'clear' || screen === 'reconcile') && page.actions?.some(a => a.key === 'occupancy');
+  const detailPage = !pages.has(screen) && !refreshesCount;
   // These service pages also include a plain back action for the native editor.
   const hasBackAction = fixtureActions.has(screen) || ['phones','add','connect','exportSnapshot'].includes(screen);
   const actions = hasBackAction ? page.actions?.filter(item => item.key !== fallback.key) : page.actions;
-  const sensitive = ['device','register','restartEnrollment','prepareReplacement','pair','phone','inviteOwner'].includes(screen);
+  const fixture = screen === 'fixture' ? page.actions?.find(a => fixtureActions.has(a.key))?.target : undefined;
+  const sensitive = page.pairingFor || ['device','register','restartEnrollment','prepareReplacement','inviteOwner'].includes(screen);
   const compact = !['edge','tools','account','fixture'].includes(screen) && (actions?.length ?? 0) <= 2;
   const body = <>
     {page.description && <p className={sensitive ? 'sensitive' : 'description'}>{page.description}</p>}
@@ -219,29 +225,40 @@ function Workspace({page, screen, act, snapshot, focused, showAll}: {
       {page.healthy !== undefined && <div className="row">{page.healthy ? <CheckCircle2 className="mint"/> : <CircleAlert className="amber"/>}
         {page.healthy ? 'Installation looks healthy' : 'Review these checks'}</div>}
       {body}
-      {screen === 'pair' && owner && <Buttons act={act} items={[setup]} primary/>}
-      {screen === 'fixture' && <small>Actions use the configuration reviewed here. Reopen this fixture after a conflict.</small>}
+      {page.pairingFor === 'controller' && owner && <Buttons act={act} items={[setup]} primary/>}
+      {fixture && <div className="row wrap">
+        <small>Refresh after a conflict to review the latest configuration.</small>
+        <button className="plain" onClick={() => act({key:'fixture', label:'Refresh fixture', target:fixture})}>
+          <RefreshCw size={14}/> Refresh fixture
+        </button>
+      </div>}
     </div>)}
     {accountPage && <button className="plain" onClick={() => act(services)}>Manage hosting and services <ArrowRight size={16}/></button>}
     {focused && <div className="row wrap">
       <small>{rows.length ? 'Selected item' : 'This item is no longer listed.'}</small>
-      <button className="plain" onClick={showAll}>Show all</button>
+      {(filters.find || filters.overridesOnly) && <button className="plain" onClick={showAll}>Return to filtered list</button>}
+      <button className="plain" onClick={() => {change(allItems); showAll();}}>Show all</button>
       <Buttons act={act} items={[live]}/>
     </div>}
     {!focused && inventories.has(screen) && (!!page.rows?.length || find || overridesOnly) && <div className="row wrap">
-      <FilterInput label="Filter list" value={find} change={filter} placeholder={`Filter ${page.title.toLowerCase()}`}/>
-      {screen === 'lights' && <button className="ghost" aria-pressed={overridesOnly} onClick={() => limit(!overridesOnly)}>
+      <FilterInput label="Filter list" value={find} change={find => change({...filters, find})} placeholder={`Filter ${page.title.toLowerCase()}`}/>
+      {screen === 'lights' && <button className="ghost" aria-pressed={overridesOnly} onClick={() => change({...filters, overridesOnly:!overridesOnly})}>
         {overridesOnly ? 'Show all' : 'Overrides only'} · {overrides.length}
       </button>}
       <small role="status">{rows.length} of {page.rows?.length ?? 0}</small>
     </div>}
-    {(query || overridesOnly) && !rows.length && <p role="status">
-      {query ? 'No matching items.' : 'No overrides in this list.'}
-    </p>}
+    {(query || overridesOnly) && !rows.length && <div className="row wrap">
+      <p role="status">{query ? 'No matching items.' : 'No overrides in this list.'}</p>
+      <button className="plain" onClick={() => change(allItems)}>Clear filters</button>
+    </div>}
     {rows.length > 0 && <div className="list">
       {rows.map((row,i) => <article key={row.id ?? row.actions?.[0]?.target ?? i} className="line">
         <div className="symbol">{icon(screen,19)}</div>
-        <div className="grow"><h3>{row.title}</h3>{row.detail && <p>{row.detail}</p>}</div>
+        <div className="grow"><h3>{row.title}</h3>{row.detail && <p>{row.detail}</p>}
+          {screen === 'lights' && row.id && snapshot && <button className="plain" onClick={() => row.id && inspect(row.id)}>
+            View in Overview <ArrowRight size={14}/>
+          </button>}
+        </div>
         <Buttons act={act} items={row.actions}/>
       </article>)}
     </div>}
@@ -334,10 +351,13 @@ function CommandMenu({items, page, snapshot, close, go}: {
 function App() {
   const [state, set] = useState<StudioState>();
   const [screen, show] = useState('start');
-  const [review, ask] = useState<Review & {edgeId: string | null | undefined; activationCurrent: (() => boolean) | undefined}>();
+  const [review, ask] = useState<Review & {
+    role: WorkspacePage['role']; edgeId: string | null | undefined; activationCurrent: (() => boolean) | undefined;
+  }>();
   const [palette, search] = useState(false);
   const [rowId, focusRow] = useState('');
   const [liveFilters, filterLive] = useState(allReadings);
+  const [lists, filterList] = useState<Record<string, typeof allItems>>({});
   const [selection, selectObject] = useState<RoomSelection>();
   const settings = useSettings();
   const serviceDesk = useServiceDesk();
@@ -373,7 +393,10 @@ function App() {
       if (destination.action.key !== 'overview' || !signed || !home || snapshot?.homeId !== home) return act(destination.action);
     } else {
       const {kind, id} = destination;
-      const stale = () => fail('This item changed. Refresh the property and search again.');
+      const stale = () => {
+        fail('This item changed. Refresh the property and search again.');
+        view.current?.scrollTo({top:0});
+      };
       if (!signed || !home || home !== destination.home || home !== snapshot?.homeId) return stale();
       if (kind === 'camera' || kind === 'section') {
         return act({key:kind === 'camera' ? 'cameras' : 'occupancy', label:'Open search result', target:id});
@@ -392,7 +415,10 @@ function App() {
     fail(''); inform(''); offerRetry(undefined); search(false);
     if (action.fields?.length || action.confirm) {
       const inventory = screen === 'fixture' || screen === 'cameras' || screen === 'occupancy';
-      ask({action, home, activationCurrent, edgeId:snapshot?.edge.id, worldRevision:action.countReview?.worldRevision ?? snapshot?.worldRevision,
+      const fixture = modeActions.has(action.key)
+        ? snapshot?.lights.find(light => light.homeId === home && light.id === action.target) : undefined;
+      ask({action, home, activationCurrent, fixture, role:snapshot?.home.role, edgeId:snapshot?.edge.id,
+        worldRevision:action.countReview?.worldRevision ?? snapshot?.worldRevision,
         revision: revisionActions.has(action.key) ? (inventory ? page?.revision : snapshot?.configRevision ?? page?.revision) : undefined});
       return;
     }
@@ -411,6 +437,21 @@ function App() {
       if (review?.revision !== undefined && snapshot && snapshot.configRevision !== review.revision) {
         throw new Error('Configuration changed while reviewing. Reopen this view before continuing.');
       }
+      // A manual or external override can change without a new configuration revision.
+      if (modeActions.has(key)) {
+        const fixture = snapshot?.lights.find(light => light.homeId === home && light.id === target);
+        if (!signed || !home || snapshot?.homeId !== home || localPause !== null ||
+            (!owner && page?.role !== 'manager') || snapshot.home.role !== page?.role ||
+            !fixture?.entityId || !review?.fixture || snapshot.home.role !== review.role ||
+            fixture.entityId !== review.fixture.entityId || fixture.managed !== review.fixture.managed ||
+            fixture.overrideMode !== review.fixture.overrideMode) {
+          throw new Error('Fixture controls changed. Close this dialog and review the light again.');
+        }
+        fields.reviewedEntityId = review.fixture.entityId;
+        fields.reviewedMode = review.fixture.overrideMode;
+        fields.reviewedManaged = String(review.fixture.managed);
+        fields.reviewedRole = review.role;
+      }
       if (key === 'active') {
         if (!signed || !owner || !home || snapshot?.homeId !== home || snapshot.home.role !== 'owner' ||
             connection !== 'live' || localPause !== null || !review?.activationCurrent?.() ||
@@ -420,11 +461,12 @@ function App() {
         fields.reviewedWorldRevision = String(review.worldRevision);
         fields.reviewedEdgeId = review.edgeId;
       }
-      if (key === 'clear') {
+      if (key === 'clear' || key === 'reconcile') {
         const section = snapshot?.occupancy.find(s => s.homeId === home && s.sectionId === target);
         if (!signed || !home || snapshot?.homeId !== home || (!owner && page?.role !== 'manager') || snapshot.home.role !== page?.role ||
             !review || review.worldRevision !== snapshot.worldRevision || review.edgeId !== snapshot.edge.id ||
-            !section || !action.countReview || section.count !== action.countReview.count) {
+            !section || !action.countReview || section.count !== action.countReview.count ||
+            occupancyCorrectionProblem(section.coverage, section.inferredOccupancyEnabled)) {
           throw new Error('Refresh Occupancy and review the current section and count again.');
         }
         fields.reviewedWorldRevision = String(action.countReview.worldRevision);
@@ -467,17 +509,41 @@ function App() {
           await window.lumen.rebind(home);
           completed = {description: 'Controller verified and reconnected.', retry: nav('overview', 'Retry overview')};
         } else {
-          await window.lumen.setupEdge(home, fields.code ?? '', fields.endpoint ?? '');
+          const code = fields.code ?? '';
+          const initial = action.fields?.find(field => field.key === 'code')?.initial;
+          // The controller normalizes case and outer whitespace when it claims a code.
+          const expiresAtMs = page?.pairingFor === 'controller' && initial?.trim().toUpperCase() === code.trim().toUpperCase()
+            ? page.expiresAtMs ?? 0 : undefined;
+          if (expiresAtMs !== undefined && (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= Date.now())) {
+            throw new Error('This pairing code expired. Check Controller before requesting a new one.');
+          }
+          await window.lumen.setupEdge(home, code, fields.endpoint ?? '', expiresAtMs);
           completed = {description: 'Controller paired and bound to this computer.', retry: nav('overview', 'Retry overview')};
         }
         if (current.current !== home) return;
         ask(undefined);
-        inform(completed.description);
+        if (key === 'setupEdge') {
+          // Replace the whole code page, including its deadline and actions, before refreshing.
+          const receipt = completed;
+          set(prior => {
+            if (!prior || prior.page.home !== home) return prior;
+            const {homeName, endpoint, signedIn, navigation, role, revision} = prior.page;
+            return {...prior, page: {title: 'Controller setup complete', ...receipt,
+              home, homeName, endpoint, signedIn, navigation, role, revision}};
+          });
+          show('bind');
+          focusRow('');
+          view.current?.scrollTo({top: 0});
+        } else inform(completed.description);
+      } else if (screen === 'bind' && key === 'overview' && page?.retry?.key === key && page.description) {
+        // An interrupted retry still belongs to the confirmed setup.
+        completed = {description: page.description, retry: page.retry};
       }
       const request = async (name: string, scope: string, selected = '', input: Record<string,string> = {}) => {
         const result = await window.lumen.request({key:name, home:scope, target:selected, fields:input});
         if (scope && current.current !== scope) return undefined;
-        if (result.page.home !== current.current) {
+        if (result.page.home !== current.current || result.page.signedIn !== signed || result.page.endpoint !== page?.endpoint) {
+          filterList({});
           filterLive(allReadings);
           selectObject(undefined);
         }
@@ -500,11 +566,14 @@ function App() {
       if (!result) return;
       let next = key;
       const login = key === 'login' || key === 'verify' || key === 'deviceComplete';
-      if (login || backToRoom.has(key) || key === 'add') {
+      if (login || backToRoom.has(key)) {
         // The receipt unmounts Room. Keep the accepted target even when the
         // operator used Lights or the default fixture without selecting it.
         if (fixtureActions.has(key) && target && home && result.page.home === home) {
-          selectObject(prior => prior?.fixture === target ? prior : {fixture: target, zone: ''});
+          selectObject(prior => {
+            if (prior?.fixture === target && (key !== 'assign' || !prior.zone || fields['zone/' + prior.zone] === 'Yes')) return prior;
+            return {fixture: target, zone: ''};
+          });
         }
         // Retire the form before refreshing so a retry never replays the action.
         set(result);
@@ -522,18 +591,21 @@ function App() {
       else if (key === 'logout' || key === 'server') next = 'account';
       if (!result) return;
       focusRow(key === 'cameras' || key === 'occupancy' || key === 'lights' ? target : '');
-      if (next !== 'overview') selectObject(undefined);
       set(result);
       show(next);
       ask(undefined);
+      if (key === 'setupEdge' && completed) inform(completed.description);
       if (key === 'create') inform('New property created. No devices have been added.');
       if (key === 'model') inform('Opening the property in the model editor.');
-      if (['on','off','auto'].includes(key)) inform('Control request accepted. Check the reported state for confirmation.');
+      if (modeActions.has(key)) inform('Control request accepted. Check the reported state for confirmation.');
       view.current?.scrollTo({top:0});
     } catch (err) {
       if (home && current.current !== home) return;
-      if (completed) offerRetry(completed.retry);
-      fail(completed ? completed.description + ' ' + message(err) : message(err));
+      if (completed) {
+        offerRetry(completed.retry);
+        const detail = key === 'setupEdge' || key === 'overview' ? 'Overview refresh failed.' : completed.description;
+        fail(detail + ' ' + message(err));
+      } else fail(message(err));
       if (!review || completed) view.current?.scrollTo({top: 0});
     } finally { lock.current = false; working(false); }
   }
@@ -544,7 +616,10 @@ function App() {
     const discardSetup = () => {
       set(prior => {
         if (!prior || prior.page.expiresAtMs !== until) return prior;
-        const {expiresAtMs: _expired, ...cleared} = prior.page;
+        const {expiresAtMs: _expired, pairingFor, ...cleared} = prior.page;
+        if (pairingFor) return {...prior, page: {...cleared, title: 'Pairing code closed',
+          description: 'Check Controller before requesting a new code. Closing this view leaves existing pairings in place.',
+          actions: []}};
         return {...prior, page: {...cleared, title: 'Replacement setup closed',
           description: 'The private key and codes are no longer displayed. Wait for any pending confirmation before starting again.',
           actions: [nav('identity', 'Account details')]}};
@@ -552,10 +627,11 @@ function App() {
       ask(undefined);
     };
     // Some local views share the last workspace response. Drop the setup when leaving it.
-    if (screen !== 'prepareReplacement') {discardSetup(); return;}
+    const setupScreen = page?.pairingFor === 'controller' ? 'pair' : page?.pairingFor === 'phone' ? 'phone' : 'prepareReplacement';
+    if (screen !== setupScreen) {discardSetup(); return;}
     const timeout = setTimeout(discardSetup, Math.max(0, Math.min(until - Date.now(), 10 * 60_000)));
     return () => clearTimeout(timeout);
-  }, [page?.expiresAtMs, screen]);
+  }, [page?.expiresAtMs, page?.pairingFor, screen]);
 
   useEffect(() => {
     const unsubscribe = window.lumen.watch(feed => {
@@ -566,7 +642,7 @@ function App() {
         if (!feed.page.signedIn) serviceDesk.clear();
         set(prior => prior && {version: prior.version, page: feed.page, connection: 'stopped'});
         fail(''); inform(''); offerRetry(undefined); focusRow(''); selectObject(undefined);
-        search(false); ask(undefined); filterLive(allReadings); show('failure');
+        search(false); ask(undefined); filterLive(allReadings); filterList({}); show('failure');
         view.current?.scrollTo({top: 0});
         return;
       }
@@ -581,6 +657,7 @@ function App() {
     const listener = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.isComposing || e.defaultPrevented || busy) return;
       if (e.key.toLowerCase() === 'k' && !review) {
+        if (!palette && document.querySelector('dialog[open]')) return;
         e.preventDefault();
         search(open=>!open);
       } else if (e.key.toLowerCase() === 'f') {
@@ -595,7 +672,7 @@ function App() {
     };
     window.addEventListener('keydown',listener);
     return () => window.removeEventListener('keydown',listener);
-  }, [review, busy]);
+  }, [review, palette, busy]);
 
   const rooms = (page?.navigation ?? []).filter(a => !['account','tools'].includes(a.key));
   const navItems = signed ? rooms.map(item => item.key === 'edge' ? controller : item) : [welcome];
@@ -620,7 +697,9 @@ function App() {
   else if (snapshot && screen === 'overview') content = <Room key={home} selection={selection} selectObject={selectObject}
     snapshot={snapshot} connection={connection}
     localPause={localPause} act={act} initialElevation={settings.state.value.elevation} saveElevation={elevation => settings.change({elevation})}/>;
-  else if (page) content = <Workspace key={screen + '/' + rowId} focused={rowId} showAll={() => focusRow('')} page={page} screen={screen} act={act} snapshot={snapshot}/>;
+  else if (page) content = <Workspace key={screen + '/' + rowId} focused={rowId} showAll={() => focusRow('')}
+    filters={lists[screen] ?? allItems} change={filters => filterList(prior => ({...prior, [screen]:filters}))}
+    inspect={id => navigate({kind:'light', home, id})} page={page} screen={screen} act={act} snapshot={snapshot}/>;
   return <div className={collapsed ? 'shell condensed' : 'shell'}>
     <header>
       <div className="logo"><img src="mark.svg" alt="" width="32" height="32"/>LumenSight</div>

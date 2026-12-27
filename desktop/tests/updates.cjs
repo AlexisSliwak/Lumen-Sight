@@ -54,8 +54,14 @@ async function preferences({evaluate, until, visible, click, screenshot, setting
   savePreferences(directory, initial.value, {automaticDownloads:false, askForUpdates:true});
   win.emit('focus');
   await visible('.approval-reminder button:enabled');
+  await require('./setting-review.cjs')({evaluate, until, visible, click, screenshot, settings, read, search, key, focused,
+    profile, win, directory});
   await click('.approval-reminder button');
   await until(async () => !(await read()).askForUpdates, 'decline checks in Application');
+  await search('automatic checks');
+  await until(() => evaluate('document.querySelector("#setting-results [role=option]")?.innerText.includes("Off")'),
+    'explicitly declined checks');
+  await key('Escape');
   assert.deepEqual((await read()).value, initial.value);
   assert.equal((await read()).automaticDownloads, false);
   const saved = join(profile, 'preferences-preview.json');
@@ -172,6 +178,17 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     // Withdrawing background permission must leave an explicit transfer alone.
     await settings('change', {automaticChecks: true});
     await settings('allowDownloads');
+    await settings('change', {elevation:true});
+    await click('[data-setting="Compare with defaults"] summary');
+    await click('[aria-label="Review Automatic downloads"]');
+    await until(() => evaluate('document.activeElement.matches(\'[aria-label="Automatic downloads"]\')'),
+      'review download permission without changing it');
+    await click('[aria-label="Restore Room view to Plan"]:enabled');
+    await until(async () => !(await read()).value.elevation, 'restore a preference during a manual transfer');
+    const permissions = await read();
+    assert.equal(permissions.value.automaticChecks, true);
+    assert.equal(permissions.automaticDownloads, true);
+    await click('[data-setting="Compare with defaults"] summary');
     await settings('stopDownloads');
     await settings('change', {automaticChecks: false});
     assert.equal(transfers[0].aborted, false, 'a manual installer download has its own cancel control');

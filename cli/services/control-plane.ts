@@ -43,7 +43,7 @@ const API_PREFIX = '/api/v2';
 const unconfirmedLogout = ' Server sign-out was not confirmed. Check Active sessions in Account details.';
 
 type SignedInSession = CliSession & {readonly tokens: AuthTokens};
-export type CountReview = {readonly worldRevision: number; readonly count: number};
+export type CountReview = {readonly worldRevision: number; readonly count: number; readonly edgeId?: string | null};
 type CountReceipt = OccupancyReconciliationReceipt & {readonly cleanupWarning?: string};
 
 // Compare the actual profile under the file lock, even if another window
@@ -167,6 +167,12 @@ export interface LightCandidateResult {
   readonly edgeEndpoint: string;
 }
 
+interface FixtureSelection {
+  readonly edgeId: string;
+  readonly configRevision: number;
+  readonly candidate: HomeAssistantLightCandidate;
+}
+
 export interface HomeAssistantConnectionStatus {
   readonly configured: boolean;
   readonly connected: boolean;
@@ -278,6 +284,7 @@ export interface ManagedHomeClient {
       readonly displayName: string;
     },
     homeId?: string,
+    selection?: FixtureSelection,
   ): Promise<LightRuntimeState>;
   assignLight(
     lightId: string,
@@ -298,14 +305,16 @@ export interface ManagedHomeClient {
     mode: Extract<LightOverrideMode, 'forced_on' | 'forced_off'>,
     homeId?: string,
     reviewedRevision?: number,
+    reviewedMode?: LightOverrideMode,
   ): Promise<LightRuntimeState>;
-  resumeAuto(lightId: string, homeId?: string, reviewedRevision?: number): Promise<LightRuntimeState>;
+  resumeAuto(lightId: string, homeId?: string, reviewedRevision?: number, reviewedMode?: LightOverrideMode): Promise<LightRuntimeState>;
   listOccupancy(homeId?: string): Promise<readonly SectionOccupancy[]>;
   clearOccupancy(
     sectionId: string,
     homeId?: string,
     review?: CountReview,
   ): Promise<CountReceipt>;
+  reconcileOccupancy(sectionId: string, count: number, homeId: string, review: CountReview): Promise<CountReceipt>;
 }
 
 interface RequestOptions {
@@ -413,6 +422,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
   } | undefined;
   #sessionChanges: Promise<void> = Promise.resolve();
   #authGeneration = 0;
+  #propertyLogin: LoginIdentity | undefined;
   readonly #deviceRequests = new WeakMap<DeviceAuthorization, LoginIdentity>();
   #replacement: {id: string; authGeneration: string | undefined} | undefined;
   #deletedSession: Pick<CliSession, 'endpoint' | 'authGeneration'> | undefined;
@@ -461,6 +471,15 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
 
   async #session(): Promise<CliSession> {
     return this.#forEndpoint(await this.#storedSession());
+  }
+
+  // A second window can change the shared login without changing home ID or role.
+  async #propertySession(loaded?: CliSession): Promise<CliSession> {
+    const session = loaded ?? await this.#session();
+    if (this.#propertyLogin && !sameLogin(loginIdentity(session), this.#propertyLogin)) {
+      throw new ControlPlaneError(401, 'session_changed', 'The sign-in changed. Reopen the property and review it again.');
+    }
+    return session;
   }
 
   #updateSession(update: (session: CliSession) => CliSession, resetCorruptMetadata = false) {
@@ -567,7 +586,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     // Public auth calls carry their own proof. Session identity is checked by
     // login/refresh publication, without reopening the OS provider on each poll.
     let session: CliSession = authenticated
-      ? reservedSession ?? await this.#session()
+      ? reservedSession ?? await (path.startsWith('/homes/') ? this.#propertySession() : this.#session())
       : {endpoint: this.endpoint};
     if (expectedSession) assertSessionIdentity(session, expectedSession);
     if (authenticated && session.tokens && tokensExpired(session.tokens)) {
@@ -722,7 +741,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     homeId: string,
     session?: CliSession,
   ): Promise<LocalEdgeSessionBinding> {
-    const binding = (session ?? await this.#session()).localEdges?.[homeId];
+    const binding = (await this.#propertySession(session)).localEdges?.[homeId];
     if (!binding) {
       throw new ControlPlaneError(
         428,
@@ -955,6 +974,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         // Local controller capabilities and pending actions belong to the original sign-in.
         return {endpoint: this.endpoint, authGeneration: randomUUID(), tokens};
       });
+      this.#propertyLogin = undefined;
     } catch (error) {
       // The server has consumed the browser code or second factor.
       const revoked = await this.#revokeToken(tokens.accessToken).then(result => result.confirmed, () => false);
@@ -1168,20 +1188,22 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
 
   async #postWithReceipt<Payload, Receipt>(
     path: string, body: unknown, read: (response: Payload, key: string) => Receipt,
-    reservation?: 'section' | {
+    reservation?: {sectionPath: string; review: CountReview} | {
       propertyIntent: readonly [string | null, string];
       selectedHome: (receipt: Receipt) => string;
     },
     withCleanupWarning?: (receipt: Receipt) => Receipt,
   ): Promise<Receipt> {
-    const creation = typeof reservation === 'object' ? reservation : undefined;
+    const creation = reservation && 'propertyIntent' in reservation ? reservation : undefined;
+    const section = reservation && 'sectionPath' in reservation ? reservation : undefined;
     const bucket = creation ? 'pendingHomeCreations'
-      : reservation === 'section' ? 'pendingCountReviews' : 'pendingMutations';
-    const starting = await this.#session();
+      : section ? 'pendingCountReviews' : 'pendingMutations';
+    const starting = section ? await this.#propertySession() : await this.#session();
     if (!starting.tokens) throw new ControlPlaneError(401, 'signed_out', 'Sign in to LumenSight first.');
-    // Scope reviewed counts by account, home and section. Keep legacy requests retryable.
-    const scope = reservation === 'section'
-      ? createHash('sha256').update(JSON.stringify([starting.authGeneration, path])).digest('hex') : '';
+    // Clear and correction supersede one another. Keep the existing scope of saved clear reviews.
+    const scope = section
+      ? createHash('sha256').update(JSON.stringify([starting.authGeneration, section.sectionPath + '/clear'])).digest('hex') : '';
+    const writer = section?.review.edgeId;
     const intent = scope + createHash('sha256').update(JSON.stringify(
       creation?.propertyIntent ?? [starting.authGeneration, path, body])).digest('hex');
     // Reserve under the cross-process session lock before any network I/O.
@@ -1195,6 +1217,12 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         throw new Error(creation
           ? 'Too many unresolved property requests. Retry one of the original names first.'
           : 'Too many unconfirmed requests. Retry a previous correction or invitation first.');
+      }
+      // Clear-only callers without a writer keep their independent legacy reviews.
+      // When a newer choice intervened, returning to an earlier one needs a fresh ID.
+      if (section && pending[intent] && (writer || path.endsWith('/reconcile'))) {
+        const latest = Object.keys(pending).findLast(candidate => candidate.startsWith(scope));
+        if (latest !== intent) delete pending[intent];
       }
       pending[intent] ??= randomUUID();
       return {...current, [bucket]: pending};
@@ -1228,6 +1256,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     }
     try {
       await finish(true, creation?.selectedHome(receipt));
+      if (creation) this.#propertyLogin = loginIdentity(starting);
     } catch (error) {
       if (!withCleanupWarning || error instanceof ControlPlaneError) throw error;
       // Cleanup can fail before the locked identity check. Never expose the
@@ -1267,11 +1296,12 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
 
   async selectHome(homeId: string): Promise<HomeSummary> {
     const startingSession = await this.#session();
-    const home = await this.#request<HomeSummary>(`/homes/${homeId}`);
+    const home = await this.#request<HomeSummary>(`/homes/${homeId}`, {}, startingSession, startingSession);
     await this.#updateSession((session) => {
       assertSessionIdentity(session, startingSession);
       return {...session, selectedHomeId: home.id};
     });
+    this.#propertyLogin = loginIdentity(startingSession);
     return home;
   }
 
@@ -1318,7 +1348,7 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       homeId,
       initialSnapshot,
       accessToken: async (forceRefresh) => {
-        let session = await this.#session();
+        let session = await this.#propertySession();
         if (!session.tokens) {
           throw new ControlPlaneError(
             401,
@@ -1932,13 +1962,14 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
       readonly displayName: string;
     },
     homeId?: string,
+    selection?: FixtureSelection,
   ): Promise<LightRuntimeState> {
     const id = await this.selectedHome(homeId);
-    const candidates = await this.lightCandidates(id);
-    const candidate = candidates.lights.find(
-      (value) => value.entityId === input.entityId,
-    );
-    if (!candidate) {
+    // A second picker read can silently substitute a replacement controller's
+    // attestation for the same entity ID. Keep the exact selection from the UI.
+    const candidate = selection ? selection.candidate
+      : (await this.lightCandidates(id)).lights.find(value => value.entityId === input.entityId);
+    if (!candidate || candidate.entityId !== input.entityId) {
       throw new ControlPlaneError(
         404,
         'light_candidate_not_found',
@@ -1951,7 +1982,8 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
         entityId: candidate.entityId,
         displayName: input.displayName || candidate.name,
         candidateAttestation: candidate.selectionAttestation,
-        expectedConfigRevision: await this.#revision(id),
+        expectedConfigRevision: selection?.configRevision ?? await this.#revision(id),
+        ...(selection ? {expectedEdgeId: selection.edgeId} : {}),
       },
       mutation: true,
     });
@@ -1996,11 +2028,13 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     mode: Extract<LightOverrideMode, 'forced_on' | 'forced_off'>,
     homeId?: string,
     reviewedRevision?: number,
+    reviewedMode?: LightOverrideMode,
   ): Promise<LightRuntimeState> {
     const id = await this.selectedHome(homeId);
     return this.#request(`/homes/${id}/lights/${lightId}/set`, {
       method: 'POST',
-      body: {mode, expectedConfigRevision: reviewedRevision ?? await this.#revision(id)},
+      body: {mode, expectedConfigRevision: reviewedRevision ?? await this.#revision(id),
+        ...(reviewedMode ? {expectedOverrideMode: reviewedMode} : {})},
       mutation: true,
     });
   }
@@ -2009,11 +2043,13 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     lightId: string,
     homeId?: string,
     reviewedRevision?: number,
+    reviewedMode?: LightOverrideMode,
   ): Promise<LightRuntimeState> {
     const id = await this.selectedHome(homeId);
     return this.#request(`/homes/${id}/lights/${lightId}/resume-auto`, {
       method: 'POST',
-      body: {expectedConfigRevision: reviewedRevision ?? await this.#revision(id)},
+      body: {expectedConfigRevision: reviewedRevision ?? await this.#revision(id),
+        ...(reviewedMode ? {expectedOverrideMode: reviewedMode} : {})},
       mutation: true,
     });
   }
@@ -2027,15 +2063,29 @@ export class HttpControlPlaneClient implements ManagedHomeClient {
     )).sections;
   }
 
-  async clearOccupancy(
+  clearOccupancy(
     sectionId: string,
     homeId?: string,
     review?: CountReview,
   ): Promise<CountReceipt> {
+    return this.#queueCount(sectionId, 0, homeId, review);
+  }
+
+  async reconcileOccupancy(sectionId: string, count: number, homeId: string, review: CountReview): Promise<CountReceipt> {
+    if (!Number.isSafeInteger(count) || count < 0 || count > 10_000) {
+      throw new Error('Enter a whole number from 0 to 10000.');
+    }
+    return this.#queueCount(sectionId, count, homeId, review);
+  }
+
+  async #queueCount(sectionId: string, count: number, homeId?: string, review?: CountReview): Promise<CountReceipt> {
     const id = await this.selectedHome(homeId);
-    const body = review ? {expectedWorldRevision: review.worldRevision, expectedCount: review.count} : {};
-    return this.#postWithReceipt(`/homes/${id}/occupancy/${encodeURIComponent(sectionId)}/clear`, body,
-      (result, key) => parseOccupancyReceipt(result, id, sectionId, key, 0), review ? 'section' : undefined,
+    const sectionPath = `/homes/${id}/occupancy/${encodeURIComponent(sectionId)}`;
+    const body = {...(count ? {count} : {}),
+      ...(review ? {expectedWorldRevision: review.worldRevision, expectedCount: review.count} : {}),
+      ...(review?.edgeId ? {expectedEdgeId: review.edgeId} : {})};
+    return this.#postWithReceipt(sectionPath + (count ? '/reconcile' : '/clear'), body,
+      (result, key) => parseOccupancyReceipt(result, id, sectionId, key, count), review ? {sectionPath, review} : undefined,
       receipt => ({...receipt, cleanupWarning:
         'Could not clear the local retry key. Unlock secure storage. Repeating this correction may return the same receipt.'}));
   }

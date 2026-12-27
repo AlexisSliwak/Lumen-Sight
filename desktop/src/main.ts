@@ -6,6 +6,7 @@ import {dirname, join} from 'node:path';
 import {clearPlacements, loadPlacement, restorePlacement, savePlacement} from '../../dist/cli/services/studio-settings.js';
 import {feedbackUrl, releasesUrl} from '../../shared/releases';
 import {SettingsDesk} from './settings-desk';
+import {checkPairingExpiry} from './controller-setup';
 import type {Feed, HomeLiveConnectionState, RuntimeSnapshot, StudioReply, StudioSnapshot, StudioState} from './contracts';
 import {ServiceDesk} from './services';
 
@@ -362,10 +363,11 @@ async function start() {
       },
     };
   }
-  handle('edge-setup', async (id, code, url) => {
+  handle('edge-setup', async (id, code, url, expiresAtMs) => {
     const home = string(id);
+    checkPairingExpiry(expiresAtMs);
     const {coordinator, bind} = await controllerOwner(home);
-    await desk.setupEdge(home, coordinator, string(code), string(url), bind);
+    await desk.setupEdge(home, coordinator, string(code), string(url), bind, expiresAtMs);
   });
   handle('edge-rebind', async id => {
     const home = string(id);

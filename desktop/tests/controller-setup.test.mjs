@@ -47,6 +47,36 @@ test('a failed launch leaves recoverable keys without committing an unverified p
   }), /Locked keyring/u);
 });
 
+test('an expired or malformed pairing deadline prevents both staging and launch', async t => {
+  t.mock.method(Date, 'now', () => 1000);
+  const existing = {...vault, HOME: 'home-a', CONTROL: origin, ENDPOINT: endpoint};
+  for (const data of [pending, existing]) {
+    for (const deadline of [999, 1000, 1000.5, NaN, Infinity, '2000', null]) {
+      await assert.rejects(launchController(data, 'home-a', origin, {
+        save: reject, start: reject, bind: reject,
+      }, deadline), /pairing code.*expir/iu);
+    }
+  }
+});
+
+test('the pairing deadline is checked again after saving pending keys, only until launch', async t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const writes = [];
+  await assert.rejects(launchController(pending, 'home-a', origin, {
+    save: async data => { writes.push(data); now++; }, start: reject, bind: reject,
+  }, 1001), /pairing code.*expir/iu);
+  assert.deepEqual(writes, [pending]);
+
+  const steps = [];
+  await launchController(pending, 'home-a', origin, {
+    save: async data => { steps.push(data.HOME ? 'confirmed' : 'pending'); },
+    start: async () => { steps.push('start'); now++; },
+    bind: async () => { steps.push('bind'); },
+  }, 1002);
+  assert.deepEqual(steps, ['pending', 'start', 'bind', 'confirmed']);
+});
+
 test('switching an unfinished setup requires a stopped controller and isolates both property and coordinator', () => {
   for (const status of ['running', 'restarting', 'paused', 'unknown']) {
     assert.throws(() => prepareController(pending, 'home-b', origin, status), /Stop/u);

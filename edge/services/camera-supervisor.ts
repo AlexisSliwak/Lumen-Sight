@@ -7,7 +7,8 @@ import type {PoseInference} from './inference.js';
 import {cameraStreamUri} from './camera-source.js';
 import {FfmpegDecoder, type DecoderOptions} from './rtsp.js';
 import type {SecretStore} from './secret-store.js';
-import {CameraAuthenticationError} from './camera-errors.js';
+import {CameraAuthenticationError, CameraBindingError} from './camera-errors.js';
+import type {CameraIssue} from '../generated/camera-health.js';
 
 export interface CoreObservationFrame {
   readonly homeId: string;
@@ -52,6 +53,7 @@ interface CameraRun {
   failedRevision: number;
   lastDecodedMs: number;
   lastHealthMs: number;
+  failed?: boolean;
 }
 
 interface Contribution {
@@ -156,21 +158,19 @@ export class CameraSupervisor {
     const run: CameraRun = {camera, signal, revision: 0, failedRevision: 0,
       lastDecodedMs: this.#now(), lastHealthMs: 0};
     this.#runs.set(`${camera.homeId}:${camera.id}`, run);
+    // Identify the failing operation without sending exception text to the coordinator.
+    let issue: CameraIssue = 'calibration_missing';
     try {
       if (!this.#currentCamera(run)) return;
-      await this.#options.runtime.updateCameraState(
-        camera.homeId,
-        camera.id,
-        'connecting',
-        undefined,
-        false,
-      );
+      await this.#options.runtime.updateCameraState(camera.homeId, camera.id, 'connecting',
+        {cloudFallbackActive: false});
       const calibration = await this.#options.calibrations.calibration(
         camera.homeId,
         camera.id,
       );
       if (!this.#currentCamera(run)) return;
       if (!calibration) throw new Error('Camera has no confirmed world calibration.');
+      issue = 'stream_failed';
       const streamUri = await cameraStreamUri(camera, this.#options.secrets, signal);
       if (!this.#currentCamera(run)) return;
       const createDecoder = this.#options.decoderFactory ??
@@ -191,6 +191,7 @@ export class CameraSupervisor {
           Date.now() - Math.max(0, this.#now() - run.lastDecodedMs));
         let cloud: EdgeCamera | undefined;
         let detections: readonly PoseDetection[];
+        issue = 'inference_failed';
         try {
           detections = await this.#options.inference.infer(frame);
         } catch (localError) {
@@ -199,46 +200,54 @@ export class CameraSupervisor {
           const inference = this.#options.cloudInference;
           if (!inference || !this.#options.runtime.fallbackCurrent(current)) throw localError;
           cloud = current;
+          // Every fallback supersedes pending local work, even between health writes.
+          run.failedRevision = ++run.revision;
           if (!current.cloudFallbackActive || this.#now() - run.lastHealthMs >= 10_000) {
-            run.failedRevision = ++run.revision;
             run.lastHealthMs = this.#now();
             await this.#options.runtime.updateCameraState(
               camera.homeId,
               camera.id,
               'degraded',
-              'Using owner-approved encrypted cloud inference fallback.',
-              true,
+              {diagnostic: 'Using owner-approved encrypted cloud inference fallback.',
+                cloudFallbackActive: true, healthIssue: issue},
             );
           }
           if (!this.#currentCamera(run)) return;
+          issue = 'cloud_failed';
           try {
             detections = await this.#options.runtime.withCloudConsent(current, signal,
               active => inference.infer(camera.homeId, camera.id, frame, active));
           } catch (error) {
             if (!this.#currentCamera(run)) return;
-            if (!this.#options.runtime.fallbackCurrent(current)) continue;
+            if (!this.#options.runtime.fallbackCurrent(current)) {
+              issue = 'stream_failed';
+              continue;
+            }
             throw error;
           }
         }
         if (!this.#currentCamera(run)) return;
+        issue = 'calibration_missing';
         const latestCalibration = await this.#options.calibrations.calibration(camera.homeId, camera.id);
         const current = this.#currentCamera(run);
         if (!current) return;
         if (!latestCalibration) throw new Error('Camera has no confirmed world calibration.');
+        issue = 'stream_failed';
         if (cloud && !this.#options.runtime.fallbackCurrent(cloud)) continue;
         this.#enqueue(current, frame, detections, latestCalibration, run, cloud);
       }
     } catch (error) {
       if (!this.#currentCamera(run)) return;
       run.failedRevision = ++run.revision;
+      run.failed = true;
+      const auth = error instanceof CameraAuthenticationError;
+      if (error instanceof CameraBindingError) issue = 'source_unbound';
       await this.#options.runtime.updateCameraState(
         camera.homeId,
         camera.id,
-        error instanceof CameraAuthenticationError
-          ? 'auth_error'
-          : 'degraded',
-        error instanceof Error ? error.message : 'Camera processing failed.',
-        false,
+        auth ? 'auth_error' : 'degraded',
+        {diagnostic: error instanceof Error ? error.message : 'Camera processing failed.',
+          cloudFallbackActive: false, healthIssue: auth ? 'authentication_failed' : issue},
       ).catch(() => undefined);
     }
   }
@@ -312,7 +321,7 @@ export class CameraSupervisor {
     this.#lastFlushedEpoch.set(homeId, epoch);
     // Match the decoder's bound and retain recent evidence when the core stalls.
     const dropped = this.#submissions.length >= 3 ? this.#submissions.shift() : undefined;
-    if (dropped) void this.#degrade(dropped, 'Dropped stale frame while the native core was busy.');
+    if (dropped) void this.#degrade(dropped, 'processing_busy', 'Dropped stale frame while the native core was busy.');
     this.#submissions.push(entry);
     void this.#drainSubmissions();
   }
@@ -349,11 +358,11 @@ export class CameraSupervisor {
                 this.#now() - run.lastHealthMs < 10_000)) continue;
             run.lastHealthMs = this.#now();
             await this.#options.runtime.updateCameraState(run.camera.homeId, run.camera.id,
-              'online', 'Local camera processing restored.', false);
+              'online', {diagnostic: 'Local camera processing restored.', cloudFallbackActive: false});
           }
         } catch {
           if (generation !== this.#generation) return;
-          await this.#degrade(entry, 'Native core rejected the camera frame.');
+          await this.#degrade(entry, 'frame_rejected', 'Native core rejected the camera frame.');
         }
       }
     } finally {
@@ -362,11 +371,11 @@ export class CameraSupervisor {
     }
   }
 
-  async #degrade(entry: EpochEntry, diagnostic: string): Promise<void> {
+  async #degrade(entry: EpochEntry, healthIssue: CameraIssue, diagnostic: string): Promise<void> {
     await Promise.allSettled([...entry.runs.values()].map(({run, revision}) => {
       if (!this.#currentCamera(run) || revision < run.failedRevision) return;
       run.failedRevision = revision;
-      return this.#options.runtime.updateCameraState(entry.homeId, run.camera.id, 'degraded', diagnostic);
+      return this.#options.runtime.updateCameraState(entry.homeId, run.camera.id, 'degraded', {healthIssue, diagnostic});
     }));
   }
 
@@ -387,7 +396,7 @@ export class CameraSupervisor {
     if (epoch > (this.#lastFlushedEpoch.get(run.camera.homeId) ?? -1)) return false;
     run.failedRevision = ++run.revision;
     void this.#options.runtime.updateCameraState(run.camera.homeId, run.camera.id,
-      'degraded', 'Rejected late or out-of-order frame.').catch(() => undefined);
+      'degraded', {healthIssue: 'late_frame', diagnostic: 'Rejected late or out-of-order frame.'}).catch(() => undefined);
     return true;
   }
 
@@ -400,12 +409,14 @@ export class CameraSupervisor {
     const epoch = Math.floor(now / this.#epochMs) - 1;
     for (const run of this.#runs.values()) {
       const {camera} = run;
-      if (now - run.lastDecodedMs < Math.max(3_000, 3_000 / camera.sampleFps) ||
+      // A terminated decoder already reported its cause. Keep it until the next attempt.
+      if (run.failed || now - run.lastDecodedMs < Math.max(3_000, 3_000 / camera.sampleFps) ||
           !this.#currentCamera(run)) continue;
       // A decoder may remain open forever without producing another frame.
       this.stopCamera(camera.homeId, camera.id);
       void this.#options.runtime.updateCameraState(camera.homeId, camera.id, 'offline',
-        'Camera stopped delivering frames. Retrying locally.', false).catch(() => undefined);
+        {diagnostic: 'Camera stopped delivering frames. Retrying locally.',
+          cloudFallbackActive: false, healthIssue: 'no_frames'}).catch(() => undefined);
     }
     for (const home of this.#options.runtime.listHomes()) {
       if (this.#options.homeId && home.id !== this.#options.homeId) continue;

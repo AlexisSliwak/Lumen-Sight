@@ -1,5 +1,22 @@
 import type {OccupancyReconciliationReceipt, SectionOccupancy} from './contracts.js';
 
+/** Accept a written headcount, never decimal, exponential or signed input. */
+export function parseOccupancyCount(text: string): number | undefined {
+  const digits = text.trim();
+  if (!/^[0-9]+$/u.test(digits)) return undefined;
+  const count = Number(digits);
+  return count <= 10_000 ? count : undefined;
+}
+
+/** Older reports lack authored coverage and may substitute false for an absent policy. */
+export function occupancyCorrectionProblem(
+  coverage: SectionOccupancy['coverage'], inferred: boolean | undefined,
+): string | undefined {
+  if (coverage === 'covered' || coverage === 'partial') return 'Only blind sections support count corrections.';
+  if (coverage === 'blind' && inferred === false) return 'Count corrections require portal inference in this section.';
+  return undefined;
+}
+
 /** A queue receipt confirms this request only. The controller still owns the observed count. */
 export function parseOccupancyReceipt(
   value: unknown, homeId: string, sectionId: string, requestId: string, requestedCount: number,

@@ -578,6 +578,28 @@ test('historical camera events cannot resend private fields or nested discovery 
   }
 });
 
+test('camera telemetry sends only recognized health codes, never the local decoder message', () => {
+  for (const [healthIssue, expected] of [
+    ['processing_busy', 'processing_busy'], ['rtsp://private-host', ''], ['constructor', ''],
+    ['__proto__', ''], [{source: 'private-source'}, ''], [null, ''], [undefined, ''],
+  ] as const) {
+    const payload = JSON.stringify({...camera, healthIssue, diagnostic: 'private decoder message'});
+    const json = publicEventPayload('camera_state', payload);
+    assert.ok(json && typeof json === 'object');
+    assert.equal('healthIssue' in json ? json.healthIssue : '', expected);
+    const bytes = encodeEdgeRuntimeEvent({id: 3, sequence: 3, homeId: home.id, kind: 'camera_state',
+      payload, createdAt: 3}, 'edge-protobuf', home);
+    const event = decodeEdgeEnvelope(bytes).payload;
+    assert.ok(event?.$case === 'runtimeEvent' && event.value.payload?.$case === 'camera');
+    assert.equal(event.value.payload.value.diagnostic, expected);
+    assert.doesNotMatch(Buffer.from(bytes).toString() + JSON.stringify(json), /private|redacted.invalid/u);
+  }
+  const busy = {...camera, healthIssue: 'processing_busy' as const};
+  const snapshot = decodeEdgeEnvelope(encodeEdgeRuntimeSnapshot({...pausedSnapshot(), cameras: [busy]}));
+  assert.ok(snapshot.payload?.$case === 'runtimeSnapshot');
+  assert.equal(snapshot.payload.value.cameras[0]?.diagnostic, 'processing_busy');
+});
+
 test('fragmented snapshots reassemble as exactly one checksummed envelope for a single cursor', () => {
   const snapshot = {...pausedSnapshot(), cameras: Array.from({length: 1500}, (_, index) => ({
     ...camera, id: 'camera-' + index, name: 'Entryway ' + index,

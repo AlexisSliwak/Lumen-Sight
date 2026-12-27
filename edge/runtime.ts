@@ -511,6 +511,7 @@ export class EdgeRuntime {
         consentRevision: (previous?.consentRevision ?? 0) + Number(consentChanged),
         cloudFallbackActive: calibrated && allowed && local?.cloudFallbackActive === true,
         sampleFps,
+        healthIssue: local ? local.healthIssue ?? null : 'source_unbound',
         ...(local
           ? local.diagnostic ? {diagnostic: local.diagnostic} : {}
           : {diagnostic: 'Authored camera awaits local source credentials.'}),
@@ -931,15 +932,15 @@ export class EdgeRuntime {
     homeId: string,
     cameraId: string,
     state: CameraConnectionState,
-    diagnostic?: string,
-    cloudFallbackActive?: boolean,
+    report: {diagnostic?: string; cloudFallbackActive?: boolean; healthIssue?: EdgeCamera['healthIssue']} = {},
   ): Promise<EdgeCamera> {
     const previous = this.#requiredCamera(homeId, cameraId);
     const camera: EdgeCamera = {
       ...this.#frameTelemetry(previous),
       state,
-      ...(diagnostic ? {diagnostic} : {}),
-      ...(cloudFallbackActive === undefined ? {} : {cloudFallbackActive}),
+      healthIssue: report.healthIssue ?? null,
+      ...(report.diagnostic ? {diagnostic: report.diagnostic} : {}),
+      cloudFallbackActive: report.cloudFallbackActive ?? previous.cloudFallbackActive,
       observedAt: Date.now(),
     };
     this.#store.upsertCamera(camera);
@@ -992,6 +993,7 @@ export class EdgeRuntime {
           eyeCalibrated: Boolean(calibration.vertical),
           sightPolicy: calibration.sightPolicy ?? 'reachable',
           reprojectionErrorPixels,
+          ...(previous.healthIssue === 'calibration_missing' ? {healthIssue: null} : {}),
           diagnostic: `Calibration confirmed (${reprojectionErrorPixels.toFixed(2)} px reprojection error)`,
         };
         this.#store.upsertCalibration(homeId, cameraId, calibration);

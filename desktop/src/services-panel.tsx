@@ -1,10 +1,10 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
-import {Box, Cable, ChevronRight, CircleHelp, Cloud, Database, ExternalLink, HardDrive, KeyRound, Laptop, RefreshCw,
+import {ArrowLeft, Box, Cable, ChevronLeft, ChevronRight, CircleHelp, Cloud, Database, ExternalLink, HardDrive, KeyRound, Laptop, RefreshCw,
   Search, Server, ShieldCheck, Unplug, Workflow} from 'lucide-react';
 import type {Action, Component, Operation, Provider, ServiceList} from './contracts';
 import {message} from './forms';
 import {
-  dockerLogCommand, inspected, inspectionFailed, matchesService, serviceCondition, servicesIn, serviceStatus,
+  checkAdvice, dockerLogCommand, inspected, inspectionFailed, matchesService, serviceChecks, serviceCondition, serviceStatus,
   type Inspection, type ServiceActivity,
 } from './service-inspection';
 import './service-inspection.css';
@@ -95,11 +95,13 @@ const localGuidance = new Map([
   ['worker', 'The optional worker needs a local controller, the pinned model and a healthy gateway. Inference requires separate Owner approval per camera.'],
 ]);
 
-function ServiceDetails({list, service, stale}: {list: ServiceList; service: Component; stale: boolean}) {
+function ServiceDetails({list, service, stale, expanded}: {
+  list: ServiceList; service: Component; stale: boolean; expanded: boolean;
+}) {
   const local = list.provider === 'local';
   const command = !stale && dockerLogCommand(list, service);
   const deployed = service.revision !== 'absent';
-  return <details className="service-details">
+  return <details className="service-details" open={expanded}>
     <summary aria-label={'Details and logs for ' + service.name}><ChevronRight size={14}/> Details & logs</summary>
     {local ? <>
       <small>{localGuidance.get(service.id)}</small>
@@ -135,41 +137,105 @@ function Activity({events}: {events: ServiceActivity[]}) {
 
 const pageSize = 25;
 
-function Inventory({list, desk, setup}: {list: ServiceList; desk: Desk; setup: (() => void) | undefined}) {
+function ReviewChecks({desk, selected, flagged, show, refresh}: {
+  desk: Desk; selected: Component | undefined; flagged: Component[]; show: (item?: Component) => void; refresh: () => void;
+}) {
+  const stale = !!desk.report?.error;
+  const index = flagged.findIndex(item => item.id === selected?.id);
+  const previous = flagged[index - 1];
+  const next = flagged[index + 1];
+  // The inspection receipt distinguishes an accepted action from an uncertain
+  // one, even when the full notice is above the visible part of the list.
+  const event = desk.report?.activity[0];
+  const title = stale ? (event ? event.title + ' · ' + event.detail : 'Status check failed') : !selected ? 'Service no longer listed' :
+    index < 0 ? 'No longer flagged' : 'Check ' + (index + 1) + ' of ' + flagged.length + ' · ' + selected.name;
+  const advice = stale ? 'Showing the last known status. Check again to refresh without repeating an action.' :
+    !selected ? 'The latest inspection did not include this service.' :
+    index < 0 ? 'Review the latest status below.' : checkAdvice(desk.provider, selected);
+  return <div className="service-checks" data-step={stale || !selected ? 'refresh' : index < 0 ? 'done' : 'review'}>
+    <div role="status">
+      <h3 tabIndex={-1}>{title}</h3>
+      <small>{advice}</small>
+    </div>
+    <div className="row wrap spread">
+      <button className="plain" aria-label="Back to service list" onClick={() => show()}><ArrowLeft size={15}/>Back to service list</button>
+      <div className="row wrap" role="group" aria-label="Review navigation">
+        <button disabled={!!desk.busy} onClick={refresh}><RefreshCw size={15}/>{desk.busy ? 'Working…' : 'Check again'}</button>
+        {!stale && (previous || next) && <>
+          <button className="ghost" disabled={!previous} aria-label="Previous check" onClick={() => show(previous)}>
+            <ChevronLeft size={15}/> Previous
+          </button>
+          <button className="ghost" disabled={!next} aria-label="Next check" onClick={() => show(next)}>
+            Next <ChevronRight size={15}/>
+          </button>
+        </>}
+      </div>
+    </div>
+  </div>;
+}
+
+function Inventory({list, desk, act, setup, refresh}: {
+  list: ServiceList; desk: Desk; act: Act; setup: (() => void) | undefined; refresh: () => void;
+}) {
   const [query, search] = useState('');
   const [review, filter] = useState(false);
   const [page, select] = useState(0);
+  // Keep the reviewed service stable if refresh reorders or resolves other checks.
+  const [target, setTarget] = useState('');
+  const inventory = useRef<HTMLElement>(null);
   const local = list.provider === 'local';
   const stale = !!desk.report?.error;
-  const {all, flagged} = useMemo(() => {
-    const all = servicesIn(list);
-    return {all, flagged: all.filter(item => serviceCondition(list.provider, item) === 'review')};
-  }, [list]);
+  const {all, flagged, title, advice, step, stopped} = useMemo(() => serviceChecks(list), [list]);
+  const selected = target ? all.find(item => item.id === target) : undefined;
+  function showCheck(item?: Component) {
+    setTarget(item?.id ?? '');
+    requestAnimationFrame(() => {
+      const element = inventory.current?.querySelector<HTMLElement>(item ? '.service-checks h3' : '.service-checks button, input');
+      (element ?? inventory.current)?.focus({preventScroll: true});
+      inventory.current?.scrollIntoView({block:'start'});
+    });
+  }
   const matches = useMemo(() => {
     const rows = review ? flagged : all;
     return query.trim() ? rows.filter(item => matchesService(item, query)) : rows;
   }, [all, flagged, review, query]);
   const pages = Math.ceil(matches.length / pageSize);
   const current = Math.max(0, Math.min(page, pages - 1));
-  const visible = matches.slice(current * pageSize, (current + 1) * pageSize);
-  if (!all.length) return <p>{local ? 'No services were reported.' : 'This environment returned no services. Check the project and environment in Railway.'}</p>;
-  return <section className="service-inventory" aria-label="Service status">
-    <div className="row wrap">
+  const visible = target ? (selected ? [selected] : []) : matches.slice(current * pageSize, (current + 1) * pageSize);
+  if (!all.length && !target) return <section ref={inventory} tabIndex={-1} aria-label="Service status">
+    <p role="status">{local ? 'No services were reported.' : 'This environment returned no services. Check the project and environment in Railway.'}</p>
+  </section>;
+  return <section className="service-inventory" aria-label="Service status" ref={inventory}
+    onKeyDown={event => {
+      if (target && event.key === 'Escape' && !event.nativeEvent.isComposing) showCheck();
+    }}>
+    {target ? <ReviewChecks desk={desk} selected={selected} flagged={flagged} show={showCheck} refresh={refresh}/>
+      : !stale && <div className="service-checks row wrap spread" data-step={step}>
+      <div className="grow" role="status">
+        <h3>{title}</h3>
+        <small>{advice}</small>
+      </div>
+      {step === 'review' && <button onClick={() => showCheck(flagged[0])}>Review checks <ChevronRight size={15}/></button>}
+      {step === 'refresh' && <button disabled={!!desk.busy} onClick={refresh}><RefreshCw size={15}/>Check again</button>}
+      {step === 'account' && <button disabled={!!desk.busy} onClick={() => act({key:'account', label:'Account'})}>Open Account <ChevronRight size={15}/></button>}
+      {step === 'guide' && <button onClick={() => act({key:'guide', label:'Guide'})}>Setup guide <ChevronRight size={15}/></button>}
+    </div>}
+    {!target && <div className="row wrap">
       <label className="search grow"><Search size={16}/>
         <input type="search" value={query} maxLength={256} placeholder="Filter by service, ID or status"
           aria-label="Filter services" onChange={event => {search(event.currentTarget.value); select(0);}}/>
       </label>
       <button className="ghost" aria-pressed={review} onClick={() => {filter(!review); select(0);}}>Needs review · {flagged.length}</button>
       <small role="status">{matches.length} of {all.length} {pages > 1 ? 'matched' : 'shown'}</small>
-    </div>
-    {pages > 1 && <div className="row wrap" role="group" aria-label="Service pages">
+    </div>}
+    {!target && pages > 1 && <div className="row wrap" role="group" aria-label="Service pages">
       <button disabled={!current} onClick={() => select(current - 1)}>Previous</button>
       <small role="status">Page {current + 1} of {pages}</small>
       <button disabled={current + 1 === pages} onClick={() => select(current + 1)}>Next</button>
     </div>}
     {visible.length ? <div className="list">
       {visible.map(service => {
-        const condition = serviceCondition(list.provider, service);
+        const condition = serviceCondition(list.provider, service, stopped);
         const tone = stale ? '' : condition === 'review' ? 'amber' : condition === 'healthy' || condition === 'deployed' ? 'mint' : '';
         return <div key={service.id} className="service-entry">
           <div className="service line">
@@ -181,16 +247,16 @@ function Inventory({list, desk, setup}: {list: ServiceList; desk: Desk; setup: (
                 {condition === 'optional' && ' · optional'}</small>
             </div>
             <div className="row wrap">
-              {local && service.id === 'edge' && setup && <button disabled={!!desk.busy} onClick={setup}>
+              {local && service.id === 'edge' && setup && <button disabled={!!desk.busy || stale} onClick={setup}>
                 <Cable size={15}/> Setup
               </button>}
               <ServiceActions desk={desk} list={list} service={service}/>
             </div>
           </div>
-          <ServiceDetails list={list} service={service} stale={stale}/>
+          <ServiceDetails list={list} service={service} stale={stale} expanded={!!target}/>
         </div>;
       })}
-    </div> : <div className="row wrap spread card">
+    </div> : !target && <div className="row wrap spread card">
       <p>{review && !query.trim() ? 'No services flagged in this inspection.' : 'No services match these filters.'}</p>
       <button onClick={() => {search(''); filter(false); select(0);}}>Clear filters</button>
     </div>}
@@ -264,7 +330,7 @@ export function Services({home, owner, act, desk}: {
     </div>}
     {busy && <div className="working" role="status">{busy}…</div>}
     {!busy && outcome && <div className="working" role="status">{outcome}</div>}
-    {list?.connected && <Inventory key={provider + '/' + list.identity} list={list} desk={desk}
+    {list?.connected && <Inventory key={provider + '/' + list.identity} list={list} desk={desk} act={act} refresh={refresh}
       setup={home && owner ? () => act({key: 'edge', label: 'Controller'}) : undefined}/>}
     <div className="row service-guide">
       <CircleHelp size={16}/>

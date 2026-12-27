@@ -1,12 +1,108 @@
 import assert from 'node:assert/strict';
+import {EventEmitter} from 'node:events';
+import {createRequire} from 'node:module';
+import {join} from 'node:path';
 import {test} from 'node:test';
+import {runInNewContext} from 'node:vm';
+import {buildSync} from 'esbuild';
 import {localCommand, privateServices, Railway, verifyTarget} from '../src/service-model.ts';
 import {
-  dockerLogCommand, inspected, inspectionFailed, matchesService, serviceCondition, servicesIn,
+  dockerLogCommand, inspected, inspectionFailed, matchesService, serviceChecks, serviceCondition, servicesIn,
 } from '../src/service-inspection.ts';
 
 const dockerRow = {Service:'coordinator', State:'running', Health:'healthy', ID:'one', CreatedAt:'2026-01-01'};
 const stack = rows => privateServices(rows, 'machine/engine', false, false);
+test('controller setup stops at expiry across native pickers, confirmation, reinspection and vault writes', async t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  let expireDuring;
+  const calls = [];
+  const step = name => {
+    calls.push(name);
+    if (name === expireDuring) now = 1001;
+  };
+  const require = createRequire(import.meta.url);
+  // Run the production orchestration without a Docker engine, keyring or private files.
+  const {outputFiles} = buildSync({entryPoints:[join(import.meta.dirname, '../src/services.ts')],
+    bundle:true, platform:'node', format:'cjs', write:false, external:['electron']});
+  const crypto = require('node:crypto');
+  const model = {id:'rtmo-s-body7-640', sha256:crypto.createHash('sha256').digest('hex')};
+  const modules = {
+    electron: {
+      dialog: {
+        async showOpenDialog(_win, {filters}) {
+          const extension = filters[0].extensions[0];
+          step(extension);
+          return {canceled:false, filePaths:['sample.' + extension]};
+        },
+        async showMessageBox(_win, options) {
+          assert.ok(!JSON.stringify(options).includes('PRIVATE-CODE'));
+          step('confirm');
+          return {response:1};
+        },
+      },
+      safeStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString(value) {
+          assert.ok(!value.includes('PRIVATE-CODE'));
+          return Buffer.from('sealed');
+        },
+      },
+    },
+    'node:crypto': {...crypto, createPrivateKey: () => ({}), X509Certificate: class {
+      validFrom = '1970-01-01';
+      validTo = '2099-01-01';
+      checkHost() { return true; }
+      checkPrivateKey() { return true; }
+    }},
+    'node:fs': {createReadStream: () => []},
+    'node:fs/promises': {
+      async readFile(file) {
+        if (file.endsWith('services.vault')) throw Object.assign(new Error(), {code:'ENOENT'});
+        if (file.endsWith('manifest.json')) return JSON.stringify({models:[model]});
+        return Buffer.alloc(0);
+      },
+      stat: async () => ({size:0}), mkdir: async () => {}, rm: async () => {},
+      writeFile: async () => step('stage'), rename: async () => step('save'),
+    },
+    'node:child_process': {spawn(command, args, {env}) {
+      assert.equal(command, 'docker');
+      assert.ok(!args.join(' ').includes('PRIVATE-CODE'));
+      if (args.includes('up')) {
+        assert.ok(env.STUDIO_CODE === 'PRIVATE-CODE');
+        step('start');
+      } else assert.ok(!env.STUDIO_CODE);
+      if (args.includes('ps') && calls.includes('confirm')) step('recheck');
+      const output = args.includes('show') ? 'local' : args.includes('inspect') ? 'unix:///socket'
+        : args.includes('info') ? 'engine' : '';
+      const child = Object.assign(new EventEmitter(), {stdout:new EventEmitter()});
+      queueMicrotask(() => { child.stdout.emit('data', Buffer.from(output)); child.emit('close', 0); });
+      return child;
+    }},
+  };
+  const module = {exports:{}};
+  runInNewContext(outputFiles[0].text, {module, require: name => modules[name] ?? require(name), __dirname:'studio',
+    process:{env:{}}, Buffer, Date, Error, URL, clearTimeout, setTimeout});
+  const desk = new module.exports.ServiceDesk({}, 'private', '0.9.0');
+  const setup = (stage, deadline) => {
+    now = 1000;
+    calls.length = 0;
+    expireDuring = stage;
+    return desk.setupEdge('home-a', 'https://control.example', 'PRIVATE-CODE',
+      'https://controller.example:7341', async () => step('bind'), deadline);
+  };
+  const beforeStart = ['onnx', 'crt', 'key', 'confirm', 'recheck', 'stage', 'save'];
+  for (const [index, stage] of beforeStart.entries()) {
+    await assert.rejects(setup(stage, 1001),
+      error => /pairing code.*expir/iu.test(error.message) && !error.message.includes('PRIVATE-CODE'));
+    assert.deepEqual(calls, beforeStart.slice(0, index + 1), stage);
+  }
+  for (const [stage, deadline] of [['start', 1001], ['onnx', undefined]]) {
+    await setup(stage, deadline);
+    assert.deepEqual(calls, [...beforeStart, 'start', 'bind', 'stage', 'save']);
+  }
+});
+
 test('Compose array and streaming output preserve health and keep setup gated', () => {
   const rows = [dockerRow, {...dockerRow, Service:'bucket', State:'exited', ID:'two'}];
   const list = stack(JSON.stringify(rows));
@@ -68,6 +164,78 @@ test('Docker log instructions target only the inspected context and a concrete c
       assert.equal(dockerLogCommand(list, {...current, revision}), undefined);
     }
   }
+});
+test('stack checks separate a first start, a stopped installation and confirmed health', () => {
+  const base = ['coordinator','gateway','postgres','redis','minio'].map(Service => ({...dockerRow, Service}));
+  const first = serviceChecks(stack(''));
+  assert.equal(first.step, 'guide');
+  assert.match(first.advice, /keyring/i);
+  assert.match(first.advice, /8787/);
+  const stopped = serviceChecks(stack(JSON.stringify(base.map(row => ({...row, State:'exited', Health:''})))));
+  assert.equal(stopped.step, 'guide');
+  assert.match(stopped.title, /stopped/i);
+  const afterStop = [...base, {...dockerRow, Service:'worker'}].map(row => ({...row, State:'exited', Health:''}));
+  const withWorker = serviceChecks(privateServices(JSON.stringify(afterStop), 'local', false, true));
+  assert.equal(withWorker.title, 'Private stack stopped');
+  assert.equal(withWorker.flagged.some(row => row.id === 'worker'), false);
+  const withController = serviceChecks(privateServices(JSON.stringify(afterStop), 'local', true, true));
+  assert.equal(withController.flagged[0].id, 'edge');
+  assert.equal(withController.flagged.some(row => row.id === 'worker'), false);
+  const workerOnly = serviceChecks(privateServices(JSON.stringify([...base, afterStop.at(-1)]), 'local', false, true));
+  assert.deepEqual(workerOnly.flagged.map(row => row.id), ['worker']);
+  const ready = serviceChecks(stack(JSON.stringify(base)));
+  assert.equal(ready.step, 'account');
+  assert.match(ready.title, /5 of 5.*healthy/);
+  assert.match(ready.advice, /http:\/\/127\.0\.0\.1:8787/);
+  assert.deepEqual(ready.flagged, [], 'unconfigured controller and worker do not block the stack');
+  const missing = serviceChecks({...stack(JSON.stringify(base)), components:[]});
+  assert.notEqual(missing.step, 'account', 'an incomplete inspection cannot assert readiness');
+  const configured = serviceChecks(privateServices(JSON.stringify(base), 'local', true, true));
+  assert.equal(configured.step, 'review');
+  assert.deepEqual(configured.flagged.map(item => item.id), ['edge']);
+  assert.match(configured.title, /5 of 5.*healthy/);
+  assert.match(configured.advice, /lighting/i);
+  const hosted = serviceChecks(privateServices('', 'local', true, false));
+  assert.equal(hosted.step, 'review');
+  assert.equal(hosted.flagged[0].id, 'edge', 'a stopped private stack cannot hide a configured controller');
+});
+test('stack checks prioritize storage before downstream failures, even with five containers running', () => {
+  const list = stack(JSON.stringify([
+    {...dockerRow, Health:''}, {...dockerRow, Service:'gateway', Health:'unhealthy'},
+    {...dockerRow, Service:'postgres', Health:'starting'}, {...dockerRow, Service:'redis', Health:'unhealthy'},
+    {...dockerRow, Service:'minio'},
+  ]));
+  assert.equal(list.components[0].status, '5 of 5 running');
+  const plan = serviceChecks(list);
+  assert.equal(plan.step, 'review');
+  assert.match(plan.title, /1 of 5.*healthy/);
+  assert.deepEqual(plan.flagged.map(item => item.id), ['redis','postgres','coordinator','gateway']);
+  assert.match(plan.advice, /Redis/);
+  assert.equal(list.components[1].id, 'coordinator', 'review order must not reorder the inspected inventory');
+  const pending = serviceChecks(stack(JSON.stringify([{...dockerRow, Service:'postgres', Health:'starting'},
+    {...dockerRow, Service:'redis'}, {...dockerRow, Service:'minio'}])));
+  assert.match(pending.advice, /starting.*refresh/i);
+  const missingHealth = serviceChecks(stack(JSON.stringify(['postgres','redis','minio','coordinator','gateway']
+    .map(Service => ({...dockerRow, Service, Health:Service === 'gateway' ? '' : 'healthy'})))));
+  assert.match(missingHealth.advice, /did not report health/);
+  assert.equal(missingHealth.step, 'review');
+});
+test('Railway checks foreground failed deployments without implying health or exposing identities', async () => {
+  const list = await connection().railway.inspect();
+  const checks = statuses => serviceChecks({...list, components:statuses.map((status,i) => ({
+    ...list.components[0], status, id:String(i), name:'Service ' + i,
+  }))});
+  const plan = checks(['BUILDING','SUCCESS','FAILED','CRASHED','not deployed']);
+  assert.equal(plan.step, 'review');
+  assert.deepEqual(plan.flagged.map(item => item.status), ['FAILED','CRASHED','BUILDING','not deployed']);
+  assert.match(plan.advice, /Service 2.*Build Logs/);
+  assert.match(checks(['CRASHED']).advice, /Deploy Logs/);
+  assert.match(checks(['not deployed']).advice, /Railway/);
+  assert.match(checks(['BUILDING']).advice, /refresh/i);
+  assert.doesNotMatch(plan.title + plan.advice, /healthy|project-env|deployment-v1|session-only-token/);
+  assert.notEqual(checks([]).step, 'account');
+  assert.equal(checks(['SUCCESS']).step, 'account');
+  assert.doesNotMatch(checks(['SUCCESS']).title, /healthy/i);
 });
 test('activity keeps last confirmed readings and bounded changes within one environment', () => {
   const list = stack(JSON.stringify(dockerRow));

@@ -43,6 +43,7 @@ export interface EdgeCamera {
   readonly reprojectionErrorPixels?: number;
   readonly lastFrameAt?: number;
   readonly sampleFps: number;
+  readonly healthIssue?: import('./generated/camera-health.js').CameraIssue | null;
   readonly diagnostic?: string;
   readonly observedAt: number;
 }

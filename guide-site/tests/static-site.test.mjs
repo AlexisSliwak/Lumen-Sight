@@ -5,7 +5,8 @@ import { createServer } from "node:net";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import {archiveFormat, parseArchive, parseBuild, scenarioExample, searchContent, searchGuide, searchText, selectRelease, shortcutPattern} from "../guide-state.js";
+import {mountSettings} from "../guide-settings.js";
+import {archiveFormat, guideDestinations, parseArchive, parseBuild, parseProfile, replaceProgress, scenarioExample, searchContent, searchGuide, searchText, selectRelease, setupLinks, shortcutPattern} from "../guide-state.js";
 
 const root = new URL("../", import.meta.url);
 const releaseVersion = process.env.LUMEN_RELEASE_VERSION || process.env.LUMEN_RELEASE_TAG?.slice(1);
@@ -102,6 +103,10 @@ test("builds a complete static Light Engine walkthrough", async () => {
   assert.doesNotMatch(html, /cp edge\/\.env\.example edge\/\.env/);
   for (const name of ['Paired phones', 'Revoke access', 'Save diagnostics JSON', 'Issues only',
     'Check calibration', 'Reset local session', 'Finish and upload', 'Discard saved pass',
+    'Review checks', 'Compare with defaults', 'Choose another light', 'Reset changes',
+    'Re-pick pixel', 'Undo move', 'Last health report', 'Last reported issue', 'Refresh occupancy',
+    'Correct count', 'Assigned zones', 'Lights in this zone', 'Zone activity', 'Retry this pass',
+    'Isolate Selection', 'Object → Duplicate', 'Compare timing', 'Clear 0.5s late',
     'Saved mapping passes', 'Discard from phone', 'Cancel and delete pass', 'Show flagged only', 'Needs attention',
     'Pause uploads', 'Resume uploads', 'Mark position A', 'Check controller']) {
     assert.ok(html.includes(name), name);
@@ -136,7 +141,9 @@ test("builds a complete static Light Engine walkthrough", async () => {
     new RegExp(String.fromCodePoint(0xe2, 0x2020, 0x2019), "u"),
     "managed architecture must not contain a mojibake arrow",
   );
-  assert.match(html, /edge verifies its short-lived signature/);
+  assert.match(html, /The controller signs the selection\. The coordinator verifies its signature\./);
+  assert.match(html, /Reopen the list if the five-minute selection expires or the controller changes/);
+  assert.match(html, /Choose Manage fixture for a light you’ve already added/);
   assert.match(html, /BINARY WS v2/);
   assert.match(html, /id="world-model"/);
   assert.match(html, /id="mobile"/);
@@ -623,7 +630,16 @@ test("search keeps punctuation in build requirements and command flags", () => {
 test("reference topics and tabs have unique bookmarkable destinations in both builds", async () => {
   for (const file of ["index.html", "standalone.html"]) {
     const html = await readFile(new URL("dist/" + file, root), "utf8");
+    const header = html.slice(html.indexOf("<body>"), html.indexOf("<main "));
+    assert.match(header, /<button [^>]*data-saved aria-label="Saved instructions" aria-haspopup="dialog"/);
+    assert.match(header, /<dialog [^>]*aria-labelledby="saved-title">/);
+    assert.match(header, /<button [^>]*data-save-current>Save<\/button>/);
+    assert.match(header, /<nav aria-label="Saved links"/);
+    assert.match(header, /<a [^>]*data-last-step hidden>/);
     const main = html.slice(html.indexOf("<main "), html.indexOf("</main>"));
+    assert.match(main, /<a [^>]*data-last-step hidden>/);
+    assert.match(main, /<a data-first-unchecked hidden>/);
+    assert.match(main, /<button [^>]*data-save-step aria-pressed="false">Save step<\/button>/);
     const ids = [...main.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
     assert.equal(new Set(ids).size, ids.length);
     const targets = [...main.matchAll(/<[^>]+ data-(?:topic|scenario|editor-view-button)\b[^>]*>/g)]
@@ -634,6 +650,8 @@ test("reference topics and tabs have unique bookmarkable destinations in both bu
     for (const [tag] of main.matchAll(/<details\b[^>]*>/g)) assert.match(tag, /data-topic\b/);
     assert.match(main, /href="#scenario-tab-path" aria-label="Simulate a person path"/);
     assert.match(main, /data-copy aria-label="Copy short scenario"/);
+    assert.match(main, /data-download-example download="lumensight-sheet\.sim"/);
+    assert.match(main, /id="example-command">\.\/build\/managed\/debug\/lumen_sim lumensight-sheet\.sim</);
   }
 });
 
@@ -645,13 +663,16 @@ test("every runnable example can be found by source, trace or distinctive code b
     assert.ok(tab, id);
     const example = scenarioExample(id, file, code, {title: tab[2], description: ""});
     assert.equal(example.command, "mkdir -p work\n./build/managed/debug/lumen_sim scenarios/" + file + " --trace work/" + id + ".jsonl");
+    assert.equal(example.filename, "lumensight-" + id + ".sim");
+    assert.equal(example.exampleCommand, "./build/managed/debug/lumen_sim " + example.filename);
+    assert.equal(decodeURIComponent(example.download.split(",")[1]), code + "\n");
     return {href: "#" + tab[1], title: tab[2], kind: "Simulation", topic: true, ...example.search};
   });
   assert.equal(index.length, 6);
   const needles = {sheet: "thin_sheet", patch: "undo_patch", door: "corridors=0", mirror: "actor=ghost",
     editor: "editor_knife", path: "playback_rate=2x"};
   for (const [, id, file] of samples) {
-    for (const word of [file, "work/" + id + ".jsonl", needles[id]]) {
+    for (const word of [file, "lumensight-" + id + ".sim", "work/" + id + ".jsonl", needles[id]]) {
       const matches = searchGuide(index, word);
       assert.deepEqual(matches.map(entry => entry.href), ["#scenario-tab-" + id], word);
       assert.ok(matches[0].preview.includes(word), matches[0].preview);
@@ -733,6 +754,213 @@ test("guide backups round-trip across every route and reject incompatible progre
     {...data, progress: {...data.progress, proof: ["8"]}}, {...data, progress: {...data.progress, editor: ["1", "1"]}}]) {
     assert.throws(() => parseArchive(JSON.stringify(bad), routes), /unchanged/);
   }
+});
+
+test("setup links keep the last viewed step independent of unchecked, skipped and finished steps", () => {
+  const route = {id: "desktop", steps: ["1", "2", "6", "10"], completed: new Set()};
+  const last = {route: "desktop", step: "6"};
+  assert.deepEqual(setupLinks(route, last), {card: "#setup-desktop-1", firstUnchecked: "#setup-desktop-1",
+    resume: undefined, lastViewed: "#setup-desktop-6"});
+  route.completed.add("1").add("6");
+  assert.deepEqual(setupLinks(route, last), {card: "#setup-desktop-2", firstUnchecked: "#setup-desktop-2",
+    resume: "#setup-desktop-2", lastViewed: "#setup-desktop-6"});
+  assert.deepEqual(setupLinks(route, {route: "property", step: "6"}), {card: "#setup-desktop-2",
+    firstUnchecked: "#setup-desktop-2", resume: undefined, lastViewed: undefined});
+  route.completed.add("2");
+  assert.equal(setupLinks(route, last).resume, "#setup-desktop-10");
+  route.completed.add("10");
+  assert.deepEqual(setupLinks(route, last), {card: "#setup-desktop-1", firstUnchecked: undefined,
+    resume: undefined, lastViewed: "#setup-desktop-6"});
+  route.completed.delete("6");
+  const reopened = setupLinks(route, last);
+  assert.equal(reopened.resume, reopened.lastViewed);
+  assert.equal(setupLinks(route, {route: "desktop", step: ""}).lastViewed, undefined);
+});
+
+test("saved instructions keep both versions of a step and exclude moving setup links", () => {
+  const desktop = {route: "desktop", name: "Local desktop", href: "#setup-desktop-5"};
+  const property = {route: "property", name: "Full property", href: "#setup-property-5"};
+  const index = [
+    {title: "Overview", kind: "Guide", href: "#top"},
+    {title: "Local desktop", kind: "Setup", href: desktop.href},
+    {title: "Managed homes", kind: "Reference", href: "#managed", chapter: true},
+    {title: "Fixed cameras", kind: "Managed homes", href: "#managed-cameras", topic: true},
+    {title: "Create the Owner", kind: "Step 05", variants: [desktop, property]},
+  ];
+  const destinations = guideDestinations(index);
+  assert.deepEqual([...destinations.keys()], ["#managed", "#managed-cameras", desktop.href, property.href]);
+  index[1].href = "#setup-desktop-6";
+  assert.equal(destinations.get(desktop.href).kind, "Step 05 · Local desktop");
+  assert.equal(destinations.get(property.href).kind, "Step 05 · Full property");
+  assert.equal(destinations.get(desktop.href).title, "Create the Owner");
+  assert.ok(!destinations.has("#setup-desktop-6"));
+});
+
+test("progress preserves the exact setup step and known saved instructions without importing personal text", () => {
+  const routes = [{id: "desktop", steps: ["1", "2", "5"]}, {id: "property", steps: ["1", "5", "7"]}];
+  const destinations = new Set(["#setup-desktop-5", "#setup-property-5", "#mobile", "#mobile-uploads",
+    "#editor-view-runtime", "#scenario-tab-mirror"]);
+  const data = {format: archiveFormat, route: "desktop", step: "5", saved: [...destinations],
+    preferences: {channel: "stable", automatic: false, alerts: true}, progress: {desktop: ["1"], property: []}};
+  const parse = changes => parseArchive(JSON.stringify({...data, ...changes}), routes, destinations);
+  assert.deepEqual(parse({query: "private search", note: "private note"}), data);
+  assert.deepEqual(parse({route: "", step: "", saved: []}), {...data, route: "", step: "", saved: []});
+  for (const bad of [{route: ""}, {step: "7"}, {step: 5}, {step: ["5"]}, {step: null},
+    {saved: ["#setup-desktop-7"]}, {saved: ["#mobile", "#mobile"]}, {saved: ["#mobile?code=secret"]},
+    {saved: ["https://example.org"]}, {saved: ["javascript:alert(1)"]}, {saved: ["__proto__"]},
+    {saved: [["#mobile"]]}, {saved: [{href: "#mobile"}]}, {saved: null}, {saved: "#mobile"}]) {
+    assert.throws(() => parse(bad), /unchanged/, JSON.stringify(bad));
+  }
+});
+
+test("undo restores only replaced links and always keeps this browser's update permission", () => {
+  const current = {route: "desktop", step: "2", saved: ["#setup-desktop-2"], progress: {desktop: ["2"]},
+    preferences: {channel: "stable", alerts: true, automatic: false}};
+  const incoming = {route: "desktop", progress: {desktop: []},
+    preferences: {channel: "nightly", alerts: false, automatic: true}};
+  const cleared = replaceProgress(current, incoming);
+  assert.deepEqual(cleared.next.saved, current.saved);
+  assert.equal(cleared.next.preferences.automatic, false);
+  const newLinks = ["#setup-desktop-2", "#managed-cameras"];
+  const undo = replaceProgress({...cleared.next, saved: newLinks}, cleared.previous);
+  assert.deepEqual(undo.next, {...current, saved: newLinks});
+  const imported = replaceProgress(current, {...incoming, saved: []});
+  assert.deepEqual(imported.next.saved, []);
+  assert.deepEqual(replaceProgress(imported.next, imported.previous).next, current);
+  assert.equal(replaceProgress(incoming, current).next.preferences.automatic, true);
+});
+
+function settingsTab(t, initial) {
+  const key = "lumensight-guide-profile-v1";
+  const controls = new Map();
+  const control = selector => {
+    if (!controls.has(selector)) controls.set(selector, {removeAttribute() {}});
+    return controls.get(selector);
+  };
+  control('meta[name="guide-version"]').content = "0.9.0";
+  control(".storage-warning").hidden = true;
+  const document = {querySelector: control, querySelectorAll: () => []};
+  const window = new EventTarget();
+  const storage = {
+    raw: JSON.stringify(initial), full: false,
+    getItem(name) { return name === key ? this.raw : null; },
+    setItem(name, value) {
+      if (this.full) throw new Error("Quota exceeded");
+      if (name === key) this.raw = value;
+    },
+    receive(value) {
+      this.raw = value === null ? null : JSON.stringify(value);
+      window.dispatchEvent(Object.assign(new Event("storage"), {key, newValue: this.raw}));
+    },
+  };
+  for (const [name, value] of Object.entries({document, window, localStorage: storage})) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, {configurable: true, value});
+    t.after(() => {
+      if (original) Object.defineProperty(globalThis, name, original);
+      else delete globalThis[name];
+    });
+  }
+  const route = {id: "desktop", steps: ["1", "2"], completed: new Set()};
+  const progress = {
+    destinations: new Set(["#mobile", "#setup-desktop-1"]),
+    route: "", step: "", saved: [],
+    snapshot() { return {route: this.route, step: this.step, saved: this.saved}; },
+    restore({route, step, saved}) { Object.assign(this, {route, step, saved}); },
+  };
+  const {save} = mountSettings([route], progress);
+  return {storage, progress, route, save, control};
+}
+
+const profile = {
+  archive: {format: archiveFormat, route: "desktop", step: "2", progress: {desktop: ["1"]}, saved: ["#mobile"],
+    preferences: {channel: "nightly", alerts: false, automatic: false}},
+  answered: true, dismissed: "0.9.0",
+};
+
+test("a retired undo destination cannot reset the current profile when a setup link saves", t => {
+  const previous = {...profile.archive, saved: ["#retired"]};
+  const {storage, progress, save, control} = settingsTab(t, {...profile, previous});
+  assert.equal(control("[data-undo]").hidden, true);
+  assert.equal(control(".guide-notice").hidden, true);
+  progress.step = "1";
+  save();
+  assert.deepEqual(JSON.parse(storage.raw), {...profile, archive: {...profile.archive, step: "1"}});
+  storage.receive({...profile, previous: {...profile.archive, saved: []}});
+  assert.equal(control("[data-undo]").hidden, false);
+  control("[data-undo]").onclick();
+  assert.deepEqual(progress.saved, []);
+});
+
+test("retired undo entries neither revoke nor grant permission for automatic checks", () => {
+  const routes = [{id: "desktop", steps: ["1", "2"]}];
+  const destinations = new Set(["#mobile"]);
+  const archive = {...profile.archive, preferences: {...profile.archive.preferences, automatic: true}};
+  const previous = {...archive, saved: ["#retired"]};
+  for (const answered of [true, false]) {
+    const restored = parseProfile(JSON.stringify({archive, previous, answered}), routes, destinations);
+    assert.equal(restored.archive.preferences.automatic, answered);
+    assert.equal(restored.previous, undefined);
+  }
+});
+
+test("opening a setup cannot overwrite an unreadable current profile", t => {
+  const invalid = {...profile, archive: {...profile.archive, saved: ["#retired"]}};
+  const {storage, progress, save, control} = settingsTab(t, invalid);
+  progress.step = "1";
+  save();
+  assert.equal(control(".storage-warning").hidden, false);
+  assert.deepEqual(JSON.parse(storage.raw), invalid);
+});
+
+test("a failed save stays exportable when another tab writes or clears the profile", t => {
+  const {storage, progress, route, save, control} = settingsTab(t, profile);
+  storage.full = true;
+  progress.saved.push("#setup-desktop-1");
+  save();
+  assert.equal(control(".storage-warning").hidden, false);
+  const other = {...profile, archive: {...profile.archive, progress: {desktop: []}}};
+  storage.receive(other);
+  assert.deepEqual(progress.snapshot().saved, ["#mobile", "#setup-desktop-1"]);
+  assert.deepEqual([...route.completed], ["1"]);
+  storage.full = false;
+  progress.step = "1";
+  save();
+  assert.deepEqual(JSON.parse(storage.raw), other);
+  storage.receive(null);
+  save();
+  assert.equal(storage.raw, null);
+  assert.deepEqual(progress.saved, ["#mobile", "#setup-desktop-1"]);
+  assert.equal(control(".storage-warning").hidden, false);
+});
+
+test("a save cannot overwrite another tab before its storage notification arrives", t => {
+  const {storage, progress, save, control} = settingsTab(t, profile);
+  const other = {...profile, archive: {...profile.archive, progress: {desktop: []}}};
+  storage.raw = JSON.stringify(other);
+  progress.step = "1";
+  save();
+  assert.deepEqual(JSON.parse(storage.raw), other);
+  storage.receive(other);
+  assert.equal(progress.step, "1");
+  assert.equal(control(".storage-warning").hidden, false);
+});
+
+test("a retry against unchanged storage succeeds and clean tabs still follow updates and clears", t => {
+  const {storage, progress, route, save, control} = settingsTab(t, profile);
+  storage.full = true;
+  progress.saved = [];
+  save();
+  storage.full = false;
+  save();
+  assert.deepEqual(JSON.parse(storage.raw).archive.saved, []);
+  assert.equal(control(".storage-warning").hidden, true);
+  storage.receive(profile);
+  assert.deepEqual(progress.saved, ["#mobile"]);
+  storage.receive(null);
+  assert.deepEqual(progress.snapshot(), {route: "", step: "", saved: []});
+  assert.equal(route.completed.size, 0);
+  assert.equal(control(".guide-notice").hidden, false);
 });
 
 test("offline guide bundles its modules and uses the exact release version", async () => {

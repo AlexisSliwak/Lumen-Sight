@@ -140,6 +140,7 @@ export interface CameraStatus {
   cloudInferenceEnabled: boolean;
   cloudInferenceActive?: boolean | undefined;
   observedAtUnixMs: number;
+  /** An allowlisted camera health code or empty. Never send local error text. */
   diagnostic: string;
   /** Health updates need not contain a decoded image. */
   lastFrameAtUnixMs?: number | undefined;

@@ -5,6 +5,7 @@ import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import test from "node:test";
 import {fileURLToPath} from "node:url";
+import {scenarioExample} from "../guide-state.js";
 
 const repository = fileURLToPath(new URL("../../", import.meta.url));
 const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
@@ -28,9 +29,12 @@ for (const [, id, source, time, unit, count, code] of examples) {
   test(`the ${id} example and ${source} run as documented`, t => {
     const directory = mkdtempSync(join(tmpdir(), "lumensight-guide-"));
     t.after(() => rmSync(directory, {recursive: true, force: true}));
-    const example = join(directory, id + ".sim");
+    const {filename, download} = scenarioExample(id, source, code, {title: "", description: ""});
+    const example = join(directory, filename);
     const trace = join(directory, id + ".jsonl");
-    writeFileSync(example, code + "\n");
+    const contents = decodeURIComponent(download.split(",")[1]);
+    assert.equal(contents, code + "\n");
+    writeFileSync(example, contents);
     const options = {cwd: directory, encoding: "utf8", timeout: 10000, windowsHide: true};
     const result = execFileSync(simulator, [example, "--trace", trace], options);
     assert.ok(result.includes(`PASS (${count} assertions, 0 failures)`), result);
