@@ -18,8 +18,8 @@ void drawToolIcon(EditorTool tool, ImVec2 origin, ImU32 ink, float scale);
     ImDrawList& draw, ImVec2 anchor, ImVec2 origin, ImVec2 size,
     const char* text, ImU32 color, std::vector<ImVec4>& occupied,
     bool selectable, float scale);
-void drawPathKey(ImDrawList& draw, ImVec2 point, const std::string& label,
-                 std::vector<ImVec4>& occupied, float scale);
+[[nodiscard]] bool drawPathKey(ImDrawList& draw, ImVec2 point, const std::string& label,
+    std::vector<ImVec4>& occupied, bool selectable, bool selected, float scale);
 void drawViewAxes(
     ImDrawList& draw, ImVec2 center, const EditorCamera& camera, float scale);
 [[nodiscard]] bool primaryButton(const char* label);

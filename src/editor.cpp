@@ -216,19 +216,7 @@ EditorPathPlot buildEditorPathPlot(
     }
 
     const PersonPath& path = *person.personPath;
-    const Aabb bounds = person.currentBounds();
-    const Vec3 anchor{
-        bounds.center().x,
-        bounds.min.y,
-        bounds.center().z,
-    };
-    // Density positions follow evaluatePersonPose's authored anchor, even if
-    // an entity also has an articulated transform used by the keyframe plot.
-    const Vec3 poseAnchor{
-        person.closedBounds.center().x,
-        person.closedBounds.min.y,
-        person.closedBounds.center().z,
-    };
+    const Vec3 anchor = detail::personAnchor(person);
     std::vector<double> segmentSpeeds;
     segmentSpeeds.reserve(path.keyframes.size() - 1);
     double minimumSpeed = std::numeric_limits<double>::infinity();
@@ -302,8 +290,8 @@ EditorPathPlot buildEditorPathPlot(
         const double amount = static_cast<double>(atNs - first.atNs)
             / static_cast<double>(second.atNs - first.atNs);
         const Vec3 position = atNs == first.atNs
-            ? poseAnchor + first.positionOffset
-            : poseAnchor + first.positionOffset * (1.0 - amount)
+            ? anchor + first.positionOffset
+            : anchor + first.positionOffset * (1.0 - amount)
                 + second.positionOffset * amount;
         result.densitySamples.push_back({
             atNs,
@@ -320,7 +308,7 @@ EditorPathPlot buildEditorPathPlot(
     const double finalSpeed = segmentSpeeds[finalSegment];
     result.densitySamples.push_back({
         duration,
-        poseAnchor + (path.loop ? path.keyframes.front() : path.keyframes.back())
+        anchor + (path.loop ? path.keyframes.front() : path.keyframes.back())
             .positionOffset,
         finalSpeed,
         densityForSpeed(finalSpeed),
@@ -2103,6 +2091,27 @@ void EditorSession::frameSelection(double viewportAspectRatio) {
     else status_.message = "Select an object to frame.";
 }
 
+void EditorSession::framePath(double viewportAspectRatio) {
+    const auto current = store_.snapshot();
+    const auto& entities = current.world->entities;
+    const auto person = status_.selection ? entities.find(*status_.selection) : entities.end();
+    if (person == entities.end() || !person->second.personPath) {
+        status_.message = "Select a person with a path to frame.";
+        return;
+    }
+    const auto& entity = person->second;
+    const auto& keys = entity.personPath->keyframes;
+    // The first key may already be far from the base model. Translate the
+    // actual pose along each straight segment, including the end of a loop.
+    const auto first = evaluatedEntityBounds(entity, 0);
+    std::optional<Aabb> visible = first;
+    for (const auto& key : keys) {
+        const auto shift = key.positionOffset - keys.front().positionOffset;
+        extendBounds(visible, {first.min + shift, first.max + shift});
+    }
+    frameBounds(*visible, viewportAspectRatio);
+}
+
 void EditorSession::frameLayout(double viewportAspectRatio, const std::string& collection) {
     const auto snapshot = store_.snapshot();
     const auto& world = *snapshot.world;
@@ -2986,10 +2995,6 @@ void EditorSession::appendPersonPathKeyframe(
         throw std::invalid_argument(
             "Path positions and gaze directions must be finite");
     }
-    const Aabb bounds = entity.currentBounds();
-    const Vec3 baseAnchor{
-        bounds.center().x, bounds.min.y, bounds.center().z,
-    };
     PersonPath path = entity.personPath.value_or(PersonPath{});
     if (path.keyframes.empty()) {
         path.keyframes.push_back({
@@ -3005,7 +3010,7 @@ void EditorSession::appendPersonPathKeyframe(
     }
     path.keyframes.push_back({
         atNs,
-        worldPosition - baseAnchor,
+        worldPosition - detail::personAnchor(entity),
         normalized(gazeDirection),
     });
     setPersonPath(id, std::move(path));

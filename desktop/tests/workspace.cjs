@@ -128,8 +128,7 @@ function installProbe() {
     },
     async request({key, fields, target}) {
       log.push(key);
-      if (key === 'start') return {...initial, page: {...signed, signedIn: false, actions: [login], navigation: []}};
-      if (key === 'account') return {...initial, page: {...signed, title: 'Account', signedIn: false,
+      if (key === 'start' || key === 'account') return {...initial, page: {...signed, title: 'Account', signedIn: false,
         actions: [login, {key: 'device', label: 'Use browser'}], navigation: []}};
       if (key === 'device') return {...initial, page: {...signed, title: 'Approve this computer', signedIn: false,
         description: 'Enter EXAMPLE-CODE at https://studio.invalid/device', navigation: [],
@@ -200,7 +199,8 @@ function installProbe() {
         description: 'To retire a phone, revoke every active session with its device fingerprint.',
         actions: [edge], rows: [{title: 'Active · Phone 123456789abc',
           detail: 'Device fingerprint ' + '123456789abcdef0'.repeat(4),
-          actions: [{key: 'revokePhone', target: 'phone-a', label: 'Revoke access', confirm: 'Revoke 123456789abc?'}]}]}};
+          actions: [{key: 'revokePhone', target: 'phone-a', label: 'Revoke access', confirm: 'Revoke 123456789abc?'}]},
+          {title:'Expired · Phone 123456789abc', detail:'A previous grant for the same phone'}]}};
       if (key === 'revokePhone') return {...room, page: {...room.page, title: 'Phone access revoked', actions: [phones]}};
       if (key === 'lights' && window.trial.failRefresh) {
         window.trial.failRefresh = false;
@@ -302,6 +302,9 @@ module.exports = async function workspace(probes) {
   const find = () => evaluate('window.dispatchEvent(new KeyboardEvent("keydown", {key:"f", ctrlKey:true}))');
   await visible('.login-row .plain');
   await nav('Account');
+  await visible('.workspace [data-action=device]');
+  await nav('Workspace');
+  await visible('.login-row [data-action=device]');
   await action('device');
   await action('deviceComplete');
   await visible('.banner [data-action=deviceComplete]');
@@ -380,6 +383,7 @@ module.exports = async function workspace(probes) {
   await nav('Live status');
   await visible(readings);
   assert.equal(await evaluate(`document.querySelector('${readings}').value`), '', 'leaving a property discards its search');
+  await require('./live-navigation.cjs')({...probes, write, nav, action, count, text});
   await nav('Cameras');
   await action('calibrate');
   const still = '.alignment-image button:first-child';
@@ -425,6 +429,16 @@ module.exports = async function workspace(probes) {
   const pasted = '  \n ' + ground + '\n\t110,  125 , 0.75, -1.25,\t3  \n334 241 0 1 4\n478 296 1 1 5\n';
   await write('dialog [name=points]', pasted);
   await until(() => evaluate('document.querySelector("dialog form").checkValidity()'), 'complete calibration');
+  const withBlankMargin = pasted + '  \n';
+  await write('dialog [name=points]', withBlankMargin);
+  await clickStill(.5, .25);
+  const appended = await markerText();
+  assert.ok(appended.startsWith(pasted), 'adding a point preserves the exact pasted survey');
+  assert.equal(await evaluate('document.activeElement.selectionStart'), appended.indexOf('\n', pasted.length),
+    'typing after a still click completes the new marker before any trailing blank lines');
+  await click('[aria-label="Undo adding marker 8"]');
+  assert.equal(await markerText(), withBlankMargin, 'undoing a still click restores all surrounding whitespace');
+  await write('dialog [name=points]', pasted);
   assert.equal(await evaluate(`Array.from(document.querySelectorAll('.sensor-frame svg text')).every(label => {
     const box = label.getBBox();
     return box.x >= 0 && box.y >= 0 && box.x + box.width <= 640 && box.y + box.height <= 640;
@@ -434,6 +448,39 @@ module.exports = async function workspace(probes) {
   await click('.marker-tools .plain');
   const selectedRow = () => evaluate('document.activeElement.value.slice(document.activeElement.selectionStart, document.activeElement.selectionEnd)');
   assert.equal(await selectedRow(), pasted.split('\n')[5], 'locate a raised marker without modifying a pasted row');
+  const editCoordinates = '[aria-label="Edit coordinates for marker 5"]';
+  const worldY = '.coordinate-editor [aria-label="World Y"]';
+  await click(editCoordinates);
+  await visible('dialog [type=submit]:disabled');
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".coordinate-editor input"), input => input.value)'),
+    ['110', '125', '0.75', '-1.25', '3'], 'fields preserve the image X Y, world X Z and absolute elevation order');
+  await clickStill(.5, .25);
+  const [stagedX, stagedY] = await evaluate('Array.from(document.querySelectorAll(".coordinate-editor input"), input => Number(input.value))');
+  assert.ok(Math.abs(stagedX - 320) <= 3 && Math.abs(stagedY - 160) <= 3);
+  assert.equal(await evaluate('document.querySelector(".sensor-frame g[transform]").getAttribute("transform")'),
+    'translate(' + stagedX + ' ' + stagedY + ')', 'the still previews the proposed position');
+  assert.equal(await markerText(), pasted, 'clicking the still inside an edit stages a point without appending one');
+  await evaluate('document.querySelector("dialog form").requestSubmit()');
+  assert.equal(await count('calibrate'), 0, 'a pending marker edit blocks implicit submission');
+  await write(worldY, '1.99');
+  await visible('.coordinate-editor .apply:disabled');
+  await evaluate(`document.querySelector('${worldY}').focus()`);
+  assert.equal(await pixelKey('Enter'), false, 'an invalid coordinate cannot submit the whole survey');
+  assert.equal(await markerText(), pasted);
+  await write(worldY, '3.75');
+  assert.equal(await pixelKey('Escape'), false);
+  assert.equal(await markerText(), pasted, 'Escape abandons just the local correction');
+  await click(editCoordinates);
+  await write(worldY, '3.75');
+  await screenshot('calibration-coordinates', 800, 560);
+  assert.equal(await pixelKey('Enter'), false);
+  assert.equal(await markerText(), pasted.replace('1.25,\t3', '1.25,\t3.75'), 'a correction preserves separators and all other measurements');
+  await click('[aria-label="Undo editing marker 5"]');
+  await click('[aria-label="Remove marker 5"]');
+  assert.equal(await markerText(), pasted.replace(pasted.split('\n')[5] + '\n', ''));
+  await click('[aria-label="Undo removing marker 5"]');
+  assert.equal(await markerText(), pasted);
+  assert.equal(await count('calibrate'), 0, 'local editing, removal and recovery never send the draft');
   await screenshot('calibration-review', 1152, 768);
   await click(repick);
   await visible('dialog [type=submit]:disabled');
@@ -487,6 +534,8 @@ module.exports = async function workspace(probes) {
   await write('#marker-points', atLimit);
   await clickStill(.5, .5);
   assert.equal(await markerText(), atLimit, 'a new point cannot exceed the marker limit');
+  await visible('.add-marker:disabled');
+  assert.match(await evaluate('document.querySelector(".marker-entry").innerText'), /same pixel as marker 1/i);
   assert.equal(await evaluate(`!!document.querySelector('${undoPixel}')`), false,
     'undo never restores a stale draft after new text is pasted');
   await chooseMarker(256);
@@ -527,6 +576,14 @@ module.exports = async function workspace(probes) {
   await until(() => evaluate('document.querySelector(".marker-tools select").selectedIndex === 0'), 'caret tracks a pasted marker');
   assert.equal(await evaluate('!!document.querySelector(".sensor-frame, .marker-tools .repick")'), false,
     'Managers can navigate and edit the raw survey without accessing a still');
+  await click('.add-marker');
+  for (const [field, value] of [['Image X', '0'], ['Image Y', '640'], ['World X', '-4.5'], ['World Z', '0']]) {
+    await write('.coordinate-editor [aria-label="' + field + '"]', value);
+  }
+  await click('.coordinate-editor .apply');
+  assert.equal(await markerText(), pasted + '0 640 -4.5 0', 'keyboard entry accepts both pixel boundaries and omitted floor height');
+  await click('[aria-label="Undo adding marker 8"]');
+  assert.equal(await markerText(), pasted);
   await write('#marker-points', keyboardEdit);
   await write('dialog [name=floor]', '2');
   await write('dialog [name=forward]', '1 0 0');
@@ -547,6 +604,10 @@ module.exports = async function workspace(probes) {
   await action('phones');
   await visible('[data-action=revokePhone].danger');
   await currentSection('Controller');
+  await click('.workspace button[aria-pressed=false]');
+  await until(async () => !(await text()).includes('Expired · Phone'), 'hide expired grants');
+  await visible('[data-action=revokePhone]');
+  assert.equal(await count('revokePhone'), 0);
   await screenshot('paired-phones', 800, 560);
   await action('revokePhone');
   await click('dialog .ghost');
@@ -574,6 +635,11 @@ module.exports = async function workspace(probes) {
   await require('./controller-review.cjs')({...probes, nav, action, write, submit, text});
   await nav('Lights');
   await action('candidates');
+  await click('.workspace button[aria-pressed=false]');
+  await until(async () => !(await text()).includes('light.hall'), 'show only fixtures with an Add action');
+  await visible('[data-action=add]');
+  await click('.workspace button[aria-pressed=true]');
+  await until(async () => (await text()).includes('light.hall'), 'show all candidates again');
   await write('[aria-label="Filter list"]', 'office');
   await action('add');
   await visible('dialog form');
@@ -662,6 +728,17 @@ module.exports = async function workspace(probes) {
   const selectedOnly = 'dialog [aria-pressed]';
   const selectedZones = () => evaluate(`Array.from(document.querySelectorAll('dialog input[type=hidden]'), el => el.name)`);
   await write('[aria-label="Filter zones"]', 'Upstairs');
+  await evaluate(`document.querySelector('[aria-label="Filter zones"]').focus()`);
+  const focusedZone = () => evaluate('document.activeElement.closest("label")?.innerText');
+  assert.equal(await pixelKey('ArrowDown'), false);
+  assert.match(await focusedZone(), /center/);
+  assert.equal(await pixelKey('ArrowDown'), false);
+  assert.match(await focusedZone(), /east/);
+  assert.equal(await pixelKey('Enter'), false, 'keyboard navigation never submits the fixture');
+  await pixelKey('ArrowUp');
+  await pixelKey('ArrowUp');
+  assert.equal(await evaluate('document.activeElement.getAttribute("aria-label")'), 'Filter zones');
+  assert.deepEqual(await selectedZones(), ['zone/west'], 'moving focus preserves the hidden selection');
   const toggleMatches = 'dialog [aria-pressed] + button';
   await click(toggleMatches);
   assert.deepEqual(await selectedZones(), ['zone/west','zone/center','zone/east']);
@@ -679,13 +756,30 @@ module.exports = async function workspace(probes) {
   const assignmentReview = () => evaluate('document.querySelector(".assignment-review").innerText');
   assert.match(await assignmentReview(), /Remove · No reading · west/);
   assert.match(await assignmentReview(), /Disable management/);
+  await click('[aria-label="Revert removal of No reading · west"]');
+  assert.deepEqual(await selectedZones(), ['zone/west']);
+  assert.equal(await evaluate('document.querySelector("dialog [name=managed]").value'), 'No',
+    'reverting one removal leaves the management choice alone');
+  await click('.zone-options input');
   await click('.assignment-review button');
   assert.deepEqual(await selectedZones(), ['zone/west']);
   assert.equal(await evaluate('document.querySelector("dialog [name=managed]").value'), 'Yes');
   assert.equal(await count('assign'), 0, 'review and reset leave the fixture unchanged');
+  await click('.undo-assignment-reset');
+  assert.deepEqual(await selectedZones(), [], 'undo restores the exact draft after an accidental reset');
+  assert.equal(await evaluate('document.querySelector("dialog [name=managed]").value'), 'No');
+  await click('.assignment-review summary');
+  await click('[aria-label="Revert management change"]');
+  assert.equal(await evaluate('document.querySelector("dialog [name=managed]").value'), 'Yes');
+  assert.deepEqual(await selectedZones(), [], 'reverting management preserves zone edits');
+  assert.equal(await evaluate('document.querySelector("dialog form").checkValidity()'), false);
+  await click('.assignment-review button');
   await click(selectedOnly);
   assert.equal(await evaluate('document.querySelectorAll(".zone-options input").length'), 1);
+  await evaluate('document.querySelector(".zone-options input").focus()');
   await click('.zone-options input');
+  assert.equal(await evaluate('document.activeElement.getAttribute("aria-label")'), 'Filter zones',
+    'removing the last visible row returns focus to search');
   await until(() => evaluate('!document.querySelector("dialog form").checkValidity()'), 'management requires linked zones');
   await submit();
   assert.equal(await count('assign'), 0);
@@ -702,12 +796,20 @@ module.exports = async function workspace(probes) {
   await write('[aria-label="Filter zones"]', 'center');
   await click('.assignment-review summary');
   assert.match(await assignmentReview(), /Add · Office · east/, 'review includes edits hidden by the current search');
+  await click('[aria-label="Revert addition of Office · east · Upstairs"]');
+  assert.deepEqual(await selectedZones(), ['zone/west']);
+  assert.equal(await evaluate(`document.querySelector('[aria-label="Filter zones"]').value`), 'center');
+  await write('[aria-label="Filter zones"]', 'east');
+  await click('.zone-options input');
+  await write('[aria-label="Filter zones"]', 'center');
+  await click('.assignment-review summary');
   await screenshot('assignment-review', 840, 620);
   await write('[aria-label="Filter zones"]', 'Upstairs');
   await evaluate('window.trial.pendingAssignment = Promise.withResolvers(); true');
   await submit();
   await visible('dialog [type=submit]:disabled');
-  const assignmentControls = [toggleMatches, '.zone-options input', 'dialog [name=managed]', '.assignment-review button'];
+  const assignmentControls = [toggleMatches, '.zone-options input', 'dialog [name=managed]', '.assignment-review button',
+    '.assignment-review details button'];
   for (const selector of assignmentControls) {
     assert.equal(await evaluate(`document.querySelector(${JSON.stringify(selector)}).matches(':disabled')`), true,
       selector + ' is locked during an assignment save');
@@ -756,7 +858,7 @@ module.exports = async function workspace(probes) {
   const browseText = () => evaluate('document.querySelector(".related-readings").innerText');
   const assigned = '.room-map .related button:last-child';
   const linked = '.room-map .related button:first-child';
-  const overrides = '.room > .row [aria-haspopup=dialog]';
+  const overrides = '.room .light-overrides[aria-haspopup=dialog]';
   const opened = await evaluate('window.trial.log.length');
   await evaluate('window.trial.connection("live")');
   await visible('.plan-zone[aria-label="Desk"][aria-pressed=true]');

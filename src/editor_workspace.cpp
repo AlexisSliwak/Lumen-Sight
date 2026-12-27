@@ -168,18 +168,27 @@ std::string groupName(const JsonValue& group) {
     return title.substr(0, title.find("  ·  "));
 }
 
-std::optional<WorkspaceMatches> matchRows(const JsonValue& page, const char* query) {
-    if (!*query) return std::nullopt;
+std::vector<std::string> searchTerms(const char* query) {
     std::istringstream input(query);
     std::vector<std::string> words;
     for (std::string word; input >> word;) words.push_back(std::move(word));
+    return words;
+}
+
+bool containsTerms(const std::string& text, const std::vector<std::string>& words) {
+    return std::all_of(words.begin(), words.end(), [&](const std::string& word) {
+        return SDL_strcasestr(text.c_str(), word.c_str()) != nullptr;
+    });
+}
+
+std::optional<WorkspaceMatches> matchRows(const JsonValue& page, const char* query) {
+    if (!*query) return std::nullopt;
+    const auto words = searchTerms(query);
     if (words.empty()) return std::nullopt;
     WorkspaceMatches result;
     const auto test = [&](std::size_t index, const std::string& text) {
         ++result.total;
-        if (std::all_of(words.begin(), words.end(), [&](const std::string& word) {
-                return SDL_strcasestr(text.c_str(), word.c_str()) != nullptr;
-            })) {
+        if (containsTerms(text, words)) {
             result.indices.back().push_back(index);
             ++result.shown;
         }
@@ -219,6 +228,64 @@ void paragraph(const std::string& text) {
     ImGui::TextUnformatted(text.c_str());
     ImGui::PopTextWrapPos();
 }
+
+struct ZonePicker {
+    struct Zone {
+        std::string key, label;
+        bool initial{}, selected{};
+    };
+    std::vector<Zone> zones;
+    std::array<char, 128> query{};
+    bool onlySelected{}, focus{}, managed{}, initialManaged{};
+    std::vector<std::size_t> visible, changed;
+    std::size_t selected{}, visibleSelected{};
+    bool searching{};
+
+    explicit ZonePicker(const JsonValue& action) {
+        for (const auto& field : list(action, "fields")) {
+            const auto key = str(field, "key");
+            const bool checked = str(field, "initial") == "Yes";
+            if (key.starts_with("zone/")) zones.push_back({key, str(field, "label"), checked, checked});
+            if (key == "managed") managed = initialManaged = checked;
+        }
+        refresh();
+    }
+
+    // Hidden rows remain part of the draft, including previously assigned
+    // zones that the controller no longer reports.
+    void refresh() {
+        const auto terms = searchTerms(query.data());
+        searching = !terms.empty();
+        visible.clear();
+        changed.clear();
+        selected = visibleSelected = 0;
+        for (std::size_t i = 0; i < zones.size(); ++i) {
+            const auto& zone = zones[i];
+            if (zone.selected) ++selected;
+            if (zone.selected != zone.initial) changed.push_back(i);
+            if ((onlySelected && !zone.selected) || !containsTerms(zone.label, terms)) continue;
+            visible.push_back(i);
+            if (zone.selected) ++visibleSelected;
+        }
+    }
+
+    void toggleMatches() {
+        if (!searching || visible.size() < 2) return;
+        const bool select = visibleSelected != visible.size();
+        for (const auto index : visible) zones[index].selected = select;
+        refresh();
+    }
+
+    void reset() {
+        managed = initialManaged;
+        for (auto& zone : zones) zone.selected = zone.initial;
+        query.fill(0);
+        onlySelected = false;
+        refresh();
+    }
+
+    [[nodiscard]] bool valid() const { return !managed || selected > 0; }
+};
 } // namespace
 
 struct DesktopWorkspace::State {
@@ -242,6 +309,7 @@ struct DesktopWorkspace::State {
     std::string currentSection;
     std::string error;
     std::optional<JsonValue> form;
+    std::optional<ZonePicker> zonePicker;
     std::optional<JsonValue> retry;
     using Inputs = std::map<std::string, std::vector<char>>;
     Inputs values;
@@ -474,6 +542,7 @@ struct DesktopWorkspace::State {
     }
     void clearForm() {
         wipe(values);
+        zonePicker.reset();
         form.reset();
         openForm = false;
     }
@@ -490,6 +559,7 @@ struct DesktopWorkspace::State {
         // Freeze the review when the dialog opens. Empty evidence must fail
         // validation in the service instead of opting into a legacy request.
         const auto key = str(a, "key");
+        if (key == "assign") zonePicker.emplace(a);
         const bool countReview = key == "clear" || key == "reconcile";
         if (countReview || key == "active") {
             const auto store = [&](const char* name, const std::string& text) {
@@ -502,6 +572,16 @@ struct DesktopWorkspace::State {
             else store("reviewedEdgeId", review ? str(*review, "edgeId") : "");
         }
         openForm = true;
+    }
+
+    void collectAssignment() {
+        const auto store = [&](const std::string& name, bool checked) {
+            auto& buffer = values[name];
+            buffer.resize(4);
+            SDL_strlcpy(buffer.data(), checked ? "Yes" : "No", buffer.size());
+        };
+        for (const auto& zone : zonePicker->zones) store(zone.key, zone.selected);
+        store("managed", zonePicker->managed);
     }
 
     void actions(const JsonValue& v, float scale, bool omitLogin = false) {
@@ -580,6 +660,84 @@ struct DesktopWorkspace::State {
         return valid;
     }
 
+    bool drawAssignments(float scale, float maxHeight) {
+        auto& picker = *zonePicker;
+        if (!picker.zones.empty()) {
+            if (std::exchange(picker.focus, false)) ImGui::SetKeyboardFocusHere();
+            ImGui::SetNextItemWidth(-1);
+            bool refilter = ImGui::InputTextWithHint("##zone-search", "Find zones by name or ID",
+                picker.query.data(), picker.query.size(), ImGuiInputTextFlags_EscapeClearsAll
+                    | ImGuiInputTextFlags_AutoSelectAll);
+            if (ImGui::Checkbox("Selected only", &picker.onlySelected)) refilter = true;
+            if (picker.query[0]) {
+                if (ImGui::GetContentRegionAvail().x >= 310 * scale) ImGui::SameLine();
+                if (ImGui::Button("Clear search")) {
+                    picker.query.fill(0);
+                    picker.focus = refilter = true;
+                }
+            }
+            if (refilter) picker.refresh();
+            const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%zu of %zu selected", picker.selected, picker.zones.size());
+            if (picker.visibleSelected < picker.selected) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("· %zu hidden", picker.selected - picker.visibleSelected);
+            }
+            if (picker.searching && picker.visible.size() > 1) {
+                const std::string label = (picker.visibleSelected == picker.visible.size() ? "Clear " : "Select ")
+                    + std::to_string(picker.visible.size()) + " matches";
+                const auto& style = ImGui::GetStyle();
+                const float width = ImGui::CalcTextSize(label.c_str()).x + 2 * style.FramePadding.x;
+                if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width < right) ImGui::SameLine();
+                if (ImGui::Button(label.c_str())) picker.toggleMatches();
+            }
+            // Leave room for management, review, reset and confirmation on
+            // short screens. The list scrolls independently of the form.
+            const float row = ImGui::GetFrameHeightWithSpacing();
+            const float room = maxHeight - ImGui::GetCursorPosY() - 5 * row;
+            const float rows = static_cast<float>(std::clamp<std::size_t>(picker.visible.size(), 2, 5));
+            ImGui::BeginChild("Assignment zones", {0, std::clamp(room, 2 * row, rows * row)});
+            if (refilter) ImGui::SetScrollY(0);
+            if (picker.visible.empty()) ImGui::TextDisabled("No matching zones.");
+            bool edited = false;
+            for (const auto index : picker.visible) {
+                auto& zone = picker.zones[index];
+                ImGui::PushID(static_cast<int>(index));
+                if (ImGui::Checkbox("##zone", &zone.selected)) edited = true;
+                ImGui::SameLine();
+                paragraph(zone.label);
+                if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                if (ImGui::IsItemClicked()) {
+                    zone.selected = !zone.selected;
+                    edited = true;
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndChild();
+            if (edited) picker.refresh();
+        }
+        ImGui::Checkbox("Enable management", &picker.managed);
+        if (!picker.valid()) paragraph(picker.zones.empty()
+            ? "Turn off management or publish a zone first."
+            : "Select at least one zone or turn off management.");
+        const auto changes = picker.changed.size() + (picker.managed != picker.initialManaged ? 1U : 0U);
+        if (changes) {
+            const auto title = "Review changes (" + std::to_string(changes) + ")###assignment-review";
+            if (ImGui::CollapsingHeader(title.c_str())) {
+                for (const auto index : picker.changed) {
+                    const auto& zone = picker.zones[index];
+                    paragraph((zone.selected ? "Add · " : "Remove · ") + zone.label);
+                }
+                if (picker.managed != picker.initialManaged) {
+                    paragraph(picker.managed ? "Enable management" : "Disable management");
+                }
+            }
+            if (ImGui::Button("Reset changes")) picker.reset();
+        }
+        return picker.valid();
+    }
+
     void dialog(float scale) {
         if (dismissModal) {
             dismissModal = false;
@@ -593,12 +751,17 @@ struct DesktopWorkspace::State {
         const auto popup = title + "###workspace-form";
         const char* id = popup.c_str();
         if (openForm) { ImGui::OpenPopup(id); openForm = false; }
-        ImGui::SetNextWindowSize({460 * scale, 0}, ImGuiCond_Appearing);
-        ImGui::SetNextWindowSizeConstraints({0, 0}, {ImGui::GetMainViewport()->WorkSize.x, ImGui::GetMainViewport()->WorkSize.y * 0.90F});
+        const auto* viewport = ImGui::GetMainViewport();
+        const float maxHeight = viewport->WorkSize.y * 0.90F;
+        // Expanded reviews and retry messages can otherwise push the
+        // confirmation row below the bottom of a small window.
+        if (zonePicker) ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Always, {0.5F, 0.5F});
+        ImGui::SetNextWindowSize({460 * scale, 0}, zonePicker ? ImGuiCond_Always : ImGuiCond_Appearing);
+        ImGui::SetNextWindowSizeConstraints({0, 0}, {viewport->WorkSize.x, maxHeight});
         if (!ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
         paragraph(str(*form, "confirm"));
         paragraph(error);
-        const bool valid = drawFields(*form, values, scale, -1);
+        const bool valid = zonePicker ? drawAssignments(scale, maxHeight) : drawFields(*form, values, scale, -1);
         ImGui::Spacing();
         ImGui::BeginDisabled(!valid);
         const auto submitLabel = str(*form, "submit");
@@ -609,15 +772,19 @@ struct DesktopWorkspace::State {
         if (submit && form) {
             const auto key = str(*form, "key");
             const auto target = str(*form, "target");
+            if (zonePicker) collectAssignment();
             ImGui::CloseCurrentPopup();
             send(key, target);
         }
         ImGui::EndPopup();
     }
 
+    [[nodiscard]] bool watchingLiveStatus() const {
+        return visible && !form && str(page, "title") == "Live status";
+    }
+
     [[nodiscard]] bool liveRefreshDue() const {
-        return visible && !result.valid() && !form && str(page, "title") == "Live status"
-            && Clock::now() >= nextLiveRefresh;
+        return !result.valid() && watchingLiveStatus() && Clock::now() >= nextLiveRefresh;
     }
 
     bool notices(float scale) {
@@ -1024,14 +1191,14 @@ bool DesktopWorkspace::checkSearch() {
     workspace.focusSearch();
     if (!state.focusFilter || !state.matches || state.matches->shown != 2) return false;
     state.draw(1.0F, false, false);
-    if (state.focusFilter || state.result.valid()) return false;
+    if (state.focusFilter || state.result.valid() || !workspace.needsFrequentRefresh()) return false;
     state.receive(parse(R"({"background":true,"live":{"home":"b","rows":[]}})"));
     if (!state.matches || state.matches->shown != 2) return false;
     state.receive(parse(R"({"background":true,"live":{"home":"a","rows":[]}})"));
     if (!state.matches || state.matches->shown || !state.matches->indices.empty()) return false;
     state.receive(parse(R"({"title":"Lights","home":"a","signedIn":true,"role":"owner","rows":[
         {"title":"Porch","id":"porch"},{"title":"Kitchen","id":"here","detail":"Reported off"}]})"));
-    if (state.matches) return false;
+    if (state.matches || workspace.needsFrequentRefresh()) return false;
     const auto row = matchRows(state.page, "here OFF");
     if (!row || row->indices.front() != std::vector<std::size_t>{1}) return false;
     state.receive(live);
@@ -1065,6 +1232,50 @@ bool DesktopWorkspace::checkFormRecovery() {
     };
     if (!reviewed("reviewedRevision", "2") || !reviewed("reviewedWorldRevision", "3")
         || !reviewed("reviewedCount", "0")) return false;
+    state.choose(parse(R"({"key":"assign","target":"entry","fields":[
+        {"key":"zone/a","label":"Upper hall · a","initial":"Yes","kind":"toggle"},
+        {"key":"zone/b","label":"Hall · upper-b","initial":"No","kind":"toggle"},
+        {"key":"zone/c","label":"No reading · c","initial":"Yes","kind":"toggle"},
+        {"key":"managed","initial":"Yes","kind":"choice"}]})"));
+    if (!state.zonePicker || !state.values.empty()) return false;
+    auto& picker = *state.zonePicker;
+    if (picker.selected != 2 || !picker.valid()) return false;
+    const auto search = [&](const char* query) {
+        SDL_strlcpy(picker.query.data(), query, picker.query.size());
+        picker.refresh();
+    };
+    search("  ");
+    picker.toggleMatches();
+    if (!picker.changed.empty()) return false;
+    search("HALL  upper");
+    if (picker.visible.size() != 2 || picker.visibleSelected != 1) return false;
+    picker.toggleMatches();
+    if (picker.selected != 3 || picker.changed != std::vector<std::size_t>{1}) return false;
+    picker.toggleMatches();
+    if (picker.selected != 1 || picker.changed != std::vector<std::size_t>{0}) return false;
+    picker.onlySelected = true;
+    picker.refresh();
+    if (!picker.visible.empty() || picker.selected != 1) return false;
+    state.collectAssignment();
+    if (!reviewed("zone/a", "No") || !reviewed("zone/b", "No")
+        || !reviewed("zone/c", "Yes") || !reviewed("managed", "Yes")) return false;
+    state.prepareRetry(nullptr);
+    state.receive(failure);
+    if (!state.zonePicker || !state.openForm || state.zonePicker->selected != 1) return false;
+    search("");
+    if (picker.visible != std::vector<std::size_t>{2}) return false;
+    picker.zones[2].selected = false;
+    picker.refresh();
+    if (picker.valid()) return false;
+    picker.managed = false;
+    if (!picker.valid()) return false;
+    picker.reset();
+    state.collectAssignment();
+    if (picker.onlySelected || picker.query[0] || !picker.changed.empty()
+        || !reviewed("zone/a", "Yes") || !reviewed("zone/c", "Yes") || !reviewed("managed", "Yes")) return false;
+    state.receive(parse(R"({"title":"Lights","home":"b","signedIn":true,"role":"owner"})"));
+    if (state.zonePicker || !state.values.empty()) return false;
+    state.receive(page);
     state.choose(parse(R"({"key":"reconcile","fields":[{"key":"count","initial":"3"}],"countReview":{"worldRevision":4,"count":3}})"));
     if (!reviewed("reviewedWorldRevision", "4") || !reviewed("reviewedCount", "3")
         || occupancyCount(" 0 ") != 0 || occupancyCount("010000") != 10'000 || occupancyCount(" 12 ") != 12) return false;
@@ -1186,8 +1397,13 @@ bool DesktopWorkspace::checkFormRecovery() {
 
 DesktopWorkspace::DesktopWorkspace() : state_(std::make_unique<State>()) {}
 DesktopWorkspace::~DesktopWorkspace() = default;
+bool DesktopWorkspace::needsFrequentRefresh() const {
+    return state_->result.valid() || state_->watchingLiveStatus();
+}
 void DesktopWorkspace::focusSearch() {
-    if (!state_->form && state_->canFilter()) state_->focusFilter = true;
+    if (state_->zonePicker) state_->zonePicker->focus = true;
+    else if (!state_->form && state_->canFilter() &&
+             !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) state_->focusFilter = true;
 }
 void DesktopWorkspace::checkInstallation() { state_->started = true; state_->send("doctor"); }
 bool DesktopWorkspace::checkingInstallation() const { return state_->result.valid(); }

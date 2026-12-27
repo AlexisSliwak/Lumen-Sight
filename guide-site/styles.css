@@ -355,6 +355,17 @@ details p { margin-block: 16px 4px; }
 .chapter-topics a { flex: 1; display: flex; align-items: center; padding-block: 10px; min-height: 44px; font-size: 14px; color: var(--text); }
 .chapter-topics a:hover, .chapter-topics a:focus, .chapter-topics a[aria-current] { color: var(--accent); }
 .section [data-topic].current-topic { outline: 2px solid var(--accent); outline-offset: 6px; }
+.step-help { margin-top: 14px; }
+.step-help a { justify-content: space-between; gap: 12px; }
+.step-help a::after { content: "→" / ""; color: var(--accent); }
+.troubleshooting { display: grid; gap: 12px; }
+.troubleshooting h3 { margin-bottom: 6px; }
+.troubleshooting details { padding: 0 20px; }
+.troubleshooting summary { padding: 14px 20px; margin-inline: -20px; }
+.troubleshooting summary:focus-visible, .step-help summary:focus-visible { outline-offset: -3px; border-radius: 10px; }
+.troubleshooting p { margin: 0; padding-bottom: 16px; }
+.troubleshooting p a { color: var(--accent); text-decoration: underline; }
+.troubleshooting .return-step { padding-block: 12px; border-top: 1px solid var(--line); }
 .steps, .tool-workflows, .pipeline-list { display: grid; gap: 16px; }
 .step-card, .tool-workflows article, .target-map, .format-card, .scenario-run, .finish-card, .clutter-note {
   border-radius: 15px;
@@ -666,13 +677,14 @@ blockquote { font-size: 24px; letter-spacing: -.02em; margin-top: 14px; }
   .guide-notice p { font-size: 13px; }
   .guide-actions :is(button, a), .save-action, .saved-row button { min-height: 44px; }
 }
-@media (max-width: 425px) {
+@media (max-width: 460px) {
   .masthead { gap: 4px; }
   .utilities { gap: 1px; }
   .topbar .brand { font-size: 17px; gap: 6px; }
   .brand-mark { width: 28px; height: 28px; }
 }
 @media (max-width: 355px) {
+  .masthead { --space: 10px; }
   .topbar .brand { font-size: 15px; gap: 4px; }
   .brand-mark { width: 22px; height: 22px; }
   .utilities button { width: 40px; padding-inline: 8px; }

@@ -20,7 +20,7 @@ import {
 } from "react-native";
 import { initialWindowMetrics, SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { occupancyCorrectionProblem, parseOccupancyCount } from "../../shared/occupancy";
-import { canConfigure, Controller, propertyNeedsRefresh, samePropertyReview } from "./controller";
+import { canConfigure, Controller, pinnedLight, propertyNeedsRefresh, samePropertyReview, type LightPin, type State } from "./controller";
 import { platform } from "./platform";
 import { API_ENDPOINT } from "./config";
 
@@ -30,7 +30,8 @@ import { SavedPasses } from "./SavedPasses";
 import { PhoneNotice, SettingsPanel } from "./SettingsPanel";
 import { PhoneSettings } from "./preferences";
 import { MappingScreen } from "./MappingScreen";
-import { ActivationCheck, cameraFlag, CameraHint, DeviceList, HomeOverview, isOverride, lightFlag, PropertyList, sectionFlag, type PropertyTab } from "./PropertyViews";
+import { ActivationCheck, cameraFlag, CameraHint, DeviceList, DeviceTitle, HomeOverview, isOverride,
+  lightFlag, PinButton, PropertyList, sectionFlag, type Pins, type PropertyTab } from "./PropertyViews";
 import { useZoneGroups, ZoneActivity, zoneLabel, type HomeView } from "./ZoneActivity";
 import type { Runtime } from "./models";
 
@@ -93,8 +94,10 @@ type Selection = {
   tab: PropertyTab;
   home?: string;
   focus?: string;
+  lightPin?: LightPin;
   overview?: HomeView;
   overrides?: boolean;
+  editsOnly?: boolean;
   zone?: string;
 };
 
@@ -109,7 +112,7 @@ export function Application({ controller }: { controller: Controller }) {
   const [selection, choose] = useState<Selection>({tab: "home"});
   const tab = selection.tab;
   const home = state.home?.id;
-  const {focus, overview, zone, overrides} = selection.home === home ? selection : {};
+  const {focus, lightPin, overview, zone, overrides, editsOnly} = selection.home === home ? selection : {};
   const setTab = (next: PropertyTab, id?: string) => choose({tab: next, home, overview, focus: id});
   const showHome = (view: HomeView) => choose({tab: "home", home, overview: view});
   const openZone = (id: string) => choose({tab: "lights", home, overview, zone: id});
@@ -119,7 +122,20 @@ export function Application({ controller }: { controller: Controller }) {
   const compact = height < 680 || width < 355 || fontScale > 1.15;
   const rail = width >= 760 && height >= 540 && fontScale < 1.5;
   const [panel, setPanel] = useState<"settings" | "update" | "passes" | null>(null);
-  const exploringZones = tab === "home" && (overview?.zones || overview?.term.trim());
+  const pins: Pins = {
+    items: state.pins,
+    set: home && state.home?.role !== "unverified" ? (target, selected) => controller.setPin(home, target, selected) : undefined,
+    open: target => {
+      // A live frame may arrive while the previous Home button is still on screen.
+      const current = controller.getSnapshot();
+      if (!current.runtime || !current.pins.includes(target)) return;
+      if (target.tab === "lights") {
+        if (pinnedLight(current.runtime, target)) choose({tab: "lights", home, overview, lightPin: target});
+      } else if (target.tab === "zone") openZone(target.id);
+      else setTab(target.tab, target.id);
+    },
+  };
+  const exploringZones = tab === "home" && (overview?.zones || overview?.term.trim() || pins.items.some(pin => pin.tab === "zone"));
   const groups = useZoneGroups(!panel && (exploringZones || zone) ? state.runtime : null);
   const group = zone ? groups.get(zone) : undefined;
   const [preferences] = useState(() => new PhoneSettings(controller.api.credentials));
@@ -432,11 +448,14 @@ export function Application({ controller }: { controller: Controller }) {
                     <Button title="Retry connection" disabled={state.busy} onPress={() => void controller.refresh()}/>
                   </View>
                 ) : tab === "home" && overview?.zones ? (
-                  <ZoneActivity groups={groups} view={overview} change={showHome} open={openZone} stale={stale}/>
+                  <ZoneActivity groups={groups} view={overview} change={showHome} open={openZone} stale={stale}
+                    renderPin={(id, name) => <PinButton pins={pins} target={{tab: "zone", id}} label={"Zone · " + name}/>}/>
                 ) : tab === "home" && state.runtime ? (
                   <HomeOverview key={state.home.id} runtime={state.runtime} stale={stale}
                     term={overview?.term ?? ""} change={showHome} groups={groups} openZone={openZone}
                     settings={preferences} open={setTab}
+                    pins={pins} edits={state.countEdits.size}
+                    showEdits={() => choose({tab: "occupancy", home, editsOnly: true})}
                     readiness={configure && !needsRefresh && state.runtime.applied !== "active" &&
                       <ActivationCheck key={`${state.home.role}/${state.runtime.worldRevision}/${state.runtime.configRevision}`}
                         controller={controller} runtime={state.runtime} busy={state.busy} open={setTab}/>}
@@ -445,14 +464,16 @@ export function Application({ controller }: { controller: Controller }) {
                   <DeviceList
                     key={state.home.id + "/lights/" + (zone ?? "")}
                     entries={zone ? group?.lights ?? [] : state.runtime?.lights ?? []}
-                    focus={focus} flag={lightFlag} search="Search lights"
+                    focus={lightPin && state.runtime && state.pins.includes(lightPin) ? pinnedLight(state.runtime, lightPin)?.id : focus}
+                    flag={lightFlag} search="Search lights"
                     override={isOverride} overridesOnly={overrides}
                     header={zone && <View style={styles.card}>
                       <Text style={styles.kicker}>LINKED LIGHTS</Text>
                       <Text style={styles.label} accessibilityRole="header">{group ? zoneLabel(group.zone) : zone}</Text>
                       {stale && <Text style={styles.highlight}>Last known readings. Live controller status is unconfirmed.</Text>}
                       <View style={styles.row}>
-                        <Button title={overview?.zones ? "Back to zones" : "Back to search"} tone="quiet" onPress={() => setTab("home")}/>
+                        <Button title={overview?.zones ? "Back to zones" : overview?.term.trim() ? "Back to search" : "Back to overview"}
+                          tone="quiet" onPress={() => setTab("home")}/>
                         <Button title="Show all lights" tone="quiet" onPress={() => setTab("lights")}/>
                       </View>
                     </View>}
@@ -461,7 +482,7 @@ export function Application({ controller }: { controller: Controller }) {
                     renderItem={({ item }) => (
                       <View style={styles.card}>
                         <Text style={styles.kicker}>{item.managed === false ? "UNMANAGED" : "LIGHT"} · {item.entity ?? item.id}</Text>
-                        <Text style={styles.title}>{item.name}</Text>
+                        <DeviceTitle pins={pins} tab="lights" item={item}/>
                         <Text style={styles.highlight}>
                           Reported: {item.reported} · Desired:{" "}
                           {item.desiredOn ? "on" : "off"}
@@ -564,7 +585,7 @@ export function Application({ controller }: { controller: Controller }) {
                     renderItem={({ item }) => (
                       <View style={styles.card}>
                         <Text style={styles.kicker}>CAMERA · {item.id}</Text>
-                        <Text style={styles.title}>{item.name}</Text>
+                        <DeviceTitle pins={pins} tab="cameras" item={item}/>
                         <Text style={styles.label}>
                           Last report {item.state.replace(/_/g, " ")} ·{" "}
                           {item.calibrated ? "Calibrated" : "Uncalibrated"}
@@ -618,6 +639,7 @@ export function Application({ controller }: { controller: Controller }) {
                 ) : tab === "occupancy" && state.runtime ? (
                   <PeopleList key={state.home.id + "/" + state.home.role}
                     runtime={state.runtime} focus={focus}
+                    pins={pins} edits={state.countEdits} editsOnly={editsOnly}
                     controller={controller} readOnly={!configure} disabled={disabled}/>
                 ) : (
                   <MappingScreen
@@ -636,53 +658,37 @@ export function Application({ controller }: { controller: Controller }) {
     </SafeAreaView>
   );
 }
-function PeopleList({runtime, focus, controller, readOnly, disabled}: {
+function PeopleList({runtime, focus, controller, readOnly, disabled, pins, edits, editsOnly}: {
   runtime: Runtime; focus?: string; controller: Controller; readOnly: boolean; disabled: boolean;
+  pins: Pins; edits: State["countEdits"]; editsOnly?: boolean;
 }) {
-  const {sections} = runtime;
-  // FlatList may unmount a filtered or offscreen row. Keep drafts with the property.
-  type Draft = {text: string; queuedFrom?: number};
-  const [drafts, updateDrafts] = useState(() => new Map<string, Draft>());
+  const [editing, setEditing] = useState<string>();
   useEffect(() => {
-    if (!drafts.size) return;
-    // A reconnect can skip the matching report. Retire only the edit that was queued.
-    let next: Map<string, Draft> | undefined;
-    for (const {id, count} of sections) {
-      const draft = drafts.get(id);
-      if (!draft) continue;
-      const matched = parseOccupancyCount(draft.text) === count;
-      if (!matched && (draft.queuedFrom === undefined || draft.queuedFrom === count)) continue;
-      next ??= new Map(drafts);
-      next.delete(id);
-    }
-    if (next) updateDrafts(next);
-  }, [sections, drafts]);
-  return <DeviceList entries={sections} focus={focus} flag={sectionFlag} search="Search sections"
+    // Removing a focused native input during a live update can skip its blur event.
+    if (!editing) return;
+    const section = runtime.sections.find(item => item.id === editing);
+    if (!section || occupancyCorrectionProblem(section.coverage, section.inferred)) setEditing(undefined);
+  }, [editing, runtime.sections]);
+  return <DeviceList entries={runtime.sections} focus={focus} flag={sectionFlag} search="Search sections"
+    edits={edits} editsOnly={editsOnly} editing={editing}
     empty="No occupancy sections in this snapshot."
     renderItem={({item}) => <Occupancy
       section={item} readOnly={readOnly} disabled={disabled}
-      value={drafts.get(item.id)?.text ?? String(item.count)}
-      setValue={text => updateDrafts(previous => {
-        const next = new Map(previous);
-        if (text === String(item.count)) next.delete(item.id);
-        else next.set(item.id, {text});
-        return next;
-      })}
+      pins={pins} queued={edits.get(item.id)?.queuedFrom !== undefined}
+      value={edits.get(item.id)?.text ?? String(item.count)}
+      onEditing={active => setEditing(current => active ? item.id : current === item.id ? undefined : current)}
+      setValue={text => controller.editCount(runtime.homeId, item.id, text)}
       save={(count, unchanged) => {
-        const reviewed = drafts.get(item.id);
+        const reviewed = edits.get(item.id);
         void controller.confirm(
           () => confirm(
             "Correct " + item.name + " to " + count + "?",
             item.id + " · World " + runtime.worldRevision + " · The last reported count is " + item.count + ". This queues a correction and can affect automatic lighting.",
           ),
-          () => controller.command("occupancy", item.id, {count}, () => {
-            updateDrafts(current => {
-              if (!reviewed || current.get(item.id) !== reviewed) return current;
-              return new Map(current).set(item.id, {...reviewed, queuedFrom: item.count});
-            });
-          }),
+          () => controller.command("occupancy", item.id, {count}),
           false,
-          current => unchanged() && samePropertyReview(runtime, current) && current?.sections.some(section =>
+          current => unchanged() && controller.getSnapshot().countEdits.get(item.id) === reviewed &&
+            samePropertyReview(runtime, current) && current?.sections.some(section =>
             section.id === item.id && section.name === item.name && section.count === item.count &&
             section.coverage === item.coverage && section.inferred === item.inferred) === true,
         );
@@ -692,15 +698,21 @@ function PeopleList({runtime, focus, controller, readOnly, disabled}: {
 
 function Occupancy({
   section,
+  pins,
+  queued,
   value,
   setValue,
+  onEditing,
   readOnly,
   disabled,
   save,
 }: {
   section: Runtime["sections"][number];
+  pins: Pins;
+  queued: boolean;
   value: string;
   setValue: (value: string) => void;
+  onEditing: (active: boolean) => void;
   readOnly: boolean;
   disabled: boolean;
   save: (count: number, unchanged: () => boolean) => void;
@@ -710,13 +722,14 @@ function Occupancy({
   const problem = occupancyCorrectionProblem(section.coverage, inferred);
   const parsed = parseOccupancyCount(value);
   const change = (text: string) => { ++edit.current; setValue(text); };
+  const reset = () => { onEditing(false); change(String(count)); };
   const adjust = (step: number) => {
     if (parsed !== undefined) change(String(parsed + step));
   };
   return (
     <View style={styles.card}>
       <Text style={styles.kicker}>SECTION · {section.id}</Text>
-      <Text style={styles.title}>{name}</Text>
+      <DeviceTitle pins={pins} tab="occupancy" item={section}/>
       <Text style={styles.label}>
         {count} {count === 1 ? "person" : "people"} ·{" "}
         {uncertainCount == null
@@ -731,11 +744,18 @@ function Occupancy({
         Inferred occupancy {inferred == null ? "unknown" : inferred ? "enabled" : "disabled"}
       </Text>
       {!readOnly && problem && <Text style={styles.note}>{problem}</Text>}
+      {value !== String(count) && <Text style={styles.note}>{queued
+        ? "Correction queued. Check the next reported count before trying again."
+        : "This edit stays on this phone while the property is open."}</Text>}
+      {!readOnly && problem && value !== String(count) &&
+        <Button title={"Clear local edit for " + name} tone="quiet" onPress={reset}/>}
       {!readOnly && !problem && <>
         <Field
           label={`Correct count for ${name}`}
           value={value}
           onChange={change}
+          onFocus={() => onEditing(true)}
+          onBlur={() => onEditing(false)}
           numeric
         />
         {parsed === undefined && <Text style={styles.highlight}>Enter a whole number from 0 to 10,000.</Text>}
@@ -745,7 +765,7 @@ function Occupancy({
           <Button title="+1" accessibilityLabel={`Add one to ${name}`} tone="quiet"
             disabled={parsed === undefined || parsed >= 10_000} onPress={() => adjust(1)}/>
           {value !== String(count) && <Button title={`Reset to ${count}`} accessibilityLabel={`Reset ${name} to reported count`}
-            tone="quiet" onPress={() => change(String(count))}/>}
+            tone="quiet" onPress={reset}/>}
         </View>
         <Button
           title={`Reconcile ${name}`}

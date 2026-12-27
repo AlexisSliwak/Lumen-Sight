@@ -13,6 +13,7 @@ import {
   type DesktopOffer, type DesktopTarget, type ReadyInstaller,
 } from '../../dist/cli/services/studio-updates.js';
 import type {SettingsState} from './contracts';
+import {cancelledUpdate} from './application-updates';
 
 function preferencePreview(value: Preferences) {
   const on = (enabled: boolean) => enabled ? 'On' : 'Off';
@@ -136,18 +137,18 @@ export class SettingsDesk {
     if (operation !== this.#operation) return;
     this.#operation = undefined;
     this.#automatic = false;
+    // Some cancelled requests still resolve. Report the stop even when no exception was thrown.
+    const cancelled = operation.signal.aborted;
     operation.abort();
     if (this.#restorePending) {
       this.#restorePending = false;
       void this.#restore();
-    } else this.#publish({phase: 'idle'});
+    } else this.#publish({phase: 'idle', ...(cancelled ? {failure:false, status:cancelledUpdate} : {})});
   }
 
   #failure(operation: AbortController, error: unknown) {
-    if (operation !== this.#operation) return;
-    this.#publish(operation.signal.aborted
-      ? {failure: false, status: 'Cancelled. The running version is unchanged.'}
-      : {failure: true, status: error instanceof Error ? error.message : 'Check your connection and retry.'});
+    if (operation !== this.#operation || operation.signal.aborted) return;
+    this.#publish({failure: true, status: error instanceof Error ? error.message : 'Check your connection and retry.'});
   }
 
   async #restore() {

@@ -4,6 +4,16 @@
 
 ### LumenSight Studio
 
+- Find exact IDs across large properties, pin live readings and filter zone
+  activity and fixture history. Open the relevant camera or occupancy section
+  from Overview. Create a property directly in a reviewed household.
+- Edit individual calibration coordinates, undo marker changes and revert
+  single zone assignments. Compare how moving, changing eye height or
+  adjusting a counter affects a sightline in Light study.
+- Pin a service check, compare later results and review recent update
+  attempts. Open troubleshooting from an offline checklist and return to
+  the same instruction.
+
 - Trace a zone to its lights and a light to its zones from Overview. Review
   changes across filtered assignments and keep links with missing readings.
 - Add another Home Assistant light from the fixture receipt. Reposition a
@@ -86,6 +96,10 @@
 
 ### Lighting and mapping
 
+- Select a waypoint by its label, edit time, position and gaze together,
+  insert a pose at the playhead and frame a route in the native editor.
+  Review filtered zone assignments in the property workspace.
+
 - Check a camera's last reported issue and suggested next step. Review a
   corrected count for an eligible blind section and refresh to check the
   controller's report. A changed controller invalidates a pending review.
@@ -123,6 +137,13 @@
   passes before applying them and recover earlier models as new revisions.
 
 ### Services and mobile
+
+- Pin readings in the terminal or on the phone. Return to unsent count
+  corrections, prepare surveyed positions, filter saved passes and inspect
+  reconstruction previews from three directions on the phone.
+- Switch between authenticator and recovery code entry during browser
+  approval. Edge and worker health failures now give a short diagnostic
+  without displaying credentials or service response bodies.
 
 - Inspect zone activity and linked fixtures from the phone. Resume one
   saved mapping pass from its acknowledged frames.

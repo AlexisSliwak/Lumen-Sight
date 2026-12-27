@@ -683,7 +683,9 @@ function readingsFor(snapshot: RuntimeSnapshot) {
       : section ? `${section.count} ${section.count === 1 ? 'person' : 'people'} · ${section.confidence}`
       : values.map((value, column) => `${group.columns[column + 1]} ${value}`).join(' · ');
     return {
-      key: `${group.columns[0]}:${id}`, title, section, light, camera, zone, issue, override,
+      // A rebind must not redirect an open detail or pin to a different device.
+      key: light ? JSON.stringify([light.id, light.entityId]) : `${group.columns[0]}:${id}`,
+      title, section, light, camera, zone, issue, override,
       label: `${title} · ${detail}`,
       description: line(light
         ? `${id} · ${light.entityId} · ${light.managed ? 'managed' : 'unmanaged'}${override ? ' · Until Resume Auto' : ''}`
@@ -697,8 +699,35 @@ function readingsFor(snapshot: RuntimeSnapshot) {
 }
 
 type Catalog = ReturnType<typeof readingsFor>;
+type Reading = Catalog['readings'][number];
+type Pins = ReadonlyMap<string, Pick<Reading, 'title' | 'description'>>;
 
-function readingDetails(row: Catalog['readings'][number], catalog: Catalog, snapshot: RuntimeSnapshot) {
+function readingIdentity(row: Reading) {
+  return row.light ? line(`${row.light.id} · ${row.light.entityId}`) : row.description;
+}
+
+function watchlist(readings: readonly Reading[], pins: Pins): Reading[] {
+  if (!pins.size) return [];
+  const present = new Map<string, Reading>();
+  for (const row of readings) if (pins.has(row.key)) present.set(row.key, row);
+  // Keep pin order when issues resolve. Missing targets retain only their identifiers.
+  return Array.from(pins, ([key, pin]) => present.get(key) ?? {
+    ...pin, key, label: `No reading · ${pin.title}`, issue: '', override: false,
+    light: undefined, zone: undefined, camera: undefined, section: undefined,
+  });
+}
+
+// Keep the value visible before a long name can crowd it off a small screen.
+function compactWatchLabel(row: Reading) {
+  if (row.issue) return `! ${row.issue} · ${row.title}`;
+  if (row.light) return `Reported ${row.light.reportedState} · ${row.title}`;
+  if (row.zone) return `${row.zone.transition.replaceAll('_', ' ')} · ${row.title}`;
+  if (row.camera) return `${row.camera.state.replaceAll('_', ' ')} · ${row.title}`;
+  if (row.section) return `${row.section.count} ${row.section.count === 1 ? 'person' : 'people'} · ${row.title}`;
+  return row.label;
+}
+
+function readingDetails(row: Reading, catalog: Catalog, snapshot: RuntimeSnapshot) {
   const {light, camera, section, zone} = row;
   const lines = [row.label, row.description];
   if (row.issue) lines.push('! ' + row.issue);
@@ -842,7 +871,8 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
   const [details, setDetails] = useState<string>();
   const [failedRead, setFailedRead] = useState(false);
   const unrefreshed = useRef('');
-  const [filter, setFilter] = useState<'all' | 'issues' | 'overrides'>('all');
+  const [filter, setFilter] = useState<'all' | 'issues' | 'overrides' | 'watch'>('all');
+  const [pins, setPins] = useState<Pins>(() => new Map());
   const [selection, setSelection] = useState<string>();
   const {search, setSearch, editSearch} = useSearch(true);
   const active = useRef(true);
@@ -854,13 +884,17 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
   const manage = owner || home.role === 'manager';
   const catalog = useMemo(() => readingsFor(snapshot), [snapshot]);
   const {readings, issues, overrides, zones, sections} = catalog;
+  const watching = filter === 'watch';
+  const filtered = useMemo(() => {
+    if (filter === 'issues') return readings.filter(row => row.issue);
+    if (filter === 'overrides') return readings.filter(row => row.override);
+    if (filter === 'watch') return watchlist(readings, pins);
+    return readings;
+  }, [filter, readings, pins]);
   const visible = useMemo(() => {
-    const matches = search?.trim() ? matchWords(search) : undefined;
-    if (filter === 'all' && !matches) return readings;
-    return readings.filter(row => {
-      if (filter === 'issues' && !row.issue) return false;
-      if (filter === 'overrides' && !row.override) return false;
-      if (!matches) return true;
+    if (!search?.trim()) return filtered;
+    const matches = matchWords(search);
+    return filtered.filter(row => {
       const {light, zone, section} = row;
       return matches([
         row.label, row.issue, row.description,
@@ -870,10 +904,12 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
         section && 'occupancy', section?.kind, section?.coverage,
       ].join(' '));
     });
-  }, [filter, readings, search, zones, sections]);
+  }, [filtered, search, zones, sections]);
   const index = Math.max(0, visible.findIndex(reading => reading.key === selection));
   // A changing filter may hide the reviewed fixture. Never switch the open detail to a neighbor.
   const current = details ? readings.find(row => row.key === details) : visible[index];
+  const pinKey = details ?? current?.key;
+  const pin = pinKey ? pins.get(pinKey) : undefined;
   const detailText = useMemo(() => details && current ? readingDetails(current, catalog, snapshot) : undefined,
     [details, current, catalog, snapshot]);
   const compact = terminal.columns < 78;
@@ -885,18 +921,22 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
       (compact ? 'E editor · R refresh · S homes · Q exit' : 'E live editor · R refresh · S switch home · Q exit'),
   ].filter(Boolean);
   const inspect = current ? ' · Enter details' : '';
-  const clear = filter === 'all' ? '' : ' · Esc all';
+  const clear = filter === 'all' || search !== undefined ? '' : ' · Esc all';
+  const pinAction = pin ? 'P unpin' : current ? 'P pin' : '';
+  const watchAction = watching ? 'W all' : narrow ? 'W watch' : 'W watchlist';
   let hints: string[];
   if (search !== undefined) {
     hints = [current ? '↑/↓ · Enter focus · Esc clear' : 'Esc clear search'];
   } else if (tiny) {
-    hints = [`↑/↓ · / find${inspect}`, 'R refresh · ? more · S homes'];
+    const quickAction = pins.size && !watching ? watchAction : pinAction || watchAction;
+    hints = [`↑/↓ · / find${inspect}`, `R refresh · ? more · ${quickAction}`];
   } else if (narrow) {
-    hints = [`↑/↓ · / find${inspect} · ? more`, 'I issues · V overrides · R refresh', `S homes · Q exit${clear}`];
+    hints = [`↑/↓ · / find${inspect} · ? more`, 'I issues · V overrides · R refresh',
+      [pinAction, watchAction, 'S homes', 'Q exit'].filter(Boolean).join(' · ')];
   } else {
     hints = [
-      `↑/↓ · PgUp/PgDn · / find · I issues · V overrides${clear}`,
-      `Home/End${inspect} · ? status and help`, ...actions,
+      `↑/↓ · PgUp/Dn · / find · I issues · V overrides${clear}`,
+      ['Home/End' + inspect, pinAction, watchAction, '? help'].filter(Boolean).join(' · '), ...actions,
     ];
   }
   const notices = notice && details !== 'property' ? notice.split('\n').slice(0, tiny ? 1 : narrow ? 2 : 3) : [];
@@ -1065,6 +1105,17 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
       return;
     }
 
+    if (command === 'p' && search === undefined && pinKey && (current || pin)) {
+      setPins(previous => {
+        const next = new Map(previous);
+        if (next.has(pinKey)) next.delete(pinKey);
+        else if (current) next.set(pinKey, {title: current.title, description: readingIdentity(current)});
+        return next;
+      });
+      setSelection(watching && pin ? (visible[index + 1] ?? visible[index - 1])?.key : pinKey);
+      return;
+    }
+
     if (details) {
       if (key.escape || key.return || command === '?') {
         setDetails(command === '?' && details !== 'property' ? 'property' : undefined);
@@ -1098,8 +1149,8 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
       setDetails('property');
     } else if (command === '/') {
       setSearch('');
-    } else if (command === 'i' || command === 'v' || (key.escape && filter !== 'all')) {
-      const desired = command === 'i' ? 'issues' : command === 'v' ? 'overrides' : 'all';
+    } else if (command === 'i' || command === 'v' || command === 'w' || (key.escape && filter !== 'all')) {
+      const desired = command === 'i' ? 'issues' : command === 'v' ? 'overrides' : command === 'w' ? 'watch' : 'all';
       setFilter(filter === desired ? 'all' : desired);
       setSelection(current?.key);
     } else if (command === 's' || key.escape) {
@@ -1174,9 +1225,11 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
   const status = `${stale ? 'Last known · ' : ''}${state} · edge ${edge.state}`;
   const filterName = filter === 'issues' ? 'Issues only' : filter === 'overrides' ? 'Overrides only' : 'All readings';
   const counts = `${issues} ${issues === 1 ? 'issue' : 'issues'} · ${overrides} ${overrides === 1 ? 'override' : 'overrides'}`;
-  const summary = !narrow ? filterName + ' · ' + counts : filter === 'all' ? counts : filterName;
+  const summary = watching ? 'Watchlist' : narrow ? (filter === 'all' ? counts : filterName) :
+    filterName + ' · ' + counts + (pins.size ? ` · ${pins.size} pinned` : '');
   const position = current ? `${index + 1}/${visible.length} · ` : '';
-  const detailHints = [details === 'property' ? 'Esc back · R refresh · Q exit' : 'Esc back · R refresh · ? more'];
+  const detailHints = [details === 'property' ? 'Esc back · R refresh · Q exit' :
+    ['Esc back', 'R refresh', pinAction, tiny ? '' : narrow ? '?' : '? more'].filter(Boolean).join(' · ')];
   if (manage && current?.light) {
     const force = '1 Force on · 0 Force off';
     if (!current.override) detailHints.unshift(force);
@@ -1219,32 +1272,37 @@ function LiveHome({initial, control, processes, terminal, noColor, busy, setBusy
             'From the readings list',
             '↑/↓ browse · PgUp/PgDn · Home/End',
             '/ find · I issues · V overrides · Esc clear',
+            'P pin or unpin · W watchlist',
+            'Pins clear when you leave this property.',
             'Enter details · Esc back', ...actions,
-          ].filter(Boolean).join('\n') : detailText ?? 'This reading is no longer available.'}/>
+          ].filter(Boolean).join('\n') : detailText ??
+            [pin?.title, pin?.description, 'This reading is no longer available.'].filter(Boolean).join('\n')}/>
       ) : (
         <>
           <Box flexDirection="column" marginTop={gap}>
             {search !== undefined ? <Text wrap="truncate-start">Search readings /{search}▏</Text> : null}
             <Text bold={!noColor} wrap="truncate">
-              {position}{summary}
+              {position}{summary}{narrow && clear}
             </Text>
             {visible.slice(start, start + size).map(row => (
               <Fragment key={row.key}>
-                <Text wrap="truncate" bold={row === current && !noColor}
+                <Text wrap={narrow && watching ? 'truncate-middle' : 'truncate'} bold={row === current && !noColor}
                   {...(row === current && !noColor ? {color: '#d79969'} : {})}>
-                  {row === current ? '› ' : '  '}{row.issue ? narrow
+                  {row === current ? '› ' : '  '}{!watching && pins.has(row.key) ? '★ ' : ''}
+                  {narrow && watching ? compactWatchLabel(row) : row.issue ? narrow
                     ? `! ${row.title} · ${row.issue}` : `! ${row.issue} · ${row.label}` : row.label}
                 </Text>
                 {row === current ? (
                   <Text wrap="truncate-middle" dimColor={!noColor}>
-                    {'    '}{narrow && row.light ? line(`${row.light.id} · ${row.light.entityId}`) : row.description}
+                    {'    '}{narrow ? readingIdentity(row) : row.description}
                   </Text>
                 ) : null}
               </Fragment>
             ))}
             {!current ? (
               <Text wrap="truncate">
-                {search?.trim() ? 'No matching readings.' : filter === 'issues' ? 'No issues in these readings.' :
+                {search?.trim() ? 'No matching readings.' : watching ? 'No pins. W all, then P to pin.' :
+                  filter === 'issues' ? 'No issues in these readings.' :
                   filter === 'overrides' ? 'No manual overrides in these readings.' : 'No readings reported yet.'}
               </Text>
             ) : null}

@@ -118,14 +118,6 @@ template <typename Value>
     };
 }
 
-[[nodiscard]] Vec3 personAnchor(const SpatialEntity& entity) {
-    return {
-        (entity.closedBounds.min.x + entity.closedBounds.max.x) * 0.5,
-        entity.closedBounds.min.y,
-        (entity.closedBounds.min.z + entity.closedBounds.max.z) * 0.5,
-    };
-}
-
 [[nodiscard]] Vec3 interpolateDirection(
     const Vec3& firstValue, const Vec3& secondValue, double amount) {
     constexpr double pi = 3.14159265358979323846;

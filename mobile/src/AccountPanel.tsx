@@ -98,6 +98,55 @@ function SessionReview({controller, sessions, busy, back, refresh, revoke}: {
   </>;
 }
 
+function propertyCount(household: AccountHousehold) {
+  const count = household.properties.length;
+  return count + (count === 1 ? ' property' : ' properties');
+}
+
+function HouseholdProperties({household}: {household: AccountHousehold}) {
+  return <>{household.properties.map(p => <Text key={p.id} style={styles.note}>
+    {p.name + ' · ' + p.id + (p.paired ? ' · controller paired' : ' · no controller paired')}
+  </Text>)}</>;
+}
+
+function HouseholdDirectory({households, label, invite}: {
+  households: AccountOverview['households'];
+  label: (item: AccountHousehold) => string;
+  invite: (item: AccountHousehold) => React.ReactNode;
+}) {
+  const [term, search] = useState('');
+  const [expanded, expand] = useState('');
+  const match = term.trim() ? matchWords(term) : undefined;
+  const visible = match ? households.filter(h => {
+    const identity = [h.name, h.id, h.role].join(' ');
+    return match(identity) || h.properties.some(p => match([identity, p.name, p.id].join(' ')));
+  }) : households;
+  if (!households.length) return null;
+  return <>
+    <Text style={styles.label} accessibilityRole="header">Households</Text>
+    {(households.length > 1 || households.some(h => h.properties.length >= 5)) &&
+      <SearchField label="Search households" placeholder="Household, property, ID or role" value={term} onChange={search}/>}
+    {match && <Text style={styles.note} accessibilityLiveRegion="polite">
+      {visible.length ? `${visible.length} of ${households.length} ${households.length === 1 ? 'household' : 'households'}`
+        : 'No matching households.'}
+    </Text>}
+    {visible.map(h => {
+      const open = !!match || expanded === h.id;
+      const title = label(h);
+      return <View key={h.id}>
+        <Text style={styles.label}>{title + ' · ' + h.role + ' · ' + propertyCount(h)}</Text>
+        {open && <HouseholdProperties household={h}/>}
+        <View style={styles.row}>
+          {!match && h.properties.length > 0 && <Button title={open ? 'Hide properties' : 'Show properties'}
+            accessibilityLabel={(open ? 'Hide' : 'Show') + ' properties for ' + title}
+            tone="quiet" onPress={() => expand(open ? '' : h.id)}/>}
+          {invite(h)}
+        </View>
+      </View>;
+    })}
+  </>;
+}
+
 export function AccountPanel({controller, busy, reviewSaved}: {
   controller: Controller; busy: boolean; reviewSaved: () => void;
 }) {
@@ -111,8 +160,10 @@ export function AccountPanel({controller, busy, reviewSaved}: {
   const [newCode, setNewCode] = useState('');
   const [replacement, setReplacement] = useState<Replacement>();
   const [invitation, setInvitation] = useState('');
+  const invitationReview = useRef<symbol | null>(null);
   const [message, setMessage] = useState('');
   function clearPrivate() {
+    invitationReview.current = null;
     setNewCode('');
     setEmail('');
     setPassword('');
@@ -133,7 +184,7 @@ export function AccountPanel({controller, busy, reviewSaved}: {
       show(current => current === 'authenticator' ? current : 'summary');
       setReplacement(current => current?.step === 'save' ? undefined : current);
     });
-    return () => subscription.remove();
+    return () => { invitationReview.current = null; subscription.remove(); };
   }, []);
   useEffect(() => {
     if (replacement?.step !== 'save') return;
@@ -199,8 +250,20 @@ export function AccountPanel({controller, busy, reviewSaved}: {
         'Setup cleared on this phone. Could not confirm cancellation. An unfinished setup expires after 10 minutes.'));
   }
   const target = account?.households.find(h => h.id === household);
+  // Qualify duplicate names before filtering to keep each invitation identifiable in every view.
+  const duplicates = useMemo(() => {
+    const seen = new Set<string>(), repeated = new Set<string>();
+    for (const h of account?.households ?? []) {
+      const name = h.name.trim().toLowerCase();
+      if (seen.has(name)) repeated.add(name);
+      seen.add(name);
+    }
+    return repeated;
+  }, [account]);
+  const householdLabel = (h: AccountHousehold) =>
+    duplicates.has(h.name.trim().toLowerCase()) ? h.name + ' · ' + h.id : h.name;
   function inviteOwner(h: AccountHousehold) {
-    return h.role === 'owner' && <Button title={`Invite Owner to ${h.name}`} tone="quiet" disabled={busy}
+    return h.role === 'owner' && <Button title={`Invite Owner to ${householdLabel(h)}`} tone="quiet" disabled={busy}
       onPress={() => { choose(h.id); reset('invite'); }}/>;
   }
   const notice = !!message && <Text style={styles.highlight} accessibilityLiveRegion="polite">{message}</Text>;
@@ -221,10 +284,7 @@ export function AccountPanel({controller, busy, reviewSaved}: {
             }),
           );
         }}/>
-        {account.households.map(h => <View key={h.id}>
-          <Text style={styles.label}>{h.name} · {h.role}</Text>
-          {inviteOwner(h)}
-        </View>)}
+        <HouseholdDirectory households={account.households} label={householdLabel} invite={inviteOwner}/>
         <Button title="Accept invitation" tone="quiet" disabled={busy} onPress={() => reset('accept')}/>
         <Button title="Review account deletion" tone="danger" disabled={busy} onPress={() => reset('delete')}/>
       </>}
@@ -277,16 +337,24 @@ export function AccountPanel({controller, busy, reviewSaved}: {
           revoke={id => change(api => api.revokeSession(id), 'Coordinator session ended. Local pairings stay active.', 'sessions')}/>
       </>}
       {panel === 'invite' && target?.role === 'owner' && <>
-        <Text style={styles.title}>{target.name}</Text>
+        <Text style={styles.title}>{householdLabel(target)}</Text>
         {invitation ? <>
           <Text style={styles.note}>Share privately. This code can be used once in the next seven days.</Text>
           <Text style={styles.highlight} selectable>{invitation}</Text>
         </> : <>
-          <Field label="New Owner email" inputMode="email" value={email} onChange={setEmail}/>
+          <Text style={styles.note}>Owner access covers this household and all its current and future properties.</Text>
+          <HouseholdProperties household={target}/>
+          <Field label="New Owner email" inputMode="email" value={email} editable={!busy}
+            onChange={text => { invitationReview.current = null; setEmail(text); }}/>
           <Button title="Create Owner invitation" disabled={busy || !email.trim()} onPress={() => {
+            const review = Symbol();
+            invitationReview.current = review;
             void controller.confirm(
-              () => confirm('Give full Owner access?', email + ' will control every property in ' + target.name + ' after acceptance.'),
-              () => controller.accountAction((api, action) => api.inviteOwner(target.id, email, action), setInvitation),
+              () => confirm('Give full Owner access?', email + ' will control every property in ' +
+                householdLabel(target) + ' after acceptance. This household currently has ' + propertyCount(target) + '.'),
+              () => review === invitationReview.current
+                ? controller.accountAction((api, action) => api.inviteOwner(target.id, email, action), setInvitation)
+                : Promise.resolve(),
             );
           }}/>
         </>}
@@ -306,9 +374,9 @@ export function AccountPanel({controller, busy, reviewSaved}: {
         <Text style={styles.highlight} accessibilityLiveRegion="polite">{local.warning}</Text>
         <Button title="Review saved passes" tone="quiet" disabled={busy} onPress={reviewSaved}/>
         {account.households.map(h => <View key={h.id}>
-          <Text style={styles.label}>{h.name}</Text>
+          <Text style={styles.label}>{householdLabel(h)} · {h.role}</Text>
           <Text style={styles.highlight}>{householdImpact(h)}</Text>
-          {h.properties.map(p => <Text key={p.id} style={styles.note}>{p.name}{p.paired ? ' · controller paired' : ''}</Text>)}
+          <HouseholdProperties household={h}/>
           {(h.outcome === 'transfer' || h.outcome === 'release') && inviteOwner(h)}
         </View>)}
         {!deletionBlocked(account) && <>

@@ -19,17 +19,18 @@ export function matchWords(query: string) {
 }
 
 export function liveGroups(snapshot: Pick<RuntimeSnapshot, 'cameras' | 'lights' | 'occupancy' | 'zones'>,
-  onlyIssues: boolean, query = '') {
+  onlyIssues: boolean, query = '', include?: (reading: Reading) => boolean) {
   const matches = query.trim() ? matchWords(query) : undefined;
+  const filtered = onlyIssues || !!matches || !!include;
   let count = 0;
   function group(title: string, columns: string[], readings: Reading[], empty: string) {
     const flagged = readings.filter(r => r.issue);
     count += flagged.length;
     const ordered = onlyIssues ? flagged : [...flagged, ...readings.filter(r => !r.issue)];
-    const visible = matches ? ordered.filter(r =>
-      matches([title, columns[0], r.name, r.open?.target, r.entityId, r.zoneId, r.issue, ...r.values].join(' '))) : ordered;
+    const visible = matches || include ? ordered.filter(r => (!include || include(r)) &&
+      (!matches || matches([title, columns[0], r.name, r.open?.target, r.entityId, r.zoneId, r.issue, ...r.values].join(' ')))) : ordered;
     return {
-      title: title + '  ·  ' + (onlyIssues || matches ? visible.length + ' of ' : '') + readings.length,
+      title: title + '  ·  ' + (filtered ? visible.length + ' of ' : '') + readings.length,
       columns,
       readings: visible,
       detail: readings.length ? '' : empty,
@@ -70,7 +71,7 @@ export function liveGroups(snapshot: Pick<RuntimeSnapshot, 'cameras' | 'lights' 
   if (!onlyIssues) rows.push(group('Zones', ['Zone', 'Transition', 'Reason'], snapshot.zones.map(z => ({
     name: z.name, zoneId: z.id, values: [z.transition.replaceAll('_', ' '), z.reasons.join(', ').replaceAll('_', ' ') || '—'], issue: '',
   })), 'Author zones in the property model to see their lighting decisions.'));
-  return {count, rows: onlyIssues || matches ? rows.filter(r => r.readings.length) : rows};
+  return {count, rows: filtered ? rows.filter(r => r.readings.length) : rows};
 }
 
 /** Export only displayed data. The server can add private fields to a snapshot. */

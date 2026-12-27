@@ -9,9 +9,20 @@ export interface ServiceActivity {
 export interface Inspection {
   list?: ServiceList;
   checkedAt?: number;
+  pinned?: {list: ServiceList; checkedAt: number};
   activity: ServiceActivity[];
   error: string;
   outcome: string;
+}
+
+export function toggleServicePin(report: Inspection): Inspection {
+  if (report.pinned) {
+    const {pinned, ...rest} = report;
+    return rest;
+  }
+  const {list, checkedAt, error} = report;
+  if (error || !list?.connected || checkedAt === undefined) return report;
+  return {...report, pinned: {list, checkedAt}};
 }
 
 export function servicesIn(list: ServiceList) {
@@ -121,30 +132,66 @@ export function dockerLogCommand(list: ServiceList, service: Component) {
   return context && container ? 'docker --context ' + context + ' logs --tail 50 --timestamps ' + container : undefined;
 }
 
-function changes(previous: ServiceList | undefined, next: ServiceList) {
-  const items = servicesIn(next);
-  if (!previous) return items.length + (items.length === 1 ? ' service inspected' : ' services inspected');
+type ServiceChange =
+  | {kind: 'added'; service: Component}
+  | {kind: 'missing'; service: Component}
+  | {kind: 'changed'; service: Component; previous: Component};
+
+export function compareServices(previous: ServiceList, next: ServiceList) {
+  const changes = new Map<string, ServiceChange>();
+  if (previous === next || !previous.connected || !next.connected ||
+      previous.provider !== next.provider || previous.identity !== next.identity) return changes;
   const before = new Map(servicesIn(previous).map(item => [item.id, item]));
-  const descriptions: string[] = [];
-  let count = 0;
-  for (const item of items) {
+  for (const item of servicesIn(next)) {
     const prior = before.get(item.id);
     before.delete(item.id);
     if (prior && prior.revision === item.revision && prior.name === item.name &&
         prior.status === item.status && prior.health === item.health) continue;
-    count++;
-    if (descriptions.length === 3) continue;
-    const change = !prior ? 'appeared' : prior.name !== item.name ? 'was ' + prior.name :
-      serviceStatus(prior) !== serviceStatus(item) ? serviceStatus(prior) + ' → ' + serviceStatus(item) :
-      next.provider === 'railway' ? 'new deployment' : 'container changed';
-    descriptions.push(item.name + ' · ' + change);
+    changes.set(item.id, prior ? {kind:'changed', service:item, previous:prior} : {kind:'added', service:item});
   }
-  for (const item of before.values()) {
+  for (const item of before.values()) changes.set(item.id, {kind:'missing', service:item});
+  return changes;
+}
+
+export function changeDescription(provider: Provider, change: ServiceChange) {
+  if (change.kind === 'added') return 'newly listed';
+  if (change.kind === 'missing') return 'no longer listed';
+  const {previous, service} = change;
+  const parts = [];
+  if (previous.name !== service.name) parts.push('was ' + previous.name);
+  const before = serviceStatus(previous);
+  const after = serviceStatus(service);
+  if (before !== after) parts.push(before + ' → ' + after);
+  if (previous.revision !== service.revision) {
+    // Docker includes health and state in its revision. A health change alone
+    // does not mean the container was replaced.
+    if (previous.revision === 'absent') parts.push(provider === 'local' ? 'container now listed' : 'deployment now listed');
+    else if (service.revision === 'absent') parts.push(provider === 'local' ? 'container absent' : 'no deployment listed');
+    else if (provider === 'railway') parts.push('new deployment');
+    else if (previous.revision.split('/', 1)[0] !== service.revision.split('/', 1)[0]) parts.push('container changed');
+  }
+  return parts.join(' · ') || 'service details changed';
+}
+
+export function changeCounts(changes: ReadonlyMap<string, ServiceChange>) {
+  const counts = {changed: 0, added: 0, missing: 0};
+  for (const change of changes.values()) counts[change.kind]++;
+  return [counts.changed && counts.changed + ' changed', counts.added && counts.added + ' newly listed',
+    counts.missing && counts.missing + ' no longer listed'].filter(Boolean).join(' · ');
+}
+
+function changes(previous: ServiceList | undefined, next: ServiceList) {
+  if (!previous) {
+    const count = servicesIn(next).length;
+    return count + (count === 1 ? ' service inspected' : ' services inspected');
+  }
+  const compared = compareServices(previous, next);
+  const descriptions: string[] = [];
+  for (const entry of compared.values()) {
     if (descriptions.length === 3) break;
-    descriptions.push(item.name + ' · no longer listed');
+    descriptions.push(entry.service.name + ' · ' + changeDescription(next.provider, entry));
   }
-  count += before.size;
-  if (count > descriptions.length) descriptions.push('+' + (count - descriptions.length) + ' more');
+  if (compared.size > descriptions.length) descriptions.push('+' + (compared.size - descriptions.length) + ' more');
   return descriptions.join('\n') || 'No changes since the previous check';
 }
 
@@ -157,7 +204,7 @@ export function inspected(prior: Inspection | undefined, list: ServiceList, at: 
   const same = prior?.list?.provider === list.provider && prior.list.identity === list.identity ? prior : undefined;
   const activity = recent(same, {at, title: action ? action + ' accepted' : 'Status checked',
     detail: changes(same?.list, list)});
-  return {list, checkedAt: at, activity, error: '',
+  return {list, checkedAt: at, activity, error: '', ...(same?.pinned && {pinned: same.pinned}),
     outcome: action ? action + ' accepted. Review the latest status below.' : ''};
 }
 

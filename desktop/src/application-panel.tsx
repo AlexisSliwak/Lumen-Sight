@@ -11,6 +11,10 @@ import type {
 } from './contracts';
 import {message} from './forms';
 import {focusSetting, SettingFinder} from './setting-finder';
+import {
+  activityLabels, activityLimit, activityNote, cancelledUpdate, recordActivity, type UpdateActivity,
+} from './application-updates';
+import './application-activity.css';
 
 const initialSettings: SettingsState = {
   value: defaults, askForUpdates: false, automaticDownloads: false, ready: false, phase: 'idle', progress: 0,
@@ -19,12 +23,17 @@ const initialSettings: SettingsState = {
 
 export function useSettings() {
   const [state, update] = useState<SettingsState>();
+  const [activity, setActivity] = useState<UpdateActivity>({entries:[]});
   const [problem, report] = useState('');
   const [saving, setSaving] = useState(false);
   const pending = useRef(false);
   useEffect(() => {
-    const stop = window.lumen.watchSettings(update);
-    void window.lumen.settings('read').then(update, error => report(message(error)));
+    const stop = window.lumen.watchSettings(next => {
+      update(next);
+      const at = Date.now();
+      setActivity(previous => recordActivity(previous, next, at));
+    });
+    void window.lumen.settings('read').then(initial => update(current => current ?? initial), error => report(message(error)));
     return stop;
   }, []);
   async function perform(action: SettingsAction, value?: Partial<Preferences>) {
@@ -32,7 +41,9 @@ export function useSettings() {
     pending.current = true;
     setSaving(true);
     report('');
-    try { update(await window.lumen.settings(action, value)); }
+    // The settings stream publishes every change in order. A request can reply
+    // with its starting phase after the stream has already reported completion.
+    try { await window.lumen.settings(action, value); }
     catch (error) { report(message(error)); }
     finally { pending.current = false; setSaving(false); }
   }
@@ -41,7 +52,9 @@ export function useSettings() {
     try { await window.lumen.support(kind); } catch (error) { report(message(error)); }
   }
   const change = (value: Partial<Preferences>) => void perform('change', value);
-  return {state: state ?? initialSettings, loaded: !!state, problem, saving, perform, support, change};
+  const clearActivity = () => setActivity(previous => ({...previous, entries:[]}));
+  return {state: state ?? initialSettings, loaded: !!state, problem, saving, perform, support, change,
+    activity: activity.entries, clearActivity};
 }
 
 export function UpdateBanner({settings, busy, review}: {
@@ -99,6 +112,40 @@ function ReleaseNotes({version, notes, running = false}: {version: string; notes
     data-terms="release notes changes running build">
     <summary><ChevronRight size={15}/>What’s new in v{version}</summary>
     <div tabIndex={0}>{notes}</div>
+  </details>;
+}
+
+const activityTime = new Intl.DateTimeFormat(undefined, {
+  month:'short', day:'numeric', hour:'numeric', minute:'2-digit', second:'2-digit',
+});
+
+function UpdateHistory({entries, useInTemplate, clear}: {
+  entries: UpdateActivity['entries']; useInTemplate: () => void; clear: () => void;
+}) {
+  return <details className="update-activity" data-setting="Update activity"
+    data-terms="recent history log checks downloads troubleshoot failures cancelled support">
+    <summary><ChevronRight size={15}/>Update activity<small>{entries.length ? entries.length + ' recent' : 'This session'}</small></summary>
+    <small>Up to {activityLimit} recent checks and installer downloads, kept only in this window.</small>
+    {entries.length ? <>
+      <ol aria-label="Recent update activity">
+        {entries.map(({at, result, channel, version}, index) => <li key={index}>
+          <div>
+            <strong className={result === 'blocked' || result.endsWith('Failed') ? 'amber' : undefined}>
+              {activityLabels[result]}
+            </strong>
+            <small>{channelName(channel)}{version && ' v' + version}</small>
+          </div>
+          <time dateTime={new Date(at).toISOString()}>{activityTime.format(at)}</time>
+        </li>)}
+      </ol>
+      <div className="row wrap spread">
+        <button aria-controls="owner-support" onClick={useInTemplate}>Use in support template<ChevronRight size={14}/></button>
+        <button className="plain" onClick={event => {
+          event.currentTarget.closest('details')?.querySelector('summary')?.focus({preventScroll:true});
+          clear();
+        }}>Clear activity</button>
+      </div>
+    </> : <small role="status">No recent activity to show.</small>}
   </details>;
 }
 
@@ -174,7 +221,9 @@ function PreferenceComparison({choices, settings}: {
 export function ApplicationPanel({version, settings, act}: {
   version: string; settings: ReturnType<typeof useSettings>; act: (action: Action) => void;
 }) {
-  const {state, perform, support, change, problem, saving} = settings;
+  const {state, perform, support, change, problem, saving, activity, clearActivity} = settings;
+  const template = useRef<HTMLDetailsElement>(null);
+  const [note, setNote] = useState('');
   const {value, info, phase, checkedAt} = state;
   const channel = runningChannel(version);
   const busy = saving || phase !== 'idle';
@@ -221,7 +270,8 @@ export function ApplicationPanel({version, settings, act}: {
                   {state.progress < 100 ? 'Downloading · ' + state.progress + '%' :
                     phase === 'installing' ? 'Verifying and unpacking…' : 'Verifying installer…'}</> :
                 info?.state === 'blocked' ? <div className="error">v{info.version} · {info.blockedReason}</div> :
-                state.failure && info && !state.ready ? <span className="amber">Last known release · {channelName(info.channel)} v{info.version}</span> :
+                (state.failure || state.status === cancelledUpdate) && info && !state.ready ?
+                  <span className="amber">Last known release · {channelName(info.channel)} v{info.version}</span> :
                 offered ? <strong className="mint">{state.ready ? 'Ready' : 'Available'} · v{info.version} · {Math.ceil(info.bytes / 1048576)} MB</strong> :
                 info ? <span className="row mint"><CheckCircle2 size={15}/>{info.state === 'current'
                   ? 'You’re up to date.' : 'You’re ahead of the latest release.'}</span> :
@@ -247,6 +297,11 @@ export function ApplicationPanel({version, settings, act}: {
             </div>
             {offered && <small>Your system installer handles installation and removal. Keep device protections on.
               Reopen LumenSight after installing to use the new version.</small>}
+            <UpdateHistory entries={activity} clear={() => { clearActivity(); setNote(''); }} useInTemplate={() => {
+              // Keep the reviewed text stable if another check finishes while the user copies it.
+              setNote(activityNote(activity));
+              if (template.current) focusSetting(template.current);
+            }}/>
             <Toggle title={choices.checks.title} terms="updates github daily manual"
               detail={'Contact GitHub on launch and once a day while open.' +
                 (state.automaticDownloads ? ' Turning off checks also turns off automatic downloads.' : '')}
@@ -318,11 +373,26 @@ export function ApplicationPanel({version, settings, act}: {
               onClick={() => void support('idea')}>Suggest an improvement <ArrowUpRight size={14}/></button>
           </div>
           <small>Review the draft on GitHub before sending. Only your version and platform are included. Repository access is required.</small>
-          <details className="support-template" data-setting="Get help from your Owner" data-terms="support template message">
+          <details ref={template} id="owner-support" className="support-template" data-setting="Get help from your Owner"
+            data-terms="support template message copy">
             <summary>Get help from your Owner</summary>
-            <small>Copy this template into a message to the person who runs your installation. Nothing is sent automatically.</small>
-            <textarea aria-label="Support template" rows={7} readOnly onFocus={e => e.currentTarget.select()}
-              value={feedbackDraft('support', version, 'Desktop')}/>
+            <small id="support-steps">Select the template and press {navigator.platform.includes('Mac') ? '⌘C' : 'Ctrl+C'} to copy it
+              into a message to your Owner. Nothing is sent automatically.</small>
+            {note && <small role="status">Includes update results, channels and versions. Times, paths and error text are left out.</small>}
+            <div className="row wrap spread">
+              <button aria-controls="support-draft" onClick={() => {
+                const field = template.current?.querySelector('textarea');
+                field?.focus();
+                field?.select();
+              }}>Select template</button>
+              {note && <button className="plain" onClick={() => {
+                template.current?.querySelector('summary')?.focus({preventScroll:true});
+                setNote('');
+              }}>Remove update activity</button>}
+            </div>
+            <textarea id="support-draft" aria-describedby="support-steps" aria-label="Support template"
+              rows={note ? 10 : 7} readOnly onFocus={e => e.currentTarget.select()}
+              value={(note ? note + '\n\n' : '') + feedbackDraft('support', version, 'Desktop')}/>
           </details>
           <button className="plain" data-setting="Get local guide link" onClick={() => act({key:'guide-local',label:'Get local link'})}>Get local link</button>
           <button className="plain" data-setting="Stop local guide" onClick={() => act({key:'guide-stop',label:'Stop guide'})}>Stop local guide</button>

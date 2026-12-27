@@ -28,7 +28,21 @@ input { background: #111718; border: 1px solid #607575; }
 small { display: block; margin-top: .375rem; color: #a3b5b6; }
 button { margin-top: 1.375rem; border: 0; background: #a8ecd1; font-weight: 650; color: #102a22; cursor: pointer; }
 button:hover:enabled { background: #c5f9e6; }
-button:disabled { display: none; }
+button[type="submit"]:disabled { display: none; }
+.proof-heading {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; column-gap: .5rem; margin-top: .5rem;
+}
+.proof-heading label { margin: 0; }
+#switch-proof {
+  width: auto; margin: 0; padding: .375rem 0; min-height: 2.75rem;
+  font-size: .875rem; color: #a8ecd1; background: transparent; text-decoration: underline;
+  text-underline-offset: .2em;
+}
+#switch-proof:hover:enabled { color: #c5f9e6; }
+#switch-proof:disabled { cursor: default; text-decoration: none; }
+#check p { margin-top: .75rem; }
+#check strong { color: #f3f6f3; }
 input:focus-visible, button:focus-visible { outline: 2px solid #a8ecd1; outline-offset: 3px; }
 #title:focus, #error:focus { outline: 2px solid transparent; }
 #title:focus { color: #a8ecd1; }
@@ -43,12 +57,17 @@ form:not([hidden]) + #result:not(:empty) {
 }
 @media (max-width: 30rem) {
   body { padding: 0; background: #171e20; }
-  main { border: 0; border-radius: 0; }
+  main { padding-inline: 5vw; border: 0; border-radius: 0; }
+  .brand { gap: .375rem; }
+}
+@media (max-width: 22rem) {
+  #switch-proof { font-size: .8125rem; font-weight: 500; }
 }
 @media (max-height: 44rem) {
-  main { padding-block: .75rem; }
+  main { padding-block: .5rem; }
   h1 { margin: .625rem 0 .25rem; }
   label { margin: .5rem 0 .25rem; }
+  .proof-heading { margin-top: 0; }
   input, button { min-height: 2.75rem; padding-block: .5rem; }
   button { margin-top: .875rem; }
   small { margin-top: .25rem; }
@@ -80,18 +99,26 @@ form:not([hidden]) + #result:not(:empty) {
       <input id="email" name="email" type="email" required autocomplete="username" autocapitalize="none" spellcheck="false">
       <p id="error" role="alert" tabindex="-1"></p>
       <label for="password">Password</label>
-      <input id="password" name="password" type="password" required autocomplete="current-password">
-      <label for="proof">Authenticator or recovery code</label>
+      <input id="password" name="password" type="password" required autocomplete="current-password" aria-describedby="error">
+      <div class="proof-heading">
+        <label id="proof-label" for="proof">Authenticator code</label>
+        <button id="switch-proof" type="button" aria-controls="proof proof-help">Use recovery code</button>
+      </div>
       <input id="proof" name="totp_code" type="password" required autocomplete="one-time-code"
-        aria-describedby="proof-help" autocorrect="off" spellcheck="false">
+        inputmode="numeric" aria-describedby="proof-help" autocorrect="off" spellcheck="false">
       <small id="proof-help">
-        <span>6 digits or an unused recovery code.</span>
+        <span id="proof-hint">Enter 6 digits or paste a recovery code.</span>
         <span id="proof-error" role="alert"></span>
       </small>
       <button type="submit">Authorize device</button>
     </fieldset>
   </form>
   <p id="result" role="status"></p>
+  <section id="check" hidden>
+    <p>Choose <strong>Finish sign-in</strong> in LumenSight or check your terminal. If you’re signed in, close this tab.</p>
+    <p id="retry-help">Only try again if the app or terminal is still waiting for approval.</p>
+    <button id="retry" type="button" aria-describedby="retry-help">Return to approval form</button>
+  </section>
 </main>
 <script>
 const form = document.getElementById('login');
@@ -99,6 +126,11 @@ const fields = document.getElementById('fields');
 const {user_code: device, email, password, totp_code: proof} = form.elements;
 const codeError = document.getElementById('code-error');
 const proofError = document.getElementById('proof-error');
+const proofLabel = document.getElementById('proof-label');
+const proofHint = document.getElementById('proof-hint');
+const switchProof = document.getElementById('switch-proof');
+const title = document.getElementById('title');
+const check = document.getElementById('check');
 const error = document.getElementById('error');
 const result = document.getElementById('result');
 
@@ -119,17 +151,43 @@ function formatDeviceCode() {
   device.value = (code.slice(0, 4) + '-' + code.slice(-4)).toUpperCase();
   return true;
 }
-function formatProof(value) {
-  const code = value.replace(/\s/g, '');
-  if (/^\d{6}$/.test(code)) return code;
-  if (/^(?:[0-9a-f]{5}-?){3}[0-9a-f]{5}$/i.test(code)) {
-    return code.replaceAll('-', '').toUpperCase().match(/.{5}/g).join('-');
-  }
+const recoveryPattern = /^(?:[0-9a-f]{5}-?){3}[0-9a-f]{5}$/i;
+let recovery = false;
+function setRecovery(enabled) {
+  recovery = enabled;
+  proof.inputMode = enabled ? 'text' : 'numeric';
+  proofLabel.textContent = enabled ? 'Recovery code' : 'Authenticator code';
+  proofHint.textContent = enabled
+    ? '4 groups of 5 (0–9, A–F). Dashes optional. Each code works once.'
+    : 'Enter 6 digits or paste a recovery code.';
+  switchProof.textContent = enabled ? 'Use authenticator' : 'Use recovery code';
 }
+switchProof.onclick = () => {
+  if (fields.disabled) return;
+  proof.value = '';
+  clearError(proof, proofError);
+  setRecovery(!recovery);
+  proof.focus();
+};
 device.oninput = () => clearError(device, codeError);
-proof.oninput = () => clearError(proof, proofError);
+proof.oninput = () => {
+  clearError(proof, proofError);
+  // Keep direct paste available without guessing from an incomplete code.
+  if (!recovery && recoveryPattern.test(proof.value.replace(/\s/g, ''))) setRecovery(true);
+};
 device.onblur = () => {
   if (device.value.trim() && !codeError.textContent) formatDeviceCode();
+};
+
+document.getElementById('retry').onclick = () => {
+  if (check.hidden) return;
+  check.hidden = true;
+  title.textContent = 'Approve sign-in';
+  error.textContent = result.textContent;
+  result.textContent = '';
+  form.hidden = false;
+  fields.disabled = false;
+  password.focus();
 };
 
 form.onsubmit = async event => {
@@ -141,12 +199,16 @@ form.onsubmit = async event => {
     return;
   }
   clearError(proof, proofError);
-  const factor = formatProof(proof.value);
-  if (!factor) {
-    markInvalid(proof, proofError, 'Enter 6 digits or an unused recovery code in 4 groups of 5 (0–9, A–F).');
+  const code = proof.value.replace(/\s/g, '');
+  const usingRecovery = recoveryPattern.test(code);
+  if (!usingRecovery && (recovery || !/^\d{6}$/.test(code))) {
+    markInvalid(proof, proofError, recovery
+      ? 'Enter an unused recovery code in 4 groups of 5 (0–9, A–F).'
+      : 'Enter 6 digits or an unused recovery code in 4 groups of 5 (0–9, A–F).');
     proof.focus();
     return;
   }
+  const factor = usingRecovery ? code.replaceAll('-', '').toUpperCase().match(/.{5}/g).join('-') : code;
   error.textContent = '';
   const body = JSON.stringify({
     user_code: device.value, email: email.value.trim(), password: password.value,
@@ -161,19 +223,28 @@ form.onsubmit = async event => {
       method: 'POST', headers: {'content-type': 'application/json'}, body,
       redirect: 'error', signal: AbortSignal.timeout(30000),
     });
-    const data = await response.json();
-    if (response.ok && data?.approved === true) {
+    if (response.ok && (await response.json())?.approved === true) {
       form.reset();
       form.hidden = true;
-      const title = document.getElementById('title');
       title.textContent = 'Device approved';
-      result.textContent = 'Return to LumenSight and choose Finish sign-in, or check your terminal. You can close this tab.';
+      result.textContent = (usingRecovery ? 'Your recovery code was used. ' : '') +
+        'Return to LumenSight and choose Finish sign-in, or check your terminal. You can close this tab.';
       title.focus();
       return;
     }
     status = response.status;
   } catch {
     // A lost reply can follow a successful approval.
+  }
+  if (![401, 404, 409, 429].includes(status)) {
+    // A second proof might otherwise be spent on an already approved device.
+    form.hidden = true;
+    check.hidden = false;
+    title.textContent = 'Check your sign-in';
+    result.textContent = 'Approval could not be confirmed.' +
+      (usingRecovery ? ' A recovery code may already have been used.' : '');
+    title.focus();
+    return;
   }
   fields.disabled = false;
   result.textContent = '';
@@ -182,11 +253,11 @@ form.onsubmit = async event => {
       ? 'Check the code in your app or terminal. If it expired or was used, start a new sign-in.'
       : 'Another account approved this device. Start a new sign-in in your app or terminal.');
     device.focus();
+    device.select();
     return;
   }
   if (status === 401) error.textContent = 'Check your email and password. Use a current authenticator code or an unused recovery code.';
-  else if (status === 429) error.textContent = 'Too many attempts. Wait a minute before trying again.';
-  else error.textContent = 'Approval could not be confirmed. Check your app or terminal before trying again. A recovery code may already have been used.';
+  else error.textContent = 'Too many attempts. Wait a minute before trying again.';
   error.focus();
 };
 fields.disabled = false;

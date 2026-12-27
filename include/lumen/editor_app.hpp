@@ -210,7 +210,7 @@ struct EditorOverlayCommand {
     EditorRgba color;
     std::string text;
     std::string anchorObject{};
-    bool pathKey{};
+    std::optional<std::size_t> pathKey{};
 };
 
 struct EditorSceneFrame {
@@ -398,6 +398,9 @@ public:
     [[nodiscard]] std::optional<Vec3> groundPoint(
         EditorPoint viewportPoint) const;
     void primaryAction(EditorPoint viewportPoint, bool additive = false);
+    // A paused playhead can split one segment of the selected person's authored path.
+    [[nodiscard]] std::optional<std::size_t> pathInsertionIndex() const;
+    [[nodiscard]] std::optional<std::size_t> insertPathKeyframe();
     // Click and drag both route managed tools through schema transactions.
     [[nodiscard]] bool placeManagedTool(const Aabb& bounds);
 

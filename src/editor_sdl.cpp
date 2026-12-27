@@ -22,6 +22,7 @@ int main() {
 #include "detail/editor_batch.hpp"
 #include "detail/editor_process.hpp"
 #include "detail/environment.hpp"
+#include "detail/person_playback.hpp"
 #include "editor_widgets.hpp"
 #include "editor_workspace.hpp"
 #include "detail/session_file_lock.hpp"
@@ -3612,13 +3613,55 @@ struct SceneHit {
     lumen::Vec3 point;
 };
 
+struct SceneLabel {
+    std::string object;
+    std::optional<std::size_t> pathKey;
+};
+
+struct KeyframeFields {
+    std::int64_t atMs{};
+    std::array<double, 3> worldPosition{};
+    std::array<double, 3> gazeDirection{};
+
+    bool operator==(const KeyframeFields&) const = default;
+};
+
 struct PathEditDraft {
     std::string entityId;
     std::shared_ptr<const lumen::SpatialWorld> world;
     std::size_t keyframeIndex{};
-    std::int64_t atMs{};
-    std::array<double, 3> worldPosition{};
-    std::array<double, 3> gazeDirection{};
+    KeyframeFields initial;
+    KeyframeFields fields;
+    std::string error{};
+
+    [[nodiscard]] bool pending() const { return fields != initial; }
+
+    [[nodiscard]] lumen::PersonPath editedPath() const {
+        const auto& person = world->entities.at(entityId);
+        auto path = *person.personPath;
+        auto& key = path.keyframes.at(keyframeIndex);
+        // A position or gaze edit must not round a sub-millisecond key time.
+        if (fields.atMs != initial.atMs) {
+            constexpr std::int64_t scale = 1'000'000;
+            if (fields.atMs < 0 || fields.atMs > std::numeric_limits<std::int64_t>::max() / scale) {
+                throw std::out_of_range("Path time is outside the supported range.");
+            }
+            key.atNs = fields.atMs * scale;
+        }
+        if (fields.worldPosition != initial.worldPosition) {
+            const auto& p = fields.worldPosition;
+            key.positionOffset = lumen::Vec3{p[0], p[1], p[2]} - lumen::detail::personAnchor(person);
+        }
+        if (fields.gazeDirection != initial.gazeDirection) {
+            const auto& g = fields.gazeDirection;
+            const lumen::Vec3 gaze{g[0], g[1], g[2]};
+            if (!lumen::finite(gaze) || lumen::lengthSquared(gaze) <= 1e-12) {
+                throw std::invalid_argument("Path gaze must be finite and non-zero.");
+            }
+            key.gazeDirection = lumen::normalized(gaze);
+        }
+        return path;
+    }
 };
 
 struct DuplicateDraft {
@@ -3945,6 +3988,7 @@ private:
     std::string collectionPromptBase_;
     std::array<char, 256> collectionNameBuffer_{};
     std::optional<PathEditDraft> pathEditDraft_;
+    bool revealPathKey_{};
     std::optional<DuplicateDraft> duplicate_;
     std::size_t selectedPathKeyframeIndex_{};
     SnapStage snapStage_{SnapStage::Inactive};
@@ -4525,8 +4569,7 @@ private:
         const bool alternate = (modifiers & SDL_KMOD_ALT) != 0;
         const bool shift = (modifiers & SDL_KMOD_SHIFT) != 0;
         if (showWorkspace_) {
-            if (workspace_ && primary && key == SDLK_F
-                && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+            if (workspace_ && primary && key == SDLK_F) {
                 workspace_->focusSearch();
             }
             return;
@@ -5344,7 +5387,7 @@ private:
     }
 
     void handleViewportInput(
-        ImVec2 origin, ImVec2 available, const std::string& tag) {
+        ImVec2 origin, ImVec2 available, const SceneLabel& tag) {
         const bool hovered =
             ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
         viewportHovered_ = hovered;
@@ -5361,8 +5404,10 @@ private:
         }
         if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             try {
-                if (!tag.empty()) {
-                    application_.session().setSelection(tag);
+                if (tag.pathKey) {
+                    selectPathKey(tag.object, *tag.pathKey);
+                } else if (!tag.object.empty()) {
+                    application_.session().setSelection(tag.object);
                     application_.invalidateRenderFrame();
                 } else {
                     beginViewportInteraction(local);
@@ -6672,6 +6717,10 @@ private:
     }
 
     void appendPathPoint(lumen::EditorPoint mouse) {
+        if (pendingPathEdit()) {
+            showInspector_ = revealPathKey_ = true;
+            return;
+        }
         const auto& selection =
             application_.session().status().selection;
         const lumen::WorldSnapshot current = application_.snapshot();
@@ -6710,6 +6759,7 @@ private:
             found->second.personPath
             ? found->second.personPath->keyframes.size()
             : 1;
+        revealPathKey_ = showInspector_;
         application_.invalidateRenderFrame();
     }
 
@@ -6868,8 +6918,8 @@ private:
         }
     }
 
-    [[nodiscard]] std::string drawSceneOverlays(ImVec2 origin, ImVec2 available) {
-        std::string tag;
+    [[nodiscard]] SceneLabel drawSceneOverlays(ImVec2 origin, ImVec2 available) {
+        SceneLabel tag;
         const auto& status = application_.session().status();
         const bool selectable = status.tool == lumen::EditorTool::Select
             && status.selectionMode == lumen::EditorSelectionMode::Object
@@ -6933,14 +6983,18 @@ private:
                 break;
             case lumen::EditorOverlayKind::Text:
                 if (command.pathKey) {
-                    ui::drawPathKey(*draw, first, command.text, occupied, dpiScale_);
+                    const bool path = status.tool == lumen::EditorTool::Path;
+                    if (ui::drawPathKey(*draw, first, command.text, occupied,
+                            path || selectable, path && command.pathKey == selectedPathKeyframeIndex_, dpiScale_)) {
+                        tag = {command.anchorObject, command.pathKey};
+                    }
                     break;
                 }
                 if (!command.anchorObject.empty()) {
                     if (ui::drawSceneTag(*draw, first, origin, available,
                                      command.text.c_str(), color(command.color),
                                      occupied, selectable, dpiScale_)) {
-                        tag = command.anchorObject;
+                        tag = {command.anchorObject, std::nullopt};
                     }
                     break;
                 }
@@ -7817,7 +7871,39 @@ private:
         ImGui::End();
     }
 
-    void drawPersonPathControls() {
+    [[nodiscard]] bool pendingPathEdit() const {
+        return pathEditDraft_ && pathEditDraft_->pending()
+            && pathEditDraft_->entityId == application_.session().status().selection;
+    }
+
+    void selectPathKey(const std::string& id, std::size_t index) {
+        const auto& status = application_.session().status();
+        if (status.selection != id) return;
+        const auto current = application_.snapshot();
+        const auto found = current.world->entities.find(id);
+        if (found == current.world->entities.end() || !found->second.personPath
+            || index >= found->second.personPath->keyframes.size()) return;
+        const bool editing = status.tool == lumen::EditorTool::Path;
+        if (editing) showInspector_ = revealPathKey_ = true;
+        if (pendingPathEdit() && index != selectedPathKeyframeIndex_) {
+            if (!editing) seekKeyframe(found->second.personPath->keyframes[index].atNs);
+            return;
+        }
+        selectedPathKeyframeIndex_ = index;
+        seekKeyframe(found->second.personPath->keyframes[index].atNs);
+    }
+
+    void applyPathKey() {
+        if (!pendingPathEdit() || application_.readOnly()
+            || pathEditDraft_->world != application_.snapshot().world) return;
+        auto path = pathEditDraft_->editedPath();
+        const auto time = path.keyframes.at(pathEditDraft_->keyframeIndex).atNs;
+        application_.session().setPersonPath(pathEditDraft_->entityId, std::move(path));
+        pathEditDraft_.reset();
+        seekKeyframe(time);
+    }
+
+    void drawPersonPathControls(bool revealKey) {
         ImGui::SeparatorText("Person Path");
         const lumen::EditorStatus& status =
             application_.session().status();
@@ -7843,10 +7929,9 @@ private:
             pathEditDraft_.reset();
             return;
         }
-        ImGui::TextWrapped("Click the floor to add a waypoint.");
         if (!found->second.personPath
             || found->second.personPath->keyframes.empty()) {
-            ImGui::TextUnformatted("No programmed path yet.");
+            ImGui::TextWrapped("Click the floor to add the first waypoint.");
             pathEditDraft_.reset();
             return;
         }
@@ -7855,11 +7940,32 @@ private:
         selectedPathKeyframeIndex_ = std::min(
             selectedPathKeyframeIndex_,
             livePath.keyframes.size() - 1);
+        const auto pathAnchor = lumen::detail::personAnchor(found->second);
+        const float tableWidth = ImGui::GetContentRegionAvail().x / dpiScale_;
+        // Visibility and collection changes can replace the world without
+        // changing this person. Recheck the route only on snapshot changes.
+        if (pathEditDraft_ && pathEditDraft_->world != current.world && pathEditDraft_->entityId == found->first) {
+            const auto& previous = pathEditDraft_->world->entities;
+            const auto old = previous.find(found->first);
+            if (old != previous.end() && old->second == found->second) pathEditDraft_->world = current.world;
+        }
+        if (!pathEditDraft_ || pathEditDraft_->entityId != found->first || pathEditDraft_->world != current.world
+            || pathEditDraft_->keyframeIndex != selectedPathKeyframeIndex_) {
+            const auto& key = livePath.keyframes[selectedPathKeyframeIndex_];
+            const auto p = pathAnchor + key.positionOffset;
+            const auto& g = key.gazeDirection;
+            const KeyframeFields initial{key.atNs / 1'000'000, {p.x, p.y, p.z}, {g.x, g.y, g.z}};
+            pathEditDraft_ = PathEditDraft{found->first, current.world, selectedPathKeyframeIndex_, initial, initial};
+        }
+        auto& draft = *pathEditDraft_;
+        ImGui::TextWrapped("Click a K label to edit. Click the floor to extend the path.");
         bool loop = livePath.loop;
-        if (ImGui::Checkbox("Loop Path", &loop)) {
+        ImGui::BeginDisabled(draft.pending());
+        const bool loopChanged = ImGui::Checkbox("Loop Path", &loop);
+        ImGui::EndDisabled();
+        if (loopChanged) {
             try {
-                application_.session().setPersonPathLoop(
-                    found->first, loop);
+                application_.session().setPersonPathLoop(found->first, loop);
                 application_.invalidateRenderFrame();
                 pathEditDraft_.reset();
             } catch (const std::exception& error) {
@@ -7867,14 +7973,63 @@ private:
             }
             return;
         }
-        const lumen::Aabb pathBounds =
-            found->second.currentBounds();
-        const lumen::Vec3 pathAnchor{
-            pathBounds.center().x,
-            pathBounds.min.y,
-            pathBounds.center().z,
-        };
-        const float tableWidth = ImGui::GetContentRegionAvail().x / dpiScale_;
+        if (tableWidth >= 264) ImGui::SameLine();
+        ImGui::BeginDisabled(draft.pending() || !application_.pathInsertionIndex());
+        const bool insert = ImGui::Button("Insert at playhead");
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Pause between two keys to insert the current position and gaze.");
+        }
+        if (insert) {
+            try {
+                if (const auto index = application_.insertPathKeyframe()) {
+                    selectedPathKeyframeIndex_ = *index;
+                    revealPathKey_ = true;
+                    pathEditDraft_.reset();
+                }
+            } catch (const std::exception& error) {
+                notification_ = error.what();
+            }
+            return;
+        }
+        ImGui::SeparatorText(("Keyframe K" + std::to_string(draft.keyframeIndex + 1)).c_str());
+        if (revealKey) ImGui::SetScrollHereY(0.08F);
+        // Deactivation can replay a field's text on the frame that a viewport
+        // click selects a new key. Keep input state local to the original key.
+        ImGui::PushID(draft.entityId.c_str());
+        ImGui::PushID(static_cast<int>(draft.keyframeIndex));
+        ImGui::BeginDisabled(draft.keyframeIndex == 0);
+        if (ImGui::InputScalar("Time (ms)", ImGuiDataType_S64, &draft.fields.atMs)) draft.error.clear();
+        ImGui::EndDisabled();
+        ImGui::TextUnformatted("World position (m)");
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::InputScalarN("##world-position", ImGuiDataType_Double,
+                draft.fields.worldPosition.data(), 3, nullptr, nullptr, "%.5g")) draft.error.clear();
+        ImGui::TextUnformatted("Gaze direction");
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::InputScalarN("##gaze-direction", ImGuiDataType_Double,
+                draft.fields.gazeDirection.data(), 3, nullptr, nullptr, "%.5g")) draft.error.clear();
+        ImGui::PopID();
+        ImGui::PopID();
+        ImGui::BeginDisabled(!draft.pending());
+        const bool apply = ui::primaryButton("Apply keyframe");
+        if (tableWidth >= 208) ImGui::SameLine();
+        if (ImGui::Button("Revert")) {
+            draft.fields = draft.initial;
+            draft.error.clear();
+        }
+        ImGui::EndDisabled();
+        if (apply) {
+            try {
+                applyPathKey();
+            } catch (const std::exception& error) {
+                if (pathEditDraft_) pathEditDraft_->error = error.what();
+                else notification_ = error.what();
+            }
+            return;
+        }
+        if (!draft.error.empty()) ImGui::TextWrapped("%s", draft.error.c_str());
+        else if (draft.pending()) ImGui::TextWrapped("Apply or revert these edits before changing waypoints.");
         const bool showPosition = tableWidth >= 278;
         if (ImGui::BeginTable(
                 "Path Keyframes", showPosition ? 4 : 3,
@@ -7924,9 +8079,7 @@ private:
                         keyLabel.c_str(),
                         selectedPathKeyframeIndex_ == index,
                         ImGuiSelectableFlags_SpanAllColumns)) {
-                    selectedPathKeyframeIndex_ = index;
-                    pathEditDraft_.reset();
-                    seekKeyframe(keyframe.atNs);
+                    selectPathKey(found->first, index);
                 }
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip(
@@ -7949,7 +8102,10 @@ private:
             ImGui::EndTable();
         }
         ImGui::TextWrapped("Closer, warmer marks show slower movement.");
-        if (ImGui::Button("Clear Path")) {
+        ImGui::BeginDisabled(draft.pending());
+        const bool clear = ImGui::Button("Clear Path");
+        ImGui::EndDisabled();
+        if (clear) {
             application_.session().clearPersonPath(found->first);
             application_.invalidateRenderFrame();
             pathEditDraft_.reset();
@@ -7957,7 +8113,7 @@ private:
             return;
         }
         if (tableWidth >= 245) ImGui::SameLine();
-        ImGui::BeginDisabled(selectedPathKeyframeIndex_ == 0);
+        ImGui::BeginDisabled(draft.pending() || selectedPathKeyframeIndex_ == 0);
         if (ImGui::Button("Delete keyframe")) {
             lumen::PersonPath changed = livePath;
             if (changed.keyframes.size() <= 2) {
@@ -7980,125 +8136,6 @@ private:
             return;
         }
         ImGui::EndDisabled();
-        // Visibility and collection edits replace the world without changing
-        // this person, its anchor or its path. Compare only on snapshot changes.
-        if (pathEditDraft_ && pathEditDraft_->world != current.world && pathEditDraft_->entityId == found->first) {
-            const auto& previous = pathEditDraft_->world->entities;
-            const auto old = previous.find(found->first);
-            if (old != previous.end() && old->second == found->second) pathEditDraft_->world = current.world;
-        }
-        if (!pathEditDraft_
-            || pathEditDraft_->entityId != found->first
-            || pathEditDraft_->world != current.world
-            || pathEditDraft_->keyframeIndex
-                != selectedPathKeyframeIndex_) {
-            const lumen::PersonPathKeyframe& keyframe =
-                livePath.keyframes[selectedPathKeyframeIndex_];
-            const lumen::Vec3 position =
-                pathAnchor + keyframe.positionOffset;
-            pathEditDraft_ = PathEditDraft{
-                found->first,
-                current.world,
-                selectedPathKeyframeIndex_,
-                keyframe.atNs / 1'000'000,
-                {position.x, position.y, position.z},
-                {
-                    keyframe.gazeDirection.x,
-                    keyframe.gazeDirection.y,
-                    keyframe.gazeDirection.z,
-                },
-            };
-        }
-        PathEditDraft& draft = *pathEditDraft_;
-        const std::string keyframeHeading =
-            "Keyframe K"
-            + std::to_string(draft.keyframeIndex + 1);
-        ImGui::SeparatorText(keyframeHeading.c_str());
-        ImGui::BeginDisabled(draft.keyframeIndex == 0);
-        ImGui::InputScalar(
-            "Time (ms)", ImGuiDataType_S64, &draft.atMs);
-        if (ImGui::Button("Apply Time")) {
-            try {
-                constexpr std::int64_t scale = 1'000'000;
-                if (draft.atMs
-                        > std::numeric_limits<std::int64_t>::max()
-                            / scale
-                    || draft.atMs
-                        < std::numeric_limits<std::int64_t>::min()
-                            / scale) {
-                    throw std::out_of_range(
-                        "Path time is outside the supported range");
-                }
-                lumen::PersonPath changed = livePath;
-                changed.keyframes[draft.keyframeIndex].atNs =
-                    draft.atMs * scale;
-                application_.session().setPersonPath(
-                    found->first, std::move(changed));
-                application_.invalidateRenderFrame();
-                pathEditDraft_.reset();
-            } catch (const std::exception& error) {
-                notification_ = error.what();
-            }
-            ImGui::EndDisabled();
-            return;
-        }
-        ImGui::EndDisabled();
-        ImGui::TextUnformatted("World position (m)");
-        ImGui::SetNextItemWidth(-1);
-        ImGui::InputScalarN(
-            "##world-position", ImGuiDataType_Double,
-            draft.worldPosition.data(), 3, nullptr, nullptr, "%.5g");
-        if (ImGui::Button("Apply Position")) {
-            try {
-                const lumen::Vec3 position{
-                    draft.worldPosition[0],
-                    draft.worldPosition[1],
-                    draft.worldPosition[2],
-                };
-                if (!lumen::finite(position)) {
-                    throw std::invalid_argument(
-                        "Path position must be finite");
-                }
-                lumen::PersonPath changed = livePath;
-                changed.keyframes[draft.keyframeIndex].positionOffset =
-                    position - pathAnchor;
-                application_.session().setPersonPath(
-                    found->first, std::move(changed));
-                application_.invalidateRenderFrame();
-                pathEditDraft_.reset();
-            } catch (const std::exception& error) {
-                notification_ = error.what();
-            }
-            return;
-        }
-        ImGui::TextUnformatted("Gaze direction");
-        ImGui::SetNextItemWidth(-1);
-        ImGui::InputScalarN(
-            "##gaze-direction", ImGuiDataType_Double,
-            draft.gazeDirection.data(), 3, nullptr, nullptr, "%.5g");
-        if (ImGui::Button("Apply Gaze")) {
-            try {
-                const lumen::Vec3 gaze{
-                    draft.gazeDirection[0],
-                    draft.gazeDirection[1],
-                    draft.gazeDirection[2],
-                };
-                if (!lumen::finite(gaze)
-                    || lumen::lengthSquared(gaze) <= 1e-12) {
-                    throw std::invalid_argument(
-                        "Path gaze must be finite and non-zero");
-                }
-                lumen::PersonPath changed = livePath;
-                changed.keyframes[draft.keyframeIndex].gazeDirection =
-                    lumen::normalized(gaze);
-                application_.session().setPersonPath(
-                    found->first, std::move(changed));
-                application_.invalidateRenderFrame();
-                pathEditDraft_.reset();
-            } catch (const std::exception& error) {
-                notification_ = error.what();
-            }
-        }
     }
 
     [[nodiscard]] static bool inputManagedText(
@@ -8949,7 +8986,8 @@ private:
                 "LMB drag cut selected edges  |  1 return to Select");
             break;
         case lumen::EditorTool::Path:
-            line("LMB ground append waypoint  |  8 Path tool");
+            line("Click K labels to edit  |  Click ground to extend");
+            line("Pause between keys to insert at the playhead");
             line("[ / ] playback rate  |  P play/pause");
             break;
         }
@@ -8959,9 +8997,11 @@ private:
     }
 
     void drawInspector() {
-        if (revealInInspector_) {
+        const bool revealKey = std::exchange(revealPathKey_, false);
+        if (revealInInspector_ || revealKey) {
             ImGui::SetNextWindowCollapsed(false);
-            ImGui::SetNextWindowFocus();
+            // Keep shortcut focus in the viewport when stepping through keys.
+            if (revealInInspector_ || pendingPathEdit()) ImGui::SetNextWindowFocus();
         }
         ImGui::SetNextWindowSize(
             ImVec2(350.0F * dpiScale_, 600.0F * dpiScale_),
@@ -8976,6 +9016,13 @@ private:
         if (status.selection) {
             ImGui::TextWrapped("%s", status.selection->c_str());
             if (ImGui::Button("Focus (F)")) focusSelection();
+            const auto current = application_.snapshot();
+            const auto entity = current.world->entities.find(*status.selection);
+            if (entity != current.world->entities.end() && entity->second.personPath) {
+                if (ImGui::GetContentRegionAvail().x >= 210 * dpiScale_) ImGui::SameLine();
+                if (ImGui::Button("Frame path")) editor.framePath(viewportAspectRatio());
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fit the whole route. Alt+Left returns to the previous view.");
+            }
         } else if (!application_.managed() && status.tool == lumen::EditorTool::Select) {
             refreshOutlinerCache(application_.snapshot());
             const auto& zones = application_.renderFrame().lightZoneStates;
@@ -9133,7 +9180,7 @@ private:
                 "Drag a cut line across the selected editable mesh.");
         } else if (status.tool == lumen::EditorTool::Path) {
             ImGui::PushTextWrapPos(0.0F);
-            drawPersonPathControls();
+            drawPersonPathControls(revealKey);
             ImGui::PopTextWrapPos();
         }
         if (status.selection) drawSelectedObject(*status.selection);
@@ -9587,6 +9634,8 @@ private:
         revealSelection_ = false;
         revealInInspector_.reset();
         pathEditDraft_.reset();
+        selectedPathKeyframeIndex_ = 0;
+        revealPathKey_ = false;
         selectedCollection_.reset();
         cancelViewportInteraction();
     }
@@ -10187,10 +10236,30 @@ private:
         return *key;
     }
 
+    // The ruler includes keys from every person. Follow an explicit seek
+    // only when it lands on this route, and never replace an edit in progress.
+    void followPathKey() {
+        const auto& status = application_.session().status();
+        if (status.tool != lumen::EditorTool::Path || !status.selection || pendingPathEdit()) return;
+        const auto current = application_.snapshot();
+        const auto found = current.world->entities.find(*status.selection);
+        if (found == current.world->entities.end() || !found->second.personPath) return;
+        const auto& keys = found->second.personPath->keyframes;
+        const auto key = std::lower_bound(keys.begin(), keys.end(), status.playbackTimeNs,
+            [](const auto& item, std::int64_t time) { return item.atNs < time; });
+        if (key == keys.end() || key->atNs != status.playbackTimeNs) return;
+        const auto index = static_cast<std::size_t>(key - keys.begin());
+        if (selectedPathKeyframeIndex_ != index) {
+            selectedPathKeyframeIndex_ = index;
+            revealPathKey_ = showInspector_;
+        }
+    }
+
     void seekKeyframe(std::int64_t at) {
         auto& editor = application_.session();
         editor.pauseSimulation();
         editor.seekSimulation(at);
+        followPathKey();
         application_.invalidateRenderFrame();
     }
 
@@ -10225,6 +10294,7 @@ private:
         if (fits(buttonWidth("Reset"))) ImGui::SameLine();
         if (ImGui::Button("Reset")) {
             editor.resetSimulation();
+            followPathKey();
             application_.invalidateRenderFrame();
         }
         for (const int direction : {-1, 1}) {
@@ -10272,7 +10342,9 @@ private:
                 outlinerCache_.paths, outlinerCache_.paths == 1 ? "path" : "paths",
                 outlinerCache_.looping ? "   Looping" : "");
         }
+        const auto before = status.playbackTimeNs;
         ui::drawTimeRuler(application_, outlinerCache_.keyframes, dpiScale_);
+        if (status.playbackTimeNs != before) followPathKey();
         ImGui::End();
     }
 
@@ -10853,11 +10925,12 @@ private:
     }
 
     [[nodiscard]] int idleTimeoutMs() const {
-        if (showWorkspace_) return 150;
-        if (!managedWorld_ || application_.managedAccessRejected()) return 500;
+        const int pausedMs = ImGui::GetIO().WantTextInput ? 150 : 500;
+        if (showWorkspace_) return workspace_ && workspace_->needsFrequentRefresh() ? 150 : pausedMs;
+        if (!managedWorld_ || application_.managedAccessRejected()) return pausedMs;
         using namespace std::chrono;
         // Publication and review futures have no SDL wake. Keep their responsiveness.
-        milliseconds delay{publishing_ || reviewing_.valid() ? 50 : 500};
+        milliseconds delay{publishing_ || reviewing_.valid() ? 50 : pausedMs};
         if (application_.dirty()) delay = std::min(delay, milliseconds{250});
         const auto wallNow = duration_cast<milliseconds>(system_clock::now().time_since_epoch());
         delay = std::min(delay, milliseconds{nextRuntimeDeadline_} - wallNow);
@@ -10870,8 +10943,10 @@ private:
     void throttleFrameRate() {
         const bool animating = !showWorkspace_ && (movingCamera_ || middleLook_
             || application_.session().status().simulationPlaying);
-        if (!animating && SDL_GetTicks() >= activeUntilMs_
-            && !ImGui::IsAnyMouseDown() && !ImGui::IsAnyItemActive()) {
+        // Text fields stay active until focus leaves. Actual typing wakes
+        // the loop and extends activeUntilMs_, while a caret only needs to blink.
+        const bool editing = ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput;
+        if (!animating && SDL_GetTicks() >= activeUntilMs_ && !ImGui::IsAnyMouseDown() && !editing) {
             // Recompose a paused scene only for input or periodic status changes.
             // Leave the wake event queued and do not count idle time as movement.
             // A busy live stream can wake this loop faster than the display.
@@ -11069,16 +11144,61 @@ private:
         if (!presentSmokeUi(false) || !pathEditDraft_) return false;
         const auto original = *pathEditDraft_;
         const auto edit = [&] {
-            pathEditDraft_->worldPosition[0] += 0.25;
-            pathEditDraft_->atMs += 100;
-            pathEditDraft_->gazeDirection[1] += 0.5;
+            pathEditDraft_->fields.worldPosition[0] += 0.25;
+            pathEditDraft_->fields.atMs += 100;
+            pathEditDraft_->fields.gazeDirection[1] += 0.5;
         };
         const auto shows = [&](const PathEditDraft& expected) {
-            return presentSmokeUi(false) && pathEditDraft_
-                && pathEditDraft_->worldPosition == expected.worldPosition
-                && pathEditDraft_->atMs == expected.atMs
-                && pathEditDraft_->gazeDirection == expected.gazeDirection;
+            return presentSmokeUi(false) && pathEditDraft_ && pathEditDraft_->fields == expected.fields;
         };
+        // Validation must keep the complete draft and avoid partial edits.
+        edit();
+        const auto corrected = *pathEditDraft_;
+        pathEditDraft_->fields.gazeDirection = {};
+        try {
+            applyPathKey();
+            return false;
+        } catch (const std::invalid_argument&) {}
+        if (!pathEditDraft_ || application_.snapshot().world != original.world
+            || pathEditDraft_->fields.worldPosition != corrected.fields.worldPosition
+            || pathEditDraft_->fields.atMs != corrected.fields.atMs) return false;
+        pathEditDraft_->fields = corrected.fields;
+        pathEditDraft_->fields.atMs = std::numeric_limits<std::int64_t>::max();
+        try {
+            applyPathKey();
+            return false;
+        } catch (const std::out_of_range&) {}
+        if (!pathEditDraft_ || application_.snapshot().world != original.world) return false;
+        pathEditDraft_->fields = corrected.fields;
+        pathEditDraft_->fields.atMs = 0;
+        try {
+            applyPathKey();
+            return false;
+        } catch (const std::invalid_argument&) {}
+        if (!pathEditDraft_ || application_.snapshot().world != original.world) return false;
+        pathEditDraft_->fields = corrected.fields;
+        seekKeyframe(7'000'000'000LL);
+        if (selectedPathKeyframeIndex_ != 1 || !shows(corrected)) return false;
+        showInspector_ = false;
+        selectPathKey(original.entityId, 2);
+        if (!showInspector_ || !revealPathKey_ || selectedPathKeyframeIndex_ != 1
+            || !shows(corrected) || revealPathKey_) return false;
+        applyPathKey();
+        const auto applied = application_.snapshot();
+        const auto& appliedKey = applied.world->entities.at(original.entityId).personPath->keyframes[1];
+        const auto& oldKey = original.world->entities.at(original.entityId).personPath->keyframes[1];
+        if (appliedKey.atNs != oldKey.atNs + 100'000'000 || editor.status().playbackTimeNs != appliedKey.atNs
+            || appliedKey.positionOffset.x != oldKey.positionOffset.x + 0.25 || appliedKey.gazeDirection.y <= 0
+            || pathEditDraft_) return false;
+        navigateHistory(false);
+        if (application_.snapshot().world != original.world || !shows(original)) return false;
+        selectPathKey(original.entityId, 0);
+        if (!presentSmokeUi(false) || !pathEditDraft_ || pathEditDraft_->keyframeIndex != 0
+            || editor.status().playbackTimeNs != 0 || application_.snapshot().world != original.world) return false;
+        seekKeyframe(oldKey.atNs);
+        if (!shows(original) || editor.status().playbackTimeNs != oldKey.atNs) return false;
+        seekKeyframe(oldKey.atNs + 1);
+        if (!shows(original)) return false;
         edit();
         const auto pending = *pathEditDraft_;
         isolateSelection();
@@ -11097,16 +11217,18 @@ private:
         if (!shows(original)) return false;
         edit();
         auto person = application_.snapshot().world->entities.at(original.entityId);
-        person.personPath->keyframes[1].atNs += 250'000'000;
+        person.personPath->keyframes[1].atNs += 250'000'001;
         editor.setPersonPath(person.id, *person.personPath);
         auto changed = original;
-        changed.atMs += 250;
+        changed.fields.atMs += 250;
         if (!shows(changed)) return false;
+        pathEditDraft_->fields.gazeDirection[1] += 0.5;
+        if (pathEditDraft_->editedPath().keyframes[1].atNs != person.personPath->keyframes[1].atNs) return false;
         edit();
         person.closedBounds.min.y += 1;
         person.closedBounds.max.y += 1;
         editor.placeComponent(person);
-        changed.worldPosition[1] += 1;
+        changed.fields.worldPosition[1] += 1;
         if (!shows(changed)) return false;
         edit();
         newLocalLayout();
@@ -11540,6 +11662,24 @@ private:
         const auto cap = std::exchange(preferences_.frameCap, lumen::GraphicsFrameCap::Unlimited);
         SDL_Event wake{};
         wake.type = SDL_EVENT_USER;
+        // A focused search with no typing should sleep until the next caret
+        // update or input event, just like other paused editor interactions.
+        showOutliner_ = focusFind_ = true;
+        if (!presentSmokeUi(false) || !presentSmokeUi(false) || !presentSmokeUi(false)
+            || !ImGui::GetIO().WantTextInput || !ImGui::IsAnyItemActive()) {
+            std::fputs("Could not focus Object Explorer search for the idle check\n", stderr);
+            return false;
+        }
+        activeUntilMs_ = 0;
+        lastFrameTicks_ = std::numeric_limits<std::uint64_t>::max();
+        if (!SDL_PushEvent(&wake)) return false;
+        throttleFrameRate();
+        if (!SDL_HasEvent(SDL_EVENT_USER) || lastFrameTicks_ == std::numeric_limits<std::uint64_t>::max()
+            || idleTimeoutMs() > 150) {
+            std::fputs("A quiet search field skipped idle pacing or lost its input wake\n", stderr);
+            return false;
+        }
+        pumpEvents();
         if (!SDL_PushEvent(&wake) || beginInteractiveFrame(SDL_WINDOW_MINIMIZED)
             || !SDL_HasEvent(SDL_EVENT_USER)) {
             std::fputs("Minimized editor attempted to draw or lost its wake event\n", stderr);

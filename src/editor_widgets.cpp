@@ -222,8 +222,8 @@ void drawToolIcon(EditorTool tool, ImVec2 origin, ImU32 ink, float scale) {
     return false;
 }
 
-void drawPathKey(ImDrawList& draw, ImVec2 point, const std::string& label,
-                 std::vector<ImVec4>& occupied, float scale) {
+bool drawPathKey(ImDrawList& draw, ImVec2 point, const std::string& label,
+    std::vector<ImVec4>& occupied, bool selectable, bool selected, float scale) {
     const auto key = label.substr(0, label.find(' '));
     const auto text = ImGui::CalcTextSize(key.c_str());
     const float width = text.x + 10 * scale;
@@ -243,14 +243,21 @@ void drawPathKey(ImDrawList& draw, ImVec2 point, const std::string& label,
         occupied.emplace_back(start.x, start.y, end.x, end.y);
         draw.AddLine(point, {offset.x > 0 ? start.x : end.x, point.y + offset.y},
                      IM_COL32(235, 234, 229, 220));
-        draw.AddRectFilled(start, end, IM_COL32(18, 19, 23, 232), 4 * scale);
-        draw.AddText({start.x + 5 * scale, start.y + 2 * scale},
-                     IM_COL32(248, 247, 242, 255), key.c_str());
-        if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(start, end)) {
-            ImGui::SetTooltip("%s", label.c_str());
+        const bool hovered = ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(start, end);
+        const auto accent = ImGui::GetColorU32(ImGuiCol_CheckMark);
+        draw.AddRectFilled(start, end, selected ? accent : IM_COL32(18, 19, 23, 232), 4 * scale);
+        if (hovered && selectable) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            draw.AddRect(start, end, accent, 4 * scale);
         }
-        break;
+        draw.AddText({start.x + 5 * scale, start.y + 2 * scale},
+                     selected ? IM_COL32(22, 20, 16, 255) : IM_COL32(248, 247, 242, 255), key.c_str());
+        if (hovered) {
+            ImGui::SetTooltip("%s%s", label.c_str(), selectable ? "  |  Go to keyframe" : "");
+        }
+        return hovered && selectable;
     }
+    return false;
 }
 
 void drawViewAxes(ImDrawList& draw, ImVec2 center,

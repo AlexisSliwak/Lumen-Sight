@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <numbers>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -397,8 +398,8 @@ void appendPersonPathPlot(
             1.0F,
             marker,
             label.str(),
-            {},
-            true,
+            person.id,
+            index,
         });
     }
 }
@@ -1990,6 +1991,50 @@ void EditorApplication::placeComponent(const Vec3& point) {
     if (!placeManagedTool(component.closedBounds)) {
         editor_.placeComponent(std::move(component));
     }
+}
+
+std::optional<std::size_t> EditorApplication::pathInsertionIndex() const {
+    const auto& status = editor_.status();
+    if (readOnly() || !status.selection || status.simulationPlaying) return std::nullopt;
+    const auto current = store_.snapshot();
+    const auto person = current.world->entities.find(*status.selection);
+    if (person == current.world->entities.end() || person->second.kind != EntityKind::Person
+        || person->second.locked || !person->second.personPath) return std::nullopt;
+    const auto& keys = person->second.personPath->keyframes;
+    const auto next = std::lower_bound(keys.begin(), keys.end(), status.playbackTimeNs,
+        [](const auto& key, std::int64_t time) { return key.atNs < time; });
+    if (next == keys.begin() || next == keys.end() || next->atNs == status.playbackTimeNs) {
+        return std::nullopt;
+    }
+    return static_cast<std::size_t>(next - keys.begin());
+}
+
+std::optional<std::size_t> EditorApplication::insertPathKeyframe() {
+    const auto index = pathInsertionIndex();
+    if (!index) return std::nullopt;
+    const auto current = store_.snapshot();
+    const auto& person = current.world->entities.at(*editor_.status().selection);
+    const auto time = editor_.status().playbackTimeNs;
+    const detail::PersonMotion original(person);
+    const auto pose = original.at(time);
+    const Vec3 anchor = detail::personAnchor(person);
+    auto preview = person;
+    auto& path = *preview.personPath;
+    path.keyframes.insert(path.keyframes.begin() + static_cast<std::ptrdiff_t>(*index),
+        PersonPathKeyframe{time, pose.position - anchor, pose.gazeDirection});
+    // A nearly opposite pair can choose a different plane of rotation after
+    // a split. Check both new arcs against playback before touching history.
+    const detail::PersonMotion split(preview);
+    for (const auto sample : {std::midpoint(path.keyframes[*index - 1].atNs, time),
+                              std::midpoint(time, path.keyframes[*index + 1].atNs)}) {
+        if (distance(original.at(sample).gazeDirection, split.at(sample).gazeDirection) > 1e-8) {
+            throw std::invalid_argument(
+                "Inserting here would change the gaze during this turn. Move closer to the middle and try again.");
+        }
+    }
+    editor_.setPersonPath(person.id, std::move(path));
+    invalidateRenderFrame();
+    return index;
 }
 
 void EditorApplication::appendPathPoint(const Vec3& point) {

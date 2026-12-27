@@ -806,6 +806,53 @@ for (const code of ['forbidden', 'home_not_found']) {
   });
 }
 
+test('household actions keep same-named properties and the reviewed creation target distinct', async context => {
+  const dates = {created_at:'2026-01-02T00:00:00Z', expires_at:'2099-01-02T00:00:00Z'};
+  const ids = ['family-a', 'family-b', 'family-c'];
+  const households = ids.map((id, i) => ({
+    id, name:'Family', role:i === 2 ? 'manager' : 'owner', outcome:i === 0 ? 'remove' : 'leave',
+    properties:[{id:'north-' + i, name:'North', paired:i === 1}],
+  }));
+  const attempts: string[] = [];
+  const {workspace} = await fixture(context, async (url, init) => {
+    if (!String(url).endsWith('/homes')) return Response.json({
+      id:'owner', email:'owner@example.test', ...dates, households, review:'summary',
+      sessions:[{id:'current', client:'desktop', current:true, ...dates}],
+    });
+    if (init?.method !== 'POST') return Response.json({homes:[]});
+    assert.deepEqual(JSON.parse(String(init.body)), {name:'Studio', household_id:'family-b'});
+    const id = new Headers(init.headers).get('idempotency-key');
+    assert.ok(id);
+    attempts.push(id);
+    if (attempts.length === 1) throw new TypeError('fetch failed');
+    return Response.json({home_id:'studio', home:{id:'studio', name:'Studio', household_id:'family-b', role:'owner'}});
+  });
+  const start = await workspace.request('start', '', '', {});
+  assert.ok(start.actions?.some(item => item.key === 'identity'));
+  const identity = await workspace.request('identity', '', '', {});
+  assert.deepEqual(identity.rows?.map(row => row.actions?.find(a => a.key === 'create')?.target),
+    ['family-a','family-b',undefined]);
+  assert.match(identity.rows?.[0]?.detail ?? '', /North.*north-0.*unpaired/);
+  assert.match(identity.rows?.[1]?.detail ?? '', /North.*north-1.*paired/);
+  assert.deepEqual(identity.rows?.[2]?.actions, []);
+  const owner = identity.rows?.[1];
+  const create = owner?.actions?.find(a => a.key === 'create');
+  assert.ok(create?.target && create.confirm?.includes('family-b'));
+  assert.ok(owner?.actions?.find(a => a.key === 'inviteOwner')?.confirm?.includes('family-b'));
+  assert.deepEqual(create.fields?.map(f => f.key), ['name']);
+  const deletion = await workspace.request('reviewDeletion', '', '', {});
+  const warning = deletion.actions?.find(a => a.key === 'deleteAccount')?.confirm ?? '';
+  assert.match(warning, /family-a.*north-0/);
+  assert.doesNotMatch(warning, /family-b|north-1/);
+  await assert.rejects(workspace.request('create', '', create.target, {name:'Studio', household:'family-a'}), /household/i);
+  assert.equal(attempts.length, 0);
+  await assert.rejects(workspace.request('create', '', create.target, {name:'Studio'}));
+  const created = await workspace.request('create', '', create.target, {name:'Studio'});
+  assert.equal(created.home, 'studio');
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], attempts[1], 'a lost acknowledgement retries the original creation');
+});
+
 test('session review pins this sign-in, orders other sessions and distinguishes same-time sign-ins', async context => {
   const dates = {created_at:'2026-01-02T00:00:00Z', expires_at:'2099-01-02T00:00:00Z'};
   const sessions = [

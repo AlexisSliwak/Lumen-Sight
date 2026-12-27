@@ -22,6 +22,19 @@ scenario filename or trace. Expand a chapter's topics to go straight to an
 instruction. Bookmarks and browser history restore the selected topic,
 scenario or editor tab.
 
+## Troubleshoot a setup step
+
+Open **Troubleshoot this step** under the step heading and choose the
+symptom. For example, in **Full property → Commission devices**, choose
+**Camera eye height is unconfirmed**. Use **Back to Step 09** to return
+without changing the checklist. With a keyboard, Tab to **Troubleshoot
+this step** and press Space. Use Tab and Enter to follow a link or Escape
+to close the list.
+
+You can also search for a symptom or browse **Operations & privacy →
+Setup troubleshooting**. Save a fix like any other topic. When you reopen
+a saved fix, a return link appears if it applies to your last viewed step.
+
 ## Return to an instruction
 
 **Resume setup** takes you to the first unchecked step of a checklist in
@@ -93,8 +106,10 @@ and `LUMEN_CONFIGURATION` for a multi-configuration build.
 Check both phone and desktop widths. Check off one step, open a later one
 and return to the overview. Reload and verify both destinations. Save a
 topic and a simulation, reopen them from **Saved** and check the downloaded
-example against the selected tab. Verify the editor tour and its fallback
-when WebGL is unavailable.
+example against the selected tab. On Step 04, compare the troubleshooting
+links for Local desktop and Full property. Follow a shared symptom and
+verify the return link opens the original setup. Verify the editor tour
+and its fallback when WebGL is unavailable.
 
 ## Distribution
 

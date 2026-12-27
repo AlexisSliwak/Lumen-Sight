@@ -33,8 +33,10 @@ Chromium session and unlock your Secret Service keyring for sign-in.
 
 In the workspace, select **Raise partition** and watch the desk light lose its
 sightline. In **Light study**, choose **Pin to compare**, drag the observer
-and switch between **Just clear** and **Just blocked**. **Restore pin** brings
-back your starting point. From a clear sightline, choose **Block desk · 1s**
+and switch between **Just clear** and **Just blocked**. Compare how far you
+would have to move, change eye height or adjust the counter to change the
+view. **Restore pin** brings back your starting point. From a clear
+sightline, choose **Block desk · 1s**
 and **Compare timing**. Compare clearing the view at the deadline with
 clearing it half a second late. These experiments stay in the study window.
 For a [walk through the model](docs/interfaces.md#test-how-movement-changes-the-lights),
@@ -47,7 +49,9 @@ and press **Play**. Every managed property starts empty.
    Railway environment. For another self-hosted coordinator, set its URL under
    **Account → Change server**. Phones and remote controllers need trusted HTTPS.
 2. Create an Owner account, save the recovery codes offline and verify your
-   authenticator. Create a property and generate a one-time edge code.
+   authenticator. Create an empty property and generate a one-time edge code.
+   If you own several households, use **Properties → Choose household**,
+   check the household ID and select **Create property here**.
 3. In **Controller**, choose **Set up this computer** on a compatible Docker
    host. Supply the pinned RTMO-S model and a trusted TLS key pair. To use a
    separate Linux controller, pair it and select **Bind local edge** instead.
@@ -68,14 +72,18 @@ and press **Play**. Every managed property starts empty.
    shows the confirmed pause until the coordinator catches up.
 
 Use `Ctrl+K` or `⌘K` to find tools and properties. Use `Ctrl+F` or `⌘F` to
-filter the current list. Inside a property, search by name or ID to inspect
-a fixture, zone, camera or section. **Live status →
+filter the current list. Inside a property, search by name or ID and narrow
+the results to lights, zones, cameras or sections. Exact identifiers appear
+first. **Live status →
 Issues only** highlights camera feed and calibration problems, uncertain
 occupancy, disconnected lights, missing readings and differences between
 reported and desired light state. The connection indicator shows when you
-are seeing the last known state.
+are seeing the last known state. Pin readings and choose **Pinned only** to
+keep watching them as issues resolve. On the phone, use **Pin to Home**.
+Pins clear when you leave the property.
 
-In **Overview**, open **Assigned zones** on a light or **Lights in this zone**
+In **Overview**, use **Zone activity** to find active or missing readings.
+Open **Assigned zones** on a light or **Lights in this zone**
 on a zone to trace the connection in either direction. **Overrides**
 shows which fixtures are outside Auto. On the phone, open **Home → Zone
 activity** to see which zones are holding lights on and inspect each linked
@@ -91,7 +99,8 @@ automatic downloads separately. Choose **Later** to keep a verified installer
 for another session. The operating system handles installation and removal.
 Use **Compare with defaults** to restore one preference at a time.
 
-Use **Account → Use browser** to approve sign-in on your own server.
+Choose **Use browser** on the welcome screen or in **Account** to approve
+sign-in on your own server.
 Open **Account → Account details** to review sessions, export personal data
 or arrange an Owner handoff. When retiring a phone, also review **Controller
 → Paired phones** in each property. Revoke every active grant matching the

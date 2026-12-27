@@ -8,10 +8,15 @@ import {channelName} from '../shared/preferences.js';
 import {feedbackUrl, runningChannel, runningNotes} from '../shared/releases.js';
 import {lumenVersion} from './runtime.js';
 import {openBrowser} from './services/processes.js';
-import {deletionBlocked, householdImpact, sessionReview, type AccountSession} from '../shared/account.js';
+import {deletionBlocked, householdImpact, sessionReview, type AccountHousehold, type AccountSession} from '../shared/account.js';
 import {activationStep} from '../shared/activation.js';
 import type {ActivationReadiness, CameraStatus, HomeSummary, LightRuntimeState, RuntimeSnapshot} from '../shared/contracts.js';
 import {ControlPlaneError, isAccessLoss, type CountReview, type DeviceAuthorization, type HomeAssistantLightCandidate, type HttpControlPlaneClient, type ManagedHomeClient} from './services/control-plane.js';
+
+function householdDetails(h: AccountHousehold) {
+  return ['Household ' + h.id, ...h.properties.map(p =>
+    `${p.name} · ${p.id} · controller ${p.paired ? 'paired' : 'unpaired'}`)].join('\n');
+}
 
 export type DesktopClient = ManagedHomeClient & Pick<HttpControlPlaneClient, 'registerOwner' | 'restartOwnerEnrollment' | 'signInFromDesktop' |
   'prepareAuthenticatorReplacement' | 'checkAuthenticatorReplacement' | 'replaceAuthenticator' | 'cancelAuthenticatorReplacement' |
@@ -448,10 +453,14 @@ export class DesktopWorkspace {
           }), action('acceptInvite', 'Accept invitation', {fields: [secret('invitation', 'One-time invitation')],
             confirm: 'Accept this household invitation, including Owner responsibilities if offered?'}),
           action('reviewDeletion', 'Review account deletion')],
-          rows: user.households.map(h => ({title: h.name + ' · ' + h.role,
-            detail: [h.id, ...h.properties.map(p => p.name)].join('\n'),
-            actions: h.role === 'owner' ? [action('inviteOwner', 'Invite Owner', {target: h.id, fields: [email],
-              confirm: 'Give another person full Owner control of ' + h.name + ' when they accept the invitation?'})] : []}))};
+          rows: user.households.map(h => ({id:h.id, title: h.name + ' · ' + h.role,
+            detail: householdDetails(h),
+            actions: h.role === 'owner' ? [
+              action('create', 'Create property here', {target: h.id, fields: [field('name', 'Property name')],
+                confirm: `Create an empty draft in ${h.name} (${h.id})?`}),
+              action('inviteOwner', 'Invite Owner', {target: h.id, fields: [email],
+                confirm: `Give another person full Owner control of ${h.name} (${h.id}) when they accept the invitation?`}),
+            ] : []}))};
       }
       case 'prepareReplacement': {
         const setup = await client.prepareAuthenticatorReplacement();
@@ -519,7 +528,7 @@ export class DesktopWorkspace {
       case 'reviewDeletion': {
         const user = await client.account();
         const removed = user.households.filter(h => h.outcome === 'remove');
-        const names = removed.map(h => [h.name, ...h.properties.map(p => p.name)].join(' · '));
+        const names = removed.map(h => [`${h.name} (${h.id})`, ...h.properties.map(p => `${p.name} (${p.id})`)].join(' · '));
         const actions = [action('identity', 'Back to account')];
         if (!deletionBlocked(user)) actions.push(action('deleteAccount', 'Delete account permanently', {
           target: user.review, fields: [field('email', 'Type your account email'), password, code],
@@ -528,8 +537,7 @@ export class DesktopWorkspace {
         }));
         return {title: 'Review account deletion', actions,
           description: 'All sessions and invitations end. Export your data first. Shared properties stay with their other Owners. Local files and controller data remain on their devices.',
-          rows: user.households.map(h => ({title: h.name, detail: [householdImpact(h),
-            ...h.properties.map(p => p.name + (p.paired ? ' · controller paired' : ''))].join('\n')}))};
+          rows: user.households.map(h => ({id:h.id, title: h.name, detail: householdImpact(h) + '\n' + householdDetails(h)}))};
       }
       case 'deleteAccount': {
         const {cleanupPending} = await client.deleteAccount(target, required(input, 'email'), required(input, 'password'), required(input, 'code'));
@@ -581,7 +589,9 @@ export class DesktopWorkspace {
         return this.#account();
       case 'homes': return this.#properties();
       case 'create': {
-        const householdId = input.household?.trim();
+        const entered = input.household?.trim();
+        if (target && entered && target !== entered) throw new Error('The household changed. Choose the household again.');
+        const householdId = target || entered;
         const snapshot = await client.createHome({name: required(input, 'name'), ...(householdId ? {householdId} : {})});
         this.#snapshot = snapshot;
         this.#home = snapshot.home;
@@ -987,11 +997,15 @@ export class DesktopWorkspace {
     this.#home = undefined;
     this.#snapshot = undefined;
     return {title: 'Properties', description: homes.length ? 'Select a property.' : 'No properties yet.',
-      actions: [action('create', 'Create property', {fields: [field('name', 'Property name'), field('household', 'Household ID (optional)', {optional: true})]})],
+      actions: [action('create', 'Create property', {fields: [field('name', 'Property name'),
+        field('household', 'Household ID (blank uses the first household you own)', {optional: true})]}),
+        action('identity', 'Choose household')],
       rows: homes.toSorted((a, b) => Number(b.id === recent) - Number(a.id === recent)).map(h => {
         const pause = this.pendingLocalPause(h);
         const mode = pause === null ? modeDescription(h) : `Local Shadow · Configuration ${pause} · Awaiting sync`;
-        return {title: h.name, detail: `${h.id === recent ? 'Last opened · ' : ''}${h.role} · ${mode}\n${h.id}`, actions: [action('select', 'Open property', {target: h.id})]};
+        const connection = h.edgeOnline === undefined ? '' : h.edgeOnline ? ' · Controller online' : ' · Controller not online';
+        return {title: h.name, detail: `${h.id === recent ? 'Last opened · ' : ''}${h.role} · ${mode}${connection}\n${h.id}`,
+          actions: [action('select', 'Open property', {target: h.id})]};
       })};
   }
 

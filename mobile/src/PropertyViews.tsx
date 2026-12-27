@@ -3,13 +3,12 @@ import {FlatList, Text, View, type ListRenderItem} from 'react-native';
 import {matchWords} from '../../shared/live-status';
 import {cameraAdvice} from '../../shared/camera-health';
 import type {ReadinessIssue} from './api';
-import type {Controller, Property} from './controller';
+import {homePinLimit, pinnedLight, sameHomePin, type Controller, type DeviceTab, type HomePin, type Property} from './controller';
 import type {Runtime} from './models';
 import type {PhoneSettings} from './preferences';
 import {Button, SearchField, styles} from './ui';
-import {zoneName, type HomeView, type ZoneGroups} from './ZoneActivity';
+import {zoneLabel, zoneName, type HomeView, type ZoneGroups} from './ZoneActivity';
 
-export type DeviceTab = 'lights' | 'cameras' | 'occupancy';
 export type PropertyTab = 'home' | DeviceTab | 'mapping';
 type Flag = {reason: string; category: 'connectionNotifications' | 'automationNotifications'};
 type Light = Runtime['lights'][number];
@@ -97,11 +96,90 @@ export function sectionFlag(section: Runtime['sections'][number]) {
   if (section.coverageUncertain) return automation('Uncertain coverage');
 }
 
-const resultType = {lights: 'Light', cameras: 'Camera', occupancy: 'Section'};
+const resultType = {lights: 'Light', cameras: 'Camera', occupancy: 'Section', zone: 'Zone'};
 const itemLabel = (tab: DeviceTab, item: Reading) =>
   `${resultType[tab]} · ${item.name} · ${item.entity ?? item.id}`;
 
 type OpenDevice = (tab: DeviceTab, id?: string) => void;
+
+export type Pins = {
+  items: readonly HomePin[];
+  set?: (target: HomePin, selected: boolean) => void;
+  open: (target: HomePin) => void;
+};
+
+export function PinButton({pins, target, label}: {pins: Pins; target: HomePin; label: string}) {
+  const set = pins.set;
+  if (!set) return null;
+  const pinned = pins.items.some(pin => sameHomePin(pin, target));
+  const full = !pinned && pins.items.length >= homePinLimit;
+  const action = full ? 'Home pins full' : pinned ? 'Unpin' : 'Pin to Home';
+  return <Button title={action} accessibilityLabel={action + ' · ' + label}
+    selected={pinned} disabled={full} tone="quiet" onPress={() => set(target, !pinned)}/>;
+}
+
+export function DeviceTitle({pins, tab, item}: {pins: Pins; tab: DeviceTab; item: Reading}) {
+  const target: HomePin = tab === 'lights' ? {tab, id:item.id, entity:item.entity} : {tab, id:item.id};
+  return <View style={styles.row}>
+    <Text style={[styles.title, styles.reading]} accessibilityRole="header">{item.name}</Text>
+    <View><PinButton pins={pins} target={target} label={itemLabel(tab, item)}/></View>
+  </View>;
+}
+
+function pinnedReading(pin: HomePin, runtime: Runtime, groups: ZoneGroups) {
+  const {tab, id} = pin;
+  if (tab === 'zone') {
+    const group = groups.get(id);
+    if (group) return {label:'Zone · ' + zoneName(group.zone), title:'Zone · ' + zoneLabel(group.zone)};
+  } else if (tab === 'lights') {
+    const light = pinnedLight(runtime, pin);
+    if (light) {
+      const label = itemLabel(tab, light);
+      const mode = light.mode === 'auto' ? 'Auto' : light.mode.replace(/_/g, ' ');
+      const reading = 'Reported ' + light.reported + ' · Desired ' + (light.desiredOn ? 'on' : 'off');
+      return {label, title:label + '\n' + reading + ' · ' + mode + (light.connected ? '' : ' · Disconnected')};
+    }
+  } else if (tab === 'cameras') {
+    const camera = runtime.cameras.find(item => item.id === id);
+    if (camera) {
+      const label = itemLabel(tab, camera);
+      const flag = cameraFlag(camera);
+      const state = camera.state.replace(/_/g, ' ');
+      const detail = flag && flag.reason !== 'Camera ' + state ? ' · ' + flag.reason : '';
+      return {label, title:label + '\nLast report ' + state + detail};
+    }
+  } else {
+    const section = runtime.sections.find(item => item.id === id);
+    if (section) {
+      const label = itemLabel(tab, section);
+      const uncertainty = section.uncertainCount == null
+        ? section.uncertain ? 'Uncertainty reported' : 'Uncertain count unknown'
+        : section.uncertainCount + ' uncertain';
+      return {label, title:label + '\n' + section.count + ' counted · ' + uncertainty +
+        (section.coverageUncertain ? ' · Uncertain coverage' : '')};
+    }
+  }
+}
+
+function PinnedReadings({pins, runtime, groups}: {
+  pins: Pins; runtime: Runtime; groups: ZoneGroups;
+}) {
+  return <>
+    <Text accessibilityRole="header" style={styles.label}>{`Pinned · ${pins.items.length} of ${homePinLimit}`}</Text>
+    <Text style={styles.note}>Pins clear when you leave this property or your access changes.</Text>
+    {pins.items.map(pin => {
+      const reading = pinnedReading(pin, runtime, groups);
+      const label = reading?.label ?? [resultType[pin.tab], pin.id, pin.entity].filter(Boolean).join(' · ');
+      return <View key={JSON.stringify([pin.tab, pin.id, pin.entity])} style={styles.row}>
+        <View style={styles.reading}>
+          {reading ? <Button title={reading.title} tone="quiet" onPress={() => pins.open(pin)}/> :
+            <Text style={styles.label}>{label + '\nNo longer in this snapshot'}</Text>}
+        </View>
+        <View><PinButton pins={pins} target={pin} label={label}/></View>
+      </View>;
+    })}
+  </>;
+}
 
 export function ActivationCheck({controller, runtime, busy, open}: {
   controller: Controller; runtime: Runtime; busy: boolean; open: OpenDevice;
@@ -144,7 +222,8 @@ export function ActivationCheck({controller, runtime, busy, open}: {
   </>;
 }
 
-export function HomeOverview({runtime, stale, settings, open, showOverrides, readiness, term, change, groups, openZone}: {
+export function HomeOverview({runtime, stale, settings, open, showOverrides, readiness, term, change, groups,
+  openZone, pins, edits, showEdits}: {
   runtime: Runtime;
   stale: boolean;
   settings: PhoneSettings;
@@ -155,6 +234,9 @@ export function HomeOverview({runtime, stale, settings, open, showOverrides, rea
   change: (view: HomeView) => void;
   groups: ZoneGroups;
   openZone: (id: string) => void;
+  pins: Pins;
+  edits: number;
+  showEdits: () => void;
 }) {
   const {value} = useSyncExternalStore(settings.subscribe, settings.getSnapshot);
   const {cameras, lights, sections, zoneReports} = runtime;
@@ -207,8 +289,10 @@ export function HomeOverview({runtime, stale, settings, open, showOverrides, rea
         <Button title={`Cameras · ${online} of ${cameras.length} reported online`} tone="quiet" onPress={() => open('cameras')}/>
         <Button title={sections.length ? `People · ${people} counted` : 'People · No sections'} tone="quiet"
           onPress={() => open('occupancy')}/>
+        {edits > 0 && <Button title={`Count edits · ${edits}`} tone="quiet" onPress={showEdits}/>}
       </View>}
       {stale && <Text style={styles.highlight}>Last known readings. Live controller status is unconfirmed.</Text>}
+      {!query && pins.items.length > 0 && <PinnedReadings pins={pins} runtime={runtime} groups={groups}/>}
       {!query && readiness}
       {!query && muted && <Text style={styles.note}>Some Home alerts are muted. Individual tabs show all readings.</Text>}
       {rows.length > 0 && <Text style={query ? styles.label : styles.highlight} accessibilityRole="header">
@@ -223,7 +307,8 @@ export function HomeOverview({runtime, stale, settings, open, showOverrides, rea
   />;
 }
 
-export function DeviceList<T extends Reading>({entries, focus, flag, search, empty, renderItem, override, overridesOnly, header}: {
+export function DeviceList<T extends Reading>({entries, focus, flag, search, empty, renderItem, override, overridesOnly,
+  edits, editsOnly, editing, header}: {
   entries: T[];
   focus?: string;
   flag: (entry: T) => Flag | undefined;
@@ -232,10 +317,15 @@ export function DeviceList<T extends Reading>({entries, focus, flag, search, emp
   renderItem: ListRenderItem<T>;
   override?: (entry: T) => boolean;
   overridesOnly?: boolean;
+  edits?: ReadonlyMap<string, unknown>;
+  editsOnly?: boolean;
+  editing?: string;
   header?: React.ReactNode;
 }) {
-  const [filter, setFilter] = useState<'all' | 'flagged' | 'overrides'>(overridesOnly ? 'overrides' : 'all');
+  const [filter, setFilter] = useState<'all' | 'flagged' | 'overrides' | 'edits'>(
+    overridesOnly ? 'overrides' : editsOnly && edits?.size ? 'edits' : 'all');
   const [term, setTerm] = useState('');
+  const edited = filter === 'edits' ? edits : undefined;
   // Pin a tapped Home issue, then keep the original order within each group.
   const visible = useMemo(() => {
     const match = term.trim() ? matchWords(term) : undefined;
@@ -245,12 +335,14 @@ export function DeviceList<T extends Reading>({entries, focus, flag, search, emp
       const attention = flag(entry);
       if (filter === 'flagged' && !attention) continue;
       if (filter === 'overrides' && !override?.(entry)) continue;
+      // An intermediate digit can equal the reported count while the user is still typing.
+      if (edited && entry.id !== editing && !edited.has(entry.id)) continue;
       if (match && !matches(entry, match, attention)) continue;
       if (entry.id === focus) target = entry;
       else (attention ? flagged : normal).push(entry);
     }
     return target ? [target, ...flagged, ...normal] : flagged.concat(normal);
-  }, [entries, flag, focus, filter, override, term]);
+  }, [entries, flag, focus, filter, override, edited, editing, term]);
   return <FlatList
     data={visible}
     keyExtractor={entry => entry.id}
@@ -265,13 +357,17 @@ export function DeviceList<T extends Reading>({entries, focus, flag, search, emp
           tone="quiet" onPress={() => setFilter(filter === 'flagged' ? 'all' : 'flagged')}/>
         {override && <Button title={filter === 'overrides' ? 'Show all' : 'Show overrides only'} selected={filter === 'overrides'}
           tone="quiet" onPress={() => setFilter(filter === 'overrides' ? 'all' : 'overrides')}/>}
+        {(!!edits?.size || filter === 'edits') && <Button title={filter === 'edits' ? 'Show all' : 'Show edited only'}
+          selected={filter === 'edits'} tone="quiet" onPress={() => setFilter(filter === 'edits' ? 'all' : 'edits')}/>}
       </View>}
       {(filter !== 'all' || !!term.trim()) && <Text style={styles.note} accessibilityLiveRegion="polite">
-        {`${visible.length} of ${entries.length}`}{filter === 'flagged' ? ' · Flagged only' : filter === 'overrides' ? ' · Overrides only' : ''}
+        {`${visible.length} of ${entries.length}`}{filter === 'flagged' ? ' · Flagged only' :
+          filter === 'overrides' ? ' · Overrides only' : filter === 'edits' ? ' · Edited only' : ''}
       </Text>}
     </View>}
     ListEmptyComponent={<Text style={styles.label}>
-      {!entries.length ? empty : term.trim() ? 'No matching results.' : filter === 'overrides' ? 'No light overrides.' : 'No flagged items.'}
+      {!entries.length ? empty : term.trim() ? 'No matching results.' : filter === 'overrides' ? 'No light overrides.' :
+        filter === 'edits' ? 'No remaining count edits.' : 'No flagged items.'}
     </Text>}
     renderItem={renderItem}
   />;

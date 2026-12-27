@@ -18,7 +18,8 @@ for (const status of [0, 27]) {
     assert.ifError(result.error);
     assert.equal(result.status, status, result.stderr);
     const runs = result.stdout.trim().split(/\r?\n/u).map(line => JSON.parse(line));
-    assert.deepEqual(runs.map(run => run.suite), status ? ['application', 'navigation'] : ['application', 'navigation', 'room']);
+    assert.deepEqual(runs.map(run => run.suite), status ? ['application', 'navigation']
+      : ['application', 'navigation', 'services', 'room', 'workspace']);
     assert.equal(new Set(runs.map(run => run.profile)).size, runs.length);
     for (const {profile} of runs) assert.equal(existsSync(profile), false);
   });

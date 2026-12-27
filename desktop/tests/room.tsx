@@ -14,7 +14,7 @@ declare global {
     openOfflineRoom: () => Promise<void>;
     syncPause: (confirmed: boolean) => void;
     removeLamp: () => void;
-    tryRoom: (trial: Trial) => void;
+    tryRoom: (trial: Trial, change?: (room: RuntimeSnapshot) => Partial<RuntimeSnapshot>) => void;
     roomChecks: number;
   }
 }
@@ -145,11 +145,11 @@ function TestRoom({snapshot, offline}: {snapshot: RuntimeSnapshot; offline: bool
     act={action => {mount.dataset.actionKey = action.key; mount.dataset.actionTarget = action.target ?? '';}}/>;
 }
 
-window.tryRoom = value => {
+window.tryRoom = (value, change) => {
   trial = value;
   const snapshot = roomSnapshot();
   const key = ['remapped','swapped','forced','lost-feedback','offline','missing-lamp','missing-pendant'].includes(trial) ? 'live' : trial;
-  root.render(<TestRoom key={key} snapshot={snapshot} offline={trial === 'offline'}/>);
+  root.render(<TestRoom key={key} snapshot={{...snapshot, ...change?.(snapshot)}} offline={trial === 'offline'}/>);
 };
 window.tryRoom('live');
 

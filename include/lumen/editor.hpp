@@ -139,6 +139,7 @@ public:
     void setCamera(EditorCamera camera);
     // Framing and returning to the previous view never enter the edit history.
     void frameSelection(double viewportAspectRatio);
+    void framePath(double viewportAspectRatio);
     void frameLayout(double viewportAspectRatio, const std::string& collection = {});
     void focusExplorerItem(ExplorerKind kind, const std::string& id, double viewportAspectRatio);
     [[nodiscard]] bool hasPreviousView() const { return previousView_.has_value(); }

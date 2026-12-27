@@ -4,6 +4,13 @@
 
 namespace lumen::detail {
 
+// Path offsets are relative to the original feet. Articulation changes the
+// shape placed there, never the coordinates used to author or play a key.
+[[nodiscard]] inline Vec3 personAnchor(const SpatialEntity& entity) {
+    const auto center = entity.closedBounds.center();
+    return {center.x, entity.closedBounds.min.y, center.z};
+}
+
 // Borrows a single immutable snapshot. Validate each path once before
 // sampling it across ticks and seeks.
 class PersonMotion {

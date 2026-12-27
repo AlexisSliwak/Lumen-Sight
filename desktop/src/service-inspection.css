@@ -11,8 +11,13 @@
 .service-inventory .search { flex-basis: 210px; }
 .service-inventory .search input { padding-inline: 0; }
 .service-inventory button[aria-pressed=true] { color: var(--gold); background: #382f22; border-color: #755f40; }
+.service-comparison { padding: 12px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+.service-comparison .grow { flex-basis: 230px; }
+.service-comparison strong { font-size: 13px; }
+.service-comparison small, .service-entry .service-change { margin-top: 4px; }
 .service-entry + .service-entry { border-top: 1px solid var(--line); }
 .service-entry .line { padding-bottom: 4px; }
+.service-missing .line { padding-bottom: 20px; }
 .service-entry .line .grow { flex-basis: 145px; }
 .service-details { padding: 0 22px 15px 77px; }
 .service-details summary, .service-activity summary {

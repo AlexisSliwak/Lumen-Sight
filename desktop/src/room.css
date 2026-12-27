@@ -145,8 +145,7 @@ nav { grid-area: 2 / 1 / -1; display: flex; flex-direction: column; gap: 14px; b
 .introduction h1 em { font-style: normal; color: var(--mint); }
 .introduction p { font-size: clamp(14px,1.09vw,17px); line-height: 1.73; color: #b4c6c4; max-width: 395px; margin: 0 12px 31px 0; }
 .introduction>.row button { min-height: 43px; padding: 10px 16px; border-radius: 10px; }
-.login-row { margin-top: 17px; gap: 9px; }
-.login-row span { color: #95a4a3; font-size: 12px; }
+.login-row { margin-top: 17px; gap: 4px 17px; flex-wrap: wrap; }
 .endpoint { font-size: 11px; color: var(--muted); margin-top: 20px; gap: 6px; overflow-wrap: anywhere; max-width: 100%; }
 .atelier {
   display: flex; flex-direction: column; position: relative; justify-content: space-between;
@@ -184,8 +183,6 @@ nav { grid-area: 2 / 1 / -1; display: flex; flex-direction: column; gap: 14px; b
 .selectors select { font-size: 12px; min-height: 35px; height: 35px; padding: 7px 10px; }
 .related { margin-top: -7px; gap: 14px; }
 .related button.plain { justify-content: start; flex: 1; min-width: max-content; font-size: 12px; }
-.related-readings .results { display: flex; flex-direction: column; }
-.related-readings .results button { flex: none; }
 .related-readings strong,.calling-zone { overflow-wrap: anywhere; }
 .related-readings button strong { color: var(--soft); font-weight: 500; font-size: 12px; text-transform: capitalize; }
 .related-readings button small { line-height: 1.6; }
@@ -249,6 +246,11 @@ details[open] summary svg:last-child { transform: rotate(90deg); }
 .live-status :is(th, td) { padding: 8px 10px 8px 0; border-bottom: 1px solid var(--line); }
 .live-status th { font-weight: 600; color: var(--soft); }
 .live-status th small { font-weight: 450; }
+.live-status .pin-cell { width: 36px; padding-right: 0; text-align: center; }
+.pin-cell button[aria-pressed=true] { color: var(--mint); background: #253d37; }
+.pin-cell button[aria-pressed=true] svg { fill: currentColor; }
+.pin-note { margin: -12px 0 -5px; }
+.pin-note .plain { overflow-wrap: anywhere; }
 .workspace .ghost[aria-pressed=true] { background: #264039; color: var(--mint); border-color: #406156; }
 .live-status th button { min-height: 32px; padding: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .live-status tbody tr:last-child :is(th,td) { border-bottom: 0; }
@@ -321,6 +323,18 @@ dialog.wide { width: min(980px,94vw); }
 .results button small { display: block; font-weight: 450; line-height: 1.5; margin-top: 2px; }
 .results button:hover { background: #22312e; }
 .palette .search input { min-width: 0; }
+dialog[open]:has(> .palette),.palette { display: flex; flex-direction: column; }
+.palette { min-height: 0; }
+.palette .scope { gap: 5px; }
+.palette .scope button,.palette .pages button { padding: 5px 10px; min-height: 30px; font-size: 12px; }
+.palette .scope button { color: var(--soft); background: transparent; border-color: var(--line); }
+.palette .scope button[aria-pressed=true] { color: var(--mint); background: #243c34; border-color: #456558; }
+.palette .results:empty { display: none; }
+.palette .results {
+  display: flex; flex-direction: column; min-height: 50px;
+  overscroll-behavior: contain; scroll-padding: 5px;
+}
+.palette .results button { flex: none; }
 .support-template summary { color: var(--mint); font-size: 13px; cursor: pointer; }
 .support-template small,.support-template textarea { display: block; margin-top: 12px; width: 100%; }
 .results button.current { background: #263c35; border-color: #345547; color: var(--mint); }
@@ -380,6 +394,8 @@ dialog.wide { width: min(980px,94vw); }
   .introduction { padding: 31px 0 31px 24px; }
   .introduction h1 { font-size: 48px; }
   .introduction p { font-size: 14px; margin-bottom: 20px; }
+  .login-row { gap: 4px 12px; }
+  .login-row .plain { font-size: 12px; }
   .introduction>.row { gap: 8px; }
   .introduction>.row button { font-size: 12px; padding: 8px 10px; min-height: 36px; }
   .art-label,.art-foot { margin-left: 5px; }

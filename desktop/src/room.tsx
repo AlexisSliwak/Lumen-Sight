@@ -1,4 +1,4 @@
-import {useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {useEffect, useLayoutEffect, useMemo, useRef, useState, type Ref} from 'react';
 import {Activity, ArrowRight, Box, Camera, Check, ChevronRight, CircleAlert, Eye, Layers3, Lightbulb,
   Map, Pause, RefreshCw, ScanLine, Settings2, ShieldCheck, SlidersHorizontal, Users} from 'lucide-react';
 import type {Action, ActivationReadiness, HomeLiveConnectionState, RoomPlan, RuntimeSnapshot, SightReport} from './contracts';
@@ -6,10 +6,13 @@ import {activationExamples, activationStep} from '../../shared/activation';
 import type {ActivationExample} from '../../shared/contracts';
 import {matchWords} from '../../shared/live-status';
 import {Dialog, FilterInput, message} from './forms';
+import './overview.css';
 
 type Point = readonly [number, number, number];
 type Fixture = RuntimeSnapshot['lights'][number];
 type Zone = RoomPlan['zones'][number];
+const zoneFilters = [['all','All'], ['active','Active'], ['inactive','Inactive'], ['missing','No reading']] as const;
+type ZoneFilter = typeof zoneFilters[number][0];
 type Ray = SightReport['zones'][number];
 type Act = (action: Action, activationCurrent?: () => boolean) => void;
 const title = (value: string) => value.replaceAll('_', ' ');
@@ -211,29 +214,60 @@ function sightDetail(ray?: Ray): string {
   return parts.join(' ');
 }
 
-function Inspector({fixture, ray, demand, act, control, zone, selectedZone, current, assignmentChanged, calling, selectZone}: {
+function Inspector({snapshot, fixture, ray, act, control, zone, selectedZone, current, assignmentChanged,
+  assigned, selectZone, reviewZones, heading}: {
   current: boolean;
   assignmentChanged: boolean;
-  fixture: Fixture | undefined; ray: Ray | undefined; demand: boolean | undefined; act: Act; control: boolean;
+  fixture: Fixture | undefined; ray: Ray | undefined; act: Act; control: boolean;
   zone: Zone | undefined;
+  snapshot: RuntimeSnapshot;
   selectedZone: RuntimeSnapshot['zones'][number] | undefined;
-  calling: RuntimeSnapshot['zones'][number] | undefined;
+  assigned: ReadonlySet<string>;
+  heading: Ref<HTMLHeadingElement>;
   selectZone: (id: string) => void;
+  reviewZones: (filter: ZoneFilter) => void;
 }) {
   const modes = [['auto','Auto','auto'], ['on','Force on','forced_on'], ['off','Force off','forced_off']] as const;
   const now = ray?.state === 'clear';
-  const source = ray && [ray.policy === 'unknown' ? null : title(ray.policy), ray.cameraId].filter(Boolean).join(' · ');
+  const policy = ray && ray.policy !== 'unknown' ? title(ray.policy) : '';
+  const {homeId, cameras, occupancy, zones} = snapshot;
+  let active = 0, missing = assigned.size;
+  let calling: RuntimeSnapshot['zones'][number] | undefined;
+  for (const reading of zones) {
+    if (reading.homeId !== homeId || !assigned.has(reading.id)) continue;
+    --missing;
+    if (reading.active) { ++active; calling = reading; }
+  }
+  const demand = calling ? true : assigned.size && !missing ? false : undefined;
+  const camera = ray?.cameraId ? cameras.find(c => c.homeId === homeId && c.id === ray.cameraId) : undefined;
+  // Live zone events can omit the section. The installed plan is revision-checked by useMonitor.
+  const sectionId = zone?.sectionId ?? selectedZone?.sectionId;
+  const section = sectionId && selectedZone?.reasons.includes('blind_occupancy')
+    ? occupancy.find(s => s.homeId === homeId && s.sectionId === sectionId) : undefined;
+  const zoneId = selectedZone?.id ?? zone?.id;
+  const linked = !fixture && zoneId && snapshot.lights.some(l => l.homeId === homeId && l.zoneIds.includes(zoneId));
   return <aside className="inspector card">
     <div className="row spread"><div><span className="eyebrow">Selected fixture</span>
-      <h2>{fixture?.displayName ?? 'No fixture selected'}</h2>
+      <h2 ref={heading} tabIndex={-1}>{fixture?.displayName ?? 'No fixture selected'}</h2>
       {fixture && <small>{fixture.entityId}{!fixture.managed && ' · Unmanaged'}</small>}</div>
       <div className={current && fixture?.reportedState === 'on' ? 'symbol lit' : 'symbol'}><Lightbulb size={23}/></div>
     </div>
     <div className={now ? 'evidence lit-ray' : 'evidence'}>
       <div className="row"><Eye size={18}/><strong>{ray ? states[ray.state] : 'No fresh sight data'}</strong></div>
       <p>{sightDetail(ray)}</p>
-      {source && <small>{source}</small>}
+      {(policy || ray?.cameraId) && <small>{policy}{policy && ray?.cameraId && ' · '}
+        {current && camera
+          ? <button className="plain" aria-label={'Review camera ' + camera.name + ' · ' + camera.id}
+            onClick={() => act({key:'cameras', label:'Review camera', target:camera.id})}>
+            {camera.name === camera.id ? camera.name : camera.name + ' · ' + camera.id} <ArrowRight size={13}/>
+          </button>
+          : ray?.cameraId}
+      </small>}
     </div>
+    {current && section && <button className="plain section-link"
+      onClick={() => act({key:'occupancy', label:'Review section', target:section.sectionId})}>
+      Occupancy · {section.name} <ArrowRight size={13}/>
+    </button>}
     {fixture ? <>
       <dl>
         {(zone || selectedZone) && <><dt>Selected zone</dt><dd>{current && selectedZone ? title(selectedZone.transition) : 'Unknown'}</dd></>}
@@ -244,10 +278,18 @@ function Inspector({fixture, ray, demand, act, control, zone, selectedZone, curr
         <dt>Control</dt><dd>{title(fixture.overrideMode)}</dd>
       </dl>
       {!current && <small className="amber">Last known state. Waiting for a live controller.</small>}
-      {current && calling && !selectedZone?.active &&
+      {current && active === 1 && calling && !selectedZone?.active &&
         <small className="mint">Another assigned zone is calling for light.
           <button className="plain calling-zone" onClick={() => selectZone(calling.id)}>{calling.name} <ArrowRight size={13}/></button>
         </small>}
+      {current && (active > 1 || missing > 0) && <div className="row wrap zone-summary">
+        {active > 1 && <button className="plain" aria-haspopup="dialog" onClick={() => reviewZones('active')}>
+          {active} active zones <ArrowRight size={13}/>
+        </button>}
+        {missing > 0 && <button className="plain missing-zones" aria-haspopup="dialog" onClick={() => reviewZones('missing')}>
+          {missing} {missing === 1 ? 'zone' : 'zones'} with no reading <ArrowRight size={13}/>
+        </button>}
+      </div>}
       {zone && <small>On delay {zone.onDelayMs/1000}s · Off delay {zone.offDelayMs/1000}s</small>}
       {fixture.lastReason && <small>Last reason · {title(fixture.lastReason)}</small>}
       <small>Observed {fixture.observedAt ? new Date(fixture.observedAt).toLocaleString() : 'never'}</small>
@@ -262,8 +304,10 @@ function Inspector({fixture, ray, demand, act, control, zone, selectedZone, curr
         </button>
       </div>}
     </> : <div className="empty-state">
+      {selectedZone && <strong>{selectedZone.name} · {current ? title(selectedZone.transition) : 'Unknown'}</strong>}
       <p>{assignmentChanged ? 'The assignment changed. Select a fixture to review its current zones.' :
-        zone ? 'A zone is a volume. Assign an existing Home Assistant light to make it respond.' :
+        linked ? 'Open Lights in this zone to select a fixture.' :
+        zoneId ? 'No fixture is assigned to this zone in the latest report.' :
         'Only explicitly selected lights appear in this property.'}</p>
       <button onClick={() => act({key:'lights', label:'Lights'})}>View lights <ChevronRight size={14}/></button>
     </div>}
@@ -393,6 +437,7 @@ function Preflight({snapshot, act, recheck, refresh, previous, current, conflict
 }
 
 function fixtureChange(before: Fixture, after: Fixture): string {
+  if (before.entityId !== after.entityId) return 'linked to a different entity';
   if (before.connected === after.connected && before.reportedState === after.reportedState &&
       before.desiredOn === after.desiredOn && before.overrideMode === after.overrideMode) return '';
   const changes = [];
@@ -403,21 +448,54 @@ function fixtureChange(before: Fixture, after: Fixture): string {
   return changes.join(' · ');
 }
 
-function SessionLog({snapshot, connection, localPause}: {
-  snapshot: RuntimeSnapshot; connection: HomeLiveConnectionState; localPause: number | null;
+type LightChange = Pick<Fixture, 'id' | 'entityId' | 'displayName'> & {detail: string};
+type Update = {key: number; summary: string; changes: LightChange[]; total: number};
+const changeLimit = 50;
+
+function UpdateDetails({update, listed, inspect}: {
+  update: Update; listed: ReadonlyMap<string, string>; inspect: (id: string) => void;
 }) {
-  const [history, record] = useState<{summary: string; changes: string[]}[]>([]);
+  const [expanded, expand] = useState(false);
+  const {changes} = update;
+  const omitted = update.total - changes.length;
+  return <p>{update.summary}
+    {changes.slice(0, expanded ? changes.length : 3).map(({id, entityId, displayName, detail}) =>
+      <small className="history-change" key={id}>
+        <span>{displayName} · {detail}</span>
+        {listed.get(id) === entityId
+          ? <button className="plain" aria-label={'Inspect ' + displayName + ' · ' + entityId}
+            onClick={() => inspect(id)}>{entityId} <ArrowRight size={13}/></button>
+          : <span>{entityId}</span>}
+      </small>)}
+    {changes.length > 3 && <button className="plain more-changes" aria-expanded={expanded} onClick={() => expand(!expanded)}>
+      {expanded ? 'Show fewer' : 'Show ' + (changes.length - 3) + ' more'}
+    </button>}
+    {omitted > 0 && <small>{omitted} more {omitted === 1 ? 'change was' : 'changes were'} not kept.</small>}
+  </p>;
+}
+
+function SessionLog({snapshot, connection, localPause, fixture, inspect}: {
+  snapshot: RuntimeSnapshot; connection: HomeLiveConnectionState; localPause: number | null;
+  fixture: Fixture | undefined; inspect: (id: string) => void;
+}) {
+  const [history, record] = useState<Update[]>([]);
+  const [open, setOpen] = useState(false);
+  const [selectedOnly, selectOnly] = useState(false);
+  const sequence = useRef(0);
+  const {homeId, lights} = snapshot;
   const previous = useRef<{status: string; lights: ReadonlyMap<string, Fixture>} | undefined>(undefined);
   const status = localPause !== null ? `${connection} · Local Shadow at configuration ${localPause}`
     : `${connection} · ${snapshot.edge.state} · ${snapshot.home.appliedLifecycle ?? 'unconfirmed'}`;
   useEffect(() => {
     const prior = previous.current;
-    const changes: string[] = [];
-    let count = 0, on = 0, added = false, renamed = false;
-    function note(light: Fixture, change: string) {
-      if (++count <= 3) changes.push(light.displayName + ' · ' + change);
+    const changes: LightChange[] = [];
+    let total = 0, size = 0, on = 0, added = false, renamed = false;
+    function note({id, entityId, displayName}: Fixture, detail: string) {
+      if (++total <= changeLimit) changes.push({id, entityId, displayName, detail});
     }
-    for (const light of snapshot.lights) {
+    for (const light of lights) {
+      if (light.homeId !== homeId) continue;
+      ++size;
       if (light.reportedState === 'on') ++on;
       if (!prior) continue;
       const before = prior.lights.get(light.id);
@@ -426,24 +504,43 @@ function SessionLog({snapshot, connection, localPause}: {
       const change = fixtureChange(before, light);
       if (change) note(light, change);
     }
-    const membershipChanged = added || prior?.lights.size !== snapshot.lights.length;
-    if (!count && !renamed && !membershipChanged && prior?.status === status) return;
-    const lights = new globalThis.Map(snapshot.lights.map(light => [light.id, light]));
+    const membershipChanged = added || prior?.lights.size !== size;
+    if (!total && !renamed && !membershipChanged && prior?.status === status) return;
+    const next = new globalThis.Map<string, Fixture>();
+    for (const light of lights) if (light.homeId === homeId) next.set(light.id, light);
     if (prior && membershipChanged) {
-      for (const [id, light] of prior.lights) if (!lights.has(id)) note(light, 'no longer listed');
+      for (const [id, light] of prior.lights) if (!next.has(id)) note(light, 'no longer listed');
     }
-    previous.current = {status, lights};
-    if (prior?.status === status && !count) return;
-    if (count > 3) changes.push('And ' + (count - 3) + ' more');
+    previous.current = {status, lights:next};
+    if (prior?.status === status && !total) return;
     const summary = new Date().toLocaleTimeString() + ' · ' + status + ' · ' + on + ' reported on';
-    record(items => [{summary, changes}, ...items].slice(0, 12));
-  }, [snapshot.lights, status]);
-  return <details className="card history">
+    const update = {key:++sequence.current, summary, changes, total};
+    record(items => [update, ...items].slice(0, 12));
+  }, [homeId, lights, status]);
+  const listed = useMemo(() => {
+    if (!open) return;
+    // A fixture ID can be rebound. Only link to the same Home Assistant entity.
+    const ids = new globalThis.Map<string, string>();
+    for (const light of lights) if (light.homeId === homeId) ids.set(light.id, light.entityId);
+    return ids;
+  }, [homeId, lights, open]);
+  const updates = listed && selectedOnly && fixture ? history.flatMap(update => {
+    const change = update.changes.find(c => c.id === fixture.id && c.entityId === fixture.entityId);
+    return change ? [{...update, changes:[change], total:1}] : [];
+  }) : history;
+  return <details className="card history" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary><Activity size={17}/> Session history <small>{history[0]?.summary}</small><ChevronRight size={16}/></summary>
-    <small>Last 12 updates received while Overview is open. Times are local to this computer.</small>
-    {history.map(({summary,changes},i) => <p key={i}>{summary}
-      {changes.map((change,j) => <small key={j}>{change}</small>)}
-    </p>)}
+    {listed && <>
+      <div className="row spread wrap">
+        <small>Last 12 updates in Overview · Local time · Up to {changeLimit} changes per update<br/>
+          Select an entity to inspect its latest reading.</small>
+        {fixture && <button className="ghost" aria-pressed={selectedOnly} onClick={() => selectOnly(!selectedOnly)}>
+          Selected only · {fixture.displayName}
+        </button>}
+      </div>
+      {!updates.length && <small role="status">No matching changes in the retained history.</small>}
+      {updates.map(item => <UpdateDetails key={item.key} update={item} listed={listed} inspect={inspect}/>)}
+    </>}
   </details>;
 }
 
@@ -520,27 +617,51 @@ function FirstRoom({snapshot,act}: {snapshot:RuntimeSnapshot;act:Act}) {
 
 export type RoomSelection = {fixture: string | null; zone: string};
 
-type Related = {kind: 'assigned'; fixture: string} | {kind: 'linked'; zone: string} | {kind: 'overrides'};
+type Related = {kind: 'assigned'; fixture: string; filter: ZoneFilter} | {kind: 'activity'}
+  | {kind: 'linked'; zone: string} | {kind: 'overrides'};
 
-function RelatedReadings({target, snapshot, current, choose, close}: {
+function RelatedReadings({target, snapshot, current, choose, close, zoneOptions}: {
   target: Related; snapshot: RuntimeSnapshot; current: boolean; choose: (selection: RoomSelection) => void; close: () => void;
+  zoneOptions: ReadonlyMap<string, string>;
 }) {
   const [query, filter] = useState('');
+  const [show, narrow] = useState<ZoneFilter>(target.kind === 'assigned' ? target.filter : 'all');
   const [limit, expand] = useState(50);
+  const results = useRef<HTMLDivElement>(null);
+  function resetPage() {
+    expand(50);
+    if (results.current) results.current.scrollTop = 0;
+  }
   const {lights, zones, homeId} = snapshot;
-  const {heading, context, rows} = useMemo(() => {
-    if (target.kind === 'assigned') {
-      const fixture = lights.find(l => l.homeId === homeId && l.id === target.fixture);
+  const {heading, context, rows, counts} = useMemo(() => {
+    if (target.kind === 'assigned' || target.kind === 'activity') {
+      const fixture = target.kind === 'assigned' ? lights.find(l => l.homeId === homeId && l.id === target.fixture) : undefined;
       const byId = new globalThis.Map(zones.filter(z => z.homeId === homeId).map(z => [z.id, z]));
-      const rows = (fixture?.zoneIds ?? []).map(id => {
+      const links = new globalThis.Map<string, number>();
+      if (target.kind === 'activity') {
+        for (const id of zoneOptions.keys()) links.set(id, 0);
+        for (const light of lights) {
+          if (light.homeId !== homeId) continue;
+          for (const id of light.zoneIds) links.set(id, (links.get(id) ?? 0) + 1);
+        }
+      }
+      const ids = target.kind === 'assigned' ? fixture?.zoneIds ?? [] : Array.from(links.keys());
+      const counts = {all:ids.length, active:0, inactive:0, missing:0};
+      const rows = ids.map(id => {
         const zone = byId.get(id);
+        const count = links.get(id);
+        const activity = !zone ? 'missing' : zone.active ? 'active' : 'inactive';
+        ++counts[activity];
         return {
           id, name: zone?.name ?? id, state: zone ? title(zone.transition) : 'No reading',
-          detail: [zone && zone.name !== id && id, zone?.active && 'Active', ...(zone?.reasons.map(title) ?? [])].filter(Boolean).join(' · '),
-          selection: {fixture:target.fixture, zone:id},
+          detail: [zone && zone.name !== id && id, zone?.active && 'Active', ...(zone?.reasons.map(title) ?? []),
+            count !== undefined && (count === 1 ? '1 linked light' : count + ' linked lights')].filter(Boolean).join(' · '),
+          activity,
+          selection: {fixture:fixture?.id ?? null, zone:id},
         };
       });
-      return {heading:'Assigned zones', context:fixture?.displayName ?? target.fixture, rows};
+      return {heading:target.kind === 'assigned' ? 'Assigned zones' : 'Zone activity',
+        context:target.kind === 'assigned' ? fixture?.displayName ?? target.fixture : snapshot.home.name, rows, counts};
     }
     const linked = target.kind === 'linked';
     const rows = lights.filter(l => l.homeId === homeId &&
@@ -549,10 +670,12 @@ function RelatedReadings({target, snapshot, current, choose, close}: {
       detail:`${l.entityId} · Reported ${l.reportedState} · Desired ${l.desiredOn ? 'on' : 'off'}${l.connected ? '' : ' · Disconnected'}`,
       selection:{fixture:l.id, zone:linked ? target.zone : ''},
     }));
-    return {heading:linked ? 'Lights in this zone' : 'Light overrides', context:linked ? target.zone : snapshot.home.name, rows};
-  }, [target, lights, zones, homeId, snapshot.home.name]);
-  const matches = matchWords(query);
-  const visible = query.trim() ? rows.filter(r => matches([r.id, r.name, r.detail, r.state].join(' '))) : rows;
+    return {heading:linked ? 'Lights in this zone' : 'Light overrides', context:linked ? target.zone : snapshot.home.name, rows, counts:null};
+  }, [target, lights, zones, homeId, snapshot.home.name, zoneOptions]);
+  const matches = query.trim() ? matchWords(query) : undefined;
+  const visible = show === 'all' && !matches ? rows : rows.filter(r =>
+    (show === 'all' || ('activity' in r && r.activity === show)) &&
+    (!matches || matches([r.id, r.name, r.detail, r.state].join(' '))));
   return <Dialog title={heading} close={close}>
     <div className="related-readings palette">
       <div className="row spread wrap">
@@ -560,10 +683,19 @@ function RelatedReadings({target, snapshot, current, choose, close}: {
         <small role="status">{visible.length} of {rows.length}</small>
       </div>
       {!current && <small className="amber">Last known readings. Waiting for a live controller.</small>}
+      {counts && <div className="zone-filters">
+        <div className="segmented" role="group" aria-label="Filter by zone activity">
+          {zoneFilters.map(([key, label]) => <button key={key} data-filter={key}
+            aria-pressed={key === show} onClick={() => {narrow(key); resetPage();}}>
+            {label} · {counts[key]}
+          </button>)}
+        </div>
+        <small>Pending off counts as active. Turning on counts as inactive. Check each light for its reported state.</small>
+      </div>}
       <FilterInput label="Filter readings" placeholder="Find a name, ID or state" value={query}
-        change={value => { filter(value); expand(50); }}/>
+        change={value => { filter(value); resetPage(); }}/>
       {!visible.length ? <p role="status">{rows.length ? 'No matching readings.' : 'No items in this snapshot.'}</p>
-        : <div className="results">
+        : <div className="results" ref={results}>
           {visible.slice(0, limit).map(row => <button key={row.id} onClick={() => choose(row.selection)}>
             <span>{row.name}{row.detail && <small>{row.detail}</small>}</span>
             <strong>{row.state}</strong><ChevronRight size={15}/>
@@ -582,6 +714,12 @@ export function Room({snapshot, connection, localPause = null, act, selection, s
   const id = selection?.fixture;
   const zoneId = selection?.zone ?? '';
   const [related, browse] = useState<Related>();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const jumpToFixture = useRef(false);
+  useLayoutEffect(() => {
+    if (jumpToFixture.current) heading.current?.focus();
+    jumpToFixture.current = false;
+  }, [selection]);
   const [side, setSide] = useState(initialElevation);
   const profile = (next: boolean) => { setSide(next); saveElevation?.(next); };
   const [attempt, retry] = useState(0);
@@ -589,16 +727,19 @@ export function Room({snapshot, connection, localPause = null, act, selection, s
   const {homeId, worldRevision, configRevision, home, lights, cameras, edge} = snapshot;
   // Include identities so a different fixture losing feedback invalidates the
   // verdict. Ordinary on/off, occupancy and sight updates need no new request.
-  const {unavailable, overrides} = useMemo(() => {
+  const {unavailable, overrides, hasAssignments} = useMemo(() => {
     const ids = [];
     let overrides = 0;
+    let hasAssignments = false;
     for (const light of lights) {
-      if (light.homeId === homeId && light.overrideMode !== 'auto') ++overrides;
+      if (light.homeId !== homeId) continue;
+      if (light.zoneIds.length) hasAssignments = true;
+      if (light.overrideMode !== 'auto') ++overrides;
       if (light.managed && (!light.connected || (light.reportedState !== 'on' && light.reportedState !== 'off'))) {
         ids.push(light.id);
       }
     }
-    return {unavailable:JSON.stringify(ids), overrides};
+    return {unavailable:JSON.stringify(ids), overrides, hasAssignments};
   }, [lights, homeId]);
   const calibration = useMemo(() => JSON.stringify(cameras.map(c =>
     [c.id, c.calibrationStatus, c.calibrated, c.eyeCalibrated])), [cameras]);
@@ -621,18 +762,21 @@ export function Room({snapshot, connection, localPause = null, act, selection, s
     plan?.zones.find(z => assigned.has(z.id)) ?? (!fixture ? plan?.zones[0] : undefined);
   const selectedId = zoneId || zone?.id || fixture?.zoneIds[0] || '';
   // The coordinator's readings are available to every role, even without a local plan.
-  const zoneOptions = useMemo(() => {
+  const {zoneOptions, activeCount} = useMemo(() => {
     const options = new globalThis.Map(plan?.zones.map(z => [z.id, z.id]));
+    let activeCount = 0;
     for (const z of snapshot.zones) {
-      if (z.homeId === homeId) options.set(z.id, z.name === z.id ? z.name : z.name + ' · ' + z.id);
+      if (z.homeId !== homeId) continue;
+      if (z.active) ++activeCount;
+      options.set(z.id, z.name === z.id ? z.name : z.name + ' · ' + z.id);
     }
-    return options;
+    return {zoneOptions:options, activeCount};
   }, [homeId, plan, snapshot.zones]);
   const selectedZone = snapshot.zones.find(z => z.homeId === homeId && z.id === selectedId);
   const ray = report?.zones.find(r => r.zoneId === zone?.id);
-  const known = snapshot.zones.filter(z => z.homeId === homeId && assigned.has(z.id));
-  const calling = known.find(z => z.active);
-  const demand = calling ? true : assigned.size && known.length === assigned.size ? false : undefined;
+  function reviewZones(filter: ZoneFilter) {
+    if (fixture) browse({kind:'assigned', fixture:fixture.id, filter});
+  }
   function selectZone(id: string) {
     const target = assigned.has(id) ? fixture : lights.find(l => l.homeId === homeId && l.zoneIds.includes(id));
     selectObject({fixture: target?.id ?? null, zone: id});
@@ -642,8 +786,12 @@ export function Room({snapshot, connection, localPause = null, act, selection, s
       <div><h1>{home.name}</h1>
         <small>{localPause !== null && 'Last sync · '}World {worldRevision} · Configuration {configRevision} · Event {snapshot.eventSequence}</small></div>
       <div className="row wrap">
-        {overrides > 0 && <button className="ghost amber" aria-haspopup="dialog" onClick={() => browse({kind:'overrides'})}>
+        {overrides > 0 && <button className="ghost amber light-overrides" aria-haspopup="dialog" onClick={() => browse({kind:'overrides'})}>
           <Lightbulb size={16}/>{current ? 'Overrides' : 'Last known overrides'} · {overrides}
+        </button>}
+        {(!!zoneOptions.size || hasAssignments) && <button className="ghost zone-activity" aria-haspopup="dialog"
+          onClick={() => browse({kind:'activity'})}>
+          <Layers3 size={16}/>Zone activity{current && activeCount > 0 && ' · ' + activeCount + ' active'}
         </button>}
         <button className="icon" aria-label="Refresh room" onClick={refreshRoom}><RefreshCw size={16}/></button>
         <button onClick={() => act({key:'model', label:'Property model'})}><Box size={16}/> Open model</button>
@@ -672,6 +820,8 @@ export function Room({snapshot, connection, localPause = null, act, selection, s
             {owner && <button onClick={() => act({key:'edge',label:'Controller'})}>Controller setup <ArrowRight size={15}/></button>}
           </div>}
         {notice && <small className="amber">{notice}</small>}
+        {plan?.installed && selectedId && !zone &&
+          <small className="amber">{selectedId} is not shown in the installed plan.</small>}
         <div className="selectors">
           <label>Fixture<select value={fixture?.id ?? ''} onChange={e => selectObject({fixture: e.target.value, zone: ''})}>
             {!fixture && <option value="">No fixture</option>}
@@ -688,13 +838,13 @@ export function Room({snapshot, connection, localPause = null, act, selection, s
             Lights in this zone <ArrowRight size={13}/>
           </button>}
           {fixture && assigned.size > 0 && <button className="plain" aria-haspopup="dialog"
-            onClick={() => browse({kind:'assigned', fixture:fixture.id})}>
+            onClick={() => reviewZones('all')}>
             Assigned zones · {assigned.size} <ArrowRight size={13}/>
           </button>}
         </div>}
       </div>
-      <Inspector current={current} fixture={fixture} zone={zone} demand={demand} ray={ray} assignmentChanged={assignmentChanged}
-        selectedZone={selectedZone} calling={calling} selectZone={selectZone}
+      <Inspector current={current} fixture={fixture} zone={zone} snapshot={snapshot} ray={ray} assignmentChanged={assignmentChanged}
+        selectedZone={selectedZone} assigned={assigned} selectZone={selectZone} reviewZones={reviewZones} heading={heading}
         control={home.role !== 'viewer' && localPause === null} act={act}/>
     </div>}
     {localPause !== null ? <div className="card preflight">
@@ -709,8 +859,13 @@ export function Room({snapshot, connection, localPause = null, act, selection, s
       <button onClick={() => act({key:'occupancy',label:'Occupancy'})}><Users size={17}/>{snapshot.occupancy.length} {snapshot.occupancy.length === 1 ? 'section' : 'sections'}</button>
       <button onClick={() => act({key:'edge',label:'Controller'})}><SlidersHorizontal size={17}/> Controller</button>
     </div>
-    <SessionLog key={homeId} snapshot={snapshot} connection={connection} localPause={localPause}/>
-    {related && <RelatedReadings target={related} snapshot={snapshot} current={current}
-      close={() => browse(undefined)} choose={item => { selectObject(item); browse(undefined); }}/>}
+    <SessionLog key={homeId} snapshot={snapshot} connection={connection} localPause={localPause} fixture={fixture}
+      inspect={id => { jumpToFixture.current = true; selectObject({fixture:id, zone:''}); }}/>
+    {related && <RelatedReadings target={related} snapshot={snapshot} current={current} zoneOptions={zoneOptions}
+      close={() => browse(undefined)} choose={item => {
+        if (related.kind === 'activity') selectZone(item.zone);
+        else selectObject(item);
+        browse(undefined);
+      }}/>}
   </section>;
 }

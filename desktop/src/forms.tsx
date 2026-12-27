@@ -4,6 +4,11 @@ import {reviewCalibration} from '../../shared/calibration-input';
 import {matchWords} from '../../shared/live-status';
 import {parseOccupancyCount} from '../../shared/occupancy';
 import type {Action, Input, RuntimeSnapshot} from './contracts';
+import {
+  changeMarker, classificationReview, coordinateFields, duplicateMarker, markerCoordinates, markerIssue, markerLine,
+  markerStart, type Coordinates,
+} from './commissioning';
+import './commissioning.css';
 
 export function message(error: unknown) {
   return error instanceof Error
@@ -55,11 +60,11 @@ export function Dialog({close, cancel, title, children, wide = false}: {
   </dialog>;
 }
 
-function Field({input}: {input: Input}) {
+function Field({input, disabled = false}: {input: Input; disabled?: boolean}) {
   const [visible, reveal] = useState(false);
-  const props = {name: input.key, required: !input.optional, defaultValue: input.initial ?? ''};
+  const props = {name: input.key, required: !input.optional, defaultValue: input.initial ?? '', disabled};
   if (input.kind === 'toggle') return <label className="toggle">
-    <input name={input.key} type="checkbox" value="Yes" defaultChecked={input.initial === 'Yes'}/>{input.label}
+    <input name={input.key} type="checkbox" value="Yes" defaultChecked={input.initial === 'Yes'} disabled={disabled}/>{input.label}
   </label>;
   if (input.kind === 'choice') return <label>{input.label}
     <select {...props}>{input.choices?.map(choice => <option key={choice}>{choice}</option>)}</select></label>;
@@ -68,7 +73,7 @@ function Field({input}: {input: Input}) {
     <div className="entry">
       <input {...props} type={input.kind === 'secret' && !visible ? 'password' : input.key === 'email' ? 'email' : 'text'}
         autoComplete="off" spellCheck={false} maxLength={8192}/>
-      {input.kind === 'secret' && <button type="button" className="icon"
+      {input.kind === 'secret' && <button type="button" className="icon" disabled={disabled}
         aria-label={visible ? 'Hide value' : 'Reveal value'} onClick={() => reveal(!visible)}>
         {visible ? <EyeOff size={17}/> : <Eye size={17}/>}
       </button>}
@@ -76,7 +81,29 @@ function Field({input}: {input: Input}) {
   </label>;
 }
 
-function Assignments({fields}: {fields: Input[]}) {
+function Classification({fields, target, busy}: {fields: Input[]; target: string; busy: boolean}) {
+  const [location, locate] = useState(fields.find(field => field.key === 'kind')?.initial ?? '');
+  const [inference, allow] = useState(fields.find(field => field.key === 'blind')?.initial ?? '');
+  const {invalid, detail} = classificationReview(location, inference);
+  return <fieldset className="assignment-fields" disabled={busy}>
+    <p>Fixture <strong>{target}</strong></p>
+    {fields.map(field => {
+      const kind = field.key === 'kind';
+      return <label key={field.key}>{field.label}
+        <select name={field.key} required value={kind ? location : inference} aria-describedby="classification-review"
+          onChange={event => (kind ? locate : allow)(event.currentTarget.value)}
+          aria-invalid={!kind && invalid} ref={element => { element?.setCustomValidity(!kind && invalid ? detail : ''); }}>
+          {field.choices?.map(choice => <option key={choice} value={choice}>
+            {choice === 'outdoor_property' ? 'Outdoor on this property' : choice === 'indoor' ? 'Indoor' : choice}
+          </option>)}
+        </select>
+      </label>;
+    })}
+    <small id="classification-review" role="status" className={invalid ? 'amber' : ''}>{detail}</small>
+  </fieldset>;
+}
+
+function Assignments({fields, busy}: {fields: Input[]; busy: boolean}) {
   const zones = useMemo(() => fields.filter(f => f.key.startsWith('zone/')), [fields]);
   const original = useMemo(() => new Set(zones.filter(f => f.initial === 'Yes').map(f => f.key)), [zones]);
   const [selected, select] = useState(original);
@@ -84,6 +111,9 @@ function Assignments({fields}: {fields: Input[]}) {
   const [onlySelected, limit] = useState(false);
   const management = fields.find(f => f.key === 'managed');
   const [managed, manage] = useState(management?.initial === 'Yes');
+  const [reset, rememberReset] = useState<{selected: Set<string>; managed: boolean; query: string; onlySelected: boolean}>();
+  const editor = useRef<HTMLFieldSetElement>(null);
+  const summary = useRef<HTMLElement>(null);
   const matches = matchWords(query);
   const visible = zones.filter(f => (!onlySelected || selected.has(f.key)) && matches(f.label));
   const checked = visible.filter(f => selected.has(f.key)).length;
@@ -95,7 +125,16 @@ function Assignments({fields}: {fields: Input[]}) {
   const changes = added.length + removed.length + Number(managementChanged);
   const warning = !managed || selected.size ? '' : zones.length ? 'Select at least one zone or turn off management.'
     : 'No zones are published. Turn off management or publish a zone first.';
+  function zoneControls() {
+    return Array.from(editor.current?.querySelectorAll<HTMLInputElement>('input[type=search],input[type=checkbox]') ?? []);
+  }
   function toggle(items: Input[], check: boolean) {
+    if (onlySelected && !check) {
+      const controls = zoneControls();
+      const index = controls.findIndex(input => input === document.activeElement);
+      if (index > 0) (controls[index + 1] ?? controls[index - 1])?.focus();
+    }
+    rememberReset(undefined);
     const next = new Set(selected);
     for (const item of items) {
       if (check) next.add(item.key);
@@ -103,9 +142,27 @@ function Assignments({fields}: {fields: Input[]}) {
     }
     select(next);
   }
-  return <>
+  function changeManagement(next: boolean) {
+    rememberReset(undefined);
+    manage(next);
+  }
+  function focusReview() {
+    if (changes > 1) summary.current?.focus();
+    else editor.current?.querySelector<HTMLElement>('input[type=search],select')?.focus();
+  }
+  return <fieldset className="assignment-fields" ref={editor} disabled={busy} onKeyDown={event => {
+    if (!(event.target instanceof HTMLInputElement) || event.nativeEvent.isComposing ||
+        event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === 'Enter') { event.preventDefault(); return; }
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    const inputs = zoneControls();
+    const index = inputs.indexOf(event.target);
+    if (index < 0) return;
+    event.preventDefault();
+    inputs[index + (event.key === 'ArrowDown' ? 1 : -1)]?.focus();
+  }}>
     {zones.length > 0 && <>
-      <FilterInput label="Filter zones" placeholder="Find a zone by name or ID" value={query} change={filter}/>
+      <FilterInput label="Filter zones" placeholder="Zone name or ID · ↓ to browse" value={query} change={filter}/>
       <div className="row spread wrap">
         <small role="status">{selected.size} of {zones.length} selected{hidden > 0 && ` · ${hidden} hidden by filter`}</small>
         <button className="plain" type="button" aria-pressed={onlySelected}
@@ -128,51 +185,123 @@ function Assignments({fields}: {fields: Input[]}) {
     </>}
     {management && <label>{management.label}
       <select name={management.key} value={managed ? 'Yes' : 'No'} aria-invalid={!!warning}
-        ref={element => { element?.setCustomValidity(warning); }} onChange={e => manage(e.currentTarget.value === 'Yes')}>
+        ref={element => { element?.setCustomValidity(warning); }} onChange={e => changeManagement(e.currentTarget.value === 'Yes')}>
         {management.choices?.map(choice => <option key={choice}>{choice}</option>)}
       </select>
       {warning && <small className="amber" role="status">{warning}</small>}
     </label>}
     {!!changes && <div className="assignment-review">
-      <details>
-        <summary><ChevronRight size={15}/>{changes} {changes === 1 ? 'change' : 'changes'} to review</summary>
-        {added.map(f => <small key={f.key}>Add · {f.label}</small>)}
-        {removed.map(f => <small key={f.key} className="amber">Remove · {f.label}</small>)}
-        {managementChanged && <small>{managed ? 'Enable' : 'Disable'} management</small>}
-      </details>
-      <button className="plain" type="button" onClick={() => {
+      <button className="plain reset" type="button" onClick={() => {
+        rememberReset({selected, managed, query, onlySelected});
         select(original); manage(management?.initial === 'Yes'); filter(''); limit(false);
       }}>Reset changes</button>
+      <details>
+        <summary ref={summary}><ChevronRight size={15}/>{changes} {changes === 1 ? 'change' : 'changes'} to review</summary>
+        {[...added, ...removed].map(zone => {
+          const removing = original.has(zone.key);
+          return <div className="row spread" key={zone.key}>
+            <small className={removing ? 'amber' : ''}>{removing ? 'Remove' : 'Add'} · {zone.label}</small>
+            <button type="button" className="plain" aria-label={'Revert ' + (removing ? 'removal' : 'addition') + ' of ' + zone.label}
+              onClick={() => { focusReview(); toggle([zone], removing); }}>Revert</button>
+          </div>;
+        })}
+        {managementChanged && <div className="row spread">
+          <small>{managed ? 'Enable' : 'Disable'} management</small>
+          <button type="button" className="plain" aria-label="Revert management change"
+            onClick={() => { focusReview(); changeManagement(!managed); }}>Revert</button>
+        </div>}
+      </details>
     </div>}
-  </>;
+    {reset && <button type="button" className="plain undo-assignment-reset" autoFocus onClick={() => {
+      select(reset.selected); manage(reset.managed); filter(reset.query); limit(reset.onlySelected); rememberReset(undefined);
+      focusReview();
+    }}><RotateCcw size={14}/> Undo reset</button>}
+  </fieldset>;
 }
 
 type Pixel = {x: number; y: number};
+type SurveyTool = {kind: 'pixel'; position: Pixel} | {kind: 'marker'; index: number; coordinates: Coordinates};
 
-function Calibration({home, camera, owner, fields, saving, picking, pick}: {
-  home: string; camera: string; owner: boolean; fields: Input[]; saving: boolean;
-  picking: Pixel | undefined; pick: (pixel: Pixel | undefined) => void;
+function CoordinateEditor({marker, adding, issue, change, apply, cancel}: {
+  marker: Extract<SurveyTool, {kind: 'marker'}>; adding: boolean; issue: ReturnType<typeof markerIssue>;
+  change: (tool: SurveyTool) => void; apply: () => void; cancel: () => void;
 }) {
+  return <div className="coordinate-editor" role="group" aria-label="Marker coordinates">
+    <strong>{adding ? 'Add' : 'Edit'} marker {marker.index + 1}</strong>
+    <div className="coordinates">
+      {coordinateFields.map(([key, label]) => <label key={key}>{label}
+        <input type="text" aria-label={label} aria-invalid={issue?.field === key}
+          aria-describedby="coordinate-hint" autoFocus={key === 'imageX'} autoComplete="off" spellCheck={false}
+          inputMode="decimal" placeholder={key === 'worldY' ? 'Floor' : key.startsWith('image') ? 'px' : 'm'}
+          value={marker.coordinates[key]} onChange={e => change({...marker,
+            coordinates:{...marker.coordinates, [key]:e.currentTarget.value}})}
+          onKeyDown={e => {
+            if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+            e.preventDefault();
+            if (!issue) apply();
+            else e.currentTarget.closest('.coordinates')?.querySelector<HTMLInputElement>('[aria-invalid=true]')?.focus();
+          }}/>
+      </label>)}
+    </div>
+    <small id="coordinate-hint" role="status">
+      <span className={issue ? 'amber' : 'mint'}>{issue?.message ?? 'Enter applies this row. Esc cancels.'}</span>
+      <br/>Use metres for world coordinates. Leave Y blank for a floor point or enter absolute Y.
+    </small>
+    <div className="row spread wrap">
+      <button type="button" className="plain" onClick={cancel}>Cancel edit</button>
+      <button type="button" className="apply" onClick={apply} disabled={!!issue}><Check size={14}/> Apply marker</button>
+    </div>
+  </div>;
+}
+
+function Calibration({home, camera, owner, fields, saving, tool, setTool}: {
+  home: string; camera: string; owner: boolean; fields: Input[]; saving: boolean;
+  tool: SurveyTool | undefined; setTool: (tool: SurveyTool | undefined) => void;
+}) {
+  const picking = tool?.kind === 'pixel' ? tool.position : undefined;
+  const editing = tool?.kind === 'marker' ? tool : undefined;
+  const pick = (position: Pixel) => setTool({kind:'pixel', position});
   const canvas = useRef<HTMLCanvasElement>(null);
   const entry = useRef<HTMLTextAreaElement>(null);
   const repick = useRef<HTMLButtonElement>(null);
+  const origin = useRef<HTMLButtonElement>(null);
+  const incompleteRow = useRef<number | undefined>(undefined);
   const [status, setStatus] = useState('');
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [markers, edit] = useState('');
   const [selected, select] = useState(0);
-  const [undo, remember] = useState<{index: number; text: string}>();
+  const [undo, remember] = useState<{index: number; text: string; action: 'adding' | 'removing' | 'editing' | 'moving'}>();
   const [floor, setFloor] = useState('');
   const [forward, setForward] = useState('');
-  const {rows, pixels, floorKnown, ground, raised, problem, problemIndex} = useMemo(
-    () => reviewCalibration(markers, floor, forward), [markers, floor, forward]);
+  const review = useMemo(() => reviewCalibration(markers, floor, forward), [markers, floor, forward]);
+  const {rows, pixels, floorKnown, ground, raised, problem, problemIndex} = review;
+  const duplicate = useMemo(() => duplicateMarker(review), [review]);
   const positions = useMemo(() => new Map(pixels.map(p => [p.index, p])), [pixels]);
   const active = Math.min(selected, rows.length - 1);
-  const pixel = positions.get(active);
+  const issue = editing && markerIssue(editing.coordinates, floorKnown ? review.floorY : undefined);
+  const preview = picking ?? (editing && issue?.field !== 'imageX' && issue?.field !== 'imageY'
+    ? {x:Number(editing.coordinates.imageX), y:Number(editing.coordinates.imageY)} : undefined);
+  const highlighted = editing?.index ?? active;
+  const pixel = positions.get(highlighted);
   // Draw the selected marker above overlaps and uncover the image while repositioning it.
-  const plotted = pixel ? pixels.filter(point => point !== pixel).concat(picking ? [] : [pixel]) : pixels;
+  const plotted = pixel ? pixels.filter(point => point !== pixel).concat(preview ? [] : [pixel]) : pixels;
   const pair = /^(\s*)[^\s,]+(\s*,\s*|\s+)[^\s,]+/u.exec(rows[active] ?? '');
   useEffect(() => { entry.current?.setCustomValidity(problem); }, [problem]);
+  useEffect(() => {
+    if (incompleteRow.current === undefined || !entry.current) return;
+    // A pasted survey may end in blank lines, after the new marker.
+    const newline = markers.indexOf('\n', markerStart(markers, incompleteRow.current));
+    const caret = newline < 0 ? markers.length : newline;
+    incompleteRow.current = undefined;
+    entry.current.focus();
+    entry.current.setSelectionRange(caret, caret);
+  }, [markers]);
+  useEffect(() => {
+    if (editing || !origin.current) return;
+    (origin.current.disabled ? entry.current : origin.current)?.focus();
+    origin.current = null;
+  }, [editing]);
   useEffect(() => {
     const input = entry.current;
     if (!input) return;
@@ -183,30 +312,38 @@ function Calibration({home, camera, owner, fields, saving, picking, pick}: {
     input.addEventListener('selectionchange', followCaret);
     return () => input.removeEventListener('selectionchange', followCaret);
   }, []);
-  function rowStart(index: number) {
-    // The shared parser trims the whole list. Keep pasted indentation and trailing blank lines intact.
-    return markers.length - markers.trimStart().length +
-      rows.slice(0, index).reduce((offset, line) => offset + line.length + 1, 0);
-  }
   function correct(index: number) {
     const row = rows[index];
     if (!entry.current || row === undefined) return;
-    const start = rowStart(index);
+    const start = markerStart(markers, index);
     select(index);
     entry.current.focus();
     entry.current.setSelectionRange(start, start + row.length);
   }
+  function openCoordinates(index: number, button: HTMLButtonElement) {
+    origin.current = button;
+    setTool({kind:'marker', index, coordinates:markerCoordinates(rows[index])});
+  }
+  function update(index: number, line?: string) {
+    const next = changeMarker(markers, rows, index, line);
+    if (next !== markers) {
+      remember({index, text:markers, action:line === undefined ? 'removing' : rows[index] === undefined ? 'adding' : 'editing'});
+      edit(next);
+      select(index);
+    }
+    setTool(undefined);
+  }
   function finish(position?: Pixel) {
     if (position && pair) {
       const [original, indent = '', separator = ' '] = pair;
-      const start = rowStart(active);
+      const start = markerStart(markers, active);
       const next = indent + String(position.x) + separator + position.y;
       if (next !== original) {
-        remember({index:active, text:markers});
+        remember({index:active, text:markers, action:'moving'});
         edit(markers.slice(0, start) + next + markers.slice(start + original.length));
       }
     }
-    pick(undefined);
+    setTool(undefined);
     repick.current?.focus();
   }
   async function fetchFrame() {
@@ -229,10 +366,16 @@ function Calibration({home, camera, owner, fields, saving, picking, pick}: {
       }
       target.putImageData(frame, 0, 0);
       setReady(true);
-      setStatus('Click to add a marker. Use Re-pick pixel to move one.');
+      setStatus('');
     } catch (err) { setStatus((ready ? 'Showing the previous still. ' : '') + message(err)); }
     finally { bytes?.fill(0); rgba?.fill(0); setBusy(false); }
   }
+  const undoButton = undo && <button type="button" className="plain undo-marker" disabled={saving || !!tool}
+    aria-label={'Undo ' + (undo.action === 'moving' ? 'pixel change for' : undo.action) + ' marker ' + (undo.index + 1)}
+    onClick={() => { edit(undo.text); select(undo.index); remember(undefined); }}>
+    <RotateCcw size={14}/> Undo {undo.action === 'moving' ? 'move' : undo.action === 'adding' ? 'add'
+      : undo.action === 'removing' ? 'removal' : 'edit'}
+  </button>;
   return <div className="alignment" onKeyDown={event => {
     if (picking && event.key === 'Escape') { event.preventDefault(); finish(); }
   }}>
@@ -257,30 +400,32 @@ function Calibration({home, camera, owner, fields, saving, picking, pick}: {
             event.preventDefault();
           }}
           onClick={event => {
-            if (!ready || busy || saving || (!picking && rows.length >= 256)) return;
+            if (!ready || busy || saving || (!tool && rows.length >= 256)) return;
             const rect = event.currentTarget.getBoundingClientRect();
             const x = Math.floor((event.clientX - rect.left) * 640 / rect.width);
             const y = Math.floor((event.clientY - rect.top) * 640 / rect.height);
             if (x < 0 || y < 0 || x > 640 || y > 640) return;
             if (picking) return finish({x, y});
-            remember(undefined);
-            select(rows.length);
-            edit(rows.concat(`${x} ${y} `).join('\n'));
-            entry.current?.focus();
+            if (editing) {
+              setTool({...editing, coordinates:{...editing.coordinates, imageX:String(x), imageY:String(y)}});
+              return;
+            }
+            incompleteRow.current = rows.length;
+            update(rows.length, `${x} ${y} `);
           }}/>
         {!ready && <div className="empty-preview"><Camera size={26}/>Local still · 640 × 640</div>}
         <svg viewBox="0 0 640 640" aria-hidden="true">
           {plotted.map(({x, y, index}) => {
             const cx = Math.max(17, Math.min(623, x));
             const cy = Math.max(17, Math.min(623, y));
-            const color = index === problemIndex ? '#ffbbab' : index === active ? '#ffda9e' : '#9ce3c9';
+            const color = index === problemIndex ? '#ffbbab' : index === highlighted ? '#ffda9e' : '#9ce3c9';
             return <g key={index}>
               {(x !== cx || y !== cy) && <line x1={x} y1={y} x2={cx} y2={cy} stroke={color} strokeWidth="3"/>}
               <circle cx={cx} cy={cy} r="15" fill={color} stroke="#122625" strokeWidth="2"/>
               <text x={cx} y={cy+5} fontSize={index < 99 ? 15 : 13} fontWeight="700" textAnchor="middle" fill="#122625">{index+1}</text>
             </g>;
           })}
-          {picking && <g transform={`translate(${picking.x} ${picking.y})`}>
+          {preview && <g transform={`translate(${preview.x} ${preview.y})`}>
             <path d="M-21 0h42M0 -21v42" stroke="#122625" strokeWidth="7"/>
             <path d="M-21 0h42M0 -21v42" stroke="#ffda9e" strokeWidth="3"/>
           </g>}
@@ -288,54 +433,73 @@ function Calibration({home, camera, owner, fields, saving, picking, pick}: {
       </div>
       <div className="row spread wrap">
         <button type="button" onClick={fetchFrame} disabled={busy || saving || !!picking}><Crosshair size={15}/> {ready ? 'New still' : 'Get local still'}</button>
-        {undo && <button type="button" className="plain" disabled={saving || !!picking}
-          aria-label={'Undo pixel change for marker ' + (undo.index + 1)} onClick={() => {
-            edit(undo.text); select(undo.index); remember(undefined);
-          }}><RotateCcw size={14}/> Undo move</button>}
-        <button type="button" className="plain" disabled={!rows.length || rows.length > 256 || saving || !!picking} onClick={() => {
-          remember(undefined); edit(rows.slice(0,-1).join('\n'));
-        }}>
-          <Trash2 size={14}/> Undo last marker
-        </button>
+        {undoButton}
       </div>
       <small id="pixel-instructions" role="status">{picking
         ? `${picking.x}, ${picking.y} · Click or arrows · Shift ×10 · Enter sets · Esc cancels`
-        : status || 'Only this window receives the still. Close to discard it.'}</small>
+        : status || (!ready ? 'Only this window receives the still. Close to discard it.'
+          : editing ? 'Click the still to set the image coordinates for marker ' + (editing.index + 1) + '.'
+          : 'Click to add a marker. Use Re-pick pixel to move one.')}</small>
     </div>}
     <div className="marker-entry">
-      <label htmlFor="marker-points">Image X Y · World X Z · Optional height Y</label>
-      <textarea name="points" id="marker-points" ref={entry} value={markers} required spellCheck={false} rows={7}
-        readOnly={saving || !!picking} aria-describedby="marker-feedback"
-        onChange={e => { remember(undefined); edit(e.currentTarget.value); }}
-        placeholder={'320 480 0.4 2.2\n215 140 1.0 2.0 1.65'}/>
-      <small id="marker-feedback" role="status">
-        {floorKnown && <>{ground} floor · {raised} raised<br/></>}
-        {problem ? <span className="amber">{problem}</span> : raised === 0 ? 'Floor only. Eye height will remain uncalibrated.'
-          : 'Marker rows complete. The controller will check the fit.'}
-      </small>
-      {problemIndex !== undefined && <button className="plain" type="button" disabled={saving || !!picking}
-        onClick={() => correct(problemIndex)}>Edit marker {problemIndex + 1}</button>}
-      {rows.length > 0 && rows.length <= 256 && <div className="row marker-tools">
-        <select aria-label="Calibration marker" disabled={saving || !!picking} value={active} onChange={e => select(Number(e.currentTarget.value))}>
-          {rows.map((_, i) => {
-            const position = positions.get(i);
-            return <option key={i} value={i}>Marker {i+1}{position && !picking && ` · ${position.x}, ${position.y}`}</option>;
-          })}
-        </select>
-        <button className="plain" type="button" disabled={saving || !!picking} onClick={() => correct(active)}>Edit row</button>
-        {owner && <button type="button" ref={repick} className="repick" disabled={!ready || busy || saving || !pair}
-          onClick={() => {
-            if (picking) return finish();
-            pick({x:pixel?.x ?? 320, y:pixel?.y ?? 320});
-            canvas.current?.focus();
-          }}>{picking ? 'Cancel re-pick' : 'Re-pick pixel'}</button>}
-      </div>}
+      {editing && <CoordinateEditor marker={editing} adding={editing.index === rows.length}
+        issue={issue} change={setTool} cancel={() => setTool(undefined)}
+        apply={() => update(editing.index, markerLine(editing.coordinates, rows[editing.index]))}/>}
+      <div hidden={!!editing}>
+        <label htmlFor="marker-points">Image X Y · World X Z · Optional height Y</label>
+        <textarea name="points" id="marker-points" ref={entry} value={markers} required spellCheck={false} rows={7}
+          readOnly={saving || !!tool} autoComplete="off" aria-describedby="marker-feedback"
+          onChange={e => { remember(undefined); edit(e.currentTarget.value); }}
+          placeholder={'320 480 0.4 2.2\n215 140 1.0 2.0 1.65'}/>
+        <small id="marker-feedback" role="status">
+          {floorKnown && <>{ground} floor · {raised} raised<br/></>}
+          {problem ? <span className="amber">{problem}</span> : raised === 0 ? 'Floor only. Eye height will remain uncalibrated.'
+            : 'Marker rows complete. The controller will check the fit.'}
+        </small>
+        {problemIndex !== undefined && <button className="plain" type="button" disabled={saving || !!picking}
+          onClick={() => correct(problemIndex)}>Edit marker {problemIndex + 1}</button>}
+        {duplicate && <small className="amber" role="status">
+          Marker {duplicate.index + 1} has the same {duplicate.kind} as marker {duplicate.other + 1}.{' '}
+          <button className="plain" type="button" disabled={saving || !!picking}
+            onClick={() => correct(duplicate.index)}>Check marker {duplicate.index + 1}</button>
+        </small>}
+        {rows.length > 0 && rows.length <= 256 && <div className="row marker-tools">
+          <select aria-label="Calibration marker" disabled={saving || !!picking} value={active} onChange={e => select(Number(e.currentTarget.value))}>
+            {rows.map((_, i) => {
+              const position = positions.get(i);
+              return <option key={i} value={i}>Marker {i+1}{position && !picking && ` · ${position.x}, ${position.y}`}</option>;
+            })}
+          </select>
+          <button className="plain" type="button" disabled={saving || !!picking} onClick={() => correct(active)}>Edit row</button>
+          {owner && <button type="button" ref={repick} className="repick" disabled={!ready || busy || saving || !pair}
+            onClick={() => {
+              if (picking) return finish();
+              pick({x:pixel?.x ?? 320, y:pixel?.y ?? 320});
+              canvas.current?.focus();
+            }}>{picking ? 'Cancel re-pick' : 'Re-pick pixel'}</button>}
+        </div>}
+        <div className="row wrap marker-actions">
+          <button type="button" className="plain add-marker" disabled={!!tool || saving || rows.length >= 256}
+            onClick={event => openCoordinates(rows.length, event.currentTarget)}>Add marker</button>
+          {rows.length > 0 && rows.length <= 256 && <>
+            <button type="button" className="plain" aria-label={'Edit coordinates for marker ' + (active + 1)}
+              disabled={!!tool || saving} onClick={event => openCoordinates(active, event.currentTarget)}>Edit coordinates</button>
+            <button type="button" className="plain remove-marker" aria-label={'Remove marker ' + (active + 1)}
+              disabled={!!tool || saving} onClick={() => update(active)}><Trash2 size={14}/> Remove</button>
+          </>}
+          {!owner && undoButton}
+        </div>
+      </div>
     </div>
     {fields.map(input => input.key === 'points' ? null : input.key === 'floor' || input.key === 'forward' ?
       <label key={input.key}>{input.label}
         <input name={input.key} required autoComplete="off" spellCheck={false} maxLength={8192}
+          readOnly={saving || !!tool}
+          onKeyDown={event => {
+            if (event.key === 'Enter' && !event.nativeEvent.isComposing) event.preventDefault();
+          }}
           onChange={event => (input.key === 'floor' ? setFloor : setForward)(event.currentTarget.value)}/>
-      </label> : <Field key={input.key} input={input}/>)}
+      </label> : <Field key={input.key} input={input} disabled={saving || !!tool}/>)}
   </div>;
 }
 
@@ -352,15 +516,17 @@ export function ReviewForm({review, owner, submit, close, error, busy}: {
 }) {
   const {action, revision, home, fixture} = review;
   const calibrating = action.key === 'calibrate';
-  const [picking, pick] = useState<Pixel>();
+  const [tool, setTool] = useState<SurveyTool>();
   const correction = action.key === 'reconcile' ? action.fields?.find(field => field.key === 'count') : undefined;
   const [draft, setCount] = useState(correction?.initial ?? '');
   const count = correction ? parseOccupancyCount(draft) : undefined;
-  const invalid = !!picking || (!!correction && count === undefined);
-  return <Dialog title={action.label} close={close} cancel={picking ? () => pick(undefined) : undefined} wide={calibrating && owner}>
+  const classification = action.key === 'classify';
+  const invalid = !!tool || (!!correction && count === undefined) || (classification && !owner);
+  const cancelTool = tool ? () => setTool(undefined) : undefined;
+  return <Dialog title={action.label} close={cancelTool ?? close} cancel={cancelTool} wide={calibrating && owner}>
     <form onSubmit={event => {
       event.preventDefault();
-      if (invalid) return;
+      if (busy || invalid) return;
       const values: Record<string, string> = {};
       for (const [key,value] of new FormData(event.currentTarget)) if (typeof value === 'string') values[key] = value;
       if (revision !== undefined) values.reviewedRevision = String(revision);
@@ -383,10 +549,10 @@ export function ReviewForm({review, owner, submit, close, error, busy}: {
         {calibrating && <p>For camera <strong>{action.target}</strong>, mark at least four floor points and three raised points for eye height.
           Use metres and the normalized 640 px image. Enter absolute world Y for height.</p>}
         {calibrating && action.target && action.fields ? <Calibration home={home} camera={action.target} owner={owner} fields={action.fields}
-          saving={busy} picking={picking} pick={pick}/>
-          : action.key === 'assign' && action.fields ? <fieldset className="assignment-fields" disabled={busy}>
-            <Assignments fields={action.fields}/>
-          </fieldset>
+          saving={busy} tool={tool} setTool={setTool}/>
+          : action.key === 'assign' && action.fields ? <Assignments fields={action.fields} busy={busy}/>
+          : classification && !owner ? <p className="amber">Only an Owner can review fixture classification here.</p>
+          : classification && action.target && action.fields ? <Classification fields={action.fields} target={action.target} busy={busy}/>
           : correction ? <div className="count-editor">
             <label htmlFor="section-count">{correction.label}</label>
             <div className="row">
@@ -412,7 +578,7 @@ export function ReviewForm({review, owner, submit, close, error, busy}: {
         {error && <p role="alert" className="error">{error}</p>}
       </div>
       <div className="dialog-end">
-        <button type="button" className="ghost" disabled={busy} onClick={close}>Cancel</button>
+        <button type="button" className="ghost" disabled={busy} onClick={cancelTool ?? close}>Cancel</button>
         <button type="submit" className={action.key === 'deleteAccount' ? 'danger' : 'primary'} disabled={busy || invalid}>
           <Check size={16}/>{busy ? 'Working…' : action.submit ?? action.label}
         </button>

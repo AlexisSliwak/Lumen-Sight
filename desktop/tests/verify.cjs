@@ -4,7 +4,7 @@ const {dirname, join, sep} = require('node:path');
 const {existsSync, readFileSync, renameSync, writeFileSync} = require('node:fs');
 const {setTimeout: delay} = require('node:timers/promises');
 
-const suites = {application, navigation, room};
+const suites = {application, navigation, services, room, workspace};
 const prompt = '[aria-label="Automatic update checks"]';
 
 module.exports = async function verify(win, problems, getStudy) {
@@ -274,6 +274,11 @@ async function navigation({getStudy, evaluate, until, visible, click, screenshot
   await visible('[data-test="partition"][aria-pressed=true]');
   await screenshot('notebook',1152,736);
   await screenshot('compact',824,690);
+  await visible('.login-row [data-action="device"]');
+  await findResult('sign in');
+  await enterResult();
+  await visible('dialog form input[name="password"]');
+  await click('[aria-label="Close dialog"]');
   await click('[data-test="partition"]');
   await click('[aria-label="Search commands"]');
   await visible('dialog input');
@@ -400,6 +405,20 @@ async function navigation({getStudy, evaluate, until, visible, click, screenshot
       await visible('[data-action="setupEdge"]');
       await nav('Properties');
       await visible('[data-action="select"]');
+      await button('identity');
+      await visible('[data-action="inviteOwner"]');
+      await visible('.workspace [aria-label="Filter list"]');
+      const householdFilter = async value => evaluate(`(() => {
+        const input = document.querySelector('.workspace [aria-label="Filter list"]');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)});
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+      })()`);
+      await householdFilter('unknown property');
+      await until(() => evaluate('!document.querySelector("[data-action=create]")'), 'filter hides unrelated households');
+      await householdFilter('studio North');
+      await visible('.line [data-action="create"]');
+      assert.match(await evaluate('document.querySelector(".line").innerText'), /South studio.*unpaired/);
+      await screenshot('choose-household', 800, 560);
       await submit('create',{name:'Workshop'});
       await nav('Overview');
       await visible('.room .blockers');
@@ -417,10 +436,18 @@ async function navigation({getStudy, evaluate, until, visible, click, screenshot
       await button('sessions');
       await visible('[data-action="identity"]');
       await until(() => evaluate('document.querySelector(".scroll").innerText.includes("This device · desktop")'), 'desktop session');
+      await click('.workspace .row button[aria-pressed=false]');
+      await until(() => evaluate('document.querySelector(".scroll").innerText.includes("No other sign-ins.")'), 'this device stays separate');
+      await click('.workspace .row button[aria-pressed=true]');
+      await visible('.line');
       assert.equal(await evaluate('document.querySelector("[data-action=revokeSession]")'), null);
-      assert.equal(await evaluate('document.querySelector(".nav-item[aria-current=page]").innerText.trim()'), 'Account');
+      assert.equal(await evaluate('document.querySelector(".nav-item[aria-current=page]").getAttribute("aria-label")'), 'Account');
       await screenshot('sessions', 1152, 768);
-      await button('identity');
+      await screenshot('sessions-expanded', 1240, 788);
+      assert.equal(await evaluate('document.querySelector(".nav-item[aria-current=page]").innerText.trim()'), 'Account');
+      await findResult('account details');
+      await enterResult();
+      await visible('[data-action="inviteOwner"]');
       await button('reviewDeletion');
       await visible('[data-action="identity"]');
       const review = await evaluate('document.querySelector(".scroll").innerText');
@@ -440,7 +467,15 @@ async function navigation({getStudy, evaluate, until, visible, click, screenshot
   }
 }
 
-async function room({evaluate, until, visible, click, screenshot, findResult, enterResult}) {
+async function services(probes) {
+  await probes.click('[aria-label="Application"]');
+  await probes.visible('.settings-page');
+  await require('./services-panel.cjs')(probes);
+  await probes.click('[aria-label="Workspace"]');
+  await probes.visible('.welcome');
+}
+
+async function mountRoomProbe({evaluate, visible}) {
   // The room probe mounts another studio in this window. Release the original
   // keyboard handler and stream subscription before replacing its document.
   await evaluate('window.dispatchEvent(new PageTransitionEvent("pagehide"))');
@@ -451,9 +486,24 @@ async function room({evaluate, until, visible, click, screenshot, findResult, en
   });
   await evaluate(outputFiles[0].text);
   await visible('.plan polyline');
+}
+
+async function room({evaluate, until, visible, click, screenshot, findResult, enterResult}) {
+  await mountRoomProbe({evaluate, visible});
   await visible('.preflight .primary:enabled');
   assert.match(await evaluate('document.querySelector(".inspector .evidence").innerText'), /Measured calibration · ±3 cm/);
   await screenshot('installed-plan',1320,850);
+  const lastAction = () => evaluate('[document.querySelector(".scroll").dataset.actionKey,document.querySelector(".scroll").dataset.actionTarget]');
+  await click('.inspector .evidence button');
+  assert.deepEqual(await lastAction(), ['cameras','C1'], 'review the camera behind the local sightline');
+  await evaluate(`window.tryRoom('live', room => ({
+    zones: room.zones.map(zone => ({...zone, sectionId:null, reasons:['blind_occupancy']})),
+  }))`);
+  await visible('.inspector .section-link');
+  await click('.inspector .section-link');
+  assert.deepEqual(await lastAction(), ['occupancy','room'], 'the installed plan resolves a missing telemetry section ID');
+  await evaluate('window.tryRoom("live")');
+  await until(() => evaluate('!document.querySelector(".inspector .section-link")'), 'a direct sighting does not imply occupancy');
   await evaluate(`const fixtures = document.querySelector('.selectors select');
     fixtures.value = 'lamp'; fixtures.dispatchEvent(new Event('change',{bubbles:true}));`);
   await until(() => evaluate('document.querySelector(".inspector h2").textContent === "Reading lamp"'), 'selected light');
@@ -495,6 +545,34 @@ async function room({evaluate, until, visible, click, screenshot, findResult, en
   }
   assert.equal(await evaluate('document.querySelectorAll(".history p").length'), 12);
   assert.equal(await evaluate('window.roomChecks'), firstChecks, 'live output changes keep the current readiness checks');
+  await evaluate('document.querySelector(".history").scrollIntoView({block:"start"})');
+  await screenshot('session-history',950,780);
+  await evaluate(`window.tryRoom("live", room => ({lights:[...room.lights,
+    {...room.lights[0], homeId:"other", id:"outside", displayName:"Another home"},
+    ...Array.from({length:54}, (_,i) => ({...room.lights[0], displayName:"Strip " + (i+1),
+      id:"strip-" + (i+1), entityId:"light.strip_" + (i+1)}))]}))`);
+  await until(async () => (await newest()).includes('Strip 1 · newly listed'), 'fixture details in a large update');
+  assert.doesNotMatch(await newest(), /Another home|Strip 4 /);
+  assert.match(await newest(), /55 reported on/);
+  await click('.history p .more-changes');
+  assert.match(await newest(), /Strip 50 · newly listed/);
+  assert.match(await newest(), /4 more changes were not kept/);
+  await click('.history p [aria-label*="light.strip_50"]');
+  await until(() => evaluate('document.activeElement.matches(".inspector h2") && document.activeElement.textContent === "Strip 50"'),
+    'inspect the current fixture from history with keyboard focus');
+  await click('.history [aria-pressed=false]');
+  assert.match(await newest(), /Strip 50 · newly listed/);
+  assert.doesNotMatch(await newest(), /Strip 1 ·/);
+  await click('.history [aria-pressed=true]');
+  await evaluate(`window.tryRoom("live", room => ({lights:[...room.lights,
+    {...room.lights[0], id:"strip-50", entityId:"light.replacement", displayName:"Replacement"}]}))`);
+  await until(() => evaluate('document.querySelector(".inspector h2").textContent === "Replacement"'), 'fixture rebound');
+  assert.match(await evaluate('document.querySelector(".history").innerText'), /Strip 50 · newly listed/);
+  assert.equal(await evaluate(`document.querySelector('.history [aria-label*="light.strip_50"]')`), null,
+    'a rebound entity cannot open from an old reading');
+  await evaluate('window.tryRoom("live")');
+  await until(() => evaluate('document.querySelector(".inspector h2").textContent === "No fixture selected"'), 'fixture removed');
+  assert.equal(await evaluate('document.querySelector(".history button[aria-label*=replacement]")'), null);
   await evaluate('window.tryRoom("lost-feedback")');
   await visible('.blockers [title="managed_fixture_unavailable"]');
   assert.equal(await evaluate('document.querySelector(".preflight .primary").disabled'),true);
@@ -502,6 +580,40 @@ async function room({evaluate, until, visible, click, screenshot, findResult, en
     'separate reported changes in history');
   assert.match(await evaluate('document.querySelector(".history").innerText'), /Pendant · disconnected · reported on → unknown/);
   await click('.history summary');
+  await evaluate(`window.tryRoom('live', room => ({
+    lights: room.lights.map(light => ({...light, zoneIds:[...light.zoneIds,'NoSensor','Entry']})),
+    zones: [...room.zones, {...room.zones[0], id:'Entry', name:'Entrance', transition:'pending_off', reasons:['blind_occupancy']},
+      {...room.zones[0], homeId:'other', id:'Other', name:'Another home'},
+      {...room.zones[0], id:'Soon', name:'Doorway', active:false, transition:'turning_on'}],
+  }))`);
+  await click('.zone-activity');
+  const zoneText = () => evaluate('document.querySelector(".related-readings").innerText');
+  assert.match(await zoneText(), /Doorway/);
+  assert.doesNotMatch(await zoneText(), /Another home/);
+  await click('.zone-filters [data-filter=inactive]');
+  assert.match(await zoneText(), /Doorway/);
+  assert.doesNotMatch(await zoneText(), /Entrance|Desk|NoSensor/);
+  await click('.zone-filters [data-filter=active]');
+  assert.match(await zoneText(), /Entrance/);
+  assert.doesNotMatch(await zoneText(), /Doorway|Table|NoSensor/);
+  await screenshot('zone-activity',860,640);
+  await click('.related-readings .results button:nth-child(2)');
+  await visible('.inspector .section-link');
+  assert.match(await evaluate('document.querySelector(".room-map").innerText'), /Entry is not shown in the installed plan/);
+  await click('.inspector .zone-summary button');
+  assert.match(await zoneText(), /Entrance/);
+  assert.doesNotMatch(await zoneText(), /NoSensor|Table/);
+  await click('dialog [aria-label="Close dialog"]');
+  await click('.inspector .section-link');
+  assert.deepEqual(await lastAction(), ['occupancy','room'], 'inspect the reported section for blind occupancy');
+  await click('.inspector .missing-zones');
+  assert.match(await zoneText(), /NoSensor/);
+  assert.doesNotMatch(await zoneText(), /Entrance|Table/);
+  await evaluate('window.tryRoom("live")');
+  await until(async () => (await zoneText()).includes('No matching readings'), 'live repair removes missing reading');
+  await click('.zone-filters [data-filter=all]');
+  await click('.related-readings .results button');
+  assert.deepEqual(await lastAction(), ['occupancy','room'], 'inspecting readings never sends a control request');
   await evaluate('window.tryRoom("missing-lamp")');
   const checkExample = name => until(() => evaluate(
     `document.querySelector(".blockers button")?.innerText.includes("${name}")`), 'blocked device ' + name);
@@ -531,6 +643,9 @@ async function room({evaluate, until, visible, click, screenshot, findResult, en
   await evaluate('window.tryRoom("offline")');
   await until(() => evaluate('document.querySelector(".inspector").textContent.includes("Last known state")'), 'offline status');
   assert.equal(await evaluate('document.querySelector(".preflight .primary").disabled'),true);
+  await click('.zone-activity');
+  assert.match(await zoneText(), /Last known readings/);
+  await click('dialog [aria-label="Close dialog"]');
   for (const [trial, label] of [['empty','No current sightline'],['no-eye','Uncertain path'],['legacy','Clear sightline']]) {
     await evaluate(`window.tryRoom("${trial}")`);
     await until(() => evaluate(`document.querySelector(".inspector .evidence strong")?.textContent === "${label}"`), trial);
@@ -542,9 +657,13 @@ async function room({evaluate, until, visible, click, screenshot, findResult, en
   await evaluate('window.tryRoom("old-sight")');
   await visible('.plan-zone');
   assert.equal(await evaluate('document.querySelector(".plan polyline")'),null);
-  await evaluate('window.tryRoom("stale-plan")');
+  assert.equal(await evaluate('document.querySelector(".inspector .evidence button")'), null);
+  await evaluate(`window.tryRoom("stale-plan", room => ({
+    zones: room.zones.map(zone => ({...zone, sectionId:null, reasons:['blind_occupancy']})),
+  }))`);
   await until(() => evaluate('document.body.innerText.includes("different world revisions")'), 'stale geometry notice');
   assert.equal(await evaluate('document.querySelector(".plan")'),null);
+  assert.equal(await evaluate('document.querySelector(".inspector .section-link")'),null, 'a stale plan cannot resolve a section');
   await visible('.blockers [title="revision_changed_refresh_before_activating"]');
   assert.equal(await evaluate('document.querySelector(".preflight .primary").disabled'),true);
   await evaluate('window.tryRoom("missing-credential")');
@@ -558,6 +677,35 @@ async function room({evaluate, until, visible, click, screenshot, findResult, en
   await evaluate('window.tryRoom("viewer")');
   await until(() => evaluate('!document.querySelector(".preflight")'),'viewer controls');
   assert.equal(await evaluate('document.querySelector(".plan, .inspector .controls")'),null);
+  await click('.zone-activity');
+  await click('.zone-filters [data-filter=active]');
+  await click('.related-readings .results button');
+  assert.equal(await evaluate('document.querySelector(".selectors select").value'), 'pendant');
+  assert.equal(await evaluate('document.querySelector(".inspector .controls")'), null);
+  await evaluate(`window.tryRoom("viewer", room => ({lights: room.lights.map(light => ({...light, zoneIds:[]}))}))`);
+  await click('.zone-activity');
+  await click('.related-readings .results button');
+  await until(() => evaluate('document.querySelector(".inspector").innerText.includes("No fixture is assigned")'), 'unassigned zone without a plan');
+  assert.match(await evaluate('document.querySelector(".inspector").innerText'), /Desk · on/);
+  await evaluate('window.tryRoom("viewer")');
+  await until(() => evaluate('document.querySelector(".inspector").innerText.includes("Open Lights in this zone")'), 'assignment arrived after choosing a zone');
+  await evaluate(`window.tryRoom("viewer", room => ({zones:Array.from({length:120}, (_,i) =>
+    ({...room.zones[i%2], id:"area-" + i, name:i === 1 ? "Entry".repeat(24) : "Room " + i}))}))`);
+  await click('.zone-activity');
+  await screenshot('zone-activity-long',800,560);
+  assert.equal(await evaluate(`(() => {
+    const dialog = document.querySelector('dialog');
+    return dialog.scrollHeight <= dialog.clientHeight + 1;
+  })()`), true, 'long lists scroll independently of the zone filter');
+  await evaluate('document.querySelector(".related-readings .results").scrollTop = 600');
+  await click('.zone-filters [data-filter=inactive]');
+  assert.equal(await evaluate('document.querySelector(".related-readings .results").scrollTop'), 0);
+  await click('.related-readings .results button');
+  await until(() => evaluate('document.querySelector(".inspector").innerText.includes("Entry".repeat(24))'), 'long zone name');
+  assert.equal(await evaluate(`(() => {
+    const inspector = document.querySelector('.inspector');
+    return inspector.scrollWidth <= inspector.clientWidth + 1;
+  })()`), true, 'the full zone name wraps in the inspector');
   console.log('Room plan, multi-zone demand, selected controls, elevation, feedback, disconnect and Viewer checks passed.');
   await evaluate('window.openOfflineRoom()');
   await visible('[data-action="select"]');
@@ -628,5 +776,11 @@ async function room({evaluate, until, visible, click, screenshot, findResult, en
   assert.equal(await mode(),'shadow');
   assert.equal(await evaluate('document.querySelector(".banner")'),null);
   console.log('Rejected pause, offline retry, failed refresh, stale stream and subsequent Shadow receipt passed.');
-  await require('./workspace.cjs')({evaluate, until, visible, click, screenshot});
+}
+
+async function workspace(probes) {
+  await mountRoomProbe(probes);
+  await probes.evaluate('window.openOfflineRoom()');
+  await probes.visible('[data-action="select"]');
+  await require('./workspace.cjs')(probes);
 }

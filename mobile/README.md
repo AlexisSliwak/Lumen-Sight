@@ -13,7 +13,9 @@ for sign-in, pairing and recovery.
 - Search properties by name or ID. On **Home**, open a warning under
   **Needs attention** or combine words from a name, ID, Home Assistant
   entity, zone or warning. Return to **Home** to keep searching the same
-  property. Viewers have read-only access.
+  property. Use **Pin to Home** on up to six lights, cameras, sections or
+  zones. Pins follow live readings until you leave the property or your
+  access changes. Viewers have read-only access.
 - Choose **Check readiness** as an Owner or Manager to review coordinator
   checks before activation and inspect affected devices.
 - See edge health, camera connection and calibration, the last reported
@@ -28,14 +30,18 @@ for sign-in, pairing and recovery.
   outside. Outside classification asks separately whether blind outdoor
   occupancy may activate that fixture; the default is off.
 - See confirmed or uncertain section counts and reconcile a count manually.
+  Return to unsent corrections with **Home → Count edits**. Editing a number
+  alone never sends it to the controller.
 - Capture a guided mapping pass with a paired local controller. Survey three
   real lens positions to align later passes and approve a preview before
   applying a reconstruction. Pause uploads independently of recording.
-  When several passes are saved, **Retry this pass** retries one finished
-  upload or requests its missing completion receipt.
+  **Paste three positions** prepares the coordinates in advance. Mark each
+  one at the measured position. **Retry this pass** resumes an upload.
+  **Check final result** retrieves a missing receipt after all frames arrive.
 - Review device storage in **Settings → Saved mapping passes**, including
-  while signed out. Search by coordinator, property ID or pass ID and filter
-  interrupted recordings. Account deletion preserves local passes and pairings.
+  while signed out. Search by coordinator, property ID, pass ID or date.
+  **This property only** matches both property ID and coordinator. Account
+  deletion preserves local passes and pairings.
 
 Lights are authored explicitly in the desktop workspace after
 **Lights → Choose Home Assistant lights** lists selectable Home Assistant entities from the

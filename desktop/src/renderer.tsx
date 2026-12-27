@@ -3,7 +3,7 @@ import {createRoot} from 'react-dom/client';
 import {
   Activity, ArrowRight, ArrowUpRight, BookOpen, Box, Building2, Camera, CheckCircle2,
   ChevronRight, ChevronsUpDown, CircleAlert, Cloud, Command, Cpu, Eye, Hammer, House, LayoutDashboard,
-  Lightbulb, LockKeyhole, Map, PanelLeft, Plus, Radio, RefreshCw, Search, Server, Settings2, ShieldCheck,
+  Lightbulb, LockKeyhole, Map, PanelLeft, Pin, Plus, Radio, RefreshCw, Search, Server, Settings2, ShieldCheck,
   UserRound, Users, X, type LucideIcon,
 } from 'lucide-react';
 import type {Action, HomeLiveConnectionState, RuntimeSnapshot, StudioSnapshot, StudioState, WorkspacePage} from './contracts';
@@ -11,7 +11,9 @@ import {liveGroups, matchWords} from '../../shared/live-status';
 import {occupancyCorrectionProblem} from '../../shared/occupancy';
 import {ApplicationPanel, StudioNotice, UpdateBanner, useSettings} from './application-panel';
 import {Atelier} from './atelier';
+import {categories, destinations, searchDestinations, type Category, type Destination} from './destinations';
 import {Dialog, FilterInput, message, ReviewForm, type Review} from './forms';
+import {allReadings, pinLimit, readingKey, scopeReadings, togglePin} from './pinned-readings';
 import {Room, type RoomSelection} from './room';
 import {Services, useServiceDesk} from './services-panel';
 import './room.css';
@@ -33,11 +35,17 @@ const icons = new globalThis.Map<string, LucideIcon>([
   ['pair', Radio], ['doctor', Activity], ['check', RefreshCw], ['install', Hammer], ['phone', Radio],
 ]);
 const pages = new Set(['overview','live','homes','lights','cameras','occupancy','edge','account','tools']);
-const inventories = new Set(['homes','lights','cameras','occupancy','sessions','phones','candidates','discover']);
+const inventories = new Set(['homes','lights','cameras','occupancy','identity','sessions','phones','candidates','discover']);
 const controller = nav('edge','Controller');
 const live = nav('live', 'Live status');
-const allReadings = {issues: false, query: ''};
-const allItems = {find: '', overridesOnly: false};
+const allItems = {find: '', limited: false};
+const listShortcuts = new globalThis.Map([
+  ['lights', {label:'Overrides only', empty:'No overrides in this list.', action:''}],
+  ['candidates', {label:'Not added', empty:'No more fixtures to add.', action:'add'}],
+  ['phones', {label:'Active only', empty:'No active phone sessions.', action:'revokePhone'}],
+  ['sessions', {label:'Other sign-ins', empty:'No other sign-ins.', action:'revokeSession'}],
+  ['identity', {label:'Owner only', empty:'You do not own any of these households.', action:'create'}],
+]);
 const accountPages = new Set(['device','deviceComplete','resetSession','register','restartEnrollment','identity','sessions','reviewDeletion','inviteOwner','acceptInvite',
   'exportAccount','revokeSession','deleteAccount','prepareReplacement','confirmReplacement','cancelReplacement','checkReplacement']);
 const revisionActions = new Set(['active','shadow','classify','assign','on','off','auto','cloud-on','cloud-off','remove',
@@ -66,6 +74,7 @@ function Welcome({page, act}: {page: WorkspacePage; act: Act}) {
     [editor, Box, 'Open model editor', 'Draw sections, surfaces and activation zones.'],
     [guide, BookOpen, 'Read the guide', 'Connect your first camera and light.']];
   const login = page.actions?.find(a => a.key === 'login');
+  const browser = page.actions?.find(a => a.key === 'device');
   const register = page.actions?.find(a => a.key === 'register');
   const change = page.actions?.find(a => a.key === 'server');
   return <section className="welcome content">
@@ -78,10 +87,17 @@ function Welcome({page, act}: {page: WorkspacePage; act: Act}) {
           <button className="primary" onClick={() => act(services)}><Server size={16}/> Set up locally</button>
           {change && <button className="ghost" onClick={() => act(change)}><Cloud size={16}/> Connect to server</button>}
         </div>
-        <div className="login-row">{login && <button className="plain" onClick={() => act(login)}>Sign in <ArrowRight size={14}/></button>}
-          {register && <><span>or</span><button className="plain" onClick={() => act(register)}>Create an account</button></>}
+        <div className="login-row">
+          {login && <button className="plain" onClick={() => act(login)}>Sign in</button>}
+          {browser && <button className="plain" data-action="device" onClick={() => act(browser)}>
+            {browser.label} <ArrowUpRight size={14}/>
+          </button>}
+          {register && <button className="plain" onClick={() => act(register)}>Create an account</button>}
         </div>
-        <div className="endpoint"><LockKeyhole size={13}/>{page.endpoint}</div>
+        <div className="endpoint">
+          {page.endpoint.startsWith('https://') ? <LockKeyhole size={13}/> : <Server size={13}/>}
+          {page.endpoint}
+        </div>
       </div>
       <Atelier open={() => act(study)}/>
     </div>
@@ -112,8 +128,18 @@ function LiveStatus({page, snapshot, connection, act, filters, change, openZone}
   page: WorkspacePage; snapshot: RuntimeSnapshot; connection: HomeLiveConnectionState; act: Act;
   filters: typeof allReadings; change: (filters: typeof allReadings) => void; openZone: (id: string) => void;
 }) {
-  const {issues, query} = filters;
-  const {count, rows} = useMemo(() => liveGroups(snapshot, issues, query), [snapshot, issues, query]);
+  const {issues, query, pinnedOnly, pins, returnTo} = filters;
+  const scope = useMemo(() => scopeReadings(snapshot, pins), [snapshot, pins]);
+  const {count, rows} = useMemo(() => liveGroups(scope.rows, issues, query,
+    pinnedOnly ? item => pins.has(readingKey(item)) : undefined), [scope, pins, pinnedOnly, issues, query]);
+  const origin = useRef<HTMLButtonElement>(null);
+  const search = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!returnTo) return;
+    // A resolved issue may have left the list while its details were open.
+    (origin.current ?? search.current?.querySelector('input'))?.focus();
+    change({...filters, returnTo:''});
+  }, []);
   const applied = snapshot.appliedLifecycle === undefined ? snapshot.home.appliedLifecycle : snapshot.appliedLifecycle;
   return <section className="content workspace live-status">
     <div className="row spread wrap">
@@ -127,31 +153,54 @@ function LiveStatus({page, snapshot, connection, act, filters, change, openZone}
       <p>Requested {snapshot.lifecycle} · Applied {applied ?? 'unconfirmed'}</p>
       <small>World {snapshot.worldRevision} · Configuration {snapshot.configRevision} · Event {snapshot.eventSequence}</small>
     </div>
-    <div className="row wrap">
+    <div className="row wrap" ref={search}>
       <FilterInput label="Filter readings" placeholder="Find a name, ID, state or issue" value={query}
         change={query => change({...filters, query})}/>
       <button className="ghost" title="Flagged readings across this property" aria-pressed={issues}
         onClick={() => change({...filters, issues:!issues})}>
-        {issues ? 'Show all' : 'Issues only'} · {count}
+        {issues ? pinnedOnly || query.trim() ? 'All states' : 'Show all' : 'Issues only'} · {count}
+      </button>
+      <button className="ghost" aria-label="Pinned only" aria-pressed={pinnedOnly} disabled={!pins.size}
+        title="Filter by the readings pinned in this property" onClick={() => change({...filters, pinnedOnly:!pinnedOnly})}>
+        <Pin size={14}/> Pinned only · {pins.size}
       </button>
     </div>
+    {pins.size > 0 && <div className="pin-note">
+      <small>{pins.size >= pinLimit ? 'Pin limit reached. Unpin a reading to add another. ' : ''}
+        Pins follow the readings until you leave this property.</small>
+      {!!scope.missing.size && <div className="row wrap">
+        <small className="amber" role="status">No longer reported</small>
+        {[...scope.missing].map(id => <button key={id} className="plain" aria-label={'Unpin ' + id}
+          onClick={() => change(togglePin(filters, id))}>{id} <X size={13}/></button>)}
+      </div>}
+    </div>}
     {!rows.length && <div className="row wrap">
-      <p role="status">{query.trim() ? 'No readings match these filters.' : 'No flagged readings in this snapshot.'}</p>
-      <button className="plain" onClick={() => change(allReadings)}>Clear filters</button>
+      <p role="status">{query.trim() || pinnedOnly ? 'No readings match these filters.' : 'No flagged readings in this snapshot.'}</p>
+      <button className="plain" onClick={() => change({...allReadings, pins})}>Clear filters</button>
     </div>}
     {rows.map(({title, columns, readings, detail}) => <section className="card readings" key={columns[0]}>
       <h2>{title}</h2>
       {detail ? <p>{detail}</p> : <table>
-        <thead><tr>{columns.map(column => <th key={column} scope="col">{column}</th>)}</tr></thead>
-        <tbody>{readings.map(({open, name, values, issue, entityId, zoneId}) => {
+        <thead><tr>{columns.map(column => <th key={column} scope="col">{column}</th>)}<th scope="col" className="pin-cell">Pin</th></tr></thead>
+        <tbody>{readings.map(item => {
+          const {open, name, values, issue, entityId, zoneId} = item;
           const id = entityId ?? open?.target ?? zoneId;
-          return <tr key={open?.target ?? zoneId}>
-            <th scope="row">{open || zoneId ? <button className="plain" aria-label={id && id !== name ? name + ' · ' + id : name}
-              onClick={() => open ? act(open) : zoneId && openZone(zoneId)}>
+          const label = id && id !== name ? name + ' · ' + id : name;
+          const key = readingKey(item);
+          const pinned = pins.has(key);
+          return <tr key={key}>
+            <th scope="row">{open || zoneId ? <button className="plain" aria-label={label}
+              ref={key === returnTo ? origin : undefined} onClick={() => {
+                change({...filters, returnTo:key});
+                if (open) act(open); else if (zoneId) openZone(zoneId);
+              }}>
               {name} <ChevronRight size={13}/></button> : name}
               {id && id !== name && <small>{id}</small>}
               {issue && !values.includes(issue) && <small className="amber">{issue}</small>}</th>
             {values.map((value, j) => <td key={columns[j+1]} className={value === issue ? 'amber' : undefined}>{value}</td>)}
+            <td className="pin-cell"><button className="icon" aria-pressed={pinned} aria-label={(pinned ? 'Unpin ' : 'Pin ') + label}
+              disabled={!pinned && pins.size >= pinLimit} title={pinned ? 'Unpin reading' : 'Pin reading'}
+              onClick={() => change(togglePin(filters, key))}><Pin size={16}/></button></td>
           </tr>;
         })}</tbody>
       </table>}
@@ -165,18 +214,20 @@ function Workspace({page, screen, act, snapshot, focused, showAll, filters, chan
   page: WorkspacePage; screen: string; act: Act; snapshot: RuntimeSnapshot | undefined;
 }) {
   // A link from Live status or a readiness check always reveals its exact target.
-  const {find, overridesOnly} = focused ? allItems : filters;
+  const {find, limited} = focused ? allItems : filters;
   const query = find.trim();
   // Filter the reviewed inventory, never a newer live snapshot with different controls.
-  const overrides = useMemo(() => screen === 'lights' ?
-    page.rows?.filter(row => row.overrideMode && row.overrideMode !== 'auto') ?? [] : [], [page.rows, screen]);
+  const shortcut = listShortcuts.get(screen);
+  const subset = useMemo(() => shortcut ? page.rows?.filter(row => shortcut.action
+    ? row.actions?.some(item => item.key === shortcut.action)
+    : row.overrideMode && row.overrideMode !== 'auto') ?? [] : [], [page.rows, shortcut]);
   const rows = useMemo(() => {
-    const items = overridesOnly ? overrides : page.rows ?? [];
+    const items = limited ? subset : page.rows ?? [];
     if (focused) return items.filter(row => row.id === focused);
     if (!query) return items;
     const matches = matchWords(query);
     return items.filter(row => matches([row.title, row.detail, row.id].join(' ')));
-  }, [page.rows, focused, query, overridesOnly, overrides]);
+  }, [page.rows, focused, query, limited, subset]);
   const owner = page.role === 'owner';
   const setup: Action = {key: 'setupEdge', label: 'Set up this computer', fields: [
     {key:'endpoint',label:'Local HTTPS address',initial:'https://127.0.0.1:7341'},
@@ -184,7 +235,7 @@ function Workspace({page, screen, act, snapshot, focused, showAll, filters, chan
       {initial:page.description.split('\n')[0] ?? ''} : {})},
   ]};
   const accountPage = screen === 'account' && !page.signedIn;
-  const empty = !rows.length && !focused && !query && !overridesOnly && ['homes','cameras','occupancy','lights'].includes(screen);
+  const empty = !rows.length && !focused && !query && !limited && ['homes','cameras','occupancy','lights'].includes(screen);
   const fallback = parentSection(screen) ??
     (page.home ? nav('overview','Overview') : page.signedIn ? nav('homes','Properties') : welcome);
   const refreshesCount = (screen === 'clear' || screen === 'reconcile') && page.actions?.some(a => a.key === 'occupancy');
@@ -236,19 +287,20 @@ function Workspace({page, screen, act, snapshot, focused, showAll, filters, chan
     {accountPage && <button className="plain" onClick={() => act(services)}>Manage hosting and services <ArrowRight size={16}/></button>}
     {focused && <div className="row wrap">
       <small>{rows.length ? 'Selected item' : 'This item is no longer listed.'}</small>
-      {(filters.find || filters.overridesOnly) && <button className="plain" onClick={showAll}>Return to filtered list</button>}
+      {(filters.find || filters.limited) && <button className="plain" onClick={showAll}>Return to filtered list</button>}
       <button className="plain" onClick={() => {change(allItems); showAll();}}>Show all</button>
       <Buttons act={act} items={[live]}/>
     </div>}
-    {!focused && inventories.has(screen) && (!!page.rows?.length || find || overridesOnly) && <div className="row wrap">
-      <FilterInput label="Filter list" value={find} change={find => change({...filters, find})} placeholder={`Filter ${page.title.toLowerCase()}`}/>
-      {screen === 'lights' && <button className="ghost" aria-pressed={overridesOnly} onClick={() => change({...filters, overridesOnly:!overridesOnly})}>
-        {overridesOnly ? 'Show all' : 'Overrides only'} · {overrides.length}
+    {!focused && inventories.has(screen) && (!!page.rows?.length || find || limited) && <div className="row wrap">
+      <FilterInput label="Filter list" value={find} change={find => change({...filters, find})}
+        placeholder={screen === 'identity' ? 'Filter households and properties' : `Filter ${page.title.toLowerCase()}`}/>
+      {shortcut && <button className="ghost" aria-pressed={limited} onClick={() => change({...filters, limited:!limited})}>
+        {limited ? 'Show all' : shortcut.label} · {subset.length}
       </button>}
       <small role="status">{rows.length} of {page.rows?.length ?? 0}</small>
     </div>}
-    {(query || overridesOnly) && !rows.length && <div className="row wrap">
-      <p role="status">{query ? 'No matching items.' : 'No overrides in this list.'}</p>
+    {(query || limited) && !rows.length && <div className="row wrap">
+      <p role="status">{query ? 'No matching items.' : shortcut?.empty}</p>
       <button className="plain" onClick={() => change(allItems)}>Clear filters</button>
     </div>}
     {rows.length > 0 && <div className="list">
@@ -269,54 +321,28 @@ function Workspace({page, screen, act, snapshot, focused, showAll, filters, chan
   </section>;
 }
 
-type ObjectLink = {kind: 'light' | 'zone' | 'camera' | 'section'; home: string; id: string};
-type Destination = {kind: 'view'; action: Action} | ObjectLink;
-type Result = {label: string; detail: string; iconKey: string; destination: Destination};
-
-function destinations(items: Action[], page?: WorkspacePage, snapshot?: RuntimeSnapshot): Result[] {
-  const list = items.map((action): Result => ({
-    label: action.label, detail: '', iconKey: action.key, destination: {kind: 'view', action},
-  }));
-  if (!page?.signedIn) return list;
-  if (!page.home) {
-    for (const row of page.rows ?? []) {
-      const action = row.actions?.find(a => a.key === 'select' && a.target);
-      if (action) list.push({label: row.title, detail: 'Property · ' + action.target, iconKey: 'homes', destination: {kind:'view', action}});
-    }
-    return list;
-  }
-  if (snapshot?.homeId !== page.home) return list;
-  const add = (kind: ObjectLink['kind'], home: string, id: string, label: string, iconKey: string, detail: string) => {
-    if (home === page.home) list.push({label, detail, iconKey, destination: {kind, home, id}});
-  };
-  for (const l of snapshot.lights) add('light', l.homeId, l.id, l.displayName, 'lights', 'Fixture · ' + l.entityId);
-  for (const z of snapshot.zones) add('zone', z.homeId, z.id, z.name, 'overview', 'Zone · ' + z.id);
-  for (const c of snapshot.cameras) add('camera', c.homeId, c.id, c.name, 'cameras', 'Camera · ' + c.id);
-  for (const s of snapshot.occupancy) add('section', s.homeId, s.sectionId, s.name, 'occupancy', 'Section · ' + s.sectionId);
-  return list;
-}
-
+const pageSize = 40;
 function CommandMenu({items, page, snapshot, close, go}: {
   items: Action[]; page: WorkspacePage | undefined; snapshot: RuntimeSnapshot | undefined;
   close: () => void; go: (destination: Destination) => void;
 }) {
   // Keep the keyboard selection stable across live updates. Recheck the target on navigation.
   const [list] = useState(() => destinations(items, page, snapshot));
+  const [category, choose] = useState<Category>('all');
+  const kinds = useMemo(() => new Set(list.map(item => item.category)), [list]);
   const [query, update] = useState('');
   const [index, select] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const selected = useRef<HTMLButtonElement>(null);
   useEffect(() => { input.current?.focus(); }, []);
-  useEffect(() => { selected.current?.scrollIntoView({block: 'nearest'}); }, [index, query]);
-  const matchesWords = matchWords(query);
-  const matches: Result[] = [];
-  for (const item of list) {
-    const id = item.destination.kind === 'view' ? '' : item.destination.id;
-    if (matchesWords(item.label + ' ' + item.detail + ' ' + id)) matches.push(item);
-    if (matches.length > 40) break;
+  useEffect(() => { selected.current?.scrollIntoView({block: 'nearest'}); }, [index, query, category]);
+  const matches = useMemo(() => searchDestinations(list, query, category), [list, query, category]);
+  const start = Math.floor(index / pageSize) * pageSize;
+  const end = Math.min(matches.length, start + pageSize);
+  function jump(next: number) {
+    select(Math.max(0, Math.min(matches.length - 1, next)));
+    input.current?.focus();
   }
-  const truncated = matches.length > 40;
-  if (truncated) matches.pop();
   return <Dialog title="Go to" close={close}>
     <div className="palette">
       <label className="search"><Search size={17}/><input ref={input} type="search" aria-label="Find a command or object"
@@ -329,21 +355,33 @@ function CommandMenu({items, page, snapshot, close, go}: {
           if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
             e.preventDefault();
             select(value => (value + (e.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length);
+          } else if (e.key === 'PageDown' || e.key === 'PageUp') {
+            e.preventDefault();
+            jump(index + (e.key === 'PageDown' ? pageSize : -pageSize));
           } else if (e.key === 'Enter' && matches[index]) {
             e.preventDefault();
             go(matches[index].destination);
           }
         }}/>
       </label>
+      {kinds.size > 1 && <div className="row wrap scope" role="group" aria-label="Search within">
+        {['all' as const, ...kinds].map(kind => <button key={kind} aria-label={categories[kind]} aria-pressed={kind === category}
+          onClick={() => {choose(kind); jump(0);}}>{categories[kind]}</button>)}
+      </div>}
       <div id="destinations" className="results" role="listbox" aria-label="Destinations">
-        {matches.map((item, i) => <button key={i} id={'destination-' + i} role="option" aria-selected={index === i}
-          ref={index === i ? selected : undefined} tabIndex={-1} className={index === i ? 'current' : ''}
+        {matches.slice(start, end).map((item, i) => <button key={start + i} id={'destination-' + (start + i)}
+          role="option" aria-selected={index === start + i} aria-setsize={matches.length} aria-posinset={start + i + 1}
+          ref={index === start + i ? selected : undefined} tabIndex={-1} className={index === start + i ? 'current' : ''}
           onClick={() => go(item.destination)}>{icon(item.iconKey)}
           <span>{item.label}{item.detail && <small>{item.detail}</small>}</span><ChevronRight size={14}/>
         </button>)}
       </div>
-      {!matches.length && <small role="status">No matches. Try a different name or ID.</small>}
-      {truncated && <small role="status">Showing the first 40 results. Type more to narrow the list.</small>}
+      {!matches.length && <small role="status">No matches{category !== 'all' && ' in ' + categories[category]}. Try a different name or ID.</small>}
+      {matches.length > pageSize && <div className="row spread wrap pages">
+        <button disabled={!start} onClick={() => jump(start - pageSize)} title="Page Up">Previous</button>
+        <small role="status">{start + 1}–{end} of {matches.length}</small>
+        <button disabled={end >= matches.length} onClick={() => jump(end)} title="Page Down">Next</button>
+      </div>}
     </div>
   </Dialog>;
 }
@@ -397,12 +435,13 @@ function App() {
         fail('This item changed. Refresh the property and search again.');
         view.current?.scrollTo({top:0});
       };
-      if (!signed || !home || home !== destination.home || home !== snapshot?.homeId) return stale();
+      if (!signed || !home || home !== destination.home || home !== snapshot?.homeId || home !== snapshot.home.id) return stale();
       if (kind === 'camera' || kind === 'section') {
         return act({key:kind === 'camera' ? 'cameras' : 'occupancy', label:'Open search result', target:id});
       }
       const fixture = snapshot.lights.find(l => l.homeId === home && (kind === 'light' ? l.id === id : l.zoneIds.includes(id)));
-      if (kind === 'light' ? !fixture : !snapshot.zones.some(z => z.homeId === home && z.id === id)) return stale();
+      if (kind === 'light' ? !fixture || (destination.entity !== undefined && fixture.entityId !== destination.entity)
+        : !snapshot.zones.some(z => z.homeId === home && z.id === id)) return stale();
       selectObject({fixture:fixture?.id ?? null, zone:kind === 'zone' ? id : ''});
     }
     fail(''); inform(''); offerRetry(undefined);
@@ -542,7 +581,8 @@ function App() {
       const request = async (name: string, scope: string, selected = '', input: Record<string,string> = {}) => {
         const result = await window.lumen.request({key:name, home:scope, target:selected, fields:input});
         if (scope && current.current !== scope) return undefined;
-        if (result.page.home !== current.current || result.page.signedIn !== signed || result.page.endpoint !== page?.endpoint) {
+        if (result.page.home !== current.current || result.page.signedIn !== signed || result.page.endpoint !== page?.endpoint ||
+            result.page.role !== page?.role) {
           filterList({});
           filterLive(allReadings);
           selectObject(undefined);
@@ -678,7 +718,16 @@ function App() {
   const navItems = signed ? rooms.map(item => item.key === 'edge' ? controller : item) : [welcome];
   const utilities = [services, editor, study, guide];
   const footer = [tools, account];
-  const sidebar = [...navItems,...utilities,...footer];
+  const commands = [...navItems,...utilities,...footer];
+  if (signed) {
+    commands.push(nav('identity', 'Account details'), nav('sessions', 'Active sessions'));
+    if (home && owner && snapshot?.home.role === 'owner') commands.push(nav('phones', 'Paired phones'));
+  } else {
+    // Only include account forms. Selecting a result must never submit it or start approval.
+    for (const action of page?.actions ?? []) {
+      if (action.fields?.length && ['login','register','verify','server'].includes(action.key)) commands.push(action);
+    }
+  }
   const currentSection = parentSection(screen)?.key ?? screen;
   const shortcuts = (items: Action[]) => items.map(a => <button className="nav-item" title={a.label}
     aria-label={a.label} key={a.key} aria-current={currentSection === a.key ? 'page' : undefined}
@@ -754,7 +803,7 @@ function App() {
     {screen !== 'tools' && !review && <StudioNotice settings={settings.state} snapshot={snapshot} connection={connection}/>}
     {review && <ReviewForm review={review} owner={owner} error={error} busy={busy}
       close={() => {if (!busy) {ask(undefined); fail('');}}} submit={fields => void run(review.action,fields)}/>}
-    {palette && <CommandMenu key={home} items={sidebar} page={page} snapshot={snapshot} go={navigate} close={() => search(false)}/>}
+    {palette && <CommandMenu key={home} items={commands} page={page} snapshot={snapshot} go={navigate} close={() => search(false)}/>}
   </div>;
 }
 

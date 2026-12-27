@@ -40,9 +40,10 @@ export function useZoneGroups(runtime: Runtime | null): ZoneGroups {
   }, [reports, lights]);
 }
 
-export function ZoneActivity({groups, view, change, open, stale}: {
+export function ZoneActivity({groups, view, change, open, stale, renderPin}: {
   groups: ZoneGroups; view: HomeView; change: (view: HomeView) => void;
   open: (id: string) => void; stale: boolean;
+  renderPin: (id: string, name: string) => React.ReactNode;
 }) {
   const activeOnly = view.zones === 'active';
   const query = view.term.trim();
@@ -87,7 +88,10 @@ export function ZoneActivity({groups, view, change, open, stale}: {
       {!groups.size ? 'No zones in this snapshot.' : query ? 'No matching zones.' : 'No zones reported active.'}
     </Text>}
     renderItem={({item: {zone, id, lights}}) => <View style={styles.card}>
-      <Text style={styles.label} accessibilityRole="header">{zoneLabel(zone)}</Text>
+      <View style={styles.row}>
+        <Text style={[styles.label, styles.reading]} accessibilityRole="header">{zoneLabel(zone)}</Text>
+        <View>{renderPin(id, zoneName(zone))}</View>
+      </View>
       {lights.length ? <Button title={`View ${lights.length} linked ${lights.length === 1 ? 'light' : 'lights'}`}
         accessibilityLabel={'View lights for ' + zoneName(zone)} tone="quiet" onPress={() => open(id)}/> :
         <Text style={styles.note}>No lights linked by ID in this snapshot.</Text>}

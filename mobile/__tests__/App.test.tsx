@@ -926,6 +926,311 @@ test('a Viewer can inspect an unreported zone by linked light without gaining co
   } finally { await act(async () => { renderer.unmount(); }); }
 });
 
+test('Home pins follow live readings by kind and ID, show missing items and never send a command', async () => {
+  const {renderer, runtime, light, room, press, tab, text, write, saved} = await propertyFixture();
+  const camera: Runtime['cameras'][number] = {
+    id:'lamp',name:'Desk lamp',state:'online',calibrated:true,eyeCalibrated:true,
+    observedAt:Date.now(),cloudEnabled:false,cloudActive:null,
+  };
+  const report = {...runtime, eventSequence:2, cameras:[camera], sections:[{...room, id:'lamp'}],
+    lights:[{...light,id:'other',entity:'light.other',connected:false},light]};
+  const stream = jest.mocked(watch).mock.lastCall;
+  const before = new Map(saved);
+  try {
+    await act(async () => { stream?.[2](report); stream?.[3]('Live'); });
+    await tab('Lights');
+    await press('Pin to Home · Light · Desk lamp · light.desk');
+    await tab('Cameras');
+    await press('Pin to Home · Camera · Desk lamp · lamp');
+    await tab('People');
+    await press('Pin to Home · Section · Study · lamp');
+    await tab('Home');
+    expect(text()).toContain('Pinned · 3 of 6');
+    expect(text()).toContain('Reported off · Desired off');
+    expect(text()).toContain('Last report online');
+    expect(text()).toContain('2 counted');
+    await act(async () => {
+      stream?.[2]({...report,eventSequence:3,lights:[{...light,name:'Reading light',reported:'on',desiredOn:true}],
+        sections:[{...room, id:'lamp', count:4, uncertainCount:1}], cameras:[]});
+      stream?.[3]('Live updates paused');
+    });
+    expect(text()).toContain('Last known readings');
+    expect(text()).toContain('Reading light');
+    expect(text()).toContain('Reported on · Desired on');
+    expect(text()).toContain('4 counted · 1 uncertain');
+    expect(text()).toContain('Camera · lamp');
+    expect(text()).toContain('No longer in this snapshot');
+    expect(text()).not.toMatch(/Desk lamp|Last report online/);
+    await press('Unpin · Camera · lamp');
+    expect(text()).toContain('Pinned · 2 of 6');
+    await act(async () => {
+      renderer.root.findByProps({accessibilityLabel:'Search this property'}).props.onChangeText('not-present');
+    });
+    expect(text()).not.toContain('Pinned ·');
+    await press('Clear search');
+    await press('Unpin · Section · Study · lamp');
+    await act(async () => { stream?.[2]({...report,eventSequence:4}); });
+    await press('Light · Desk lamp · light.desk\nReported off · Desired off · Auto');
+    expect(text().indexOf('light.desk')).toBeLessThan(text().indexOf('light.other'));
+    await press('Unpin · Light · Desk lamp · light.desk');
+    await tab('Home');
+    expect(text()).not.toContain('Pinned ·');
+    expect(saved).toEqual(before);
+    expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('a light pin stays with its original entity when a live update rebinds the fixture ID', async () => {
+  const {renderer, runtime, light, press, tab, text, write} = await propertyFixture();
+  const stream = jest.mocked(watch).mock.lastCall;
+  const replacement = {...light,name:'Spare lamp',entity:'light.spare'};
+  const button = (accessibilityLabel:string) =>
+    renderer.root.findByProps({accessibilityRole:'button',accessibilityLabel});
+  try {
+    await tab('Lights');
+    const oldPin = button('Pin to Home · Light · Desk lamp · light.desk').props.onPress;
+    await press('Pin to Home · Light · Desk lamp · light.desk');
+    await tab('Home');
+    const oldPress = button('Light · Desk lamp · light.desk\nReported off · Desired off · Auto').props.onPress;
+    await act(async () => {
+      stream?.[2]({...runtime,eventSequence:2,lights:[replacement]});
+      oldPress();
+    });
+    expect(text()).toContain('Light · lamp · light.desk\nNo longer in this snapshot');
+    expect(text()).not.toContain('Spare lamp');
+    await tab('Lights');
+    const pin = button('Pin to Home · Light · Spare lamp · light.spare').props.onPress;
+    await act(async () => { pin(); pin(); });
+    await tab('Home');
+    expect(text()).toContain('Pinned · 2 of 6');
+    await press('Unpin · Light · lamp · light.desk');
+    await act(async () => { oldPin(); });
+    expect(text()).toContain('Pinned · 1 of 6');
+    expect(text()).not.toContain('light.desk');
+    await press('Light · Spare lamp · light.spare\nReported off · Desired off · Auto');
+    const other = {...light,id:'other',entity:'light.other',connected:false};
+    await act(async () => { stream?.[2]({...runtime,eventSequence:3,lights:[other,replacement]}); });
+    expect(text().indexOf('light.spare')).toBeLessThan(text().indexOf('light.other'));
+    await act(async () => { stream?.[2]({...runtime,eventSequence:4,lights:[other,light]}); });
+    expect(text().indexOf('light.other')).toBeLessThan(text().indexOf('light.desk'));
+    await tab('Home');
+    await press('Unpin · Light · lamp · light.spare');
+    expect(text()).not.toContain('Pinned ·');
+    expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('Viewer pins are bounded, removable and scoped to the current property visit and access', async () => {
+  const {controller:c,renderer, runtime, light, press, tab, text, write} = await propertyFixture();
+  const viewer: Home = {id:'a',name:'Main house',role:'viewer',lifecycle:'shadow',edgeOnline:true};
+  const lights = Array.from({length:7},(_,n) => ({...light,id:String(n),name:'Ceiling',entity:'light.'+n}));
+  const data = {...runtime,home:viewer,lights};
+  const pin = (n:number) => 'Pin to Home · Light · Ceiling · light.' + n;
+  jest.mocked(c.api.runtime).mockResolvedValue(data);
+  try {
+    await act(async () => { await c.select(viewer); });
+    await tab('Lights');
+    expect(text()).not.toContain('Force On');
+    for (let i=0;i<6;i++) await press(pin(i));
+    expect(renderer.root.findByProps({accessibilityLabel:'Home pins full · Light · Ceiling · light.6',
+      accessibilityRole:'button'}).props.disabled).toBe(true);
+    const stream = jest.mocked(watch).mock.lastCall;
+    await act(async () => {
+      stream?.[2]({...data,eventSequence:2,lights:lights.map(item => item.id === '3' ? {...item,entity:undefined} : item)});
+    });
+    expect(renderer.root.findByProps({accessibilityLabel:'Home pins full · Light · Ceiling · 3',
+      accessibilityRole:'button'}).props.disabled).toBe(true);
+    await tab('Home');
+    expect(text()).toContain('Pinned · 6 of 6');
+    expect(text()).toContain('Light · 3 · light.3\nNo longer in this snapshot');
+    await act(async () => { stream?.[2]({...data,eventSequence:3}); });
+    expect(text()).not.toContain('No longer in this snapshot');
+    await press('Unpin · Light · Ceiling · light.3');
+    await tab('Lights');
+    await press(pin(6));
+    await press('Settings');
+    await press('Done · Close settings');
+    await tab('Home');
+    expect(text()).toContain('Pinned · 6 of 6');
+    expect(text()).toContain('light.6');
+    await act(async () => { await c.select(null); await c.select(viewer); });
+    expect(text()).not.toContain('Pinned ·');
+    await tab('Lights');
+    await press(pin(0));
+    await tab('Home');
+    await act(async () => { jest.mocked(watch).mock.lastCall?.[2]({...data,home:{...viewer,role:'manager'}}); });
+    expect(text()).not.toContain('Pinned ·');
+    expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('a pinned zone follows exact assignments, distinguishes a missing report and opens its own linked lights', async () => {
+  const {renderer, press, text, write} = await propertyFixture();
+  const light = {mode:'auto',connected:true,desired_on:false,reported:'off',inferred_occupancy_eligible:false};
+  const zone = {id:'area',name:'Reading',transition:'on',reasons:['direct_visibility']};
+  const second = {id:'other',name:'Reading',transition:'off'};
+  const report = (event_sequence:number, zones:unknown[], remove = false) => act(async () => {
+    const runtime = parseRuntime(runtimeWire({home_id:'a',world_revision:2,config_revision:7,event_sequence,zones,
+      edge:{online:true,state:'online',lease_expires_at:Date.now()+60_000},
+      lights:[{...light,id:'one',name:'Lamp A',zone_ids:remove ? [] : ['area']},
+        {...light,id:'two',name:'Lamp B',zone_ids:['other']}] }));
+    jest.mocked(watch).mock.lastCall?.[2](runtime);
+  });
+  try {
+    await report(2,[zone,second]);
+    await press('Zone activity');
+    await press('Pin to Home · Zone · Reading · area');
+    await press('Back to overview');
+    await press('Zone · Reading · area · On · direct visibility');
+    expect(text()).toContain('Lamp A');
+    expect(text()).not.toContain('Lamp B');
+    await press('Back to overview');
+    await report(3,[second]);
+    expect(text()).toContain('Zone · area · No reading');
+    expect(text()).not.toContain('No longer in this snapshot');
+    await report(4,[second],true);
+    expect(text()).toContain('No longer in this snapshot');
+    await press('Unpin · Zone · area');
+    expect(text()).not.toContain('Pinned ·');
+    expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('count edits survive other tabs and Settings, track live counts offscreen and end with the property visit', async () => {
+  const {controller:c,renderer,runtime,room,tab,press,text,write} = await propertyFixture();
+  const field = () => renderer.root.findByProps({accessibilityLabel:'Correct count for Study'});
+  const other = {...room, id:'room-b',name:'Library',count:6};
+  const stream = jest.mocked(watch).mock.lastCall;
+  try {
+    await act(async () => { stream?.[2]({...runtime, eventSequence:2, sections:[room,other]}); });
+    await tab('People');
+    await act(async () => { field().props.onChangeText('7'); });
+    await tab('Lights');
+    await tab('People');
+    expect(field().props.value).toBe('7');
+    await press('Settings');
+    await press('Done · Close settings');
+    expect(field().props.value).toBe('7');
+    await tab('Home');
+    await press('Count edits · 1');
+    expect(text()).not.toContain('Library');
+    expect(field().props.value).toBe('7');
+    await press('Show all');
+    expect(text()).toContain('Library');
+    await tab('Cameras');
+    for (const count of [7,8]) await act(async () => {
+      stream?.[2]({...runtime,eventSequence:count, sections:[{...room,count},other]});
+    });
+    await tab('People');
+    expect(field().props.value).toBe('8');
+    await press('Add one to Study');
+    await tab('Home');
+    expect(text()).toContain('Count edits · 1');
+    await act(async () => {
+      await c.select(null);
+      await c.select({id:'a',name:'Main house',role:'owner',lifecycle:'shadow',edgeOnline:true});
+    });
+    await tab('People');
+    expect(field().props.value).toBe('2');
+    expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('edited-only count entry can pass through the reported value without dropping focus', async () => {
+  const {renderer,tab,press,text,write,runtime,room} = await propertyFixture();
+  const field = () => renderer.root.findByProps({accessibilityLabel:'Correct count for Study'});
+  try {
+    await tab('People');
+    await act(async () => { field().props.onChangeText('7'); });
+    await tab('Home');
+    await press('Count edits · 1');
+    const original = field();
+    await act(async () => { original.props.onFocus?.(); });
+    await act(async () => { field().props.onChangeText('2'); });
+    expect(field()).toBe(original);
+    await act(async () => { field().props.onChangeText('25'); });
+    expect(field().props.value).toBe('25');
+    await act(async () => { field().props.onChangeText('2'); });
+    await act(async () => { field().props.onBlur(); });
+    expect(text()).toContain('No remaining count edits');
+    await press('Show all');
+    await press('Add one to Study');
+    await press('Show edited only');
+    await act(async () => { field().props.onFocus(); });
+    await press('Reset Study to reported count');
+    expect(text()).toContain('No remaining count edits');
+    await press('Show all');
+    await press('Add one to Study');
+    await press('Show edited only');
+    await act(async () => { field().props.onFocus(); });
+    await act(async () => { field().props.onChangeText('2'); });
+    const stream = jest.mocked(watch).mock.lastCall;
+    await act(async () => { stream?.[2]({...runtime,eventSequence:2,sections:[{...room,coverage:'covered'}]}); });
+    expect(text()).toContain('No remaining count edits');
+    expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('a removed section or a change of access retires count edits and pins cannot return after sign-out', async () => {
+  const {controller:c, runtime, room, tab, renderer, press, text, write} = await propertyFixture();
+  const owner: Home = {id:'a', name:'Main house', role:'owner', lifecycle:'shadow', edgeOnline:true};
+  const stream = jest.mocked(watch).mock.lastCall;
+  const input = () => renderer.root.findByProps({accessibilityLabel:'Correct count for Study'});
+  jest.spyOn(c.api,'logout').mockResolvedValue(true);
+  try {
+    await tab('People');
+    await press('Add one to Study');
+    await press('Show edited only');
+    await act(async () => { input().props.onFocus(); });
+    await act(async () => { stream?.[2]({...runtime,eventSequence:2,sections:[]}); });
+    await act(async () => { stream?.[2]({...runtime,eventSequence:3}); });
+    expect(text()).toContain('No remaining count edits');
+    await press('Show all');
+    expect(input().props.value).toBe(String(room.count));
+    await press('Add one to Study');
+    await tab('Home');
+    await press('Count edits · 1');
+    await act(async () => { stream?.[2]({...runtime,eventSequence:4,home:{...owner,role:'viewer'}}); });
+    expect(text()).toContain('Study');
+    expect(text()).not.toMatch(/Show edited|Edited only|Reconcile Study/);
+    await act(async () => { stream?.[2]({...runtime,eventSequence:5,home:owner}); });
+    expect(input().props.value).toBe(String(room.count));
+    await press('Add one to Study');
+    await press('Pin to Home · Section · Study · room');
+    await tab('Home');
+    expect(text()).toContain('Count edits · 1');
+    expect(text()).toContain('Pinned · 1 of 6');
+    await act(async () => { await c.logout(); await c.login('other','password'); await c.select(owner); });
+    expect(text()).not.toMatch(/Count edits|Pinned ·/);
+    expect(write).not.toHaveBeenCalled();
+  } finally { await act(async () => { renderer.unmount(); }); }
+});
+
+test('a live count change before a delayed receipt cannot leave a stale queued edit when refresh fails', async () => {
+  const {controller:c, runtime, room, tab, renderer, press, text, write} = await propertyFixture();
+  const receipt = deferred<Record<string,unknown>>();
+  const dialog = jest.spyOn(Alert,'alert').mockImplementation((_title,_detail,buttons) => buttons?.[1]?.onPress?.());
+  write.mockReturnValueOnce(receipt.promise);
+  jest.mocked(c.api.runtime).mockRejectedValueOnce(new Error('offline'));
+  try {
+    await tab('People');
+    await press('Add one to Study');
+    await press('Reconcile Study');
+    expect(write).toHaveBeenCalledTimes(1);
+    await tab('Lights');
+    await act(async () => {
+      jest.mocked(watch).mock.lastCall?.[2]({...runtime,eventSequence:2,sections:[{...room,count:4}]});
+      receipt.resolve({});
+    });
+    await tab('People');
+    expect(text()).toContain('Queued correction for Study to 3');
+    expect(text()).toContain('Refresh property state');
+    expect(renderer.root.findByProps({accessibilityLabel:'Correct count for Study'}).props.value).toBe('4');
+    expect(text()).not.toContain('Show edited only');
+    expect(write).toHaveBeenCalledTimes(1);
+  } finally { dialog.mockRestore(); await act(async () => { renderer.unmount(); }); }
+});
+
 test('override shortcut isolates explicit and external overrides and follows live changes', async () => {
   const {renderer, runtime, light, press, tab, text, write} = await propertyFixture();
   const lights = (['auto','forced_on','forced_off','external_override','auto'] as const).map((mode,index) => ({
@@ -1678,6 +1983,96 @@ test('a blocked transfer goes straight to the right household and duplicate sess
     expect(invite).not.toHaveBeenCalled();
     await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
     expect(invite).toHaveBeenCalledWith('family','next@example.test',expect.anything());
+  } finally { dialog.mockRestore(); await act(async () => { renderer.unmount(); }); }
+});
+
+test('household lookup identifies a similarly named property before an Owner handoff and never narrows deletion review', async () => {
+  const {controller:c, renderer, press, text} = await settingsFixture();
+  const date = '2026-12-12T00:00:00.000Z';
+  const account: AccountOverview = {
+    id:'user', email:'owner@example.test', createdAt:date, review:'not-for-display',
+    sessions:[{id:'this-phone', current:true, client:'mobile', createdAt:date, expiresAt:date}],
+    households:[
+      {id:'north', name:'Family', role:'owner', outcome:'release',
+        properties:[{id:'camden',name:'Cabin',paired:true}]},
+      {id:'south', name:'Family', role:'owner', outcome:'remove',
+        properties:[{id:'portland',name:'Cabin',paired:false},{id:'unit',name:'Annex',paired:false}]},
+      {id:'work', name:'Studio', role:'manager', outcome:'leave', properties:[]},
+    ],
+  };
+  jest.spyOn(c.api,'login').mockResolvedValue(null);
+  jest.spyOn(c.api,'homes').mockResolvedValue([]);
+  jest.spyOn(c.api,'account').mockResolvedValue(account);
+  const invite = jest.spyOn(c.api,'inviteOwner').mockResolvedValue('single-use-code');
+  const dialog = jest.spyOn(Alert,'alert').mockImplementation(() => {});
+  const search = async (term:string) => act(async () => {
+    renderer.root.findByProps({accessibilityLabel:'Search households'}).props.onChangeText(term);
+  });
+  try {
+    await act(async () => { await c.login('user','test'); });
+    await press('Settings');
+    await press('Load account details');
+    await press('Show properties for Family · north');
+    expect(text()).toContain('Cabin · camden · controller paired');
+    await search('MANAGER');
+    expect(text()).toContain('Studio');
+    expect(text()).not.toContain('Invite Owner');
+    await search('absent');
+    expect(text()).toContain('No matching households');
+    await press('Clear search');
+    await search('  PORTLAND  OWNER cabin ');
+    expect(text()).toContain('1 of 3 households');
+    expect(text()).toContain('Cabin · portland · no controller paired');
+    expect(text()).not.toMatch(/camden|north|not-for-display/);
+    await press('Review account deletion');
+    expect(text()).toContain('Release each paired controller');
+    expect(text()).toContain('Family · north');
+    expect(text()).toContain('Family · south');
+    expect(text()).not.toContain('Delete account permanently');
+    await press('Back to account');
+    await search('Cabin PORTLAND');
+    await press('Invite Owner to Family · south');
+    expect(text()).toContain('Annex');
+    expect(text()).not.toContain('camden');
+    await act(async () => { renderer.root.findByProps({accessibilityLabel:'New Owner email'}).props.onChangeText('next@example.test'); });
+    await press('Create Owner invitation');
+    expect(dialog.mock.lastCall?.[1]).toContain('Family · south');
+    expect(dialog.mock.lastCall?.[1]).toContain('2 properties');
+    expect(invite).not.toHaveBeenCalled();
+    await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(invite).toHaveBeenCalledWith('south','next@example.test',expect.anything());
+  } finally { dialog.mockRestore(); await act(async () => { renderer.unmount(); }); }
+});
+
+test.each(['recipient', 'household', 'panel'])('changing the %s cancels an open Owner invitation review', async change => {
+  const {controller:c, renderer, press} = await settingsFixture();
+  const date = '2026-12-12T00:00:00.000Z';
+  jest.spyOn(c.api,'login').mockResolvedValue(null);
+  jest.spyOn(c.api,'homes').mockResolvedValue([]);
+  jest.spyOn(c.api,'account').mockResolvedValue({
+    id:'user', email:'owner@example.test', createdAt:date, review:'not-for-display',
+    sessions:[{id:'this-phone', current:true, client:'mobile', createdAt:date, expiresAt:date}],
+    households:['north','south'].map(id => ({id,name:'Family',role:'owner',outcome:'remove',properties:[]})),
+  });
+  const invite = jest.spyOn(c.api,'inviteOwner').mockResolvedValue('single-use-code');
+  const dialog = jest.spyOn(Alert,'alert').mockImplementation(() => {});
+  const type = (email:string) => act(async () => {
+    renderer.root.findByProps({accessibilityLabel:'New Owner email'}).props.onChangeText(email);
+  });
+  try {
+    await act(async () => { await c.login('user','test'); });
+    await press('Settings');
+    await press('Load account details');
+    await press('Invite Owner to Family · north');
+    await type('first@example.test');
+    await press('Create Owner invitation');
+    if (change === 'recipient') await type('second@example.test');
+    else if (change === 'household') {
+      await press('Back to account');
+      await press('Invite Owner to Family · south');
+    } else await press('Done · Close settings');
+    await act(async () => { dialog.mock.lastCall?.[2]?.[1]?.onPress?.(); });
+    expect(invite).not.toHaveBeenCalled();
   } finally { dialog.mockRestore(); await act(async () => { renderer.unmount(); }); }
 });
 

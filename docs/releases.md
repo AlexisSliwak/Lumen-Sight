@@ -69,6 +69,13 @@ return. A notice appears outside settings even when signed out. Choose
 **View update** or dismiss that version until the next launch. Muting
 **Software updates** or **New versions** leaves manual checks available.
 
+In Studio, **Application → Update activity** shows up to six recent checks
+and downloads for this window, including stopped and failed attempts.
+**Use in support template** copies the outcomes, channels and versions
+into a local draft for your Owner. Review the draft before sharing it.
+**Clear activity** leaves the selected channel, update permissions, active
+transfers and verified installers intact.
+
 1. In Studio **Application** or phone **Settings**, check the running version
    and read **What’s new** offline. Choose **Stable** or **Nightly**.
    **Switch pending** means the original build is still running.

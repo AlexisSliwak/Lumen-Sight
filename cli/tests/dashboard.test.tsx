@@ -1171,6 +1171,156 @@ test('viewers can inspect a zone, section, camera and fixture without changing p
   assert.deepEqual(actions, ['stream:home-1']);
 });
 
+test('a watchlist keeps readings in pin order through recovery, filtering and live changes', async context => {
+  const viewer = {...mainHome, role: 'viewer'} as const;
+  const {press, frame, actions, reads, stream, control} = await managedDashboard([viewer]);
+  const base = linkedReadings(viewer);
+  control.homeStatus = async id => {
+    reads.push('status:' + id);
+    return base;
+  };
+  await press('\r', 'i', 'p');
+  assert.match(frame(), /P unpin.*W watchlist/);
+  await press('v', '\r', 'P');
+  assert.match(frame(), /P unpin/);
+  await press('\r', 'v', '\u001B[F', 'p', '/', 'section-hall uncertain', '\r', 'p', 'w');
+  assert.match(frame(), /4\/4 · Watchlist/);
+  assert.match(frame(), /Back door.*Kitchen.*Breakfast table.*Hall/s);
+  assert.match(frame(), /› .*Hall/);
+  assert.doesNotMatch(frame(), /Force on|O reconcile/);
+  await press('/', 'light.kitchen', '\r', '\r', '0', 'u', 'y');
+  assert.match(frame(), /light-1 · light.kitchen/);
+  assert.doesNotMatch(frame(), /Enter confirm|Force off/);
+  stream().onState?.('reconnecting');
+  await context.waitFor(() => assert.match(frame(), /Last known.*reconnecting/));
+  stream().onSnapshot({...base, eventSequence: 4, lights: base.lights.toReversed().map(light => ({
+    ...light, reportedState: 'on', overrideMode: 'auto',
+  }))});
+  stream().onState?.('live');
+  await context.waitFor(() => assert.match(frame(), /reported on.*desired on.*auto/));
+  await press('\r');
+  assert.match(frame(), /2\/4 · Watchlist/);
+  assert.match(frame(), /Back door.*› .*Kitchen.*Breakfast table.*Hall/s);
+  assert.doesNotMatch(frame(), /Last known|light.north|Mismatch|forced on/);
+  await press('p');
+  assert.match(frame(), /2\/3 · Watchlist/);
+  assert.match(frame(), /› .*Breakfast table/);
+  assert.doesNotMatch(frame(), /Kitchen/);
+  await press('w');
+  assert.match(frame(), /All readings/);
+  assert.match(frame(), /3 pinned/);
+  assert.match(frame(), /› ★ Zone · Breakfast table/);
+  await press('?');
+  assert.match(frame(), /P pin or unpin · W watchlist/);
+  assert.match(frame(), /Pins clear when you leave this property/);
+  assert.deepEqual(actions, ['stream:home-1']);
+  assert.deepEqual(reads, ['list', 'select:home-1', 'status:home-1']);
+});
+
+test('missing pins retain identity without old telemetry or controls for a replacement fixture', async context => {
+  const {press, frame, actions, stream, control} = await managedDashboard();
+  const base = linkedReadings();
+  control.homeStatus = async () => base;
+  await press('\r', 'v', 'p', 'w', '\r');
+  assert.match(frame(), /light-1 · light.kitchen/);
+  stream().onSnapshot({...base, eventSequence: 5, lights: base.lights.map(light => ({
+    ...light, entityId: 'light.replacement_' + light.id, displayName: 'Replacement',
+  }))});
+  await context.waitFor(() => assert.match(frame(), /no longer available/i));
+  await press('1', '0', 'u', 'y');
+  assert.match(frame(), /light-1 · light.kitchen/);
+  assert.doesNotMatch(frame(), /Replacement|reported off|manual override|Force on|Resume Auto|Enter confirm/);
+  await press('\r');
+  assert.match(frame(), /1\/1 · Watchlist/);
+  assert.match(frame(), /No reading.*Kitchen/);
+  assert.doesNotMatch(frame(), /Replacement|reported off|forced on/);
+  stream().onSnapshot({...base, eventSequence: 4});
+  await press('r');
+  assert.match(frame(), /No reading.*Kitchen/);
+  stream().onSnapshot({...base, eventSequence: 6});
+  await context.waitFor(() => assert.match(frame(), /Mismatch.*Kitchen.*reported off/));
+  stream().onSnapshot({...base, eventSequence: 7, lights: []});
+  await context.waitFor(() => assert.match(frame(), /No reading.*Kitchen/));
+  await press('p');
+  assert.match(frame(), /No pins/);
+  assert.doesNotMatch(frame(), /Kitchen/);
+  assert.deepEqual(actions, ['stream:home-1']);
+});
+
+test('pin shortcuts respect search, paste, confirmation and failed follow-up reads', async context => {
+  const {press, frame, actions, stream, control, stops} = await managedDashboard();
+  const base = linkedReadings();
+  control.homeStatus = async () => base;
+  await press('\r', 'v', '/', 'p', 'w');
+  assert.match(frame(), /Search readings \/pw/);
+  await press('\u001B');
+  await context.waitFor(() => assert.doesNotMatch(frame(), /Search readings/));
+  await press('\u0010', '\u001B[200~pw\u001B[201~', 'w');
+  assert.match(frame(), /No pins/);
+  await press('w', 'v', 'p', 'w', '\r', 'u', 'p', 'w');
+  assert.match(frame(), /Resume Auto.*Kitchen/);
+  control.homeStatus = async () => {
+    if (actions.length > 1) throw new Error('Connection lost');
+    return base;
+  };
+  await press('y');
+  assert.match(frame(), /Resume Auto requested.*Refresh failed.*Connection lost/s);
+  await press('\r', 'w', 'w');
+  assert.match(frame(), /1\/1 · Watchlist/);
+  assert.match(frame(), /Last known/);
+  assert.match(frame(), /Resume Auto requested/);
+  control.homeStatus = async () => ({...base, lights: base.lights.map(light => ({...light, overrideMode: 'auto'}))});
+  await press('r');
+  assert.match(frame(), /Kitchen.*auto/);
+  assert.doesNotMatch(frame(), /Last known|Refresh failed/);
+  stream().onError?.(new ControlPlaneError(403, 'home_access_lost', 'Access ended.'));
+  await context.waitFor(() => assert.deepEqual(stops, [mainHome.id]));
+  assert.doesNotMatch(frame(), /Watchlist|Kitchen|light-1|home-1/);
+  await press('h', '\r', 'w');
+  assert.match(frame(), /No pins/);
+  assert.deepEqual(actions, ['stream:home-1', 'mode:home-1:light-1:auto:2:forced_on', 'stream:home-1']);
+});
+
+test('watchlists fit a small terminal and clear on leaving the property, even with matching IDs', async context => {
+  const other = {...mainHome, id: 'home-2', name: 'Annex'};
+  const {instance, press, frame, stream, stops, actions} = await managedDashboard([mainHome, other]);
+  Object.defineProperties(instance.stdout, {
+    columns: {value: 40, configurable: true}, rows: {value: 12, configurable: true},
+  });
+  instance.stdout.emit('resize');
+  await press('\r', 'p', '\u001B[B', 'p', 'w');
+  assert.match(frame(), /2\/2 · Watchlist/);
+  assert.match(frame(), /› ! Mismatch · Fixture · Kitchen/);
+  assert.match(frame(), /P unpin.*W all/);
+  assert.ok(frame().split('\n').length <= 12, frame());
+  await press('/', 'kitchen');
+  assert.match(frame(), /Esc clear/);
+  assert.doesNotMatch(frame(), /Esc all/);
+  await press('\r');
+  assert.match(frame(), /2\/2 · Watchlist · Esc all/);
+  const base = runtime(mainHome);
+  stream().onSnapshot({...base, lights: base.lights.map(light => ({...light, reportedState: 'on'}))});
+  await context.waitFor(() => assert.match(frame(), /reported on · Fixture · Kitchen/i));
+  Object.defineProperties(instance.stdout, {columns: {value: 60}, rows: {value: 16}});
+  instance.stdout.emit('resize');
+  await context.waitFor(() => assert.match(frame(), /V overrides · Esc all/));
+  Object.defineProperties(instance.stdout, {columns: {value: 32}, rows: {value: 10}});
+  instance.stdout.emit('resize');
+  stream().onState?.('reconnecting');
+  stream().onError?.(new Error('Connection interrupted'));
+  await context.waitFor(() => assert.match(frame(), /Last known.*edge online/));
+  await press('\u001B[H');
+  assert.match(frame(), /1\/2 · Watchlist/);
+  assert.match(frame(), /Hall/);
+  assert.ok(frame().split('\n').length <= 10, frame());
+  await press('s', '\u001B[B', '\r', 'w');
+  assert.match(frame(), /Annex/);
+  assert.match(frame(), /No pins/);
+  assert.doesNotMatch(frame(), /Hall|Kitchen/);
+  assert.deepEqual(stops, ['home-1']);
+  assert.deepEqual(actions, ['stream:home-1', 'stream:home-2']);
+});
+
 test('forty columns keep selection, actions, failure and scrollable details reachable after resizing', async context => {
   const {press, frame, instance, control, stream, actions} = await managedDashboard();
   const resize = (columns: number, rows: number) => {

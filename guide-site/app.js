@@ -82,6 +82,7 @@ function updateProgress() {
       input.checked = completed.has(input.dataset.runCheck);
     });
   }
+  updateHelpReturn();
 }
 
 const prerequisites = [
@@ -148,6 +149,14 @@ function activateRunStage(route, stage) {
     node.hidden = !appliesTo(node, route);
   });
 
+  const help = destinations.get(stagePicker.value).help;
+  $(".step-help")?.remove();
+  if (help.length) {
+    const menu = topicMenu("Troubleshoot this step", help);
+    menu.classList.add("step-help");
+    $("#run-panel-" + stage + " .panel-heading").append(menu);
+  }
+
   const prev = $("[data-prev]");
   prev.href = index ? stageHref(route, steps[index - 1]) : "#run-local";
   prev.textContent = index ? "← Previous" : "← All setups";
@@ -174,12 +183,32 @@ const overview = all("#top, #run-local, #library");
 const navLinks = all(".navigation a");
 const guideTitle = document.title;
 let currentTopic;
+let helpOrigin;
+const helpReturn = document.createElement("a");
+helpReturn.className = "return-step";
+
+function updateHelpReturn() {
+  // A searched or saved symptom can be unrelated to the last setup.
+  const step = destinations.get(helpOrigin || lastViewed.hash);
+  if (!step?.help?.includes(currentTopic)) {
+    helpReturn.remove();
+    return;
+  }
+  helpReturn.href = step.href;
+  helpReturn.textContent = "← Back to " + step.kind + " · " + step.title;
+  if (helpReturn.parentElement !== currentTopic.topic) currentTopic.topic.append(helpReturn);
+}
+
 function markTopic(entry) {
+  // Another tab can change the last viewed step while this fix is open.
+  if (!entry?.helpFor) helpOrigin = undefined;
+  else if (!$("#runbook").hidden) helpOrigin = stagePicker.value;
   currentTopic?.topic.classList.remove("current-topic");
   currentTopic?.link.removeAttribute("aria-current");
   currentTopic = entry;
   entry?.topic.classList.add("current-topic");
   entry?.link.setAttribute("aria-current", "location");
+  updateHelpReturn();
 }
 
 function setCurrentLink(id) {
@@ -288,35 +317,50 @@ function chapterEntries(section) {
     const name = scenario || view ? topic.textContent[0] + topic.textContent.slice(1).toLowerCase()
       : topic.dataset.topic || topic.querySelector("summary, h2, h3").textContent;
     const entry = {title: name, href: "#" + topic.id, kind: title, topic};
+    if (topic.dataset.helpFor) entry.helpFor = topic.dataset.helpFor.split(" ");
     if (scenario) return {...entry, ...examples.get(topic).search};
     const body = view ? editorTourDescriptions[view] + " " + guideText($('[data-editor-inspector="' + view + '"]'))
       : topic.matches(".movement-keys") ? topic.getAttribute("aria-label") : guideText(topic);
     return {...entry, ...searchContent(body, name)};
   });
+  section.querySelector(".section-intro").append(topicMenu("In this chapter", entries, {save: true}));
+  return [chapter, ...entries];
+}
+
+function topicMenu(title, entries, {save = false} = {}) {
   const menu = document.createElement("details");
   menu.className = "chapter-topics";
   const summary = document.createElement("summary");
-  summary.textContent = "In this chapter";
+  summary.textContent = title;
   const links = document.createElement("nav");
   links.setAttribute("aria-label", summary.textContent);
   for (const entry of entries) {
     const link = document.createElement("a");
     link.href = entry.href;
     link.textContent = entry.title;
-    entry.link = link;
-    const save = document.createElement("button");
-    save.className = "save-action";
-    renderSaveButton(save, entry);
-    save.addEventListener("click", () => toggleSaved(entry));
-    entry.saveButton = save;
     const row = document.createElement("div");
-    row.append(link, save);
+    row.append(link);
+    if (save) {
+      entry.link = link;
+      const button = document.createElement("button");
+      button.className = "save-action";
+      renderSaveButton(button, entry);
+      button.addEventListener("click", () => toggleSaved(entry));
+      entry.saveButton = button;
+      row.append(button);
+    }
     links.append(row);
   }
   links.addEventListener("click", followResult);
+  menu.addEventListener("keydown", event => {
+    if (!menu.open || event.key !== "Escape" || event.isComposing || event.defaultPrevented ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    menu.open = false;
+    summary.focus();
+  });
   menu.append(summary, links);
-  section.querySelector(".section-intro").append(menu);
-  return [chapter, ...entries];
+  return menu;
 }
 
 function renderSearch() {
@@ -588,16 +632,25 @@ const activateEditorView = (button, moveFocus = false) => {
   if (moveFocus) button.focus();
 };
 
+// Keep Back pointed at the previous instruction while exploring nearby topics.
+function selectTopic(entry, replace) {
+  if (replace) history.replaceState(history.state, "", entry.href);
+  else history.pushState(null, "", entry.href);
+  markTopic(entry);
+  document.title = entry.title + " · LumenSight guide";
+}
+
+$(".troubleshooting").addEventListener("click", event => {
+  const issue = event.target.closest("details[data-help-for] > summary")?.parentElement;
+  if (!issue || issue.open || location.hash === "#" + issue.id) return;
+  selectTopic(destinations.get("#" + issue.id), currentTopic?.helpFor !== undefined);
+});
+
 function bindTabs(tabs, activate) {
   function select(tab, focus) {
     activate(tab, focus);
-    // Keep the previous instruction in Back without adding an entry per arrow key.
     const editingTab = tabs.some(item => location.hash === "#" + item.id);
-    if (editingTab) history.replaceState(history.state, "", "#" + tab.id);
-    else history.pushState(null, "", "#" + tab.id);
-    const entry = destinations.get("#" + tab.id);
-    markTopic(entry);
-    document.title = entry.title + " · LumenSight guide";
+    selectTopic(destinations.get("#" + tab.id), editingTab);
   }
   tabs.forEach((tab, index) => {
     tab.addEventListener("click", () => select(tab));
@@ -745,6 +798,7 @@ const settings = mountSettings(routes, {
     // Preserve the visible setup's controls even when another tab or an
     // import changes which route should resume from the overview.
     lastSetup = {route: data.route, step: data.step ?? ""};
+    if (!lastSetup.step) helpOrigin = undefined;
     if (!currentHref().startsWith("#setup-")) {
       currentRoute = routes.find(route => route.id === data.route);
     }

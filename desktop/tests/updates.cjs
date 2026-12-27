@@ -126,6 +126,7 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     return new Response(Uint8Array.from(files[name]));
   };
   const idle = () => until(async () => (await read()).phase === 'idle', 'finish update operation');
+  const activity = () => evaluate('Array.from(document.querySelectorAll(".update-activity li strong"), n => n.textContent)');
   // Main-process state can settle one paint before the renderer enables the button.
   const control = label => until(() => evaluate(`(() => {
     const button = Array.from(document.querySelectorAll('.release-panel button'))
@@ -145,6 +146,22 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     await idle();
     const successful = await read();
     assert.equal(successful.info.state, 'current');
+    let checkSignal;
+    globalThis.fetch = async (_url, {signal}) => new Promise((_resolve, reject) => {
+      checkSignal = signal;
+      signal.addEventListener('abort', () => reject(new Error('Stopped')), {once:true});
+    });
+    await control('Check for updates');
+    await until(() => checkSignal, 'pending check');
+    await control('Cancel update');
+    await idle();
+    await until(() => evaluate('document.querySelector(".version-state").innerText.includes("Cancelled")'),
+      'cancelled check');
+    assert.equal(checkSignal.aborted, true);
+    assert.equal((await read()).checkedAt, successful.checkedAt);
+    const cancelled = await evaluate('document.querySelector(".version-state").innerText');
+    assert.doesNotMatch(cancelled, /up to date/i);
+    assert.match(cancelled, /Last known release/);
     globalThis.fetch = async () => new Response('', {status: 503});
     await settings('check');
     await idle();
@@ -191,12 +208,19 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     await click('[data-setting="Compare with defaults"] summary');
     await settings('stopDownloads');
     await settings('change', {automaticChecks: false});
+    await click('.update-activity summary');
+    assert.deepEqual(await activity(), ['Update available', 'Update blocked']);
+    await click('.update-activity button.plain');
+    await visible('.update-activity [role=status]');
+    await click('.update-activity summary');
     assert.equal(transfers[0].aborted, false, 'a manual installer download has its own cancel control');
     assert.equal((await read()).phase, 'downloading');
     await control('Cancel update');
     await idle();
     assert.ok(transfers[0].aborted);
     assert.equal((await read()).ready, false);
+    await until(async () => (await activity())[0] === 'Download stopped', 'cancelled manual download in activity');
+    assert.deepEqual(await activity(), ['Download stopped'], 'clearing history keeps an in-flight transfer under observation');
 
     // Only a second, local decision may start a background download.
     await settings('change', {automaticChecks: true});
@@ -232,6 +256,17 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     await click('[aria-label="Application"]');
     await visible('.release-panel');
     await screenshot('installer-ready');
+    const recent = await activity();
+    assert.equal(recent.length, 6);
+    assert.deepEqual(recent.slice(0, 2), ['Installer verified', 'Update available'],
+      'a muted background download still appears in activity after navigating back');
+    assert.equal(recent.filter(label => label === 'Download stopped').length, 2);
+    await click('.update-activity summary');
+    await click('.update-activity button.plain');
+    await visible('.update-activity [role=status]');
+    assert.deepEqual(await activity(), []);
+    assert.equal((await read()).ready, true, 'clearing activity keeps the verified installer');
+    await click('.update-activity summary');
     const {search, key} = settingSearch(evaluate, visible);
     await search('Check for updates');
     await key('Enter');
@@ -276,7 +311,7 @@ module.exports = async function updates({evaluate, until, visible, click, screen
     await until(async () => (await read()).ready, 'replacement installation package');
     assert.equal(transfers.length, 5);
     assert.equal(loadPreferences(directory).automaticDownloads, false);
-    await require('./services-panel.cjs')({evaluate, until, visible, click, screenshot});
+    await require('./services-panel.cjs').inspectWithInstaller({evaluate, visible, click});
     assert.equal((await read()).ready, true, 'inspecting services leaves the verified installer ready');
     console.log('Update consent, interruption, typing, postponed package, integrity and OS handoff passed.');
   } finally {

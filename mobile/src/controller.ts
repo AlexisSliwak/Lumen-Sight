@@ -1,4 +1,4 @@
-import {occupancyCorrectionProblem} from '../../shared/occupancy';
+import {occupancyCorrectionProblem, parseOccupancyCount} from '../../shared/occupancy';
 import {Api, ApiError, ReceiptCleanupError, UnconfirmedChange, type AccountAction, type CommandKind, type ReadinessIssue} from './api';
 import {watch} from './live';
 import {Mapping, type PassAction} from './mapping';
@@ -12,6 +12,18 @@ export type Property = Home | (Omit<Home, 'role'> & {role: 'unverified'});
 export function canConfigure(home: Property | null): home is Home & {role: 'owner' | 'manager'} {
   return home?.role === 'owner' || home?.role === 'manager';
 }
+export type DeviceTab = 'lights' | 'cameras' | 'occupancy';
+export type LightPin = {tab: 'lights'; id: string; entity: string | undefined};
+export type HomePin = LightPin | {tab: 'cameras' | 'occupancy' | 'zone'; id: string; entity?: never};
+export const homePinLimit = 6;
+export function sameHomePin(a: HomePin, b: HomePin): boolean {
+  return a.tab === b.tab && a.id === b.id && a.entity === b.entity;
+}
+export function pinnedLight(runtime: Runtime, pin: LightPin) {
+  // A fixture can keep its ID when it is assigned to a different Home Assistant entity.
+  return runtime.lights.find(light => light.id === pin.id && light.entity === pin.entity);
+}
+type CountEdit = {text: string; queuedFrom?: number};
 export interface State {
   session: 'loading' | 'signedOut' | 'totp' | 'ready';
   homes: Property[];
@@ -24,6 +36,8 @@ export interface State {
   commandStatus: string | null;
   needsRefresh: boolean;
   live: string;
+  pins: readonly HomePin[];
+  countEdits: ReadonlyMap<string, CountEdit>;
 }
 export function propertyNeedsRefresh(state: State): boolean {
   return state.needsRefresh || state.home?.role === 'unverified' ||
@@ -46,6 +60,8 @@ export class Controller {
     commandStatus: null,
     needsRefresh: false,
     live: 'Stopped',
+    pins: [],
+    countEdits: new Map(),
   };
   private listeners = new Set<() => void>();
   private generation = 0;
@@ -103,8 +119,44 @@ export class Controller {
   };
   private publish(patch: Partial<State>): void {
     if (this.disposed) return;
-    this.state = {...this.state, ...patch};
+    const next = {...this.state, ...patch};
+    // Keep only IDs and count drafts for one authorized visit, even if the same property reopens.
+    if (patch.runtime === null || next.home?.id !== this.state.home?.id || next.home?.role !== this.state.home?.role) {
+      next.pins = [];
+      next.countEdits = new Map();
+    } else if (next.countEdits.size && patch.runtime && patch.runtime.sections !== this.state.runtime?.sections) {
+      // A reconnect may skip the exact queued value. Never retire a newer edit with its receipt.
+      const remaining = new Map<string, CountEdit>();
+      for (const {id, count} of patch.runtime.sections) {
+        const draft = next.countEdits.get(id);
+        if (draft && parseOccupancyCount(draft.text) !== count &&
+            (draft.queuedFrom === undefined || draft.queuedFrom === count)) remaining.set(id, draft);
+      }
+      if (remaining.size !== next.countEdits.size) next.countEdits = remaining;
+    }
+    this.state = next;
     this.listeners.forEach((listener) => listener());
+  }
+  setPin(home: string, target: HomePin, selected: boolean): void {
+    const {runtime, pins} = this.state;
+    if (runtime?.homeId !== home || this.state.home?.role === 'unverified') return;
+    const next = pins.filter(pin => !sameHomePin(pin, target));
+    if (selected) {
+      if (next.length !== pins.length || next.length >= homePinLimit) return;
+      if (target.tab === 'lights' && !pinnedLight(runtime, target)) return;
+      next.push(target);
+    }
+    this.publish({pins: next});
+  }
+  editCount(home: string, id: string, text: string): void {
+    const {runtime, countEdits} = this.state;
+    if (runtime?.homeId !== home || !canConfigure(this.state.home)) return;
+    const section = runtime.sections.find(item => item.id === id);
+    if (!section) return;
+    const next = new Map(countEdits);
+    if (parseOccupancyCount(text) === section.count) next.delete(id);
+    else next.set(id, {text});
+    this.publish({countEdits: next});
   }
   private async run(operation: () => Promise<void>): Promise<void> {
     if (
@@ -515,6 +567,7 @@ export class Controller {
           'Only the Owner can enable inferred outdoor occupancy.',
         );
       const section = kind === 'occupancy' ? runtime.sections.find(item => item.id === id) : undefined;
+      const reviewedEdit = section && this.state.countEdits.get(id);
       if (kind === 'occupancy' && (!section || typeof body.count !== 'number' ||
           !Number.isSafeInteger(body.count) || body.count < 0 || body.count > 10_000))
         throw new Error('Select a current section and enter a whole number from 0 to 10,000.');
@@ -557,6 +610,15 @@ export class Controller {
       }
       if (generation !== this.generation || this.disposed) return;
       if (!uncertain) {
+        if (section && reviewedEdit && this.state.countEdits.get(id) === reviewedEdit &&
+            parseOccupancyCount(reviewedEdit.text) === body.count) {
+          // The next reading can arrive before the receipt, even if the follow-up read fails.
+          const edits = new Map(this.state.countEdits);
+          if (this.state.runtime?.sections.find(item => item.id === id)?.count === section.count)
+            edits.set(id, {...reviewedEdit, queuedFrom: section.count});
+          else edits.delete(id);
+          this.publish({countEdits: edits});
+        }
         onAccepted?.();
         this.publish({commandStatus: section
           ? `Queued correction for ${section.name} to ${body.count}. Check the next controller report.`

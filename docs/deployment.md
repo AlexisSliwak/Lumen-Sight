@@ -125,6 +125,13 @@ Starting the stack leaves inference and the controller stopped on a new
 installation. Stopping it leaves the property controller independent.
 The controller continues using its local data while synchronization is down.
 
+In Studio **Services**, choose **Pin check** before maintenance. Afterward,
+use **Refresh** or **Check again** and select **Changes only**. Compare
+status, health and deployment changes. Search by name or ID, including
+services no longer listed. A failed inspection leaves the last known
+readings visible. **Clear pin** removes the comparison. A different Docker
+context or Railway environment requires a new pin.
+
 The private stack and development Compose file use the same pinned
 [Silo image](https://github.com/pgsty/silo) and bundled bucket client.
 Silo is a MinIO fork. The service name `minio`, bucket, credentials and
@@ -458,6 +465,17 @@ claimed, preventing two property agents from acting as the writer.
 The Compose file uses host networking because ONVIF multicast discovery does
 not work reliably through an ordinary Docker bridge. Restrict the host
 firewall to the trusted property LAN.
+
+### Read container health failures
+
+The edge and optional inference worker probe their own local
+`/health/live` endpoint. The probes stay quiet on success. On failure,
+inspect the container health log for the service's one-line diagnostic.
+It distinguishes a configuration error, a failed connection, a timeout
+or an unhealthy HTTP response. The edge also reports certificate and TLS
+failures. The request deadline is 2.2 seconds. Check the configured host
+and port, local certificate mounts and controller load before restarting.
+Liveness alone cannot confirm that a property is ready to activate.
 
 ### Local HTTPS and mobile pairing
 

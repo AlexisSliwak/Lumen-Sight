@@ -72,6 +72,8 @@ export function Field({
   label,
   value,
   onChange,
+  onFocus,
+  onBlur,
   secret = false,
   editable = true,
   numeric = false,
@@ -81,6 +83,8 @@ export function Field({
   label: string;
   value: string;
   onChange: (text: string) => void;
+  onFocus?: () => void;
+  onBlur?: () => void;
   secret?: boolean;
   editable?: boolean;
   numeric?: boolean;
@@ -94,6 +98,8 @@ export function Field({
         accessibilityLabel={label}
         value={value}
         onChangeText={onChange}
+        onFocus={onFocus}
+        onBlur={onBlur}
         secureTextEntry={secret}
         editable={editable}
         autoCapitalize="none"
@@ -156,6 +162,7 @@ export const styles = StyleSheet.create({
   pressed: { opacity: 0.7 },
   disabled: { opacity: 0.45 },
   row: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 },
+  reading: { flexGrow: 1, flexShrink: 1, flexBasis: 136 },
   searchRow: { flexDirection: "row", alignItems: "flex-end", gap: 8 },
   split: { flexDirection: "row" },
   rail: { width: 136, paddingHorizontal: 8, gap: 4 },

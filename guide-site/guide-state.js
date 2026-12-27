@@ -17,8 +17,10 @@ export function setupLinks(route, lastSetup) {
   };
 }
 
+const foldText = value => value.toLowerCase().replaceAll("’", "'");
+
 export function searchText(value) {
-  return value.toLowerCase()
+  return foldText(value)
     .replaceAll("⌘", "ctrl ").replaceAll("⇧", "shift ").replaceAll("⌥", "alt ")
     .replace(/\b(?:cmd|command|control)(?=\s*[-+])/g, "ctrl")
     .replace(/\b(ctrl|shift|alt)\s*[-+]\s*/g, "$1 ")
@@ -27,7 +29,7 @@ export function searchText(value) {
 
 export function searchContent(value, title = "") {
   const body = value.trim().replace(/\s+/g, " ").replace(/ +([.,;:!?])(?= |$)/g, "$1");
-  const source = body.toLowerCase().startsWith(title.toLowerCase()) ? body.slice(title.length).trimStart() : body;
+  const source = foldText(body).startsWith(foldText(title)) ? body.slice(title.length).trimStart() : body;
   return {source, text: searchText(body)};
 }
 
@@ -44,7 +46,7 @@ export function scenarioExample(id, file, code, {title, description}) {
 function preview(source, phrase, terms) {
   if (!source || !phrase) return "";
   if (source.length <= 150) return source;
-  const lower = source.toLowerCase();
+  const lower = foldText(source);
   const match = [phrase, ...terms].find(term => lower.includes(term));
   const offset = match ? lower.indexOf(match) : 0;
   let start = Math.max(0, offset - 40);
@@ -106,10 +108,12 @@ export function searchGuide(index, query, currentRoute) {
 // concrete destinations, including each route's version of a shared step.
 export function guideDestinations(index) {
   const places = new Map();
+  const troubleshooting = index.filter(entry => entry.topic && entry.helpFor);
   for (const entry of index) {
     if (entry.chapter || entry.topic) places.set(entry.href, entry);
     for (const variant of entry.variants ?? []) {
-      places.set(variant.href, {href: variant.href, title: entry.title, kind: entry.kind + " · " + variant.name});
+      const help = troubleshooting.filter(topic => topic.helpFor.includes(variant.href));
+      places.set(variant.href, {href: variant.href, title: entry.title, kind: entry.kind + " · " + variant.name, help});
     }
   }
   return places;

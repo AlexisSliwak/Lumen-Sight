@@ -194,6 +194,9 @@ Railway logs or gives you a command to read the last 50 Docker log lines
 yourself. Review logs for private information before sharing them. **Recent
 activity** keeps the last 20 checks and actions for that provider in memory.
 After a failed refresh, check again before acting on a stale service card.
+Choose **Pin check** before a repair. After another inspection, **Changes
+only** includes new, changed and removed services. A removed entry has no
+controls. **Clear pin** ends the comparison.
 
 ### Desktop-only local backend
 
@@ -246,19 +249,28 @@ choose **Sign in** instead. For the interactive bootstrap equivalent, use
 Choose **Sign in** for an existing account. Alternatively, choose **Account →
 Use browser**, enter the displayed code on your server, then return and choose
 **Finish sign-in**. Never authorize a code supplied by someone else.
-Check the device code after leaving its field. The approval form accepts
-recovery codes in lowercase, with spaces or without dashes. Correct a
+Check the device code after leaving its field. For a backup code, choose
+**Use recovery code** to show a full keyboard. **Use authenticator** returns
+to numeric entry. The approval form accepts recovery codes in lowercase,
+with spaces or without dashes. Correct a
 format error on the page before submitting.
 If the browser loses the reply, check the original app or terminal first.
 An approval may have succeeded and a recovery code may have been consumed.
-If **Try again** is available, use the original approval. If the app asks for
-a fresh code, start again in **Account**. If sign-out could not be confirmed,
+Use **Return to approval form** only if the original app is still waiting.
+If the app asks for a fresh code, start again in **Account**.
+If sign-out could not be confirmed,
 open **Account details → Active sessions** and revoke any unused login.
-The current device appears first. Other sessions are newest first.
+The current device appears first. **Other sign-ins** shows the remaining
+sessions, newest first. One device can have several sessions.
 When several use the same client, the number in the list and confirmation
 identifies the entry in this review. Check the sign-in and expiry times.
 
-**Account details** shows your household memberships. In **Properties**, open an authorized property or choose **Create property**. Supply a household ID if you own several households. A new property starts as an empty draft. Choose **Generate edge code** for Step 7.
+In **Properties**, open an authorized property or choose **Create property**.
+Leaving the household ID blank uses the first household you own. To choose
+by name, open **Choose household**, find the right household or property
+in **Account details** and check the IDs. Owners can select **Create property
+here** to confirm the household without retyping its ID. A new property
+starts as an empty draft. Choose **Generate edge code** for Step 7.
 
 To replace a verified authenticator, sign in and use **Account details →
 Replace authenticator**. You need your password, a current code or unused
@@ -332,7 +344,8 @@ lights**, select **Add fixture** and check the entity ID and property.
 Record the new fixture ID for authoring. Reopen the list if your selection
 expires or the property changes. Choose **Manage fixture** for an existing
 light or **Choose another light** to return to the list. Studio keeps
-your search. Each new fixture starts unmanaged and unassigned. Choose
+your search. **Not added** shows just the remaining candidates. Each new
+fixture starts unmanaged and unassigned. Choose
 **Overview → Request Shadow**.
 
 ## 8. Map and author
@@ -388,8 +401,12 @@ For a blank project, choose **File → New Empty Layout**. See the
 ### Find a light or sensor
 
 Open **Go to** with `Ctrl+K` or `⌘K`. Search properties from the property
-list. Once inside a property, type a name, ID or Home Assistant entity ID.
-Use the arrow keys and Enter to inspect a match. Search uses the selected
+list. Search for **Account details** or **Active sessions** when signed in.
+Owners can also find **Paired phones** in a property. Once inside a
+property, type a name, ID or Home Assistant entity ID.
+Exact identifiers come first. Choose a category to narrow the results.
+Use Page Up and Page Down to move through long lists, then the arrow keys
+and Enter to inspect a match. Search uses the selected
 property's last loaded data. Fixture and zone results open the room even
 while reconnecting. Camera and section results refresh from the coordinator.
 Selecting a search result never changes a light.
@@ -398,7 +415,10 @@ On a detail page, use the link above the title to return to the highlighted
 section. For example, **Paired phones** returns to **Controller** and a
 fixture returns to **Lights**.
 
-In **Overview**, choose **Overrides** to inspect forced and external
+In **Overview**, open **Zone activity** to inspect active and inactive
+zones or select **No reading** to find missing observations. Open a camera
+from its current sightline, or follow the occupancy link when a blind
+section explains the selected zone's demand. Choose **Overrides** to inspect forced and external
 overrides. Select a fixture and open **Assigned zones**, or select a zone
 and open **Lights in this zone**. These lists work without a floor plan.
 An inventory link can show a fixture outside the current search. Choose
@@ -411,6 +431,13 @@ status** combine a room name with **Issues only**. In **Lights**, choose
 many rows match. Filtering works on loaded data and leaves **Save status
 JSON** complete. Check the export before sharing it.
 
+In Studio, pin up to 24 readings and select **Pinned only** to keep watching
+them after an issue clears. The issue count still covers the property.
+Pins and filters survive a trip to a reading's details. A missing reading
+or a different Home Assistant entity leaves the original pin marked
+**No longer reported**. Remove it or wait for the original reading to
+return. Leaving the property clears the pins.
+
 In **Application**, type a term in **Find a setting**. Results show the
 current choices. Use the arrow keys and Enter to focus a setting. Escape
 dismisses the results. **Compare with defaults** shows how the release
@@ -420,9 +447,14 @@ the separate controls for automatic checks and downloads. **Not chosen**
 means the update prompt is still unanswered. **Restore defaults** reviews
 the full reset before applying it.
 
-For help without a GitHub account, open **Application → Get help from your
-Owner**. Copy the template into a message to your operator. It includes
-only the running version, client type and questions for you to answer.
+**Application → Update activity** lists the last six checks and downloads
+in this window. For help without a GitHub account, open **Get help from
+your Owner**. The template includes the running version, client type and
+questions for you to answer. **Use in support template** adds a snapshot
+of the update outcomes, channels and versions. **Select template** lets
+you copy it into a message. Nothing is sent automatically. **Clear activity**
+removes the history and its template excerpt while leaving downloads,
+verified installers and consent unchanged.
 
 Open **Live status** in Studio or the editor’s property workspace. **Issues
 only** filters the received data locally. Select an item to review a fresh
@@ -440,6 +472,11 @@ the arrow keys, Page Up or Page Down to move. In a property, press Enter
 to finish searching and Enter again to inspect a result. Escape returns
 to the list. `I` filters issues, `V` filters overrides, `?` shows connection
 details and shortcuts, `R` refreshes and `S` returns to properties.
+Press `P` on a reading or in its details to pin or unpin it. From the list,
+`W` opens the watchlist in pin order. Search with `/`, inspect with Enter
+and return to all readings with `W` or Escape. Missing items show their
+identifiers without stale values or controls. Leaving the property clears
+the watchlist.
 
 In a fixture's details, Owners and Managers can press `1` to force on,
 `0` to force off or `U` to resume Auto. Use `O` on an eligible section to
@@ -512,6 +549,14 @@ The marker list identifies the row to correct and counts floor and raised
 points separately. A floor-only fit leaves eye height uncalibrated. Wait for
 the controller's result before relying on a submitted fit.
 
+For guided entry in Studio, choose **Add marker** or **Edit coordinates**.
+Enter image X and Y, world X and Z and, for a raised marker, its absolute
+world Y. A blank Y uses the floor height. An Owner can click the requested
+still to set the pixel. **Apply marker** or Enter updates the draft and
+Escape cancels the edit. Check duplicate pixel and world-position warnings.
+**Remove** deletes a row. Undo restores the last marker edit until the next
+edit. Submit the complete calibration separately.
+
 To correct one marker in Studio, select its number or place the cursor in
 its row. **Edit row** selects the line. With a local still, an Owner can
 choose **Re-pick pixel** and click the correct point. The world coordinates
@@ -530,8 +575,11 @@ use **Assign zones** to select published zones. Search by zone name or ID.
 Use **Select** or **Clear** on multiple search matches to change just those
 rows. Hidden selections stay selected. An assigned zone with **No reading**
 stays checked until you explicitly remove it. Expand **changes to review**
-to see additions and removals across filters. **Reset changes** restores
-the original assignment and management choice. Clear the search and choose
+to see additions and removals across filters. In Studio, use the arrow keys
+to move from the filter through matches and Space to toggle a zone.
+**Revert** cancels one change. **Reset changes** restores the original
+assignment and management choice. **Undo reset** restores the previous
+draft and filter until the next edit. Clear the search and choose
 **Selected only** to review the full assignment before saving. Enable
 management explicitly. Outdoor inferred occupancy and per-camera cloud
 inference require separate Owner consent.
@@ -556,10 +604,11 @@ the coordinator’s report. Review model-only records in the Inspector.
 Use **Check again** after corrections. To enable lighting, return to
 **Overview** and confirm the property, world and configuration as an Owner.
 
-**Session history** shows up to 12 changes received while Overview is open.
-Expand it to see which lights changed connection, reported state, desired
-state or override. The local times show when Studio saw a change. Use the
-device's current report to verify the outcome.
+**Session history** keeps 12 updates while Overview is open. Expand an
+update to see up to 50 individual changes to fixture connections, reported
+states, desired states or overrides. **Selected only** filters these changes
+to the current fixture. The local times show when Studio saw a change.
+Check the current report to verify the outcome.
 
 When a zone loses its fixture assignment, select a fixture again before
 using its controls. A changed world, readiness check or occupancy count

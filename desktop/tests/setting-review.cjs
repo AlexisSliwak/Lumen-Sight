@@ -15,6 +15,46 @@ module.exports = async function review({evaluate, until, visible, click, screens
   const summary = () => evaluate('document.querySelector(".preference-comparison summary small")?.innerText');
   const result = () => evaluate('document.querySelector("#setting-results [role=option]")?.innerText');
   const restoreView = '[aria-label="Restore Room view to Plan"]';
+  const template = () => evaluate('document.querySelector(".support-template textarea").value');
+  const standardNote = await template();
+  assert.doesNotMatch(standardNote, /Update activity/);
+  await search('update history');
+  await key('Enter');
+  await focused('.update-activity[open] summary');
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".update-activity li strong"), n => n.innerText).slice(0,3)'),
+    ['Check failed', 'Check stopped', 'Up to date']);
+  await screenshot('update-activity', 800, 560);
+  await click('.update-activity button');
+  await focused('.support-template[open] summary');
+  const snapshot = await template();
+  assert.match(snapshot, /Check failed · Stable\nCheck stopped · Stable\nUp to date · Stable v/);
+  assert.doesNotMatch(snapshot, /Could not reach GitHub|Save interrupted layouts|https?:|\d+:\d+/);
+  assert.deepEqual(await read(), initial, 'preparing an Owner note preserves the error and unanswered consent');
+  await screenshot('update-support', 800, 560);
+  await click('.support-template button.plain');
+  await focused('.support-template summary');
+  assert.equal(await template(), standardNote);
+  await click('.update-activity button');
+  await focused('.support-template summary');
+  await click('[aria-controls="support-draft"]');
+  await focused('.support-template textarea');
+  assert.deepEqual(await evaluate('[document.activeElement.selectionStart, document.activeElement.selectionEnd]'),
+    [0, snapshot.length], 'select the full reviewed message for manual copy');
+  await settings('check');
+  await until(() => evaluate('document.querySelector(".update-activity li strong").innerText === "Update blocked"'),
+    'new activity during a reviewed note');
+  assert.equal(await template(), snapshot);
+  assert.deepEqual(await evaluate('[document.activeElement.selectionStart, document.activeElement.selectionEnd]'),
+    [0, snapshot.length], 'new activity leaves the selected text alone');
+  const reviewed = await read();
+  assert.equal(reviewed.askForUpdates, true);
+  await click('.update-activity button.plain');
+  await focused('.update-activity summary');
+  await visible('.update-activity [role=status]');
+  assert.equal(await template(), standardNote);
+  assert.deepEqual(await read(), reviewed, 'clear only the list and its draft, leaving the current result visible');
+  await click('.support-template summary');
+  await click('.update-activity summary');
   await search('automatic checks');
   assert.match(await result(), /Not chosen/, 'unanswered checks are distinct from a saved decline');
   await key('Escape');

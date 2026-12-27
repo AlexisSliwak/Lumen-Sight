@@ -7,7 +7,8 @@ import {runInNewContext} from 'node:vm';
 import {buildSync} from 'esbuild';
 import {localCommand, privateServices, Railway, verifyTarget} from '../src/service-model.ts';
 import {
-  dockerLogCommand, inspected, inspectionFailed, matchesService, serviceChecks, serviceCondition, servicesIn,
+  changeCounts, changeDescription, compareServices, dockerLogCommand, inspected, inspectionFailed, matchesService, serviceChecks,
+  serviceCondition, servicesIn, toggleServicePin,
 } from '../src/service-inspection.ts';
 
 const dockerRow = {Service:'coordinator', State:'running', Health:'healthy', ID:'one', CreatedAt:'2026-01-01'};
@@ -284,6 +285,96 @@ test('deployment changes with the same status and disappearing services remain v
     ({...list.components[0], id:String(i), name:'API ' + i}))}, 13);
   assert.equal(many.activity[0].detail.split('\n').length, 4);
   assert.match(many.activity[0].detail, /\+97 more/);
+});
+
+test('a pinned check survives repairs, repeat checks and failed reads without becoming the current status', () => {
+  const initial = stack(JSON.stringify({...dockerRow, Health:'unhealthy'}));
+  const healthy = stack(JSON.stringify(dockerRow));
+  const first = inspected(undefined, initial, 0);
+  const pin = toggleServicePin(first);
+  assert.equal(pin.pinned.checkedAt, 0);
+  assert.equal(pin.pinned.list, initial);
+  assert.equal(first.pinned, undefined);
+  assert.equal(pin.activity, first.activity, 'pinning does not run an inspection or record a service operation');
+  const accepted = inspectionFailed(pin, 'Restart was accepted, but the status check failed.', 1, 'Restart · Coordinator');
+  assert.equal(accepted.pinned, pin.pinned);
+  assert.equal(accepted.checkedAt, 0);
+  const repaired = inspected(accepted, healthy, 2);
+  const again = inspected(repaired, healthy, 3);
+  assert.equal(again.pinned, pin.pinned);
+  assert.equal(again.list, healthy);
+  assert.match(again.activity[0].detail, /No changes/);
+  const changes = compareServices(again.pinned.list, again.list);
+  assert.deepEqual([...changes.keys()], ['coordinator'], 'exclude the aggregate stack and unchanged services');
+  assert.equal(changeCounts(changes), '1 changed');
+  assert.equal(changeDescription('local', changes.get('coordinator')), 'running · unhealthy → running · healthy');
+  assert.equal(changes.get('coordinator').previous.health, 'unhealthy');
+  assert.equal(changes.get('coordinator').service.health, 'healthy');
+  assert.equal(compareServices(healthy, initial).get('coordinator').service.health, 'unhealthy');
+  const recovered = inspected(again, initial, 4);
+  assert.equal(compareServices(recovered.pinned.list, recovered.list).size, 0);
+  const failed = inspectionFailed(recovered, 'offline', 5, 'Checking services');
+  const cleared = toggleServicePin(failed);
+  assert.equal(cleared.pinned, undefined, 'a pin can be cleared while offline');
+  assert.equal(cleared.error, 'offline');
+  assert.equal(toggleServicePin(cleared).pinned, undefined, 'last known data cannot replace a verified check');
+  assert.equal(toggleServicePin(inspectionFailed(undefined, 'offline', 1, 'Checking services')).pinned, undefined);
+});
+
+test('pins are bounded to a connected environment and retire on disconnect or a change of identity', async () => {
+  const list = await connection().railway.inspect();
+  const first = toggleServicePin(inspected(undefined, list, 1));
+  const other = {...list, identity:'other/environment'};
+  const disconnected = {...list, connected:false, identity:'', components:[]};
+  for (const next of [other, {...list, provider:'local'}, disconnected]) {
+    assert.equal(inspected(first, next, 2).pinned, undefined);
+    assert.equal(compareServices(list, next).size, 0);
+  }
+  const gone = inspected(first, disconnected, 3);
+  assert.equal(toggleServicePin(gone).pinned, undefined);
+  assert.equal(inspected(gone, list, 4).pinned, undefined, 'reconnecting the same environment starts without a pin');
+  const unpinned = toggleServicePin(first);
+  assert.equal(unpinned.pinned, undefined);
+  assert.equal(toggleServicePin(inspected(unpinned, list, 5)).pinned.checkedAt, 5);
+});
+
+test('comparison follows service IDs across renames, equal-status deployments, additions and disappearances', async () => {
+  const list = await connection().railway.inspect();
+  const rows = Array.from({length:31}, (_, i) => ({...list.components[0], id:'id-' + i, name:'Worker ' + i}));
+  const before = {...list, components:rows};
+  const reordered = {...list, components:[...rows].reverse()};
+  assert.equal(compareServices(before, reordered).size, 0);
+  const after = {...list, components:[
+    {...rows[1], revision:'other'}, {...rows[2], name:'Replacement', status:'CRASHED'},
+    {...rows[0], id:'new'}, rows[3],
+  ]};
+  const changes = compareServices(before, after);
+  assert.equal(changes.size, 31, 'the comparison is independent of the three-line activity summary and page size');
+  assert.equal(changeCounts(changes), '2 changed · 1 newly listed · 28 no longer listed');
+  assert.equal(changes.get('id-1').kind, 'changed');
+  assert.equal(changeDescription('railway', changes.get('id-1')), 'new deployment');
+  assert.equal(changes.get('id-1').service, after.components[0]);
+  assert.equal(changes.get('id-2').previous.name, 'Worker 2');
+  assert.equal(changeDescription('railway', changes.get('id-2')), 'was Worker 2 · success → crashed');
+  assert.equal(changes.get('id-2').service.name, 'Replacement');
+  assert.equal(changes.get('new').kind, 'added');
+  assert.equal(changes.get('id-0').kind, 'missing', 'a matching name cannot transfer the identity or actions');
+  assert.equal(changes.has('id-3'), false);
+  assert.equal(compareServices(before, {...list, components:[]}).size, rows.length);
+  assert.equal(compareServices({...list, components:[]}, after).size, after.components.length);
+  const replacement = compareServices(stack(JSON.stringify(dockerRow)), stack(JSON.stringify({...dockerRow, ID:'two'})));
+  assert.equal(changeDescription('local', replacement.get('coordinator')), 'container changed');
+  const local = stack(JSON.stringify(dockerRow));
+  const created = compareServices(stack(''), local);
+  const missing = compareServices(local, stack(''));
+  assert.match(changeDescription('local', created.get('coordinator')), /container now listed/);
+  assert.match(changeDescription('local', missing.get('coordinator')), /container absent/);
+  const deployment = {...list, components:[{...list.components[0], revision:'absent', status:'not deployed'}]};
+  assert.match(changeDescription('railway', compareServices(deployment, list).get('service')), /deployment now listed/);
+  assert.match(changeDescription('railway', compareServices(list, deployment).get('service')), /no deployment listed/);
+  const receipt = inspected(inspected(undefined, before, 1), after, 2);
+  assert.doesNotMatch(JSON.stringify(receipt.activity), /deployment-v1|project-env|other|session-only-token/);
+  assert.match(receipt.activity[0].detail, /\+28 more/);
 });
 test('an approval cannot move between environments, drifted services or operations', () => {
   const list = stack(JSON.stringify(dockerRow));

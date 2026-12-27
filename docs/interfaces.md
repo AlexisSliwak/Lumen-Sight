@@ -14,7 +14,9 @@ open **Workspace** and choose **Open operator guide**. Pick a hardware-free
 test, local desktop, standalone editor or full property.
 **Resume setup** opens the first unchecked step of a checklist in progress.
 **Last viewed** returns to the step you were reading, even if you skipped
-ahead. Press `/` to search. Choose **Save step** or save a topic, editor
+ahead. **Troubleshoot this step** opens related problems. Follow the return
+link to resume the same step without changing its check mark. Press `/` to
+search. Choose **Save step** or save a topic, editor
 view or simulation under **Saved**. **Guide settings → Export progress**
 includes saved links and all four checklists. In **Simulation**, **Download
 .sim** saves the short example. Use its **Run the example** command from the
@@ -38,6 +40,12 @@ and drag the observer in Plan or Section. You can also change **From left
 wall**, **Eye height** and **Counter** in 5 cm steps. In Section, compare
 the dashed pinned ray with the current ray. **Just clear** and **Just
 blocked** find the two counter settings on either side of the sightline.
+
+Try **Low eye** and open **Ways to clear the view**. Compare the closest
+change to the observer’s position, eye height or counter height. Try one
+change and use **Undo** to restore the previous experiment, including any
+remaining hold time. From a clear view, **Ways to block the view** explores
+the opposite change.
 
 With the desk visible, start **Block desk · 1s** or **Stop frames · 6s**.
 Choose **Compare timing** to inspect the current hold. Compare **Wait to
@@ -85,6 +93,13 @@ pending shutoff. Undo removes the walk. These changes stay in the local
 demo unless you save it.
 
 To step through the walk, focus the viewport and press comma or period.
+In Path mode, click a numbered keyframe label to jump to its time.
+World position is the point at the person's feet during playback. Edit
+the time, position and gaze together, then choose **Apply keyframe** or
+**Revert**. To add a pose between two keys, pause at the desired time and
+choose **Insert at playhead**. The new pose starts on the existing path.
+If the insertion would change the gaze during a turn, try nearer its
+midpoint. Choose **Frame path** to see the whole route.
 Use `F` to frame the selected object, `Home` to fit the layout and
 `Alt+Left` to return to your previous view.
 
@@ -107,6 +122,11 @@ assigned fixture. Filter to active zones to see **On** and **Pending off**.
 Open a zone and choose a linked fixture, then return to the filtered results.
 A missing zone reading stays unknown.
 
+Choose **Pin to Home** on a light, camera, section or zone to keep up to
+six readings together. If a reading disappears, its pin shows an identifier
+and can still be removed. Use **Home → Count edits** to return to section
+corrections you started before changing tabs.
+
 | Before | After |
 | --- | --- |
 | ![The home screen lists totals](interfaces/mobile-before.png) | ![Three warnings link to the affected devices and section](interfaces/mobile-after.png) |
@@ -116,7 +136,9 @@ display scale. See [Mobile](mobile.md) for current pairing and capture
 instructions. Use **Settings → Saved mapping passes** to review interrupted
 or finished passes on this phone. Check **Last upload attempt** for each
 finished pass. Choose **Retry this pass** to resume one upload from its
-acknowledged frames.
+acknowledged frames. If the frames arrived but the completion receipt is
+missing, choose **Check final result**. In a draft review, switch between
+top, front and side views to check the shape of the scan.
 
 ## Review a property in the editor
 
@@ -130,6 +152,11 @@ The coordinator lists the checks for that world and configuration. Open a
 listed device or section to inspect it. Use model IDs to find records in the
 editor. Choose **Check again** after repairs. An Owner still needs to review
 the property and confirm **Activate automation**.
+
+In **Lights → Assign zones**, filter by name or ID with `Ctrl+F` or `⌘F`.
+Select or clear the matches without changing hidden assignments. **Selected
+only** and the hidden count help check the full selection. Review changes
+before confirming, or reset the draft to the original assignments.
 
 ![Cedar House in Shadow with a degraded camera, uncertain occupancy and a light mismatch](interfaces/home-live-status.png)
 

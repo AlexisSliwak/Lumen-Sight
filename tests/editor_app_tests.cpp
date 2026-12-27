@@ -929,19 +929,24 @@ void testDefaultCameraFramesTheHome() {
         "the default home should begin entirely in front of the camera");
 }
 
+void requireVisiblePoint(const lumen::EditorCamera& camera, const lumen::Vec3& point, double aspect) {
+    const auto basis = lumen::cameraBasis(camera);
+    const double focal = lumen::cameraFocalLengthPixels(camera, 1000.0);
+    const auto offset = point - camera.position;
+    const double depth = lumen::dot(offset, basis.forward);
+    require(depth > camera.nearM && depth < camera.farM
+            && std::abs(lumen::dot(offset, basis.right)) * focal / depth < 450.0
+            && std::abs(lumen::dot(offset, basis.up)) * focal / depth < 450.0 / aspect,
+        "framing must leave space around every projected point");
+}
+
 void requireFramed(const lumen::EditorCamera& camera, const lumen::Aabb& bounds, double aspect) {
     const auto basis = lumen::cameraBasis(camera);
     const auto center = bounds.center() - camera.position;
     require(lumen::dot(basis.forward, lumen::normalized(center)) > 0.999999,
         "the camera must aim at the middle of the requested bounds");
-    const double focal = lumen::cameraFocalLengthPixels(camera, 1000.0);
     for (const auto corner : lumen::boxMesh(bounds).vertices) {
-        const auto offset = corner - camera.position;
-        const double depth = lumen::dot(offset, basis.forward);
-        require(depth > camera.nearM && depth < camera.farM
-                && std::abs(lumen::dot(offset, basis.right)) * focal / depth < 450.0
-                && std::abs(lumen::dot(offset, basis.up)) * focal / depth < 450.0 / aspect,
-            "framing must leave space around every projected corner");
+        requireVisiblePoint(camera, corner, aspect);
     }
 }
 
@@ -1784,6 +1789,174 @@ void testSampleWalkIsAnExplicitUndoableEdit() {
             "never infer a demo from the user's entity names");
 }
 
+void testWaypointAtPlayhead() {
+    lumen::SpatialWorld world;
+    auto& person = world.entities["pat"];
+    person.id = "pat";
+    person.kind = lumen::EntityKind::Person;
+    person.closedBounds = {{10, 2, -5}, {11, 4, -4}};
+    person.openOffset = {4, 0, 1};
+    person.parameter = 0.5;
+    person.personPath = lumen::PersonPath{{
+        {0, {1, 0, 0}, {1, 0, 0}},
+        {2'000'000'000, {5, 0, 2}, {-1, 0, 0}},
+        {4'000'000'000, {7, 0, -3}, {0, 0, 1}},
+    }, true};
+    lumen::EditorApplication app(world);
+    auto& editor = app.session();
+    const auto original = app.snapshot().world;
+    editor.setSelection(person.id);
+    const auto view = editor.camera();
+    editor.framePath(1.5);
+    for (const auto& point : lumen::buildEditorPathPlot(person).keyframes) {
+        requireVisiblePoint(editor.camera(), point.position, 1.5);
+    }
+    editor.previousView();
+    require(editor.camera().position == view.position && editor.status().selection == person.id,
+        "framing a route and returning must not lose the selected person");
+    for (const auto at : {0LL, 2'000'000'000LL, 4'000'000'000LL, 5'000'000'000LL}) {
+        editor.seekSimulation(at);
+        require(!app.pathInsertionIndex() && !app.insertPathKeyframe(),
+            "existing keys, endpoints and later loop cycles must not create duplicate keys");
+    }
+    constexpr std::int64_t at = 800'000'001;
+    editor.seekSimulation(at);
+    editor.playSimulation();
+    require(!app.insertPathKeyframe() && editor.status().simulationPlaying,
+        "playing must not create a key for the wrong instant");
+    editor.pauseSimulation();
+    editor.setSelection(std::nullopt);
+    require(!app.insertPathKeyframe() && !app.dirty() && !app.store().canUndo(),
+        "insertion needs an explicit person and navigation leaves no undo steps");
+    editor.setSelection(person.id);
+    require(app.pathInsertionIndex() == 1 && app.insertPathKeyframe() == 1,
+        "insert between the two keys surrounding the playhead");
+    const auto inserted = app.snapshot().world;
+    const auto& changed = inserted->entities.at(person.id);
+    const auto& path = *changed.personPath;
+    require(path.loop && path.keyframes.size() == 4 && path.keyframes[1].atNs == at
+        && path.keyframes.front() == person.personPath->keyframes.front()
+        && path.keyframes[2] == person.personPath->keyframes[1]
+        && path.keyframes[3] == person.personPath->keyframes.back()
+        && editor.status().playbackTimeNs == at && !editor.status().simulationPlaying,
+        "preserve timing, loop mode, the other keys and the exact paused time");
+    for (const auto sample : {1LL, 800'000'001LL, 1'400'000'000LL, 2'500'000'000LL}) {
+        const auto before = lumen::evaluatePersonPose(person, sample);
+        const auto after = lumen::evaluatePersonPose(changed, sample);
+        require(lumen::distance(before.position, after.position) < 1.0e-10
+            && lumen::distance(before.gazeDirection, after.gazeDirection) < 1.0e-10,
+            "a new key begins on the same path, even across a 180 degree turn");
+    }
+    require(!app.insertPathKeyframe() && app.snapshot().world == inserted,
+        "clicking twice at the same time must not create another key");
+    app.undo();
+    require(!app.dirty() && app.snapshot().world == original, "one undo must restore the route");
+    app.redo();
+    require(app.snapshot().world == inserted, "redo must recover the inserted pose");
+
+    app.attachManagedHome({"home", "https://control.example.test"});
+    editor.seekSimulation(1'000'000'000);
+    require(app.readOnly() && !app.insertPathKeyframe() && app.snapshot().world == inserted,
+        "a read-only managed layout cannot gain a keyframe");
+    person.locked = true;
+    lumen::EditorApplication locked(world);
+    locked.session().setSelection(person.id);
+    locked.session().seekSimulation(at);
+    require(!locked.insertPathKeyframe() && !locked.dirty(), "locked paths must remain intact");
+}
+
+void testInsertingDuringAHalfTurn() {
+    lumen::SpatialWorld world;
+    auto& person = world.entities["turn"];
+    person.id = "turn";
+    person.kind = lumen::EntityKind::Person;
+    person.closedBounds = {{0, 0, 0}, {1, 2, 1}};
+    constexpr std::int64_t duration = 300'000'000'000;
+    person.personPath = lumen::PersonPath{{
+        {0, {}, lumen::normalized({1, 1, -1})},
+        {duration, {1, 0, 0}, lumen::normalized({-1, -1, 1})},
+    }, false};
+    lumen::EditorApplication app(world);
+    app.session().setSelection(person.id);
+    const auto original = app.snapshot().world;
+    for (const auto at : {1'000'000LL, 1LL, 299'999'000'000LL}) {
+        app.session().seekSimulation(at);
+        bool refused = false;
+        try {
+            static_cast<void>(app.insertPathKeyframe());
+        } catch (const std::invalid_argument& error) {
+            refused = std::string(error.what()).find("gaze") != std::string::npos;
+        }
+        const auto before = lumen::evaluatePersonPose(person, duration / 2);
+        const auto after = lumen::evaluatePersonPose(app.snapshot().world->entities.at(person.id), duration / 2);
+        require(lumen::distance(before.gazeDirection, after.gazeDirection) < 1e-9,
+            "inserting next to an opposing gaze must not change the plane of a half turn");
+        require(refused && app.snapshot().world == original && app.session().status().playbackTimeNs == at
+            && !app.dirty() && !app.store().canUndo(), "explain unsafe splits without changing playback or history");
+    }
+    for (const auto at : {50'000'000LL, 150'000'000'000LL, 299'999'999'999LL}) {
+        app.session().seekSimulation(at);
+        require(app.insertPathKeyframe() == 1, "safe splits of a half turn should still work");
+        const auto changed = app.snapshot().world;
+        for (const auto sample : {duration / 4, duration / 2, 3 * duration / 4}) {
+            const auto before = lumen::evaluatePersonPose(person, sample);
+            const auto after = lumen::evaluatePersonPose(changed->entities.at(person.id), sample);
+            require(lumen::distance(before.gazeDirection, after.gazeDirection) < 1e-8,
+                "an inserted key must preserve the gaze across the whole turn");
+        }
+        app.undo();
+        require(app.snapshot().world == original, "undo the split in one step");
+    }
+}
+
+void testFrameArticulatedPath() {
+    lumen::SpatialWorld world;
+    auto& person = world.entities["walker"];
+    person.id = "walker";
+    person.kind = lumen::EntityKind::Person;
+    person.closedBounds = {{0, 0, 0}, {1, 2, 1}};
+    person.openOffset = {10, 0, 0};
+    person.parameter = 1;
+    person.personPath = lumen::PersonPath{{
+        {0, {}, {1, 0, 0}}, {1'000'000'000, {1, 0, 0}, {1, 0, 0}},
+    }, false};
+    lumen::EditorApplication app(world);
+    auto& editor = app.session();
+    editor.setSelection(person.id);
+    const auto plot = lumen::buildEditorPathPlot(person);
+    for (const auto& key : plot.keyframes) {
+        require(key.position == lumen::evaluatePersonPose(person, key.atNs).position,
+            "waypoint markers must sit at the walking person's feet, even with an open offset");
+    }
+    for (const auto aspect : {0.75, 1.5}) {
+        editor.framePath(aspect);
+        const auto& view = editor.camera();
+        for (const auto& key : plot.keyframes) requireVisiblePoint(view, key.position, aspect);
+        for (const auto& sample : plot.densitySamples) requireVisiblePoint(view, sample.position, aspect);
+        for (const auto at : {0LL, 500'000'000LL, 1'000'000'000LL}) {
+            for (const auto corner : lumen::boxMesh(lumen::evaluatedEntityBounds(person, at)).vertices) {
+                requireVisiblePoint(view, corner, aspect);
+            }
+        }
+        requireFramed(view, {{0, 0, 0}, {2, 2, 1}}, aspect);
+    }
+    require(!app.store().canUndo() && !app.dirty(), "framing an articulated route is view-only");
+    const lumen::Vec3 picked{3, 1, -2};
+    editor.appendPersonPathKeyframe(person.id, 2'000'000'000, picked, {1, 0, 0});
+    const auto after = app.snapshot();
+    const auto& extended = after.world->entities.at(person.id);
+    require(lumen::evaluatePersonPose(extended, 2'000'000'000).position == picked
+            && lumen::buildEditorPathPlot(extended).keyframes.back().position == picked,
+        "a new waypoint must place the person and marker at the same clicked world position");
+    app.undo();
+    require(!app.dirty() && app.snapshot().world->entities.at(person.id) == person,
+        "undoing an appended waypoint must restore the articulated path");
+    for (auto& key : person.personPath->keyframes) key.positionOffset.x += 100;
+    editor.setPersonPath(person.id, *person.personPath);
+    editor.framePath(1.5);
+    requireFramed(editor.camera(), {{100, 0, 0}, {102, 2, 1}}, 1.5);
+}
+
 void testEditingAndHiddenStateUseWorldTransactions() {
     lumen::EditorApplication application;
     const std::uint64_t initialRevision = application.snapshot().revision;
@@ -1958,6 +2131,12 @@ void testPathPlotMatchesPoseSampling() {
     }, false};
     const auto check = [&](std::int64_t interval, std::size_t maximum) {
         const auto plot = lumen::buildEditorPathPlot(person, interval, maximum);
+        auto unwrapped = person;
+        unwrapped.personPath->loop = false;
+        for (const auto& key : plot.keyframes) {
+            require(key.position == lumen::evaluatePersonPose(unwrapped, key.atNs).position,
+                "key positions must match playback before the end of the path wraps");
+        }
         require(plot.densitySamples.size() <= maximum
                     && plot.densitySamples.front().atNs == 0
                     && plot.densitySamples.back().atNs
@@ -2244,6 +2423,14 @@ void testLightZonesAndDensityPathsAreExplicitlyVisualized() {
                     && command.text.front() == 'K';
             }) == 3,
         "every programmed position keyframe should have a viewport label");
+    std::size_t nextKey{};
+    for (const auto& label : pathFrame.overlays) {
+        if (!label.pathKey) continue;
+        require(label.anchorObject == personId && label.pathKey == nextKey,
+                "clicking a waypoint needs its original route and keyframe index");
+        ++nextKey;
+    }
+    require(nextKey == path.keyframes.size(), "the first waypoint must be clickable too");
 }
 
 void testUnicodeProjectRoundTrip() {
@@ -3178,6 +3365,9 @@ int main() {
         testCutawayAffectsOnlyViewportGeometryAndPicking();
         testNewEmptyLayoutKeepsDemoOutOfRealProjects();
         testSampleWalkIsAnExplicitUndoableEdit();
+        testWaypointAtPlayhead();
+        testInsertingDuringAHalfTurn();
+        testFrameArticulatedPath();
         testEditingAndHiddenStateUseWorldTransactions();
         testShowAllHiddenIsOneTransaction();
         testShowOnlySelectionPreservesLightingAndHistory();

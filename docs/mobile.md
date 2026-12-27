@@ -154,6 +154,18 @@ role. With more than one property, search by property name or ID.
 If the list cannot load, check your connection and choose **Refresh
 properties**. For a missing property snapshot choose **Retry connection**.
 
+On **Home**, open a light, camera, section or zone and choose **Pin to Home**.
+Up to six pins stay available across tabs. They clear when you leave this
+property or your access changes. Each light pin follows both the fixture ID
+and the Home Assistant entity. If either changes, the previous pin says
+**No longer in this snapshot** until you unpin it or the original binding
+returns. Check the connection before relying on a last known reading.
+
+Open **Settings → Load account details → Households**. **Show properties**
+lists property IDs and controller pairing. With several households or five
+properties in a household, search by household, property, ID or role. Check
+the IDs before sending an invitation or reviewing deletion.
+
 In **Settings → Load account details**, open **Active sessions**.
 **This phone** appears above **Other sessions**, ordered newest first.
 With five or more other sessions, search by client type or sign-in date.
@@ -177,8 +189,9 @@ saved passes** before deleting access you may need to upload them.
 To manage local storage while signed in or out, open **Settings → Saved
 mapping passes**. Review the property ID, coordinator, time, pass ID and
 pending count. When several passes are saved, search by property ID, pass
-ID or coordinator. Choose **Show interrupted only** to locate unfinished
-recordings. **Discard from phone** permanently deletes only the selected
+ID, date or coordinator. Filter interrupted, unsent or acknowledged work.
+**This property only** also matches the coordinator, even when two servers
+use the same property ID. **Discard from phone** permanently deletes only the selected
 local copy after confirmation. It cannot remove frames the controller already
 accepted. This action works offline. If the journal cannot be opened, free
 space or unlock the phone and choose **Retry storage check**.
@@ -360,8 +373,11 @@ After checking the property, enter a whole number from 0 to 10,000 or use
 **−1** and **+1**. **Reset to** returns the draft to the reported count.
 Only **Reconcile** and confirmation send the correction. If the world,
 section name, count, coverage or inference setting changes during review,
-check the new reading and confirm again. A failed refresh preserves your
-draft while you stay on **People**.
+check the new reading and confirm again. Unsent edits survive tab changes,
+Settings and a failed refresh. Use **Home → Count edits** or **People →
+Show edited only** to return to them. Matching observations retire edits.
+Leaving the property, losing a section or changing roles clears affected
+drafts. A queued correction still needs a fresh controller reading.
 
 Reconciliation queues an audited request for the paired edge. The controller
 rechecks the world and section count at delivery. If either has changed, it
@@ -463,7 +479,10 @@ disabled.
 2. For an empty first world the pass establishes the origin. When **Three
    surveyed positions required** appears, use the modeled coordinates of
    three real rear-lens positions. Separate A and B horizontally by at least
-   1 m. Place C at least 0.5 m to the side of that line.
+   1 m. Place C at least 0.5 m to the side of that line. To prepare all
+   three in advance, choose **Paste three positions**, enter one X Y Z
+   triple per line in A, B, C order and choose **Use these positions**.
+   This fills the fields without marking or uploading a position.
 3. At each mark, hold the rear camera lens at the measured location. Enter
    X, height Y and Z in metres, select **Mark position A**, **B** or **C**
    and stay still until the counter advances. If **Waiting for next pose**
@@ -476,7 +495,8 @@ disabled.
 4. Move slowly. Keep textured walls, corners and floor boundaries visible.
    Watch pose, depth and the pending encrypted frame count. Select
    **Finish this pass** once coverage and any required survey are complete.
-5. Review the sampled geometry, extent, survey check and base revision.
+5. Review the sampled geometry from **Top**, **Front** and **Side**.
+   Check the extent, survey result and base revision.
    Choose **Apply reviewed map** and confirm only if the result matches the
    property. For a bad pass, use **Discard saved pass**. During capture,
    **Cancel and delete pass** removes the local spool.
@@ -495,11 +515,14 @@ property. The pause applies to this selection and resets when you leave it.
 
 Each upload on **Map** shows how many frames the controller has
 acknowledged. If an upload fails, read **Last upload attempt** on the
-affected pass. When several passes are saved, **Retry this pass** retries
-one finished recording. **Retry upload** checks the whole queue for the
-selected property. Neither action submits an interrupted recording or
-approves a preview. When all frames have been acknowledged, retry requests
-the final result only. If the controller cannot confirm it, check the
+affected pass. When several passes are saved, search by date, pass ID or
+upload issue. Filter to **Unsent**, **Interrupted**, **Upload issues**,
+**Awaiting result** or **For review**. Filters leave the upload queue intact.
+**Retry this pass** resumes one finished recording. **Retry upload** checks
+the whole queue for this property. Neither action submits an interrupted
+recording or approves a preview. Once all frames have been acknowledged,
+choose **Check final result** to request just the completion receipt.
+If the controller cannot confirm it, check the
 world in Studio before discarding the phone’s copy.
 
 During a walkthrough, a failed upload retries on the next captured frame.

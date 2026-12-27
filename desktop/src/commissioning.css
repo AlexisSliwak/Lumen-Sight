@@ -1,0 +1,22 @@
+.assignment-review .reset { order: 1; }
+.assignment-review .row { padding: 4px 0; border-top: 1px solid var(--line); }
+.assignment-review .row button { flex-shrink: 0; }
+.assignment-review details .row small { margin: 0; }
+.assignment-fields .zone-options .toggle:focus-within { background: #22312e; }
+.undo-assignment-reset { justify-self: start; }
+.marker-entry .marker-actions { margin-top: 4px; gap: 4px 14px; }
+.marker-entry .marker-actions button,.marker-entry small button.plain { font-size: 12px; }
+.marker-entry .marker-actions .remove-marker { color: var(--warn); }
+.coordinate-editor {
+  padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--rail);
+  display: grid; gap: 10px; font-size: 13px; min-width: 0;
+}
+.coordinate-editor .coordinates { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); gap: 9px; }
+.coordinate-editor label { grid-column: span 2; }
+.coordinate-editor label:nth-child(-n+2) { grid-column: span 3; }
+.coordinate-editor .coordinates input { min-height: 34px; padding: 7px; font: 13px var(--mono); }
+.coordinate-editor input[aria-invalid=true]:not(:focus) { border-color: var(--gold); }
+.coordinate-editor .row button { min-height: 30px; font-size: 12px; padding-block: 5px; }
+.marker-entry :is(input,button,textarea,select),.assignment-fields :is(input,button,select,summary) {
+  scroll-margin-block: 80px;
+}

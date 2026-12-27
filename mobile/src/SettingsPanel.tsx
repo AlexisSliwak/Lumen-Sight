@@ -195,6 +195,10 @@ export function SettingsPanel({settings, updateOnly, mappingBusy}: {
       {help && <>
         <Text style={styles.label}>Connect to your property</Text>
         <Text style={styles.note}>Sign out before changing the HTTPS coordinator. Verify the address with your Owner and sign in with an authenticator or recovery code.</Text>
+        <Text style={styles.label}>Watch readings on Home</Text>
+        <Text style={styles.note}>Choose Pin to Home on a light, camera, section or zone. Tap a pinned reading to inspect it. Pins and count edits stay while the property is open. Use Count edits on Home to review corrections.</Text>
+        <Text style={styles.label}>Review household access</Text>
+        <Text style={styles.note}>Load account details in Settings to see which properties belong to each household. Check the household and its properties before inviting an Owner.</Text>
         <Text style={styles.label}>A light stays off</Text>
         <Text style={styles.note}>Check reported state and manual overrides first. In Home → Zone activity, find the zone and review its linked lights. Ask an Owner to check the sightline and camera calibration. Shadow mode never switches a light.</Text>
         <Text style={styles.label}>A camera needs attention</Text>

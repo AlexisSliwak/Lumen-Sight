@@ -106,6 +106,10 @@ test("builds a complete static Light Engine walkthrough", async () => {
     'Review checks', 'Compare with defaults', 'Choose another light', 'Reset changes',
     'Re-pick pixel', 'Undo move', 'Last health report', 'Last reported issue', 'Refresh occupancy',
     'Correct count', 'Assigned zones', 'Lights in this zone', 'Zone activity', 'Retry this pass',
+    'Create property here', 'Use recovery code', 'Not added', 'Update activity', 'Changes only',
+    'Pin check', 'Pinned only', 'Pin to Home', 'Count edits', 'Paste three positions', 'Check final result',
+    'Add marker', 'Edit coordinates', 'Undo reset', 'Apply keyframe', 'Insert at playhead', 'Frame path',
+    'Ways to clear the view', 'This property only', 'Other sign-ins',
     'Isolate Selection', 'Object → Duplicate', 'Compare timing', 'Clear 0.5s late',
     'Saved mapping passes', 'Discard from phone', 'Cancel and delete pass', 'Show flagged only', 'Needs attention',
     'Pause uploads', 'Resume uploads', 'Mark position A', 'Check controller']) {
@@ -794,6 +798,66 @@ test("saved instructions keep both versions of a step and exclude moving setup l
   assert.equal(destinations.get(property.href).kind, "Step 05 · Full property");
   assert.equal(destinations.get(desktop.href).title, "Create the Owner");
   assert.ok(!destinations.has("#setup-desktop-6"));
+});
+
+test("troubleshooting follows the exact step, including shared and nonconsecutive steps", () => {
+  const steps = ["#setup-desktop-1", "#setup-desktop-10", "#setup-property-10"];
+  const variants = steps.map(href => ({href, name: href.split("-")[1]}));
+  const local = {title: "Port in use", topic: true, href: "#local", helpFor: steps.slice(0, 2)};
+  const managed = {title: "Activation blocked", topic: true, href: "#activation", helpFor: steps.slice(2)};
+  const index = [{title: "Check tools", kind: "Step 01", variants: variants.slice(0, 1)},
+    {title: "Review", kind: "Step 10", variants: variants.slice(1)}, local, managed];
+  const places = guideDestinations(index);
+  assert.deepEqual(places.get(steps[0]).help, [local]);
+  assert.deepEqual(places.get(steps[1]).help, [local]);
+  assert.deepEqual(places.get(steps[2]).help, [managed]);
+  assert.equal(places.get(managed.href), managed);
+  assert.equal(places.has("#setup-property-1"), false);
+});
+
+test("every setup step has a searchable, offline troubleshooting topic in both builds", async () => {
+  for (const file of ["index.html", "standalone.html"]) {
+    const html = await readFile(new URL("dist/" + file, root), "utf8");
+    const steps = [...html.matchAll(/data-route="(\w+)" data-steps="([\d ]+)"/g)]
+      .flatMap(([, id, stages]) => stages.split(" ").map(stage => "#setup-" + id + "-" + stage));
+    const topics = [...html.matchAll(/<details id="([^"]+)" data-topic data-help-for="([^"]+)">\s*<summary>([^<]+)<\/summary>([\s\S]*?)<\/details>/g)]
+      .map(([, id, links, title, body]) => {
+        assert.match(body, /<p>.+<\/p>/, id);
+        assert.doesNotMatch(body, /href="(?!#)/, id);
+        for (const [, target] of body.matchAll(/href="#([^"]+)"/g)) {
+          assert.ok(html.includes('id="' + target + '"'), id + " links to " + target);
+        }
+        return {href: "#" + id, title, kind: "Operations", topic: true, helpFor: links.split(" "),
+          ...searchContent(body.replace(/<[^>]+>/g, " "))};
+      });
+    assert.deepEqual(new Set(topics.flatMap(topic => topic.helpFor)), new Set(steps), file);
+    const places = guideDestinations([...topics, {variants: steps.map(href => ({href}))}]);
+    const help = step => places.get("#setup-" + step).help.map(topic => topic.href);
+    assert.ok(help("desktop-4").includes("#help-port"));
+    assert.ok(!help("property-4").includes("#help-port"));
+    assert.ok(help("property-4").includes("#help-origin"));
+    assert.ok(!help("desktop-4").includes("#help-origin"));
+    assert.ok(!help("proof-2").includes("#help-launch"));
+    assert.ok(help("editor-2").includes("#help-launch"));
+    assert.ok(help("property-10").includes("#help-activation"));
+    assert.ok(!help("desktop-10").includes("#help-activation"));
+    for (const [query, href] of [["studio won't open", "#help-launch"], ["controller can't reach", "#help-origin"],
+      ["port 8787", "#help-port"], ["upload stuck", "#help-upload"],
+      ["eye height", "#help-calibration"], ["activation blocked", "#help-activation"]]) {
+      assert.equal(searchGuide(topics, query)[0]?.href, href, query);
+    }
+  }
+});
+
+test("typed apostrophes find the matching passage without changing its typography", () => {
+  const instruction = "The controller can’t reach the coordinator.";
+  const topic = {title: "Check the connection", href: "#connection",
+    ...searchContent("Inspect the network. ".repeat(16) + instruction + " Check the address. ".repeat(10))};
+  for (const query of ["can't reach", "can’t reach"]) {
+    const [hit] = searchGuide([topic], query);
+    assert.equal(hit?.href, topic.href);
+    assert.ok(hit.preview.includes(instruction), hit.preview);
+  }
 });
 
 test("progress preserves the exact setup step and known saved instructions without importing personal text", () => {

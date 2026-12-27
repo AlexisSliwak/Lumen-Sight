@@ -1,0 +1,25 @@
+.zone-filters .segmented { display: flex; flex-wrap: wrap; }
+.zone-filters .segmented button { flex: 1 0 auto; }
+.zone-filters small { margin-top: 7px; }
+.inspector .empty-state strong { max-width: 100%; overflow-wrap: anywhere; }
+.inspector .evidence button.plain,
+.inspector .zone-summary button.plain,
+.inspector button.section-link {
+  max-width: 100%;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.inspector button.section-link { align-self: start; }
+.inspector button.missing-zones { color: var(--gold); }
+.card.history > .row { margin-top: 12px; }
+.card.history p { padding-top: 10px; border-top: 1px solid var(--line); }
+.card.history .history-change {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  align-items: center;
+  justify-content: space-between;
+}
+.history-change span:first-child { color: var(--ink); }
+.card.history button { max-width: 100%; font-size: 12px; overflow-wrap: anywhere; }
+.card.history button[aria-pressed=true] { color: var(--mint); background: #264039; }

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-jmmYqD8fYcYQSgcfK9qvzAn2Mn8NIlDAjtEZ7uCXu7w='; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-7GucjschCC0npHLYsMVIRjH0E6ooGZ3P/dLZJzgeaIM='; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LumenSight · Light study</title>
 <style>
@@ -82,6 +82,25 @@ main{padding:25px clamp(18px,2.25vw,38px) 24px;margin:0 auto;min-width:0;width:1
 .limit{background:#192123;font-size:12px;padding:0 20px 13px;flex-wrap:wrap}
 .limit button,.comparison button,.study-tools button{font-size:12px;padding:6px 10px}
 .limit .tools,.comparison .tools,.study-tools{gap:6px}
+.limit .link{padding-inline:0}
+.limit .link[aria-expanded=true] svg{transform:rotate(90deg)}
+.choices{background:#192123;border-top:1px solid var(--border);padding:11px 20px 15px;font-size:12px;container-type:inline-size}
+.choices>.split{flex-wrap:wrap;gap:4px 10px}
+.choices .link{font-size:12px;padding:0}
+.options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;margin-top:9px}
+.option{display:grid;align-content:center;justify-content:stretch;gap:3px;padding:9px 11px;text-align:left;border-radius:9px;font-size:13px}
+button.option{color:var(--accent)}
+.option .ico{width:14px;height:14px}
+.option .split{gap:4px}
+.option small{font-weight:400;font-variant-numeric:tabular-nums}
+.option.sub{border:1px dashed #3a4a4d}
+@container (max-width:575px){
+ .options{grid-template-columns:1fr;gap:6px}
+}
+@container (min-width:410px) and (max-width:575px){
+ .option{grid-template-columns:1fr 1.2fr;gap:12px;align-items:center;padding:7px 11px}
+ .option small{text-align:right}
+}
 .bar .pair:last-child{flex-wrap:wrap;justify-content:flex-end;gap:4px 10px;min-width:0}
 .study-tools{display:flex;flex-shrink:0;margin-right:auto}
 .study-tools .pinned{color:var(--accent);border-color:#3b655a}
@@ -220,6 +239,7 @@ button .ico.right{width:14px;height:14px}
  .study-tools{order:3;flex-basis:100%}.study-tools button{flex:auto;padding-inline:6px;gap:5px}
  .comparison{padding:12px}
  .limit .tools{width:100%}.limit button{flex:1}
+ .choices{padding:10px 12px 12px}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}button:active:not(:disabled){transform:none}}
 </style>
@@ -264,7 +284,16 @@ const kv=(k,v,c='')=>`<div class="kv"><span>${k}</span><strong class="${c}">${v}
 const sq=(name,cls='')=>`<span class="sq ${cls}">${icon(name)}</span>`
 const check=(id,on,text,disabled=false)=>`<label class="check"><input type="checkbox" data-check="${id}" ${on?'checked':''} ${disabled?'disabled':''}>${text}</label>`
 const stepCm=5
-const slider=(id,label,value,low,high,disabled)=>`<div class="slider"><div class="split"><label for="${id}">${label}</label><output for="${id}" id="out-${id}">${(value/100).toFixed(2)} m</output></div><input type="range" id="${id}" min="${low}" max="${high}" value="${value}" step="${stepCm}" aria-valuetext="${(value/100).toFixed(2)} meters" ${disabled?'disabled':''}></div>`
+const dimensions=[
+ {id:'position',label:'From left wall',low:100,high:270,less:'Move left',more:'Move right'},
+ {id:'eye',label:'Eye height',low:70,high:210,less:'Lower eye height',more:'Raise eye height'},
+ {id:'divider',label:'Counter',low:0,high:240,less:'Lower counter',more:'Raise counter'},
+]
+const fixed=id=>id==='eye'&&s.origin==='floor'
+function slider({id,label,low,high}){
+ const value=s[id]
+ return `<div class="slider"><div class="split"><label for="${id}">${label}</label><output for="${id}" id="out-${id}">${metric(value/100)}</output></div><input type="range" id="${id}" min="${low}" max="${high}" value="${value}" step="${stepCm}" aria-valuetext="${(value/100).toFixed(2)} meters" ${fixed(id)?'disabled':''}></div>`
+}
 const BRAND=`<svg viewBox="0 0 34 34" fill="none" aria-hidden="true"><g stroke-width="2.6" stroke-linecap="round"><path d="M4 25 15 6M11 27 21.5 8" stroke="#abe4cf"/><path d="M18 27 27 12M25 27l5-8" stroke="#f8d398"/></g></svg>`
 const shell=document.getElementById('studio')
 const pages=[['room','Room','map'],['lights','Lights','bulb'],['sensors','Sensors','lens'],['services','Services','services'],['setup','Setup','setup']]
@@ -294,22 +323,23 @@ const exampleIndex=()=>s.origin==='eye'?examples.findIndex(([,x,y,d])=>s.positio
 // Study edits share immutable log entries. Moving through history restores the
 // simulated clock and reports verbatim, without replaying a lighting decision.
 const past=[],future=[]
-let pinned,editing,expanded=true
+let pinned,editing,expanded=true,choicesOpen=false
 const announce=msg=>{document.getElementById('announce').textContent=msg}
 const changed=(before,includeDraft=true)=>Object.keys(s).some(key=>
   key!=='page'&&key!=='view'&&(includeDraft||key!=='step')&&s[key]!==before[key])
-function remember(before){
-  past.push(before)
+function remember(scene,adjustment){
+  past.push({scene,adjustment})
   if(past.length>32)past.shift()
   future.length=0
 }
-function travel(undo){
+function travel(undo,focus){
   const from=undo?past:future,to=undo?future:past
   if(!from.length)return
-  to.push(s)
-  s={...from.pop(),page:s.page,view:s.view}
+  const {scene,adjustment}=from.pop()
+  to.push({scene:s,adjustment})
+  s={...scene,page:s.page,view:s.view}
   announce((undo?'Undone':'Redone')+' · '+sightStatus(ray())+' · Desired '+(s.edge?onOff(s.desired):'unknown')+' · Reported '+report())
-  render()
+  render(focus)
 }
 function ray(scene=s){
   const ox=scene.position/100,y=scene.origin==='floor'?0:scene.eye/100
@@ -331,6 +361,20 @@ function ray(scene=s){
 }
 const sightStatus=r=>r.known?(r.clear?'Clear':'Blocked'):'Unknown'
 const clearance=r=>r.known?(r.clear?'+':'')+Math.round(r.clearance*1000)/10+' cm':'Unknown'
+// Moving toward the counter can help or hurt, depending on eye height.
+// Try the actual slider stops in both directions using the same ray as the diagram.
+function nearestChange({id,low,high,less,more},r){
+  if(!r.known||fixed(id))return
+  const scene={...s}
+  for(let distance=stepCm;distance<=high-low;distance+=stepCm){
+    for(const value of [s[id]-distance,s[id]+distance]){
+      if(value<low||value>high)continue
+      scene[id]=value
+      const next=ray(scene)
+      if(next.clear!==r.clear)return {value,next,label:(value<s[id]?less:more)+' '+distance+' cm'}
+    }
+  }
+}
 function log(type,msg){
   s.log=[[s.at,type,msg],...s.log.slice(0,31)]
   announce(msg)
@@ -405,6 +449,13 @@ function showTiming(){
 function change(id){
   finishEdit()
   if(id==='compare-timing')return showTiming()
+  if(id==='toggle-changes'){
+    choicesOpen=!choicesOpen
+    render('toggle-changes')
+    if(choicesOpen)shell.querySelector('.limits').scrollIntoView({block:'nearest'})
+    return
+  }
+  if(id==='undo-change'&&past.at(-1)?.adjustment)return travel(true,past.at(-1).adjustment)
   if(id==='try-frames')id='camera'
   if(id==='try-block')id='near-blocked'
   if(id==='try-clear')id='near-clear'
@@ -445,6 +496,14 @@ function change(id){
     s.view='section'
     if(s.divider!==before.divider)log('eye','Counter set to '+metric(s.divider/100)+' · '+sightStatus(ray()))
   }
+  const adjustment=dimensions.find(item=>id==='adjust-'+item.id)
+  if(adjustment){
+    const choice=nearestChange(adjustment,ray())
+    if(!choice)return
+    s[adjustment.id]=choice.value
+    s.view='section'
+    log('eye',choice.label+' to '+metric(choice.value/100)+' · '+sightStatus(choice.next))
+  }
   if(id.startsWith('manual-')&&s.edge&&s.applied==='active'&&s.override!==id.slice(7)){
     s.override=id.slice(7)
     log('person','Owner selected '+keyLabel[s.override])
@@ -480,7 +539,11 @@ function change(id){
     if(id==='late-deadline')log('clock','Cleared 0.5s late · New requests '+requests)
     announce(trial[1]+' · Desired '+onOff(s.desired)+' · Reported '+report()+' · New requests '+requests)
   }else decide(s,log)
-  remember(before)
+  if(adjustment){
+    const result=measurements(s)
+    announce(result.Sightline+' · '+result.Clearance+' clearance · Desk zone '+result['Desk zone']+' · Desired '+result.Desired+' · Reported '+result.Reported)
+  }
+  remember(before,adjustment?id:undefined)
   render()
 }
 function plant(x,y,k=1){
@@ -730,7 +793,38 @@ function legend(r){
   <span class="key"><i class="zone"></i>Desk zone</span>
   ${s.view==='plan'&&s.camera&&s.edge?'<span class="key"><i class="cam"></i>Sensor field</span>':''}
   ${s.view==='section'&&referenceRay(r)?'<span class="key"><i class="reference"></i>Pinned ray</span>':''}
- </div><span class="distance">${s.view==='plan'?'8.0 × 5.0 m':'Section at z = 2 m'}</span></div>`
+ </div><span>Drag the person left or right</span><span class="distance">${s.view==='plan'?'8.0 × 5.0 m':'Section at z = 2 m'}</span></div>`
+}
+function choices(r){
+ const instruction=r.clear?'Blocking the view starts a 1s hold.':s.hold?'Clearing the view cancels the hold.':'The desk zone activates immediately.'
+ const undo=past.at(-1)?.adjustment&&(!editing||!changed(editing.before))
+ const options=dimensions.map(dimension=>{
+   const choice=nearestChange(dimension,r)
+   if(!choice){
+     const reason=fixed(dimension.id)?'Floor origin ignores eye height.':
+       `Always ${r.clear?'clear':'blocked'} from ${metric(dimension.low/100)} to ${metric(dimension.high/100)}.`
+     return `<div class="option sub"><strong>${dimension.label}</strong><small>${reason}</small></div>`
+   }
+   const label=`<span class="split">${choice.label}${icon('arrow')}</span><small>To ${metric(choice.value/100)} · ${clearance(choice.next)} clearance</small>`
+   return button('adjust-'+dimension.id,label,'','option','aria-describedby="change-note"')
+ })
+ return `<div class="split"><p id="change-note">Smallest change per slider in ${stepCm} cm steps. ${instruction}</p>
+   ${undo?button('undo-change','Undo change','undo','link'):''}</div>
+   <div class="options">${options.join('')}</div>`
+}
+function limits(r){
+ const open=choicesOpen&&r.known
+ return `<div class="limits">
+  <div class="limit split">
+   ${r.known?button('toggle-changes',r.clear?'Ways to block the view':'Ways to clear the view','chevron','link',
+     'aria-expanded="'+open+'" aria-controls="sightline-options"'):`<span class="sub">${s.edge?'Restore sensor evidence':'Start the controller'} to test the limit.</span>`}
+   <div class="tools">
+    ${button('near-clear','Just clear','','','title="Highest 5 cm step that clears the desk" '+(r.known?'':'disabled'))}
+    ${button('near-blocked','Just blocked','','','title="Lowest 5 cm step that blocks the desk" '+(r.known?'':'disabled'))}
+   </div>
+  </div>
+  <section id="sightline-options" class="choices" aria-label="Sightline changes" ${open?'':'hidden'}>${open?choices(r):''}</section>
+ </div>`
 }
 function room(){
  const r=ray(),chosen=exampleIndex()
@@ -744,18 +838,10 @@ function room(){
   <div class="art">${s.view==='plan'?plan():section()}</div>
   ${legend(r)}
   <div class="laboratory">
-   ${slider('position','From left wall',s.position,100,270,false)}
-   ${slider('eye','Eye height',s.eye,70,210,s.origin==='floor')}
-   ${slider('divider','Counter',s.divider,0,240,false)}
+   ${dimensions.map(slider).join('')}
    ${seg('origin',[['eye','Eye origin'],['floor','Floor'] ],s.origin)}
   </div>
-  <div class="limit split">
-   <span class="sub">${r.known?'Drag the person or test the counter limit.':'Restore sensor evidence to test the limit.'}</span>
-   <div class="tools">
-    ${button('near-clear','Just clear','','','title="Highest 5 cm step that clears the desk" '+(r.known?'':'disabled'))}
-    ${button('near-blocked','Just blocked','','','title="Lowest 5 cm step that blocks the desk" '+(r.known?'':'disabled'))}
-   </div>
-  </div>
+  ${limits(r)}
  </section>${inspector()}</div>`
 }
 function startTrial(){
@@ -930,9 +1016,9 @@ function history(){
   <section class="card pane stack">${titleblock()}${reasoning()}${facts()}${kv('Light requests',s.writes)}<p>The clock advances only when stepped. If a clear observation arrives exactly at the off deadline, it cancels the transition.</p>
   </section></div>`
 }
-function render(){
+function render(focus){
  const active=document.activeElement
- const id=active?.dataset?.act,ck=active?.dataset?.check
+ const id=focus??active?.dataset?.act,ck=active?.dataset?.check
  const clockFocus=active?.closest('.time')||id==='compare-timing'
  const previous=shell.dataset.page
  const view={room,lights,sensors,services,setup,history}[s.page]
@@ -970,7 +1056,14 @@ shell.addEventListener('change',e=>{
  if(e.target.dataset.check)change(e.target.dataset.check)
 })
 window.addEventListener('keydown',e=>{
- if(e.defaultPrevented||e.isComposing||e.altKey||!(e.ctrlKey||e.metaKey))return
+ if(e.defaultPrevented||e.isComposing||e.altKey)return
+ if(e.key==='Escape'&&choicesOpen&&!e.ctrlKey&&!e.metaKey&&e.target.closest?.('.limits')){
+  e.preventDefault()
+  change('toggle-changes')
+  shell.querySelector('[data-act="toggle-changes"]').scrollIntoView({block:'nearest'})
+  return
+ }
+ if(!(e.ctrlKey||e.metaKey))return
  if(e.target.isContentEditable||e.target.matches?.('textarea,input:not([type=range],[type=checkbox])'))return
  const key=e.key.toLowerCase()
  if(key!=='z'&&!(key==='y'&&e.ctrlKey&&!e.shiftKey))return
@@ -994,7 +1087,7 @@ function moveSlider(input){
   shell.querySelector('[data-act="redo"]').disabled=true
  }
  // The clock and trial outcomes stay the same until a decision changes.
- const previousLog=s.log
+ const previousLog=s.log,wasClear=ray().clear
  s[id]=input.valueAsNumber
  input.setAttribute('aria-valuetext',metric(s[id]/100))
  shell.querySelector('#out-'+id).value=metric(s[id]/100)
@@ -1005,6 +1098,7 @@ function moveSlider(input){
  const r=ray()
  shell.querySelector('.maphead .tag').outerHTML=tag(sightStatus(r),r.visible?'accent':'warn')
  shell.querySelector('.figcap').outerHTML=legend(r)
+ if(r.known&&(choicesOpen||r.clear!==wasClear))shell.querySelector('.limits').outerHTML=limits(r)
  shell.querySelector('.info').outerHTML=inspector()
  if(s.log!==previousLog)shell.querySelector('.time').outerHTML=timebar()
  if(pinned)shell.querySelector('.comparison').outerHTML=comparison()

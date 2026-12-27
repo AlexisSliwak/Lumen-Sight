@@ -1,11 +1,11 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
-import {ArrowLeft, Box, Cable, ChevronLeft, ChevronRight, CircleHelp, Cloud, Database, ExternalLink, HardDrive, KeyRound, Laptop, RefreshCw,
-  Search, Server, ShieldCheck, Unplug, Workflow} from 'lucide-react';
+import {ArrowLeft, Box, Cable, ChevronLeft, ChevronRight, CircleHelp, Cloud, Database, ExternalLink, HardDrive, KeyRound, Laptop,
+  Pin, PinOff, RefreshCw, Search, Server, ShieldCheck, Unplug, Workflow} from 'lucide-react';
 import type {Action, Component, Operation, Provider, ServiceList} from './contracts';
 import {message} from './forms';
 import {
-  checkAdvice, dockerLogCommand, inspected, inspectionFailed, matchesService, serviceChecks, serviceCondition, serviceStatus,
-  type Inspection, type ServiceActivity,
+  changeCounts, changeDescription, checkAdvice, compareServices, dockerLogCommand, inspected, inspectionFailed, matchesService, serviceChecks,
+  serviceCondition, serviceStatus, toggleServicePin, type Inspection, type ServiceActivity,
 } from './service-inspection';
 import './service-inspection.css';
 
@@ -39,6 +39,11 @@ export function useServiceDesk() {
     choose('local');
     set({});
   }
+  function togglePin() {
+    const report = reports[provider];
+    if (!report || pending.current[provider]) return;
+    set(prior => prior[provider] === report ? {...prior, [provider]: toggleServicePin(report)} : prior);
+  }
   async function perform(label: string, kind: Job['kind'], operation: () => Promise<ServiceList | void>) {
     // A slow Docker lookup must not prevent working in Railway. A confirmation or
     // credential change owns the controls until it finishes.
@@ -67,7 +72,8 @@ export function useServiceDesk() {
       }
     }
   }
-  return {provider, select, report: reports[provider], busy: jobs[provider]?.label ?? '', locked: exclusive(jobs), clear, perform};
+  return {provider, select, report: reports[provider], busy: jobs[provider]?.label ?? '', locked: exclusive(jobs),
+    clear, perform, togglePin};
 }
 
 type Desk = ReturnType<typeof useServiceDesk>;
@@ -178,7 +184,7 @@ function Inventory({list, desk, act, setup, refresh}: {
   list: ServiceList; desk: Desk; act: Act; setup: (() => void) | undefined; refresh: () => void;
 }) {
   const [query, search] = useState('');
-  const [review, filter] = useState(false);
+  const [filter, setFilter] = useState<'all' | 'review' | 'changes'>('all');
   const [page, select] = useState(0);
   // Keep the reviewed service stable if refresh reorders or resolves other checks.
   const [target, setTarget] = useState('');
@@ -186,7 +192,14 @@ function Inventory({list, desk, act, setup, refresh}: {
   const local = list.provider === 'local';
   const stale = !!desk.report?.error;
   const {all, flagged, title, advice, step, stopped} = useMemo(() => serviceChecks(list), [list]);
+  const pinned = desk.report?.pinned;
+  const changes = useMemo(() => pinned && compareServices(pinned.list, list), [pinned, list]);
+  const counts = useMemo(() => changes && changeCounts(changes), [changes]);
   const selected = target ? all.find(item => item.id === target) : undefined;
+  function applyFilter(next: typeof filter) {
+    setFilter(next === filter ? 'all' : next);
+    select(0);
+  }
   function showCheck(item?: Component) {
     setTarget(item?.id ?? '');
     requestAnimationFrame(() => {
@@ -196,14 +209,33 @@ function Inventory({list, desk, act, setup, refresh}: {
     });
   }
   const matches = useMemo(() => {
-    const rows = review ? flagged : all;
-    return query.trim() ? rows.filter(item => matchesService(item, query)) : rows;
-  }, [all, flagged, review, query]);
+    const rows = filter === 'review' ? flagged : filter === 'changes' && changes ?
+      Array.from(changes.values(), change => change.service) : all;
+    if (!query.trim()) return rows;
+    return rows.filter(item => {
+      const change = filter === 'changes' && changes?.get(item.id);
+      return matchesService(item, query) || (change && change.kind === 'changed' && matchesService(change.previous, query));
+    });
+  }, [all, flagged, changes, filter, query]);
   const pages = Math.ceil(matches.length / pageSize);
   const current = Math.max(0, Math.min(page, pages - 1));
   const visible = target ? (selected ? [selected] : []) : matches.slice(current * pageSize, (current + 1) * pageSize);
-  if (!all.length && !target) return <section ref={inventory} tabIndex={-1} aria-label="Service status">
+  const awaitingCheck = pinned?.list === list && pinned.checkedAt === desk.report?.checkedAt;
+  let empty = 'No services match these filters.';
+  if (!query.trim() && filter === 'changes') {
+    empty = awaitingCheck ? 'Refresh to compare another check.' :
+      stale ? 'The last known check matches the pin.' : 'No changes since the pinned check.';
+  } else if (!all.length) empty = 'No services were reported in this inspection.';
+  else if (!query.trim() && filter === 'review') empty = 'No services flagged in this inspection.';
+  const pinButton = <button className="plain" disabled={!!desk.busy || (stale && !pinned)}
+    aria-label={pinned ? 'Clear pin' : 'Pin check'}
+    title={pinned ? 'Forget this comparison' : 'Compare this check with later results in this session'}
+    onClick={() => {if (filter === 'changes') applyFilter('all'); desk.togglePin();}}>
+    {pinned ? <><PinOff size={15}/>Clear pin</> : <><Pin size={15}/>Pin check</>}
+  </button>;
+  if (!all.length && !target && !pinned) return <section ref={inventory} tabIndex={-1} aria-label="Service status">
     <p role="status">{local ? 'No services were reported.' : 'This environment returned no services. Check the project and environment in Railway.'}</p>
+    {!local && pinButton}
   </section>;
   return <section className="service-inventory" aria-label="Service status" ref={inventory}
     onKeyDown={event => {
@@ -222,11 +254,23 @@ function Inventory({list, desk, act, setup, refresh}: {
     </div>}
     {!target && <div className="row wrap">
       <label className="search grow"><Search size={16}/>
-        <input type="search" value={query} maxLength={256} placeholder="Filter by service, ID or status"
+        <input type="search" value={query} maxLength={256}
+          placeholder={filter === 'changes' ? 'Filter current or pinned results' : 'Filter by service, ID or status'}
           aria-label="Filter services" onChange={event => {search(event.currentTarget.value); select(0);}}/>
       </label>
-      <button className="ghost" aria-pressed={review} onClick={() => {filter(!review); select(0);}}>Needs review · {flagged.length}</button>
-      <small role="status">{matches.length} of {all.length} {pages > 1 ? 'matched' : 'shown'}</small>
+      <button className="ghost" aria-pressed={filter === 'review'} onClick={() => applyFilter('review')}>Needs review · {flagged.length}</button>
+      {pinButton}
+      <small role="status">{matches.length} of {filter === 'changes' && changes ? changes.size : all.length} {pages > 1 ? 'matched' : 'shown'}</small>
+    </div>}
+    {!target && pinned && changes && <div className="service-comparison row wrap" aria-label="Pinned service check" role="group">
+      <div className="grow" role="status">
+        <strong>Pinned check · {new Date(pinned.checkedAt).toLocaleString()}</strong>
+        <small>{stale && 'Last known · '}{counts || (awaitingCheck ?
+          'Refresh after a change to compare results.' : 'No differences from the pinned check.')}</small>
+      </div>
+      <button className="ghost" aria-pressed={filter === 'changes'} onClick={() => applyFilter('changes')}>
+        Changes only · {changes.size}
+      </button>
     </div>}
     {!target && pages > 1 && <div className="row wrap" role="group" aria-label="Service pages">
       <button disabled={!current} onClick={() => select(current - 1)}>Previous</button>
@@ -235,6 +279,16 @@ function Inventory({list, desk, act, setup, refresh}: {
     </div>}
     {visible.length ? <div className="list">
       {visible.map(service => {
+        const change = changes?.get(service.id);
+        if (change?.kind === 'missing') return <div key={service.id} className="service-entry service-missing">
+          <div className="service line">
+            <ServiceIcon id={local ? service.id : ''}/>
+            <div className="grow">
+              <h3>{service.name}</h3>
+              <small>{stale && 'Last known · '}No longer listed · Pinned status was {serviceStatus(service)}</small>
+            </div>
+          </div>
+        </div>;
         const condition = serviceCondition(list.provider, service, stopped);
         const tone = stale ? '' : condition === 'review' ? 'amber' : condition === 'healthy' || condition === 'deployed' ? 'mint' : '';
         return <div key={service.id} className="service-entry">
@@ -245,6 +299,7 @@ function Inventory({list, desk, act, setup, refresh}: {
               <small className={tone}>{stale && 'Last known · '}{serviceStatus(service)}
                 {local && condition === 'review' && service.status === 'running' && !service.health && ' · health not reported'}
                 {condition === 'optional' && ' · optional'}</small>
+              {change && <small className="service-change">Since pin · {changeDescription(list.provider, change)}</small>}
             </div>
             <div className="row wrap">
               {local && service.id === 'edge' && setup && <button disabled={!!desk.busy || stale} onClick={setup}>
@@ -257,8 +312,8 @@ function Inventory({list, desk, act, setup, refresh}: {
         </div>;
       })}
     </div> : !target && <div className="row wrap spread card">
-      <p>{review && !query.trim() ? 'No services flagged in this inspection.' : 'No services match these filters.'}</p>
-      <button onClick={() => {search(''); filter(false); select(0);}}>Clear filters</button>
+      <p>{empty}</p>
+      {(filter !== 'all' || query.trim()) && <button onClick={() => {search(''); applyFilter('all');}}>Clear filters</button>}
     </div>}
   </section>;
 }

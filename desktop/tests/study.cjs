@@ -53,6 +53,90 @@ module.exports = async function verifyStudy(win) {
     return prediction[5];
   };
 
+  const option = id => text('[data-act="adjust-' + id + '"]');
+  const focusedAction = () => evaluate('document.activeElement.dataset.act');
+  const expanded = () => evaluate('document.querySelector("#sightline-options").hidden === false');
+  const settings = () => evaluate('Array.from(document.querySelectorAll(".laboratory input"), input => input.valueAsNumber)');
+  await click('reset');
+  await example('Low eye');
+  await click('tick-500', 'pin', 'toggle-changes');
+  assert.equal(await expanded(), true);
+  assert.match(await option('position'), /Move left 5 cm\s*To 1\.95 m · \+0\.7 cm clearance/u);
+  assert.match(await option('eye'), /Raise eye height 5 cm\s*To 1\.15 m · \+3\.3 cm clearance/u);
+  assert.match(await option('divider'), /Lower counter 5 cm\s*To 1\.25 m · \+5 cm clearance/u);
+  assert.match(await text('.choices'), /cancels the hold/u);
+  assert.equal(await disabled('restore-pin'), true, 'looking at alternatives cannot change the study');
+  const holdBeforeChange = await text('.time');
+  for (const [id, values, gap] of [
+    ['position', [195, 110, 130], '+0.7 cm'],
+    ['eye', [200, 115, 130], '+3.3 cm'],
+    ['divider', [200, 110, 125], '+5 cm'],
+  ]) {
+    await click('adjust-' + id);
+    assert.deepEqual(await settings(), values, 'change exactly one dimension');
+    const [baseline, current] = await comparison();
+    assert.equal(baseline['Desk zone'], 'Hold 0.5s');
+    assert.equal(current['Desk zone'], 'Active');
+    assert.equal(current.Time, '0.5s');
+    assert.equal(current.Clearance, gap);
+    assert.equal(await focusedAction(), 'adjust-' + id);
+    assert.match(await text('#announce'), /Clear.*Desired On.*Reported On/u);
+    assert.match(await text('.figcap'), /Pinned ray/u);
+    await click('undo-change');
+    assert.equal(await focusedAction(), 'adjust-' + id);
+    assert.equal(await text('.time'), holdBeforeChange, 'return to the same log and partial hold between trials');
+    assert.equal(await disabled('restore-pin'), true);
+  }
+  assert.equal(await shortcut('Escape', {altKey:true}), true);
+  assert.equal(await shortcut('Escape', {}), false);
+  assert.equal(await focusedAction(), 'toggle-changes');
+  assert.equal(await expanded(), false);
+  assert.equal(await disabled('redo'), false, 'closing the choices preserves redo');
+  await click('toggle-changes');
+  assert.equal(await shortcut('z', {metaKey:true, shiftKey:true}), false);
+  assert.deepEqual(await settings(), [200, 110, 125]);
+  assert.match(await option('divider'), /Raise counter 5 cm\s*To 1\.30 m · 0 cm clearance/u, 'touching blocks the ray');
+  await click('adjust-divider');
+  assert.match(await text('.forecast'), /Desk hold · 1\.0s left/u);
+  assert.equal(await shortcut('z', {ctrlKey:true}), false);
+  assert.deepEqual(await settings(), [200, 110, 125]);
+  await click('undo-change');
+  assert.equal(await text('.time'), holdBeforeChange, 'the local undo follows the study history through redo and another trial');
+  await click('pin', 'reset');
+  assert.equal(await evaluate('document.querySelectorAll(".choices button").length'), 1, 'no stale return action or unreachable options');
+  assert.match(await option('divider'), /Raise counter 70 cm/u);
+  await click('adjust-divider', 'adjust-divider');
+  assert.deepEqual(await settings(), [200, 160, 160], 'the nearest reverse change can differ from the starting point');
+  await click('undo-change', 'undo-change');
+  assert.deepEqual(await settings(), [200, 160, 95], 'undo returns to the exact starting point');
+  await move('eye', 210);
+  await move('divider', 195);
+  assert.match(await option('position'), /Move left 50 cm/u, 'a high eye reverses the effect of moving left');
+  await click('adjust-position');
+  assert.deepEqual(await settings(), [150, 210, 195]);
+  assert.equal(await text('.maphead .tag'), 'Blocked');
+  assert.match(await option('position'), /Move right 5 cm/u);
+  await click('undo-change', 'origin-floor');
+  assert.match(await text('.choices'), /Floor origin ignores eye height/u);
+  await move('position', 270);
+  await move('divider', 25);
+  assert.match(await option('position'), /Move left 5 cm/u);
+  await click('adjust-position');
+  assert.deepEqual(await settings(), [265, 210, 25]);
+  await click('reset', 'try-frames');
+  assert.equal(await expanded(), false);
+  assert.equal(await evaluate('document.querySelector(".choices button")'), null, 'missing frames cannot produce geometry advice');
+  await click('camera');
+  assert.equal(await expanded(), true);
+  await click('go-services', 'edge', 'go-room');
+  assert.equal(await expanded(), false, 'stopping the controller hides suggestions');
+  await click('go-services', 'edge', 'go-room');
+  await click('adjust-divider', 'advance-deadline', 'manual-off', 'adjust-divider');
+  assert.match(await text('.info .data'), /Zone demand\s*On\s*Desired\s*Off\s*Reported\s*Off/u);
+  await click('undo-change');
+  assert.equal(await text('.maphead .tag'), 'Blocked');
+  await click('toggle-changes');
+
   await click('reset');
   assert.equal(await evaluate('!!document.querySelector("#position")'), true, 'move the observer in the room');
   await click('view-section');
@@ -216,6 +300,7 @@ module.exports = async function verifyStudy(win) {
     'keyboard users can hear the prediction without navigating the table');
   const hold = await text('.time');
   assert.equal(await disabled('restore-pin'), true, 'computing previews leaves the study untouched');
+  await click('toggle-changes');
   assert.equal(await evaluate(`new Promise(resolve => {
     let changes = 0;
     const observer = new MutationObserver(records => changes += records.length);
@@ -223,6 +308,7 @@ module.exports = async function verifyStudy(win) {
     setTimeout(() => {observer.disconnect(); resolve(changes)}, 600);
   })`), 0, 'no redraws even when wall time passes the simulated deadline');
   assert.equal(await text('.time'), hold);
+  await click('toggle-changes');
   assert.equal(await trial('late-deadline'), 'Off → On');
   assert.match(await text('.time'), /Off → On/);
   await click('go-history');
@@ -306,17 +392,17 @@ module.exports = async function verifyStudy(win) {
   assert.equal((await outcomes())[0].Desired, 'Off');
   assert.equal((await outcomes())[0].Reported, 'On');
   assert.equal(await trial('advance-deadline'), 'None');
-  await click('restore-pin', 'go-room');
+  await click('restore-pin', 'go-room', 'toggle-changes');
   for (const width of [320, 460, 660, 930, 1200]) {
     win.setContentSize(width, 760);
     await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
     const overflow = await evaluate(`Array.from(document.querySelectorAll(
-      'body, .time, .forecast, .forecast table, .forecast th, .forecast td, .forecast button'))
+      'body, .limit, .choices, .options, .option, .time, .forecast, .forecast table, .forecast th, .forecast td, .forecast button'))
       .filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.tagName)`);
     assert.deepEqual(overflow, [], 'deadline preview with withheld reports at width ' + width);
   }
 
-  await click('pin', 'reset', 'go-history');
+  await click('toggle-changes', 'pin', 'reset', 'go-history');
   await evaluate(`(() => {
     for (let i = 0; i < 35; i++) document.querySelector('[data-act="tick-500"]').click();
     for (let i = 0; i < 32; i++) document.querySelector('[data-act="undo"]').click();

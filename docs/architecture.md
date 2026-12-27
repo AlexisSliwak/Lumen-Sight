@@ -170,9 +170,13 @@ All clients use the same home-scoped authorization and runtime model:
   Overview share one connection. [Issue filtering](../shared/live-status.ts)
   runs against the last received snapshot. An absent eye-height result,
   including an omitted legacy field, stays unconfirmed. The editor owns
-  its subscription only while its Live status page is open. Overview keeps
-  up to 12 changes in memory, including individual fixture changes when the
-  total reporting on stays constant. Service status checks can run once per
+  its subscription only while its Live status page is open. Studio, the
+  terminal and the phone resolve pinned readings from the selected property.
+  A light pin follows both the fixture ID and the Home Assistant entity.
+  A missing binding cannot supply readings or controls from a replacement.
+  Studio Overview keeps 12 updates in memory with up to 50 individual fixture
+  changes per update, including changes when the total reporting on stays
+  constant. Service status checks can run once per
   provider concurrently. Connection changes and service actions remain exclusive.
 - `cli/` serves both the Electron workspace and the native editor. The latter
   uses a bounded private process pipe. The [terminal dashboard](running-locally.md#find-a-light-or-sensor)
@@ -196,10 +200,15 @@ All clients use the same home-scoped authorization and runtime model:
   Signing out or forgetting Railway retires its in-memory connection and
   pending requests. An uncertain change requires a new inspection before a
   subsequent operation. Last-known service status stays visible on failure.
+  A pinned check compares observations within the same provider and
+  environment. Removed services remain visible for comparison without
+  controls. A change of environment invalidates the comparison.
 - `mobile/` provides React Native Android/iOS account, home, camera, light,
   occupancy, and guided mapping flows. Strict TypeScript handles UI and client
   coordination; Codegen TurboModules retain native capture and secure storage
-  under the New Architecture.
+  under the New Architecture. Count edits live only in the selected property
+  session. Saved pass filters do not change upload scope. Survey coordinates
+  belong to a single capture and world revision.
 - `lumen_editor_native --home <id> --endpoint <url>` shows the world plus
   immutable runtime overlays.
 

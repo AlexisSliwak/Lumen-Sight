@@ -14,6 +14,7 @@ public:
     // Returns true when the operator chooses the local layout editor.
     bool draw(float scale, bool resumeLayout, bool connect = true);
     bool drawNotices(float scale);
+    [[nodiscard]] bool needsFrequentRefresh() const;
     void focusSearch();
     [[nodiscard]] static bool checkSearch();
     [[nodiscard]] static bool checkFormRecovery();
