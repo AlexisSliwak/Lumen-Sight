@@ -1459,9 +1459,10 @@ void testNestedCollectionControls() {
         editor.selectEntityElement("desk", lumen::EditorSelectionMode::Vertex, 0, true);
         editor.storeSnapSelection();
     };
+    const std::set<lumen::EditorVertexRef> visibleVertex{{"other", 0}};
     const auto onlyVisibleSelected = [&] {
         return editor.status().selection == "other" && !editor.status().snapSelectionStored
-            && editor.status().selectedVertexRefs == std::set<lumen::EditorVertexRef>{{"other", 0}};
+            && editor.status().selectedVertexRefs == visibleVertex;
     };
     selectAcrossCollections();
     editor.setCollectionHidden("Office", true);
@@ -1538,8 +1539,9 @@ void testNestedCollectionControls() {
     editor.selectEntityElement("desk", lumen::EditorSelectionMode::Vertex, 0, true);
     editor.selectEntityElement("other", lumen::EditorSelectionMode::Vertex, 0, true);
     app.undo();
+    const std::set<lumen::EditorVertexRef> visiblePair{{"other", 0}, {"other", 1}};
     require(editor.status().selection == "other" && editor.status().snapSelectionStored
-            && editor.status().selectedVertexRefs == std::set<lumen::EditorVertexRef>{{"other", 0}, {"other", 1}},
+            && editor.status().selectedVertexRefs == visiblePair,
         "undoing Show all must keep a visible snap set while dropping other hidden vertices");
 }
 
