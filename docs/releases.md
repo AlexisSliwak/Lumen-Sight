@@ -273,8 +273,10 @@ The pinned model check reads the project-owned reference images in the
 checkout. Docker excludes the two source image files from its build context.
 The publisher runs [the mobile packaging script](../scripts/ci/package-mobile-source.sh)
 against the reviewed commit, includes the shared TypeScript contracts and
-stamps the phone manifest with the exact tag version. The source archive
-participates in the same digest validation as the desktop packages.
+the iOS launcher check, and stamps the phone manifest with the exact tag
+version. The source archive gets the same digest checks as the desktop
+packages.
+
 For a direct Android release, configure the repository variable
 `LUMEN_ANDROID_CERT_SHA256` with the lowercase SHA-256 digest of the public
 signing certificate, without separators. Set the four Actions secrets

@@ -14,8 +14,8 @@ reopen the app to check its version. If your organization supplies an
 approved store build, install and update through that store.
 
 For a source build, use a checkout or extract the **LumenSight-Mobile** source archive.
-Keep `mobile/`, `shared/` and `docs/` together. The shared account, preferences
-and release contracts are part of the app. On Linux, compare
+Keep `mobile/`, `shared/`, `scripts/` and `docs/` together. The archive includes
+the shared contracts and the iOS launcher check. On Linux, compare
 `sha256sum LumenSight-Mobile-*-source.tar.gz` with the digest in Settings
 or the matching release's `SHA256SUMS` before extracting.
 

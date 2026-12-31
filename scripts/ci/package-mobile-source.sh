@@ -15,7 +15,8 @@ output="${1:?Choose an existing output directory}/$name"
 [[ -d $1 && ! -e $output && ! -L $output ]]
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
-git archive --format=tar "$GITHUB_SHA" -- mobile shared docs/mobile.md | tar -C "$temp" -xf -
+files=(mobile shared docs/mobile.md scripts/ci/test-ios-launcher.sh)
+git archive --format=tar "$GITHUB_SHA" -- "${files[@]}" | tar -C "$temp" -xf -
 node --input-type=module - "$temp/mobile/package.json" "$version" <<'JS'
 import {readFile, writeFile} from 'node:fs/promises';
 const [, , file, version] = process.argv;
@@ -24,7 +25,7 @@ if (pkg.version !== version.split('-')[0]) throw new Error('Mobile and desktop b
 pkg.version = version;
 await writeFile(file, JSON.stringify(pkg, null, 2) + '\n');
 JS
-for file in mobile/src/App.tsx mobile/pnpm-lock.yaml shared/{account,activation,camera-health,contracts,light-overrides,light-selection,live-status,occupancy,preferences,releases,wire}.ts docs/mobile.md; do
+for file in mobile/src/App.tsx mobile/pnpm-lock.yaml shared/{account,activation,camera-health,contracts,light-overrides,light-selection,live-status,occupancy,preferences,releases,wire}.ts docs/mobile.md scripts/ci/test-ios-launcher.sh; do
   [[ -s $temp/$file ]]
 done
-tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$temp" -czf "$output" mobile shared docs
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$temp" -czf "$output" "${files[@]}"
