@@ -135,9 +135,10 @@ const MAX_RECONNECT_COMMANDS = 16;
 
 interface IdleCheckpoint {
   readonly home: EdgeHome;
+  readonly source: CoreFrameSource;
   readonly authority: number;
   readonly session: symbol | undefined;
-  readonly capturedAtMs: number;
+  lastFrameMs: number;
   readonly savedAtUnixMs: number;
   readonly body: string;
 }
@@ -1466,7 +1467,7 @@ export class EdgeRuntime {
     }
   }
 
-  /** Native-frame entry point: owns its transaction and dispatches only after commit. */
+  /** Native-frame entry point: commit state changes before physical dispatch. */
   applyCoreFrame(
     homeId: string,
     occupancy: readonly EdgeOccupancy[],
@@ -1483,20 +1484,33 @@ export class EdgeRuntime {
     const dispatch = freshEvidence || !awaiting;
     const prior = this.#idleCheckpoints.get(homeId);
     const last = this.#stableFrame;
+    const authority = this.authorityGeneration;
+    const sameContext = last && last.homeId === homeId && last.session === session &&
+      last.authority === authority && last.source === source && last.awaiting === awaiting &&
+      (!dispatch || last.heldOnly === this.#heldOnly.get(homeId));
+    const sameSections = sameContext && occupancy.length === last.occupancy?.length &&
+      last.occupancy.every((section, i) => sameOccupancy(section, occupancy[i]));
+    const sameZones = sameContext && demands.length === last.demands.length &&
+      last.demands.every((demand, i) => sameDemand(demand, demands[i]));
+    const capturedAtMs = source === 'reconcile' ? undefined : emptyCheckpointTime(checkpoint);
+    // With no tokens the native restore loop has no timestamps to rebase.
+    // Require a completely unchanged store before skipping the write lock.
+    if (sameSections && sameZones && prior && capturedAtMs !== undefined &&
+        capturedAtMs >= prior.lastFrameMs && this.#store.frameUnchanged(last.version)) {
+      prior.lastFrameMs = capturedAtMs;
+      this.#updateSight(homeId, prior.home.worldRevision, demands);
+      if (freshEvidence && this.#holds.size) this.#releaseEmptyRooms(homeId, occupancy, demands);
+      return;
+    }
     // Only a successful commit can establish either form of reuse.
     if (prior) this.#idleCheckpoints.delete(homeId);
     this.#stableFrame = undefined;
     const {updated, idle, stable, worldRevision} = this.#store.transaction(() => {
       const {worldRevision} = this.#requiredHome(homeId);
-      const authority = this.authorityGeneration;
       const before = this.#store.frameVersion();
-      const sameContext = last && before && last.homeId === homeId && last.session === session &&
-        last.authority === authority && last.source === source && last.awaiting === awaiting &&
-        last.version.external === before.external && last.version.demandWrites === before.demandWrites &&
-        (!dispatch || last.heldOnly === this.#heldOnly.get(homeId));
-      const reuseOccupancy = sameContext && last.version.writes === before.writes &&
-        occupancy.length === last.occupancy?.length &&
-        last.occupancy.every((section, i) => sameOccupancy(section, occupancy[i]));
+      const sameVersion = last && before && last.version.external === before.external &&
+        last.version.demandWrites === before.demandWrites;
+      const reuseOccupancy = sameSections && sameVersion && last.version.writes === before.writes;
       const stageOccupancy = !reuseOccupancy && occupancy.length > 0;
       if (stageOccupancy) {
         const previous = this.#store.occupancyBySection(homeId, occupancy.map((section) => section.sectionId));
@@ -1507,12 +1521,10 @@ export class EdgeRuntime {
       }
       // A new evidence time writes occupancy and its event, but a trigger
       // might also have changed a zone or fixture during those writes.
-      const reuseDemand = sameContext && demands.length === last.demands.length &&
-        last.demands.every((demand, i) => sameDemand(demand, demands[i])) &&
+      const reuseDemand = sameZones && sameVersion &&
         (!stageOccupancy || this.#store.frameVersion()?.demandWrites === before.demandWrites);
       const updated = reuseDemand ? {lights: [], heldOnly: last.heldOnly}
         : this.#stageZoneDemand(homeId, demands, freshEvidence);
-      const capturedAtMs = source === 'missing' ? emptyCheckpointTime(checkpoint) : undefined;
       let idle: IdleCheckpoint | undefined;
       if (capturedAtMs === undefined) {
         this.#store.saveCoreCheckpoint(homeId, checkpoint);
@@ -1520,16 +1532,17 @@ export class EdgeRuntime {
         // Staging publishes an event for each occupancy, zone or light change.
         // Recheck the durable row in case a writer replaced it.
         const home = this.#requiredHome(homeId);
-        if (prior && prior.authority === authority && prior.session === session &&
+        if (before && source === 'missing' && prior?.source === source &&
+            prior.authority === authority && prior.session === session &&
             prior.home.eventSequence === home.eventSequence && prior.home.lifecycle === home.lifecycle &&
             prior.home.worldRevision === home.worldRevision && prior.home.configRevision === home.configRevision &&
-            capturedAtMs >= prior.capturedAtMs && (!dispatch || !updated.lights.length) &&
+            capturedAtMs >= prior.lastFrameMs && (!dispatch || !updated.lights.length) &&
             this.#store.matchesCoreCheckpoint(homeId, prior.body, prior.savedAtUnixMs)) {
           idle = prior;
         } else {
           const savedAtUnixMs = Date.now();
           const body = this.#store.saveCoreCheckpoint(homeId, checkpoint, savedAtUnixMs);
-          idle = {home, authority, session, capturedAtMs, savedAtUnixMs, body};
+          idle = {home, source, authority, session, lastFrameMs: capturedAtMs, savedAtUnixMs, body};
         }
       }
       // Remember only stages with no changes of their own. Repeated IDs can
@@ -1546,18 +1559,25 @@ export class EdgeRuntime {
           demands: reuseDemand ? last.demands : demands.map(({sight: _sight, ...demand}) => demand),
         };
       }
-      return {updated, idle, stable, worldRevision};
+      return {updated, idle: before ? idle : undefined, stable, worldRevision};
     });
     this.#stableFrame = stable;
-    if (idle) this.#idleCheckpoints.set(homeId, idle);
+    if (idle && capturedAtMs !== undefined) {
+      idle.lastFrameMs = capturedAtMs;
+      this.#idleCheckpoints.set(homeId, idle);
+    }
+    this.#updateSight(homeId, worldRevision, demands);
+    if (dispatch) this.#dispatchZoneDemand(homeId, updated);
+    if (freshEvidence && this.#holds.size) this.#releaseEmptyRooms(homeId, occupancy, demands);
+  }
+
+  #updateSight(homeId: string, worldRevision: number, demands: readonly ZoneDemand[]): void {
     const sights = demands.flatMap(demand => demand.sight ? [demand.sight] : []);
     if (!this.#stopped && sights.length > 0) {
       this.#latestSight.set(homeId, {worldRevision, at: monotonicMs(), zones: sights});
     } else {
       this.#latestSight.delete(homeId);
     }
-    if (dispatch) this.#dispatchZoneDemand(homeId, updated);
-    if (freshEvidence && this.#holds.size) this.#releaseEmptyRooms(homeId, occupancy, demands);
   }
 
   async applyZoneDemand(

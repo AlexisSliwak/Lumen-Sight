@@ -74,6 +74,7 @@ export interface HomeCatalogCheckpoint {
 }
 
 export interface FrameVersion {
+  readonly totalWrites: number;
   readonly writes: number;
   readonly demandWrites: number;
   readonly external: number;
@@ -475,7 +476,15 @@ export class EdgeStore {
     }
   }
 
-  // Only compare on this connection under BEGIN IMMEDIATE. total_changes()
+  // A read-only frame can finish at this statement's snapshot. Never use
+  // this weaker check to decide which writes or device actions to perform.
+  frameUnchanged(version: FrameVersion): boolean {
+    if (this.#transactionDepth !== 0) return false;
+    const row = this.#runtime.version.get();
+    return row?.writes === version.totalWrites && row.external === version.external;
+  }
+
+  // Establish the version only under BEGIN IMMEDIATE. total_changes()
   // includes our writes, data_version covers other writers. A savepoint can
   // still be rolled back by its caller, so it cannot establish a reusable frame.
   frameVersion(): FrameVersion | undefined {
@@ -486,7 +495,7 @@ export class EdgeStore {
     // upserts. Trigger effects remain visible. Like total_changes(), the
     // counters include completed statements even when later rolled back.
     const writes = row.writes - this.#outboxWrites;
-    return {writes, demandWrites: writes - this.#occupancyWrites, external: row.external};
+    return {totalWrites: row.writes, writes, demandWrites: writes - this.#occupancyWrites, external: row.external};
   }
 
   upsertHome(home: EdgeHome): void {

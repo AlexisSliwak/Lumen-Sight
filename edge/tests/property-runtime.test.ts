@@ -180,6 +180,40 @@ test('empty-room release needs a fresh, confident zero in every mapped section',
   assert.equal(current()?.overrideMode, 'auto');
 });
 
+test('a steady empty room retries a refused return to Auto without rewriting the checkpoint', async t => {
+  const {prepare, runtime, send, store, commands} = fixture(t);
+  await prepare();
+  assert.equal((await send('light.hold', 'vacancy-retry', 3, {
+    light_id: 'fixture', mode: 'forced_off', override_id: 'held', override_until: 'when_empty',
+  })).ok, true);
+  const first = Promise.withResolvers<void>();
+  const attempts: string[] = [];
+  runtime.attachCore({
+    mode: async (id, mode) => {
+      attempts.push(`${id}.${mode}`);
+      if (attempts.length === 1) await first.promise;
+    },
+    reported: async () => {}, clear: async () => {}, reconcile: async () => {},
+  });
+  const frame = (at: number) => runtime.applyCoreFrame('home',
+    [{homeId: 'home', sectionId: 'hall', name: 'Hall', count: 0, confidence: 'confirmed',
+      outdoor: false, lastEvidenceMonotonicMs: 0}],
+    [{zoneId: 'desk', active: false, reason: 'none'}], {captured_at_ms: at, tokens: []});
+  frame(1);
+  frame(2);
+  assert.deepEqual(attempts, ['lamp.auto']);
+  const saved = store.coreCheckpoint('home');
+  first.reject(new Error('Native mode change refused'));
+  await settle();
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'forced_off');
+  frame(3);
+  await settle();
+  assert.deepEqual(attempts, ['lamp.auto', 'lamp.auto']);
+  assert.deepEqual(store.coreCheckpoint('home'), saved);
+  assert.equal(store.light('home', 'fixture')?.overrideMode, 'auto');
+  assert.deepEqual(commands, [], 'Shadow never actuates');
+});
+
 test('a single wall-switch hold also rejects duplicates and pending-off readings', async t => {
   const {prepare, runtime, store} = fixture(t);
   await prepare();

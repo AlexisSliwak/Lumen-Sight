@@ -114,6 +114,9 @@ quality and projection; chunk assembly; decode/inference/submission queue bounds
 one camera's stall versus other cameras; fairness, dropped work and freshness;
 camera stop/restart generations; late callbacks; partial stdout/stderr lines;
 native process exit/hang/readiness; timer ordering and idle-home advancement.
+Replay steady frames with an empty checkpoint. Change the native session,
+replace the durable row and introduce a token. Check restart state, live sight
+and return-to-Auto retries across frames that skipped SQLite writes.
 Trace [health codes](../../../../shared/camera-health.ts) through the edge
 outbox, JSON and binary snapshots. Send unknown diagnostics and check for
 source disclosure. Race an old success against an authentication failure,

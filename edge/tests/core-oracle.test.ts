@@ -69,7 +69,7 @@ test('the edge negotiates partial and compact frames independently on each start
   }
 });
 
-test('only repeated missing frames reuse a checkpoint within one native session', async t => {
+test('empty checkpoints are reused only within one frame source and native session', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'lumen-oracle-missing-'));
   const store = new EdgeStore(join(directory, 'edge.sqlite'));
   const adapter = join(directory, 'oracle.mjs');
@@ -113,6 +113,8 @@ test('only repeated missing frames reuse a checkpoint within one native session'
   persisted(40);
   await oracle.submit({homeId: 'home', observations: [], monotonicMs: 50});
   persisted(50);
+  await oracle.submit({homeId: 'home', observations: [], monotonicMs: 55});
+  persisted(50);
   await missing(60);
   persisted(60);
   oracle.stop();
@@ -122,7 +124,7 @@ test('only repeated missing frames reuse a checkpoint within one native session'
   persisted(70);
   assert.deepEqual(readFileSync(trace, 'utf8').trim().split('\n'), [
     'FRAME_UNKNOWN', 'FRAME_UNKNOWN', 'RECONCILE', 'FRAME_UNKNOWN',
-    'FRAME', 'FRAME_UNKNOWN', 'FRAME_UNKNOWN', 'FRAME_UNKNOWN',
+    'FRAME', 'FRAME', 'FRAME_UNKNOWN', 'FRAME_UNKNOWN', 'FRAME_UNKNOWN',
   ]);
 });
 

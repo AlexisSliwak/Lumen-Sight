@@ -644,7 +644,8 @@ for (const source of ['fresh', 'missing'] as const) {
     assert.equal(readZones.mock.callCount() + readLights.mock.callCount() + readOccupancy.mock.callCount(),
       0, 'unchanged frames should not decode the catalog again');
     assert.equal(runtime.latestSight('home-1').zones[0]?.state, 'blocked');
-    assert.deepEqual(store.coreCheckpoint('home-1')?.value, {captured_at_ms: source === 'fresh' ? 10 : 1, tokens: []});
+    assert.deepEqual(store.coreCheckpoint('home-1')?.value, {captured_at_ms: source === 'fresh' ? 2 : 1, tokens: []},
+      'sight-only changes keep the committed empty checkpoint');
     const lamp = store.light('home-1', 'fixture-1');
     assert.ok(lamp);
     store.upsertLight({...lamp, desiredOn: true});
@@ -763,6 +764,86 @@ test('identical batches with duplicate transitions replay each change in order',
     Array(4).fill(['section_occupancy', 'section_occupancy', 'zone_runtime', 'zone_runtime']).flat());
 });
 
+for (const source of ['fresh', 'missing'] as const) {
+  test(`unchanged ${source} frames refresh sight without taking a SQLite write lock`, t => {
+    const {runtime, store, directory} = fixture(t, false);
+    using other = new DatabaseSync(join(directory, 'edge.sqlite'));
+    const version = () => other.prepare('PRAGMA data_version').get()?.data_version;
+    const frame = (at: number, state: 'clear' | 'blocked') => runtime.applyCoreFrame('home-1',
+      [{homeId: 'home-1', sectionId: 'hall', name: 'Hall', count: 0, confidence: 'confirmed',
+        outdoor: false, lastEvidenceMonotonicMs: 0}],
+      [{zoneId: 'desk', active: false, reason: 'none', sight: {zoneId: 'desk', state}}],
+      {captured_at_ms: at, tokens: []}, source);
+    frame(1, 'clear');
+    frame(2, 'clear');
+    const saved = store.coreCheckpoint('home-1');
+    const before = version();
+    for (let i = 3; i < 100; i++) frame(i, 'blocked');
+    assert.equal(version(), before, 'a steady frame must not write to the WAL');
+    assert.deepEqual(store.coreCheckpoint('home-1'), saved);
+    assert.equal(runtime.latestSight('home-1').zones[0]?.state, 'blocked');
+    other.exec('BEGIN IMMEDIATE');
+    try {
+      frame(100, 'clear');
+      assert.equal(runtime.latestSight('home-1').zones[0]?.state, 'clear');
+    } finally {
+      other.exec('ROLLBACK');
+    }
+    frame(99, 'blocked');
+    assert.deepEqual(store.coreCheckpoint('home-1')?.value, {captured_at_ms: 99, tokens: []},
+      'time moving backwards ends reuse, even across skipped ticks');
+    assert.deepEqual(store.pendingEvents().map(event => event.kind), ['section_occupancy', 'zone_runtime']);
+  });
+}
+
+test('a fresh checkpoint persists across session, evidence, restore data and writer changes', t => {
+  const {runtime, store, directory} = fixture(t, false);
+  using other = new DatabaseSync(join(directory, 'edge.sqlite'));
+  let session = Symbol();
+  let evidence = 0;
+  const empty = (at: number) => ({captured_at_ms: at, tokens: []});
+  const frame = (at: number, checkpoint: unknown = empty(at)) => runtime.applyCoreFrame('home-1',
+    [{homeId: 'home-1', sectionId: 'hall', name: 'Hall', count: 0, confidence: 'confirmed',
+      outdoor: false, lastEvidenceMonotonicMs: evidence}], [], checkpoint, 'fresh', session);
+  const saved = () => store.coreCheckpoint('home-1')?.value;
+  frame(1);
+  frame(2);
+  frame(3);
+  assert.deepEqual(saved(), empty(2));
+  session = Symbol();
+  frame(4);
+  assert.deepEqual(saved(), empty(4));
+  for (const value of [
+    {captured_at_ms: 5, tokens: [{id: 'occupied'}]},
+    {captured_at_ms: 6, tokens: [{id: 'occupied'}]},
+    empty(7), {...empty(8), extra: 'future state'}, {...empty(9), extra: 'future state'}, empty(10),
+  ]) {
+    frame(value.captured_at_ms, value);
+    assert.deepEqual(saved(), value);
+  }
+  frame(11);
+  assert.deepEqual(saved(), empty(10));
+  store.saveCoreCheckpoint('home-1', {captured_at_ms: 11, tokens: [{id: 'other'}]});
+  frame(12);
+  assert.deepEqual(saved(), empty(12));
+  other.exec("DELETE FROM core_checkpoints WHERE home_id='home-1'");
+  frame(13);
+  assert.deepEqual(saved(), empty(13));
+  evidence = 14;
+  frame(14);
+  assert.deepEqual(saved(), empty(14));
+  assert.equal(store.sectionOccupancy('home-1', 'hall')?.lastEvidenceMonotonicMs, 14);
+  frame(15);
+  assert.throws(() => store.transaction(() => {
+    frame(16);
+    assert.deepEqual(saved(), empty(16), 'savepoints cannot reuse a committed frame');
+    throw new Error('outer rollback');
+  }), /outer rollback/);
+  assert.deepEqual(saved(), empty(15));
+  frame(17);
+  assert.deepEqual(saved(), empty(17));
+});
+
 test('unchanged missing frames leave SQLite untouched but refresh live sight', t => {
   const {runtime, store, directory} = fixture(t, false);
   const reader = new DatabaseSync(join(directory, 'edge.sqlite'), {readOnly: true});
@@ -784,7 +865,7 @@ test('unchanged missing frames leave SQLite untouched but refresh live sight', t
     assert.equal(runtime.latestSight('home-1').zones[0]?.state, 'blocked');
     assert.deepEqual(store.pendingEvents().map(event => event.kind), ['section_occupancy', 'zone_runtime']);
     runtime.applyCoreFrame('home-1', [], [], {captured_at_ms: 101, tokens: []});
-    assert.notEqual(version(), initialVersion, 'fresh evidence always commits');
+    assert.notEqual(version(), initialVersion, 'returning to fresh evidence commits');
     assert.deepEqual(store.coreCheckpoint('home-1')?.value, {captured_at_ms: 101, tokens: []});
     assert.deepEqual(runtime.latestSight('home-1').zones, []);
   } finally {

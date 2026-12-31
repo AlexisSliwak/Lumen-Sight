@@ -553,7 +553,7 @@ native-process failure, new demand retries startup with bounded backoff and the
 persisted occupancy checkpoint. Explicit shutdown does not restart the process.
 Unchanged occupancy checkpoints do not append duplicate durable events; new
 evidence and occupancy transitions remain observable.
-The edge evaluates each native frame inside a SQLite transaction in WAL mode
+The edge commits native frame changes inside a SQLite transaction in WAL mode
 with `synchronous=NORMAL` and a five-second `busy_timeout`.
 Occupancy, zone and light changes, outbox events and the restart checkpoint
 commit together before physical dispatch. Commits survive process crashes
@@ -562,12 +562,15 @@ pairings, mobile sessions, command receipts, queued world commits, and
 world-cache pruning run an explicit full-sync durability fence
 (`PRAGMA synchronous=FULL`) so critical state reaches disk before returning.
 Sudden power loss can still roll back the newest unsynced runtime frames or
-events since the last checkpoint or fence. A repeated missing-input frame may
-reuse an empty, token-free checkpoint already persisted in the same native
-session. The durable row, authority, lifecycle, revisions and event sequence
-must still match. Timing and sight evaluation continue on every tick.
-Fresh evidence, reconciliation and the transition to an empty checkpoint
-still persist. A failed write rolls back the frame before actuation.
+events since the last checkpoint or fence. Repeated fresh or missing-input
+frames with unchanged occupancy and demand can reuse an empty checkpoint.
+With no tokens, restore has no timestamps to rebase. The edge skips the
+write lock only within the same session, source and authority, with monotonic
+time and no intervening writes on any connection. On missing input it can
+also verify the saved row, home revisions and event sequence under the lock.
+New evidence, changed demand, source transitions, reconciliation, tokens and
+unknown checkpoint fields still persist. Live sight and vacancy checks keep
+running. A failed write rolls back the frame before actuation.
 A Home Assistant report and its outbox event commit together. The edge
 settles pending command attribution only after that commit succeeds.
 A failed send schedules a retry before recording the unavailable status.
