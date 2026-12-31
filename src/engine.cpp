@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cctype>
 #include <cmath>
 #include <iomanip>
@@ -1325,26 +1326,18 @@ void SpatialEngine::visitObstacles(
         std::size_t index;
         double first;
     };
-    std::array<StackEntry, 64> fixedStack{};
-    std::size_t sp = 0;
-    std::vector<StackEntry> overflowStack;
+    // indexObstacles halves each range. At most one deferred sibling
+    // per size_t bit, plus the current node, can be on the stack.
+    std::array<StackEntry, std::numeric_limits<std::size_t>::digits + 1> stack;
+    std::size_t size = 0;
     const auto push = [&](std::size_t index, double first) {
         if (first == detail::SegmentSlabs::miss) return;
-        if (sp < fixedStack.size() && overflowStack.empty()) {
-            fixedStack[sp++] = {index, first};
-        } else {
-            overflowStack.push_back({index, first});
-        }
+        assert(size < stack.size());
+        stack[size++] = {index, first};
     };
     push(0, rootEntry);
-    while (sp > 0 || !overflowStack.empty()) {
-        StackEntry current{};
-        if (!overflowStack.empty()) {
-            current = overflowStack.back();
-            overflowStack.pop_back();
-        } else {
-            current = fixedStack[--sp];
-        }
+    while (size > 0) {
+        const auto current = stack[--size];
         if (haveHit() && current.first > nearest->parameter) continue;
         const ObstacleNode& node = obstacleNodes_[current.index];
         if (node.end == current.index + 1) {
@@ -2143,16 +2136,17 @@ ZoneSight SpatialEngine::zoneSightFrom(
             return sight;
         }
     }
-    std::array<const Obstacle*, 16> blockers{};
+    // Only the written prefixes of these per-ray buffers are read.
+    std::array<const Obstacle*, 16> blockers;
     std::size_t blockerCount{};
-    std::array<const Obstacle*, 16> clearCache{};
+    std::array<const Obstacle*, 16> clearCache;
     std::size_t clearCacheCount{};
     bool sampled{};
     // Pre-filter active obstacles overlapping the eye-to-zone envelope only
     // after the first probe fails to settle visibility. Keeps small local
     // obstacle sets in L1 across all remaining corner and opening probes.
     constexpr std::size_t kMaxCandidates = 48;
-    std::array<std::size_t, kMaxCandidates> candidateKeys{};
+    std::array<std::size_t, kMaxCandidates> candidateKeys;
     std::size_t candidateCount{};
     bool candidatesBuilt{};
     bool useCandidates{};
@@ -2303,8 +2297,7 @@ ZoneSight SpatialEngine::zoneSightFrom(
         ensureCandidates();
         // Probing reorders clearCache, while the opening grid keeps the exact
         // order in which blockers were discovered.
-        const auto found = blockers;
-        probeOpenings(eye, zone.bounds, std::span(found).first(blockerCount), probeClear);
+        probeOpenings(eye, zone.bounds, std::span(blockers).first(blockerCount), probeClear);
     }
     return sight;
 }
@@ -2387,7 +2380,12 @@ std::map<std::string, SectionOccupancy> SpatialEngine::evaluate(
     occupiedZones_.clear();
     auto occupancy = sectionOccupancy();
     bool reasonChanged = false;
+    // Both maps are built from the same immutable zone keys in map order.
+    auto viewIt = zoneViews_.begin();
+    auto stateIt = controller_.state_.begin();
     for (const auto& [id, zone] : world_.zones) {
+        assert(viewIt != zoneViews_.end() && viewIt->first == id);
+        assert(stateIt != controller_.state_.end() && stateIt->first == id);
         const auto section = world_.sections.find(zone.sectionId);
         const auto sectionCount = occupancy.find(zone.sectionId);
         bool occupied = section != world_.sections.end()
@@ -2404,7 +2402,7 @@ std::map<std::string, SectionOccupancy> SpatialEngine::evaluate(
         }
         if (occupied) occupiedZones_.insert(occupiedZones_.end(), id);
 
-        auto& view = zoneViews_.at(id);
+        auto& view = (viewIt++)->second;
         ZoneSight& sight = view.sight;
         sight = {};
         if (coverage_ == FrameCoverage::Incomplete) sight.state = SightState::Uncertain;
@@ -2444,7 +2442,7 @@ std::map<std::string, SectionOccupancy> SpatialEngine::evaluate(
         if (sight.state == SightState::Uncertain && sight.policy != SightPolicy::Legacy) {
             hold = config_.uncertainSightHoldMs;
         }
-        auto& state = controller_.state_.at(id);
+        auto& state = (stateIt++)->second;
         const auto previousReason = state.reason;
         controller_.observeZone(state, timeMs, demand, view.lastOffMultiplier, hold);
         reasonChanged |= state.reason != previousReason;

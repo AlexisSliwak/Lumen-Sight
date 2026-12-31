@@ -969,8 +969,10 @@ including exact concave and oblique surface outlines and box obstacles. Raw reco
 establish a physical occluder. A static supporting face may meet ground contact
 without hiding the person. Eye tests use the full eye error envelope, with a
 clear witness or a proof of blockage. An inconclusive aperture search returns
-uncertain. A spatial index prunes unrelated obstacles while retaining stable
-tie ordering.
+uncertain. The obstacle index splits each range in half, so a bounded stack
+can visit the nearer child first while retaining stable tie ordering. The
+engine evaluates zones, sight records and timers in the same immutable ID
+order, avoiding two tree searches per zone on every frame.
 
 The cache retains the installed world, one rollback generation and all unsent
 edits. A new commit stops before installation at 32 queued versions or 256 MiB

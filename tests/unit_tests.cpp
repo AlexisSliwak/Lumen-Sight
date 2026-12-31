@@ -1418,6 +1418,49 @@ void testUncalibratedManagedCameraRejected() {
             "managed camera observations must wait for calibration");
 }
 
+void testZoneSightAndTimersStayWithTheirIds() {
+    lumen::World world;
+    world.cameras.emplace("cam", lumen::Camera{"cam", {5.0, 2.5, 3.0}});
+    // Numeric insertion, lexical map order and deadline order all differ.
+    for (int i = 32; i >= 0; --i) {
+        const std::string id = "zone-" + std::to_string(i);
+        const double x = i % 2 == 0 ? 7.0 : 2.0;
+        world.zones.emplace(id, lumen::Zone{
+            id, {{x, 1.0, 4.8}, {x + 0.5, 2.0, 5.2}},
+            lumen::ZoneCategory::Task, 0, 10 + i, {}, {}, false,
+        });
+    }
+    const auto check = [](lumen::SpatialEngine& engine, bool forward) {
+        const std::vector<lumen::Observation> person{{
+            "cam", "actor", {5.0, 1.6, 5.0}, {forward ? 1.0 : -1.0, 0.0, 0.0},
+            0.9, lumen::Posture::Standing,
+        }};
+        static_cast<void>(engine.processFrameInPlace(0, person));
+        for (int i = 0; i <= 32; ++i) {
+            const std::string id = "zone-" + std::to_string(i);
+            const bool visible = (i % 2 == 0) == forward;
+            require((engine.sight(id).state == lumen::SightState::Clear) == visible
+                        && (engine.lightState(id) == lumen::LightState::On) == visible,
+                    "each zone must receive its own sight and demand");
+        }
+        static_cast<void>(engine.processFrameInPlace(1, {}));
+        static_cast<void>(engine.settleAt(27));
+        for (int i = 0; i <= 32; ++i) {
+            const bool pending = ((i % 2 == 0) == forward) && i > 16;
+            require(engine.lightState("zone-" + std::to_string(i))
+                        == (pending ? lumen::LightState::PendingOff : lumen::LightState::Off),
+                    "each zone must keep its own off deadline");
+        }
+    };
+    lumen::SpatialEngine engine(world);
+    check(engine, true);
+    auto copy = engine;
+    copy.resetTimeline();
+    check(copy, false);
+    require(engine.lightState("zone-32") == lumen::LightState::PendingOff,
+            "resetting the copy must leave the original timer intact");
+}
+
 void testSpatialEngineCacheCandidatesDeadlineAndTrackIndex() {
     // 1. Multi-blocker world exercising per-(eye, zone) candidate pre-filter,
     //    move-to-front clearCache, and setObstacleActive invalidation.
@@ -1571,6 +1614,7 @@ int main() {
          testRejectedGhostCannotIncrementOccupancy},
         {"uncalibrated_managed_camera_rejected",
          testUncalibratedManagedCameraRejected},
+        {"zone_sight_and_timers_stay_with_their_ids", testZoneSightAndTimersStayWithTheirIds},
         {"spatial_engine_cache_candidates_deadline_and_track_index",
          testSpatialEngineCacheCandidatesDeadlineAndTrackIndex},
     };
