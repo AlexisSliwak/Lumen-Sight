@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iomanip>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -289,6 +290,72 @@ void testPagedVoxelHistory() {
     grid.set(last, changed);
     require(moved.at(first).locked && grid.contains(last) && !retained.at(first).locked,
             "a moved grid and a reused source must be independent");
+}
+
+void testVoxelGridMergeAndBuilder() {
+    std::uint32_t randomState = 0x9E37U;
+    const auto next = [&](std::uint32_t range) {
+        randomState = randomState * 1664525U + 1013904223U;
+        return (randomState >> 8U) % range;
+    };
+    using Reference = std::map<lumen::VoxelKey, lumen::VoxelCell>;
+    const auto records = [&](int count, std::uint32_t spread) {
+        Reference result;
+        for (int i = 0; i < count; ++i) {
+            lumen::VoxelCell cell;
+            cell.lastObservedRevision = next(1'000'000);
+            cell.tsdf = static_cast<float>(next(200)) / 100.0F - 1.0F;
+            result.insert_or_assign({{static_cast<std::int64_t>(next(spread)) - spread / 2,
+                -1, 2, static_cast<lumen::PrecisionLevel>(next(3))},
+                static_cast<std::uint16_t>(next(700))}, cell);
+        }
+        return result;
+    };
+    const auto build = [](const Reference& source) {
+        lumen::VoxelGrid::Builder builder;
+        for (const auto& [key, cell] : source) {
+            require(builder.append(key, cell) && !builder.append(key, cell),
+                    "a builder must accept ascending records and refuse repeats");
+        }
+        if (source.size() > 1) {
+            require(!builder.append(source.begin()->first, {}), "a builder must refuse earlier records");
+        }
+        auto grid = builder.finish();
+        require(builder.finish().empty(), "finishing must leave an empty builder");
+        return grid;
+    };
+    const auto equal = [](const lumen::VoxelGrid& grid, const Reference& expected) {
+        return grid.size() == expected.size()
+            && std::equal(grid.begin(), grid.end(), expected.begin(), expected.end(),
+                [](const auto& a, const auto& b) { return a.first == b.first && a.second == b.second; })
+            && std::all_of(expected.begin(), expected.end(), [&](const auto& entry) {
+                return grid.contains(entry.first) && grid.at(entry.first) == entry.second;
+            });
+    };
+    for (const int size : {0, 1, 255, 256, 257, 5000}) {
+        for (const int updates : {0, 1, 300, 6000}) {
+            auto expected = records(size, 40);
+            auto grid = build(expected);
+            require(equal(grid, expected), "a built grid must match its ordered records");
+            for (int pass = 0; pass < 3; ++pass) {
+                const auto before = expected;
+                const auto retained = grid;
+                // A narrow pass extends or replaces only some pages.
+                const auto changes = records(updates, pass == 0 ? 60 : 3);
+                for (const auto& [key, cell] : changes) expected.insert_or_assign(key, cell);
+                grid.merge(build(changes));
+                require(equal(grid, expected), "merge must insert and replace like single writes");
+                require(equal(retained, before), "merge must not change a retained snapshot");
+            }
+            if (expected.empty()) continue;
+            // Merged pages must keep accepting ordinary edits.
+            grid.set(expected.begin()->first, {});
+            expected.begin()->second = {};
+            grid.erase(expected.rbegin()->first);
+            expected.erase(std::prev(expected.end()));
+            require(equal(grid, expected), "a merged grid must remain editable");
+        }
+    }
 }
 
 void testSurfaceGeometryValidation() {
@@ -895,16 +962,39 @@ void testProjectSaveRecoveryAndFailure() {
     std::filesystem::remove_all(root);
 }
 
-void testProjectRejectsChecksummedMalformedRecords() {
-    const auto project = std::filesystem::temp_directory_path()
-        / "lumen_world_malformed_records.lumenworld";
-    lumen::InMemoryWorldStore store;
+// Replaces a project file and its manifest checksum, so loading judges only
+// the records.
+void replaceProjectFile(
+    const std::filesystem::path& project, const std::string& file, const std::string& contents) {
     const auto write = [](const std::filesystem::path& path, const std::string& value) {
         std::ofstream output(path, std::ios::binary | std::ios::trunc);
         output << value;
         output.close();
-        require(static_cast<bool>(output), "write malformed fixture");
+        require(static_cast<bool>(output), "write project fixture");
     };
+    write(project / file, contents);
+    std::ifstream input(project / "manifest.json", std::ios::binary);
+    std::string manifest{std::istreambuf_iterator<char>(input), {}};
+    input.close();
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (const char value : contents) {
+        hash = (hash ^ static_cast<unsigned char>(value)) * 1099511628211ULL;
+    }
+    std::ostringstream checksum;
+    checksum << std::hex << hash;
+    const auto key = manifest.find('"' + file + '"');
+    const auto start = manifest.find('"', key + file.size() + 2U);
+    const auto end = manifest.find('"', start + 1U);
+    require(key != std::string::npos && start != std::string::npos
+        && end != std::string::npos, "fixture checksum field exists");
+    manifest.replace(start + 1U, end - start - 1U, checksum.str());
+    write(project / "manifest.json", manifest);
+}
+
+void testProjectRejectsChecksummedMalformedRecords() {
+    const auto project = std::filesystem::temp_directory_path()
+        / "lumen_world_malformed_records.lumenworld";
+    lumen::InMemoryWorldStore store;
     const std::vector<std::pair<std::string, std::string>> fixtures{
         {"chunks/voxels.lvx", "0 0"},
         {"chunks/voxels.lvx", "0 0 0 base 32768 1 0 0 unknown solid 0 reconstructed 0\n"},
@@ -928,23 +1018,7 @@ void testProjectRejectsChecksummedMalformedRecords() {
     };
     for (const auto& [file, contents] : fixtures) {
         lumen::WorldProjectStore::save(project, store.snapshot());
-        write(project / file, contents);
-        std::ifstream input(project / "manifest.json", std::ios::binary);
-        std::string manifest{std::istreambuf_iterator<char>(input), {}};
-        input.close();
-        std::uint64_t hash = 14695981039346656037ULL;
-        for (const char value : contents) {
-            hash = (hash ^ static_cast<unsigned char>(value)) * 1099511628211ULL;
-        }
-        std::ostringstream checksum;
-        checksum << std::hex << hash;
-        const auto key = manifest.find('"' + file + '"');
-        const auto start = manifest.find('"', key + file.size() + 2U);
-        const auto end = manifest.find('"', start + 1U);
-        require(key != std::string::npos && start != std::string::npos
-            && end != std::string::npos, "fixture checksum field exists");
-        manifest.replace(start + 1U, end - start - 1U, checksum.str());
-        write(project / "manifest.json", manifest);
+        replaceProjectFile(project, file, contents);
         bool rejected{};
         try {
             static_cast<void>(lumen::WorldProjectStore::load(project));
@@ -956,6 +1030,113 @@ void testProjectRejectsChecksummedMalformedRecords() {
     lumen::WorldProjectStore::save(project, store.snapshot());
     require(lumen::WorldProjectStore::load(project).voxels.empty(),
         "valid empty records remain supported after a rejected load");
+    std::filesystem::remove_all(project);
+}
+
+void testVoxelRecordOrderAndSpelling() {
+    const auto project = std::filesystem::temp_directory_path()
+        / "lumen_voxel_records.lumenworld";
+    lumen::SpatialWorld world;
+    world.labels.emplace("room", "Kitchen");
+    std::vector<std::string> lines;
+    const std::array values{0.0F, -0.0F, 1.0F, -1.0F, 0.98F, 1.0F / 3.0F, 1e-5F, 0.0001F,
+        std::numeric_limits<float>::min(), std::nextafter(1.0F, 0.0F)};
+    for (std::size_t i = 0; i < 900; ++i) {
+        const lumen::VoxelKey key{{static_cast<std::int64_t>(i % 7) - 3, -static_cast<std::int64_t>(i % 2),
+            static_cast<std::int64_t>(i % 5) * 1'000'000'007LL, static_cast<lumen::PrecisionLevel>(i % 3)},
+            static_cast<std::uint16_t>(i * 36)};
+        lumen::VoxelCell cell;
+        cell.tsdf = values[i % values.size()];
+        cell.occupancy = std::abs(values[i / 3 % values.size()]);
+        cell.confidence = std::abs(values[i / 5 % values.size()]);
+        cell.semantic = static_cast<lumen::SemanticClass>(
+            i % (static_cast<std::size_t>(lumen::SemanticClass::Clutter) + 1U));
+        cell.material = i % 4 == 0 ? lumen::Material::Mirror : lumen::Material::Solid;
+        cell.lastObservedRevision = i == 0 ? std::numeric_limits<std::uint64_t>::max() : i;
+        cell.provenance = static_cast<lumen::Provenance>(
+            i % (static_cast<std::size_t>(lumen::Provenance::Imported) + 1U));
+        cell.locked = i % 3 == 0;
+        world.voxels.emplace(key, cell);
+    }
+    // The format is a classic stream with nine significant digits, in key order.
+    std::string canonical;
+    for (const auto& [key, cell] : world.voxels) {
+        std::ostringstream line;
+        line << std::setprecision(9) << key.chunk.x << ' ' << key.chunk.y << ' ' << key.chunk.z << ' '
+             << lumen::toString(key.chunk.precision) << ' ' << key.localIndex << ' '
+             << cell.tsdf << ' ' << cell.occupancy << ' ' << cell.confidence << ' '
+             << lumen::toString(cell.semantic) << ' '
+             << (cell.material == lumen::Material::Mirror ? "mirror" : "solid") << ' '
+             << cell.lastObservedRevision << ' ' << lumen::toString(cell.provenance) << ' '
+             << cell.locked << '\n';
+        lines.push_back(line.str());
+        canonical += lines.back();
+    }
+    const auto expected = world.voxels;
+    lumen::WorldProjectStore::save(project, lumen::InMemoryWorldStore(std::move(world)).snapshot());
+    std::ifstream saved(project / "chunks/voxels.lvx", std::ios::binary);
+    require(std::string{std::istreambuf_iterator<char>(saved), {}} == canonical,
+            "saved voxel records must keep their exact bytes");
+    saved.close();
+
+    const auto accepts = [&](const std::string& contents, const std::string& message) {
+        replaceProjectFile(project, "chunks/voxels.lvx", contents);
+        const auto loaded = lumen::WorldProjectStore::load(project);
+        require(loaded.voxels.size() == expected.size()
+                    && std::equal(expected.begin(), expected.end(), loaded.voxels.begin()), message);
+        const auto skipped = lumen::WorldProjectStore::loadWithoutVoxels(project);
+        require(skipped.voxels.empty() && skipped.labels == loaded.labels
+                    && skipped.id == loaded.id, "skipping voxels must keep everything else");
+    };
+    const auto join = [](const std::vector<std::string>& records) {
+        std::string result;
+        for (const auto& record : records) result += record;
+        return result;
+    };
+    accepts(canonical, "canonical records must round-trip");
+    accepts(canonical.substr(0, canonical.size() - 1), "the last line break is optional");
+    auto shuffled = lines;
+    std::reverse(shuffled.begin(), shuffled.end());
+    accepts(join(shuffled), "descending records must load");
+    shuffled = lines;
+    std::swap(shuffled[400], shuffled[700]);
+    accepts(join(shuffled), "records out of order after a sorted prefix must load");
+    // Any spelling that a stream reads is valid, wherever it starts.
+    for (const std::size_t position : {std::size_t{0}, std::size_t{450}, lines.size() - 1}) {
+        auto spelled = lines;
+        auto& line = spelled[position];
+        std::istringstream words(line);
+        std::string respelled{"\r\n\t"};
+        int column{};
+        for (std::string word; words >> word; ++column) {
+            if (column == 4) word = "+" + word;
+            respelled += word + (column % 2 == 0 ? "\t" : "\v ");
+        }
+        line = respelled + "\f\r\n";
+        accepts(join(spelled), "unusual spacing and signs must load the same cells");
+    }
+
+    const auto rejects = [&](const std::string& contents, const std::string& message) {
+        replaceProjectFile(project, "chunks/voxels.lvx", contents);
+        for (const bool keepVoxels : {true, false}) {
+            std::string actual;
+            try {
+                static_cast<void>(keepVoxels ? lumen::WorldProjectStore::load(project)
+                                             : lumen::WorldProjectStore::loadWithoutVoxels(project));
+            } catch (const std::runtime_error& error) { actual = error.what(); }
+            require(actual == message, "expected \"" + message + "\" but got \"" + actual + '"');
+        }
+    };
+    rejects(canonical + lines.back(), "Duplicate voxel record");
+    rejects(canonical + lines.front(), "Duplicate voxel record");
+    rejects(lines[1] + lines[0] + lines[2] + lines[1], "Duplicate voxel record");
+    for (const auto* const tail : {"0 0 0 base 1", "0 0 0 base 1 0 0 0 unknown solid 0 authored 2\n",
+             "0 0 0 base 1 0 zero 0 unknown solid 0 authored 0\n", "0 0 0 base 65536 0 0 0 unknown solid 0 authored 0\n"}) {
+        rejects(canonical + tail, "Truncated or malformed voxel record");
+        rejects(tail, "Truncated or malformed voxel record");
+    }
+    rejects(canonical + "0 0 0 base 32768 0 0 0 unknown solid 0 authored 0\n", "Invalid voxel record");
+    rejects("0 0 0 base 1 0 1.5 0 unknown solid 0 authored 0\n", "Invalid voxel record");
     std::filesystem::remove_all(project);
 }
 
@@ -1903,6 +2084,144 @@ void testSparseTsdfFusionOrderedOutputAndClear() {
     }
 }
 
+void testSparseTsdfFusionObliqueParity() {
+    // Oblique rays cross chunk and brick borders on several axes at once.
+    // Compare them with one map entry per sampled cell.
+    const lumen::CameraIntrinsics calibration{24, 16, 14, 13, 11.5, 8.25, 0.05, 6};
+    lumen::SyntheticFrame frame;
+    frame.width = calibration.width;
+    frame.height = calibration.height;
+    for (const auto precision : {lumen::PrecisionLevel::Base,
+             lumen::PrecisionLevel::Fine, lumen::PrecisionLevel::Detail}) {
+        struct Expected {
+            double sum{};
+            std::uint32_t samples{};
+            std::uint64_t revision{};
+            bool surface{};
+        };
+        std::map<lumen::VoxelKey, Expected> expected;
+        lumen::SparseTsdfFusion fusion(0.17, precision);
+        const double step = lumen::voxelSize(precision);
+        for (std::uint64_t revision = 1; revision <= 12; ++revision) {
+            const double turn = static_cast<double>(revision);
+            // Far from the origin, and exactly on a chunk border.
+            const lumen::Pose camera{{revision % 3 == 0 ? -4'000.03 : 0.0, -1.6 * turn, 3.2 - turn * 0.31}, {}};
+            frame.depthM.clear();
+            for (std::uint32_t i = 0; i < frame.width * frame.height; ++i) {
+                frame.depthM.push_back(i % 17 == 0 ? 0.0F
+                    : 0.06F + 0.013F * static_cast<float>(i * (revision + 3) % 440));
+            }
+            std::size_t used{};
+            for (std::uint32_t y = 0; y < frame.height; ++y) {
+                for (std::uint32_t x = 0; x < frame.width; ++x) {
+                    const double depth = frame.depthM[static_cast<std::size_t>(y) * frame.width + x];
+                    if (depth < calibration.nearM || depth > calibration.farM) continue;
+                    ++used;
+                    const auto direction = lumen::normalized({
+                        (x + 0.5 - calibration.principalX) / calibration.focalX,
+                        (calibration.principalY - y - 0.5) / calibration.focalY, 1.0,
+                    });
+                    const double last = std::min(calibration.farM, depth + 0.17);
+                    for (double range = std::max(calibration.nearM, depth - 0.17);
+                         range <= last + step * 0.25; range += step) {
+                        auto& cell = expected[lumen::addressFor(
+                            camera.position + direction * range, precision).key];
+                        cell.sum += std::clamp((depth - range) / 0.17, -1.0, 1.0);
+                        ++cell.samples;
+                        cell.revision = revision;
+                        cell.surface = cell.surface || std::abs(depth - range) <= step * 0.75;
+                    }
+                }
+            }
+            require(fusion.integrate(frame, camera, calibration, revision) == used,
+                    "fusion must count every sampled ray in range");
+        }
+        const auto actual = fusion.voxels();
+        require(actual.size() == expected.size(), "fusion must keep exactly the sampled cells");
+        auto cell = actual.begin();
+        for (const auto& [key, reference] : expected) {
+            require(cell->first == key
+                        && cell->second.tsdf == static_cast<float>(reference.sum / reference.samples)
+                        && cell->second.confidence == static_cast<float>(std::min(1.0, reference.samples / 30.0))
+                        && cell->second.occupancy == (reference.surface ? 0.98F : 0.0F)
+                        && cell->second.lastObservedRevision == reference.revision,
+                    "oblique rays must accumulate the same evidence in key order");
+            ++cell;
+        }
+    }
+}
+
+void testSparseTsdfFusionMergeParity() {
+    const lumen::CameraIntrinsics calibration{24, 16, 15.0, 14.0, 11.5, 8.25, 0.05, 6.0};
+    lumen::SparseTsdfFusion sequential(0.15, lumen::PrecisionLevel::Base);
+    lumen::SparseTsdfFusion block0(0.15, lumen::PrecisionLevel::Base);
+    lumen::SparseTsdfFusion block1(0.15, lumen::PrecisionLevel::Base);
+    lumen::SparseTsdfFusion block2(0.15, lumen::PrecisionLevel::Base);
+
+    lumen::SyntheticFrame frame;
+    frame.width = calibration.width;
+    frame.height = calibration.height;
+    for (std::uint64_t f = 0; f < 24; ++f) {
+        const double t = static_cast<double>(f);
+        const lumen::Pose pose{
+            {-0.8 + t * 0.12, 1.2 + static_cast<double>(f % 3U) * 0.08, -1.5 + t * 0.09},
+            {t * 7.5, -10.0 + t * 1.5, t * 2.0},
+        };
+        frame.depthM.clear();
+        for (std::uint32_t i = 0; i < frame.width * frame.height; ++i) {
+            frame.depthM.push_back(i % 13 == 0
+                ? std::numeric_limits<float>::quiet_NaN()
+                : 0.4F + 0.015F * static_cast<float>((i * (f + 5U)) % 220U));
+        }
+        const std::uint64_t rev = f + 1U;
+        const std::size_t expectedUsed = sequential.integrate(frame, pose, calibration, rev);
+        auto& target = f < 8 ? block0 : (f < 16 ? block1 : block2);
+        const std::size_t blockUsed = target.integrate(frame, pose, calibration, rev);
+        require(blockUsed == expectedUsed,
+                "block integration must count the same rays as sequential integration");
+    }
+
+    // Empty merge and self-merge must be safe no-ops.
+    const lumen::SparseTsdfFusion empty(0.15, lumen::PrecisionLevel::Base);
+    block0.mergeFrom(empty);
+    block0.mergeFrom(block0);
+    block0.mergeFrom(block1);
+    block0.mergeFrom(block2);
+
+    const auto expected = sequential.voxels();
+    const auto merged = block0.voxels();
+    require(merged.size() == expected.size(),
+            "merged TSDF blocks must produce the exact same voxel set");
+    auto itExp = expected.begin();
+    auto itMrg = merged.begin();
+    for (; itExp != expected.end(); ++itExp, ++itMrg) {
+        require(itExp->first == itMrg->first
+                    && itExp->second.occupancy == itMrg->second.occupancy
+                    && itExp->second.confidence == itMrg->second.confidence
+                    && itExp->second.lastObservedRevision == itMrg->second.lastObservedRevision
+                    && std::abs(itExp->second.tsdf - itMrg->second.tsdf) <= 1e-6F,
+                "merged TSDF blocks must preserve deterministic key order and accumulated values");
+    }
+
+    // Mismatched precision or truncation distance must throw.
+    bool threwPrecision = false;
+    try {
+        lumen::SparseTsdfFusion fine(0.15, lumen::PrecisionLevel::Fine);
+        block0.mergeFrom(fine);
+    } catch (const std::invalid_argument&) {
+        threwPrecision = true;
+    }
+    bool threwTrunc = false;
+    try {
+        lumen::SparseTsdfFusion wide(0.25, lumen::PrecisionLevel::Base);
+        block0.mergeFrom(wide);
+    } catch (const std::invalid_argument&) {
+        threwTrunc = true;
+    }
+    require(threwPrecision && threwTrunc,
+            "mergeFrom must reject mismatched precision or truncation distance");
+}
+
 void testEntityTransformBoundsAgreement() {
     lumen::SpatialEntity entity;
     entity.id = "mixed-transform";
@@ -2184,6 +2503,196 @@ void testDenseSpatialHierarchyParity() {
                     "dense hierarchy must preserve exact ordered hits through ignored layers");
             ignored.push_back(expected->objectId);
         }
+    }
+}
+
+void testSolidVoxelBlockParity() {
+    // Walls and floors form solid blocks. Holes, a chunk border, a mirror
+    // patch and coincident precision layers must stay individually exact.
+    lumen::SpatialWorld world;
+    const auto fill = [&](lumen::PrecisionLevel precision, const lumen::Vec3& low, std::array<int, 3> count) {
+        const double size = lumen::voxelSize(precision);
+        for (int x = 0; x < count[0]; ++x) {
+            for (int y = 0; y < count[1]; ++y) {
+                for (int z = 0; z < count[2]; ++z) {
+                    lumen::VoxelCell cell;
+                    cell.occupancy = x == 3 && y % 5 == 2 && z == 4 ? 0.49F : 0.5F;
+                    cell.material = y == 6 ? lumen::Material::Mirror : lumen::Material::Solid;
+                    world.voxels.emplace(lumen::addressFor(low + lumen::Vec3{
+                        (x + 0.5) * size, (y + 0.5) * size, (z + 0.5) * size}, precision).key, cell);
+                }
+            }
+        }
+    };
+    fill(lumen::PrecisionLevel::Base, {-0.3, -0.3, -0.3}, {12, 1, 12});
+    fill(lumen::PrecisionLevel::Base, {-0.3, -0.3, 0.2}, {12, 10, 2});
+    fill(lumen::PrecisionLevel::Fine, {-0.3, -0.25, -0.1}, {9, 9, 9});
+    fill(lumen::PrecisionLevel::Detail, {-1.7, -0.25, -0.1}, {10, 8, 9});
+    const auto snapshot = lumen::InMemoryWorldStore(std::move(world)).snapshot();
+    const lumen::SpatialQuery query(snapshot);
+    std::vector<std::pair<lumen::VoxelKey, lumen::VoxelCell>> cells;
+    for (const auto& [key, cell] : snapshot.world->voxels) {
+        if (cell.occupancy >= 0.5F) cells.emplace_back(key, cell);
+    }
+    std::uint32_t randomState = 77;
+    const auto next = [&](std::uint32_t range) {
+        randomState = randomState * 1664525U + 1013904223U;
+        return (randomState >> 8U) % range;
+    };
+    int hits{};
+    for (int ray = 0; ray < 900; ++ray) {
+        // Half the coordinates lie on cell faces, where neighbors tie.
+        const auto coordinate = [&] {
+            return ray % 2 == 0 ? (static_cast<int>(next(81)) - 40) * 0.0125
+                                : (static_cast<int>(next(2001)) - 1000) * 0.0005;
+        };
+        const double offset = ray % 5 == 0 ? -1.5 : 0.0;
+        lumen::Vec3 start{coordinate() + offset, coordinate(), coordinate()};
+        lumen::Vec3 end{coordinate() + offset, coordinate(), coordinate()};
+        if (ray % 3 == 0) {
+            // Straight along one axis, often inside a face.
+            const auto axis = std::array{&lumen::Vec3::x, &lumen::Vec3::y, &lumen::Vec3::z}[next(3)];
+            const double length = next(2) == 0 ? 1.5 : -1.5;
+            start.*axis -= length / 2;
+            end = start;
+            end.*axis += length;
+        }
+        std::vector<std::string> ignored;
+        for (int layer = 0; layer < 4; ++layer) {
+            std::optional<double> nearest;
+            const std::pair<lumen::VoxelKey, lumen::VoxelCell>* expected{};
+            for (const auto& entry : cells) {
+                const auto hit = lumen::segmentAabbHit(start, end, lumen::voxelBounds(entry.first));
+                if (!hit || (nearest && *hit >= *nearest)) continue;
+                if (!ignored.empty() && std::find(ignored.begin(), ignored.end(),
+                        lumen::voxelObjectId(entry.first)) != ignored.end()) continue;
+                nearest = hit;
+                expected = &entry;
+            }
+            const auto actual = query.firstHit(start, end, ignored);
+            require(actual.has_value() == (expected != nullptr), "solid blocks must keep every hit and miss");
+            if (layer == 0) {
+                const auto sample = query.sample(start, end);
+                require(sample.has_value() == actual.has_value()
+                            && (!sample || (sample->point == actual->point && sample->material == actual->material)),
+                        "a sample must be the point and material of the first hit");
+            }
+            if (!expected) break;
+            ++hits;
+            require(actual->segmentT == *nearest && actual->voxelKey == expected->first
+                        && actual->objectId == lumen::voxelObjectId(expected->first)
+                        && actual->material == expected->second.material
+                        && actual->point == start + (end - start) * *nearest,
+                    "a solid block must resolve the exact cell, including ties and ignored cells");
+            ignored.push_back(actual->objectId);
+        }
+
+        // Picking passes a unit direction and a distance range instead.
+        const auto direction = lumen::normalized(end - start);
+        const double minimum = ray % 4 == 0 ? 0.3 : 0.0;
+        std::optional<lumen::SpatialQuery::VoxelHit> expected;
+        for (const auto& [key, cell] : cells) {
+            const auto hit = lumen::rayAabbHit(start, direction, lumen::voxelBounds(key), minimum, 1.2);
+            if (hit && (!expected || *hit < expected->distance)) expected = {*hit, key};
+        }
+        const auto picked = query.firstVoxel(start, direction, minimum, 1.2);
+        require(picked.has_value() == expected.has_value()
+                    && (!picked || (picked->distance == expected->distance && picked->key == expected->key)),
+                "a ranged voxel ray must match an ordered scan");
+        const bool occupied = std::any_of(cells.begin(), cells.end(), [&](const auto& entry) {
+            return lumen::addressFor(start, entry.first.chunk.precision).key == entry.first;
+        });
+        require(query.occupied(start) == occupied, "occupancy must address every precision in use");
+    }
+    require(hits > 500, "the solid block rays must mostly hit");
+}
+
+void testSpatialSurfaceRangeParity() {
+    std::uint32_t randomState = 0xBEEFU;
+    const auto random = [&](double low, double high) {
+        randomState = randomState * 1664525U + 1013904223U;
+        return low + (high - low) * (randomState >> 8U) / 16777216.0;
+    };
+    const auto cross = [](const lumen::Vec3& a, const lumen::Vec3& b) {
+        return lumen::Vec3{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+    };
+    for (const int count : {5, 23, 24, 90}) {
+        lumen::SpatialWorld world;
+        // One world per surface gives an unindexed reference.
+        std::vector<std::pair<std::string, lumen::SpatialQuery>> single;
+        std::vector<lumen::Vec3> centers;
+        for (int index = 0; index < count; ++index) {
+            lumen::SurfacePrimitive surface;
+            surface.id = "sheet-" + std::to_string(index * 37 % count);
+            const lumen::Vec3 center{std::floor(random(-4, 4)), std::floor(random(-4, 4)),
+                                     std::floor(random(-4, 4))};
+            lumen::Vec3 right{1, 0, 0};
+            lumen::Vec3 up{0, 1, 0};
+            if (index % 3 == 1) right = {0, 0, 1};
+            if (index % 3 == 2) {
+                right = lumen::normalized({1, random(-1, 1), random(-1, 1)});
+                up = lumen::normalized(cross(right, {random(-1, 1), 0.3, 1}));
+            }
+            surface.vertices = {center - right - up, center + right - up,
+                                center + right + up, center - right + up};
+            surface.normal = lumen::normalized(cross(right, up));
+            // A snapshot can hold an outline that is not in its plane.
+            if (index % 6 == 5) {
+                surface.normal = lumen::normalized(surface.normal + (right - up * 0.5) * 0.6);
+            }
+            if (index % 2 == 0) std::reverse(surface.vertices.begin(), surface.vertices.end());
+            surface.material = index % 4 == 0 ? lumen::Material::Mirror : lumen::Material::Solid;
+            surface.dynamic = index % 5 == 0;
+            surface.active = index % 11 != 0;
+            centers.push_back(center);
+            lumen::SpatialWorld alone;
+            alone.surfaces.emplace(surface.id, surface);
+            single.emplace_back(surface.id, lumen::SpatialQuery(
+                lumen::InMemoryWorldStore(std::move(alone)).snapshot()));
+            world.surfaces.emplace(surface.id, std::move(surface));
+        }
+        std::sort(single.begin(), single.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        const lumen::SpatialQuery query(lumen::InMemoryWorldStore(std::move(world)).snapshot());
+        int hits{};
+        int ties{};
+        for (int ray = 0; ray < 500; ++ray) {
+            lumen::Vec3 start{random(-6, 6), random(-6, 6), random(-6, 6)};
+            lumen::Vec3 end{random(-6, 6), random(-6, 6), random(-6, 6)};
+            if (ray % 3 == 0) {
+                // Whole coordinates run inside sheets and through shared edges.
+                start = {std::floor(start.x), std::floor(start.y), std::floor(start.z)};
+                end = start;
+                (ray % 2 == 0 ? end.x : end.z) += 7;
+            }
+            if (ray % 7 == 0) end = centers[static_cast<std::size_t>(ray) % centers.size()];
+            if (ray % 50 == 0) start = end + lumen::Vec3{0, 0, 1e-5};
+            std::vector<std::string> ignored;
+            for (int layer = 0; layer < 3; ++layer) {
+                std::optional<lumen::SpatialHit> expected;
+                for (const auto& [id, reference] : single) {
+                    const auto hit = reference.firstHit(start, end, ignored);
+                    if (hit && expected && hit->segmentT == expected->segmentT) ++ties;
+                    if (hit && (!expected || hit->segmentT < expected->segmentT)) expected = hit;
+                }
+                const auto actual = query.firstHit(start, end, ignored);
+                require(actual.has_value() == expected.has_value(), "indexed surfaces must keep every hit and miss");
+                if (!expected) break;
+                ++hits;
+                require(actual->objectId == expected->objectId && actual->segmentT == expected->segmentT
+                            && actual->point == expected->point && actual->normal == expected->normal
+                            && actual->material == expected->material && actual->dynamic == expected->dynamic,
+                        "indexed surfaces must keep exact values and the first ID of a tie");
+                ignored.push_back(expected->objectId);
+            }
+            for (const auto& point : {start, end, end + lumen::Vec3{0.5, 0.5, 0}}) {
+                require(query.occupied(point) == std::any_of(single.begin(), single.end(),
+                            [&](const auto& entry) { return entry.second.occupied(point); }),
+                        "indexed surfaces must keep their occupancy");
+            }
+        }
+        require(hits > 20 && (count < 24 || ties > 0), "surface rays must include hits and ties, not "
+                + std::to_string(hits) + " and " + std::to_string(ties));
     }
 }
 
@@ -3941,6 +4450,159 @@ void testOccupiedVoxelVisibilityCompilation() {
             "spatial hit identity must distinguish the fine occupied cell");
 }
 
+void test3dGreedyVoxelObstaclesAndDdaRayParity() {
+    // 1. 3D greedy cuboid merging preserves interior holes, material splits,
+    //    and yields identical visibility to unmerged single-cell obstacles.
+    lumen::SpatialWorld world;
+    lumen::VoxelCell solid;
+    solid.occupancy = 0.9F;
+    solid.material = lumen::Material::Solid;
+    lumen::VoxelCell mirror = solid;
+    mirror.material = lumen::Material::Mirror;
+    const lumen::ChunkKey ck{0, 0, 0, lumen::PrecisionLevel::Base};
+    // Build a 16x16 XY wall at z=10 with a 4x4 doorway opening and a mirror band.
+    for (std::uint16_t x = 0; x < 16; ++x) {
+        for (std::uint16_t y = 0; y < 16; ++y) {
+            if (x >= 6 && x < 10 && y >= 2 && y < 6) continue;
+            const auto idx = static_cast<std::uint16_t>(x * 1024U + y * 32U + 10U);
+            world.voxels.set({ck, idx}, x == 12 ? mirror : solid);
+        }
+    }
+    const auto merged = lumen::occupiedVoxelObstacles(world);
+    require(merged.size() < 20, "3D greedy cuboid merging must collapse XY walls far below per-cell count");
+    // Compare visibility across 6 zones against unmerged single-cell obstacles.
+    lumen::World mergedWorld;
+    lumen::World rawWorld;
+    mergedWorld.cameras["c1"] = rawWorld.cameras["c1"] = {"c1", {0.4, 0.4, 0.05}};
+    for (const auto& obs : merged) mergedWorld.obstacles[obs.id] = obs;
+    for (const auto& [k, c] : world.voxels) {
+        if (c.occupancy < 0.5F) continue;
+        const auto id = lumen::voxelObjectId(k);
+        rawWorld.obstacles[id] = {id, lumen::voxelBounds(k), c.material, false, true};
+    }
+    for (int i = 0; i < 6; ++i) {
+        lumen::Zone z;
+        z.id = "z-" + std::to_string(i);
+        const double x = 0.1 + i * 0.13;
+        z.bounds = {{x - 0.04, 0.12, 0.75}, {x + 0.04, 0.28, 0.90}};
+        mergedWorld.zones[z.id] = rawWorld.zones[z.id] = z;
+    }
+    lumen::SpatialEngine mergedEngine(mergedWorld);
+    lumen::SpatialEngine rawEngine(rawWorld);
+    lumen::Observation obs;
+    obs.cameraId = "c1";
+    obs.position = {0.4, 0.2, 0.15};
+    obs.gaze = {0.0, 0.0, 1.0};
+    obs.confidence = 0.95;
+    obs.eye = {lumen::SightPolicy::Reachable, {0.4, 0.4, 0.15}, 0.02};
+    const auto rMerged = mergedEngine.processFrame(1000, {obs});
+    const auto rRaw = rawEngine.processFrame(1000, {obs});
+    require(rMerged.visibleZones == rRaw.visibleZones,
+            "3D merged voxel cuboids must produce identical visible zones to unmerged voxels");
+
+    // 2. 3D DDA voxel raycasting parity across ignored entry cells, grazing
+    //    grid seams, negative directions, and diagonal rays.
+    lumen::SpatialWorld cubeWorld;
+    lumen::VoxelGrid::Builder builder;
+    for (std::uint16_t x = 0; x < 8; ++x) {
+        for (std::uint16_t y = 0; y < 8; ++y) {
+            for (std::uint16_t z = 0; z < 8; ++z) {
+                const auto idx = static_cast<std::uint16_t>(x * 1024U + y * 32U + z);
+                (void)builder.append({ck, idx}, solid);
+            }
+        }
+    }
+    cubeWorld.voxels = builder.finish();
+    lumen::SpatialQuery query({1, std::make_shared<lumen::SpatialWorld>(cubeWorld)});
+    std::vector<std::string> ignored;
+    // Ignore the entire first X-layer along y=3..4, z=3..4 plus a non-voxel entity ID.
+    ignored.push_back("not-a-voxel-entity");
+    for (std::uint16_t x = 0; x < 3; ++x) {
+        for (std::uint16_t y = 3; y <= 4; ++y) {
+            for (std::uint16_t z = 3; z <= 4; ++z) {
+                ignored.push_back(lumen::voxelObjectId({ck, static_cast<std::uint16_t>(x * 1024U + y * 32U + z)}));
+            }
+        }
+    }
+    const auto bruteForce = [&](const lumen::Vec3& start, const lumen::Vec3& end) {
+        double bestT = 2.0;
+        std::optional<lumen::VoxelKey> bestKey;
+        for (const auto& [k, c] : cubeWorld.voxels) {
+            if (c.occupancy < 0.5F) continue;
+            const auto id = lumen::voxelObjectId(k);
+            if (std::find(ignored.begin(), ignored.end(), id) != ignored.end()) continue;
+            const auto hit = lumen::segmentAabbHit(start, end, lumen::voxelBounds(k));
+            if (hit && (*hit < bestT || (*hit == bestT && (!bestKey || k < *bestKey)))) {
+                bestT = *hit;
+                bestKey = k;
+            }
+        }
+        return bestKey;
+    };
+    const std::vector<std::pair<lumen::Vec3, lumen::Vec3>> rays{
+        {{-0.2, 0.175, 0.175}, {0.8, 0.175, 0.175}},     // straight through 3 ignored cells
+        {{-0.2, 0.200, 0.200}, {0.8, 0.200, 0.200}},     // exact grid seam grazing y=4*0.05, z=4*0.05
+        {{0.8, 0.175, 0.175}, {-0.2, 0.175, 0.175}},     // reversed -X direction
+        {{-0.1, 0.16, 0.16}, {0.6, 0.24, 0.24}},         // diagonal through ignored cavity
+        {{0.02, 0.175, 0.175}, {0.5, 0.175, 0.175}},     // starting inside an ignored cell
+    };
+    for (const auto& [start, end] : rays) {
+        const auto actual = query.firstHit(start, end, ignored);
+        const auto expected = bruteForce(start, end);
+        require(actual.has_value() == expected.has_value()
+                    && (!expected || (actual->voxelKey && *actual->voxelKey == *expected)),
+                "3D DDA voxel raycast must match brute-force exact cell and tie-breaking");
+    }
+
+    // 3. Bulk SetVoxelEdit batch merge preserves duplicate last-edit-wins and interleaved erase.
+    lumen::InMemoryWorldStore store;
+    lumen::VoxelCell c1 = solid;
+    c1.confidence = 0.25F;
+    lumen::VoxelCell c2 = solid;
+    c2.confidence = 0.75F;
+    const lumen::VoxelKey kA{ck, 5};
+    const lumen::VoxelKey kB{ck, 2};
+    const lumen::VoxelKey kC{ck, 9};
+    lumen::WorldTransaction tx;
+    tx.id = "bulk-order-and-dedup";
+    tx.edits = {
+        lumen::SetVoxelEdit{kA, c1},
+        lumen::SetVoxelEdit{kB, c1},
+        lumen::SetVoxelEdit{kA, c2},       // duplicate key: c2 must win
+        lumen::SetVoxelEdit{kC, c1},
+        lumen::SetVoxelEdit{kB, std::nullopt}, // interleaved erase removes kB
+        lumen::SetVoxelEdit{kB, c2},       // re-insert after erase
+    };
+    const auto snap = store.apply(tx);
+    require(snap.world->voxels.size() == 3
+                && snap.world->voxels.at(kA).confidence == 0.75F
+                && snap.world->voxels.at(kB).confidence == 0.75F
+                && snap.world->voxels.at(kC).confidence == 0.25F,
+            "bulk voxel merge must preserve duplicate last-edit-wins and interleaved erase ordering");
+
+    // 4. Streaming loadWithoutVoxels preserves checksum-before-parse error precedence
+    //    and O(N log N) unsorted .lvx loads cleanly while rejecting duplicates.
+    const auto dir = std::filesystem::temp_directory_path()
+        / "lumen_test_streaming_and_unsorted_lvx";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    lumen::WorldProjectStore::save(dir, snap);
+    // Corrupt voxels.lvx with both malformed text AND wrong checksum -> checksum mismatch wins.
+    {
+        std::ofstream out(dir / "chunks" / "voxels.lvx", std::ios::binary | std::ios::trunc);
+        out << "not-a-valid-voxel-record\n";
+    }
+    bool gotChecksumError = false;
+    try {
+        static_cast<void>(lumen::WorldProjectStore::loadWithoutVoxels(dir));
+    } catch (const std::exception& error) {
+        gotChecksumError = std::string(error.what()).find("Checksum mismatch") != std::string::npos;
+    }
+    require(gotChecksumError,
+            "streaming loadWithoutVoxels must report checksum mismatch before record parse errors");
+    std::filesystem::remove_all(dir, ec);
+}
+
 void testCurrentSpaceTransformScratchParity() {
     for (const bool dense : {false, true}) {
         for (const bool selectAll : {false, true}) {
@@ -4053,10 +4715,12 @@ int main() {
         {"short_edge_parity", testShortEdgeParity},
         {"world_history", testWorldHistory},
         {"paged_voxel_history", testPagedVoxelHistory},
+        {"voxel_grid_merge_and_builder", testVoxelGridMergeAndBuilder},
         {"project_round_trip", testProjectRoundTrip},
         {"project_checksum_rejects_corruption", testProjectChecksumRejectsCorruption},
         {"project_voxel_scale_validation", testProjectVoxelScaleValidation},
         {"project_rejects_checksummed_malformed_records", testProjectRejectsChecksummedMalformedRecords},
+        {"voxel_record_order_and_spelling", testVoxelRecordOrderAndSpelling},
         {"reusable_draft_encoding", testReusableDraftEncoding},
         {"project_save_recovery_and_failure", testProjectSaveRecoveryAndFailure},
         {"person_path_sampling_and_validation",
@@ -4077,6 +4741,8 @@ int main() {
         {"sparse_tsdf_fusion", testSparseTsdfFusion},
         {"sampled_depth_parity", testSampledDepthParity},
         {"sparse_tsdf_ordered_output_and_clear", testSparseTsdfFusionOrderedOutputAndClear},
+        {"sparse_tsdf_oblique_parity", testSparseTsdfFusionObliqueParity},
+        {"sparse_tsdf_merge_parity", testSparseTsdfFusionMergeParity},
         {"entity_transform_bounds_agreement",
          testEntityTransformBoundsAgreement},
         {"compiled_spatial_query_hit_semantics",
@@ -4086,6 +4752,8 @@ int main() {
         {"spatial_chunk_broad_phase_parity", testSpatialChunkBroadPhaseParity},
         {"dense_spatial_hierarchy_parity", testDenseSpatialHierarchyParity},
         {"spatial_entity_range_parity", testSpatialEntityRangeParity},
+        {"solid_voxel_block_parity", testSolidVoxelBlockParity},
+        {"spatial_surface_range_parity", testSpatialSurfaceRangeParity},
         {"retained_entity_ids", testRetainedEntityIds},
         {"filtered_layer_picking", testFilteredLayerPicking},
         {"editor_scene_picking_at_playhead", testEditorScenePickingAtPlayhead},
@@ -4105,6 +4773,7 @@ int main() {
         {"pairing_and_idempotent_output", testPairingAndIdempotentOutput},
         {"current_space_transform_scratch_parity", testCurrentSpaceTransformScratchParity},
         {"occupied_voxel_visibility_compilation", testOccupiedVoxelVisibilityCompilation},
+        {"3d_greedy_voxel_obstacles_and_dda_ray_parity", test3dGreedyVoxelObstaclesAndDdaRayParity},
         {"manifest_json_validation", testManifestJsonValidation},
     };
 

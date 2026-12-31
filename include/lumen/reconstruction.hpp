@@ -2,6 +2,7 @@
 
 #include "lumen/protocol.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -101,6 +102,9 @@ public:
         const CameraIntrinsics& intrinsics,
         std::uint64_t observedRevision);
     void clear();
+    // Deterministically merge another fusion accumulator with identical
+    // precision and truncation parameters into this one.
+    void mergeFrom(const SparseTsdfFusion& other);
     [[nodiscard]] VoxelGrid voxels() const;
     [[nodiscard]] std::vector<WorldEdit> edits() const;
 
@@ -112,29 +116,58 @@ private:
 
     struct Accumulator {
         double tsdfSum{};
-        std::uint32_t samples{};
         std::uint64_t lastObservedRevision{};
+        std::uint32_t samples{};
         bool surfaceObserved{};
+    };
+
+    // A ray stays in one chunk for many samples, and a surface fills only a
+    // thin part of it. Allocate a chunk's cells in 4x4x4 bricks on first use.
+    static constexpr std::int32_t kBrickSize = 4;
+    static constexpr std::int32_t kBricksPerChunk =
+        static_cast<std::int32_t>(kVoxelsPerChunk) / kBrickSize;
+    struct Chunk {
+        using Brick = std::array<Accumulator, kBrickSize * kBrickSize * kBrickSize>;
+        // One-based positions in bricks, in local voxel order. Zero is empty.
+        std::array<std::uint16_t, kBricksPerChunk * kBricksPerChunk * kBricksPerChunk> slots{};
+        std::vector<Brick> bricks;
+
+        [[nodiscard]] Accumulator& at(std::int32_t x, std::int32_t y, std::int32_t z);
+    };
+
+    struct ChunkKeyHash {
+        [[nodiscard]] std::size_t operator()(const ChunkKey& key) const noexcept {
+            auto mix = [](std::uint64_t h) noexcept {
+                h ^= h >> 33;
+                h *= 0xff51afd7ed558ccdULL;
+                h ^= h >> 33;
+                h *= 0xc4ceb9fe1a85ec53ULL;
+                return h ^ (h >> 33);
+            };
+            std::uint64_t h = mix(static_cast<std::uint64_t>(key.x));
+            h = mix(h ^ (static_cast<std::uint64_t>(key.y) * 0x9e3779b97f4a7c15ULL));
+            h = mix(h ^ (static_cast<std::uint64_t>(key.z) * 0xbf58476d1ce4e5b9ULL));
+            h ^= static_cast<std::uint64_t>(key.precision);
+            return static_cast<std::size_t>(h);
+        }
+    };
+
+    struct RayCacheKey {
+        std::uint32_t width{};
+        std::uint32_t height{};
+        double focalX{};
+        double focalY{};
+        double principalX{};
+        double principalY{};
+        bool operator==(const RayCacheKey&) const = default;
     };
 
     double truncationDistanceM_{};
     PrecisionLevel precision_{PrecisionLevel::Base};
-    struct VoxelHash {
-        std::size_t operator()(const VoxelKey& key) const noexcept {
-            std::size_t hash{};
-            const auto add = [&hash](std::size_t value) {
-                hash ^= value + 0x9e3779b9U + (hash << 6U) + (hash >> 2U);
-            };
-            add(std::hash<std::int64_t>{}(key.chunk.x));
-            add(std::hash<std::int64_t>{}(key.chunk.y));
-            add(std::hash<std::int64_t>{}(key.chunk.z));
-            add(static_cast<std::size_t>(key.chunk.precision));
-            add(key.localIndex);
-            return hash;
-        }
-    };
-    // Samples still accumulate in input order; voxels() publishes key order.
-    std::unordered_map<VoxelKey, Accumulator, VoxelHash> accumulators_;
+    // Samples accumulate in O(1) hash buckets; voxels() sorts chunks into deterministic key order.
+    std::unordered_map<ChunkKey, Chunk, ChunkKeyHash> chunks_;
+    RayCacheKey rayCacheKey_{};
+    std::vector<Vec3> rayCache_;
 };
 
 class ReconstructionCoordinator {

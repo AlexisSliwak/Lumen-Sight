@@ -553,9 +553,16 @@ native-process failure, new demand retries startup with bounded backoff and the
 persisted occupancy checkpoint. Explicit shutdown does not restart the process.
 Unchanged occupancy checkpoints do not append duplicate durable events; new
 evidence and occupancy transitions remain observable.
-The edge evaluates each native frame inside a synchronous SQLite transaction.
+The edge evaluates each native frame inside a SQLite transaction in WAL mode
+with `synchronous=NORMAL` and a five-second `busy_timeout`.
 Occupancy, zone and light changes, outbox events and the restart checkpoint
-commit together before physical dispatch. A repeated missing-input frame may
+commit together before physical dispatch. Commits survive process crashes
+without waiting on a disk sync on every 200 ms tick; authority handoffs,
+pairings, mobile sessions, command receipts, queued world commits, and
+world-cache pruning run an explicit full-sync durability fence
+(`PRAGMA synchronous=FULL`) so critical state reaches disk before returning.
+Sudden power loss can still roll back the newest unsynced runtime frames or
+events since the last checkpoint or fence. A repeated missing-input frame may
 reuse an empty, token-free checkpoint already persisted in the same native
 session. The durable row, authority, lifecycle, revisions and event sequence
 must still match. Timing and sight evaluation continue on every tick.
@@ -750,15 +757,23 @@ manifest. Startup verifies both its 99,373,606-byte size and SHA-256 before
 creating ONNX Runtime. FFmpeg performs bounded JPEG decoding outside the
 portable core.
 
-Depth Anything preprocessing computes cubic sampling weights once per output
-axis and shares them across RGB channels, preserving interpolation order and
-normalized tensor values.
+Depth Anything preprocessing uses a direct lookup table for native 518×518
+frames and a cached separable two-pass cubic resize for other sizes, falling
+back to the reviewed 4×4 accumulation order whenever a value sits near a
+Float32 rounding boundary so normalized tensor values stay bit-identical. Both
+RTMO and Depth Anything reuse bounded, zeroed input pools and select the
+fastest available platform ONNX execution provider (`directml`/`dml`, `cuda`,
+`coreml`, `cpu`, overridable via `LUMEN_ONNX_EXECUTION_PROVIDERS`), warming up
+GPU sessions before serving frames and falling back automatically to CPU when
+hardware providers are absent or fail repeatedly.
 
 Depth Anything produces relative inverse depth, never meters. The adapter
 accepts only frames carrying real phone pose and intrinsics with confidence at
 least 0.8. At least two views must have 15 cm to 3 m of translation, textured
 overlap, bidirectional photometric consistency, and a well-separated
-deterministic reprojection-scale solution. A failed pose, baseline,
+deterministic reprojection-scale solution. Photometric scale fitting
+precomputes relative view transforms and source samples once per frame pair
+before sweeping candidate scales. A failed pose, baseline,
 photometric, or scale gate returns an explicit pending reason. Only the
 post-gate scaled `float32_meters` map can enter sparse TSDF fusion.
 When no selected pair of camera positions meets the translation requirement,
@@ -776,7 +791,12 @@ The phone writes each frame to an encrypted durable spool before upload.
 `capture_id` identifies the pass, while every frame has a unique `frame_id` and
 strict sequence. Frames are chunked, individually hashed, and deleted only
 after an explicit accepted acknowledgement of home, capture, frame, sequence,
-and ordered chunk hashes. Journal mutations and capture start/finish/cancel are
+and ordered chunk hashes. The edge capture spool runs SQLite in WAL mode with
+`synchronous=NORMAL`, commits each frame acknowledgement atomically, throttles
+periodic expiry scans during rapid uploads while still enforcing retention and
+quotas, and runs a full-sync durability fence when sealing or cleaning up a
+capture (sudden power loss before sealing can roll back recent unsealed frames).
+Journal mutations and capture start/finish/cancel are
 serialized, including startup frames and in-flight upload completion.
 The edge rejects empty chunks and freezes frame metadata at its first accepted
 completion. Exact retries remain valid, including after restart; changing
@@ -914,10 +934,12 @@ World uploads use one sender and keep draining revisions committed during an
 earlier upload. Failure preserves the failed revision and later revisions for retry.
 
 The edge performs sparse TSDF/depth fusion and emits revisioned preview
-batches. Private voxel accumulation uses hashed keys while preserving the
-input order of additions within each cell. The metric-depth adapter sorts
-references to accumulated cells, builds a compact grid and releases the
-accumulators before loading the private candidate. It uses the same evidence
+batches. Private voxel accumulation stores active cells in flat chunk bricks
+with a cached camera-space ray table; multi-frame reconstruction CLI passes
+fuse fixed frame blocks in parallel and merge them in ascending block order to
+preserve deterministic voxel values and key order. The metric-depth adapter sorts accumulated cells into a compact sorted grid,
+releases the accumulators, and merges the sorted result into the private
+candidate. It uses the same evidence
 thresholds and protected-cell checks as generic patches. It validates the
 merged candidate before publication. Published voxels, previews and edits
 retain key order. Automatic patches are atomic and allow only reconstructed voxels and
@@ -927,8 +949,9 @@ Fixed-camera tracks remain transient overlays.
 The metric-depth reconstruction CLI does not count distinct camera viewpoints;
 that policy check applies only to nonmetric patches in the generic core.
 The editor can include occupied reconstructed voxels in a preview. The live
-oracle uses the reviewed world geometry, including exact concave and oblique
-surface outlines and box obstacles. Raw reconstruction voxels alone do not
+oracle verifies the voxel file checksum and validates its records without
+materializing the unused voxel grid, and uses the reviewed world geometry,
+including exact concave and oblique surface outlines and box obstacles. Raw reconstruction voxels alone do not
 establish a physical occluder. A static supporting face may meet ground contact
 without hiding the person. Eye tests use the full eye error envelope, with a
 clear witness or a proof of blockage. An inconclusive aperture search returns
@@ -971,7 +994,13 @@ and lease are checked each time. Partial telemetry updates share unchanged
 immutable catalogs. Explicit empty inventories still reconcile missing devices.
 The in-memory store can retain verified immutable commits and skips
 unchanged loads by version. Commands and replica refreshes reuse verified
-rows across history and catalog updates. At startup the built-in PostgreSQL
+rows across history and catalog updates: command drafts defer collection
+copies until accessed, borrow frozen unmutated collections for read-only
+lookups, record append/eviction lineage for `audit`, `idempotency`, and
+`edgeCommands` journals so persistence diffs skip unchanged prefixes, and
+carry idempotency and edge-command indexes forward across commits. Read-only
+projections share frozen snapshots without cloning, and event bus listeners
+subscribe by `home_id`. At startup the built-in PostgreSQL
 reader freezes its private snapshot by collection and by home. Later
 refreshes parse and freeze only changed JSON records before sharing them.
 Public loads remain independent writable copies. Session and
@@ -1097,7 +1126,8 @@ Each picking or overlay pass computes its camera basis and focal length
 once for the current viewport.
 
 Scene picking evaluates animated entities at the current playback time while
-retaining immutable voxel and surface queries, including during paused seeks.
+reusing a cached spatial index for immutable voxel and surface queries,
+including during paused seeks.
 Selection validation reads vertex counts directly, and transforms materialize
 editable topology once per affected entity, avoiding full-mesh copies per
 selected vertex.
@@ -1112,8 +1142,10 @@ rasterizer tests depth before shading, reuses flat colors and writes opaque
 pixels directly. Picking and ground placement use the same camera-space
 near/far planes as rendering, including oblique rays. Clip-plane changes
 invalidate the scene cache.
-Vulkan draws solid voxels and outlines from eight camera-space corners and
-packed colors per cell, with one shared index table. Transparent faces stay
+Vulkan draws solid voxels and outlines from anchor-relative cell origins, sizes
+and packed colors per cell, with one shared index table and the camera view
+transform in push constants so camera rotation and movement within 256 m of the
+voxel anchor reuse the uploaded GPU voxel buffer. Transparent faces stay
 in the globally sorted draw. An entirely transparent grid uses the ordinary
 vertex path. Each frame slot can retain the immutable voxel data while
 uploading changed overlays. A new allocation, a new map or a zero batch

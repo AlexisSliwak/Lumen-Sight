@@ -90,12 +90,9 @@ struct Aabb {
     [[nodiscard]] bool operator==(const Aabb&) const = default;
 };
 
-// Returns the normalized segment parameter t in [0, 1] at the first hit.
-[[nodiscard]] inline std::optional<double> segmentAabbHit(
-    const Vec3& start, const Vec3& end, const Aabb& box) {
-    const Vec3 delta = end - start;
-    double nearT = 0.0;
-    double farT = 1.0;
+// Returns the smallest t in [nearT, farT] with start + delta * t in the box.
+[[nodiscard]] inline std::optional<double> rayAabbHit(
+    const Vec3& start, const Vec3& delta, const Aabb& box, double nearT, double farT) {
 
     const auto clipAxis = [&](double origin, double direction, double low, double high) {
         // A parallel segment never crosses either plane of this slab.
@@ -120,6 +117,12 @@ struct Aabb {
         return std::nullopt;
     }
     return nearT;
+}
+
+// Returns the normalized segment parameter t in [0, 1] at the first hit.
+[[nodiscard]] inline std::optional<double> segmentAabbHit(
+    const Vec3& start, const Vec3& end, const Aabb& box) {
+    return rayAabbHit(start, end - start, box, 0.0, 1.0);
 }
 
 [[nodiscard]] inline double pointSegmentDistance(

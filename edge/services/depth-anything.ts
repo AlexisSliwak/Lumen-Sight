@@ -1,7 +1,10 @@
 import {spawn} from 'node:child_process';
 import {stat} from 'node:fs/promises';
-import type {InferenceSession, Tensor} from 'onnxruntime-node';
+import {availableParallelism} from 'node:os';
+import type {Tensor} from 'onnxruntime-node';
 import {sha256File} from './inference.js';
+import {InputPool} from './input-pool.js';
+import {OnnxSession, type ExecutionProvider} from './onnx-providers.js';
 
 export const DEPTH_ANYTHING_V2_SMALL_SHA256 =
   'd2b11a11c1d4a12b47608fa65a17ee9a4c605b55ee1730c8e3b526304f2562be';
@@ -85,13 +88,6 @@ interface TensorLike {
   readonly data: ArrayLike<number | bigint | string>;
 }
 
-interface DepthAnythingSession {
-  readonly inputNames: readonly string[];
-  run(feeds: Readonly<Record<string, Tensor>>): Promise<
-    Readonly<Record<string, Tensor>>
-  >;
-}
-
 export async function verifyDepthAnythingArtifact(
   path: string,
   expectedSha256 = DEPTH_ANYTHING_V2_SMALL_SHA256,
@@ -123,12 +119,13 @@ export async function verifyDepthAnythingArtifact(
 }
 
 export class DepthAnythingV2SmallInference implements RelativeDepthInference {
-  readonly #session: DepthAnythingSession;
+  readonly #session: OnnxSession;
   readonly #inputName: string;
   readonly #tensorFactory: typeof Tensor;
+  readonly #inputs = new InputPool(DEPTH_ANYTHING_INPUT_SIZE * DEPTH_ANYTHING_INPUT_SIZE * 3);
 
   private constructor(
-    session: DepthAnythingSession,
+    session: OnnxSession,
     tensorFactory: typeof Tensor,
     inputName: string,
   ) {
@@ -140,38 +137,52 @@ export class DepthAnythingV2SmallInference implements RelativeDepthInference {
   static async create(
     modelPath: string,
     expectedSha256 = DEPTH_ANYTHING_V2_SMALL_SHA256,
+    providers?: readonly ExecutionProvider[],
   ): Promise<DepthAnythingV2SmallInference> {
     await verifyDepthAnythingArtifact(modelPath, expectedSha256);
     const runtime = await import('onnxruntime-node');
-    const session = await runtime.InferenceSession.create(modelPath, {
-      executionProviders: ['cpu'],
+    const session = await OnnxSession.create(runtime, modelPath, {
       graphOptimizationLevel: 'all',
-    });
+      // Mapping shares the host with live camera inference and lighting.
+      intraOpNumThreads: Math.min(4, availableParallelism()),
+      interOpNumThreads: 1,
+    }, providers);
     const inputName = session.inputNames[0];
     if (!inputName) {
       throw new Error('Depth Anything V2 Small exposes no input tensor.');
     }
-    return new DepthAnythingV2SmallInference(
-      session as InferenceSession,
-      runtime.Tensor,
-      inputName,
-    );
+    return new DepthAnythingV2SmallInference(session, runtime.Tensor, inputName);
   }
 
-  async infer(frame: DecodedRgbFrame): Promise<RelativeInverseDepth> {
-    const input = prepareDepthAnythingInput(frame);
-    const tensor = new this.#tensorFactory(
+  /** Run once at startup, so GPU compilation cannot stall lighting during a pass. */
+  async warmUp(): Promise<void> {
+    const input = this.#inputs.acquire();
+    try {
+      await this.#session.warmUp({[this.#inputName]: this.#tensor(input)});
+    } finally {
+      this.#inputs.release(input);
+    }
+  }
+
+  #tensor(input: Float32Array): Tensor {
+    return new this.#tensorFactory(
       'float32',
       input,
       [1, 3, DEPTH_ANYTHING_INPUT_SIZE, DEPTH_ANYTHING_INPUT_SIZE],
     );
+  }
+
+  async infer(frame: DecodedRgbFrame): Promise<RelativeInverseDepth> {
+    validateRgb(frame.width, frame.height, frame.rgb);
+    const input = this.#inputs.acquire();
     try {
-      const output = await this.#session.run({[this.#inputName]: tensor});
+      writeDepthAnythingInput(frame, input);
+      const output = await this.#session.run({[this.#inputName]: this.#tensor(input)});
       return decodeDepthAnythingOutput(
         output as unknown as Readonly<Record<string, TensorLike>>,
       );
     } finally {
-      input.fill(0);
+      this.#inputs.release(input);
     }
   }
 }
@@ -180,36 +191,174 @@ export function prepareDepthAnythingInput(
   frame: DecodedRgbFrame,
 ): Float32Array {
   validateRgb(frame.width, frame.height, frame.rgb);
-  const size = DEPTH_ANYTHING_INPUT_SIZE;
-  const pixels = size * size;
-  const result = new Float32Array(pixels * 3);
-  const horizontal = cubicTaps(frame.width, size);
-  const vertical = cubicTaps(frame.height, size);
-  for (let y = 0; y < size; y += 1) {
-    for (let x = 0; x < size; x += 1) {
-      let red = 0;
-      let green = 0;
-      let blue = 0;
-      let weightSum = 0;
-      // All channels share the same taps. Retain the original row/column
-      // accumulation order and double precision through final normalization.
-      for (const row of vertical[y]!) {
-        for (const column of horizontal[x]!) {
-          const weight = row.weight * column.weight;
-          const source = (row.index * frame.width + column.index) * 3;
-          red += frame.rgb[source]! * weight;
-          green += frame.rgb[source + 1]! * weight;
-          blue += frame.rgb[source + 2]! * weight;
-          weightSum += weight;
-        }
-      }
-      const target = y * size + x;
-      result[target] = (Math.max(0, Math.min(255, red / weightSum)) / 255 - 0.485) / 0.229;
-      result[pixels + target] = (Math.max(0, Math.min(255, green / weightSum)) / 255 - 0.456) / 0.224;
-      result[2 * pixels + target] = (Math.max(0, Math.min(255, blue / weightSum)) / 255 - 0.406) / 0.225;
+  const result = new Float32Array(DEPTH_ANYTHING_INPUT_SIZE * DEPTH_ANYTHING_INPUT_SIZE * 3);
+  writeDepthAnythingInput(frame, result);
+  return result;
+}
+
+const channelMean = [0.485, 0.456, 0.406] as const;
+const channelDeviation = [0.229, 0.224, 0.225] as const;
+
+function normalizeChannel(value: number, channel: 0 | 1 | 2): number {
+  return (Math.max(0, Math.min(255, value)) / 255 - channelMean[channel]) / channelDeviation[channel];
+}
+
+// A frame already at the model size samples each pixel with weight one.
+let identityLevels: readonly Float32Array[] | undefined;
+
+function writeUnscaledInput(rgb: Uint8Array, result: Float32Array): void {
+  identityLevels ??= ([0, 1, 2] as const).map(channel =>
+    Float32Array.from({length: 256}, (_, value) => normalizeChannel(value, channel)));
+  const pixels = result.length / 3;
+  for (let channel = 0; channel < 3; channel += 1) {
+    const levels = identityLevels[channel]!;
+    const offset = channel * pixels;
+    for (let index = 0, source = channel; index < pixels; index += 1, source += 3) {
+      result[offset + index] = levels[rgb[source]!]!;
     }
   }
-  return result;
+}
+
+// Two-pass sums differ from the reviewed 4x4 sums by less than 1e-13 after
+// normalization. Outside this margin both must round to the same Float32.
+const ROUNDING_MARGIN = 1e-12;
+
+/** Separable form of the reviewed cubic resize, with identical Float32 output. */
+function writeDepthAnythingInput({width, height, rgb}: DecodedRgbFrame, result: Float32Array): void {
+  const size = DEPTH_ANYTHING_INPUT_SIZE;
+  if (width === size && height === size) return writeUnscaledInput(rgb, result);
+  const horizontal = cubicTaps(width);
+  const vertical = cubicTaps(height);
+  // Neighbouring output rows share source rows. Four slots hold every row in use.
+  const rows = [0, 1, 2, 3].map(() => new Float64Array(size * 3));
+  const loaded = [-1, -1, -1, -1];
+  const resizedRow = (index: number): Float64Array => {
+    const slot = index & 3;
+    const row = rows[slot]!;
+    if (loaded[slot] !== index) {
+      loaded[slot] = index;
+      resizeRow(rgb, index * width * 3, horizontal, row);
+    }
+    return row;
+  };
+  const planeSize = size * size;
+  const plane1 = planeSize;
+  const plane2 = planeSize * 2;
+  for (let y = 0; y < size; y += 1) {
+    const tap = y * 4;
+    const first = resizedRow(vertical.indices[tap]!);
+    const second = resizedRow(vertical.indices[tap + 1]!);
+    const third = resizedRow(vertical.indices[tap + 2]!);
+    const fourth = resizedRow(vertical.indices[tap + 3]!);
+    const rowStart = y * size;
+    const undecidedMask = blendRowsRgb(
+      first, second, third, fourth, vertical.normalized, tap, result,
+      rowStart, plane1 + rowStart, plane2 + rowStart,
+    );
+    if (undecidedMask === 0) continue;
+    for (const channel of [0, 1, 2] as const) {
+      if ((undecidedMask & (1 << channel)) === 0) continue;
+      const start = channel * planeSize + rowStart;
+      for (let x = 0; x < size; x += 1) {
+        if (Number.isNaN(result[start + x])) {
+          result[start + x] = sampleReference(rgb, width, horizontal, vertical, x, y, channel);
+        }
+      }
+    }
+  }
+}
+
+function resizeRow(rgb: Uint8Array, start: number, taps: CubicTaps, row: Float64Array): void {
+  const {indices, normalized} = taps;
+  for (let tap = 0, target = 0; target < row.length; tap += 4, target += 3) {
+    const a = start + indices[tap]! * 3;
+    const b = start + indices[tap + 1]! * 3;
+    const c = start + indices[tap + 2]! * 3;
+    const d = start + indices[tap + 3]! * 3;
+    const wa = normalized[tap]!;
+    const wb = normalized[tap + 1]!;
+    const wc = normalized[tap + 2]!;
+    const wd = normalized[tap + 3]!;
+    row[target] = rgb[a]! * wa + rgb[b]! * wb + rgb[c]! * wc + rgb[d]! * wd;
+    row[target + 1] = rgb[a + 1]! * wa + rgb[b + 1]! * wb + rgb[c + 1]! * wc + rgb[d + 1]! * wd;
+    row[target + 2] = rgb[a + 2]! * wa + rgb[b + 2]! * wb + rgb[c + 2]! * wc + rgb[d + 2]! * wd;
+  }
+}
+
+const SCALE_0 = 1 / (255 * channelDeviation[0]);
+const SHIFT_0 = channelMean[0] / channelDeviation[0];
+const SCALE_1 = 1 / (255 * channelDeviation[1]);
+const SHIFT_1 = channelMean[1] / channelDeviation[1];
+const SCALE_2 = 1 / (255 * channelDeviation[2]);
+const SHIFT_2 = channelMean[2] / channelDeviation[2];
+
+/** Fused 3-channel vertical cubic blend. Writes NaN and sets a channel bit
+ * where the rounding margin cannot decide a value. */
+function blendRowsRgb(
+  first: Float64Array, second: Float64Array, third: Float64Array, fourth: Float64Array,
+  weights: Float64Array, tap: number, result: Float32Array,
+  start0: number, start1: number, start2: number,
+): number {
+  const wa = weights[tap]!;
+  const wb = weights[tap + 1]!;
+  const wc = weights[tap + 2]!;
+  const wd = weights[tap + 3]!;
+  let undecidedMask = 0;
+  const len = first.length;
+  for (let source = 0, x = 0; source < len; source += 3, x += 1) {
+    const sum0 = first[source]! * wa + second[source]! * wb + third[source]! * wc + fourth[source]! * wd;
+    const clamped0 = sum0 < 0 ? 0 : sum0 > 255 ? 255 : sum0;
+    const val0 = clamped0 * SCALE_0 - SHIFT_0;
+    const r0 = Math.fround(val0 - ROUNDING_MARGIN);
+    if (r0 === Math.fround(val0 + ROUNDING_MARGIN)) {
+      result[start0 + x] = r0;
+    } else {
+      result[start0 + x] = Number.NaN;
+      undecidedMask |= 1;
+    }
+
+    const s1 = source + 1;
+    const sum1 = first[s1]! * wa + second[s1]! * wb + third[s1]! * wc + fourth[s1]! * wd;
+    const clamped1 = sum1 < 0 ? 0 : sum1 > 255 ? 255 : sum1;
+    const val1 = clamped1 * SCALE_1 - SHIFT_1;
+    const r1 = Math.fround(val1 - ROUNDING_MARGIN);
+    if (r1 === Math.fround(val1 + ROUNDING_MARGIN)) {
+      result[start1 + x] = r1;
+    } else {
+      result[start1 + x] = Number.NaN;
+      undecidedMask |= 2;
+    }
+
+    const s2 = source + 2;
+    const sum2 = first[s2]! * wa + second[s2]! * wb + third[s2]! * wc + fourth[s2]! * wd;
+    const clamped2 = sum2 < 0 ? 0 : sum2 > 255 ? 255 : sum2;
+    const val2 = clamped2 * SCALE_2 - SHIFT_2;
+    const r2 = Math.fround(val2 - ROUNDING_MARGIN);
+    if (r2 === Math.fround(val2 + ROUNDING_MARGIN)) {
+      result[start2 + x] = r2;
+    } else {
+      result[start2 + x] = Number.NaN;
+      undecidedMask |= 4;
+    }
+  }
+  return undecidedMask;
+}
+
+/** The reviewed accumulation order, for values on a Float32 rounding boundary. */
+function sampleReference(
+  rgb: Uint8Array, width: number, horizontal: CubicTaps, vertical: CubicTaps,
+  x: number, y: number, channel: 0 | 1 | 2,
+): number {
+  let sum = 0;
+  let weightSum = 0;
+  for (let row = y * 4; row < y * 4 + 4; row += 1) {
+    for (let column = x * 4; column < x * 4 + 4; column += 1) {
+      const weight = vertical.weights[row]! * horizontal.weights[column]!;
+      sum += rgb[(vertical.indices[row]! * width + horizontal.indices[column]!) * 3 + channel]! * weight;
+      weightSum += weight;
+    }
+  }
+  return normalizeChannel(sum / weightSum, channel);
 }
 
 export function decodeDepthAnythingOutput(
@@ -373,6 +522,7 @@ interface PreparedFrame {
   readonly inverseDepth: RelativeInverseDepth;
   readonly luma: Float32Array;
   texture?: number;
+  samples?: ScaleSamples;
   readonly pose: CameraPose;
   readonly intrinsics: Intrinsics;
 }
@@ -434,36 +584,63 @@ export class RgbOnlyDepthFallback {
       return {frames: [], reasons: ['rgb_pose_quality_insufficient']};
     }
     const selected = evenlyBoundedFrames(qualified, MAX_FALLBACK_FRAMES);
-    const prepared: PreparedFrame[] = [];
-    let inferenceFailure = false;
+    const parsedFrames: Array<{
+      readonly frame: RgbFallbackFrame;
+      readonly pose: CameraPose;
+      readonly intrinsics: Intrinsics;
+    }> = [];
     for (const frame of selected) {
-      let pose: CameraPose;
-      let intrinsics: Intrinsics;
       try {
-        pose = cameraPose(frame.transformColumnMajor);
-        intrinsics = cameraIntrinsics(frame.intrinsicsColumnMajor);
+        parsedFrames.push({
+          frame,
+          pose: cameraPose(frame.transformColumnMajor),
+          intrinsics: cameraIntrinsics(frame.intrinsicsColumnMajor),
+        });
       } catch {
         continue;
       }
+    }
+    const canHaveBaseline = selected.length <= 2 || hasPotentialBaseline(selected);
+    const prepared: PreparedFrame[] = [];
+    let inferenceFailure = false;
+    let nextDecode: Promise<DecodedRgbFrame> | undefined;
+    for (let i = 0; i < parsedFrames.length; i += 1) {
+      const {frame, pose, intrinsics} = parsedFrames[i]!;
+      const decodePromise = nextDecode ?? this.#decoder.decode(
+        frame.encodedRgb,
+        frame.width,
+        frame.height,
+      );
+      nextDecode = undefined;
       try {
-        const decoded = await this.#decoder.decode(
-          frame.encodedRgb,
-          frame.width,
-          frame.height,
-        );
+        const decoded = await decodePromise;
+        // Overlap decoding of frame i+1 with Depth Anything inference on frame i
+        // whenever we know the early-exit after two frames will not stop the loop.
+        const nextEntry = parsedFrames[i + 1];
+        if (nextEntry && (canHaveBaseline || prepared.length === 0)) {
+          nextDecode = this.#decoder.decode(
+            nextEntry.frame.encodedRgb,
+            nextEntry.frame.width,
+            nextEntry.frame.height,
+          );
+          // Prevent unhandled rejection if inference throws before nextDecode is awaited.
+          nextDecode.catch(() => undefined);
+        }
         const inverseDepth = await this.#inference.infer(decoded);
         validateRelativeDepth(inverseDepth);
+        const {luma, texture} = rgbToLumaWithTexture(decoded);
         prepared.push({
           source: frame,
           decoded: {width: decoded.width, height: decoded.height},
           inverseDepth,
-          luma: rgbToLuma(decoded),
+          luma,
+          texture,
           pose,
           intrinsics,
         });
         // Two usable images distinguish lack of parallax from decode/model failure.
         // If no selected camera positions can form a pair, more inference cannot help.
-        if (prepared.length === 2 && selected.length > 2 && !hasPotentialBaseline(selected)) break;
+        if (prepared.length === 2 && !canHaveBaseline) break;
       } catch {
         inferenceFailure = true;
       }
@@ -539,22 +716,7 @@ export class RgbOnlyDepthFallback {
       if (!estimates?.length) continue;
       const scaleMeters = median(estimates.map((value) => value.scaleMeters));
       const photometricError = median(estimates.map((value) => value.error));
-      const depthMeters = new Float32Array(frame.inverseDepth.values.length);
-      let valid = 0;
-      for (let index = 0; index < depthMeters.length; index += 1) {
-        const inverse = frame.inverseDepth.values[index]!;
-        const depth = scaleMeters / inverse;
-        if (
-          Number.isFinite(depth) &&
-          depth >= MIN_METRIC_DEPTH &&
-          depth <= MAX_METRIC_DEPTH
-        ) {
-          depthMeters[index] = depth;
-          valid += 1;
-        } else {
-          depthMeters[index] = Number.NaN;
-        }
-      }
+      const {depthMeters, valid} = metricDepth(frame.inverseDepth.values, scaleMeters);
       if (valid < Math.floor(depthMeters.length * 0.75)) continue;
       result.push({
         frameId: frame.source.frameId,
@@ -582,6 +744,22 @@ export class RgbOnlyDepthFallback {
   }
 }
 
+function metricDepth(inverseDepth: Float32Array, scaleMeters: number) {
+  const depthMeters = new Float32Array(inverseDepth.length);
+  let valid = 0;
+  for (let index = 0; index < depthMeters.length; index += 1) {
+    const depth = scaleMeters / inverseDepth[index]!;
+    // NaN fails both comparisons.
+    if (depth >= MIN_METRIC_DEPTH && depth <= MAX_METRIC_DEPTH) {
+      depthMeters[index] = depth;
+      valid += 1;
+    } else {
+      depthMeters[index] = Number.NaN;
+    }
+  }
+  return {depthMeters, valid};
+}
+
 function estimateScale(
   source: PreparedFrame,
   target: PreparedFrame,
@@ -593,6 +771,7 @@ function estimateScale(
     return {failure: 'photometric'};
   }
   const candidates: Array<ScaleEstimate & {readonly index: number}> = [];
+  const samples = source.samples ?? (source.samples = scaleSamples(source));
   const scaleCount = 57;
   const minimumScale = 0.08;
   const maximumScale = 32;
@@ -600,7 +779,7 @@ function estimateScale(
     const fraction = index / (scaleCount - 1);
     const scaleMeters =
       minimumScale * Math.pow(maximumScale / minimumScale, fraction);
-    const score = photometricScore(source, target, scaleMeters);
+    const score = photometricScore(samples, target, scaleMeters);
     if (score) candidates.push({...score, scaleMeters, index});
   }
   candidates.sort((left, right) => {
@@ -631,111 +810,90 @@ function estimateScale(
   return {estimate: best};
 }
 
-function photometricScore(
-  source: PreparedFrame,
-  target: PreparedFrame,
-  scaleMeters: number,
-): Omit<ScaleEstimate, 'scaleMeters'> | undefined {
+/** Source pixels that every candidate scale projects into the target view. */
+interface ScaleSamples {
+  readonly source: CameraPose;
+  readonly potential: number;
+  readonly count: number;
+  readonly inverseDepths: Float64Array;
+  readonly raysX: Float64Array;
+  readonly raysY: Float64Array;
+  readonly lumas: Float64Array;
+}
+
+function scaleSamples(source: PreparedFrame): ScaleSamples {
   const depth = source.inverseDepth;
+  const {width, height} = source.decoded;
+  const {fx, fy, cx, cy} = source.intrinsics;
   const stepX = Math.max(1, Math.floor(depth.width / 20));
   const stepY = Math.max(1, Math.floor(depth.height / 15));
-  let error = 0;
-  let samples = 0;
+  const capacity = Math.ceil(depth.width / stepX) * Math.ceil(depth.height / stepY);
+  const inverseDepths = new Float64Array(capacity);
+  const raysX = new Float64Array(capacity);
+  const raysY = new Float64Array(capacity);
+  const lumas = new Float64Array(capacity);
   let potential = 0;
+  let count = 0;
   for (let y = stepY; y < depth.height - stepY; y += stepY) {
     for (let x = stepX; x < depth.width - stepX; x += stepX) {
       const inverse = depth.values[y * depth.width + x]!;
       if (!Number.isFinite(inverse) || inverse <= 1e-6) continue;
       potential += 1;
-      const metricDepth = scaleMeters / inverse;
-      if (
-        metricDepth < MIN_METRIC_DEPTH ||
-        metricDepth > MAX_METRIC_DEPTH
-      ) {
-        continue;
-      }
-      const sourceX =
-        ((x + 0.5) * source.decoded.width) / depth.width - 0.5;
-      const sourceY =
-        ((y + 0.5) * source.decoded.height) / depth.height - 0.5;
-      const projected = projectBetweenViews(
-        sourceX,
-        sourceY,
-        metricDepth,
-        source.pose,
-        source.intrinsics,
-        target.pose,
-        target.intrinsics,
-      );
-      if (!projected) continue;
-      const sourceLuma = bilinearScalar(
-        source.luma,
-        source.decoded.width,
-        source.decoded.height,
-        sourceX,
-        sourceY,
-      );
-      const targetLuma = bilinearScalar(
-        target.luma,
-        target.decoded.width,
-        target.decoded.height,
-        projected[0],
-        projected[1],
-      );
-      if (sourceLuma === undefined || targetLuma === undefined) continue;
-      error += Math.abs(sourceLuma - targetLuma);
-      samples += 1;
+      const pixelX = ((x + 0.5) * width) / depth.width - 0.5;
+      const pixelY = ((y + 0.5) * height) / depth.height - 0.5;
+      const luma = bilinearScalar(source.luma, width, height, pixelX, pixelY);
+      if (luma === undefined) continue;
+      inverseDepths[count] = inverse;
+      raysX[count] = (pixelX - cx) / fx;
+      raysY[count] = -((pixelY - cy) / fy);
+      lumas[count] = luma;
+      count += 1;
     }
   }
-  if (samples === 0 || potential === 0) return undefined;
-  return {
-    error: error / samples,
-    validSamples: samples,
-    validFraction: samples / potential,
-  };
+  return {source: source.pose, potential, count, inverseDepths, raysX, raysY, lumas};
 }
 
-function projectBetweenViews(
-  pixelX: number,
-  pixelY: number,
-  depthMeters: number,
-  sourcePose: CameraPose,
-  sourceIntrinsics: Intrinsics,
-  targetPose: CameraPose,
-  targetIntrinsics: Intrinsics,
-): readonly [number, number] | undefined {
-  const cameraPoint: readonly [number, number, number] = [
-    ((pixelX - sourceIntrinsics.cx) / sourceIntrinsics.fx) * depthMeters,
-    -((pixelY - sourceIntrinsics.cy) / sourceIntrinsics.fy) * depthMeters,
-    -depthMeters,
-  ];
-  const rotated = multiplyRotation(sourcePose.rotation, cameraPoint);
-  const world: readonly [number, number, number] = [
-    rotated[0] + sourcePose.translation[0],
-    rotated[1] + sourcePose.translation[1],
-    rotated[2] + sourcePose.translation[2],
-  ];
-  const relative: readonly [number, number, number] = [
-    world[0] - targetPose.translation[0],
-    world[1] - targetPose.translation[1],
-    world[2] - targetPose.translation[2],
-  ];
-  const targetCamera = multiplyRotationTranspose(
-    targetPose.rotation,
-    relative,
-  );
-  const forward = -targetCamera[2];
-  if (!Number.isFinite(forward) || forward <= MIN_METRIC_DEPTH) {
-    return undefined;
+function photometricScore(
+  samples: ScaleSamples,
+  target: PreparedFrame,
+  scaleMeters: number,
+): Omit<ScaleEstimate, 'scaleMeters'> | undefined {
+  const {inverseDepths, raysX, raysY, lumas} = samples;
+  const [r0, r1, r2, r3, r4, r5, r6, r7, r8] = samples.source.rotation;
+  const [sourceX, sourceY, sourceZ] = samples.source.translation;
+  const [t0, t1, t2, t3, t4, t5, t6, t7, t8] = target.pose.rotation;
+  const [targetX, targetY, targetZ] = target.pose.translation;
+  const {fx, fy, cx, cy} = target.intrinsics;
+  const {width, height} = target.decoded;
+  let error = 0;
+  let valid = 0;
+  for (let index = 0; index < samples.count; index += 1) {
+    const depth = scaleMeters / inverseDepths[index]!;
+    if (depth < MIN_METRIC_DEPTH || depth > MAX_METRIC_DEPTH) continue;
+    // Go through world coordinates in the reviewed order. Combining the two
+    // rotations beforehand would change the last bits of the accepted error.
+    const cameraX = raysX[index]! * depth;
+    const cameraY = raysY[index]! * depth;
+    const cameraZ = -depth;
+    const x = r0 * cameraX + r1 * cameraY + r2 * cameraZ + sourceX - targetX;
+    const y = r3 * cameraX + r4 * cameraY + r5 * cameraZ + sourceY - targetY;
+    const z = r6 * cameraX + r7 * cameraY + r8 * cameraZ + sourceZ - targetZ;
+    const forward = -(t2 * x + t5 * y + t8 * z);
+    if (!Number.isFinite(forward) || forward <= MIN_METRIC_DEPTH) continue;
+    const projectedX = fx * ((t0 * x + t3 * y + t6 * z) / forward) + cx;
+    const projectedY = fy * (-(t1 * x + t4 * y + t7 * z) / forward) + cy;
+    if (!Number.isFinite(projectedX) || !Number.isFinite(projectedY)) continue;
+    const luma = bilinearScalar(target.luma, width, height, projectedX, projectedY);
+    if (luma === undefined) continue;
+    error += Math.abs(lumas[index]! - luma);
+    valid += 1;
   }
-  const x =
-    targetIntrinsics.fx * (targetCamera[0] / forward) +
-    targetIntrinsics.cx;
-  const y =
-    targetIntrinsics.fy * (-targetCamera[1] / forward) +
-    targetIntrinsics.cy;
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return undefined;
-  return [x, y];
+  if (valid === 0) return undefined;
+  return {
+    error: error / valid,
+    validSamples: valid,
+    validFraction: valid / samples.potential,
+  };
 }
 
 function isUsableBaseline(meters: number): boolean {
@@ -887,19 +1045,29 @@ function cameraIntrinsics(values: readonly number[]): Intrinsics {
   return result;
 }
 
-function rgbToLuma(frame: DecodedRgbFrame): Float32Array {
+function rgbToLumaWithTexture(frame: DecodedRgbFrame): {
+  readonly luma: Float32Array;
+  readonly texture: number;
+} {
   validateRgb(frame.width, frame.height, frame.rgb);
-  const result = new Float32Array(frame.width * frame.height);
-  for (let index = 0; index < result.length; index += 1) {
-    const offset = index * 3;
-    result[index] =
-      (
-        0.2126 * frame.rgb[offset]! +
-        0.7152 * frame.rgb[offset + 1]! +
-        0.0722 * frame.rgb[offset + 2]!
-      ) / 255;
+  const {rgb} = frame;
+  const count = frame.width * frame.height;
+  const luma = new Float32Array(count);
+  let sum = 0;
+  let sumSquared = 0;
+  const inv255 = 1 / 255;
+  for (let index = 0, offset = 0; index < count; index += 1, offset += 3) {
+    // Round to Float32 before accumulating so texture matches Float32Array reads bit-for-bit.
+    const v = Math.fround(
+      (0.2126 * rgb[offset]! + 0.7152 * rgb[offset + 1]! + 0.0722 * rgb[offset + 2]!) * inv255,
+    );
+    luma[index] = v;
+    sum += v;
+    sumSquared += v * v;
   }
-  return result;
+  const mean = sum / count;
+  const texture = Math.sqrt(Math.max(0, sumSquared / count - mean * mean));
+  return {luma, texture};
 }
 
 function validateRgb(
@@ -1034,21 +1202,47 @@ function bilinearScalar(
   return topValue * (1 - fractionY) + bottomValue * fractionY;
 }
 
-function cubicTaps(
-  extent: number,
-  outputExtent: number,
-): ReadonlyArray<ReadonlyArray<{readonly index: number; readonly weight: number}>> {
-  return Array.from({length: outputExtent}, (_, index) => {
+/** Four source positions and weights for each model input position. */
+interface CubicTaps {
+  readonly indices: Int32Array;
+  readonly weights: Float64Array;
+  /** The same weights scaled to sum to one. */
+  readonly normalized: Float64Array;
+}
+
+const MAX_CACHED_TAPS = 16;
+const cachedTaps = new Map<number, CubicTaps>();
+
+function cubicTaps(extent: number): CubicTaps {
+  const cached = cachedTaps.get(extent);
+  if (cached) return cached;
+  const outputExtent = DEPTH_ANYTHING_INPUT_SIZE;
+  const indices = new Int32Array(outputExtent * 4);
+  const weights = new Float64Array(outputExtent * 4);
+  const normalized = new Float64Array(outputExtent * 4);
+  for (let index = 0; index < outputExtent; index += 1) {
     const coordinate = ((index + 0.5) * extent) / outputExtent - 0.5;
     const base = Math.floor(coordinate);
-    return Array.from({length: 4}, (_, tap) => {
+    let sum = 0;
+    for (let tap = 0; tap < 4; tap += 1) {
       const source = base + tap - 1;
-      return {
-        index: Math.max(0, Math.min(extent - 1, source)),
-        weight: cubicWeight(coordinate - source),
-      };
-    });
-  });
+      const weight = cubicWeight(coordinate - source);
+      indices[index * 4 + tap] = Math.max(0, Math.min(extent - 1, source));
+      weights[index * 4 + tap] = weight;
+      sum += weight;
+    }
+    for (let tap = index * 4; tap < index * 4 + 4; tap += 1) normalized[tap] = weights[tap]! / sum;
+  }
+  // Captures reuse one or two sizes. Drop the oldest beyond a small bound.
+  if (cachedTaps.size >= MAX_CACHED_TAPS) {
+    for (const oldest of cachedTaps.keys()) {
+      cachedTaps.delete(oldest);
+      break;
+    }
+  }
+  const taps = {indices, weights, normalized};
+  cachedTaps.set(extent, taps);
+  return taps;
 }
 
 function cubicWeight(value: number): number {
@@ -1072,28 +1266,6 @@ function cubicWeight(value: number): number {
     );
   }
   return 0;
-}
-
-function multiplyRotation(
-  rotation: CameraPose['rotation'],
-  point: readonly [number, number, number],
-): readonly [number, number, number] {
-  return [
-    rotation[0] * point[0] + rotation[1] * point[1] + rotation[2] * point[2],
-    rotation[3] * point[0] + rotation[4] * point[1] + rotation[5] * point[2],
-    rotation[6] * point[0] + rotation[7] * point[1] + rotation[8] * point[2],
-  ];
-}
-
-function multiplyRotationTranspose(
-  rotation: CameraPose['rotation'],
-  point: readonly [number, number, number],
-): readonly [number, number, number] {
-  return [
-    rotation[0] * point[0] + rotation[3] * point[1] + rotation[6] * point[2],
-    rotation[1] * point[0] + rotation[4] * point[1] + rotation[7] * point[2],
-    rotation[2] * point[0] + rotation[5] * point[1] + rotation[8] * point[2],
-  ];
 }
 
 function distance(

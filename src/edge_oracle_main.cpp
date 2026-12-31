@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -14,6 +15,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -32,7 +34,22 @@ using lumen::SpatialEngine;
 using lumen::SpatialWorld;
 using lumen::Vec3;
 using lumen::World;
+using lumen::detail::appendJsonDouble;
+using lumen::detail::appendQuotedJsonString;
+using lumen::detail::appendSight;
 using lumen::detail::quoteJsonString;
+
+template <typename Int>
+void appendJsonInt(std::string& out, Int value) {
+    char text[32];
+    const auto res = std::to_chars(text, text + sizeof(text), value);
+    out.append(text, res.ptr);
+}
+
+template <typename T>
+concept HasDoubleFromChars = requires(const char* first, const char* last, T& out) {
+    std::from_chars(first, last, out);
+};
 
 void includePoint(
     Aabb& bounds, bool& initialized, const Vec3& point) {
@@ -131,105 +148,128 @@ World engineWorld(const SpatialWorld& spatial) {
     return world;
 }
 
-void writeCheckpoint(
-    std::ostream& output,
+void appendCheckpoint(
+    std::string& out,
     const OccupancyCheckpoint& checkpoint) {
-    output << "{\"captured_at_ms\":" << checkpoint.capturedAtMs
-           << ",\"tokens\":[";
+    out += "{\"captured_at_ms\":";
+    appendJsonInt(out, checkpoint.capturedAtMs);
+    out += ",\"tokens\":[";
     bool first = true;
     for (const OccupancyToken& token : checkpoint.tokens) {
-        if (!first) output << ',';
+        if (!first) out.push_back(',');
         first = false;
-        output << "{\"id\":" << quoteJsonString(token.id)
-               << ",\"section_id\":" << quoteJsonString(token.sectionId)
-               << ",\"track_id\":" << quoteJsonString(token.trackId)
-               << ",\"entered_at_ms\":" << token.enteredAtMs
-               << ",\"last_observed_at_ms\":" << token.lastObservedAtMs
-               << ",\"expires_at_ms\":" << token.expiresAtMs
-               << ",\"uncertain\":"
-               << (token.uncertain ? "true" : "false")
-               << '}';
+        out += "{\"id\":";
+        appendQuotedJsonString(out, token.id);
+        out += ",\"section_id\":";
+        appendQuotedJsonString(out, token.sectionId);
+        out += ",\"track_id\":";
+        appendQuotedJsonString(out, token.trackId);
+        out += ",\"entered_at_ms\":";
+        appendJsonInt(out, token.enteredAtMs);
+        out += ",\"last_observed_at_ms\":";
+        appendJsonInt(out, token.lastObservedAtMs);
+        out += ",\"expires_at_ms\":";
+        appendJsonInt(out, token.expiresAtMs);
+        out += ",\"uncertain\":";
+        out += token.uncertain ? "true}" : "false}";
     }
-    output << "]}";
+    out += "]}";
 }
 
-void writeObservations(const lumen::FrameResult& frame) {
-    std::cout << ",\"tracks\":[";
+void appendObservations(std::string& out, const lumen::FrameResult& frame) {
+    out += ",\"tracks\":[";
     bool first = true;
     for (const lumen::Track& track : frame.tracks) {
-        if (!first) std::cout << ',';
+        if (!first) out.push_back(',');
         first = false;
-        std::cout << "{\"id\":" << quoteJsonString(track.id)
-                  << ",\"camera_id\":" << quoteJsonString(track.sourceCamera)
-                  << ",\"x\":" << track.position.x
-                  << ",\"y\":" << track.position.y
-                  << ",\"z\":" << track.position.z
-                  << ",\"gaze_x\":" << track.gaze.x
-                  << ",\"gaze_y\":" << track.gaze.y
-                  << ",\"gaze_z\":" << track.gaze.z
-                  << ",\"confidence\":" << track.confidence
-                  << ",\"posture\":"
-                  << quoteJsonString(lumen::toString(track.posture))
-                  << '}';
+        out += "{\"id\":";
+        appendQuotedJsonString(out, track.id);
+        out += ",\"camera_id\":";
+        appendQuotedJsonString(out, track.sourceCamera);
+        out += ",\"x\":";
+        appendJsonDouble(out, track.position.x);
+        out += ",\"y\":";
+        appendJsonDouble(out, track.position.y);
+        out += ",\"z\":";
+        appendJsonDouble(out, track.position.z);
+        out += ",\"gaze_x\":";
+        appendJsonDouble(out, track.gaze.x);
+        out += ",\"gaze_y\":";
+        appendJsonDouble(out, track.gaze.y);
+        out += ",\"gaze_z\":";
+        appendJsonDouble(out, track.gaze.z);
+        out += ",\"confidence\":";
+        appendJsonDouble(out, track.confidence);
+        out += ",\"posture\":";
+        appendQuotedJsonString(out, lumen::toString(track.posture));
+        out.push_back('}');
     }
-    std::cout << "],\"rejected\":[";
+    out += "],\"rejected\":[";
     first = true;
     for (const lumen::RejectedObservation& rejected : frame.rejected) {
-        if (!first) std::cout << ',';
+        if (!first) out.push_back(',');
         first = false;
-        std::cout << "{\"camera_id\":" << quoteJsonString(rejected.cameraId)
-                  << ",\"actor_hint\":" << quoteJsonString(rejected.actorHint)
-                  << ",\"reason\":" << quoteJsonString(rejected.reason)
-                  << '}';
+        out += "{\"camera_id\":";
+        appendQuotedJsonString(out, rejected.cameraId);
+        out += ",\"actor_hint\":";
+        appendQuotedJsonString(out, rejected.actorHint);
+        out += ",\"reason\":";
+        appendQuotedJsonString(out, rejected.reason);
+        out.push_back('}');
     }
-    std::cout << ']';
+    out.push_back(']');
 }
 
-void writeOccupancy(
+void appendOccupancy(
+    std::string& out,
     const SpatialEngine& engine,
     const std::map<std::string, lumen::SectionOccupancy>& sections) {
-    std::cout << ",\"occupancy\":[";
+    out += ",\"occupancy\":[";
     bool first = true;
     for (const auto& [sectionId, occupancy] : sections) {
-        if (!first) std::cout << ',';
+        if (!first) out.push_back(',');
         first = false;
         const auto section = engine.world().sections.find(sectionId);
-        std::cout << "{\"section_id\":" << quoteJsonString(sectionId)
-                  << ",\"name\":"
-                  << quoteJsonString(
-                      section == engine.world().sections.end()
-                          ? sectionId : section->second.name)
-                  << ",\"count\":" << occupancy.count
-                  << ",\"uncertain_count\":" << occupancy.uncertainCount
-                  << ",\"coverage_uncertain\":"
-                  << (occupancy.coverageUncertain ? "true" : "false")
-                  << ",\"coverage\":"
-                  << quoteJsonString(section == engine.world().sections.end()
-                      ? "" : lumen::toString(section->second.coverage))
-                  << ",\"inferred_occupancy_enabled\":"
-                  << (section != engine.world().sections.end()
-                       && section->second.occupancyPolicy
-                           == lumen::OccupancyPolicy::InferFromPortals
-                       ? "true" : "false")
-                  << ",\"uncertain\":"
-                  << (occupancy.uncertain ? "true" : "false")
-                  << ",\"outdoor\":"
-                  << (
-                      section != engine.world().sections.end()
-                      && section->second.kind
-                          == lumen::SectionKind::OutdoorProperty
-                      ? "true" : "false")
-                  << ",\"expires_at_ms\":" << occupancy.expiresAtMs
-                  << '}';
+        out += "{\"section_id\":";
+        appendQuotedJsonString(out, sectionId);
+        out += ",\"name\":";
+        appendQuotedJsonString(
+            out, section == engine.world().sections.end()
+                     ? sectionId : section->second.name);
+        out += ",\"count\":";
+        appendJsonInt(out, occupancy.count);
+        out += ",\"uncertain_count\":";
+        appendJsonInt(out, occupancy.uncertainCount);
+        out += ",\"coverage_uncertain\":";
+        out += occupancy.coverageUncertain ? "true" : "false";
+        out += ",\"coverage\":";
+        appendQuotedJsonString(
+            out, section == engine.world().sections.end()
+                     ? "" : lumen::toString(section->second.coverage));
+        out += ",\"inferred_occupancy_enabled\":";
+        out += (section != engine.world().sections.end()
+                && section->second.occupancyPolicy
+                    == lumen::OccupancyPolicy::InferFromPortals)
+            ? "true" : "false";
+        out += ",\"uncertain\":";
+        out += occupancy.uncertain ? "true" : "false";
+        out += ",\"outdoor\":";
+        out += (section != engine.world().sections.end()
+                && section->second.kind
+                    == lumen::SectionKind::OutdoorProperty)
+            ? "true" : "false";
+        out += ",\"expires_at_ms\":";
+        appendJsonInt(out, occupancy.expiresAtMs);
+        out.push_back('}');
     }
-    std::cout << ']';
+    out.push_back(']');
 }
 
-void writeZones(const SpatialEngine& engine) {
-    std::cout << ",\"zones\":[";
+void appendZones(std::string& out, const SpatialEngine& engine) {
+    out += ",\"zones\":[";
     bool first = true;
     for (const auto& [zoneId, zone] : engine.world().zones) {
-        if (!first) std::cout << ',';
+        if (!first) out.push_back(',');
         first = false;
         const lumen::LightState state = engine.lightState(zoneId);
         const bool active = state == lumen::LightState::On
@@ -239,67 +279,178 @@ void writeZones(const SpatialEngine& engine) {
         const bool outdoorOccupancy = reason == lumen::ActivationReason::BlindOccupancy
             && section != engine.world().sections.end()
             && section->second.kind == lumen::SectionKind::OutdoorProperty;
-        std::cout << "{\"zone_id\":" << quoteJsonString(zoneId)
-                  << ",\"active\":"
-                  << (active ? "true" : "false")
-                  << ",\"outdoor_occupancy\":"
-                  << (outdoorOccupancy ? "true" : "false")
-                  << ",\"reason\":" << quoteJsonString(lumen::toString(reason))
-                  << ",\"transition\":"
-                  << quoteJsonString(lumen::toString(state))
-                  << ",\"sight\":";
-        lumen::detail::writeSight(std::cout, engine.sight(zoneId));
-        std::cout << '}';
+        out += "{\"zone_id\":";
+        appendQuotedJsonString(out, zoneId);
+        out += ",\"active\":";
+        out += active ? "true" : "false";
+        out += ",\"outdoor_occupancy\":";
+        out += outdoorOccupancy ? "true" : "false";
+        out += ",\"reason\":";
+        appendQuotedJsonString(out, lumen::toString(reason));
+        out += ",\"transition\":";
+        appendQuotedJsonString(out, lumen::toString(state));
+        out += ",\"sight\":";
+        appendSight(out, engine.sight(zoneId));
+        out.push_back('}');
     }
-    std::cout << ']';
+    out.push_back(']');
 }
 
-void writeFixturesAndCommands(const lumen::FrameResult& frame) {
-    std::cout << ",\"fixtures\":[";
+void appendFixturesAndCommands(std::string& out, const lumen::FrameResult& frame) {
+    out += ",\"fixtures\":[";
     bool first = true;
     for (const auto& [fixtureId, fixture] : frame.fixtureStates) {
-        if (!first) std::cout << ',';
+        if (!first) out.push_back(',');
         first = false;
-        std::cout << "{\"fixture_id\":" << quoteJsonString(fixtureId)
-                  << ",\"desired_on\":"
-                  << (fixture.desiredOn ? "true" : "false")
-                  << ",\"reported\":"
-                  << quoteJsonString(lumen::toString(fixture.reported))
-                  << ",\"connected\":"
-                  << (fixture.connected ? "true" : "false")
-                  << ",\"override_mode\":"
-                  << quoteJsonString(lumen::toString(fixture.automationMode))
-                  << ",\"last_reason\":"
-                  << quoteJsonString(lumen::toString(fixture.lastReason))
-                  << ",\"observed_at_ms\":" << fixture.observedAtMs
-                  << '}';
+        out += "{\"fixture_id\":";
+        appendQuotedJsonString(out, fixtureId);
+        out += ",\"desired_on\":";
+        out += fixture.desiredOn ? "true" : "false";
+        out += ",\"reported\":";
+        appendQuotedJsonString(out, lumen::toString(fixture.reported));
+        out += ",\"connected\":";
+        out += fixture.connected ? "true" : "false";
+        out += ",\"override_mode\":";
+        appendQuotedJsonString(out, lumen::toString(fixture.automationMode));
+        out += ",\"last_reason\":";
+        appendQuotedJsonString(out, lumen::toString(fixture.lastReason));
+        out += ",\"observed_at_ms\":";
+        appendJsonInt(out, fixture.observedAtMs);
+        out.push_back('}');
     }
-    std::cout << "],\"commands\":[";
+    out += "],\"commands\":[";
     first = true;
     for (const lumen::LightCommand& command : frame.commands) {
-        if (!first) std::cout << ',';
+        if (!first) out.push_back(',');
         first = false;
-        std::cout << "{\"at_ms\":" << command.atMs
-                  << ",\"zone_id\":" << quoteJsonString(command.zoneId)
-                  << ",\"on\":" << (command.on ? "true" : "false")
-                  << ",\"reason\":" << quoteJsonString(lumen::toString(command.reason))
-                  << '}';
+        out += "{\"at_ms\":";
+        appendJsonInt(out, command.atMs);
+        out += ",\"zone_id\":";
+        appendQuotedJsonString(out, command.zoneId);
+        out += ",\"on\":";
+        out += command.on ? "true" : "false";
+        out += ",\"reason\":";
+        appendQuotedJsonString(out, lumen::toString(command.reason));
+        out.push_back('}');
     }
-    std::cout << ']';
+    out.push_back(']');
 }
 
 void writeFrame(
+    std::string& out,
     const SpatialEngine& engine, lumen::Millis timeMs,
     const std::map<std::string, lumen::SectionOccupancy>& occupancy,
     const lumen::FrameResult* details = nullptr) {
-    std::cout << "{\"type\":\"runtime\",\"at_ms\":" << timeMs;
-    if (details) writeObservations(*details);
-    writeOccupancy(engine, occupancy);
-    writeZones(engine);
-    if (details) writeFixturesAndCommands(*details);
-    std::cout << ",\"checkpoint\":";
-    writeCheckpoint(std::cout, engine.occupancyCheckpoint(timeMs));
-    std::cout << "}\n" << std::flush;
+    out.clear();
+    out += "{\"type\":\"runtime\",\"at_ms\":";
+    appendJsonInt(out, timeMs);
+    if (details) appendObservations(out, *details);
+    appendOccupancy(out, engine, occupancy);
+    appendZones(out, engine);
+    if (details) appendFixturesAndCommands(out, *details);
+    out += ",\"checkpoint\":";
+    appendCheckpoint(out, engine.occupancyCheckpoint(timeMs));
+    out += "}\n";
+    std::cout.write(out.data(), static_cast<std::streamsize>(out.size()));
+    std::cout.flush();
+}
+
+// Fast zero-allocation parser for canonical single-line OBS2 records.
+// Falls back to std::istringstream for legacy multi-line OBS or unusual formatting.
+struct LineCursor {
+    const char* cur{};
+    const char* end{};
+
+    static bool isWs(char c) {
+        return std::isspace(static_cast<unsigned char>(c)) != 0;
+    }
+
+    void skipWs() {
+        while (cur < end && isWs(*cur)) ++cur;
+    }
+
+    [[nodiscard]] bool eof() {
+        skipWs();
+        return cur == end;
+    }
+
+    [[nodiscard]] std::string_view token() {
+        skipWs();
+        const char* start = cur;
+        while (cur < end && !isWs(*cur)) ++cur;
+        return {start, static_cast<std::size_t>(cur - start)};
+    }
+
+    [[nodiscard]] bool quoted(std::string& out) {
+        skipWs();
+        if (cur == end) return false;
+        if (*cur != '"') {
+            const auto t = token();
+            out.assign(t.data(), t.size());
+            return !out.empty();
+        }
+        ++cur;
+        out.clear();
+        while (cur < end) {
+            const char ch = *cur++;
+            if (ch == '"') return true;
+            if (ch == '\\') {
+                if (cur == end) return false;
+                out.push_back(*cur++);
+            } else {
+                out.push_back(ch);
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool readDouble(double& value) {
+        const auto t = token();
+        if (t.empty()) return false;
+        if constexpr (HasDoubleFromChars<double>) {
+            const auto res = std::from_chars(t.data(), t.data() + t.size(), value);
+            return res.ec == std::errc{} && res.ptr == t.data() + t.size();
+        } else {
+            return false;
+        }
+    }
+};
+
+bool tryParseObs2Line(std::string_view line, Observation& observation) {
+    if constexpr (!HasDoubleFromChars<double>) {
+        static_cast<void>(line);
+        static_cast<void>(observation);
+        return false;
+    } else {
+        LineCursor cursor{line.data(), line.data() + line.size()};
+        if (!cursor.quoted(observation.cameraId)
+            || !cursor.quoted(observation.actorHint)
+            || !cursor.readDouble(observation.position.x)
+            || !cursor.readDouble(observation.position.y)
+            || !cursor.readDouble(observation.position.z)
+            || !cursor.readDouble(observation.gaze.x)
+            || !cursor.readDouble(observation.gaze.y)
+            || !cursor.readDouble(observation.gaze.z)
+            || !cursor.readDouble(observation.confidence)) {
+            return false;
+        }
+        const auto postureTok = cursor.token();
+        if (postureTok.empty()) return false;
+        observation.posture = lumen::parsePosture(std::string(postureTok));
+        const auto policyTok = cursor.token();
+        if (policyTok.empty() || policyTok == "legacy") return false;
+        auto& eye = observation.eye;
+        eye.policy = lumen::parseSightPolicy(std::string(policyTok));
+        if (eye.policy != lumen::SightPolicy::Unknown) {
+            if (!cursor.readDouble(eye.origin.x)
+                || !cursor.readDouble(eye.origin.y)
+                || !cursor.readDouble(eye.origin.z)
+                || !cursor.readDouble(eye.errorM)) {
+                return false;
+            }
+        }
+        return cursor.eof();
+    }
 }
 
 ReportedLightState reportedState(const std::string& value) {
@@ -310,7 +461,7 @@ AutomationMode automationMode(const std::string& value) {
     return lumen::parseAutomationMode(value);
 }
 
-Observation readObservation(std::istream& input) {
+Observation readObservation(std::istream& input, std::string& payload) {
     std::string marker;
     Observation observation;
     if (!(input >> marker)) throw std::runtime_error("Missing observation");
@@ -323,9 +474,19 @@ Observation readObservation(std::istream& input) {
     if (marker == "OBS" && !identifiers(input)) {
         throw std::runtime_error("Malformed observation header");
     }
-    std::string payload;
     std::getline(input, payload);
-    std::istringstream record(std::move(payload));
+    if (marker == "OBS2") {
+        // Fast path for standard finite decimal OBS2 lines; fall back to
+        // stream parsing so edge cases (e.g. non-standard numeric spellings or
+        // exact error messages) match identically.
+        try {
+            if (tryParseObs2Line(payload, observation)) return observation;
+        } catch (...) {
+            // Fall through to stream path for canonical error reporting.
+        }
+        observation = {};
+    }
+    std::istringstream record(payload);
     std::string posture;
     if ((marker != "OBS" && (marker != "OBS2" || !identifiers(record)))
         || !(record >> observation.position.x >> observation.position.y
@@ -353,10 +514,13 @@ Observation readObservation(std::istream& input) {
 }
 
 int run(const std::filesystem::path& project) {
-    // Release the source snapshot (including reconstruction cells) as soon
-    // as the immutable visibility topology has been compiled.
-    SpatialEngine engine(engineWorld(lumen::WorldProjectStore::load(project)));
+    // Visibility never uses reconstruction cells. Release the rest of the
+    // source snapshot once its immutable topology has been compiled.
+    SpatialEngine engine(engineWorld(lumen::WorldProjectStore::loadWithoutVoxels(project)));
     std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
+    std::string outBuffer;
+    outBuffer.reserve(4096);
+    std::string obsPayload;
     std::string command;
     while (std::cin >> command) {
         bool consumed = false;
@@ -389,7 +553,7 @@ int run(const std::filesystem::path& project) {
                 std::exception_ptr failure;
                 for (std::size_t index = 0; index < count; ++index) {
                     try {
-                        observations.push_back(readObservation(std::cin));
+                        observations.push_back(readObservation(std::cin, obsPayload));
                     } catch (const std::exception&) {
                         // One reply per frame, including a failed batch.
                         if (!failure) failure = std::current_exception();
@@ -407,10 +571,10 @@ int run(const std::filesystem::path& project) {
                     ? lumen::FrameCoverage::Complete : lumen::FrameCoverage::Incomplete;
                 if (option == "COMPACT") {
                     const auto occupancy = engine.processFrameInPlace(timeMs, observations, coverage);
-                    writeFrame(engine, timeMs, occupancy);
+                    writeFrame(outBuffer, engine, timeMs, occupancy);
                 } else {
                     const auto frame = engine.processFrame(timeMs, observations, coverage);
-                    writeFrame(engine, frame.atMs, frame.sectionOccupancy, &frame);
+                    writeFrame(outBuffer, engine, frame.atMs, frame.sectionOccupancy, &frame);
                 }
             } else if (command == "REPORTED") {
                 std::string fixtureId;
@@ -453,7 +617,7 @@ int run(const std::filesystem::path& project) {
                 engine.reconcileOccupancy(
                     sectionId, count, observedAtMs);
                 const auto frame = engine.reevaluate(observedAtMs);
-                writeFrame(engine, frame.atMs, frame.sectionOccupancy, &frame);
+                writeFrame(outBuffer, engine, frame.atMs, frame.sectionOccupancy, &frame);
             } else if (command == "RESTORE") {
                 OccupancyCheckpoint checkpoint;
                 lumen::Millis elapsedMs{};

@@ -26,10 +26,28 @@ public:
         const auto farM = static_cast<float>(source.camera.farM);
         auto& rebuilt = frame_;
         rebuilt.viewport = viewport;
+        const EditorCameraBasis basis =
+            cameraBasis(source.camera);
+        const Vec3 anchorDelta = source.voxelAnchor - source.camera.position;
+        const std::array<float, 12> voxelTransform{
+            static_cast<float>(basis.right.x),
+            static_cast<float>(basis.right.y),
+            static_cast<float>(basis.right.z),
+            static_cast<float>(anchorDelta.x),
+            static_cast<float>(basis.up.x),
+            static_cast<float>(basis.up.y),
+            static_cast<float>(basis.up.z),
+            static_cast<float>(anchorDelta.y),
+            static_cast<float>(basis.forward.x),
+            static_cast<float>(basis.forward.y),
+            static_cast<float>(basis.forward.z),
+            static_cast<float>(anchorDelta.z),
+        };
         const bool geometryChanged = !rebuilt.batchVersion
             || sourceVersion_ != source.vertexBatchVersion;
         if (!geometryChanged && rebuilt.nearM == nearM && rebuilt.farM == farM
-            && rebuilt.horizontalTangent == horizontal && rebuilt.verticalTangent == vertical) {
+            && rebuilt.horizontalTangent == horizontal && rebuilt.verticalTangent == vertical
+            && rebuilt.voxelViewTransform == voxelTransform) {
             return rebuilt;
         }
 
@@ -40,8 +58,7 @@ public:
         rebuilt.verticalTangent = vertical;
         rebuilt.nearM = nearM;
         rebuilt.farM = farM;
-        const EditorCameraBasis basis =
-            cameraBasis(source.camera);
+        rebuilt.voxelViewTransform = voxelTransform;
         const auto convert =
             [&](const EditorSceneVertex& vertex) {
                 const Vec3 relative{
@@ -93,7 +110,8 @@ public:
                     float depth = 0.0F;
                     for (const EditorSceneVertex& vertex :
                          triangle.vertices) {
-                        depth += convert(vertex).z;
+                        depth += static_cast<float>(dot(
+                            Vec3{vertex.x, vertex.y, vertex.z}, basis.forward));
                     }
                     translucentTriangleOrder_.emplace_back(
                         depth / 3.0F, triangleIndex);

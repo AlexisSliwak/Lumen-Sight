@@ -17,11 +17,10 @@ namespace lumen::detail {
 
 enum class JsonControlEscapes { Short, Unicode };
 
-inline std::string quoteJsonString(
-    std::string_view value, JsonControlEscapes escapes = JsonControlEscapes::Short) {
+inline void appendQuotedJsonString(
+    std::string& result, std::string_view value,
+    JsonControlEscapes escapes = JsonControlEscapes::Short) {
     constexpr char digits[] = "0123456789abcdef";
-    std::string result;
-    result.reserve(value.size() + 2);
     result.push_back('"');
     for (const char raw : value) {
         const auto character = static_cast<unsigned char>(raw);
@@ -45,6 +44,13 @@ inline std::string quoteJsonString(
         result.push_back(static_cast<char>(character));
     }
     result.push_back('"');
+}
+
+inline std::string quoteJsonString(
+    std::string_view value, JsonControlEscapes escapes = JsonControlEscapes::Short) {
+    std::string result;
+    result.reserve(value.size() + 2);
+    appendQuotedJsonString(result, value, escapes);
     return result;
 }
 

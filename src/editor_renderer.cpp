@@ -128,6 +128,8 @@ private:
         && frame.translucentTriangles.size() % 3 == 0
         && frame.lines.size() % 2 == 0
         && frame.gridVertices <= frame.lines.size() && frame.gridVertices % 2 == 0
+        && std::all_of(frame.voxelViewTransform.begin(), frame.voxelViewTransform.end(),
+                       [](float value) { return std::isfinite(value); })
         // vertexCount saturates on overflow. All Vulkan draw offsets must fit.
         && frame.vertexCount() <= std::numeric_limits<std::uint32_t>::max();
 }
@@ -139,16 +141,26 @@ private:
         || !std::all_of(frame.lines.begin(), frame.lines.end(), validRenderVertex)) return false;
     if (retainedVoxels || !frame.voxelInstances) return true;
     for (const auto& instance : *frame.voxelInstances) {
-        for (const auto& p : instance.corners) {
-            if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return false;
+        if (!std::isfinite(instance.min[0]) || !std::isfinite(instance.min[1])
+            || !std::isfinite(instance.min[2]) || !std::isfinite(instance.size)
+            || instance.size < 0.0F) {
+            return false;
         }
     }
     return true;
 }
 
-[[nodiscard]] std::array<float, 8> worldParameters(const EditorRenderFrame& frame) {
-    return {frame.horizontalTangent, frame.verticalTangent, frame.nearM, frame.farM,
-            frame.clearRed, frame.clearGreen, frame.clearBlue, frame.clearAlpha};
+[[nodiscard]] std::array<float, 20> worldParameters(const EditorRenderFrame& frame) {
+    return {
+        frame.horizontalTangent, frame.verticalTangent, frame.nearM, frame.farM,
+        frame.clearRed, frame.clearGreen, frame.clearBlue, frame.clearAlpha,
+        frame.voxelViewTransform[0], frame.voxelViewTransform[1],
+        frame.voxelViewTransform[2], frame.voxelViewTransform[3],
+        frame.voxelViewTransform[4], frame.voxelViewTransform[5],
+        frame.voxelViewTransform[6], frame.voxelViewTransform[7],
+        frame.voxelViewTransform[8], frame.voxelViewTransform[9],
+        frame.voxelViewTransform[10], frame.voxelViewTransform[11],
+    };
 }
 
 [[nodiscard]] auto vertexRanges(const EditorRenderFrame& frame) {

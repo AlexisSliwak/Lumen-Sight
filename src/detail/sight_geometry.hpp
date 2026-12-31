@@ -35,11 +35,19 @@ namespace lumen::detail {
     return std::abs(normal.x) <= 1e-9 && std::abs(normal.z) <= 1e-9;
 }
 
+// Authored planar vertices permit 1e-5 m of normal displacement. Only the
+// broad phase gets padding. Sheets remain zero-thickness.
+[[nodiscard]] inline Aabb searchBounds(const Obstacle& obstacle) {
+    return obstacle.outline ? expanded(obstacle.bounds, 2e-5) : obstacle.bounds;
+}
+
+// A sheet hit past the limit can be reported as a miss.
 [[nodiscard]] inline std::optional<double> obstacleHit(
-    const Obstacle& obstacle, const Vec3& start, const Vec3& end) {
+    const Obstacle& obstacle, const Vec3& start, const Vec3& end, double limit = 1.0) {
     if (!obstacle.outline) return segmentAabbHit(start, end, obstacle.bounds);
     const auto& sheet = *obstacle.outline;
-    return segmentSurfaceParameter(start, end, sheet.vertices, sheet.normal, sheet.edgeBounds);
+    return segmentSurfaceParameter(
+        start, end, sheet.vertices, sheet.normal, sheet.edgeBounds, limit);
 }
 
 struct RayInterval {
@@ -113,6 +121,15 @@ struct RayInterval {
         }
     }
     return false;
+}
+
+// Whether an eye elsewhere in the error envelope could be blocked by an
+// obstacle that the nominal ray missed.
+[[nodiscard]] inline bool possibleHit(
+    const Obstacle& obstacle, const Vec3& eye, const Vec3& target, double error) {
+    return error > 0.0
+        && boxHitInterval(eye, target, error, obstacle.bounds)
+        && (!obstacle.outline || possibleSurfaceHit(eye, target, error, *obstacle.outline));
 }
 
 // For a fixed observer the shadow of a convex object is convex, as is the

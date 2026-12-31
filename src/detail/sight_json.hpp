@@ -4,54 +4,71 @@
 #include "json.hpp"
 
 #include <charconv>
+#include <iomanip>
 #include <limits>
 #include <ostream>
+#include <sstream>
+#include <string>
 
 namespace lumen::detail {
 
-inline void writeSight(std::ostream& output, const ZoneSight& sight) {
-    output << "{\"state\":" << quoteJsonString(toString(sight.state))
-              << ",\"policy\":" << quoteJsonString(toString(sight.policy))
-              << ",\"track_id\":" << quoteJsonString(sight.trackId)
-              << ",\"camera_id\":" << quoteJsonString(sight.cameraId);
-    // Keep the oracle and scenario trace at round-trip precision without
-    // invoking locale-aware stream formatting for every coordinate.
-    const auto number = [&](double value) {
-        // libc++ requires a 13.3 deployment target for floating-point to_chars.
+inline void appendJsonDouble(std::string& output, double value) {
+    // libc++ requires a 13.3 deployment target for floating-point to_chars.
 #if !defined(__APPLE__) || __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 130300
-        char text[32];
-        const auto result = std::to_chars(
-            text, text + sizeof(text), value, std::chars_format::general,
-            std::numeric_limits<double>::max_digits10);
-        if (result.ec == std::errc{}) {
-            output.write(text, result.ptr - text);
-            return;
-        }
+    char text[32];
+    const auto result = std::to_chars(
+        text, text + sizeof(text), value, std::chars_format::general,
+        std::numeric_limits<double>::max_digits10);
+    if (result.ec == std::errc{}) {
+        output.append(text, result.ptr);
+        return;
+    }
 #endif
-        output << value;
-    };
-    // A default-constructed zone and a legacy point carry no eye measurement.
+    std::ostringstream stream;
+    stream << std::setprecision(std::numeric_limits<double>::max_digits10) << value;
+    output += stream.view();
+}
+
+inline void appendSight(std::string& output, const ZoneSight& sight) {
+    output += "{\"state\":";
+    appendQuotedJsonString(output, toString(sight.state));
+    output += ",\"policy\":";
+    appendQuotedJsonString(output, toString(sight.policy));
+    output += ",\"track_id\":";
+    appendQuotedJsonString(output, sight.trackId);
+    output += ",\"camera_id\":";
+    appendQuotedJsonString(output, sight.cameraId);
     if (sight.origin && (sight.policy == SightPolicy::Reachable || sight.policy == SightPolicy::InView)) {
-        output << ",\"error_m\":";
-        number(sight.errorM);
+        output += ",\"error_m\":";
+        appendJsonDouble(output, sight.errorM);
     }
     const auto writePoint = [&](const char* name, const std::optional<Vec3>& point) {
         if (!point) return;
-        output << ",\"" << name << "\":[";
-        number(point->x);
-        output << ',';
-        number(point->y);
-        output << ',';
-        number(point->z);
-        output << ']';
+        output += ",\"";
+        output += name;
+        output += "\":[";
+        appendJsonDouble(output, point->x);
+        output.push_back(',');
+        appendJsonDouble(output, point->y);
+        output.push_back(',');
+        appendJsonDouble(output, point->z);
+        output.push_back(']');
     };
     writePoint("origin", sight.origin);
     writePoint("target", sight.target);
     writePoint("reflection", sight.reflection);
     if (!sight.blockerId.empty()) {
-        output << ",\"blocker_id\":" << quoteJsonString(sight.blockerId);
+        output += ",\"blocker_id\":";
+        appendQuotedJsonString(output, sight.blockerId);
     }
-    output << '}';
+    output.push_back('}');
+}
+
+inline void writeSight(std::ostream& output, const ZoneSight& sight) {
+    std::string buffer;
+    buffer.reserve(256);
+    appendSight(buffer, sight);
+    output.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
 }
 
 } // namespace lumen::detail

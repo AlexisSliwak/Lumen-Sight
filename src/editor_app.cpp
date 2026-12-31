@@ -416,44 +416,6 @@ std::pair<double, double> cameraRayRange(
     return {camera.nearM / forward, camera.farM / forward};
 }
 
-bool rayAabb(
-    const Vec3& origin,
-    const Vec3& direction,
-    const Aabb& bounds,
-    double minimum,
-    double maximum,
-    double& distance) {
-    const std::array<double, 3> origins{origin.x, origin.y, origin.z};
-    const std::array<double, 3> directions{
-        direction.x, direction.y, direction.z,
-    };
-    const std::array<double, 3> boundsMinimum{
-        bounds.min.x, bounds.min.y, bounds.min.z,
-    };
-    const std::array<double, 3> boundsMaximum{
-        bounds.max.x, bounds.max.y, bounds.max.z,
-    };
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        if (std::abs(directions[axis]) < 1e-12) {
-            if (origins[axis] < boundsMinimum[axis]
-                || origins[axis] > boundsMaximum[axis]) {
-                return false;
-            }
-            continue;
-        }
-        double first =
-            (boundsMinimum[axis] - origins[axis]) / directions[axis];
-        double second =
-            (boundsMaximum[axis] - origins[axis]) / directions[axis];
-        if (first > second) std::swap(first, second);
-        minimum = std::max(minimum, first);
-        maximum = std::min(maximum, second);
-        if (maximum < minimum) return false;
-    }
-    distance = minimum;
-    return std::isfinite(distance) && distance >= 0.0;
-}
-
 Aabb surfaceBounds(const SurfacePrimitive& surface) {
     if (surface.vertices.empty()) return {};
     Vec3 minimum = surface.vertices.front();
@@ -545,32 +507,30 @@ void appendVoxel(
     EditorSceneFrame& frame,
     const Aabb& bounds,
     const VoxelStyle& style,
-    const EditorCameraBasis& basis,
-    EditorVoxelInstance* instance) {
+    const Vec3& voxelAnchor,
+    EditorVoxelInstance* instance,
+    bool emitOutlines = true) {
+    if (instance) {
+        instance->min = {
+            static_cast<float>(bounds.min.x - voxelAnchor.x),
+            static_cast<float>(bounds.min.y - voxelAnchor.y),
+            static_cast<float>(bounds.min.z - voxelAnchor.z),
+        };
+        instance->size = static_cast<float>(bounds.max.x - bounds.min.x);
+        instance->colors = style.packed;
+        if (style.edge.a == 255) return;
+    }
     // Subtract the camera origin before converting either endpoint to float.
     const auto lower = sceneVertex(bounds.min, frame.cameraOrigin, style.edge);
     const auto upper = sceneVertex(bounds.max, frame.cameraOrigin, style.edge);
     std::array<EditorSceneVertex, 8> vertices;
     for (std::size_t corner = 0; corner < vertices.size(); ++corner) {
-        auto& point = vertices[corner];
-        point = {
+        vertices[corner] = {
             (corner & 1) != 0 ? upper.x : lower.x,
             (corner & 2) != 0 ? upper.y : lower.y,
             (corner & 4) != 0 ? upper.z : lower.z,
             style.edge,
         };
-        if (instance) {
-            const Vec3 relative{point.x, point.y, point.z};
-            instance->corners[corner] = {
-                static_cast<float>(dot(relative, basis.right)),
-                static_cast<float>(dot(relative, basis.up)),
-                static_cast<float>(dot(relative, basis.forward)),
-            };
-        }
-    }
-    if (instance) {
-        instance->colors = style.packed;
-        if (style.edge.a == 255) return;
     }
     for (std::size_t side = 0; side < detail::boxFaces.size(); ++side) {
         const auto& face = detail::boxFaces[side];
@@ -582,15 +542,14 @@ void appendVoxel(
         frame.triangles.push_back({{point(0), point(1), point(2)}});
         frame.triangles.push_back({{point(0), point(2), point(3)}});
     }
-    if (!instance) {
+    if (!instance && emitOutlines) {
         for (const auto& edge : detail::boxEdges) {
             frame.lines.push_back({{vertices[edge[0]], vertices[edge[1]]}});
         }
     }
 }
 
-void appendGridAndVoxels(EditorSceneFrame& frame, const VoxelGrid& voxels,
-                         bool instanceVoxels, bool cutaway) {
+void appendReferenceGrid(EditorSceneFrame& frame, bool cutaway) {
     // Sink the reference grid just below the floor, avoiding coplanar
     // flicker on both the software depth buffer and Vulkan.
     constexpr double gridY = -0.025;
@@ -630,44 +589,75 @@ void appendGridAndVoxels(EditorSceneFrame& frame, const VoxelGrid& voxels,
         }});
     }
     frame.gridLineCount = frame.lines.size();
-    frame.voxelInstances.reset();
-    std::shared_ptr<std::vector<EditorVoxelInstance>> instances;
-    if (instanceVoxels && !voxels.empty()) {
-        std::size_t occupied{};
-        bool opaque = false;
-        for (const auto& entry : voxels) {
-            if (entry.second.occupancy < 0.5F) continue;
-            ++occupied;
-            opaque = opaque || voxelStyle(entry.second.semantic).edge.a == 255;
-        }
-        if (opaque) {
-            instances = std::make_shared<std::vector<EditorVoxelInstance>>();
-            instances->reserve(occupied);
-        }
-    }
-    const auto basis = cameraBasis(frame.camera);
-    for (const auto& [key, voxel] : voxels) {
-        if (voxel.occupancy < 0.5F) continue;
-        appendVoxel(frame, voxelBounds(key), voxelStyle(voxel.semantic), basis,
-                    instances ? &instances->emplace_back() : nullptr);
-    }
-    frame.voxelLineCount = frame.lines.size() - frame.gridLineCount;
-    frame.voxelInstances = std::move(instances);
 }
 
-bool strictlyConvexFace(const EditorMesh& mesh, const std::vector<std::uint16_t>& face) {
-    const Vec3 origin = mesh.vertices[face.front()];
+void appendGridAndVoxels(EditorSceneFrame& frame, const VoxelGrid& voxels,
+                         bool instanceVoxels, bool cutaway,
+                         bool reuseVoxelInstances, bool& hasTranslucentVoxels) {
+    appendReferenceGrid(frame, cutaway);
+    if (reuseVoxelInstances) {
+        // Voxel instances remain valid across camera rotation and local
+        // translation; only translucent voxel triangles (if any) need origin-relative updates.
+        if (hasTranslucentVoxels) {
+            for (const auto& [key, voxel] : voxels) {
+                if (voxel.occupancy < 0.5F) continue;
+                const auto& style = voxelStyle(voxel.semantic);
+                if (style.edge.a == 255) continue;
+                appendVoxel(frame, voxelBounds(key), style, frame.voxelAnchor, nullptr, false);
+            }
+        }
+        frame.voxelLineCount = 0;
+        return;
+    }
+    frame.voxelInstances.reset();
+    hasTranslucentVoxels = false;
+    if (voxels.empty()) {
+        frame.voxelLineCount = 0;
+        return;
+    }
+    if (instanceVoxels) {
+        frame.voxelAnchor = frame.cameraOrigin;
+        auto instances = std::make_shared<std::vector<EditorVoxelInstance>>();
+        instances->reserve(voxels.size());
+        bool anyOpaque = false;
+        for (const auto& [key, voxel] : voxels) {
+            if (voxel.occupancy < 0.5F) continue;
+            const auto& style = voxelStyle(voxel.semantic);
+            if (style.edge.a == 255) anyOpaque = true;
+            else hasTranslucentVoxels = true;
+            appendVoxel(frame, voxelBounds(key), style, frame.voxelAnchor, &instances->emplace_back());
+        }
+        if (anyOpaque) {
+            frame.voxelLineCount = 0;
+            frame.voxelInstances = std::move(instances);
+            return;
+        }
+        // Only translucent voxels exist: fall back to ordinary triangles + outlines.
+        frame.triangles.clear();
+        frame.lines.resize(frame.gridLineCount);
+    }
+    for (const auto& [key, voxel] : voxels) {
+        if (voxel.occupancy < 0.5F) continue;
+        const auto& style = voxelStyle(voxel.semantic);
+        if (style.edge.a < 255) hasTranslucentVoxels = true;
+        appendVoxel(frame, voxelBounds(key), style, frame.cameraOrigin, nullptr);
+    }
+    frame.voxelLineCount = frame.lines.size() - frame.gridLineCount;
+}
+
+bool strictlyConvexFace(const std::vector<Vec3>& vertices, const std::vector<std::uint16_t>& face) {
+    const Vec3 origin = vertices[face.front()];
     Vec3 normal{};
     for (std::size_t index = 1; index + 1 < face.size(); ++index) {
-        normal = normal + crossProduct(mesh.vertices[face[index]] - origin,
-                                       mesh.vertices[face[index + 1]] - origin);
+        normal = normal + crossProduct(vertices[face[index]] - origin,
+                                       vertices[face[index + 1]] - origin);
     }
     const double squaredNormal = dot(normal, normal);
     if (!std::isfinite(squaredNormal) || squaredNormal == 0.0) return false;
     for (std::size_t index = 0; index < face.size(); ++index) {
-        const Vec3& a = mesh.vertices[face[index]];
-        const Vec3& b = mesh.vertices[face[(index + 1) % face.size()]];
-        const Vec3& c = mesh.vertices[face[(index + 2) % face.size()]];
+        const Vec3& a = vertices[face[index]];
+        const Vec3& b = vertices[face[(index + 1) % face.size()]];
+        const Vec3& c = vertices[face[(index + 2) % face.size()]];
         if (dot(crossProduct(b - a, c - b), normal) <= squaredNormal * 1e-12) {
             return false;
         }
@@ -678,16 +668,16 @@ bool strictlyConvexFace(const EditorMesh& mesh, const std::vector<std::uint16_t>
 // Triangulate the simple authored boundary, including concave edited faces. Project
 // along the dominant normal axis so vertical faces use the same contour rule.
 std::vector<std::array<std::uint16_t, 3>> triangulateFace(
-    const EditorMesh& mesh,
+    const std::vector<Vec3>& vertices,
     const std::vector<std::uint16_t>& face) {
     std::vector<std::array<std::uint16_t, 3>> triangles;
     if (face.size() < 3) return triangles;
-    const Vec3 origin = mesh.vertices[face.front()];
+    const Vec3 origin = vertices[face.front()];
     Vec3 normal{};
     for (std::size_t index = 0; index < face.size(); ++index) {
         normal = normal + crossProduct(
-            mesh.vertices[face[index]] - origin,
-            mesh.vertices[face[(index + 1) % face.size()]] - origin);
+            vertices[face[index]] - origin,
+            vertices[face[(index + 1) % face.size()]] - origin);
     }
     const Vec3 absolute{std::abs(normal.x), std::abs(normal.y), std::abs(normal.z)};
     const int axis = absolute.x >= absolute.y && absolute.x >= absolute.z
@@ -696,7 +686,7 @@ std::vector<std::array<std::uint16_t, 3>> triangulateFace(
     points.reserve(face.size());
     double extent = 0.0;
     for (const auto vertex : face) {
-        const Vec3 relative = mesh.vertices[vertex] - origin;
+        const Vec3 relative = vertices[vertex] - origin;
         const Vec3 point = axis == 0 ? Vec3{relative.y, relative.z, 0.0}
             : axis == 1 ? Vec3{relative.z, relative.x, 0.0}
                         : Vec3{relative.x, relative.y, 0.0};
@@ -785,7 +775,9 @@ std::vector<std::array<std::uint16_t, 3>> triangulateFace(
 
 void EditorApplication::appendMesh(
     EditorSceneFrame& frame,
-    const EditorMesh& mesh,
+    const std::vector<Vec3>& vertices,
+    const std::vector<std::array<std::uint16_t, 2>>& edges,
+    const std::vector<std::vector<std::uint16_t>>& faces,
     const std::string* staticKey,
     EditorRgba color,
     bool objectSelected,
@@ -794,28 +786,29 @@ void EditorApplication::appendMesh(
     const SpatialEntity* material) {
     const bool wall = material && isWall(*material);
     const bool zone = material && material->kind == EntityKind::LightZone;
-    const EditorDerivedSelection derived =
-        deriveMeshSelection(mesh, selectedVertices);
+    EditorDerivedSelection derived;
+    if (!selectedVertices.empty()) {
+        derived = deriveMeshSelection({vertices, edges, faces}, selectedVertices);
+    }
     for (std::size_t faceIndex = 0;
-         faceIndex < mesh.faces.size(); ++faceIndex) {
-        const std::vector<std::uint16_t>& face =
-            mesh.faces[faceIndex];
+         faceIndex < faces.size(); ++faceIndex) {
+        const std::vector<std::uint16_t>& face = faces[faceIndex];
         if (face.size() < 3) continue;
         if (std::any_of(
                 face.begin(), face.end(),
                 [&](std::uint16_t index) {
-                    return index >= mesh.vertices.size();
+                    return index >= vertices.size();
                 })) {
             continue;
         }
         const Vec3 normal = normalized(crossProduct(
-            mesh.vertices[face[1]] - mesh.vertices[face[0]],
-            mesh.vertices[face[2]] - mesh.vertices[face[0]]));
+            vertices[face[1]] - vertices[face[0]],
+            vertices[face[2]] - vertices[face[0]]));
         const double directional =
             0.62 + 0.22 * std::abs(normal.y)
             + 0.16 * std::max(0.0, normal.z);
         const bool faceSelected =
-            fillDerivedFaces
+            fillDerivedFaces && !derived.faces.empty()
             && std::binary_search(
                 derived.faces.begin(), derived.faces.end(),
                 faceIndex);
@@ -825,7 +818,7 @@ void EditorApplication::appendMesh(
         // Give walls a darker base and keep the top of a light volume
         // transparent enough to see through when looking down into it.
         const auto vertex = [&](std::uint16_t i) {
-            const Vec3& position = mesh.vertices[i];
+            const Vec3& position = vertices[i];
             EditorRgba tint = faceColor;
             if (!faceSelected && (wall || zone)) {
                 const Aabb& bounds = material->closedBounds;
@@ -847,10 +840,10 @@ void EditorApplication::appendMesh(
             }});
         };
         if (face.size() == 3) {
-            const Vec3 area = crossProduct(mesh.vertices[face[1]] - mesh.vertices[face[0]],
-                                           mesh.vertices[face[2]] - mesh.vertices[face[0]]);
+            const Vec3 area = crossProduct(vertices[face[1]] - vertices[face[0]],
+                                           vertices[face[2]] - vertices[face[0]]);
             if (dot(area, area) > 0.0) appendTriangle({face[0], face[1], face[2]});
-        } else if (strictlyConvexFace(mesh, face)) {
+        } else if (strictlyConvexFace(vertices, face)) {
             // The common box/primitive path retains its allocation-free fan.
             for (std::size_t index = 1; index + 1 < face.size(); ++index) {
                 appendTriangle({face[0], face[index], face[index + 1]});
@@ -858,38 +851,38 @@ void EditorApplication::appendMesh(
         } else if (staticKey) {
             // Only ear clipping is expensive. Always re-evaluate geometry,
             // camera-relative positions, selection and shading for this frame.
-            auto& faces = faceTriangles_[staticKey];
-            auto found = faces.find(faceIndex);
-            if (found == faces.end()) {
-                found = faces.emplace(faceIndex, triangulateFace(mesh, face)).first;
+            auto& cachedFaces = faceTriangles_[staticKey];
+            auto found = cachedFaces.find(faceIndex);
+            if (found == cachedFaces.end()) {
+                found = cachedFaces.emplace(faceIndex, triangulateFace(vertices, face)).first;
             }
             for (const auto& triangle : found->second) appendTriangle(triangle);
         } else {
-            for (const auto& triangle : triangulateFace(mesh, face)) appendTriangle(triangle);
+            for (const auto& triangle : triangulateFace(vertices, face)) appendTriangle(triangle);
         }
     }
     for (std::size_t edgeIndex = 0;
-         edgeIndex < mesh.edges.size(); ++edgeIndex) {
-        const auto& edge = mesh.edges[edgeIndex];
-        if (edge[0] >= mesh.vertices.size()
-            || edge[1] >= mesh.vertices.size()) {
+         edgeIndex < edges.size(); ++edgeIndex) {
+        const auto& edge = edges[edgeIndex];
+        if (edge[0] >= vertices.size()
+            || edge[1] >= vertices.size()) {
             continue;
         }
         const bool edgeSelected =
             objectSelected
-            || std::binary_search(
+            || (!derived.edges.empty() && std::binary_search(
                 derived.edges.begin(), derived.edges.end(),
-                edgeIndex);
+                edgeIndex));
         EditorRgba edgeColor = edgeSelected ? kSelected : kEdge;
         if (!edgeSelected && color.a < 255) {
             edgeColor.a = color.a;
         }
         frame.lines.push_back({{
             sceneVertex(
-                mesh.vertices[edge[0]], frame.cameraOrigin,
+                vertices[edge[0]], frame.cameraOrigin,
                 edgeColor),
             sceneVertex(
-                mesh.vertices[edge[1]], frame.cameraOrigin,
+                vertices[edge[1]], frame.cameraOrigin,
                 edgeColor),
         }});
     }
@@ -1875,14 +1868,12 @@ std::optional<EditorPickResult> EditorApplication::pick(
     const auto cutaway = cutawayObjects();
     std::optional<EditorPickResult> closest;
     const auto consider = [&](const std::string& id, const Aabb& bounds) {
-        if (editorObjectHidden(*current.world, id)) return;
-        double distance{};
-        if (!rayAabb(origin, direction, bounds, minimum, maximum, distance)) return;
-        if (!closest || distance < closest->distance) {
-            closest = EditorPickResult{
-                id, origin + direction * distance, distance, std::nullopt,
-            };
-        }
+        const auto distance = rayAabbHit(origin, direction, bounds, minimum, maximum);
+        if (!distance || (closest && *distance >= closest->distance)
+            || editorObjectHidden(*current.world, id)) return;
+        closest = EditorPickResult{
+            id, origin + direction * *distance, *distance, std::nullopt,
+        };
     };
     for (const auto& [id, entity] : current.world->entities) {
         if (!entity.active || cutaway.contains(id)) continue;
@@ -1895,17 +1886,35 @@ std::optional<EditorPickResult> EditorApplication::pick(
         if (!surface.active || surface.vertices.empty()) continue;
         consider(id, surfaceBounds(surface));
     }
-    for (const auto& [key, voxel] : current.world->voxels) {
+    const auto voxel = pickVoxel(current.world->voxels, origin, direction, minimum, maximum);
+    if (voxel && (!closest || voxel->distance < closest->distance)) {
+        closest = EditorPickResult{
+            voxelObjectId(voxel->key), origin + direction * voxel->distance,
+            voxel->distance, voxel->key,
+        };
+    }
+    return closest;
+}
+
+std::optional<SpatialQuery::VoxelHit> EditorApplication::pickVoxel(
+    const VoxelGrid& voxels, const Vec3& origin, const Vec3& direction,
+    double minimum, double maximum) const {
+    if (voxels.empty()) return std::nullopt;
+    if (pickedVoxels_.sharesStorageWith(voxels)) {
+        if (!voxelIndex_) {
+            auto world = std::make_shared<SpatialWorld>();
+            world->voxels = voxels;
+            voxelIndex_.emplace(WorldSnapshot{0, std::move(world)});
+        }
+        return voxelIndex_->firstVoxel(origin, direction, minimum, maximum);
+    }
+    voxelIndex_.reset();
+    pickedVoxels_ = voxels;
+    std::optional<SpatialQuery::VoxelHit> closest;
+    for (const auto& [key, voxel] : voxels) {
         if (voxel.occupancy < 0.5F) continue;
-        double distance{};
-        if (!rayAabb(origin, direction, voxelBounds(key), minimum, maximum, distance)) {
-            continue;
-        }
-        if (!closest || distance < closest->distance) {
-            closest = EditorPickResult{
-                voxelObjectId(key), origin + direction * distance, distance, key,
-            };
-        }
+        const auto distance = rayAabbHit(origin, direction, voxelBounds(key), minimum, maximum);
+        if (distance && (!closest || *distance < closest->distance)) closest = {*distance, key};
     }
     return closest;
 }
@@ -2018,10 +2027,11 @@ std::optional<std::size_t> EditorApplication::insertPathKeyframe() {
     const detail::PersonMotion original(person);
     const auto pose = original.at(time);
     const Vec3 anchor = detail::personAnchor(person);
-    auto preview = person;
-    auto& path = *preview.personPath;
+    PersonPath path = *person.personPath;
     path.keyframes.insert(path.keyframes.begin() + static_cast<std::ptrdiff_t>(*index),
         PersonPathKeyframe{time, pose.position - anchor, pose.gazeDirection});
+    auto preview = person;
+    preview.personPath = path;
     // A nearly opposite pair can choose a different plane of rotation after
     // a split. Check both new arcs against playback before touching history.
     const detail::PersonMotion split(preview);
@@ -2254,14 +2264,19 @@ void EditorApplication::rebuildRenderFrame(
     refreshLighting(current);
     if (!cachedFrame_) cachedFrame_.emplace();
     EditorSceneFrame& frame = *cachedFrame_;
-    // Compact corners already incorporate view rotation. Portable geometry
-    // only depends on the camera origin. Both share the immutable grid.
+    // Compact voxel instances are anchor-relative and transformed by GPU push
+    // constants, so they survive both camera rotation and local movement
+    // (re-anchoring only beyond 256 m to protect float precision in large worlds).
+    constexpr double kVoxelReanchorDistanceM = 256.0;
+    const bool sameOrigin = samePoseVector(frame.cameraOrigin, editor_.camera().position);
     const bool sameRotation = samePoseVector(
         frame.camera.rotationEulerDegrees, editor_.camera().rotationEulerDegrees);
-    const bool reuseGrid = renderedWorld_
-        && renderedWorld_->voxels.sharesStorageWith(current.world->voxels)
-        && samePoseVector(frame.cameraOrigin, editor_.camera().position)
-        && (!frame.voxelInstances || sameRotation);
+    const bool sameVoxels = renderedWorld_
+        && renderedWorld_->voxels.sharesStorageWith(current.world->voxels);
+    const bool reuseVoxelInstances = voxelInstancing_ && sameVoxels
+        && frame.voxelInstances
+        && distance(frame.voxelAnchor, editor_.camera().position) <= kVoxelReanchorDistanceM;
+    const bool reuseGrid = sameVoxels && sameOrigin;
     const bool staticBatch = reuseGrid && sameRotation
         && frame.triangles.size() == voxelTriangles_ && frame.lines.size() == gridAndVoxelLines_;
     if (renderedWorld_ != current.world) faceTriangles_.clear();
@@ -2273,14 +2288,25 @@ void EditorApplication::rebuildRenderFrame(
     frame.viewportHeight = viewportHeight_;
     frame.camera = editor_.camera();
     frame.cameraOrigin = frame.camera.position;
+    // Fast path: when only viewport/projection changed and there are no screen-projected
+    // overlays to recompute, keep every vertex and instance intact.
+    if (projectionOnly && frame.overlays.empty()) {
+        renderedWorld_ = current.world;
+        renderFrameDirty_ = false;
+        return;
+    }
     if (reuseGrid) {
         frame.triangles.resize(voxelTriangles_);
         frame.lines.resize(gridAndVoxelLines_);
     } else {
         frame.triangles.clear();
         frame.lines.clear();
-        appendGridAndVoxels(frame, current.world->voxels, voxelInstancing_, cutawayEnabled_);
-        frame.voxelBatchVersion = frame.voxelInstances ? frame.version : 0;
+        appendGridAndVoxels(
+            frame, current.world->voxels, voxelInstancing_, cutawayEnabled_,
+            reuseVoxelInstances, hasTranslucentVoxels_);
+        if (!reuseVoxelInstances) {
+            frame.voxelBatchVersion = frame.voxelInstances ? frame.version : 0;
+        }
         voxelTriangles_ = frame.triangles.size();
         gridAndVoxelLines_ = frame.lines.size();
     }
@@ -2318,22 +2344,23 @@ void EditorApplication::rebuildRenderFrame(
         }
         const bool hidden =
             editorObjectHidden(*current.world, id);
-        EditorMesh mesh;
-        mesh.vertices = surface.vertices;
+        std::vector<std::array<std::uint16_t, 2>> surfaceEdges;
+        std::vector<std::vector<std::uint16_t>> surfaceFaces;
         if (surface.vertices.size()
             <= std::numeric_limits<std::uint16_t>::max()) {
+            surfaceEdges.reserve(surface.vertices.size());
             std::vector<std::uint16_t> face;
             face.reserve(surface.vertices.size());
             for (std::size_t index = 0;
                  index < surface.vertices.size(); ++index) {
                 face.push_back(static_cast<std::uint16_t>(index));
-                mesh.edges.push_back({
+                surfaceEdges.push_back({
                     static_cast<std::uint16_t>(index),
                     static_cast<std::uint16_t>(
                         (index + 1) % surface.vertices.size()),
                 });
             }
-            mesh.faces.push_back(std::move(face));
+            surfaceFaces.push_back(std::move(face));
         }
         const auto selectedVertices =
             selectedVerticesByEntity.find(id);
@@ -2344,7 +2371,7 @@ void EditorApplication::rebuildRenderFrame(
             !hidden && selection && *selection == id
             && selectedForSurface.empty();
         appendMesh(
-            frame, mesh, &id,
+            frame, surface.vertices, surfaceEdges, surfaceFaces, &id,
             hidden
                 ? hiddenReferenceColor(
                     semanticColor(surface.semantic))
@@ -2375,18 +2402,28 @@ void EditorApplication::rebuildRenderFrame(
             entity.kind == EntityKind::LightZone
             ? lightZoneColor(lightState)
             : entityColor(entity);
-        appendMesh(
-            frame,
-            evaluatedEntityMesh(
-                entity, editor_.status().playbackTimeNs),
-            entity.kind == EntityKind::Person ? nullptr : &id,
-            hidden
-                ? hiddenReferenceColor(baseColor)
-                : baseColor,
-            objectSelected,
-            fillDerivedFaces && !hidden,
-            hidden ? noSelectedVertices : selectedForEntity,
-            hidden ? nullptr : &entity);
+        const EditorRgba color = hidden
+            ? hiddenReferenceColor(baseColor) : baseColor;
+        const std::string* staticKey = entity.kind == EntityKind::Person ? nullptr : &id;
+        const auto& entitySelectedVerts = hidden ? noSelectedVertices : selectedForEntity;
+        const SpatialEntity* entityMaterial = hidden ? nullptr : &entity;
+        // Static control meshes (parameter == 0, non-person) require no copy or transform.
+        if (entity.kind != EntityKind::Person && entity.parameter == 0.0
+            && !entity.controlVertices.empty()) {
+            appendMesh(
+                frame,
+                entity.controlVertices, entity.controlEdges, entity.controlFaces,
+                staticKey, color, objectSelected,
+                fillDerivedFaces && !hidden, entitySelectedVerts, entityMaterial);
+        } else {
+            const EditorMesh evaluated = evaluatedEntityMesh(
+                entity, editor_.status().playbackTimeNs);
+            appendMesh(
+                frame,
+                evaluated.vertices, evaluated.edges, evaluated.faces,
+                staticKey, color, objectSelected,
+                fillDerivedFaces && !hidden, entitySelectedVerts, entityMaterial);
+        }
         if (cutawayEnabled_ && !hidden
             && (entity.kind == EntityKind::Person || entity.kind == EntityKind::Camera)) {
             const Aabb bounds = evaluatedEntityBounds(

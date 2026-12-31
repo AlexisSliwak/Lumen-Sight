@@ -7,16 +7,18 @@
 
 namespace lumen {
 
-// Positions use the same camera basis and rounding as ordinary uploaded
-// vertices. RGBA occupies one word, red in the low byte. The shader selects
-// six faces and one outline in box_topology order. The last word pads the
-// second four-component input.
+// Anchor-relative minimum corner and cube edge length, plus packed RGBA
+// colors (six faces in box_topology order, one outline, one pad word).
+// The vertex shader expands the eight corners and applies the camera view
+// transform from push constants, so camera rotation and local movement reuse
+// the uploaded GPU instance buffer.
 struct EditorVoxelInstance {
-    std::array<std::array<float, 3>, 8> corners;
+    std::array<float, 3> min{};
+    float size{};
     std::array<std::uint32_t, 8> colors{};
 };
 
-static_assert(sizeof(EditorVoxelInstance) == 128);
+static_assert(sizeof(EditorVoxelInstance) == 48);
 using EditorVoxelBatch = std::shared_ptr<const std::vector<EditorVoxelInstance>>;
 
 } // namespace lumen

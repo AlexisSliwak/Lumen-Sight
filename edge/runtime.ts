@@ -1529,7 +1529,12 @@ export class EdgeRuntime {
           : {}),
         observedAt: state.observedAt,
       };
-      this.#persistLightReport(updated);
+      // Reconnect reads repeat the last observation for most lamps. The same
+      // report at the same time changes no stored state and needs no event.
+      if (external || light.reportedState !== updated.reportedState ||
+          light.connected !== updated.connected || light.observedAt !== updated.observedAt) {
+        this.#persistLightReport(updated);
+      }
       if (commanded) {
         // ON/OFF/ON can all precede the first ON event. Count superseded
         // transitions without queuing reports. An authoritative readback can

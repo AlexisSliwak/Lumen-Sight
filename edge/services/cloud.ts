@@ -246,7 +246,7 @@ export class CloudLink extends EventEmitter {
         'idempotency-key': idempotencyKey,
       },
       body: JSON.stringify({
-        content_base64: Buffer.from(content).toString('base64'),
+        content_base64: Buffer.from(content.buffer, content.byteOffset, content.byteLength).toString('base64'),
         expected_world_revision: expectedWorldRevision,
       }),
       signal: AbortSignal.timeout(this.#options.worldRequestTimeoutMs),
@@ -537,9 +537,14 @@ export class CloudLink extends EventEmitter {
         const now = performance.now();
         const unsent = events.filter(event => (delivery.pending.get(event.id) ?? 0) <= now);
         if (protobuf) {
+          const homesById = new Map<string, ReturnType<EdgeStore['home']>>();
           for (const event of unsent) {
             if (delivery !== this.#delivery || replay !== delivery.replay || this.#stopped) break;
-            const home = this.#store.home(event.homeId);
+            let home = homesById.get(event.homeId);
+            if (home === undefined && !homesById.has(event.homeId)) {
+              home = this.#store.home(event.homeId);
+              homesById.set(event.homeId, home);
+            }
             if (!home) continue;
             delivery.pending.set(event.id, performance.now() + this.#options.outboxAckTimeoutMs);
             await new Promise<void>((resolve, reject) => {

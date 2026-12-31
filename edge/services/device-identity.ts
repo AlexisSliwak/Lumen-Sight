@@ -4,16 +4,24 @@ import {
   createPublicKey,
   generateKeyPairSync,
   sign,
+  type KeyObject,
 } from 'node:crypto';
 import type {SecretStore} from './secret-store.js';
 
 export class DeviceIdentity {
   readonly publicKey: string;
-  readonly #privateKey: string;
+  readonly #privateKey: KeyObject;
+  readonly #rawPublicKey: string;
+  readonly #fingerprint: string;
 
-  private constructor(publicKey: string, privateKey: string) {
+  private constructor(publicKey: string, privateKey: KeyObject) {
     this.publicKey = publicKey;
     this.#privateKey = privateKey;
+    const rawBytes = createPublicKey(publicKey)
+      .export({type: 'spki', format: 'der'})
+      .subarray(-32);
+    this.#rawPublicKey = rawBytes.toString('base64url');
+    this.#fingerprint = createHash('sha256').update(rawBytes).digest('hex');
   }
 
   static async loadOrCreate(
@@ -25,8 +33,8 @@ export class DeviceIdentity {
         readonly publicKey: string;
         readonly privateKey: string;
       };
-      createPrivateKey(encoded.privateKey);
-      return new DeviceIdentity(encoded.publicKey, encoded.privateKey);
+      const privateKey = createPrivateKey(encoded.privateKey);
+      return new DeviceIdentity(encoded.publicKey, privateKey);
     } catch (error) {
       if (
         error instanceof SyntaxError ||
@@ -42,7 +50,7 @@ export class DeviceIdentity {
         publicKey: generated.publicKey,
         privateKey: generated.privateKey,
       }));
-      return new DeviceIdentity(generated.publicKey, generated.privateKey);
+      return new DeviceIdentity(generated.publicKey, createPrivateKey(generated.privateKey));
     }
   }
 
@@ -50,20 +58,14 @@ export class DeviceIdentity {
     if (challenge.length < 16 || challenge.length > 4096) {
       throw new Error('Pairing challenge must contain 16 to 4096 bytes.');
     }
-    return sign(null, challenge, createPrivateKey(this.#privateKey))
-      .toString('base64url');
+    return sign(null, challenge, this.#privateKey).toString('base64url');
   }
 
   rawPublicKey(): string {
-    return createPublicKey(this.publicKey)
-      .export({type: 'spki', format: 'der'})
-      .subarray(-32)
-      .toString('base64url');
+    return this.#rawPublicKey;
   }
 
   fingerprint(): string {
-    return createHash('sha256')
-      .update(Buffer.from(this.rawPublicKey(), 'base64url'))
-      .digest('hex');
+    return this.#fingerprint;
   }
 }

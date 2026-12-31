@@ -288,8 +288,15 @@ void testVoxelInstanceValidationAndAccounting() {
     auto other = std::make_shared<std::vector<lumen::EditorVoxelInstance>>(*instances);
     frame.voxelInstances = other;
     require(!slot.matches(frame) && slot.valid(frame), "replacement instance storage must be checked");
-    other->back().corners.back()[2] = std::numeric_limits<float>::quiet_NaN();
-    require(!slot.valid(frame), "all corners in the last instance must be finite");
+    other->back().min[2] = std::numeric_limits<float>::quiet_NaN();
+    require(!slot.valid(frame), "all coordinates in the last instance must be finite");
+    other->back().min[2] = 0.0F;
+    other->back().size = -0.05F;
+    require(!slot.valid(frame), "negative voxel size must be rejected");
+    other->back().size = 0.05F;
+    frame.voxelViewTransform[11] = std::numeric_limits<float>::infinity();
+    require(!slot.valid(frame), "non-finite voxel view transform must be rejected");
+    frame.voxelViewTransform[11] = 0.0F;
     frame.voxelInstances.reset();
     frame.gridVertices = 0;
     require(frame.valid() && !slot.matches(frame) && frame.uploadBytes() == bytes,
@@ -326,10 +333,10 @@ void testIndependentVoxelLifetime() {
     require(frame.uploadBytes() == slot.retainedVoxelBytes(frame) && slot.valid(frame),
             "retaining a map-only frame leaves no buffer copy to submit");
     ++frame.voxelBatchVersion;
-    instances->back().corners.back()[2] = std::numeric_limits<float>::infinity();
+    instances->back().min[2] = std::numeric_limits<float>::infinity();
     require(!slot.retainedVoxelBytes(frame) && !slot.valid(frame),
             "a new map generation requires full validation even at the same address");
-    instances->back().corners.back()[2] = 0.0F;
+    instances->back().min[2] = 0.0F;
     slot.submitted(frame);
     const std::weak_ptr<const std::vector<lumen::EditorVoxelInstance>> lifetime = instances;
     frame.voxelInstances.reset();

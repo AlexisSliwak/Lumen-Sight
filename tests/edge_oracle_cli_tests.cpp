@@ -306,6 +306,29 @@ int main(int argc, char** argv) {
         require(replies[40] == replies[34] && replies[41] == replies[0],
                 "malformed frames must not affect later requests or advance the timeline");
         output.close();
+        // Reconstruction cells do not affect the oracle, even across its rays,
+        // but a damaged record must still refuse the project.
+        auto scanned = world;
+        lumen::VoxelCell cell;
+        cell.occupancy = 1.0F;
+        for (int y = 0; y < 60; ++y) {
+            scanned.voxels.emplace(lumen::addressFor({3.0, y * 0.05 + 0.01, 0.5}).key, cell);
+        }
+        lumen::WorldProjectStore::save(worldPath, lumen::InMemoryWorldStore(scanned).snapshot());
+        require(runOracle(argv[1], worldPath, commandsPath, outputPath, errorsPath) == 0,
+            "The oracle must load a scanned home");
+        output.open(outputPath);
+        std::size_t repeated{};
+        for (std::string line; std::getline(output, line); ++repeated) {
+            require(repeated < replies.size() && line == replies[repeated],
+                "Reconstruction cells must not change oracle replies");
+        }
+        require(repeated == replies.size(), "The oracle must answer every request for a scanned home");
+        output.close();
+        std::ofstream(worldPath / "chunks" / "voxels.lvx", std::ios::app) << "0 0 0 base 1\n";
+        require(runOracle(argv[1], worldPath, commandsPath, outputPath, errorsPath) != 0
+                && std::filesystem::file_size(outputPath) == 0,
+            "The oracle must refuse a project with damaged voxel records");
         verifyAuthoredSurfaces(argv[1], temporary.path, world);
         require(runOracle(argv[1], temporary.path / "missing-world", commandsPath,
                     outputPath, errorsPath) != 0,

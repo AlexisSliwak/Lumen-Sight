@@ -12,10 +12,22 @@ interface CameraSecret {
   readonly password?: string;
 }
 
+const MAX_FINGERPRINT_CACHE = 256;
+const fingerprintCache = new Map<string, string>();
+
 export function sourceFingerprint(camera: EdgeCamera): string {
-  return createHash('sha256').update(JSON.stringify([
+  const key = JSON.stringify([
     camera.homeId, camera.id, camera.sourceKind, camera.secretRef, camera.profileToken ?? '',
-  ])).digest('hex');
+  ]);
+  const cached = fingerprintCache.get(key);
+  if (cached !== undefined) return cached;
+  const digest = createHash('sha256').update(key).digest('hex');
+  if (fingerprintCache.size >= MAX_FINGERPRINT_CACHE) {
+    const oldest = fingerprintCache.keys().next().value;
+    if (oldest !== undefined) fingerprintCache.delete(oldest);
+  }
+  fingerprintCache.set(key, digest);
+  return digest;
 }
 
 export function currentCalibration(

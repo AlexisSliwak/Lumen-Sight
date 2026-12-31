@@ -1031,3 +1031,34 @@ for (const replacement of ['live', 'catalog'] as const) {
     } finally {release.resolve(); await old;}
   });
 }
+
+test('a reconnect skips identical light reports but still records every changed observation', async t => {
+  const {runtime, store, candidates, directory} = fixture(t);
+  using db = new DatabaseSync(join(directory, 'edge.sqlite'));
+  // Any rewrite of the row counts, even when it leaves the same contents.
+  db.exec(`CREATE TABLE light_writes(id INTEGER PRIMARY KEY);
+    CREATE TRIGGER count_insert AFTER INSERT ON lights BEGIN INSERT INTO light_writes(id) VALUES (NULL); END;
+    CREATE TRIGGER count_update AFTER UPDATE ON lights BEGIN INSERT INTO light_writes(id) VALUES (NULL); END;`);
+  const writes = () => db.prepare('SELECT COUNT(*) AS count FROM light_writes').get()?.count;
+  const reported: string[] = [];
+  runtime.attachCore({...core, reported: async (_id, state) => { reported.push(state); }});
+  const first = candidates[0];
+  assert.ok(first);
+  const events = store.pendingEvents().length;
+  await runtime.reconcileLights();
+  await runtime.reconcileLights();
+  assert.equal(writes(), 0);
+  assert.equal(store.pendingEvents().length, events);
+  assert.deepEqual(reported, ['off', 'off'], 'the core still receives each authoritative readback');
+
+  candidates[0] = {...first, observedAt: 2};
+  await runtime.reconcileLights();
+  assert.equal(writes(), 1, 'a newer observation of the same state is evidence');
+  assert.equal(store.light('home-1', 'fixture-1')?.observedAt, 2);
+  candidates[0] = {...first, reportedState: 'on', observedAt: 3};
+  await runtime.reconcileLights();
+  assert.equal(writes(), 2);
+  assert.equal(store.light('home-1', 'fixture-1')?.reportedState, 'on');
+  await runtime.reconcileLights();
+  assert.equal(writes(), 2);
+});

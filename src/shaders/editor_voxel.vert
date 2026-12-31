@@ -1,11 +1,14 @@
 #version 450
 
-layout(push_constant) uniform Projection {
-    vec4 values;
-} projection;
+layout(push_constant) uniform ViewProjection {
+    vec4 projection;
+    vec4 rightDeltaX;
+    vec4 upDeltaY;
+    vec4 forwardDeltaZ;
+} viewProj;
 
-layout(location = 0) in vec3 corners[8];
-layout(location = 8) in uvec4 colors[2];
+layout(location = 0) in vec4 minAndSize;
+layout(location = 1) in uvec4 colors[2];
 layout(location = 0) out vec4 fragmentColor;
 
 // The shared box index table encodes the color and corner together.
@@ -20,10 +23,20 @@ void main() {
         gl_Position = vec4(0.0, 0.0, -1.0, 1.0);
         return;
     }
-    vec3 p = corners[gl_VertexIndex & 7];
+    int corner = gl_VertexIndex & 7;
+    vec3 offset = vec3(
+        (corner & 1) != 0 ? minAndSize.w : 0.0,
+        (corner & 2) != 0 ? minAndSize.w : 0.0,
+        (corner & 4) != 0 ? minAndSize.w : 0.0);
+    vec3 delta = vec3(viewProj.rightDeltaX.w, viewProj.upDeltaY.w, viewProj.forwardDeltaZ.w);
+    vec3 rel = (minAndSize.xyz + offset) + delta;
+    vec3 p = vec3(
+        dot(rel, viewProj.rightDeltaX.xyz),
+        dot(rel, viewProj.upDeltaY.xyz),
+        dot(rel, viewProj.forwardDeltaZ.xyz));
     gl_Position = vec4(
-        p.x * projection.values.x,
-        -p.y * projection.values.y,
-        p.z * projection.values.w + projection.values.z,
+        p.x * viewProj.projection.x,
+        -p.y * viewProj.projection.y,
+        p.z * viewProj.projection.w + viewProj.projection.z,
         p.z);
 }

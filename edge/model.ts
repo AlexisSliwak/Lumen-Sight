@@ -1,6 +1,7 @@
 import {readFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {DEPTH_ANYTHING_V2_SMALL_BYTES} from './services/depth-anything.js';
+import {executionProviderOrder, type ExecutionProvider} from './services/onnx-providers.js';
 
 interface ModelRecord {
   readonly id: string;
@@ -11,6 +12,7 @@ interface ModelRecord {
 
 interface ModelManifest {
   readonly models: readonly ModelRecord[];
+  readonly selection_order?: unknown;
 }
 
 export const PINNED_RTMO_MODEL_ID = 'rtmo-s-body7-640';
@@ -20,6 +22,16 @@ async function loadManifest(manifestPath: string): Promise<ModelManifest> {
   return JSON.parse(
     await readFile(resolve(manifestPath), 'utf8'),
   ) as ModelManifest;
+}
+
+/** The manifest's preferred ONNX providers, limited to this platform. */
+export async function readExecutionProviders(manifestPath: string): Promise<readonly ExecutionProvider[]> {
+  const {selection_order: order} = await loadManifest(manifestPath);
+  if (order === undefined) return executionProviderOrder();
+  if (!Array.isArray(order) || !order.every(name => typeof name === 'string')) {
+    throw new Error('Model manifest has an invalid execution provider order.');
+  }
+  return executionProviderOrder(order);
 }
 
 export async function readPinnedModelSha256(

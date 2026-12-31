@@ -1,5 +1,4 @@
 import {fileURLToPath} from 'node:url';
-import {EventEmitter} from 'node:events';
 import {createHash} from 'node:crypto';
 import {
   GetObjectCommand,
@@ -21,7 +20,9 @@ import type {
 } from '../shared/contracts.js';
 import type {SessionClient} from '../shared/account.js';
 import type {PasswordHash} from './security.js';
-import {applyRecords, recordChanges, runtimeScope, type PersistedRow} from './control-records.js';
+import {
+  appendedFrom, applyRecords, droppedRows, recordChanges, recordLineage, runtimeScope, type PersistedRow,
+} from './control-records.js';
 import {databasePoolConfig} from './database.js';
 import {runMigrations} from './migration-runner.js';
 import type {ServerConfig} from './config.js';
@@ -192,7 +193,7 @@ export function findEdgeReceipt(
       publication.event.worldRevision === home.summary.worldRevision) {
     return publication;
   }
-  return home?.heartbeatReceipts?.find(matches) ?? state.idempotency.find(matches);
+  return home?.heartbeatReceipts?.find(matches) ?? findReceipt(state, actor, scope, key);
 }
 
 export interface AuditRecord {
@@ -500,11 +501,13 @@ export function edgeCommandPayloadDigest(payload: unknown): string {
   return createHash('sha256').update(JSON.stringify(payload) ?? 'undefined').digest('base64url');
 }
 
-const compacted = new WeakSet<readonly EdgeCommandRecord[]>();
+const compacted = new WeakSet<readonly object[]>();
 const dispatchQueues = new WeakMap<readonly EdgeCommandRecord[], {
   pending: EdgeCommandRecord[];
   scanned: number;
 }>();
+const edgeCommandIndexes = new WeakMap<readonly EdgeCommandRecord[], Map<string, EdgeCommandRecord>>();
+const edgeCommandKey = (edgeId: string, idempotencyKey: string) => `${edgeId}\0${idempotencyKey}`;
 
 // Stop scanning at a ready head. Leases, ownership and sent heads stay live.
 function* pendingCommands(commands: readonly EdgeCommandRecord[]) {
@@ -523,11 +526,70 @@ function* pendingCommands(commands: readonly EdgeCommandRecord[]) {
   }
 }
 
+function carryDispatchQueue(
+  next: readonly EdgeCommandRecord[],
+  prior: readonly EdgeCommandRecord[],
+): void {
+  if (next === prior) return;
+  const queue = dispatchQueues.get(prior);
+  if (!queue || droppedRows(next, prior) !== 0) return;
+  dispatchQueues.delete(prior);
+  dispatchQueues.set(next, queue);
+}
+
+function edgeCommandIndex(rows: readonly EdgeCommandRecord[]): Map<string, EdgeCommandRecord> | undefined {
+  if (!frozenRecords.get(rows)) return undefined;
+  let index = edgeCommandIndexes.get(rows);
+  if (!index) {
+    index = new Map();
+    for (const row of rows) {
+      const id = edgeCommandKey(row.edgeId, row.idempotencyKey);
+      if (!index.has(id)) index.set(id, row);
+    }
+    edgeCommandIndexes.set(rows, index);
+  }
+  return index;
+}
+
+function carryEdgeCommandIndex(
+  next: readonly EdgeCommandRecord[],
+  prior: readonly EdgeCommandRecord[],
+): void {
+  if (next === prior) return;
+  const index = edgeCommandIndexes.get(prior);
+  if (!index || droppedRows(next, prior) !== 0) return;
+  edgeCommandIndexes.delete(prior);
+  for (let i = prior.length; i < next.length; ++i) {
+    const row = next[i];
+    if (!row) continue;
+    const id = edgeCommandKey(row.edgeId, row.idempotencyKey);
+    if (!index.has(id)) index.set(id, row);
+  }
+  edgeCommandIndexes.set(next, index);
+}
+
 /** Keep permanent retry identities without copying completed catalog snapshots. */
 export function compactCompletedEdgeCommands(state: ControlState): void {
+  const journal = draftJournals.get(state)?.edgeCommands;
+  if (journal?.untrimmed && compacted.has(journal.untrimmed)) {
+    const needsCompact = journal.added.some(
+      record => record.completedAt !== null && record.payloadDigest === undefined,
+    );
+    if (!needsCompact) return;
+  }
   const commands = state.edgeCommands;
   if (compacted.has(commands)) return;
-  if (!commands.some(record => record.completedAt !== null && record.payloadDigest === undefined)) {
+  const prior = appendedFrom(commands);
+  const start = prior && compacted.has(prior) ? prior.length : 0;
+  let needsCompact = false;
+  for (let i = start; i < commands.length; ++i) {
+    const record = commands[i];
+    if (record && record.completedAt !== null && record.payloadDigest === undefined) {
+      needsCompact = true;
+      break;
+    }
+  }
+  if (!needsCompact) {
     if (frozenRecords.get(commands)) compacted.add(commands);
     return;
   }
@@ -617,30 +679,234 @@ function freezeRecord(value: unknown, root = true): boolean {
   return immutable;
 }
 
+const receiptIndexes = new WeakMap<readonly IdempotencyRecord[], Map<string, IdempotencyRecord[]>>();
+const receiptKey = (scope: string, key: string) => `${scope}\0${key}`;
+
+/** Possible matches in their original order. Only verified immutable lists are
+ * indexed, so a mutable draft always gets a complete scan. */
+function receiptCandidates(rows: readonly IdempotencyRecord[], scope: string, key: string) {
+  if (!frozenRecords.get(rows)) return rows;
+  let index = receiptIndexes.get(rows);
+  if (!index) {
+    index = Map.groupBy(rows, row => receiptKey(row.scope, row.key));
+    receiptIndexes.set(rows, index);
+  }
+  return index.get(receiptKey(scope, key)) ?? [];
+}
+
+/** Rebuilding the index after every write would cost more than a scan. Move it
+ * to the list that replaced this one and apply only the changed rows. */
+function carryReceiptIndex(next: readonly IdempotencyRecord[], prior: readonly IdempotencyRecord[]): void {
+  const index = receiptIndexes.get(prior);
+  const dropped = droppedRows(next, prior);
+  if (next === prior || !index || dropped === undefined) return;
+  receiptIndexes.delete(prior);
+  for (const row of prior.slice(0, dropped)) {
+    const id = receiptKey(row.scope, row.key);
+    const rows = index.get(id);
+    rows?.shift();
+    if (!rows?.length) index.delete(id);
+  }
+  for (let i = prior.length - dropped; i < next.length; ++i) {
+    const row = next[i];
+    if (!row) continue;
+    const id = receiptKey(row.scope, row.key);
+    const rows = index.get(id);
+    if (rows) rows.push(row);
+    else index.set(id, [row]);
+  }
+  receiptIndexes.set(next, index);
+}
+
+const HISTORY_EVICTION = 1_000;
+
+function appendRow<T>(rows: T[], row: T, limit: number): void {
+  rows.push(row);
+  if (rows.length > limit) rows.splice(0, HISTORY_EVICTION);
+}
+
+/** One collection of a draft. It stays the committed list until an operation
+ * reads it, which makes a private writable copy. Journal appends avoid even
+ * that copy until the commit. The committed list itself is never writable. */
+class DraftRows<T extends object> {
+  readonly #base: T[];
+  #rows: T[] | undefined;
+  readonly #added: T[] = [];
+  #dropped = 0;
+
+  constructor(base: T[]) {
+    this.#base = base;
+  }
+
+  get rows(): T[] {
+    return this.#rows ??= this.#build();
+  }
+
+  set rows(rows: T[]) {
+    this.#rows = rows;
+  }
+
+  /** The committed list, while it is still a prefix of this draft. */
+  get untrimmed(): readonly T[] | undefined {
+    return this.#rows || this.#dropped ? undefined : this.#base;
+  }
+
+  get added(): readonly T[] {
+    return this.#added;
+  }
+
+  append(row: T, limit: number): void {
+    if (this.#rows) return appendRow(this.#rows, row, limit);
+    this.#added.push(row);
+    if (this.#base.length - this.#dropped + this.#added.length <= limit) return;
+    if (this.#dropped + HISTORY_EVICTION > this.#base.length) this.rows.splice(0, HISTORY_EVICTION);
+    else this.#dropped += HISTORY_EVICTION;
+  }
+
+  #build(): T[] {
+    const rows = [...this.#base];
+    if (this.#dropped) rows.splice(0, this.#dropped);
+    for (const row of this.#added) rows.push(row);
+    return rows;
+  }
+
+  commit(): T[] {
+    if (this.#rows) return this.#rows;
+    if (!this.#dropped && !this.#added.length) return this.#base;
+    const rows = this.#build();
+    // Every retained row was verified with the committed list. Anything else
+    // takes the complete check in freezeRows.
+    if (frozenRecords.get(this.#base) && this.#added.every(row => freezeRecord(row, false))) {
+      Object.freeze(rows);
+      frozenRecords.set(rows, true);
+      recordLineage(rows, this.#base, this.#dropped);
+    }
+    return rows;
+  }
+}
+
+const draftJournals = new WeakMap<object, {
+  readonly audit: DraftRows<AuditRecord>;
+  readonly idempotency: DraftRows<IdempotencyRecord>;
+  readonly edgeCommands?: DraftRows<EdgeCommandRecord>;
+}>();
+const draftLists = new WeakMap<object, Map<string, DraftRows<object>>>();
+
+/** Read an unmutated draft collection directly from its frozen committed array
+ * so authentication lookups keep WeakMap indexes and avoid copying tables. */
+export function readOnlyCollection<K extends keyof ControlState>(
+  state: Pick<ControlState, K>,
+  name: K,
+): readonly ControlState[K][number][] {
+  const untrimmed = draftLists.get(state)?.get(name)?.untrimmed;
+  return (untrimmed ?? state[name]) as readonly ControlState[K][number][];
+}
+
+/** Append without copying the retained history. Other drafts are plain lists. */
+export function appendAudit(draft: Pick<ControlState, 'audit'>, row: AuditRecord, limit = Infinity): void {
+  const journal = draftJournals.get(draft)?.audit;
+  if (journal) journal.append(row, limit);
+  else appendRow(draft.audit, row, limit);
+}
+
+export function appendReceipt(
+  draft: Pick<ControlState, 'idempotency'>, row: IdempotencyRecord, limit = Infinity,
+): void {
+  const journal = draftJournals.get(draft)?.idempotency;
+  if (journal) journal.append(row, limit);
+  else appendRow(draft.idempotency, row, limit);
+}
+
+export function appendEdgeCommand(
+  draft: Pick<ControlState, 'edgeCommands'>, row: EdgeCommandRecord,
+): void {
+  const journal = draftJournals.get(draft)?.edgeCommands;
+  if (journal) journal.append(row, Infinity);
+  else draft.edgeCommands.push(row);
+}
+
+export function findEdgeCommand(
+  state: Pick<ControlState, 'edgeCommands'>, edgeId: string, idempotencyKey: string,
+): EdgeCommandRecord | undefined {
+  const journal = draftJournals.get(state)?.edgeCommands;
+  const committed = journal?.untrimmed;
+  if (journal && committed) {
+    const indexed = edgeCommandIndex(committed);
+    const found = indexed
+      ? indexed.get(edgeCommandKey(edgeId, idempotencyKey))
+      : committed.find(c => c.edgeId === edgeId && c.idempotencyKey === idempotencyKey);
+    return found ?? journal.added.find(c => c.edgeId === edgeId && c.idempotencyKey === idempotencyKey);
+  }
+  const rows = state.edgeCommands;
+  const indexed = edgeCommandIndex(rows);
+  if (indexed) return indexed.get(edgeCommandKey(edgeId, idempotencyKey));
+  return rows.find(c => c.edgeId === edgeId && c.idempotencyKey === idempotencyKey);
+}
+
+/** Checks whether any pending command exists for this edge/home without
+ * materializing a mutable copy of the full edgeCommands array. */
+export function hasPendingEdgeCommand(
+  state: Pick<ControlState, 'edgeCommands'>,
+  edgeId: string,
+  homeId: string,
+): boolean {
+  const journal = draftJournals.get(state)?.edgeCommands;
+  const committed = journal?.untrimmed;
+  if (journal && committed) {
+    for (const command of pendingCommands(committed)) {
+      if (command.edgeId === edgeId && command.homeId === homeId) return true;
+    }
+    return journal.added.some(
+      c => c.completedAt === null && c.edgeId === edgeId && c.homeId === homeId,
+    );
+  }
+  return state.edgeCommands.some(
+    c => c.completedAt === null && c.edgeId === edgeId && c.homeId === homeId,
+  );
+}
+
+export function findReceipt(
+  state: Pick<ControlState, 'idempotency'>, userId: string, scope: string, key: string,
+): IdempotencyRecord | undefined {
+  const matches = (row: IdempotencyRecord) =>
+    row.userId === userId && row.scope === scope && row.key === key;
+  const journal = draftJournals.get(state)?.idempotency;
+  const committed = journal?.untrimmed;
+  if (journal && committed) {
+    return receiptCandidates(committed, scope, key).find(matches) ?? journal.added.find(matches);
+  }
+  return receiptCandidates(state.idempotency, scope, key).find(matches);
+}
+
 // Normalize changed lists to data slots. Rows shared with a verified list
 // need no further descriptor checks, even after a history evicts its head.
-function freezeRows<T>(rows: T[], prior: T[], prepare?: (row: T, previous: T) => T): T[];
-function freezeRows<T>(rows: readonly T[], prior: readonly T[]): readonly T[];
-function freezeRows<T>(
+function freezeRows<T extends object>(rows: T[], prior: T[], prepare?: (row: T, previous: T) => T): T[];
+function freezeRows<T extends object>(rows: readonly T[], prior: readonly T[]): readonly T[];
+function freezeRows<T extends object>(
   rows: readonly T[], prior: readonly T[], prepare?: (row: T, previous: T) => T,
 ): readonly T[] {
   if (rows === prior || frozenRecords.get(rows) || !frozenRecords.get(prior)) return rows;
   Object.freeze(rows);
   const next = [...rows];
-  const offset = next[0] !== prior[0] && next[0] === prior[1] ? 1 : 0;
+  const head = next[0];
+  const offset = head && head !== prior[0] ? Math.max(0, prior.indexOf(head)) : 0;
+  const retained = prior.length - offset;
   let identical = offset === 0 && next.length === prior.length;
+  let extended = next.length >= retained;
   let immutable = true;
   for (let i = 0; i < next.length; ++i) {
     const row = next[i];
     const previous = prior[i + offset];
     if (row === previous) continue;
     identical = false;
+    if (i < retained) extended = false;
     if (prepare && row && previous) next[i] = prepare(row, previous);
     if (!freezeRecord(next[i], false)) immutable = false;
   }
   if (identical) return prior;
   Object.freeze(next);
   frozenRecords.set(next, immutable);
+  if (immutable && extended) recordLineage(next, prior, offset);
   return next;
 }
 
@@ -682,17 +948,34 @@ function protectedSnapshot(state: ControlState): ControlState {
 }
 
 /** Commands replace immutable records. Retain unrelated histories by reference
- * even during actor reauthorization and replay. */
-function commandDraft(base: ControlState, homeId: string | undefined, now: number): ControlState {
-  const draft = {...base};
+ * even during actor reauthorization and replay. Collections the operation never
+ * reads keep the committed list itself. */
+function commandDraft(base: ControlState, homeId: string | undefined, now: number) {
+  const source = {...base};
   // Prune by replacement before copying so unchanged lists keep their expiry cache.
-  pruneExpiredAuthorizations(draft, now);
-  for (const [name, records] of Object.entries(draft)) {
-    if (name === 'homes' && homeId !== undefined) continue;
-    Object.assign(draft, {[name]: [...records]});
+  pruneExpiredAuthorizations(source, now);
+  if (homeId !== undefined) source.homes = base.homes.filter(home => home.summary.id === homeId);
+  const journals = {
+    audit: new DraftRows(source.audit),
+    idempotency: new DraftRows(source.idempotency),
+    edgeCommands: new DraftRows(source.edgeCommands),
+  };
+  const lists = new Map<string, DraftRows<object>>(Object.entries(journals));
+  const draft = {...source};
+  for (const [name, records] of Object.entries(source)) {
+    const list = lists.get(name) ?? new DraftRows<object>(records);
+    lists.set(name, list);
+    Object.defineProperty(draft, name, {
+      get: () => list.rows, set: (rows: object[]) => { list.rows = rows; }, enumerable: true,
+    });
   }
-  if (homeId !== undefined) draft.homes = base.homes.filter(home => home.summary.id === homeId);
-  return draft;
+  draftJournals.set(draft, journals);
+  draftLists.set(draft, lists);
+  return {draft, commit(): ControlState {
+    const next = {...source};
+    for (const [name, list] of lists) Object.assign(next, {[name]: list.commit()});
+    return next;
+  }};
 }
 
 /** Only expose the selected writer's records. Keep untouched writers in
@@ -723,8 +1006,8 @@ async function updateEdge<T>(
   const selected = base.homes.find(candidate => candidate.edge.id === edgeId);
   // Ordinary sensor traffic touches neither the command log nor the account
   // journals. Materialize these lists only when an operation actually needs them.
-  let audit: AuditRecord[] | undefined;
-  let idempotency: IdempotencyRecord[] | undefined;
+  const audit = new DraftRows(base.audit);
+  const idempotency = new DraftRows(base.idempotency);
   const matches = (row: {edgeId: string; homeId: string}) =>
     row.edgeId === edgeId && row.homeId === selected?.summary.id;
   const commands = edgeRows(base.edgeCommands, matches);
@@ -733,13 +1016,14 @@ async function updateEdge<T>(
     homes: selected ? [selected] : [],
     edgeCredentials: base.edgeCredentials.filter(matches),
     get edgeSequences() { return sequences.records; },
-    get audit() { return audit ??= [...base.audit]; },
-    set audit(records) { audit = records; },
-    get idempotency() { return idempotency ??= [...base.idempotency]; },
-    set idempotency(records) { idempotency = records; },
+    get audit() { return audit.rows; },
+    set audit(records) { audit.rows = records; },
+    get idempotency() { return idempotency.rows; },
+    set idempotency(records) { idempotency.rows = records; },
     get edgeCommands() { return commands.records; },
   };
   Object.freeze(edit.edgeCredentials);
+  draftJournals.set(edit, {audit, idempotency});
   const result = await operation(edit);
   const home = edit.homes[0];
   if (edit.homes.length !== 1 || !home || home.edge.id !== edgeId || selected?.summary.id !== home.summary.id ||
@@ -748,7 +1032,7 @@ async function updateEdge<T>(
   }
   const draft = {...base, homes: base.homes.map(item => item === selected ? home : item),
     edgeCommands: commands.merge(), edgeSequences: sequences.merge(),
-    audit: audit ?? base.audit, idempotency: idempotency ?? base.idempotency};
+    audit: audit.commit(), idempotency: idempotency.commit()};
   pruneExpiredAuthorizations(draft, Date.now());
   return {draft, result, edgeId};
 }
@@ -781,6 +1065,9 @@ export class ControlRepository {
   }
 
   #adopt(state: ControlState, version: number): void {
+    carryReceiptIndex(state.idempotency, this.#state.idempotency);
+    carryEdgeCommandIndex(state.edgeCommands, this.#state.edgeCommands);
+    carryDispatchQueue(state.edgeCommands, this.#state.edgeCommands);
     this.#state = state;
     this.#version = version;
     this.#privateJournal = usesBuiltinReader(this.#persistence) ? state.edgeCommands : undefined;
@@ -799,13 +1086,23 @@ export class ControlRepository {
     return structuredClone(operation({...snapshot, homes}));
   }
 
+  /** Like project(), for callers that immediately serialize or return fresh
+   * immutable outputs without mutating any returned repository references. */
+  projectReadOnly<T>(homeId: string | undefined, operation: (state: ControlState) => T): T {
+    const snapshot = protectedSnapshot(this.#state);
+    const homes = homeId === undefined ? snapshot.homes
+      : snapshot.homes.filter(home => home.summary.id === homeId);
+    return operation({...snapshot, homes});
+  }
+
   userByEmail(email: string): UserRecord | undefined {
     return structuredClone(this.#state.users.find((user) => user.email === email));
   }
 
   /** A lookup hint only: callers must still authenticate and match the actor. */
   hasIdempotency(scope: string, key: string): boolean {
-    return this.#state.idempotency.some((receipt) => receipt.scope === scope && receipt.key === key);
+    return receiptCandidates(this.#state.idempotency, scope, key)
+      .some((receipt) => receipt.scope === scope && receipt.key === key);
   }
 
   #accessRecords() {
@@ -923,16 +1220,17 @@ export class ControlRepository {
   mutateCommand<T>(homeId: string | undefined, operation: (draft: ControlState) => T | Promise<T>): Promise<T> {
     return this.#write(async state => {
       const base = protectedSnapshot(state);
-      const draft = commandDraft(base, homeId, Date.now());
+      const {draft, commit} = commandDraft(base, homeId, Date.now());
       const result = await operation(draft);
+      const next = commit();
       if (homeId !== undefined) {
-        const home = draft.homes[0];
-        if (!home || home.summary.id !== homeId || draft.homes.length !== 1) {
+        const home = next.homes[0];
+        if (!home || home.summary.id !== homeId || next.homes.length !== 1) {
           throw new Error('Property commands cannot change property identity.');
         }
-        draft.homes = base.homes.map(item => item.summary.id === homeId ? home : item);
+        next.homes = base.homes.map(item => item.summary.id === homeId ? home : item);
       }
-      return {draft, result};
+      return {draft: next, result};
     });
   }
 
@@ -1037,26 +1335,44 @@ class StateVersionConflict extends Error {
 export interface EventBus {
   initialize(): Promise<void>;
   publish(event: RuntimeEvent): Promise<void>;
-  subscribe(listener: (event: RuntimeEvent) => void): Promise<() => Promise<void>>;
+  subscribe(listener: (event: RuntimeEvent) => void, homeId?: string): Promise<() => Promise<void>>;
   ready(): Promise<boolean>;
   close(): Promise<void>;
 }
 
 export class MemoryEventBus implements EventBus {
-  readonly #events = new EventEmitter();
+  readonly #wildcard = new Set<(event: RuntimeEvent) => void>();
+  readonly #byHome = new Map<string, Set<(event: RuntimeEvent) => void>>();
 
   async initialize(): Promise<void> {}
 
   async publish(event: RuntimeEvent): Promise<void> {
-    this.#events.emit('runtime', structuredClone(event));
+    const scoped = this.#byHome.get(event.homeId);
+    if (!this.#wildcard.size && !scoped?.size) return;
+    const copy = structuredClone(event);
+    for (const listener of [...this.#wildcard]) listener(copy);
+    if (scoped) {
+      for (const listener of [...scoped]) listener(copy);
+    }
   }
 
   async subscribe(
     listener: (event: RuntimeEvent) => void,
+    homeId?: string,
   ): Promise<() => Promise<void>> {
-    this.#events.on('runtime', listener);
+    if (homeId === undefined) {
+      this.#wildcard.add(listener);
+      return async () => { this.#wildcard.delete(listener); };
+    }
+    let group = this.#byHome.get(homeId);
+    if (!group) {
+      group = new Set();
+      this.#byHome.set(homeId, group);
+    }
+    group.add(listener);
     return async () => {
-      this.#events.off('runtime', listener);
+      group.delete(listener);
+      if (!group.size && this.#byHome.get(homeId) === group) this.#byHome.delete(homeId);
     };
   }
 
@@ -1065,14 +1381,16 @@ export class MemoryEventBus implements EventBus {
   }
 
   async close(): Promise<void> {
-    this.#events.removeAllListeners();
+    this.#wildcard.clear();
+    this.#byHome.clear();
   }
 }
 
 export class RedisEventBus implements EventBus {
   readonly #publisher: RedisClientType;
   readonly #subscriber: RedisClientType;
-  readonly #events = new EventEmitter();
+  readonly #wildcard = new Set<(event: RuntimeEvent) => void>();
+  readonly #byHome = new Map<string, Set<(event: RuntimeEvent) => void>>();
 
   constructor(redisUrl: string, options: {
     readonly client?: RedisClientType;
@@ -1092,7 +1410,12 @@ export class RedisEventBus implements EventBus {
     ]);
     await this.#subscriber.subscribe('lumen:runtime', (message) => {
       try {
-        this.#events.emit('runtime', JSON.parse(message) as RuntimeEvent);
+        const event = JSON.parse(message) as RuntimeEvent;
+        for (const listener of [...this.#wildcard]) listener(event);
+        const scoped = this.#byHome.get(event.homeId);
+        if (scoped) {
+          for (const listener of [...scoped]) listener(event);
+        }
       } catch {
         // Ignore malformed messages from an untrusted/shared Redis channel.
       }
@@ -1105,10 +1428,21 @@ export class RedisEventBus implements EventBus {
 
   async subscribe(
     listener: (event: RuntimeEvent) => void,
+    homeId?: string,
   ): Promise<() => Promise<void>> {
-    this.#events.on('runtime', listener);
+    if (homeId === undefined) {
+      this.#wildcard.add(listener);
+      return async () => { this.#wildcard.delete(listener); };
+    }
+    let group = this.#byHome.get(homeId);
+    if (!group) {
+      group = new Set();
+      this.#byHome.set(homeId, group);
+    }
+    group.add(listener);
     return async () => {
-      this.#events.off('runtime', listener);
+      group.delete(listener);
+      if (!group.size && this.#byHome.get(homeId) === group) this.#byHome.delete(homeId);
     };
   }
 
@@ -1117,7 +1451,8 @@ export class RedisEventBus implements EventBus {
   }
 
   async close(): Promise<void> {
-    this.#events.removeAllListeners();
+    this.#wildcard.clear();
+    this.#byHome.clear();
     if (this.#subscriber.isOpen) this.#subscriber.destroy();
     if (this.#publisher.isOpen) this.#publisher.destroy();
   }

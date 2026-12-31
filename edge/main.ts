@@ -13,6 +13,7 @@ import {EdgeApi} from './server.js';
 import {
   PINNED_DEPTH_ANYTHING_MODEL_ID,
   PINNED_RTMO_MODEL_ID,
+  readExecutionProviders,
   readPinnedModelSha256,
 } from './model.js';
 import {RtmoInference, type PoseInference} from './services/inference.js';
@@ -80,10 +81,13 @@ async function main(): Promise<void> {
   let inference: PoseInference | undefined;
   if (process.env.LUMEN_EDGE_SIMULATION !== 'true') {
     const modelPath = requiredEnvironment('LUMEN_RTMO_MODEL_PATH');
-    inference = await RtmoInference.create({
+    const pose = await RtmoInference.create({
       modelPath,
       expectedSha256: await readPinnedModelSha256(modelManifest, PINNED_RTMO_MODEL_ID),
+      providers: await readExecutionProviders(modelManifest),
     });
+    await pose.warmUp();
+    inference = pose;
   }
   let rgbDepthFallback: RgbOnlyDepthFallback | undefined;
   const depthAnythingModelPath = process.env.LUMEN_DEPTH_ANYTHING_MODEL_PATH;
@@ -91,7 +95,9 @@ async function main(): Promise<void> {
     const depthInference = await DepthAnythingV2SmallInference.create(
       depthAnythingModelPath,
       await readPinnedModelSha256(modelManifest, PINNED_DEPTH_ANYTHING_MODEL_ID),
+      await readExecutionProviders(modelManifest),
     );
+    await depthInference.warmUp();
     rgbDepthFallback = new RgbOnlyDepthFallback(
       new FfmpegJpegDecoder(process.env.LUMEN_FFMPEG_PATH ?? 'ffmpeg'),
       depthInference,

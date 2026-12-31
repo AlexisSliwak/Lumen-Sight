@@ -13,14 +13,32 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     !(value instanceof Uint8Array) && !(value instanceof Date);
 }
 
+/** Reuse converted field names across calls. Arbitrary dictionary keys share
+ * this space, so it is bounded and starts over rather than staying full of them. */
+function cachedKeys(convert: (key: string) => string): (key: string) => string {
+  const converted = new Map<string, string>();
+  return (key) => {
+    const known = converted.get(key);
+    if (known !== undefined) return known;
+    const result = convert(key);
+    if (key.length <= 64) {
+      if (converted.size >= 256) converted.clear();
+      converted.set(key, result);
+    }
+    return result;
+  };
+}
+
+const snakeKey = cachedKeys(snakeCase);
+const camelKey = cachedKeys(camelCase);
+
 function transformKeys(
   value: unknown,
   transform: (key: string) => string,
   jsonResponse = false,
-  convertedKeys = new Map<string, string>(),
 ): unknown {
   if (Array.isArray(value)) {
-    return value.map((entry) => transformKeys(entry, transform, jsonResponse, convertedKeys));
+    return value.map((entry) => transformKeys(entry, transform, jsonResponse));
   }
   if (!isRecord(value)) return value;
   const result: Record<string, unknown> = {};
@@ -29,13 +47,8 @@ function transformKeys(
     // Omitted JSON fields must not overwrite an earlier spelling or reserve
     // its output position before a later collision.
     if (jsonResponse && (item === undefined || typeof item === 'function' || typeof item === 'symbol')) continue;
-    let converted = convertedKeys.get(key);
-    if (converted === undefined) {
-      converted = transform(key);
-      // Bound arbitrary dictionary keys while reusing repeated record fields.
-      if (convertedKeys.size < 256) convertedKeys.set(key, converted);
-    }
-    const child = transformKeys(item, transform, jsonResponse, convertedKeys);
+    const converted = transform(key);
+    const child = transformKeys(item, transform, jsonResponse);
     if (converted === '__proto__') {
       // Preserve an own data field without invoking the inherited setter.
       Object.defineProperty(result, converted, {
@@ -49,13 +62,13 @@ function transformKeys(
 }
 
 export function toWire(value: unknown): unknown {
-  return transformKeys(value, snakeCase);
+  return transformKeys(value, snakeKey);
 }
 
 export function toWireJson(value: unknown): unknown {
-  return transformKeys(value, snakeCase, true);
+  return transformKeys(value, snakeKey, true);
 }
 
 export function fromWire(value: unknown): unknown {
-  return transformKeys(value, camelCase);
+  return transformKeys(value, camelKey);
 }

@@ -1087,7 +1087,7 @@ bool VulkanState::createDescriptorResources(std::string& error) {
     VkPushConstantRange projection{};
     projection.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     projection.offset = 0;
-    projection.size = sizeof(float) * 4;
+    projection.size = sizeof(float) * 16;
     VkPipelineLayoutCreateInfo worldLayoutInfo{
         VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     worldLayoutInfo.pushConstantRangeCount = 1;
@@ -2001,24 +2001,20 @@ bool VulkanState::createPipelines(std::string& error) {
         return false;
     }
 
-    // Each instance supplies the eight shared corners and two packed
-    // color vectors. The shader uses the vertex index for fixed box topology.
+    // Each instance supplies anchor-relative (min, size) and two packed color
+    // vectors. The vertex shader expands corners and applies the camera view
+    // transform from push constants using the fixed box index table.
     worldStages[0].module = voxelVertex;
     binding.stride = sizeof(EditorVoxelInstance);
     binding.inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
-    std::array<VkVertexInputAttributeDescription, 10> instanceAttributes{};
-    for (std::uint32_t i = 0; i < 8; ++i) {
-        instanceAttributes[i] = {
-            i, 0, VK_FORMAT_R32G32B32_SFLOAT,
-            static_cast<std::uint32_t>(offsetof(EditorVoxelInstance, corners) + i * 3 * sizeof(float)),
-        };
-    }
-    for (std::uint32_t i = 0; i < 2; ++i) {
-        instanceAttributes[i + 8] = {
-            i + 8, 0, VK_FORMAT_R32G32B32A32_UINT,
-            static_cast<std::uint32_t>(offsetof(EditorVoxelInstance, colors) + i * 4 * sizeof(std::uint32_t)),
-        };
-    }
+    std::array<VkVertexInputAttributeDescription, 3> instanceAttributes{{
+        {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT,
+         static_cast<std::uint32_t>(offsetof(EditorVoxelInstance, min))},
+        {1, 0, VK_FORMAT_R32G32B32A32_UINT,
+         static_cast<std::uint32_t>(offsetof(EditorVoxelInstance, colors))},
+        {2, 0, VK_FORMAT_R32G32B32A32_UINT,
+         static_cast<std::uint32_t>(offsetof(EditorVoxelInstance, colors) + 4 * sizeof(std::uint32_t))},
+    }};
     vertexInput.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(instanceAttributes.size());
     vertexInput.pVertexAttributeDescriptions = instanceAttributes.data();
     if (!makeWorldPipeline(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true, false, voxelFacePipeline_)
@@ -2374,19 +2370,25 @@ std::uint64_t VulkanState::recordWorld(
 
     const float ratio =
         frame.farM / (frame.farM - frame.nearM);
-    const std::array<float, 4> projection{
+    const std::array<float, 16> viewProjection{
         1.0F / frame.horizontalTangent,
         1.0F / frame.verticalTangent,
         -frame.nearM * ratio,
         ratio,
+        frame.voxelViewTransform[0], frame.voxelViewTransform[1],
+        frame.voxelViewTransform[2], frame.voxelViewTransform[3],
+        frame.voxelViewTransform[4], frame.voxelViewTransform[5],
+        frame.voxelViewTransform[6], frame.voxelViewTransform[7],
+        frame.voxelViewTransform[8], frame.voxelViewTransform[9],
+        frame.voxelViewTransform[10], frame.voxelViewTransform[11],
     };
     vkCmdPushConstants(
         resources.commandBuffer,
         worldPipelineLayout_,
         VK_SHADER_STAGE_VERTEX_BIT,
         0,
-        sizeof(projection),
-        projection.data());
+        sizeof(viewProjection),
+        viewProjection.data());
 
     const auto instances = static_cast<std::uint32_t>(frame.voxelCount());
     const VkDeviceSize instanceOffset = instances ? sizeof(detail::voxelIndices) : 0;

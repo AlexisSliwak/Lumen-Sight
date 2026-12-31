@@ -64,6 +64,14 @@ struct EditorRenderFrame {
     std::vector<EditorRenderVertex> translucentTriangles;
     std::vector<EditorRenderVertex> lines;
     EditorVoxelBatch voxelInstances;
+    // Camera view basis and anchor offset for instanced voxels:
+    // {right.xyz, delta.x, up.xyz, delta.y, forward.xyz, delta.z} where
+    // delta = voxelAnchor - cameraPosition. Defaults to identity.
+    std::array<float, 12> voxelViewTransform{
+        1.0F, 0.0F, 0.0F, 0.0F,
+        0.0F, 1.0F, 0.0F, 0.0F,
+        0.0F, 0.0F, 1.0F, 0.0F,
+    };
     // Optional independent lifetime for the immutable instance prefix. Bump
     // both versions for a voxel change. Zero disables independent reuse.
     std::uint64_t voxelBatchVersion{};
@@ -235,7 +243,7 @@ public:
 
 private:
     UploadedBatch batch_;
-    std::array<float, 8> parameters_{};
+    std::array<float, 20> parameters_{};
     std::uint32_t width_{};
     std::uint32_t height_{};
 };

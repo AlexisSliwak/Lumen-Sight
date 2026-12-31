@@ -119,9 +119,20 @@ export class HomeAssistantClient extends EventEmitter {
 
       socket.once('error', fail);
       socket.on('message', (data) => {
+        const raw = data.toString();
+        // Skip JSON parsing for high-frequency non-light HA sensor events
+        // (temperature, power, motion) while always parsing light.* events.
+        if (
+          authenticated &&
+          raw.includes('"event_type":"state_changed"') &&
+          raw.includes('"type":"event"') &&
+          !raw.includes('"light.')
+        ) {
+          return;
+        }
         let message: HaMessage;
         try {
-          const decoded = JSON.parse(data.toString()) as unknown;
+          const decoded = JSON.parse(raw) as unknown;
           if (
             typeof decoded !== 'object' ||
             decoded === null ||
@@ -189,7 +200,6 @@ export class HomeAssistantClient extends EventEmitter {
   async lightCandidates(): Promise<readonly HaLightState[]> {
     const states = await this.states();
     return states
-      .filter(isHaState)
       .filter((state) => state.entity_id.startsWith('light.'))
       .map(toLightState)
       .sort((left, right) =>

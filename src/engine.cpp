@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <limits>
 #include <numeric>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
@@ -138,40 +139,48 @@ void probeOpenings(
         if (std::abs(span) < 1e-12) continue;
         const Axis u = axes[(i + 1) % 3];
         const Axis v = axes[(i + 2) % 3];
+        struct Cuts {
+            std::array<double, 34> values;
+            std::size_t count;
+            [[nodiscard]] std::span<const double> view() const {
+                return std::span(values).first(count);
+            }
+        };
         const auto cuts = [&](Axis axis) {
-            std::vector<double> values{zone.min.*axis, zone.max.*axis};
-            constexpr std::size_t limit = 34;
-            values.reserve(limit);
+            Cuts result{{zone.min.*axis, zone.max.*axis}, 2};
+            auto& [values, count] = result;
+            constexpr std::size_t limit = std::tuple_size_v<decltype(Cuts::values)>;
             const auto project = [&](const Vec3& vertex) {
                 const double fraction = (vertex.*depth - eye.*depth) / span;
                 if (fraction <= 1e-9 || fraction > 1.0) return;
                 const double value = eye.*axis + (vertex.*axis - eye.*axis) / fraction;
                 if (value <= zone.min.*axis || value >= zone.max.*axis) return;
-                if (std::find(values.begin(), values.end(), value) == values.end()) {
-                    values.push_back(value);
-                }
+                const auto end = values.begin() + static_cast<std::ptrdiff_t>(count);
+                if (std::find(values.begin(), end, value) == end) values[count++] = value;
             };
             for (const Obstacle* blocker : blockers) {
                 if (blocker->outline) {
                     const auto& vertices = blocker->outline->vertices;
-                    for (std::size_t j = 0; j < vertices.size() && j < 64 && values.size() < limit; ++j) {
+                    for (std::size_t j = 0; j < vertices.size() && j < 64 && count < limit; ++j) {
                         project(vertices[j]);
                     }
                 } else {
-                    for (int j = 0; j < 8 && values.size() < limit; ++j) {
+                    for (int j = 0; j < 8 && count < limit; ++j) {
                         project(detail::corner(blocker->bounds, j));
                     }
                 }
             }
-            std::sort(values.begin(), values.end());
-            for (std::size_t j = 1; j < values.size(); ++j) {
+            std::sort(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(count));
+            for (std::size_t j = 1; j < count; ++j) {
                 values[j - 1] = std::midpoint(values[j - 1], values[j]);
             }
-            values.pop_back();
-            return values;
+            --count;
+            return result;
         };
-        const auto horizontal = cuts(u);
-        const auto vertical = cuts(v);
+        const auto horizontalCuts = cuts(u);
+        const auto verticalCuts = cuts(v);
+        const auto horizontal = horizontalCuts.view();
+        const auto vertical = verticalCuts.view();
         std::size_t remaining = 128;
         const auto tryPoint = [&](double x, double y) {
             if (remaining == 0) return false;
@@ -734,9 +743,20 @@ StateController::StateController(const std::map<std::string, Zone>& zones) {
 
 std::vector<LightCommand> StateController::advance(Millis timeMs, bool inclusive) {
     if (timeMs < 0) throw std::invalid_argument("Time must be non-negative");
+    if (!hasPending_ || !deadlineReached(earliestDeadlineMs_, timeMs, inclusive)) {
+        return {};
+    }
     std::vector<LightCommand> commands;
+    bool pending = false;
+    Millis nextEarliest = std::numeric_limits<Millis>::max();
     for (auto& [id, zoneState] : state_) {
+        if (zoneState.state != LightState::PendingOn
+            && zoneState.state != LightState::PendingOff) {
+            continue;
+        }
         if (!deadlineReached(zoneState.deadlineMs, timeMs, inclusive)) {
+            pending = true;
+            if (zoneState.deadlineMs < nextEarliest) nextEarliest = zoneState.deadlineMs;
             continue;
         }
         if (zoneState.state == LightState::PendingOn) {
@@ -752,6 +772,8 @@ std::vector<LightCommand> StateController::advance(Millis timeMs, bool inclusive
             zoneState.reason = ActivationReason::None;
         }
     }
+    hasPending_ = pending;
+    earliestDeadlineMs_ = nextEarliest;
     return commands;
 }
 
@@ -791,11 +813,23 @@ std::vector<LightCommand> StateController::observe(
         }
         const auto multiplier = offDelayMultipliers.find(id);
         const auto hold = uncertainHolds.find(id);
-        zone.observe(timeMs, demand,
-                     multiplier == offDelayMultipliers.end() ? 1.0 : multiplier->second,
-                     hold == uncertainHolds.end() ? std::nullopt : std::optional{hold->second});
+        observeZone(zone, timeMs, demand,
+                    multiplier == offDelayMultipliers.end() ? 1.0 : multiplier->second,
+                    hold == uncertainHolds.end() ? std::nullopt : std::optional{hold->second});
     }
     return settleAt(timeMs);
+}
+
+void StateController::observeZone(
+    ZoneState& zone, Millis timeMs, std::optional<ActivationReason> demand,
+    double offDelayMultiplier, std::optional<Millis> uncertainHold) {
+    zone.observe(timeMs, demand, offDelayMultiplier, uncertainHold);
+    if (zone.state == LightState::PendingOn || zone.state == LightState::PendingOff) {
+        if (!hasPending_ || zone.deadlineMs < earliestDeadlineMs_) {
+            earliestDeadlineMs_ = zone.deadlineMs;
+        }
+        hasPending_ = true;
+    }
 }
 
 void StateController::ZoneState::observe(
@@ -860,6 +894,29 @@ StateController::activationReasons() const {
         result.emplace_hint(result.end(), id, zoneState.reason);
     }
     return result;
+}
+
+SpatialEngine::IndexedWorld::IndexedWorld(World world) : World(std::move(world)) {
+    compiledObstacles.reserve(obstacles.size());
+    for (const auto& entry : obstacles) {
+        const Obstacle& obstacle = entry.second;
+        compiledObstacles.push_back({
+            obstacle.bounds,
+            detail::searchBounds(obstacle),
+            &obstacle,
+            obstacle.outline.get(),
+            obstacle.dynamic,
+            obstacle.active,
+        });
+    }
+}
+
+SpatialEngine::IndexedWorld::IndexedWorld(const IndexedWorld& other)
+    : IndexedWorld(static_cast<const World&>(other)) {}
+
+SpatialEngine::IndexedWorld& SpatialEngine::IndexedWorld::operator=(const IndexedWorld& other) {
+    if (this != &other) *this = IndexedWorld(other);
+    return *this;
 }
 
 SpatialEngine::SpatialEngine(World world, EngineConfig config)
@@ -974,6 +1031,7 @@ void SpatialEngine::resetTimeline() {
     temporalTracks_.clear();
     nextTrackId_ = 1;
     occupancyTokens_.clear();
+    tokensByTrack_.clear();
     uncertainSections_.clear();
     nextOccupancyTokenId_ = 1;
     visibleZones_.clear();
@@ -1002,6 +1060,33 @@ void SpatialEngine::setObstacleActive(const std::string& id, bool active) {
         throw std::out_of_range("Unknown obstacle: " + id);
     }
     found->second.active = active;
+    const auto it = std::lower_bound(
+        world_.compiledObstacles.begin(), world_.compiledObstacles.end(), id,
+        [](const CompiledObstacle& entry, const std::string& targetId) {
+            return entry.obstacle->id < targetId;
+        });
+    if (it != world_.compiledObstacles.end() && it->obstacle == &found->second) {
+        it->active = active;
+    }
+}
+
+void SpatialEngine::indexTokenTrack(const OccupancyToken& token) {
+    if (!token.trackId.empty()) {
+        tokensByTrack_[token.trackId].push_back(token.id);
+    }
+}
+
+void SpatialEngine::unindexTokenTrack(const OccupancyToken& token) {
+    if (token.trackId.empty()) return;
+    const auto it = tokensByTrack_.find(token.trackId);
+    if (it == tokensByTrack_.end()) return;
+    auto& ids = it->second;
+    const auto pos = std::find(ids.begin(), ids.end(), token.id);
+    if (pos != ids.end()) {
+        *pos = std::move(ids.back());
+        ids.pop_back();
+    }
+    if (ids.empty()) tokensByTrack_.erase(it);
 }
 
 void SpatialEngine::setFixtureReportedState(
@@ -1048,11 +1133,14 @@ void SpatialEngine::clearOccupancy(const std::string& sectionId) {
     if (!world_.sections.contains(sectionId)) {
         throw std::out_of_range("Unknown section: " + sectionId);
     }
-    std::erase_if(
-        occupancyTokens_,
-        [&](const auto& entry) {
-            return entry.second.sectionId == sectionId;
-        });
+    for (auto it = occupancyTokens_.begin(); it != occupancyTokens_.end();) {
+        if (it->second.sectionId == sectionId) {
+            unindexTokenTrack(it->second);
+            it = occupancyTokens_.erase(it);
+        } else {
+            ++it;
+        }
+    }
     uncertainSections_.erase(sectionId);
 }
 
@@ -1100,6 +1188,7 @@ void SpatialEngine::reconcileOccupancy(
             ? deadlineAfter(observedAtMs, section->second.outdoorExpiryMs)
             : 0;
         token.uncertain = false;
+        indexTokenTrack(token);
         occupancyTokens_.emplace(token.id, std::move(token));
     }
 }
@@ -1125,6 +1214,7 @@ void SpatialEngine::restoreOccupancy(
             "Occupancy restore times may not be negative");
     }
     occupancyTokens_.clear();
+    tokensByTrack_.clear();
     uncertainSections_.clear();
     temporalTracks_.clear();
     for (OccupancyToken token : checkpoint.tokens) {
@@ -1166,7 +1256,6 @@ void SpatialEngine::indexObstacles() {
     };
     std::vector<Entry> entries;
     entries.reserve(world_.obstacles.size());
-    obstacleKeys_.reserve(world_.obstacles.size());
     for (const auto& [id, obstacle] : world_.obstacles) {
         const Aabb& box = obstacle.bounds;
         if (id.empty() || id != obstacle.id || !finite(box.min) || !finite(box.max)
@@ -1175,20 +1264,15 @@ void SpatialEngine::indexObstacles() {
             throw std::invalid_argument("Invalid obstacle: " + id);
         }
         if (obstacle.material == Material::Mirror) mirrorObstacleIds_.push_back(id);
-        entries.push_back({&obstacle, obstacleKeys_.size()});
-        obstacleKeys_.push_back(id);
+        entries.push_back({&obstacle, entries.size()});
     }
     if (entries.empty()) return;
     obstacleNodes_.reserve(2 * entries.size() - 1);
     const auto compile = [&](auto& self, std::span<Entry> range) -> void {
         const auto index = obstacleNodes_.size();
         if (range.size() == 1) {
-            const Obstacle& obstacle = *range.front().obstacle;
-            // Authored planar vertices permit 1e-5 m of normal displacement.
-            // Only the broad phase gets padding. Sheets remain zero-thickness.
-            const Aabb box = obstacle.outline
-                ? detail::expanded(obstacle.bounds, 2e-5) : obstacle.bounds;
-            obstacleNodes_.push_back({box, index + 1, range.front().key});
+            obstacleNodes_.push_back({
+                detail::searchBounds(*range.front().obstacle), index + 1, range.front().key});
             return;
         }
         const Vec3 center = range.front().obstacle->bounds.center();
@@ -1227,34 +1311,60 @@ void SpatialEngine::visitObstacles(
     const Vec3& start, const Vec3& end, double margin, Visitor visit,
     const RayResult* nearest) const {
     if (obstacleNodes_.empty()) return;
-    const Vec3 direction = end - start;
-    const auto traverse = [&](auto& self, std::size_t index) -> void {
-        const ObstacleNode& node = obstacleNodes_[index];
-        // Once a nominal hit exists, only a nearer hit or an earlier tied
-        // object ID can change the explanation. Retain the full error
-        // envelope until then so a possible hit cannot become false clearance.
-        const bool haveHit = nearest && nearest->blocker;
-        const auto hit = segmentAabbHit(start, end,
-            haveHit ? node.bounds : detail::expanded(node.bounds, margin));
-        if (!hit) return;
-        if (haveHit && (*hit > nearest->parameter
-            || (*hit == nearest->parameter
-                && obstacleKeys_[node.firstKey] >= nearest->blocker->id))) return;
-        if (node.end == index + 1) {
-            const Obstacle& obstacle = world_.obstacles.at(obstacleKeys_[node.firstKey]);
-            if (obstacle.active) visit(obstacle);
-            return;
-        }
-        std::size_t first = index + 1;
-        std::size_t second = obstacleNodes_[first].end;
-        if (nearest && dot(direction, obstacleNodes_[second].bounds.center()
-                                      - obstacleNodes_[first].bounds.center()) < 0.0) {
-            std::swap(first, second);
-        }
-        self(self, first);
-        self(self, second);
+    const detail::SegmentSlabs slabs(start, end - start);
+    // Once a nominal hit exists, only a nearer hit or an earlier tied object
+    // ID can change the explanation. Retain the full error envelope until
+    // then so a possible hit cannot become false clearance.
+    const auto haveHit = [nearest] { return nearest && nearest->blocker; };
+    const auto entry = [&](std::size_t index) {
+        return slabs.entry(obstacleNodes_[index].bounds, haveHit() ? 0.0 : margin);
     };
-    traverse(traverse, 0);
+    const double rootEntry = entry(0);
+    if (rootEntry == detail::SegmentSlabs::miss) return;
+    struct StackEntry {
+        std::size_t index;
+        double first;
+    };
+    std::array<StackEntry, 64> fixedStack{};
+    std::size_t sp = 0;
+    std::vector<StackEntry> overflowStack;
+    const auto push = [&](std::size_t index, double first) {
+        if (first == detail::SegmentSlabs::miss) return;
+        if (sp < fixedStack.size() && overflowStack.empty()) {
+            fixedStack[sp++] = {index, first};
+        } else {
+            overflowStack.push_back({index, first});
+        }
+    };
+    push(0, rootEntry);
+    while (sp > 0 || !overflowStack.empty()) {
+        StackEntry current{};
+        if (!overflowStack.empty()) {
+            current = overflowStack.back();
+            overflowStack.pop_back();
+        } else {
+            current = fixedStack[--sp];
+        }
+        if (haveHit() && current.first > nearest->parameter) continue;
+        const ObstacleNode& node = obstacleNodes_[current.index];
+        if (node.end == current.index + 1) {
+            const CompiledObstacle& compiled = world_.compiledObstacles[node.firstKey];
+            if (!compiled.active) continue;
+            if (!visit(*compiled.obstacle, node.firstKey)) return;
+            continue;
+        }
+        std::size_t near = current.index + 1;
+        std::size_t far = obstacleNodes_[near].end;
+        double nearEntry = entry(near);
+        double farEntry = entry(far);
+        if (farEntry < nearEntry) {
+            std::swap(near, far);
+            std::swap(nearEntry, farEntry);
+        }
+        // Push far first so near is popped and visited first.
+        push(far, farEntry);
+        push(near, nearEntry);
+    }
 }
 
 bool SpatialEngine::partitionBehind(
@@ -1262,18 +1372,20 @@ bool SpatialEngine::partitionBehind(
     const Aabb& zone, bool legacy) const {
     // Furniture may be nearer than a wall which blocks the entire volume.
     // A candidate partition must at least intersect two opposite corner rays.
+    const detail::SegmentSlabs lower(eye, zone.min - eye);
+    const detail::SegmentSlabs upper(eye, zone.max - eye);
     for (std::size_t index = 0; index < obstacleNodes_.size();) {
         const auto& node = obstacleNodes_[index];
-        if (!segmentAabbHit(eye, zone.min, node.bounds)
-            || !segmentAabbHit(eye, zone.max, node.bounds)) {
+        if (lower.entry(node.bounds) == detail::SegmentSlabs::miss
+            || upper.entry(node.bounds) == detail::SegmentSlabs::miss) {
             index = node.end;
             continue;
         }
         if (++index != node.end) continue;
-        const Obstacle& candidate = world_.obstacles.at(obstacleKeys_[node.firstKey]);
-        if (&candidate != &first && candidate.active
-            && (!candidate.dynamic || corridors_.empty())
-            && detail::coversZone(candidate, eye, error, zone, legacy)) return true;
+        const CompiledObstacle& compiled = world_.compiledObstacles[node.firstKey];
+        if (!compiled.active || compiled.obstacle == &first) continue;
+        if ((!compiled.dynamic || corridors_.empty())
+            && detail::coversZone(*compiled.obstacle, eye, error, zone, legacy)) return true;
     }
     return false;
 }
@@ -1349,24 +1461,25 @@ bool SpatialEngine::isObservationValid(
         const Obstacle* containing{};
         const Obstacle* blocker{};
         double nearest = 1.0;
-        visitObstacles(cameraPosition, point, 1e-6, [&](const Obstacle& obstacle) {
+        visitObstacles(cameraPosition, point, 1e-6, [&](const Obstacle& obstacle, std::size_t) {
             if (detail::containsPoint(obstacle, point)) {
                 if (contact && detail::supportsContact(obstacle, point, cameraPosition)) {
-                    return;
+                    return true;
                 }
                 if (!containing || obstacle.id < containing->id) containing = &obstacle;
-                return;
+                return true;
             }
             const auto hit = detail::obstacleHit(obstacle, cameraPosition, point);
-            if (!hit || *hit <= 1e-6 || *hit >= 1.0 - 1e-6) return;
+            if (!hit || *hit <= 1e-6 || *hit >= 1.0 - 1e-6) return true;
             if (obstacle.dynamic && obstacle.material == Material::Solid) {
                 corridors[index] = {cameraPosition, point, config_.carveRadiusM};
-                return;
+                return true;
             }
             if (*hit < nearest || (*hit == nearest && blocker && obstacle.id < blocker->id)) {
                 blocker = &obstacle;
                 nearest = *hit;
             }
+            return true;
         });
         if (containing) {
             reason = containing->material == Material::Mirror
@@ -1577,10 +1690,15 @@ SpatialEngine::associateTemporally(
         }
         track.id = *assignments[index];
         const std::string currentSection = sectionAt(track.position);
-        for (auto& [tokenId, token] : occupancyTokens_) {
-            if (token.trackId == track.id && token.sectionId == currentSection) {
-                token.lastObservedAtMs = timeMs;
-                token.uncertain = false;
+        if (const auto tracked = tokensByTrack_.find(track.id);
+            tracked != tokensByTrack_.end()) {
+            for (const std::string& tokenId : tracked->second) {
+                auto tokenIt = occupancyTokens_.find(tokenId);
+                if (tokenIt != occupancyTokens_.end()
+                    && tokenIt->second.sectionId == currentSection) {
+                    tokenIt->second.lastObservedAtMs = timeMs;
+                    tokenIt->second.uncertain = false;
+                }
             }
         }
         const auto previous = temporalTracks_.find(track.id);
@@ -1705,6 +1823,7 @@ void SpatialEngine::applyPortalTransition(
 
     std::optional<OccupancyToken> transferring;
     if (sourceToken != occupancyTokens_.end()) {
+        unindexTokenTrack(sourceToken->second);
         transferring = sourceToken->second;
         occupancyTokens_.erase(sourceToken);
         if (ambiguousSource) {
@@ -1741,6 +1860,7 @@ void SpatialEngine::applyPortalTransition(
         destination->second.kind == SectionKind::OutdoorProperty
         ? deadlineAfter(timeMs, destination->second.outdoorExpiryMs)
         : 0;
+    indexTokenTrack(token);
     occupancyTokens_[token.id] = std::move(token);
 }
 
@@ -1754,6 +1874,7 @@ void SpatialEngine::ageOccupancy(Millis timeMs) {
             && section->second.kind == SectionKind::OutdoorProperty
             && token->second.expiresAtMs <= timeMs;
         if (missingSection || outdoorExpired) {
+            unindexTokenTrack(token->second);
             token = occupancyTokens_.erase(token);
             continue;
         }
@@ -1809,47 +1930,125 @@ bool SpatialEngine::withinGaze(const Track& track, const Vec3& target) const {
         >= gazeCosines_[postureIndex];
 }
 
+bool SpatialEngine::insideCorridor(
+    const Obstacle& obstacle, const Vec3& start, const Vec3& end,
+    double hit, double errorM, bool legacy) const {
+    if (corridors_.empty() || !obstacle.dynamic || obstacle.material != Material::Solid) return false;
+    // A ray may enter a cupboard inside the observed corridor and
+    // exit outside it. The corridor is convex, so enclosing the eye
+    // envelope at both ends certifies the entire crossing. Preserve
+    // the legacy simulator's single contact test for old recordings.
+    const auto span = legacy
+        ? std::optional{detail::RayInterval{hit, hit}}
+        : detail::boxHitInterval(start, end, errorM, obstacle.bounds);
+    if (!span) return false;
+    return std::any_of(corridors_.begin(), corridors_.end(), [&](const VisibilityCorridor& corridor) {
+        const auto inside = [&](double t) {
+            const double radius = corridor.radius - std::sqrt(3.0) * errorM * (1 - t);
+            return radius >= 0.0 && pointSegmentDistanceSquared(
+                start + (end - start) * t,
+                corridor.start, corridor.end) <= radius * radius;
+        };
+        return inside(span->first) && (legacy || inside(span->last));
+    });
+}
+
 SpatialEngine::RayResult SpatialEngine::traceSight(
-    const Vec3& start, const Vec3& end, double errorM, bool legacy,
-    const Obstacle* ignored) const {
+    const Vec3& start, const Vec3& end, double errorM, bool legacy) const {
     RayResult result;
-    visitObstacles(start, end, errorM, [&](const Obstacle& obstacle) {
-        if (&obstacle == ignored) return;
-        const auto hit = detail::obstacleHit(obstacle, start, end);
+    visitObstacles(start, end, errorM, [&](const Obstacle& obstacle, std::size_t key) {
+        const auto hit = detail::obstacleHit(obstacle, start, end, result.parameter);
         if (!hit) {
-            if (errorM > 0.0 && !result.uncertain
-                && detail::boxHitInterval(start, end, errorM, obstacle.bounds)
-                && (!obstacle.outline
-                    || detail::possibleSurfaceHit(start, end, errorM, *obstacle.outline))) {
-                result.uncertain = true;
+            // Any blocker settles the ray, so uncertainty matters only without one.
+            if (!result.blocker && !result.uncertain) {
+                result.uncertain = detail::possibleHit(obstacle, start, end, errorM);
             }
-            return;
+            return true;
         }
-        if (legacy && (*hit <= 1e-6 || *hit >= 1.0 - 1e-6)) return;
+        if (legacy && (*hit <= 1e-6 || *hit >= 1.0 - 1e-6)) return true;
         if (*hit > result.parameter || (*hit == result.parameter && result.blocker
-                                         && obstacle.id >= result.blocker->id)) return;
-        if (obstacle.dynamic && obstacle.material == Material::Solid && !corridors_.empty()) {
-            // A ray may enter a cupboard inside the observed corridor and
-            // exit outside it. The corridor is convex, so enclosing the eye
-            // envelope at both ends certifies the entire crossing. Preserve
-            // the legacy simulator's single contact test for old recordings.
-            const auto span = legacy
-                ? std::optional{detail::RayInterval{*hit, *hit}}
-                : detail::boxHitInterval(start, end, errorM, obstacle.bounds);
-            for (const auto& corridor : corridors_) {
-                const auto inside = [&](double t) {
-                    const double radius = corridor.radius - std::sqrt(3.0) * errorM * (1 - t);
-                    return radius >= 0.0 && pointSegmentDistanceSquared(
-                        start + (end - start) * t,
-                        corridor.start, corridor.end) <= radius * radius;
-                };
-                if (span && inside(span->first) && (legacy || inside(span->last))) return;
-            }
-        }
+                                         && key >= result.blockerKey)
+            || insideCorridor(obstacle, start, end, *hit, errorM, legacy)) return true;
         result.blocker = &obstacle;
+        result.blockerKey = key;
         result.parameter = *hit;
+        return true;
     }, &result);
     return result;
+}
+
+SpatialEngine::RayResult SpatialEngine::traceSightCandidates(
+    const Vec3& start, const Vec3& end, double errorM, bool legacy,
+    std::span<const std::size_t> candidates) const {
+    RayResult result;
+    const detail::SegmentSlabs slabs(start, end - start);
+    for (const std::size_t key : candidates) {
+        const CompiledObstacle& compiled = world_.compiledObstacles[key];
+        const double first = slabs.entry(
+            compiled.searchBounds, result.blocker ? 0.0 : errorM);
+        if (first == detail::SegmentSlabs::miss
+            || (result.blocker && first > result.parameter)) continue;
+        const Obstacle& obstacle = *compiled.obstacle;
+        const auto hit = detail::obstacleHit(obstacle, start, end, result.parameter);
+        if (!hit) {
+            if (!result.blocker && !result.uncertain) {
+                result.uncertain = detail::possibleHit(obstacle, start, end, errorM);
+            }
+            continue;
+        }
+        if (legacy && (*hit <= 1e-6 || *hit >= 1.0 - 1e-6)) continue;
+        if (*hit > result.parameter || (*hit == result.parameter && result.blocker
+                                         && key >= result.blockerKey)
+            || insideCorridor(obstacle, start, end, *hit, errorM, legacy)) continue;
+        result.blocker = &obstacle;
+        result.blockerKey = key;
+        result.parameter = *hit;
+    }
+    return result;
+}
+
+bool SpatialEngine::obstructs(
+    const Obstacle& obstacle, const Vec3& start, const Vec3& end,
+    double errorM, bool legacy) const {
+    const auto hit = detail::obstacleHit(obstacle, start, end);
+    if (!hit) return detail::possibleHit(obstacle, start, end, errorM);
+    if (legacy && (*hit <= 1e-6 || *hit >= 1.0 - 1e-6)) return false;
+    return !insideCorridor(obstacle, start, end, *hit, errorM, legacy);
+}
+
+const Obstacle* SpatialEngine::findObstruction(
+    const Vec3& start, const Vec3& end, double errorM, bool legacy,
+    const Obstacle* ignored) const {
+    const Obstacle* blocker{};
+    visitObstacles(start, end, errorM, [&](const Obstacle& obstacle, std::size_t) {
+        if (&obstacle != ignored && obstructs(obstacle, start, end, errorM, legacy)) {
+            blocker = &obstacle;
+            return false;
+        }
+        return true;
+    });
+    return blocker;
+}
+
+const Obstacle* SpatialEngine::findObstructionCandidates(
+    const Vec3& start, const Vec3& end, double errorM, bool legacy,
+    std::span<const std::size_t> candidates, const Obstacle* ignored) const {
+    const detail::SegmentSlabs slabs(start, end - start);
+    for (const std::size_t key : candidates) {
+        const CompiledObstacle& compiled = world_.compiledObstacles[key];
+        if (compiled.obstacle == ignored) continue;
+        if (slabs.entry(compiled.searchBounds, errorM) == detail::SegmentSlabs::miss) continue;
+        if (obstructs(*compiled.obstacle, start, end, errorM, legacy)) {
+            return compiled.obstacle;
+        }
+    }
+    return nullptr;
+}
+
+bool SpatialEngine::clearSight(
+    const Vec3& start, const Vec3& end, double errorM, bool legacy,
+    const Obstacle* ignored) const {
+    return findObstruction(start, end, errorM, legacy, ignored) == nullptr;
 }
 
 bool SpatialEngine::zoneVisibleViaMirror(
@@ -1886,8 +2085,8 @@ bool SpatialEngine::zoneVisibleViaMirror(
                 track.position + span * amount;
             if (obstacle.outline ? !detail::containsPoint(obstacle, hitPoint)
                                  : !obstacle.bounds.contains(hitPoint, 0.02)) continue;
-            if (!traceSight(track.position, hitPoint, 0.0, true, &obstacle).blocker
-                && !traceSight(hitPoint, zoneTarget, 0.0, true, &obstacle).blocker) {
+            if (clearSight(track.position, hitPoint, 0.0, true, &obstacle)
+                && clearSight(hitPoint, zoneTarget, 0.0, true, &obstacle)) {
                 sight.state = SightState::Clear;
                 sight.target = zoneTarget;
                 sight.reflection = hitPoint;
@@ -1946,42 +2145,132 @@ ZoneSight SpatialEngine::zoneSightFrom(
     }
     std::array<const Obstacle*, 16> blockers{};
     std::size_t blockerCount{};
+    std::array<const Obstacle*, 16> clearCache{};
+    std::size_t clearCacheCount{};
     bool sampled{};
-    const auto probe = [&](const Vec3& target) {
-        if (legacy && !withinGaze(track, target)) return false;
-        if (directional) {
-            const Vec3 ray = target - eye;
-            const double range = length(ray);
-            const double margin = std::sqrt(3.0) * error;
-            if (range + margin > config_.maxViewDistanceM
-                || dot(track.gaze, ray) - margin
-                    < cosine * (range + (cosine >= 0.0 ? margin : -margin))) {
+    // Pre-filter active obstacles overlapping the eye-to-zone envelope only
+    // after the first probe fails to settle visibility. Keeps small local
+    // obstacle sets in L1 across all remaining corner and opening probes.
+    constexpr std::size_t kMaxCandidates = 48;
+    std::array<std::size_t, kMaxCandidates> candidateKeys{};
+    std::size_t candidateCount{};
+    bool candidatesBuilt{};
+    bool useCandidates{};
+    const auto ensureCandidates = [&]() {
+        if (candidatesBuilt || obstacleNodes_.empty()) return;
+        candidatesBuilt = true;
+        Aabb queryBox = detail::expanded({eye, eye}, error);
+        detail::include(queryBox, zone.bounds.min);
+        detail::include(queryBox, zone.bounds.max);
+        queryBox = detail::expanded(queryBox, 1e-4);
+        const auto overlaps = [&](const Aabb& box) {
+            return !(box.max.x < queryBox.min.x || box.min.x > queryBox.max.x
+                  || box.max.y < queryBox.min.y || box.min.y > queryBox.max.y
+                  || box.max.z < queryBox.min.z || box.min.z > queryBox.max.z);
+        };
+        for (std::size_t index = 0; index < obstacleNodes_.size();) {
+            const auto& node = obstacleNodes_[index];
+            if (!overlaps(node.bounds)) {
+                index = node.end;
+                continue;
+            }
+            if (++index != node.end) continue;
+            if (!world_.compiledObstacles[node.firstKey].active) continue;
+            if (candidateCount == kMaxCandidates) {
+                candidateCount = 0;
+                return;
+            }
+            candidateKeys[candidateCount++] = node.firstKey;
+        }
+        useCandidates = true;
+    };
+    const auto cacheBlocker = [&](const Obstacle* blocker) {
+        for (std::size_t i = 0; i < clearCacheCount; ++i) {
+            if (clearCache[i] == blocker) {
+                std::swap(clearCache[0], clearCache[i]);
+                return;
+            }
+        }
+        if (clearCacheCount < clearCache.size()) {
+            clearCache[clearCacheCount++] = blocker;
+            std::swap(clearCache[0], clearCache[clearCacheCount - 1]);
+        } else {
+            clearCache[clearCache.size() - 1] = blocker;
+            std::swap(clearCache[0], clearCache[clearCache.size() - 1]);
+        }
+    };
+    const auto inField = [&](const Vec3& target) {
+        if (legacy) return withinGaze(track, target);
+        if (!directional) return true;
+        const Vec3 ray = target - eye;
+        const double range = length(ray);
+        const double margin = std::sqrt(3.0) * error;
+        return !(range + margin > config_.maxViewDistanceM
+            || dot(track.gaze, ray) - margin
+                < cosine * (range + (cosine >= 0.0 ? margin : -margin)));
+    };
+    const auto clearAt = [&](const Vec3& target) {
+        sight.target = target;
+        sight.blockerId.clear();
+        sight.state = SightState::Clear;
+        return true;
+    };
+    // The first blocker already names the obstruction and decides whether any
+    // single object hides the zone. Later rays can only find a clear view, so
+    // try cached blockers first (move-to-front) and cache any newly discovered
+    // obstruction without disturbing the discovery order passed to probeOpenings.
+    const auto probeClear = [&](const Vec3& target) {
+        if (!inField(target)) return false;
+        for (std::size_t i = 0; i < clearCacheCount; ++i) {
+            if (obstructs(*clearCache[i], eye, target, error, legacy)) {
+                std::swap(clearCache[0], clearCache[i]);
                 return false;
             }
         }
-        sampled = true;
-        const RayResult ray = traceSight(eye, target, error, legacy);
-        if (!ray.blocker) {
-            if (ray.uncertain) return false;
-            sight.target = target;
-            sight.blockerId.clear();
-            sight.state = SightState::Clear;
-            return true;
+        const Obstacle* blocker = useCandidates
+            ? findObstructionCandidates(
+                eye, target, error, legacy,
+                std::span(candidateKeys).first(candidateCount))
+            : findObstruction(eye, target, error, legacy);
+        if (blocker) {
+            cacheBlocker(blocker);
+            return false;
         }
+        return clearAt(target);
+    };
+    const auto probe = [&](const Vec3& target) {
+        // Point observations have no opening search to collect blockers for,
+        // and once the blocker set is full we only need clear-or-blocked.
+        if ((legacy && blockerCount > 0) || blockerCount == blockers.size()) {
+            return probeClear(target);
+        }
+        if (!inField(target)) return false;
+        sampled = true;
+        const RayResult ray = useCandidates
+            ? traceSightCandidates(
+                eye, target, error, legacy,
+                std::span(candidateKeys).first(candidateCount))
+            : traceSight(eye, target, error, legacy);
+        if (!ray.blocker) return !ray.uncertain && clearAt(target);
         const Obstacle& blocker = *ray.blocker;
         if (!sight.target) {
             sight.target = target;
             sight.blockerId = blocker.id;
         }
+        cacheBlocker(&blocker);
         const auto seen = std::span(blockers).first(blockerCount);
-        if (blockerCount == blockers.size()
-            || std::find(seen.begin(), seen.end(), &blocker) != seen.end()) {
+        if (std::find(seen.begin(), seen.end(), &blocker) != seen.end()) {
             return false;
         }
         blockers[blockerCount++] = &blocker;
+        // With the first blocker, partitionBehind tests every other obstacle
+        // that could cover the zone. An object that blocks all corner eyes also
+        // blocks the center eye used by its search, so later blockers cannot
+        // cover the zone.
+        if (blockerCount > 1) return false;
         if (((!blocker.dynamic || corridors_.empty())
              && detail::coversZone(blocker, eye, error, zone.bounds, legacy))
-            || (blockerCount == 1 && partitionBehind(blocker, eye, error, zone.bounds, legacy))) {
+            || partitionBehind(blocker, eye, error, zone.bounds, legacy)) {
             sight.state = SightState::Blocked;
             sight.target = target;
             sight.blockerId = blocker.id;
@@ -1997,8 +2286,10 @@ ZoneSight SpatialEngine::zoneSightFrom(
         }
     }
     // Most clear rays end at the nearest point. Build and de-duplicate the
-    // remaining samples only when the first probe was inconclusive.
+    // remaining samples and narrow the obstacle set only when the first probe
+    // was inconclusive.
     if (!probe(zone.bounds.closestPoint(eye))) {
+        ensureCandidates();
         const auto targets = zoneVisibilityTargets(zone.bounds, eye);
         for (std::size_t i = 1; i < targets.count; ++i) {
             if (probe(targets.values[i])) break;
@@ -2009,7 +2300,11 @@ ZoneSight SpatialEngine::zoneSightFrom(
         if (allowMirror && zoneVisibleViaMirror(zone, track, sight)) return sight;
         if (!sampled) sight.state = SightState::OutOfView;
     } else if (sight.state == SightState::Uncertain && blockerCount > 0) {
-        probeOpenings(eye, zone.bounds, std::span(blockers).first(blockerCount), probe);
+        ensureCandidates();
+        // Probing reorders clearCache, while the opening grid keeps the exact
+        // order in which blockers were discovered.
+        const auto found = blockers;
+        probeOpenings(eye, zone.bounds, std::span(found).first(blockerCount), probeClear);
     }
     return sight;
 }
@@ -2151,7 +2446,7 @@ std::map<std::string, SectionOccupancy> SpatialEngine::evaluate(
         }
         auto& state = controller_.state_.at(id);
         const auto previousReason = state.reason;
-        state.observe(timeMs, demand, view.lastOffMultiplier, hold);
+        controller_.observeZone(state, timeMs, demand, view.lastOffMultiplier, hold);
         reasonChanged |= state.reason != previousReason;
     }
 

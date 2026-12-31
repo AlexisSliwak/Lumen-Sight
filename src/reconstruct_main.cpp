@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -15,6 +17,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -166,9 +169,53 @@ struct MappingFrame {
     return result;
 }
 
+struct RangeScaleCache {
+    std::uint32_t width{};
+    std::uint32_t height{};
+    double focalX{};
+    double focalY{};
+    double principalX{};
+    double principalY{};
+    std::vector<double> scales;
+
+    [[nodiscard]] const std::vector<double>& get(
+        std::uint32_t w, std::uint32_t h,
+        const lumen::CameraIntrinsics& calibration,
+        const lumen::DepthSampleGrid& grid) {
+        if (scales.size() == grid.size()
+            && width == w && height == h
+            && focalX == calibration.focalX && focalY == calibration.focalY
+            && principalX == calibration.principalX && principalY == calibration.principalY) {
+            return scales;
+        }
+        width = w;
+        height = h;
+        focalX = calibration.focalX;
+        focalY = calibration.focalY;
+        principalX = calibration.principalX;
+        principalY = calibration.principalY;
+        scales.resize(grid.size());
+        const double invFx = 1.0 / calibration.focalX;
+        const double invFy = 1.0 / calibration.focalY;
+        for (std::uint32_t row = 0; row < grid.rows; ++row) {
+            const auto nextRow = row * grid.stepY;
+            const double y = (calibration.principalY - static_cast<double>(nextRow) - 0.5) * invFy;
+            const double y2 = 1.0 + y * y;
+            const std::size_t base = static_cast<std::size_t>(row) * grid.columns;
+            for (std::uint32_t sample = 0; sample < grid.columns; ++sample) {
+                const auto column = w - 1U - sample * grid.stepX;
+                const double x = (static_cast<double>(column) + 0.5 - calibration.principalX) * invFx;
+                scales[base + sample] = std::sqrt(y2 + x * x);
+            }
+        }
+        return scales;
+    }
+};
+
 [[nodiscard]] std::vector<float> readDepthSamples(
     const MappingFrame& source,
-    const lumen::CameraIntrinsics& calibration) {
+    const lumen::CameraIntrinsics& calibration,
+    RangeScaleCache& scaleCache) {
     const std::uint64_t byteCount =
         static_cast<std::uint64_t>(source.depthStrideBytes) * source.depthHeight;
     if (byteCount > 512ULL * 1024ULL * 1024ULL) {
@@ -180,11 +227,13 @@ struct MappingFrame {
     // Read and validate every row, including padding and unsampled rows.
     // Only convert the original calibrated rays that fusion will consume.
     const auto grid = lumen::depthSampleGrid(source.depthWidth, source.depthHeight);
+    const auto& scales = scaleCache.get(source.depthWidth, source.depthHeight, calibration, grid);
     std::vector<float> samples;
     samples.reserve(grid.size());
     std::array<std::uint8_t, maxDepthStride> block;
     const auto rowsPerBlock = maxDepthStride / source.depthStrideBytes;
     std::uint32_t nextRow{};
+    std::uint32_t gridRow{};
     for (std::uint32_t start = 0; start < source.depthHeight;) {
         const auto rows = std::min(rowsPerBlock, source.depthHeight - start);
         const auto length = static_cast<std::streamsize>(rows * source.depthStrideBytes);
@@ -193,22 +242,18 @@ struct MappingFrame {
         }
         while (nextRow < start + rows) {
             const auto* row = block.data() + (nextRow - start) * source.depthStrideBytes;
-            const double y =
-                (calibration.principalY - static_cast<double>(nextRow) - 0.5)
-                / calibration.focalY;
+            const std::size_t scaleBase = static_cast<std::size_t>(gridRow) * grid.columns;
             // X is mirrored for the camera's +Z-forward convention. Sample
             // from the final pixel so an odd width never shifts the lattice.
             for (std::uint32_t sample = 0; sample < grid.columns; ++sample) {
                 const auto column = source.depthWidth - 1U - sample * grid.stepX;
                 float axialDepth{};
                 std::memcpy(&axialDepth, row + column * sizeof(float), sizeof(float));
-                const double x =
-                    (static_cast<double>(column) + 0.5 - calibration.principalX)
-                    / calibration.focalX;
                 samples.push_back(static_cast<float>(
-                    static_cast<double>(axialDepth) * std::sqrt(1.0 + x * x + y * y)));
+                    static_cast<double>(axialDepth) * scales[scaleBase + sample]));
             }
             nextRow += grid.stepY;
+            ++gridRow;
         }
         start += rows;
     }
@@ -319,7 +364,6 @@ struct FusedCapture {
 FusedCapture integrateCapture(const Options& options) {
     const std::vector<MappingFrame> frames =
         loadFrames(options.frames);
-    lumen::SparseTsdfFusion fusion;
     std::size_t poseQualifiedFrames{};
     std::uint32_t qualifiedFrames{};
     double confidenceSum{};
@@ -327,21 +371,97 @@ FusedCapture integrateCapture(const Options& options) {
         std::numeric_limits<std::int64_t>::max();
     std::int64_t lastTimestamp =
         std::numeric_limits<std::int64_t>::min();
-    for (const MappingFrame& source : frames) {
-        if (!source.metricDepth || source.poseConfidence < 0.80) continue;
-        const lumen::Pose pose = cameraPose(source.transform);
-        ++poseQualifiedFrames;
-        lumen::CameraIntrinsics calibration = intrinsics(source);
-        const auto depth = readDepthSamples(source, calibration);
-        calibration.principalX =
-            static_cast<double>(source.depthWidth) - calibration.principalX;
-        const std::size_t integratedRays = fusion.integrateSamples(
-            depth, pose, calibration, options.worldRevision);
-        if (integratedRays == 0U) continue;
-        ++qualifiedFrames;
-        confidenceSum += source.poseConfidence;
-        firstTimestamp = std::min(firstTimestamp, source.timestampNs);
-        lastTimestamp = std::max(lastTimestamp, source.timestampNs);
+
+    // Fixed block size guarantees identical merge order and bit-exact TSDF
+    // sums regardless of the host CPU core count.
+    constexpr std::size_t kFramesPerBlock = 8U;
+    const unsigned int hwThreads = std::thread::hardware_concurrency();
+    const std::size_t blockCount = (frames.size() + kFramesPerBlock - 1U) / kFramesPerBlock;
+    const std::size_t workerCount =
+        (frames.size() >= kFramesPerBlock * 2U && hwThreads > 1U)
+            ? std::min<std::size_t>(blockCount, hwThreads)
+            : 1U;
+
+    lumen::SparseTsdfFusion fusion;
+    if (workerCount <= 1U) {
+        RangeScaleCache scaleCache;
+        for (const MappingFrame& source : frames) {
+            if (!source.metricDepth || source.poseConfidence < 0.80) continue;
+            const lumen::Pose pose = cameraPose(source.transform);
+            ++poseQualifiedFrames;
+            lumen::CameraIntrinsics calibration = intrinsics(source);
+            const auto depth = readDepthSamples(source, calibration, scaleCache);
+            calibration.principalX =
+                static_cast<double>(source.depthWidth) - calibration.principalX;
+            const std::size_t integratedRays = fusion.integrateSamples(
+                depth, pose, calibration, options.worldRevision);
+            if (integratedRays == 0U) continue;
+            ++qualifiedFrames;
+            confidenceSum += source.poseConfidence;
+            firstTimestamp = std::min(firstTimestamp, source.timestampNs);
+            lastTimestamp = std::max(lastTimestamp, source.timestampNs);
+        }
+    } else {
+        struct BlockOutput {
+            lumen::SparseTsdfFusion fusion;
+            std::size_t poseQualified{};
+            std::uint32_t qualified{};
+            double confidenceSum{};
+            std::int64_t firstTimestamp{std::numeric_limits<std::int64_t>::max()};
+            std::int64_t lastTimestamp{std::numeric_limits<std::int64_t>::min()};
+            std::exception_ptr failure;
+        };
+        std::vector<BlockOutput> blocks(blockCount);
+        std::atomic<std::size_t> nextBlock{0U};
+        std::vector<std::thread> workers;
+        workers.reserve(workerCount);
+        for (std::size_t w = 0; w < workerCount; ++w) {
+            workers.emplace_back([&]() {
+                RangeScaleCache scaleCache;
+                for (;;) {
+                    const std::size_t b = nextBlock.fetch_add(1U, std::memory_order_relaxed);
+                    if (b >= blockCount) break;
+                    auto& out = blocks[b];
+                    const std::size_t begin = b * kFramesPerBlock;
+                    const std::size_t end = std::min(frames.size(), begin + kFramesPerBlock);
+                    try {
+                        for (std::size_t idx = begin; idx < end; ++idx) {
+                            const MappingFrame& source = frames[idx];
+                            if (!source.metricDepth || source.poseConfidence < 0.80) continue;
+                            const lumen::Pose pose = cameraPose(source.transform);
+                            ++out.poseQualified;
+                            lumen::CameraIntrinsics calibration = intrinsics(source);
+                            const auto depth = readDepthSamples(source, calibration, scaleCache);
+                            calibration.principalX =
+                                static_cast<double>(source.depthWidth) - calibration.principalX;
+                            const std::size_t integratedRays = out.fusion.integrateSamples(
+                                depth, pose, calibration, options.worldRevision);
+                            if (integratedRays == 0U) continue;
+                            ++out.qualified;
+                            out.confidenceSum += source.poseConfidence;
+                            out.firstTimestamp = std::min(out.firstTimestamp, source.timestampNs);
+                            out.lastTimestamp = std::max(out.lastTimestamp, source.timestampNs);
+                        }
+                    } catch (...) {
+                        out.failure = std::current_exception();
+                    }
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        for (const auto& block : blocks) {
+            if (block.failure) std::rethrow_exception(block.failure);
+        }
+        for (const auto& block : blocks) {
+            fusion.mergeFrom(block.fusion);
+            poseQualifiedFrames += block.poseQualified;
+            qualifiedFrames += block.qualified;
+            confidenceSum += block.confidenceSum;
+            if (block.qualified > 0U) {
+                firstTimestamp = std::min(firstTimestamp, block.firstTimestamp);
+                lastTimestamp = std::max(lastTimestamp, block.lastTimestamp);
+            }
+        }
     }
 
     lumen::WorldPatchPacket patch;
@@ -374,11 +494,7 @@ int reconstruct(const Options& options) {
     const auto assessment = lumen::assessVoxelPatch(patch, voxels, *world);
     std::uint64_t resultingRevision = options.worldRevision;
     if (assessment.decision == lumen::PatchDecision::Commit) {
-        if (world->voxels.empty()) {
-            world->voxels = voxels;
-        } else {
-            for (const auto& [key, cell] : voxels) world->voxels.set(key, cell);
-        }
+        world->voxels.merge(voxels);
         ++resultingRevision;
         // The project writer validates every voxel, the scale and managed
         // configuration before taking the publication lock.

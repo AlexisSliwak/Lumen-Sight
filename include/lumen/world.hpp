@@ -59,7 +59,9 @@ enum class TimelineRate : std::uint8_t {
     Quadruple,
 };
 
-[[nodiscard]] double voxelSize(PrecisionLevel precision);
+[[nodiscard]] inline double voxelSize(PrecisionLevel precision) {
+    return kBaseVoxelSizeM / static_cast<double>(1U << static_cast<unsigned>(precision));
+}
 [[nodiscard]] std::string toString(PrecisionLevel value);
 [[nodiscard]] std::string toString(Provenance value);
 [[nodiscard]] std::string toString(SemanticClass value);
@@ -127,29 +129,37 @@ public:
         using reference = const Record&;
 
         const_iterator() = default;
-        reference operator*() const;
-        pointer operator->() const { return &**this; }
-        const_iterator& operator++();
+        reference operator*() const { return *ptr_; }
+        pointer operator->() const { return ptr_; }
+        const_iterator& operator++() {
+            if (++ptr_ == pageEnd_) advancePage();
+            return *this;
+        }
         const_iterator operator++(int) {
             auto previous = *this;
             ++*this;
             return previous;
         }
-        bool operator==(const const_iterator&) const = default;
+        bool operator==(const const_iterator& other) const {
+            return ptr_ == other.ptr_;
+        }
 
     private:
         friend class VoxelGrid;
-        const_iterator(const Storage* storage, std::size_t page, std::size_t offset)
-            : storage_(storage), page_(page), offset_(offset) {}
+        const_iterator(const Storage* storage, std::size_t page,
+                       const Record* ptr, const Record* pageEnd)
+            : storage_(storage), page_(page), ptr_(ptr), pageEnd_(pageEnd) {}
+        void advancePage();
         const Storage* storage_{};
         std::size_t page_{};
-        std::size_t offset_{};
+        const Record* ptr_{};
+        const Record* pageEnd_{};
     };
 
     [[nodiscard]] std::size_t size() const;
     [[nodiscard]] bool empty() const { return size() == 0; }
-    [[nodiscard]] const_iterator begin() const { return {storage_.get(), 0, 0}; }
-    [[nodiscard]] const_iterator end() const;
+    [[nodiscard]] const_iterator begin() const;
+    [[nodiscard]] const_iterator end() const { return {}; }
     [[nodiscard]] const_iterator find(const VoxelKey& key) const;
     [[nodiscard]] bool contains(const VoxelKey& key) const { return find(key) != end(); }
     [[nodiscard]] const VoxelCell& at(const VoxelKey& key) const;
@@ -160,6 +170,21 @@ public:
     std::pair<const_iterator, bool> emplace(VoxelKey key, VoxelCell value);
     void set(VoxelKey key, VoxelCell value);
     void erase(const VoxelKey& key);
+    // Insert or replace every record of updates in one ordered pass. Pages
+    // without updates stay shared with earlier snapshots.
+    void merge(const VoxelGrid& updates);
+
+    // Collects records that arrive in key order without a search per record.
+    class Builder {
+    public:
+        // Rejects a record that does not follow the previous one.
+        [[nodiscard]] bool append(const VoxelKey& key, const VoxelCell& value);
+        // Returns the collected grid and starts over.
+        [[nodiscard]] VoxelGrid finish();
+
+    private:
+        std::shared_ptr<Storage> storage_;
+    };
 
 private:
     [[nodiscard]] const_iterator lowerBound(const VoxelKey& key) const;
@@ -368,6 +393,7 @@ public:
 private:
     std::vector<WorldSnapshot> history_;
     std::size_t cursor_{};
+    bool managedValidated_{};
 };
 
 struct SpatialHit {
@@ -381,12 +407,24 @@ struct SpatialHit {
     std::optional<VoxelKey> voxelKey{};
 };
 
+// A first hit without its identity, for bulk depth and material sampling.
+struct SpatialSample {
+    Vec3 point;
+    Material material{Material::Solid};
+};
+
 class ISpatialQuery {
 public:
     virtual ~ISpatialQuery() = default;
     [[nodiscard]] virtual std::optional<SpatialHit> firstHit(
         const Vec3& start, const Vec3& end,
         const std::vector<std::string>& ignoredObjects = {}) const = 0;
+    // The point and material of firstHit.
+    [[nodiscard]] virtual std::optional<SpatialSample> sample(
+        const Vec3& start, const Vec3& end) const {
+        const auto hit = firstHit(start, end);
+        return hit ? std::optional{SpatialSample{hit->point, hit->material}} : std::nullopt;
+    }
     [[nodiscard]] virtual bool occupied(const Vec3& point) const = 0;
 };
 
@@ -399,7 +437,17 @@ public:
     [[nodiscard]] std::optional<SpatialHit> firstHit(
         const Vec3& start, const Vec3& end,
         const std::vector<std::string>& ignoredObjects = {}) const override;
+    [[nodiscard]] std::optional<SpatialSample> sample(
+        const Vec3& start, const Vec3& end) const override;
     [[nodiscard]] bool occupied(const Vec3& point) const override;
+    struct VoxelHit {
+        double distance{};
+        VoxelKey key;
+    };
+    // The nearest occupied voxel between two distances along a ray. Equal
+    // distances keep the lowest key.
+    [[nodiscard]] std::optional<VoxelHit> firstVoxel(
+        const Vec3& origin, const Vec3& direction, double minimum, double maximum) const;
     // Geometry-only query for adapters that evaluate entity poses separately.
     [[nodiscard]] std::optional<SpatialHit> firstGeometryHit(
         const Vec3& start, const Vec3& end,
@@ -408,12 +456,24 @@ public:
 private:
     friend class detail::SpatialRay;
 
-    struct CompiledVoxel {
-        Aabb bounds;
+    struct CompiledVoxel { // In key order, which decides hits at equal distance.
         VoxelKey key;
         Material material{Material::Solid};
     };
 
+    // A solid block of occupied cells in one chunk. Scans are mostly flat
+    // walls and floors, so blocks keep the index far smaller than the grid.
+    // Rays that reach a block still resolve and test its individual cells.
+    struct VoxelBlock {
+        Aabb bounds;
+        double cellSize{};
+        std::array<std::size_t, 3> cells{};
+        // Position in voxelRows_ of cells[0] * cells[1] rows along Z.
+        std::size_t firstRow{};
+    };
+
+    // Compiling moves items to group neighbors. Order retains their position
+    // in the source map, which decides hits at equal distance.
     struct CompiledEntity {
         Aabb bounds;
         const std::string* id; // Map key retained by snapshot_.
@@ -423,7 +483,9 @@ private:
     };
 
     struct CompiledSurface {
+        Aabb bounds; // Encloses every hit, not just the vertices.
         const SurfacePrimitive* surface;
+        std::size_t order;
         Vec3 normal;
         std::vector<Aabb> edgeBounds;
     };
@@ -435,14 +497,21 @@ private:
         std::size_t endNode{};
     };
 
+    void compileVoxels();
+    template<class Item>
+    static void compile(std::vector<Item>& items, std::vector<RangeNode>& nodes);
     template<class Item>
     static void compileRange(std::vector<Item>& items, std::vector<RangeNode>& nodes,
                              std::size_t first, std::size_t count);
 
     WorldSnapshot snapshot_;
+    std::array<bool, 3> occupiedPrecisions_{};
     std::vector<CompiledVoxel> occupiedVoxels_;
+    std::vector<VoxelBlock> voxelBlocks_;
+    std::vector<std::size_t> voxelRows_; // First cell of each row in occupiedVoxels_.
     std::vector<RangeNode> voxelNodes_;
     std::vector<CompiledSurface> activeSurfaces_;
+    std::vector<RangeNode> surfaceNodes_;
     std::vector<CompiledEntity> fixedEntities_;
     std::vector<RangeNode> entityNodes_;
     std::vector<CompiledEntity> people_;
@@ -450,9 +519,23 @@ private:
 
 [[nodiscard]] VoxelAddress addressFor(
     const Vec3& point, PrecisionLevel precision = PrecisionLevel::Base);
-[[nodiscard]] Aabb voxelBounds(const VoxelKey& key);
-// Compile once per snapshot. Adjacent occupied cells in a chunk row share an
-// obstacle only when their material matches; unobserved gaps remain clear.
+[[nodiscard]] inline Aabb voxelBounds(const VoxelKey& key) {
+    const std::uint32_t index = key.localIndex;
+    const std::int64_t localZ = static_cast<std::int64_t>(index % static_cast<std::uint32_t>(kVoxelsPerChunk));
+    const std::uint32_t remaining = index / static_cast<std::uint32_t>(kVoxelsPerChunk);
+    const std::int64_t localY = static_cast<std::int64_t>(remaining % static_cast<std::uint32_t>(kVoxelsPerChunk));
+    const std::int64_t localX = static_cast<std::int64_t>(remaining / static_cast<std::uint32_t>(kVoxelsPerChunk));
+    const double size = voxelSize(key.chunk.precision);
+    const Vec3 minimum{
+        static_cast<double>(key.chunk.x * kVoxelsPerChunk + localX) * size,
+        static_cast<double>(key.chunk.y * kVoxelsPerChunk + localY) * size,
+        static_cast<double>(key.chunk.z * kVoxelsPerChunk + localZ) * size,
+    };
+    const Vec3 extent{size, size, size};
+    return {minimum, minimum + extent};
+}
+// Compile once per snapshot. Adjacent occupied cells within a chunk merge into
+// axis-aligned cuboids only when their material matches; unobserved gaps remain clear.
 [[nodiscard]] std::vector<Obstacle> occupiedVoxelObstacles(const SpatialWorld& world);
 [[nodiscard]] Obstacle obstacleForSurface(const SurfacePrimitive& surface);
 [[nodiscard]] bool validateSurface(const SurfacePrimitive& surface, std::string& reason);
@@ -496,9 +579,18 @@ public:
                      WorldProjectVersion* version = nullptr);
     [[nodiscard]] static SpatialWorld load(const std::filesystem::path& projectDirectory,
                                            WorldProjectVersion* version = nullptr);
+    // For consumers that never read reconstruction cells. Every voxel record
+    // is still validated, but the returned world has an empty grid.
+    [[nodiscard]] static SpatialWorld loadWithoutVoxels(
+        const std::filesystem::path& projectDirectory);
     static void importAsV3(
         const std::filesystem::path& sourceProjectDirectory,
         const std::filesystem::path& destinationProjectDirectory);
+
+private:
+    [[nodiscard]] static SpatialWorld read(
+        const std::filesystem::path& projectDirectory,
+        WorldProjectVersion* version, bool keepVoxels);
 };
 
 } // namespace lumen

@@ -227,8 +227,10 @@ struct EditorSceneFrame {
     std::vector<EditorSceneTriangle> triangles;
     std::vector<EditorSceneLine> lines;
     // When requested by a capable backend, solid voxel faces and all voxel
-    // outlines are represented once here. Other geometry remains unchanged.
+    // outlines are represented once here relative to voxelAnchor. Other
+    // geometry remains relative to cameraOrigin.
     EditorVoxelBatch voxelInstances;
+    Vec3 voxelAnchor{};
     std::uint64_t voxelBatchVersion{};
     std::size_t voxelLineCount{};
     std::size_t gridLineCount{};
@@ -429,7 +431,12 @@ private:
     // even when their textual IDs coincide.
     using Triangles = std::vector<std::array<std::uint16_t, 3>>;
     std::map<const std::string*, std::map<std::size_t, Triangles>> faceTriangles_;
+    // An index costs more than one scan, and painting changes the grid between
+    // picks. Compile it when a second pick meets the same voxels.
+    mutable VoxelGrid pickedVoxels_;
+    mutable std::optional<SpatialQuery> voxelIndex_;
     bool voxelInstancing_{};
+    bool hasTranslucentVoxels_{};
     std::size_t gridAndVoxelLines_{};
     std::size_t voxelTriangles_{};
     bool renderFrameDirty_{true};
@@ -456,13 +463,19 @@ private:
                                     WorldProjectVersion* version);
     [[nodiscard]] std::pair<Vec3, Vec3> viewportRay(
         EditorPoint viewportPoint) const;
+    [[nodiscard]] std::optional<SpatialQuery::VoxelHit> pickVoxel(
+        const VoxelGrid& voxels, const Vec3& origin, const Vec3& direction,
+        double minimum, double maximum) const;
     void placePrimitive(const Vec3& point);
     void placeComponent(const Vec3& point);
     void appendPathPoint(const Vec3& point);
     void newLocalLayout(bool demo);
     void resetLighting();
     void refreshLighting(const WorldSnapshot& current);
-    void appendMesh(EditorSceneFrame& frame, const EditorMesh& mesh,
+    void appendMesh(EditorSceneFrame& frame,
+                    const std::vector<Vec3>& vertices,
+                    const std::vector<std::array<std::uint16_t, 2>>& edges,
+                    const std::vector<std::vector<std::uint16_t>>& faces,
                     const std::string* staticKey, EditorRgba color, bool objectSelected,
                     bool fillDerivedFaces, const std::vector<std::uint16_t>& selectedVertices,
                     const SpatialEntity* material = nullptr);

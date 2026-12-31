@@ -21,8 +21,13 @@ file to the installed filename and mount it read-only at the path configured by
 `LUMEN_RTMO_MODEL_PATH`.
 
 The edge decodes low-resolution fixed-camera streams and runs this artifact
-on the CPU through ONNX Runtime. Both the edge and the cloud worker use the
-bundled CPU bindings; their package installs skip the optional CUDA download.
+through ONNX Runtime. Both the edge and the cloud worker select the fastest
+available platform execution provider in `manifest.json` order
+(`directml`/`dml`, `cuda`, `coreml`, `cpu`, overridable via
+`LUMEN_ONNX_EXECUTION_PROVIDERS`), warm up GPU sessions before serving frames,
+and fall back automatically to CPU when hardware providers are absent or fail
+repeatedly. The default Linux container builds stage CPU bindings and skip the
+optional CUDA download.
 Calibration converts validated floor-contact keypoints to
 world observations before they enter the deterministic filter/fusion engine.
 There is no facial identity model or recognition.

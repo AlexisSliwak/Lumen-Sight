@@ -708,55 +708,44 @@ private:
         };
     }
 
-    [[nodiscard]] static lumen::EditorRgba perspectiveColor(
-        const std::array<ProjectedVertex, 3>& triangle,
-        const std::array<float, 3>& weights,
-        float reciprocalDepth) {
-        const auto channel = [&](auto member) {
-            float weighted{};
-            for (std::size_t index = 0;
-                 index < triangle.size(); ++index) {
-                weighted += weights[index]
-                    * static_cast<float>(
-                        triangle[index].color.*member)
-                    / triangle[index].depth;
-            }
-            return static_cast<std::uint8_t>(std::clamp(
-                std::lround(weighted / reciprocalDepth),
-                0L, 255L));
-        };
-        return {
-            channel(&lumen::EditorRgba::r),
-            channel(&lumen::EditorRgba::g),
-            channel(&lumen::EditorRgba::b),
-            channel(&lumen::EditorRgba::a),
-        };
+    using Channels = std::array<float, 4>;
+
+    [[nodiscard]] static Channels channels(const lumen::EditorRgba& color) {
+        return {static_cast<float>(color.r), static_cast<float>(color.g),
+                static_cast<float>(color.b), static_cast<float>(color.a)};
     }
 
+    // Weighted colors are never negative. Adding a half in double precision is
+    // exact, so truncation rounds like std::lround without a call per channel.
     [[nodiscard]] static lumen::EditorRgba perspectiveColor(
-        const ProjectedVertex& first,
-        const ProjectedVertex& second,
-        float amount,
-        float reciprocalDepth) {
-        const auto channel = [&](auto member) {
-            const float weighted =
-                (1.0F - amount)
-                    * static_cast<float>(first.color.*member)
-                    / first.depth
-                + amount
-                    * static_cast<float>(second.color.*member)
-                    / second.depth;
-            return static_cast<std::uint8_t>(std::clamp(
-                std::lround(weighted / reciprocalDepth),
-                0L, 255L));
-        };
-        return {
-            channel(&lumen::EditorRgba::r),
-            channel(&lumen::EditorRgba::g),
-            channel(&lumen::EditorRgba::b),
-            channel(&lumen::EditorRgba::a),
-        };
+        const Channels& weighted, float reciprocalDepth) {
+        std::array<std::uint8_t, 4> rounded{};
+        for (std::size_t channel = 0; channel < rounded.size(); ++channel) {
+            const float value = std::min(weighted[channel] / reciprocalDepth, 255.0F);
+            rounded[channel] = static_cast<std::uint8_t>(static_cast<double>(value) + 0.5);
+        }
+        return {rounded[0], rounded[1], rounded[2], rounded[3]};
     }
+
+    static void addWeighted(Channels& sum, float weight, const Channels& color, float depth) {
+        for (std::size_t channel = 0; channel < sum.size(); ++channel) {
+            sum[channel] += weight * color[channel] / depth;
+        }
+    }
+
+    struct Edge {
+        double originX;
+        double originY;
+        double dx;
+        double dy;
+        double sign;
+
+        // The term shared by every sample of a row.
+        [[nodiscard]] double row(double y) const { return (y - originY) * dx; }
+        [[nodiscard]] double at(double x, double rowTerm) const {
+            return sign * ((x - originX) * dy - rowTerm);
+        }
+    };
 
     void rasterizeTriangle(
         const std::array<ProjectedVertex, 3>& triangle,
@@ -778,16 +767,14 @@ private:
             const double dx = static_cast<double>(end.x) - originX;
             const double dy = static_cast<double>(end.y) - originY;
             const double sign = reversed ? -1.0 : 1.0;
-            return [originX, originY, dx, dy, sign](double x, double y) {
-                return sign * ((x - originX) * dy - (y - originY) * dx);
-            };
+            return Edge{originX, originY, dx, dy, sign};
         };
         const std::array edges{
             makeEdge(triangle[1], triangle[2]),
             makeEdge(triangle[2], triangle[0]),
             makeEdge(triangle[0], triangle[1]),
         };
-        const double area = edges[2](triangle[2].x, triangle[2].y);
+        const double area = edges[2].at(triangle[2].x, edges[2].row(triangle[2].y));
         if (!std::isfinite(area) || std::abs(area) < 1e-6) return;
         // Give each shared edge to exactly one triangle, including when a
         // translucent polygon is split into a fan. Inclusive edges blend
@@ -841,37 +828,86 @@ private:
             std::clamp(rawMaximumY, 0.0F, viewportMaximumY)));
         const bool flat = triangle[0].color == triangle[1].color
             && triangle[0].color == triangle[2].color;
+        const bool flatOpaque = flat && writeDepth && triangle[0].color.a == 255;
+        const std::uint32_t flatPacked = flatOpaque ? lumen::packEditorRgba(triangle[0].color) : 0U;
         const double inverseArea = 1.0 / area;
+        const std::array<float, 3> invDepths{
+            1.0F / triangle[0].depth,
+            1.0F / triangle[1].depth,
+            1.0F / triangle[2].depth,
+        };
+        std::array<Channels, 3> scaledColors{};
+        if (!flat) {
+            for (std::size_t i = 0; i < 3; ++i) {
+                const Channels c = channels(triangle[i].color);
+                const float invD = invDepths[i];
+                scaledColors[i] = {c[0] * invD, c[1] * invD, c[2] * invD, c[3] * invD};
+            }
+        }
         for (int y = minimumY; y <= maximumY; ++y) {
-            for (int x = minimumX; x <= maximumX; ++x) {
+            const float sampleY = static_cast<float>(y) + 0.5F;
+            const std::array rows{
+                edges[0].row(sampleY), edges[1].row(sampleY), edges[2].row(sampleY),
+            };
+            // Skip the parts of the bounding box outside each edge. The extra
+            // pixel on either side leaves the coverage decision to the exact
+            // test below, which shared edges depend on.
+            double firstX = minimumX;
+            double lastX = maximumX;
+            for (std::size_t index = 0; index < edges.size(); ++index) {
+                const Edge& edge = edges[index];
+                if (edge.dy == 0.0) continue;
+                const double crossing = edge.originX + rows[index] / edge.dy;
+                if ((edge.sign * edge.dy > 0.0) == (area > 0.0)) {
+                    firstX = std::max(firstX, std::floor(crossing) - 1.0);
+                } else {
+                    lastX = std::min(lastX, std::ceil(crossing) + 1.0);
+                }
+            }
+            if (!(firstX <= lastX)) continue;
+            const int startX = std::max(0, static_cast<int>(firstX));
+            const int endX = std::min(renderedWidth_ - 1, static_cast<int>(lastX));
+            const std::size_t rowOffset =
+                static_cast<std::size_t>(y) * static_cast<std::size_t>(renderedWidth_);
+            for (int x = startX; x <= endX; ++x) {
                 const float sampleX = static_cast<float>(x) + 0.5F;
-                const float sampleY = static_cast<float>(y) + 0.5F;
-                const double weight0 = edges[0](sampleX, sampleY) * inverseArea;
-                const double weight1 = edges[1](sampleX, sampleY) * inverseArea;
-                const double weight2 = edges[2](sampleX, sampleY) * inverseArea;
-                if (weight0 < 0.0F
-                    || weight1 < 0.0F
-                    || weight2 < 0.0F
-                    || (weight0 == 0.0F && !inclusiveEdges[0])
-                    || (weight1 == 0.0F && !inclusiveEdges[1])
-                    || (weight2 == 0.0F && !inclusiveEdges[2])) {
+                const double weight0 = edges[0].at(sampleX, rows[0]) * inverseArea;
+                const double weight1 = edges[1].at(sampleX, rows[1]) * inverseArea;
+                const double weight2 = edges[2].at(sampleX, rows[2]) * inverseArea;
+                if (weight0 < 0.0
+                    || weight1 < 0.0
+                    || weight2 < 0.0
+                    || (weight0 == 0.0 && !inclusiveEdges[0])
+                    || (weight1 == 0.0 && !inclusiveEdges[1])
+                    || (weight2 == 0.0 && !inclusiveEdges[2])) {
                     continue;
                 }
-                const std::array<float, 3> weights{
-                    static_cast<float>(weight0),
-                    static_cast<float>(weight1),
-                    static_cast<float>(weight2),
-                };
+                const float w0 = static_cast<float>(weight0);
+                const float w1 = static_cast<float>(weight1);
+                const float w2 = static_cast<float>(weight2);
                 const float reciprocalDepth =
-                    weights[0] / triangle[0].depth
-                    + weights[1] / triangle[1].depth
-                    + weights[2] / triangle[2].depth;
+                    w0 * invDepths[0] + w1 * invDepths[1] + w2 * invDepths[2];
                 if (reciprocalDepth <= 0.0F) continue;
+                const float pixelDepth = 1.0F / reciprocalDepth;
+                if (flatOpaque) {
+                    const std::size_t idx = rowOffset + static_cast<std::size_t>(x);
+                    if (pixelDepth < depth_[idx]) {
+                        depth_[idx] = pixelDepth;
+                        pixels_[idx] = flatPacked;
+                    }
+                    continue;
+                }
                 writePixel(
-                    x, y, 1.0F / reciprocalDepth, writeDepth,
+                    x, y, pixelDepth, writeDepth,
                     [&] {
-                        return flat ? triangle[0].color
-                            : perspectiveColor(triangle, weights, reciprocalDepth);
+                        if (flat) return triangle[0].color;
+                        const Channels weighted{
+                            w0 * scaledColors[0][0] + w1 * scaledColors[1][0] + w2 * scaledColors[2][0],
+                            w0 * scaledColors[0][1] + w1 * scaledColors[1][1] + w2 * scaledColors[2][1],
+                            w0 * scaledColors[0][2] + w1 * scaledColors[1][2] + w2 * scaledColors[2][2],
+                            w0 * scaledColors[0][3] + w1 * scaledColors[1][3] + w2 * scaledColors[2][3],
+                        };
+                        return perspectiveColor(weighted, reciprocalDepth);
                     });
             }
         }
@@ -913,6 +949,8 @@ private:
         startAmount = std::clamp(startAmount, 0.0F, 1.0F);
         endAmount = std::clamp(endAmount, startAmount, 1.0F);
         const bool flat = first.color == second.color;
+        const Channels firstColor = channels(first.color);
+        const Channels secondColor = channels(second.color);
         const float visibleFraction = endAmount - startAmount;
         const int steps = std::max(
             1, static_cast<int>(std::ceil(
@@ -936,8 +974,11 @@ private:
             writePixel(
                 x, y, 1.0F / reciprocalDepth - 0.0005F, writeDepth,
                 [&] {
-                    return flat ? first.color
-                        : perspectiveColor(first, second, amount, reciprocalDepth);
+                    if (flat) return first.color;
+                    Channels weighted{};
+                    addWeighted(weighted, 1.0F - amount, firstColor, first.depth);
+                    addWeighted(weighted, amount, secondColor, second.depth);
+                    return perspectiveColor(weighted, reciprocalDepth);
                 });
         }
     }
@@ -971,29 +1012,18 @@ private:
             static_cast<std::uint8_t>((packed >> 16U) & 0xffU),
             static_cast<std::uint8_t>((packed >> 24U) & 0xffU),
         };
-        const float alpha =
-            static_cast<float>(color.a) / 255.0F;
-        const auto blend = [alpha](
-            std::uint8_t source,
-            std::uint8_t target) {
-            return static_cast<std::uint8_t>(std::clamp(
-                std::lround(
-                    static_cast<float>(source) * alpha
-                    + static_cast<float>(target) * (1.0F - alpha)),
-                0L, 255L));
+        // Round to nearest. A sum of whole channel products divided by 255
+        // can never land halfway between two values.
+        const unsigned alpha = color.a;
+        const auto blend = [alpha](unsigned source, unsigned target) {
+            return static_cast<std::uint8_t>(
+                (source * alpha + target * (255U - alpha) + 127U) / 255U);
         };
-        const std::uint8_t outputAlpha =
-            static_cast<std::uint8_t>(std::clamp(
-                std::lround(
-                    static_cast<float>(color.a)
-                    + static_cast<float>(destination.a)
-                        * (1.0F - alpha)),
-                0L, 255L));
         pixels_[index] = lumen::packEditorRgba({
             blend(color.r, destination.r),
             blend(color.g, destination.g),
             blend(color.b, destination.b),
-            outputAlpha,
+            blend(255U, destination.a),
         });
     }
 };

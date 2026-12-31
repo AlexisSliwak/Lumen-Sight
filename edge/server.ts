@@ -13,6 +13,7 @@ import {
   type Server as HttpsServer,
   type ServerOptions as HttpsServerOptions,
 } from 'node:https';
+import {isPaddedBase64} from './services/base64.js';
 import type {CaptureSpool} from './services/capture.js';
 import type {CaptureProcessor} from './services/reconstruction.js';
 import type {DeviceIdentity} from './services/device-identity.js';
@@ -1001,14 +1002,14 @@ async function readBody(request: IncomingMessage, maximum: number): Promise<Buff
   const chunks: Buffer[] = [];
   let length = 0;
   for await (const chunk of request) {
-    const bytes = Buffer.from(chunk);
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     length += bytes.length;
     if (length > maximum) {
       throw new HttpError(413, 'body_too_large', 'Request body exceeds the edge limit.');
     }
     chunks.push(bytes);
   }
-  return Buffer.concat(chunks);
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, length);
 }
 
 function json(response: ServerResponse, status: number, value: unknown): void {
@@ -1074,9 +1075,7 @@ function strictBase64(value: string): Buffer {
   if (
     value.length === 0 ||
     value.length > 88 * 1024 * 1024 ||
-    value.length % 4 !== 0 ||
-    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u
-      .test(value)
+    !isPaddedBase64(value)
   ) {
     throw new HttpError(
       400,

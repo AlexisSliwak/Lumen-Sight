@@ -3,10 +3,13 @@
 #include "lumen/model.hpp"
 
 #include <array>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace lumen {
@@ -48,7 +51,12 @@ private:
                      double offDelayMultiplier, std::optional<Millis> uncertainHold);
     };
 
+    void observeZone(ZoneState& zone, Millis timeMs, std::optional<ActivationReason> demand,
+                     double offDelayMultiplier, std::optional<Millis> uncertainHold);
+
     std::map<std::string, ZoneState> state_;
+    bool hasPending_{};
+    Millis earliestDeadlineMs_{std::numeric_limits<Millis>::max()};
 
     [[nodiscard]] std::vector<LightCommand> advance(Millis timeMs, bool inclusive);
 };
@@ -128,7 +136,30 @@ public:
         const Track& track) const;
 
 private:
-    World world_;
+    // Resolve compiled obstacle keys without a map lookup per ray. A key is the
+    // obstacle's position in ID order, so comparing keys orders IDs too.
+    // A copy owns new map nodes and must never borrow the source's pointers.
+    struct CompiledObstacle {
+        Aabb bounds;
+        Aabb searchBounds;
+        const Obstacle* obstacle{};
+        const SurfaceOutline* outline{};
+        bool dynamic{};
+        bool active{true};
+    };
+
+    struct IndexedWorld : World {
+        explicit IndexedWorld(World world);
+        IndexedWorld(const IndexedWorld& other);
+        IndexedWorld(IndexedWorld&&) = default;
+        IndexedWorld& operator=(const IndexedWorld& other);
+        IndexedWorld& operator=(IndexedWorld&&) = default;
+        ~IndexedWorld() = default;
+
+        std::vector<CompiledObstacle> compiledObstacles;
+    };
+
+    IndexedWorld world_;
     EngineConfig config_;
     StateController controller_;
     std::vector<Track> tracks_;
@@ -148,29 +179,38 @@ private:
     std::map<std::string, std::vector<std::string>> fixtureZoneIds_;
     std::set<std::string> outdoorEligibleZoneIds_;
     std::vector<std::string> mirrorObstacleIds_;
-    // Flat, depth-first tree. Index by ID so copying an engine never leaves
-    // references into its previous world. Activation changes need no rebuild.
+    // Flat, depth-first tree over obstacle keys. Copies keep the same keys, and
+    // activation changes need no rebuild.
     struct ObstacleNode {
         Aabb bounds;
         std::size_t end{};
         std::size_t firstKey{};
     };
     std::vector<ObstacleNode> obstacleNodes_;
-    std::vector<std::string> obstacleKeys_;
     struct RayResult {
         const Obstacle* blocker{};
+        std::size_t blockerKey{};
         double parameter{1.0};
         bool uncertain{};
     };
     void indexObstacles();
+    // Visits active obstacles near the segment, nearest regions first, until
+    // the visitor returns false.
     template <typename Visitor>
     void visitObstacles(
         const Vec3& start, const Vec3& end, double margin, Visitor visit,
         const RayResult* nearest = nullptr) const;
+    [[nodiscard]] bool insideCorridor(
+        const Obstacle& obstacle, const Vec3& start, const Vec3& end,
+        double hit, double errorM, bool legacy) const;
+    [[nodiscard]] bool obstructs(
+        const Obstacle& obstacle, const Vec3& start, const Vec3& end,
+        double errorM, bool legacy) const;
     [[nodiscard]] bool partitionBehind(
         const Obstacle& first, const Vec3& eye, double error,
         const Aabb& zone, bool legacy) const;
     std::map<std::string, OccupancyToken> occupancyTokens_;
+    std::unordered_map<std::string, std::vector<std::string>> tokensByTrack_;
     std::set<std::string> uncertainSections_;
     std::size_t nextTrackId_{1};
     std::size_t nextOccupancyTokenId_{1};
@@ -223,7 +263,25 @@ private:
         const Zone& zone, const Track& track, ZoneSight& sight) const;
     [[nodiscard]] RayResult traceSight(
         const Vec3& start, const Vec3& end, double errorM,
+        bool legacy) const;
+    [[nodiscard]] RayResult traceSightCandidates(
+        const Vec3& start, const Vec3& end, double errorM,
+        bool legacy, std::span<const std::size_t> candidates) const;
+    // Returns the first obstacle that rules a clear view out, or nullptr if clear.
+    [[nodiscard]] const Obstacle* findObstruction(
+        const Vec3& start, const Vec3& end, double errorM,
         bool legacy, const Obstacle* ignored = nullptr) const;
+    [[nodiscard]] const Obstacle* findObstructionCandidates(
+        const Vec3& start, const Vec3& end, double errorM,
+        bool legacy, std::span<const std::size_t> candidates,
+        const Obstacle* ignored = nullptr) const;
+    // Equivalent to a trace without a blocker or uncertainty, but stops at the
+    // first obstacle that rules a clear view out.
+    [[nodiscard]] bool clearSight(
+        const Vec3& start, const Vec3& end, double errorM,
+        bool legacy, const Obstacle* ignored = nullptr) const;
+    void indexTokenTrack(const OccupancyToken& token);
+    void unindexTokenTrack(const OccupancyToken& token);
     [[nodiscard]] bool withinGaze(const Track& track, const Vec3& target) const;
     [[nodiscard]] std::map<std::string, SectionOccupancy> applyFrame(
         Millis timeMs, const std::vector<Observation>& observations,

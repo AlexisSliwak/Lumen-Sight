@@ -1,8 +1,10 @@
 import {createHash} from 'node:crypto';
 import {createReadStream} from 'node:fs';
 import {availableParallelism} from 'node:os';
-import type {InferenceSession, Tensor} from 'onnxruntime-node';
+import type {Tensor} from 'onnxruntime-node';
 import type {PoseDetection, PoseKeypoint, RawVideoFrame} from '../types.js';
+import {InputPool} from './input-pool.js';
+import {OnnxSession, type ExecutionProvider} from './onnx-providers.js';
 
 export const RTMO_INPUT_EXTENT = 640;
 export const RTMO_SCORE_THRESHOLD = 0.05;
@@ -15,25 +17,7 @@ export interface RtmoOptions {
   readonly modelPath: string;
   readonly expectedSha256: string;
   readonly inputName?: string;
-}
-
-interface InputPool {
-  readonly idle: Float32Array[];
-  trimPending: boolean;
-}
-
-function releaseInput(pool: InputPool, input: Float32Array): void {
-  input.fill(0);
-  // Keep at most 9.375 MiB idle per session. Overflow runs never wait for a slot.
-  if (pool.idle.length >= 2) return;
-  pool.idle.push(input);
-  if (pool.trimPending) return;
-  // One fixed sweep also releases surplus buffers while another camera stays busy.
-  pool.trimPending = true;
-  setTimeout(() => {
-    pool.idle.length = 0;
-    pool.trimPending = false;
-  }, 30_000).unref();
+  readonly providers?: readonly ExecutionProvider[];
 }
 
 export async function sha256File(path: string): Promise<string> {
@@ -57,13 +41,13 @@ export async function verifyModel(
 }
 
 export class RtmoInference implements PoseInference {
-  readonly #session: InferenceSession;
+  readonly #session: OnnxSession;
   readonly #inputName: string;
   readonly #tensorFactory: typeof Tensor;
-  readonly #inputs: InputPool = {idle: [], trimPending: false};
+  readonly #inputs = new InputPool(RTMO_INPUT_EXTENT * RTMO_INPUT_EXTENT * 3);
 
   private constructor(
-    session: InferenceSession,
+    session: OnnxSession,
     tensorFactory: typeof Tensor,
     inputName: string,
   ) {
@@ -75,15 +59,29 @@ export class RtmoInference implements PoseInference {
   static async create(options: RtmoOptions): Promise<RtmoInference> {
     await verifyModel(options.modelPath, options.expectedSha256);
     const runtime = await import('onnxruntime-node');
-    const session = await runtime.InferenceSession.create(options.modelPath, {
-      executionProviders: ['cpu'],
+    const session = await OnnxSession.create(runtime, options.modelPath, {
       graphOptimizationLevel: 'all',
       // A host-sized pool can starve the decoder and control loop under a CPU quota.
       intraOpNumThreads: Math.min(4, availableParallelism()),
-    });
+      interOpNumThreads: 1,
+    }, options.providers);
     const inputName = options.inputName ?? session.inputNames[0];
     if (!inputName) throw new Error('RTMO model exposes no input tensor.');
     return new RtmoInference(session, runtime.Tensor, inputName);
+  }
+
+  /** Run once before cameras start, so GPU compilation cannot delay a live frame. */
+  async warmUp(): Promise<void> {
+    const input = this.#inputs.acquire();
+    try {
+      await this.#session.warmUp({[this.#inputName]: this.#tensor(input)});
+    } finally {
+      this.#inputs.release(input);
+    }
+  }
+
+  #tensor(input: Float32Array): Tensor {
+    return new this.#tensorFactory('float32', input, [1, 3, RTMO_INPUT_EXTENT, RTMO_INPUT_EXTENT]);
   }
 
   async infer(frame: RawVideoFrame): Promise<readonly PoseDetection[]> {
@@ -94,20 +92,15 @@ export class RtmoInference implements PoseInference {
       throw new Error('RTMO inference requires one 640x640 RGB frame.');
     }
     checkRgbLength(frame.rgb, frame.width, frame.height);
-    const input = this.#inputs.idle.pop() ?? new Float32Array(frame.rgb.length);
+    const input = this.#inputs.acquire();
     try {
       writeRtmoInput(frame.rgb, input);
-      const tensor = new this.#tensorFactory(
-        'float32',
-        input,
-        [1, 3, frame.height, frame.width],
-      );
-      const outputs = await this.#session.run({[this.#inputName]: tensor});
+      const outputs = await this.#session.run({[this.#inputName]: this.#tensor(input)});
       return decodeRtmoOutputs(
         outputs as unknown as Readonly<Record<string, TensorLike>>,
       );
     } finally {
-      releaseInput(this.#inputs, input);
+      this.#inputs.release(input);
     }
   }
 }
@@ -136,11 +129,29 @@ function checkRgbLength(rgb: Uint8Array, width: number, height: number): void {
 
 function writeRtmoInput(rgb: Uint8Array, result: Float32Array): void {
   const pixels = result.length / 3;
-  for (let pixel = 0; pixel < pixels; pixel += 1) {
-    const source = pixel * 3;
-    result[pixel] = rgb[source + 2] ?? 0;
-    result[pixels + pixel] = rgb[source + 1] ?? 0;
-    result[pixels * 2 + pixel] = rgb[source] ?? 0;
+  const plane1 = pixels;
+  const plane2 = pixels * 2;
+  const limit4 = pixels - (pixels & 3);
+  let pixel = 0;
+  let source = 0;
+  for (; pixel < limit4; pixel += 4, source += 12) {
+    result[pixel] = rgb[source + 2]!;
+    result[plane1 + pixel] = rgb[source + 1]!;
+    result[plane2 + pixel] = rgb[source]!;
+    result[pixel + 1] = rgb[source + 5]!;
+    result[plane1 + pixel + 1] = rgb[source + 4]!;
+    result[plane2 + pixel + 1] = rgb[source + 3]!;
+    result[pixel + 2] = rgb[source + 8]!;
+    result[plane1 + pixel + 2] = rgb[source + 7]!;
+    result[plane2 + pixel + 2] = rgb[source + 6]!;
+    result[pixel + 3] = rgb[source + 11]!;
+    result[plane1 + pixel + 3] = rgb[source + 10]!;
+    result[plane2 + pixel + 3] = rgb[source + 9]!;
+  }
+  for (; pixel < pixels; pixel += 1, source += 3) {
+    result[pixel] = rgb[source + 2]!;
+    result[plane1 + pixel] = rgb[source + 1]!;
+    result[plane2 + pixel] = rgb[source]!;
   }
 }
 

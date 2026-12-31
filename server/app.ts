@@ -72,9 +72,15 @@ import {
   verifyTotp,
 } from './security.js';
 import {
+  appendAudit,
+  appendEdgeCommand,
+  appendReceipt,
   ControlRepository,
   edgeCommandPayloadDigest,
+  findEdgeCommand,
   findEdgeReceipt,
+  findReceipt,
+  hasPendingEdgeCommand,
   type EdgeCommandRecord,
   type IdempotencyRecord,
   MemoryEventBus,
@@ -82,6 +88,7 @@ import {
   MemorySnapshotStore,
   MemoryStatePersistence,
   PostgresStatePersistence,
+  readOnlyCollection,
   RedisEventBus,
   RedisRateLimiter,
   S3SnapshotStore,
@@ -110,6 +117,7 @@ import {
 const API_PREFIX = '/api/v2';
 const EVENT_HISTORY_LIMIT = 2_048;
 const IDEMPOTENCY_HISTORY_LIMIT = 10_000;
+const AUDIT_HISTORY_LIMIT = 100_000;
 
 class HttpError extends Error {
   readonly statusCode: number;
@@ -344,7 +352,10 @@ function actorForToken(
   if (!claims) {
     throw new HttpError(401, 'unauthorized', 'Authentication is required.');
   }
-  const session = sessionCandidates(state.refreshSessions, claims.sessionId).find(
+  const session = sessionCandidates(
+    readOnlyCollection(state, 'refreshSessions'),
+    claims.sessionId,
+  ).find(
     (candidate) =>
       candidate.id === claims.sessionId &&
       candidate.userId === claims.subject &&
@@ -353,7 +364,10 @@ function actorForToken(
   if (!session || new Date(session.expiresAt).getTime() <= Date.now()) {
     throw new HttpError(401, 'session_revoked', 'The session is no longer valid.');
   }
-  const user = userCandidates(state.users, claims.subject).find(candidate => candidate.id === claims.subject);
+  const user = userCandidates(
+    readOnlyCollection(state, 'users'),
+    claims.subject,
+  ).find(candidate => candidate.id === claims.subject);
   if (!user || user.disabled || !user.totpVerified) {
     throw new HttpError(401, 'account_disabled', 'The account is unavailable.');
   }
@@ -370,7 +384,10 @@ function requireHouseholdRole(
   householdId: string,
   minimum: HouseholdRole,
 ): HouseholdRole {
-  const membership = membershipCandidates(state.memberships, userId).find(
+  const membership = membershipCandidates(
+    readOnlyCollection(state, 'memberships'),
+    userId,
+  ).find(
     (candidate) =>
       candidate.userId === userId &&
       candidate.householdId === householdId,
@@ -389,7 +406,10 @@ function authorizedHome<Home extends Pick<HomeRecord, 'summary'>>(
 ): {home: Home; role: HouseholdRole} {
   const home = state.homes.find((candidate) => candidate.summary.id === homeId);
   if (!home) throw new HttpError(404, 'home_not_found', 'Home not found.');
-  const membership = membershipCandidates(state.memberships, userId).find(
+  const membership = membershipCandidates(
+    readOnlyCollection(state, 'memberships'),
+    userId,
+  ).find(
     (candidate) =>
       candidate.userId === userId &&
       candidate.householdId === home.summary.householdId,
@@ -973,14 +993,10 @@ function enqueueEdgeCommand(
   payload: unknown,
   idempotencyKey: string = randomUUID(),
   expectedConfigRevision = home.summary.configRevision,
-  insertAt = state.edgeCommands.length,
+  insertAt?: number,
 ): void {
   if (!home.edge.id) return;
-  const existing = state.edgeCommands.find(
-      (candidate) =>
-        candidate.edgeId === home.edge.id &&
-        candidate.idempotencyKey === idempotencyKey,
-    );
+  const existing = findEdgeCommand(state, home.edge.id, idempotencyKey);
   if (existing) {
     if (existing.homeId !== home.summary.id ||
         existing.command.action !== action ||
@@ -993,9 +1009,25 @@ function enqueueEdgeCommand(
     return;
   }
   const createdAt = new Date().toISOString();
+  const nextCommand: EdgeCommandRecord = {
+    edgeId: home.edge.id,
+    homeId: home.summary.id,
+    idempotencyKey,
+    expectedConfigRevision,
+    command: {action, payload: redactSecrets(payload)},
+    ...(action === 'light.mode' ? {dispatchStarted: false} : {}),
+    createdAt,
+    completedAt: null,
+    result: null,
+  };
+  if (insertAt === undefined && (action !== 'light.mode' || !hasPendingEdgeCommand(state, home.edge.id, home.summary.id))) {
+    appendEdgeCommand(state, nextCommand);
+    return;
+  }
+  const position = insertAt ?? state.edgeCommands.length;
   if (action === 'light.mode') {
     const lightId = recordValue(payload)?.lightId;
-    for (let i = insertAt - 1; i >= 0; --i) {
+    for (let i = position - 1; i >= 0; --i) {
       const prior = state.edgeCommands[i];
       if (!prior || prior.edgeId !== home.edge.id || prior.homeId !== home.summary.id) continue;
       if (prior.expectedConfigRevision !== expectedConfigRevision || prior.command.action === 'home.sync') break;
@@ -1009,17 +1041,8 @@ function enqueueEdgeCommand(
       break;
     }
   }
-  state.edgeCommands.splice(insertAt, 0, {
-    edgeId: home.edge.id,
-    homeId: home.summary.id,
-    idempotencyKey,
-    expectedConfigRevision,
-    command: {action, payload: redactSecrets(payload)},
-    ...(action === 'light.mode' ? {dispatchStarted: false} : {}),
-    createdAt,
-    completedAt: null,
-    result: null,
-  });
+  if (insertAt === undefined) state.edgeCommands.push(nextCommand);
+  else state.edgeCommands.splice(position, 0, nextCommand);
 }
 
 /** Remove superseded mode changes, including the lifecycle embedded in full syncs. */
@@ -1213,8 +1236,7 @@ function audit(
     occurredAt: new Date().toISOString(),
     metadata: redactSecrets(metadata),
   };
-  state.audit.push(record);
-  if (state.audit.length > 100_000) state.audit.splice(0, 1_000);
+  appendAudit(state, record, AUDIT_HISTORY_LIMIT);
 }
 
 function enrollmentDetails(email: string) {
@@ -1369,8 +1391,7 @@ async function idempotentMutation<T, Authorization>(
     const replay = repository.project(homeId, (state) => {
       const actor = actorFor(request, state, signingSecret);
       authorize(state, actor);
-      const existing = state.idempotency.find((candidate) =>
-        candidate.userId === actor.userId && candidate.scope === scope && candidate.key === key);
+      const existing = findReceipt(state, actor.userId, scope, key);
       if (existing && existing.requestHash !== requestHash) {
         throw new HttpError(409, 'idempotency_conflict',
           'This idempotency key was used with a different request.');
@@ -1387,12 +1408,7 @@ async function idempotentMutation<T, Authorization>(
   return repository.mutateCommand(homeId, async (state) => {
     const actor = actorFor(request, state, signingSecret);
     const authorization = authorize(state, actor);
-    const existing = state.idempotency.find(
-      (candidate) =>
-        candidate.userId === actor.userId &&
-        candidate.scope === scope &&
-        candidate.key === key,
-    );
+    const existing = findReceipt(state, actor.userId, scope, key);
     if (existing) {
       if (existing.requestHash !== requestHash) {
         throw new HttpError(
@@ -1412,7 +1428,7 @@ async function idempotentMutation<T, Authorization>(
       };
     }
     const result = await operation(state, actor, authorization);
-    state.idempotency.push({
+    appendReceipt(state, {
       userId: actor.userId,
       scope,
       key,
@@ -1421,10 +1437,7 @@ async function idempotentMutation<T, Authorization>(
       response: sealIdempotencyResponse(result.data, signingSecret),
       ...(result.event ? {event: result.event} : {}),
       createdAt: new Date().toISOString(),
-    });
-    if (state.idempotency.length > IDEMPOTENCY_HISTORY_LIMIT) {
-      state.idempotency.splice(0, 1_000);
-    }
+    }, IDEMPOTENCY_HISTORY_LIMIT);
     return {...result, replayed: false};
   });
 }
@@ -1442,10 +1455,11 @@ async function idempotentEdgeMutation<T>(
     readonly requireActiveLease?: boolean;
     readonly prepare?: () => Promise<void>;
     readonly receipt?: 'publication' | 'heartbeat';
+    readonly requestHash?: string;
   } = {},
 ): Promise<MutationOutcome<T> & {readonly replayed: boolean}> {
   const key = requireIdempotencyKey(request);
-  const requestHash = sha256(JSON.stringify(request.body ?? null));
+  const requestHash = options.requestHash ?? sha256(JSON.stringify(request.body ?? null));
   const current = edgeHomeFor(request, repository.edgeAccess(edgeId), edgeId);
   if (options.requireActiveLease !== false) requireActiveEdgeLease(current, edgeId);
   const replay = repository.edgeReceipt(edgeId, scope, key);
@@ -1502,10 +1516,7 @@ async function idempotentEdgeMutation<T>(
       }
     }
     if (options.receipt !== 'heartbeat') {
-      state.idempotency.push(receipt);
-      if (state.idempotency.length > IDEMPOTENCY_HISTORY_LIMIT) {
-        state.idempotency.splice(0, 1_000);
-      }
+      appendReceipt(state, receipt, IDEMPOTENCY_HISTORY_LIMIT);
     }
     return {...result, replayed: false};
   });
@@ -3094,7 +3105,7 @@ export async function createControlPlane(
     select: (home: RuntimeHomeRecord, role: HouseholdRole, sessionId: string) => T,
   ): T {
     const homeId = pathId(request, 'homeId');
-    return repository.project(homeId, state => {
+    return repository.projectReadOnly(homeId, state => {
       const {userId, sessionId} = actorFor(request, state, config.signingSecret);
       const {home, role} = authorizedHome(state, userId, homeId, 'viewer');
       return select(home, role, sessionId);
@@ -3371,12 +3382,7 @@ export async function createControlPlane(
       readonly leaseSeconds: number;
     }>>(undefined, (state) => {
       const requestHash = sha256(JSON.stringify(body));
-      const existing = state.idempotency.find(
-        (record) =>
-          record.userId === 'edge-claim' &&
-          record.scope === 'edges.claim' &&
-          record.key === key,
-      );
+      const existing = findReceipt(state, 'edge-claim', 'edges.claim', key);
       if (existing) {
         if (existing.requestHash !== requestHash) {
           throw new HttpError(409, 'idempotency_conflict', 'Key reuse conflict.');
@@ -3469,7 +3475,7 @@ export async function createControlPlane(
         edgeCredential,
         leaseSeconds: 60,
       };
-      state.idempotency.push({
+      appendReceipt(state, {
         userId: 'edge-claim',
         scope: 'edges.claim',
         key,
@@ -4434,6 +4440,15 @@ export async function createControlPlane(
           'World snapshot size is invalid.',
         );
       }
+      // Stream-hash request fields without materializing an 86 MB JSON.stringify copy.
+      const bodyHash = createHash('sha256');
+      for (const field of Object.keys(body)) {
+        bodyHash.update(JSON.stringify(field));
+        bodyHash.update(':');
+        bodyHash.update(field === 'contentBase64' ? encoded : (JSON.stringify(body[field] ?? null) ?? 'null'));
+        bodyHash.update('\0');
+      }
+      const worldUploadRequestHash = bodyHash.digest('hex');
       let prepared: {digest: string; worldConfiguration: AuthoredWorldConfiguration | null} | undefined;
       const result = await idempotentEdgeMutation(
         request,
@@ -4506,7 +4521,7 @@ export async function createControlPlane(
             event: changed.event,
           };
         },
-        {receipt: 'publication', prepare: async () => {
+        {receipt: 'publication', requestHash: worldUploadRequestHash, prepare: async () => {
           // Reject invalid/stale revisions before storage work; mutation repeats
           // the revision check after the upload alongside the current lease.
           const expected = body.expectedWorldRevision;
@@ -4660,7 +4675,7 @@ export async function createControlPlane(
               sendSocketPayload(socket, update.payload, {binary: true});
               streamSequence = update.sequence;
             });
-          })
+          }, homeId)
           .then((stop) => {
             if (closed) return stop();
             else unsubscribe = stop;
@@ -4749,14 +4764,14 @@ export async function createControlPlane(
                 if (closed || socket.readyState !== socket.OPEN) return;
                 await repository.refresh();
                 if (closed || socket.readyState !== socket.OPEN) return;
-                repository.project(homeId, state => {
+                repository.projectReadOnly(homeId, state => {
                   const actor = actorForToken(accessToken, state, config.signingSecret);
                   requireHomeRole(state, actor.userId, homeId, 'viewer');
                 });
                 sendSocketPayload(socket, JSON.stringify(toWire(event)));
               });
             }
-          });
+          }, homeId);
           if (closed) await stop();
           else unsubscribe = stop;
           scheduleSocketReconnect(socket);

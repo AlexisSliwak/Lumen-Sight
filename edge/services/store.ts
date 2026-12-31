@@ -119,6 +119,13 @@ function prepareRuntimeStatements(db: DatabaseSync) {
     `),
     version: db.prepare(
       'SELECT total_changes() AS writes, data_version AS external FROM pragma_data_version'),
+    dataVersion: db.prepare('PRAGMA data_version'),
+    commandResult: db.prepare('SELECT result FROM command_ledger WHERE idempotency_key=?'),
+    metadataValue: db.prepare('SELECT value FROM edge_metadata WHERE key=?'),
+    mobileSessionHome: db.prepare(`
+      SELECT home_id FROM mobile_sessions
+      WHERE token_hash=? AND revoked_at IS NULL AND expires_at>?
+    `),
     checkpoint: db.prepare(`
       INSERT INTO core_checkpoints(home_id, body, saved_at_unix_ms)
       VALUES (?, ?, ?)
@@ -144,6 +151,20 @@ function prepareRuntimeStatements(db: DatabaseSync) {
       WHERE home_id=? AND sequence<=? AND ${runtimeOutboxPredicate}
     `),
     acknowledge: db.prepare('DELETE FROM outbox WHERE id=?'),
+    pending: db.prepare(`
+      SELECT id, home_id, sequence, kind, payload, created_at
+      FROM outbox ORDER BY id LIMIT ?
+    `),
+    calibration: db.prepare('SELECT body FROM calibrations WHERE home_id=? AND camera_id=?'),
+    ownsAuthority: db.prepare(`
+      SELECT 1 FROM edge_metadata WHERE key='authority_owner' AND value=?
+      AND NOT EXISTS (SELECT 1 FROM edge_metadata WHERE key='released_edge')
+    `),
+    activeLease: db.prepare("SELECT value FROM edge_metadata WHERE key='active_lease'"),
+    fence: db.prepare(`
+      INSERT INTO edge_metadata(key, value) VALUES ('durability_fence', '1')
+      ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER) + 1
+    `),
   };
 }
 
@@ -159,13 +180,26 @@ export class EdgeStore {
   #cache: WorldCacheMaintenance | undefined;
   #maintenance: Promise<void> = Promise.resolve();
   #transactionDepth = 0;
+  #fencePending = false;
   #authorityGeneration = 0;
+  #lastExternalVersion = -1;
+  readonly #homeCache = new Map<string, EdgeHome | undefined>();
+  readonly #cameraCache = new Map<string, EdgeCamera | undefined>();
+  readonly #calibrationCache = new Map<string, CameraCalibration | undefined>();
 
   constructor(path: string) {
     const absolute = resolve(path);
     mkdirSync(dirname(absolute), {recursive: true, mode: 0o700});
     this.#database = new DatabaseSync(absolute);
-    this.#database.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
+    // WAL commits survive a process crash without waiting for the disk on
+    // every controller tick. A power cut can still drop the newest commits,
+    // so authority, pairing and command records also use flushDurable().
+    this.#database.exec(`
+      PRAGMA busy_timeout=5000;
+      PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=NORMAL;
+      PRAGMA foreign_keys=ON;
+    `);
     this.#migrate();
     this.#runtime = prepareRuntimeStatements(this.#database);
     this.transaction(() => {
@@ -177,6 +211,27 @@ export class EdgeStore {
     this.#database.close();
   }
 
+  /**
+   * Sync this commit and every earlier one to disk before reporting success.
+   * Inside a transaction the sync follows the outermost commit. Never use this
+   * for frame updates: each call waits for the disk.
+   */
+  flushDurable(): void {
+    if (this.#transactionDepth > 0) {
+      this.#fencePending = true;
+      return;
+    }
+    this.#fencePending = false;
+    // A FULL commit syncs the whole WAL. A passive checkpoint is slower and
+    // can skip the newest frames while another connection is reading.
+    this.#database.exec('PRAGMA synchronous=FULL');
+    try {
+      this.#runtime.fence.run();
+    } finally {
+      this.#database.exec('PRAGMA synchronous=NORMAL');
+    }
+  }
+
   manageWorldCache(cache: WorldCacheMaintenance): void {
     this.#cache = cache;
   }
@@ -186,6 +241,8 @@ export class EdgeStore {
     const cache = this.#cache;
     if (!cache?.prune || this.#worldOperations.size) return;
     this.#maintenance = this.#maintenance.then(async () => {
+      // A power cut must not restore a digest whose files were already pruned.
+      this.flushDurable();
       const installed = new Set(this.#database.prepare(`
         SELECT value FROM edge_metadata WHERE key GLOB 'world_digest:*' OR key GLOB 'world_previous:*'
       `).all().map(row => text(row.value).toLowerCase()));
@@ -367,18 +424,51 @@ export class EdgeStore {
   }
 
   transaction<T>(callback: () => T): T {
+    const result = this.#runTransaction(callback);
+    if (this.#transactionDepth === 0 && this.#fencePending) this.flushDurable();
+    return result;
+  }
+
+  #syncReadCache(): void {
+    // Inside an active BEGIN IMMEDIATE transaction no external writer can commit.
+    if (this.#transactionDepth > 0) return;
+    const row = this.#runtime.dataVersion.get();
+    const external = typeof row?.data_version === 'number' ? row.data_version : -1;
+    if (external !== this.#lastExternalVersion) {
+      this.#clearReadCaches();
+      this.#lastExternalVersion = external;
+    }
+  }
+
+  #clearReadCaches(): void {
+    this.#homeCache.clear();
+    this.#cameraCache.clear();
+    this.#calibrationCache.clear();
+  }
+
+  #runTransaction<T>(callback: () => T): T {
     const outermost = this.#transactionDepth === 0;
     const savepoint = `edge_transaction_${this.#transactionDepth}`;
     this.#database.exec(outermost ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${savepoint}`);
+    if (outermost) {
+      const row = this.#runtime.dataVersion.get();
+      const external = typeof row?.data_version === 'number' ? row.data_version : -1;
+      if (external !== this.#lastExternalVersion) {
+        this.#clearReadCaches();
+        this.#lastExternalVersion = external;
+      }
+    }
     this.#transactionDepth += 1;
     try {
       const result = callback();
       this.#database.exec(outermost ? 'COMMIT' : `RELEASE SAVEPOINT ${savepoint}`);
       return result;
     } catch (error) {
+      if (outermost) this.#fencePending = false;
       this.#database.exec(outermost
         ? 'ROLLBACK'
         : `ROLLBACK TO SAVEPOINT ${savepoint}; RELEASE SAVEPOINT ${savepoint}`);
+      this.#clearReadCaches();
       throw error;
     } finally {
       this.#transactionDepth -= 1;
@@ -417,6 +507,7 @@ export class EdgeStore {
       home.configRevision,
       home.eventSequence,
     );
+    this.#homeCache.delete(home.id);
   }
 
   listHomes(): EdgeHome[] {
@@ -431,8 +522,13 @@ export class EdgeStore {
   }
 
   home(homeId: string): EdgeHome | undefined {
+    this.#syncReadCache();
+    if (this.#homeCache.has(homeId)) {
+      const cached = this.#homeCache.get(homeId);
+      return cached ? {...cached} : undefined;
+    }
     const row = this.#runtime.home.get(homeId);
-    return row
+    const result: EdgeHome | undefined = row
       ? {
           id: text(row.id),
           name: text(row.name),
@@ -442,10 +538,13 @@ export class EdgeStore {
           eventSequence: integer(row.event_sequence),
         }
       : undefined;
+    this.#homeCache.set(homeId, result);
+    return result ? {...result} : undefined;
   }
 
   upsertCamera(camera: EdgeCamera): void {
     this.#upsertJson('cameras', camera.homeId, camera.id, camera);
+    this.#cameraCache.set(`${camera.homeId}\0${camera.id}`, {...camera});
   }
 
   cameras(homeId: string): EdgeCamera[] {
@@ -453,7 +552,15 @@ export class EdgeStore {
   }
 
   camera(homeId: string, cameraId: string): EdgeCamera | undefined {
-    return this.#jsonRow<EdgeCamera>('cameras', homeId, cameraId);
+    this.#syncReadCache();
+    const key = `${homeId}\0${cameraId}`;
+    if (this.#cameraCache.has(key)) {
+      const cached = this.#cameraCache.get(key);
+      return cached ? {...cached} : undefined;
+    }
+    const result = this.#jsonRow<EdgeCamera>('cameras', homeId, cameraId);
+    this.#cameraCache.set(key, result);
+    return result ? {...result} : undefined;
   }
 
   removeCamera(homeId: string, cameraId: string): void {
@@ -465,6 +572,9 @@ export class EdgeStore {
         'DELETE FROM cameras WHERE home_id=? AND id=?',
       ).run(homeId, cameraId);
     });
+    const key = `${homeId}\0${cameraId}`;
+    this.#cameraCache.delete(key);
+    this.#calibrationCache.delete(key);
   }
 
   upsertCalibration(
@@ -476,15 +586,19 @@ export class EdgeStore {
       INSERT INTO calibrations(home_id, camera_id, body) VALUES (?, ?, ?)
       ON CONFLICT(home_id, camera_id) DO UPDATE SET body=excluded.body
     `).run(homeId, cameraId, JSON.stringify(calibration));
+    this.#calibrationCache.delete(`${homeId}\0${cameraId}`);
   }
 
   calibration(homeId: string, cameraId: string): CameraCalibration | undefined {
-    const row = this.#database.prepare(`
-      SELECT body FROM calibrations WHERE home_id=? AND camera_id=?
-    `).get(homeId, cameraId);
-    return row
-      ? JSON.parse(text(row.body)) as CameraCalibration
-      : undefined;
+    this.#syncReadCache();
+    const key = `${homeId}\0${cameraId}`;
+    if (this.#calibrationCache.has(key)) {
+      return this.#calibrationCache.get(key);
+    }
+    const row = this.#runtime.calibration.get(homeId, cameraId);
+    const result = row ? Object.freeze(JSON.parse(text(row.body)) as CameraCalibration) : undefined;
+    this.#calibrationCache.set(key, result);
+    return result;
   }
 
   saveCoreCheckpoint(
@@ -605,6 +719,7 @@ export class EdgeStore {
       if (!row) throw new Error(`Unknown home: ${homeId}`);
       this.#outboxWrites += 1;
       const sequence = integer(row.event_sequence);
+      this.#homeCache.delete(homeId);
       const payload = JSON.stringify(value);
       const inserted = this.#runtime.append.run(homeId, sequence, kind, payload, now);
       if (Number(inserted.changes) !== 1) throw new Error('Outbox event was not persisted.');
@@ -622,10 +737,7 @@ export class EdgeStore {
   }
 
   pendingEvents(limit = 256): OutboxEvent[] {
-    return this.#database.prepare(`
-      SELECT id, home_id, sequence, kind, payload, created_at
-      FROM outbox ORDER BY id LIMIT ?
-    `).all(limit).map((row) => ({
+    return this.#runtime.pending.all(limit).map((row) => ({
       id: integer(row.id),
       homeId: text(row.home_id),
       sequence: integer(row.sequence),
@@ -653,9 +765,7 @@ export class EdgeStore {
   }
 
   commandResult(idempotencyKey: string): string | undefined {
-    const row = this.#database.prepare(
-      'SELECT result FROM command_ledger WHERE idempotency_key=?',
-    ).get(idempotencyKey);
+    const row = this.#runtime.commandResult.get(idempotencyKey);
     return row ? text(row.result) : undefined;
   }
 
@@ -723,6 +833,7 @@ export class EdgeStore {
       VALUES (?, ?, ?, ?)
       ON CONFLICT(idempotency_key) DO NOTHING
     `).run(idempotencyKey, homeId, now, JSON.stringify(result));
+    this.flushDurable();
   }
 
   /** In-flight operations cannot survive a lease handoff or runtime stop. */
@@ -735,7 +846,7 @@ export class EdgeStore {
   }
 
   localPauseRevision(homeId: string): number | undefined {
-    const row = this.#database.prepare('SELECT value FROM edge_metadata WHERE key=?').get(`local_pause:${homeId}`);
+    const row = this.#runtime.metadataValue.get(`local_pause:${homeId}`);
     return row ? integer(row.value) : undefined;
   }
 
@@ -780,10 +891,7 @@ export class EdgeStore {
   }
 
   ownsAuthority(edgeId: string): boolean {
-    return this.#database.prepare(`
-      SELECT 1 FROM edge_metadata WHERE key='authority_owner' AND value=?
-      AND NOT EXISTS (SELECT 1 FROM edge_metadata WHERE key='released_edge')
-    `).get(edgeId) !== undefined;
+    return this.#runtime.ownsAuthority.get(edgeId) !== undefined;
   }
 
   releasedEdgeId(): string | undefined {
@@ -800,6 +908,7 @@ export class EdgeStore {
         ON CONFLICT(key) DO UPDATE SET value=excluded.value
       `).run(edgeId);
       this.setActiveLease(false);
+      this.flushDurable();
     });
     this.invalidateAuthority();
   }
@@ -822,9 +931,12 @@ export class EdgeStore {
     ).run(homeId);
     if (!released && (!owner || text(owner.value) === edgeId)) {
       this.bindAuthority(edgeId);
+      if (!property || !owner) this.flushDurable();
       return [];
     }
     const detached = this.transaction(() => {
+      // The caller deletes detached credentials once this returns.
+      this.flushDurable();
       this.setActiveLease(false);
       this.#database.prepare(`
         INSERT INTO edge_metadata(key, value) VALUES ('authority_owner', ?)
@@ -844,6 +956,7 @@ export class EdgeStore {
         'core_checkpoints', 'occupancy', 'zones', 'mobile_sessions', 'mobile_pairings']) {
         this.#database.prepare(`DELETE FROM ${table} WHERE home_id=?`).run(homeId);
       }
+      this.#clearReadCaches();
       return secrets;
     });
     this.invalidateAuthority();
@@ -852,9 +965,7 @@ export class EdgeStore {
 
   activeLease(expectedGeneration = this.#authorityGeneration): boolean {
     if (expectedGeneration !== this.#authorityGeneration) return false;
-    const row = this.#database.prepare(
-      `SELECT value FROM edge_metadata WHERE key='active_lease'`,
-    ).get();
+    const row = this.#runtime.activeLease.get();
     return row ? text(row.value) === 'true' : false;
   }
 
@@ -869,16 +980,12 @@ export class EdgeStore {
   }
 
   worldDigest(homeId: string): string | undefined {
-    const row = this.#database.prepare(
-      'SELECT value FROM edge_metadata WHERE key=?',
-    ).get(`world_digest:${homeId}`);
+    const row = this.#runtime.metadataValue.get(`world_digest:${homeId}`);
     return row ? text(row.value) : undefined;
   }
 
   previousWorldDigest(homeId: string): string | undefined {
-    const row = this.#database.prepare(
-      'SELECT value FROM edge_metadata WHERE key=?',
-    ).get(`world_previous:${homeId}`);
+    const row = this.#runtime.metadataValue.get(`world_previous:${homeId}`);
     return row ? text(row.value) : undefined;
   }
 
@@ -947,6 +1054,7 @@ export class EdgeStore {
       WHERE home_id=? AND world_revision=?
     `).get(value.homeId, value.worldRevision);
     if (!row) throw new Error('World commit could not be queued.');
+    this.flushDurable();
     return pendingWorldCommit(row);
   }
 
@@ -1091,15 +1199,13 @@ export class EdgeStore {
         options.now,
         options.expiresAt,
       );
+      this.flushDurable();
       return mobilePairing({...row, consumed_at: options.now});
     });
   }
 
   mobileSessionHome(tokenHash: string, now = Date.now()): string | undefined {
-    const row = this.#database.prepare(`
-      SELECT home_id FROM mobile_sessions
-      WHERE token_hash=? AND revoked_at IS NULL AND expires_at>?
-    `).get(tokenHash, now);
+    const row = this.#runtime.mobileSessionHome.get(tokenHash, now);
     return row ? text(row.home_id) : undefined;
   }
 
@@ -1129,6 +1235,7 @@ export class EdgeStore {
           UPDATE mobile_sessions SET revoked_at=?
           WHERE home_id=? AND id=? AND revoked_at IS NULL
         `).run(now, homeId, sessionId);
+        this.flushDurable();
       }
       return mobileSession({...row, revoked_at: row.revoked_at ?? now});
     });
@@ -1139,6 +1246,7 @@ export class EdgeStore {
       UPDATE mobile_sessions SET revoked_at=?
       WHERE home_id=? AND revoked_at IS NULL
     `).run(now, homeId);
+    if (Number(result.changes) > 0) this.flushDurable();
     return Number(result.changes);
   }
 

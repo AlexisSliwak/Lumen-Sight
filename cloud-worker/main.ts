@@ -6,10 +6,12 @@ import {createReadStream} from 'node:fs';
 import {once} from 'node:events';
 import type {IncomingMessage, ServerResponse} from 'node:http';
 import {availableParallelism} from 'node:os';
-import {InferenceSession, Tensor} from 'onnxruntime-node';
+import * as onnx from 'onnxruntime-node';
 import {decryptFrame} from './frame-crypto.js';
 import {AdmissionError, WorkerAdmission} from './admission.js';
+import {InputPool} from './input-pool.js';
 import {workerListener} from './listener.js';
+import {OnnxSession} from './onnx-providers.js';
 import {createWorkerServer} from './server.js';
 import {
   decodeRtmoOutputs,
@@ -31,13 +33,15 @@ interface EncryptedFrame {
 }
 
 interface WorkerContext {
-  readonly session: InferenceSession;
+  readonly session: OnnxSession;
+  readonly inputs: InputPool;
   readonly inputName: string;
   readonly privateKey: ReturnType<typeof createPrivateKey>;
   readonly authorizationUrl: URL;
   readonly internalSecret: string;
   readonly maximumBody: number;
   readonly authorizationTimeout: number;
+  readonly ioAdmission: WorkerAdmission;
   readonly admission: WorkerAdmission;
 }
 
@@ -55,11 +59,11 @@ async function main(stop: AbortSignal): Promise<void> {
   if (privateKey.asymmetricKeyType !== 'x25519') {
     throw new Error('LUMEN_WORKER_X25519_PRIVATE_KEY must be an X25519 private key.');
   }
-  const session = await InferenceSession.create(modelPath, {
-    executionProviders: ['cpu'],
+  const session = await OnnxSession.create(onnx, modelPath, {
     graphOptimizationLevel: 'all',
     // Match the edge's bounded CPU pool for the same single-frame RTMO graph.
     intraOpNumThreads: Math.min(4, availableParallelism()),
+    interOpNumThreads: 1,
   });
   try {
     if (!stop.aborted) await serve(session, privateKey, stop);
@@ -69,12 +73,21 @@ async function main(stop: AbortSignal): Promise<void> {
 }
 
 async function serve(
-  session: InferenceSession,
+  session: OnnxSession,
   privateKey: ReturnType<typeof createPrivateKey>,
   stop: AbortSignal,
 ): Promise<void> {
   const inputName = session.inputNames[0];
   if (!inputName) throw new Error('RTMO model exposes no input tensor.');
+  const maxConcurrent = positiveInteger('LUMEN_WORKER_MAX_CONCURRENT', 2);
+  const maxRate = positiveInteger('LUMEN_WORKER_MAX_REQUESTS_PER_EDGE_MINUTE', 600);
+  const inputs = new InputPool(
+    RTMO_INPUT_EXTENT * RTMO_INPUT_EXTENT * 3,
+    Math.max(2, maxConcurrent),
+  );
+  // Compile a GPU graph before listening, so no request waits for it.
+  await session.warmUp({[inputName]: rtmoTensor(new Float32Array(RTMO_INPUT_EXTENT * RTMO_INPUT_EXTENT * 3))});
+  if (stop.aborted) return;
   const authorizationUrl = new URL(required('LUMEN_CONTROL_PLANE_AUTHORIZE_URL'));
   if (authorizationUrl.protocol !== 'https:' && process.env.NODE_ENV === 'production') {
     throw new Error('Inference authorization endpoint must use HTTPS in production.');
@@ -88,12 +101,16 @@ async function serve(
     'LUMEN_WORKER_AUTHORIZATION_TIMEOUT_MS',
     5_000,
   );
-  const admission = new WorkerAdmission(
-    positiveInteger('LUMEN_WORKER_MAX_CONCURRENT', 2),
-    positiveInteger('LUMEN_WORKER_MAX_REQUESTS_PER_EDGE_MINUTE', 600),
+  // Separate I/O + authorization admission from narrow ONNX compute slots so
+  // slow WAN uploads and auth round-trips never starve the inference engine.
+  const ioAdmission = new WorkerAdmission(
+    positiveInteger('LUMEN_WORKER_MAX_IO_CONCURRENT', Math.max(16, maxConcurrent * 8)),
+    maxRate,
   );
+  const admission = new WorkerAdmission(maxConcurrent, maxRate);
   const context: WorkerContext = {
-    session, inputName, privateKey, authorizationUrl, internalSecret, maximumBody, authorizationTimeout, admission,
+    session, inputs, inputName, privateKey, authorizationUrl, internalSecret, maximumBody,
+    authorizationTimeout, ioAdmission, admission,
   };
   const {server, close} = createWorkerServer((request, response, deadline) =>
     handle(request, response, context, deadline),
@@ -110,6 +127,10 @@ async function serve(
   await close();
 }
 
+function rtmoTensor(input: Float32Array): onnx.Tensor {
+  return new onnx.Tensor('float32', input, [1, 3, RTMO_INPUT_EXTENT, RTMO_INPUT_EXTENT]);
+}
+
 async function handle(
   request: IncomingMessage,
   response: ServerResponse,
@@ -117,18 +138,24 @@ async function handle(
   deadline: AbortSignal,
 ): Promise<void> {
   const {
-    session, inputName, privateKey, authorizationUrl, internalSecret, maximumBody, authorizationTimeout, admission,
+    session, inputs, inputName, privateKey, authorizationUrl, internalSecret, maximumBody,
+    authorizationTimeout, ioAdmission, admission,
   } = context;
   response.setHeader('content-type', 'application/json; charset=utf-8');
   response.setHeader('cache-control', 'no-store');
   response.setHeader('pragma', 'no-cache');
-  let release: (() => void) | undefined;
+  let releaseIo: (() => void) | undefined;
+  let releaseCompute: (() => void) | undefined;
   try {
     if (request.url === '/health/live') return send(response, 200, {status: 'ok'});
     if (request.method !== 'POST' || request.url !== '/api/v2/infer') {
       return send(response, 404, {error: 'not_found'});
     }
-    release = admission.acquire();
+    releaseIo = ioAdmission.acquire();
+    const declaredLength = Number(request.headers['content-length']);
+    if (Number.isFinite(declaredLength) && declaredLength > maximumBody) {
+      throw new Error('Encrypted frame exceeds the worker limit.');
+    }
     const edgeCredential = bearer(request);
     const edgeId = header(request, 'x-lumen-edge-id');
     const encodedBody = await body(request, maximumBody);
@@ -150,24 +177,16 @@ async function handle(
     );
     deadline.throwIfAborted();
     admission.chargeAuthorizedEdge(edgeId);
+    releaseCompute = admission.acquire();
     const rgb = decryptFrame(encrypted, privateKey);
     try {
       if (rgb.length !== encrypted.width * encrypted.height * 3) {
         throw new Error('Decrypted RGB frame size does not match dimensions.');
       }
-      const input = prepareRtmoInput(
-        rgb,
-        encrypted.width,
-        encrypted.height,
-      );
+      const input = inputs.acquire();
       try {
-        const outputs = await session.run({
-          [inputName]: new Tensor(
-            'float32',
-            input,
-            [1, 3, encrypted.height, encrypted.width],
-          ),
-        });
+        prepareRtmoInput(rgb, encrypted.width, encrypted.height, input);
+        const outputs = await session.run({[inputName]: rtmoTensor(input)});
         const detections = decodeRtmoOutputs(
           outputs,
         );
@@ -176,7 +195,7 @@ async function handle(
           frame_sequence: encrypted.frame_sequence, detections,
         });
       } finally {
-        input.fill(0);
+        inputs.release(input);
       }
     } finally {
       rgb.fill(0);
@@ -200,7 +219,8 @@ async function handle(
           : 'Inference failed.',
     });
   } finally {
-    release?.();
+    releaseCompute?.();
+    releaseIo?.();
   }
 }
 
@@ -266,13 +286,17 @@ async function body(request: IncomingMessage, maximum: number): Promise<Buffer> 
   let length = 0;
   try {
     for await (const chunk of request) {
-      const value = Buffer.from(chunk);
+      const value = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       length += value.length;
       if (length > maximum) {
         value.fill(0);
         throw new Error('Encrypted frame exceeds the worker limit.');
       }
       chunks.push(value);
+    }
+    if (chunks.length === 1) {
+      // Detach ownership from chunks so finally does not zero the returned buffer.
+      return chunks.pop()!;
     }
     return Buffer.concat(chunks, length);
   } finally {

@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -543,6 +544,114 @@ void testIndexedSightNearestHitParity() {
             }
         }
     }
+}
+
+void testSightDoesNotDependOnIndexing() {
+    std::uint32_t randomState = 0x51C3U;
+    const auto random = [&](double low, double high) {
+        randomState = randomState * 1664525U + 1013904223U;
+        return low + (high - low) * (randomState >> 8U) / 16777216.0;
+    };
+    const auto same = [](const lumen::ZoneSight& a, const lumen::ZoneSight& b) {
+        return a.state == b.state && a.policy == b.policy && a.origin == b.origin
+            && a.target == b.target && a.reflection == b.reflection && a.blockerId == b.blockerId;
+    };
+    std::map<lumen::SightState, int> states;
+    int reflections{};
+    int openings{};
+    for (int trial = 0; trial < 250; ++trial) {
+        auto world = eyeWorld();
+        world.zones.at("desk").bounds = {{6, 0.8, 4}, {7, 1.8, 6}};
+        const auto wall = [&](std::string id, const lumen::Aabb& bounds,
+                              lumen::Material material = lumen::Material::Solid) {
+            world.obstacles.emplace(id, lumen::Obstacle{
+                id, bounds, material, random(0, 1) < 0.2, random(0, 1) < 0.9});
+        };
+        // Walls with a narrow doorway between the person and the zone.
+        const double door = random(3.5, 6);
+        const double width = random(0.02, 0.8);
+        wall("wall-left", {{4, 0, 0}, {4.1, 3, door}});
+        wall("wall-right", {{4, 0, door + width}, {4.1, 3, 10}});
+        for (int i = 0; i < 6; ++i) {
+            const lumen::Vec3 low{random(2.5, 5.5), random(0, 1.6), random(2.5, 7)};
+            wall("part-" + std::to_string(i),
+                 {low, low + lumen::Vec3{random(0.01, 0.3), random(0.1, 1.5), random(0.05, 1.5)}});
+        }
+        if (trial % 2 == 0) {
+            wall("mirror", {{2, 0, 8}, {8, 3, 8.05}}, lumen::Material::Mirror);
+        }
+        // Extra obstacles that no ray can reach change every key, the shape of
+        // the search tree and the order in which it is visited.
+        auto padded = world;
+        for (int i = 0; i < 120; ++i) {
+            const std::string id = (i % 3 == 0 ? "a-" : i % 3 == 1 ? "part-0-" : "z-") + std::to_string(i);
+            const bool inside = i % 2 == 0;
+            const lumen::Vec3 low = inside
+                ? lumen::Vec3{random(2.5, 5.5), 0, random(2, 7)}
+                : lumen::Vec3{random(20, 90), random(-9, 9), random(-90, 90)};
+            padded.obstacles.emplace(id, lumen::Obstacle{
+                id, {low, low + lumen::Vec3{0.5, 2.5, 0.5}}, lumen::Material::Solid, false, !inside});
+        }
+
+        lumen::SpatialEngine engine(world);
+        auto source = std::make_unique<lumen::SpatialEngine>(std::move(padded));
+        lumen::SpatialEngine copied(*source);
+        lumen::SpatialEngine assigned(world);
+        assigned = *source;
+        source.reset();
+        const lumen::SpatialEngine* const variants[]{&copied, &assigned};
+        for (int frame = 0; frame < 6; ++frame) {
+            const lumen::Vec3 position{2, 0, random(3, 7)};
+            lumen::Observation person{"cam", "person", position, {}, 0.9, lumen::Posture::Standing,
+                {lumen::SightPolicy::Reachable, position + lumen::Vec3{0, 1.6, 0},
+                 frame == 1 ? 0.0 : frame == 2 ? 0.05 : 0.01}};
+            if (frame >= 3) {
+                person.position.y = 1.2;
+                person.eye = {};
+                person.gaze = frame == 5 ? lumen::Vec3{0.3, 0, 1} : lumen::Vec3{1, 0, 0};
+            }
+            if (frame == 4) {
+                // Deactivating an obstacle must reach every copy's own index.
+                for (auto* const target : {&engine, &copied, &assigned}) {
+                    target->setObstacleActive("wall-left", false);
+                }
+            }
+            const auto expected = engine.processFrame(frame, {person});
+            const auto& sight = engine.sight("desk");
+            for (auto* const target : {&copied, &assigned}) {
+                const auto actual = target->processFrame(frame, {person});
+                require(actual.visibleZones == expected.visibleZones
+                            && actual.rejected.size() == expected.rejected.size(),
+                        "unreachable obstacles must not change a frame");
+            }
+            for (const auto* const target : variants) {
+                require(same(target->sight("desk"), sight),
+                        "sight must not depend on the obstacle index or on a copied engine's source");
+            }
+            if (!expected.rejected.empty()) continue;
+            ++states[sight.state];
+            if (sight.reflection) ++reflections;
+            // Judge the reported ray with an independent scan in ID order.
+            if (sight.reflection || !sight.origin || !sight.target) continue;
+            double earliest = 2.0;
+            std::string first;
+            for (const auto& [id, obstacle] : engine.world().obstacles) {
+                if (!obstacle.active || obstacle.dynamic) continue;
+                const auto hit = lumen::segmentAabbHit(*sight.origin, *sight.target, obstacle.bounds);
+                if (hit && *hit < earliest) {
+                    earliest = *hit;
+                    first = id;
+                }
+            }
+            if (sight.state == lumen::SightState::Clear) {
+                require(first.empty(), "a clear ray must not cross an active obstacle: " + first);
+                if (engine.world().obstacles.at("wall-left").active && width < 0.4) ++openings;
+            }
+        }
+    }
+    require(states[lumen::SightState::Clear] > 50 && states[lumen::SightState::Blocked] > 50
+                && states[lumen::SightState::Uncertain] > 50 && reflections > 10 && openings > 10,
+            "the random rooms must cover clear, blocked, uncertain, mirrored and doorway sight");
 }
 
 void testLegacyRejectionKeepsOffDeadline() {
@@ -1309,6 +1418,111 @@ void testUncalibratedManagedCameraRejected() {
             "managed camera observations must wait for calibration");
 }
 
+void testSpatialEngineCacheCandidatesDeadlineAndTrackIndex() {
+    // 1. Multi-blocker world exercising per-(eye, zone) candidate pre-filter,
+    //    move-to-front clearCache, and setObstacleActive invalidation.
+    lumen::World world;
+    world.cameras.emplace("cam-a", lumen::Camera{"cam-a", {0.0, 2.5, 0.0}});
+    for (int i = 0; i < 45; ++i) {
+        const double z = -8.0 + static_cast<double>(i) * 0.35;
+        world.obstacles.emplace("pillar-" + std::to_string(i), lumen::Obstacle{
+            "pillar-" + std::to_string(i),
+            {{6.0, 0.0, z}, {6.2, 3.0, z + 0.15}},
+            lumen::Material::Solid,
+            false,
+            true,
+        });
+    }
+    world.obstacles.emplace("door", lumen::Obstacle{
+        "door",
+        {{2.0, 0.0, -2.0}, {2.2, 3.0, 2.0}},
+        lumen::Material::Solid,
+        true,
+        true,
+    });
+    world.zones.emplace("z-behind-door", lumen::Zone{
+        "z-behind-door", {{3.5, 0.5, -0.5}, {4.5, 2.5, 0.5}},
+        lumen::ZoneCategory::Task, 0, 500, {}, {}, false,
+    });
+    world.zones.emplace("z-clear", lumen::Zone{
+        "z-clear", {{-2.0, 0.5, -0.5}, {-1.0, 2.5, 0.5}},
+        lumen::ZoneCategory::Task, 0, 500, {}, {}, false,
+    });
+
+    const auto hasZone = [](const std::vector<std::string>& zones, const std::string& id) {
+        return std::find(zones.begin(), zones.end(), id) != zones.end();
+    };
+    lumen::SpatialEngine engine(world);
+    const std::vector<lumen::Observation> lookAtDoor{
+        {"cam-a", "p1", {0.0, 1.6, 0.0}, {1.0, 0.0, 0.0}, 0.95, lumen::Posture::Standing},
+    };
+    const auto blocked = engine.processFrame(0, lookAtDoor);
+    require(!hasZone(blocked.visibleZones, "z-behind-door"),
+            "active door obstacle must block z-behind-door");
+
+    // Open the dynamic door: clearCache + packed obstacle sync must reveal the zone.
+    engine.setObstacleActive("door", false);
+    const auto opened = engine.processFrame(100, lookAtDoor);
+    require(hasZone(opened.visibleZones, "z-behind-door")
+                && engine.lightState("z-behind-door") == lumen::LightState::On,
+            "deactivating a blocking obstacle must invalidate visibility and light the zone");
+
+    // Close the door again: clearCache must not leave stale open state.
+    engine.setObstacleActive("door", true);
+    const auto reclosed = engine.processFrame(200, lookAtDoor);
+    require(!hasZone(reclosed.visibleZones, "z-behind-door")
+                && engine.lightState("z-behind-door") == lumen::LightState::PendingOff,
+            "reactivating a blocking obstacle must schedule PendingOff");
+
+    // 2. StateController fast-path deadline skipping & exact-deadline cancellation/settlement.
+    require(engine.advanceBefore(700).empty(),
+            "advancing before the exact off deadline must not turn off the zone");
+    engine.setObstacleActive("door", false);
+    const auto cancelled = engine.processFrame(700, lookAtDoor);
+    require(cancelled.commands.empty()
+                && engine.lightState("z-behind-door") == lumen::LightState::On,
+            "visibility arriving at the exact off deadline must cancel PendingOff");
+
+    // Lose visibility again, settle past deadline, then verify steady-state idle advance.
+    engine.setObstacleActive("door", true);
+    static_cast<void>(engine.processFrame(800, lookAtDoor));
+    require(engine.lightState("z-behind-door") == lumen::LightState::PendingOff,
+            "losing visibility a second time must re-arm the off deadline");
+    const auto settled = engine.settleAt(1300);
+    require(settled.size() == 1 && !settled.front().on
+                && engine.lightState("z-behind-door") == lumen::LightState::Off,
+            "settling at the off deadline must emit the Off command");
+    require(engine.settleAt(10000).empty(),
+            "steady-state advance with no pending deadlines must emit no commands");
+
+    // 3. Track-to-token index consistency across entry, temporal re-observation, exit,
+    //    clearOccupancy, and resetTimeline.
+    lumen::SpatialEngine blind(blindSectionWorld());
+    static_cast<void>(blind.processFrame(0, {
+        {"cam-a", "alice", {3.4, 1.6, 2.0}, {-1.0, 0.0, 0.0}, 0.9, lumen::Posture::Walking},
+    }));
+    const auto entered = blind.processFrame(100, {
+        {"cam-a", "alice", {4.4, 1.6, 2.0}, {-1.0, 0.0, 0.0}, 0.9, lumen::Posture::Walking},
+    });
+    require(entered.sectionOccupancy.at("room").count == 1,
+            "portal entry should index track token");
+    const auto exited = blind.processFrame(200, {
+        {"cam-a", "alice", {3.4, 1.6, 2.0}, {-1.0, 0.0, 0.0}, 0.9, lumen::Posture::Walking},
+    });
+    require(exited.sectionOccupancy.at("room").count == 0
+                && !exited.sectionOccupancy.at("room").uncertain,
+            "same track exiting should match its indexed token cleanly without uncertainty");
+    static_cast<void>(blind.processFrame(300, {
+        {"cam-a", "alice", {4.4, 1.6, 2.0}, {-1.0, 0.0, 0.0}, 0.9, lumen::Posture::Walking},
+    }));
+    blind.clearOccupancy("room");
+    require(blind.sectionOccupancy().at("room").count == 0,
+            "clearOccupancy must remove indexed track tokens");
+    blind.resetTimeline();
+    require(blind.occupancyTokens().empty(),
+            "resetTimeline must clear all occupancy tokens and indexes");
+}
+
 } // namespace
 
 int main() {
@@ -1329,6 +1543,7 @@ int main() {
         {"narrow_directional_witness", testNarrowDirectionalWitness},
         {"counter_clearance_envelope", testCounterClearanceEnvelope},
         {"indexed_sight_nearest_hit_parity", testIndexedSightNearestHitParity},
+        {"sight_does_not_depend_on_indexing", testSightDoesNotDependOnIndexing},
         {"legacy_rejection_keeps_off_deadline", testLegacyRejectionKeepsOffDeadline},
         {"restore_across_monotonic_origins", testRestoreAcrossMonotonicOrigins},
         {"partially_visible_zone_uses_volume_samples",
@@ -1356,6 +1571,8 @@ int main() {
          testRejectedGhostCannotIncrementOccupancy},
         {"uncalibrated_managed_camera_rejected",
          testUncalibratedManagedCameraRejected},
+        {"spatial_engine_cache_candidates_deadline_and_track_index",
+         testSpatialEngineCacheCandidatesDeadlineAndTrackIndex},
     };
 
     int failures{};

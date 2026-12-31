@@ -125,14 +125,37 @@ void testCompactVoxelsPreserveTheExpandedBatch() {
                     && packed.translucentTriangles == expanded.translucentTriangles
                     && packed.translucentTriangles.size() == 36 && packed.gridVertices == 0,
                 "only transparent faces need sorting and the distant grid is outside the frustum");
-        const auto vertex = [](const lumen::EditorVoxelInstance& cell, unsigned corner, unsigned side) {
-            const auto& point = cell.corners[corner];
+        const auto& vt = packed.voxelViewTransform;
+        const auto vertex = [&vt](const lumen::EditorVoxelInstance& cell, unsigned corner, unsigned side) {
+            const float ox = (corner & 1U) != 0 ? cell.size : 0.0F;
+            const float oy = (corner & 2U) != 0 ? cell.size : 0.0F;
+            const float oz = (corner & 4U) != 0 ? cell.size : 0.0F;
+            const float rx = (cell.min[0] + ox) + vt[3];
+            const float ry = (cell.min[1] + oy) + vt[7];
+            const float rz = (cell.min[2] + oz) + vt[11];
+            const float px = rx * vt[0] + ry * vt[1] + rz * vt[2];
+            const float py = rx * vt[4] + ry * vt[5] + rz * vt[6];
+            const float pz = rx * vt[8] + ry * vt[9] + rz * vt[10];
             const auto color = cell.colors[side];
             const auto channel = [color](unsigned shift) {
                 return static_cast<float>((color >> shift) & 255U) * (1.0F / 255.0F);
             };
-            return lumen::EditorRenderVertex{point[0], point[1], point[2],
+            return lumen::EditorRenderVertex{px, py, pz,
                 channel(0), channel(8), channel(16), channel(24)};
+        };
+        const auto sameVertices = [](const std::vector<lumen::EditorRenderVertex>& a,
+                                     const std::vector<lumen::EditorRenderVertex>& b) {
+            if (a.size() != b.size()) return false;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                const float tol = 1e-4F * std::max({1.0F, std::abs(b[i].x), std::abs(b[i].y), std::abs(b[i].z)});
+                if (std::abs(a[i].x - b[i].x) > tol || std::abs(a[i].y - b[i].y) > tol
+                    || std::abs(a[i].z - b[i].z) > tol || a[i].red != b[i].red
+                    || a[i].green != b[i].green || a[i].blue != b[i].blue
+                    || a[i].alpha != b[i].alpha) {
+                    return false;
+                }
+            }
+            return true;
         };
         auto lines = packed.lines;
         auto outline = lines.begin() + static_cast<std::ptrdiff_t>(packed.gridVertices);
@@ -149,13 +172,17 @@ void testCompactVoxelsPreserveTheExpandedBatch() {
                 }
             }
         }
-        require(faces == expanded.triangles && lines == expanded.lines,
+        require(sameVertices(faces, expanded.triangles) && sameVertices(lines, expanded.lines),
                 "all camera-space positions, color channels, grid and outline ordering must match");
         app.resizeViewport(800 + static_cast<int>(offset), 600);
         require(prepare().voxelInstances == packed.voxelInstances, "resizing must reuse the compact geometry");
         app.addLookDelta(6.0, -3.0);
         app.fixedUpdate(1.0 / 120.0);
-        require(prepare().voxelInstances != packed.voxelInstances, "rotating needs new view-space corners");
+        const auto rotated = prepare();
+        require(rotated.voxelInstances == packed.voxelInstances
+                    && rotated.voxelBatchVersion == packed.voxelBatchVersion
+                    && rotated.voxelViewTransform != packed.voxelViewTransform,
+                "rotating must reuse anchor-relative GPU voxel instances and update push constants");
         app.setVoxelInstancing(false);
         const auto portable = app.renderFrame();
         require(!portable.voxelInstances && portable.triangles.size() == 36,
@@ -617,6 +644,76 @@ void testVoxelPickingPreservesPrecision() {
     application.primaryAction({640.0F, 360.0F});
     require(application.snapshot().world == beforeReadOnlyAction,
             "a read-only managed primary action must not mutate a picked voxel");
+}
+
+void testRepeatedPicksMatchTheFirst() {
+    // The first pick of a grid scans it and later ones use an index, so every
+    // ray compares the two and checks the hit independently.
+    lumen::SpatialWorld world;
+    lumen::VoxelCell cell;
+    for (int x = -20; x < 20; ++x) {
+        for (int y = -20; y < 20; ++y) {
+            if ((x * 7 + y * 3) % 11 == 0) continue;
+            cell.occupancy = (x + y) % 9 == 0 ? 0.49F : 0.5F;
+            const auto precision = static_cast<lumen::PrecisionLevel>((x + 20) / 14);
+            world.voxels.emplace(lumen::addressFor(
+                {x * 0.05 + 0.001, y * 0.05 + 0.001, x % 4 * 0.05 + 0.001}, precision).key, cell);
+        }
+    }
+    // A box in the plane of the voxel faces ties with the voxels behind it.
+    lumen::SpatialEntity box;
+    box.id = "box";
+    box.kind = lumen::EntityKind::Furniture;
+    box.closedBounds = {{-0.4, -0.4, 0}, {0.1, 0.1, 0.3}};
+    world.entities.emplace(box.id, box);
+    lumen::EditorApplication indexed(world);
+    lumen::EditorCamera camera;
+    camera.position = {0.0125, 0.0375, -2.0};
+    camera.rotationEulerDegrees = {};
+    std::optional<lumen::VoxelKey> erased;
+    int voxelHits{};
+    int boxHits{};
+    for (int edit = 0; edit < 2; ++edit) {
+        for (int ray = 0; ray < 150; ++ray) {
+            camera.rotationEulerDegrees = ray % 5 == 0 ? lumen::Vec3{} : lumen::Vec3{
+                (ray % 13 - 6) * 2.0, (ray % 17 - 8) * 2.0, 0};
+            indexed.session().setCamera(camera);
+            const lumen::EditorPoint point{640.0F + static_cast<float>(ray % 7 - 3) * 40.0F,
+                                           360.0F + static_cast<float>(ray % 3 - 1) * 40.0F};
+            const auto actual = indexed.pick(point);
+            lumen::EditorApplication fresh(*indexed.snapshot().world);
+            fresh.session().setCamera(camera);
+            const auto scanned = fresh.pick(point);
+            require(actual.has_value() == scanned.has_value()
+                        && (!actual || (actual->objectId == scanned->objectId
+                            && actual->distance == scanned->distance
+                            && actual->worldPoint == scanned->worldPoint && actual->voxel == scanned->voxel)),
+                    "a repeated pick must match the first pick of the same grid");
+            if (!actual) continue;
+            // The hit lies on the ray, so it also gives the direction.
+            const auto direction = (actual->worldPoint - camera.position) / actual->distance;
+            const auto distanceTo = [&](const lumen::Aabb& bounds) {
+                return lumen::rayAabbHit(camera.position, direction, bounds, 0, 100);
+            };
+            const auto hit = actual->voxel ? distanceTo(lumen::voxelBounds(*actual->voxel))
+                                           : distanceTo(box.closedBounds);
+            require(hit && std::abs(*hit - actual->distance) < 1e-9, "a pick must lie on the picked object");
+            for (const auto& [key, value] : indexed.snapshot().world->voxels) {
+                const auto other = value.occupancy < 0.5F ? std::nullopt : distanceTo(lumen::voxelBounds(key));
+                require(!other || *other > actual->distance - 1e-9, "no occupied voxel may be nearer than the pick");
+            }
+            ++(actual->voxel ? voxelHits : boxHits);
+            if (actual->voxel) erased = actual->voxel;
+        }
+        if (edit == 0) {
+            // Erasing the picked voxel must retire the index.
+            require(erased.has_value(), "the rays must pick a voxel");
+            indexed.session().setSelection(lumen::voxelObjectId(*erased));
+            indexed.session().deleteSelection();
+            require(!indexed.snapshot().world->voxels.contains(*erased), "the picked voxel must be erased");
+        }
+    }
+    require(voxelHits > 50 && boxHits > 20, "the rays must pick both voxels and the box");
 }
 
 void testVoxelSelectionTracksTheExactAddress() {
@@ -3333,6 +3430,145 @@ void testOpeningLegacyProjectImportsSeparateV3Copy() {
     std::filesystem::remove_all(collisionCopy, ignored);
 }
 
+void testAnchorRelativeVoxelReuseAndStaticEntityBorrowParity() {
+    lumen::SpatialWorld world;
+    for (std::uint16_t i = 0; i < 6; ++i) {
+        lumen::VoxelCell cell;
+        cell.occupancy = 0.85F;
+        cell.semantic = (i % 3 == 0) ? lumen::SemanticClass::Window
+                                     : lumen::SemanticClass::Structure;
+        world.voxels.emplace(
+            lumen::VoxelKey{{static_cast<std::int32_t>(i % 2) - 1, 0, 1,
+                             (i < 3) ? lumen::PrecisionLevel::Base : lumen::PrecisionLevel::Fine},
+                            static_cast<std::uint16_t>(100 + i)},
+            cell);
+    }
+    lumen::SpatialEntity table;
+    table.id = "static-table";
+    table.kind = lumen::EntityKind::Furniture;
+    table.closedBounds = {{0.0, 0.0, 1.0}, {2.0, 0.8, 2.0}};
+    const auto tableMesh = lumen::boxMesh(table.closedBounds);
+    table.controlVertices = tableMesh.vertices;
+    table.controlEdges = tableMesh.edges;
+    table.controlFaces = tableMesh.faces;
+    world.entities.emplace(table.id, table);
+
+    lumen::SpatialEntity door;
+    door.id = "opened-door";
+    door.kind = lumen::EntityKind::Articulated;
+    door.closedBounds = {{3.0, 0.0, 1.0}, {3.1, 2.1, 2.0}};
+    door.openRotationDegrees = {0.0, 45.0, 0.0};
+    door.parameter = 0.4;
+    const auto doorMesh = lumen::boxMesh(door.closedBounds);
+    door.controlVertices = doorMesh.vertices;
+    door.controlEdges = doorMesh.edges;
+    door.controlFaces = doorMesh.faces;
+    world.entities.emplace(door.id, door);
+
+    lumen::EditorApplication app(world);
+    lumen::EditorApplication reference(std::move(world));
+    lumen::detail::EditorBatchBuilder appBuilder;
+    lumen::detail::EditorBatchBuilder refBuilder;
+    const auto prepare = [&]() {
+        return appBuilder.prepare(app.renderFrame(), {0, 0, 1280, 720});
+    };
+    const auto verifyMatchesExpanded = [&](const lumen::EditorRenderFrame& packed) {
+        reference.session().setCamera(app.session().camera());
+        const auto expanded = refBuilder.prepare(reference.renderFrame(), {0, 0, 1280, 720});
+        const auto& vt = packed.voxelViewTransform;
+        const auto transformCorner = [&](const lumen::EditorVoxelInstance& cell,
+                                         unsigned corner, unsigned side) {
+            const float ox = (corner & 1U) != 0 ? cell.size : 0.0F;
+            const float oy = (corner & 2U) != 0 ? cell.size : 0.0F;
+            const float oz = (corner & 4U) != 0 ? cell.size : 0.0F;
+            const float rx = (cell.min[0] + ox) + vt[3];
+            const float ry = (cell.min[1] + oy) + vt[7];
+            const float rz = (cell.min[2] + oz) + vt[11];
+            const float px = rx * vt[0] + ry * vt[1] + rz * vt[2];
+            const float py = rx * vt[4] + ry * vt[5] + rz * vt[6];
+            const float pz = rx * vt[8] + ry * vt[9] + rz * vt[10];
+            const auto color = cell.colors[side];
+            const auto channel = [color](unsigned shift) {
+                return static_cast<float>((color >> shift) & 255U) * (1.0F / 255.0F);
+            };
+            return lumen::EditorRenderVertex{px, py, pz,
+                channel(0), channel(8), channel(16), channel(24)};
+        };
+        std::vector<lumen::EditorRenderVertex> combined;
+        auto combinedLines = packed.lines;
+        auto outlineInsert = combinedLines.begin()
+            + static_cast<std::ptrdiff_t>(packed.gridVertices);
+        for (const auto& cell : *packed.voxelInstances) {
+            for (const auto index : lumen::detail::voxelIndices) {
+                const unsigned corner = index & 7U;
+                const unsigned slot = index >> 3U;
+                if (slot == 6) {
+                    outlineInsert = combinedLines.insert(
+                        outlineInsert, transformCorner(cell, corner, slot)) + 1;
+                } else if (slot < 6 && (cell.colors[slot] >> 24U) == 255U) {
+                    combined.push_back(transformCorner(cell, corner, slot));
+                }
+            }
+        }
+        combined.insert(combined.end(), packed.triangles.begin(), packed.triangles.end());
+        require(combined.size() == expanded.triangles.size()
+                    && combinedLines.size() == expanded.lines.size()
+                    && packed.translucentTriangles == expanded.translucentTriangles,
+                "instanced opaque, outline, and translucent counts must match expanded frame");
+        for (std::size_t i = 0; i < combined.size(); ++i) {
+            const auto& a = combined[i];
+            const auto& b = expanded.triangles[i];
+            const float tol = 1e-3F * std::max({1.0F, std::abs(b.x), std::abs(b.y), std::abs(b.z)});
+            require(std::abs(a.x - b.x) <= tol && std::abs(a.y - b.y) <= tol
+                        && std::abs(a.z - b.z) <= tol
+                        && a.red == b.red && a.green == b.green
+                        && a.blue == b.blue && a.alpha == b.alpha,
+                    "anchor-relative transformed voxel and borrowed entity vertices must match expanded frame");
+        }
+    };
+
+    app.setVoxelInstancing(true);
+    auto cam = app.session().camera();
+    cam.position = {1.0, 2.0, -4.0};
+    cam.rotationEulerDegrees = {10.0, 15.0, 0.0};
+    app.session().setCamera(cam);
+    const auto initial = prepare();
+    require(initial.voxelCount() == 6 && initial.voxelBatchVersion != 0,
+            "instanced mode should build the initial anchor-relative voxel batch");
+    verifyMatchesExpanded(initial);
+
+    // Viewport resize with empty overlays must keep renderedWorld_ intact so the next
+    // local camera move still reuses the GPU voxel batch.
+    app.resizeViewport(900, 600);
+    const auto resized = appBuilder.prepare(app.renderFrame(), {0, 0, 900, 600});
+    require(resized.voxelInstances == initial.voxelInstances
+                && resized.voxelBatchVersion == initial.voxelBatchVersion,
+            "projection-only resize must reuse the GPU voxel batch");
+    app.resizeViewport(1280, 720);
+
+    // Local translation (< 256 m from anchor) + rotation must reuse the GPU voxel batch
+    // without emitting duplicate translucent outlines.
+    cam.position = {41.0, 7.0, -34.0};
+    cam.rotationEulerDegrees = {-5.0, 140.0, 0.0};
+    app.session().setCamera(cam);
+    const auto localMove = prepare();
+    require(localMove.voxelInstances == initial.voxelInstances
+                && localMove.voxelBatchVersion == initial.voxelBatchVersion
+                && localMove.voxelViewTransform != initial.voxelViewTransform,
+            "camera movement within 256 m of voxelAnchor must reuse GPU voxel instances");
+    verifyMatchesExpanded(localMove);
+
+    // Large translation (> 256 m from anchor) must re-anchor to preserve float precision.
+    cam.position = {320.0, 2.0, -4.0};
+    cam.rotationEulerDegrees = {5.0, -85.0, 0.0};
+    app.session().setCamera(cam);
+    const auto farMove = prepare();
+    require(farMove.voxelInstances != initial.voxelInstances
+                && farMove.voxelBatchVersion != initial.voxelBatchVersion,
+            "camera movement beyond 256 m must re-anchor the GPU voxel batch");
+    verifyMatchesExpanded(farMove);
+}
+
 } // namespace
 
 int main() {
@@ -3349,6 +3585,7 @@ int main() {
         testPaintingRejectsClippedVoxels();
         testOffAxisPickingUsesCameraDepth();
         testVoxelPickingPreservesPrecision();
+        testRepeatedPicksMatchTheFirst();
         testVoxelSelectionTracksTheExactAddress();
         testPickCacheFollowsWorldIdentity();
         testDraftSchedule();
@@ -3396,6 +3633,7 @@ int main() {
         testManagedGeometryAndDraftRecovery();
         testManagedSchemaRecordsAreFirstClassEditorTransactions();
         testOpeningLegacyProjectImportsSeparateV3Copy();
+        testAnchorRelativeVoxelReuseAndStaticEntityBorrowParity();
         std::cout << "editor app tests passed\n";
         return 0;
     } catch (const std::exception& error) {

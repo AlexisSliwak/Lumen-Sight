@@ -16,6 +16,58 @@ inline void include(Aabb& bounds, const Vec3& point) {
                   std::max(bounds.max.z, point.z)};
 }
 
+// Broad-phase counterpart of segmentAabbHit. Multiplying by a reciprocal can
+// round differently from its divisions, so entries are lowered by a small slack:
+// a box accepted by the exact test is never culled. Confirm every candidate with
+// the exact test, which alone decides hits, distances and ties.
+class SegmentSlabs {
+public:
+    static constexpr double miss = std::numeric_limits<double>::infinity();
+
+    // Points on the segment are origin + direction * t for t in [first, last].
+    SegmentSlabs(const Vec3& origin, const Vec3& direction, double first = 0.0, double last = 1.0)
+        : first_(first), last_(last), slack_(1e-14 * std::max(std::abs(first), std::abs(last))),
+          x_(origin.x, direction.x), y_(origin.y, direction.y), z_(origin.z, direction.z) {}
+
+    // A lower bound of the first hit, or miss. A box can only improve on a
+    // known hit at t if its entry is less than t; this also retains exact ties.
+    [[nodiscard]] double entry(const Aabb& box, double margin = 0.0) const {
+        double nearT = first_;
+        double farT = last_;
+        if (!x_.clip(box.min.x - margin, box.max.x + margin, nearT, farT)
+            || !y_.clip(box.min.y - margin, box.max.y + margin, nearT, farT)
+            || !z_.clip(box.min.z - margin, box.max.z + margin, nearT, farT)
+            || nearT > farT + slack_) return miss;
+        return nearT - slack_;
+    }
+
+private:
+    struct Axis {
+        Axis(double start, double direction)
+            : origin(start), inverse(1.0 / direction),
+              parallel(direction > -1e-12 && direction < 1e-12), negative(direction < 0.0) {}
+
+        [[nodiscard]] bool clip(double low, double high, double& nearT, double& farT) const {
+            if (parallel) return origin >= low && origin <= high;
+            nearT = std::max(nearT, ((negative ? high : low) - origin) * inverse);
+            farT = std::min(farT, ((negative ? low : high) - origin) * inverse);
+            return true;
+        }
+
+        double origin;
+        double inverse;
+        bool parallel;
+        bool negative;
+    };
+
+    double first_;
+    double last_;
+    double slack_;
+    Axis x_;
+    Axis y_;
+    Axis z_;
+};
+
 inline constexpr std::size_t kEdgesPerGroup = 16;
 inline constexpr double kOutlineTolerance = 1e-9;
 
@@ -97,7 +149,9 @@ inline constexpr double kOutlineTolerance = 1e-9;
 [[nodiscard]] inline std::optional<double> segmentSurfaceParameter(
     const Vec3& start, const Vec3& end,
     std::span<const Vec3> vertices, const Vec3& normal,
-    std::span<const Aabb> edgeBounds = {}) {
+    std::span<const Aabb> edgeBounds = {}, double limit = 1.0) {
+    // A caller with a nearer hit can lower the limit. Reject later crossings
+    // of the plane before testing the outline.
     if (vertices.size() < 3) return std::nullopt;
     const Vec3 delta = end - start;
     const double denominator = dot(normal, delta);
@@ -137,7 +191,7 @@ inline constexpr double kOutlineTolerance = 1e-9;
         return first;
     }
     const double t = dot(normal, vertices.front() - start) / denominator;
-    if (t < 0.0 || t > 1.0
+    if (t < 0.0 || t > limit || t > 1.0
         || !pointInSurfacePolygon(start + delta * t, vertices, normal, edgeBounds)) {
         return std::nullopt;
     }

@@ -72,8 +72,45 @@ function patchHome(patch: RecordsPatch, home: HomeRecord, old: HomeRecord | unde
   }
 }
 
+// How a verified immutable list was derived: dropping a prefix of another
+// verified list, then appending rows. The weak reference keeps a chain of
+// commits from retaining every earlier history.
+const lineage = new WeakMap<readonly object[], {readonly prior: WeakRef<readonly object[]>; readonly dropped: number}>();
+
+/** Call only when both lists are immutable and share every retained row. */
+export function recordLineage(next: readonly object[], prior: readonly object[], dropped: number): void {
+  lineage.set(next, {prior: new WeakRef(prior), dropped});
+}
+
+/** Rows removed from the head of `prior` to build `next`, when that is proven. */
+export function droppedRows(next: readonly object[], prior: readonly object[]): number | undefined {
+  const known = lineage.get(next);
+  return known?.prior.deref() === prior ? known.dropped : undefined;
+}
+
+/** Direct immutable predecessor when `next` is a verified pure append onto it. */
+export function appendedFrom(next: readonly object[]): readonly object[] | undefined {
+  const known = lineage.get(next);
+  return known?.dropped === 0 ? known.prior.deref() : undefined;
+}
+
 function journal(value: string): value is Journal {
   return value === 'audit' || value === 'idempotency';
+}
+
+/** Length of the prior suffix that opens `next`, or zero when they diverge. */
+function retainedRows(prior: readonly RecordValue[], next: readonly RecordValue[]): number {
+  const dropped = droppedRows(next, prior);
+  if (dropped !== undefined) return prior.length - dropped;
+  const head = next[0];
+  let begin = head ? prior.indexOf(head) : -1;
+  if (begin < 0 && head) begin = prior.findIndex(row => !changed(row, head));
+  const keep = begin === -1 ? 0 : prior.length - begin;
+  if (keep > next.length) return 0;
+  for (let i = 0; i < keep; ++i) {
+    if (changed(prior[begin + i], next[i])) return 0;
+  }
+  return keep;
 }
 
 /** These journals append and periodically evict a prefix. Keep stable SQL
@@ -82,14 +119,7 @@ function journal(value: string): value is Journal {
 function patchJournal(
   patch: RecordsPatch, collection: Journal, prior: readonly RecordValue[], next: readonly RecordValue[],
 ) {
-  const head = next[0];
-  let begin = head ? prior.indexOf(head) : -1;
-  if (begin < 0 && head) begin = prior.findIndex(row => !changed(row, head));
-  let keep = begin === -1 ? 0 : prior.length - begin;
-  if (keep > next.length) keep = 0;
-  for (let i = 0; i < keep; ++i) {
-    if (changed(prior[begin + i], next[i])) { keep = 0; break; }
-  }
+  const keep = retainedRows(prior, next);
   if (keep < prior.length) patch.trim.push({collection, owner: '', keep});
   for (let index = keep; index < next.length; ++index) {
     const body = next[index];
@@ -112,8 +142,12 @@ export function recordChanges(base: ControlState, state: ControlState): RecordsP
     }
     if (next.length < prior.length) patch.trim.push({collection, owner: '', first: 0, end: next.length});
     if (collection === 'homes') continue;
-    for (const [ordinal, body] of next.entries()) {
-      if (changed(prior[ordinal], body)) patch.entries.push({collection, owner: '', ordinal, body});
+    const start = droppedRows(next, prior) === 0 && next.length >= prior.length ? prior.length : 0;
+    for (let ordinal = start; ordinal < next.length; ++ordinal) {
+      const body = next[ordinal];
+      if (body !== undefined && changed(prior[ordinal], body)) {
+        patch.entries.push({collection, owner: '', ordinal, body});
+      }
     }
   }
   const previous = new Map(base.homes.map(home => [home.summary.id, home]));

@@ -371,6 +371,7 @@ Optional:
 | `LUMEN_CLOUD_INFERENCE_PUBLIC_KEY` | unset | X25519 worker public key PEM |
 | `LUMEN_DEPTH_ANYTHING_MODEL_PATH` | unset | optional, hash-pinned Depth Anything V2 Small artifact inside the edge container |
 | `LUMEN_DEPTH_ANYTHING_MODEL_HOST_PATH` | unset | Compose-only host path mounted read-only at the preceding container path |
+| `LUMEN_ONNX_EXECUTION_PROVIDERS` | platform default (`directml,cuda,coreml,cpu`) | comma-separated ONNX Runtime provider order (`directml`/`dml`, `cuda`, `coreml`, `cpu`); unsupported or failing providers fall back to CPU |
 | `LUMEN_FFMPEG_PATH` | `ffmpeg` | alternate executable |
 | `LUMEN_EDGE_ORACLE_PATH` | `lumen_edge_oracle` | alternate native oracle |
 | `LUMEN_RECONSTRUCT_PATH` | `lumen_reconstruct` | alternate native reconstruction executable |
@@ -602,10 +603,12 @@ Optional:
 | `LUMEN_WORKER_HOST` | `0.0.0.0` |
 | `LUMEN_WORKER_MAX_BODY_BYTES` | 20 MiB |
 | `LUMEN_WORKER_MAX_CONCURRENT` | `2` |
+| `LUMEN_WORKER_MAX_IO_CONCURRENT` | `max(16, 8 * LUMEN_WORKER_MAX_CONCURRENT)` (separate upload/auth I/O admission before compute) |
 | `LUMEN_WORKER_MAX_REQUESTS_PER_EDGE_MINUTE` | `600` |
 | `LUMEN_WORKER_AUTHORIZATION_TIMEOUT_MS` | `5000` |
 | `LUMEN_WORKER_REQUEST_TIMEOUT_MS` | `20000` |
 | `LUMEN_WORKER_HEADERS_TIMEOUT_MS` | `10000` |
+| `LUMEN_ONNX_EXECUTION_PROVIDERS` | platform default (`directml,cuda,coreml,cpu`) |
 
 Generate an X25519 key pair in a secure environment. Inject the private PEM
 only into the worker and the public PEM only into opted-in edges. In production

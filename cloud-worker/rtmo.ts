@@ -21,17 +21,35 @@ export function prepareRtmoInput(
   rgb: Uint8Array,
   width: number,
   height: number,
+  result: Float32Array = new Float32Array(width * height * 3),
 ): Float32Array {
   const pixels = width * height;
-  if (rgb.length !== pixels * 3) {
+  if (rgb.length !== pixels * 3 || result.length !== rgb.length) {
     throw new Error('RGB frame byte length does not match its dimensions.');
   }
-  const result = new Float32Array(pixels * 3);
-  for (let pixel = 0; pixel < pixels; pixel += 1) {
-    const source = pixel * 3;
-    result[pixel] = rgb[source + 2] ?? 0;
-    result[pixels + pixel] = rgb[source + 1] ?? 0;
-    result[pixels * 2 + pixel] = rgb[source] ?? 0;
+  const plane1 = pixels;
+  const plane2 = pixels * 2;
+  const limit4 = pixels - (pixels & 3);
+  let pixel = 0;
+  let source = 0;
+  for (; pixel < limit4; pixel += 4, source += 12) {
+    result[pixel] = rgb[source + 2]!;
+    result[plane1 + pixel] = rgb[source + 1]!;
+    result[plane2 + pixel] = rgb[source]!;
+    result[pixel + 1] = rgb[source + 5]!;
+    result[plane1 + pixel + 1] = rgb[source + 4]!;
+    result[plane2 + pixel + 1] = rgb[source + 3]!;
+    result[pixel + 2] = rgb[source + 8]!;
+    result[plane1 + pixel + 2] = rgb[source + 7]!;
+    result[plane2 + pixel + 2] = rgb[source + 6]!;
+    result[pixel + 3] = rgb[source + 11]!;
+    result[plane1 + pixel + 3] = rgb[source + 10]!;
+    result[plane2 + pixel + 3] = rgb[source + 9]!;
+  }
+  for (; pixel < pixels; pixel += 1, source += 3) {
+    result[pixel] = rgb[source + 2]!;
+    result[plane1 + pixel] = rgb[source + 1]!;
+    result[plane2 + pixel] = rgb[source]!;
   }
   return result;
 }
